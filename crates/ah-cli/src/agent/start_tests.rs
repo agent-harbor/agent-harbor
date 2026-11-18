@@ -17783,3 +17783,43 @@ fn the_prefix_normalization_flag_parses_a_validated_spec() {
         );
     }
 }
+
+/// Agent Session Supervision M2 P9b: the REST executor hands Cursor CLI its
+/// provider key as `CURSOR_API_KEY`, never as `--llm-api-key`, so a Cursor
+/// CLI launch at a custom `--llm-api` endpoint keeps an exported key (in any
+/// form of its credential role) instead of configuring the custom-endpoint
+/// placeholder, which its launcher would take for the remote LLM proxy's.
+/// No other agent changes: each applies the placeholder precedence itself.
+#[test]
+fn test_session_supervision_cursor_cli_keeps_its_exported_key_at_a_custom_endpoint() {
+    let exporting = |names: &'static [&'static str]| {
+        move |name: &str| names.contains(&name).then(|| "exported-value".to_string())
+    };
+    let keeps = AgentStartArgs::exported_credential_reaches_custom_endpoint;
+    assert!(keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+    assert!(keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["CURSOR_AUTH_TOKEN"])
+    ));
+    assert!(!keeps(AgentSoftware::CursorCli, &exporting(&[])));
+    assert!(!keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["OPENAI_API_KEY"])
+    ));
+    // The Cursor GUI and every other agent keep the placeholder path.
+    assert!(!keeps(
+        AgentSoftware::Cursor,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+    assert!(!keeps(
+        AgentSoftware::Claude,
+        &exporting(&["ANTHROPIC_API_KEY"])
+    ));
+    assert!(!keeps(
+        AgentSoftware::AntiGravity,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+}

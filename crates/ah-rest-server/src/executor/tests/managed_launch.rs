@@ -433,8 +433,10 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
         ),
     ])
     .await?;
-    // `CursorCli` still takes its provider key on argv (`--llm-api-key`), so
-    // the same launch also exercises the argv redaction.
+    // Cursor CLI's provider key travels as `CURSOR_API_KEY`, never on argv
+    // (M2 P9b; no agent a REST launch admits takes `--llm-api-key` any more).
+    // The capsule's removal of an argv credential is proven where the
+    // redaction is defined, `ah-local-db` `session_obligations.rs`.
     let prompt = format!("deploy with the key {PLANTED_PROMPT_SECRET} please");
     let session_id = fixture
         .create_session_with_prompt(
@@ -450,10 +452,14 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
     // Control: the secrets really were handed to the launched process.
     let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
     assert!(child_env.contains(PLANTED_OVERRIDE_SECRET));
+    assert!(
+        child_env.contains(&format!("CURSOR_API_KEY={PLANTED_PROVIDER_SECRET}")),
+        "the provider key reaches the launcher in its environment"
+    );
     let child_args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
     assert!(
-        child_args.contains(PLANTED_PROVIDER_SECRET),
-        "the compatibility argv transport still carries the key to the launcher"
+        !child_args.contains(PLANTED_PROVIDER_SECRET),
+        "the provider key is on no command line"
     );
 
     assert!(
@@ -1513,5 +1519,152 @@ async fn test_session_supervision_rest_launch_probes_its_agent_without_the_serve
         !probed.contains(PLANTED_PASSPHRASE) && !probed.contains("AH_VAULT_PASSPHRASE="),
         "the capability probe inherited the server's vault passphrase"
     );
+    Ok(())
+}
+
+/// A canary provider key for [`test_session_supervision_rest_supported_launch_argv_carries_no_credential`].
+#[cfg(target_os = "linux")]
+const CANARY_PROVIDER_KEY: &str = "sk-canary-launch-argv-3f8e2d1c0b9a4e57";
+
+/// Agent Session Supervision M2 deliverable 2 (no credential exposure,
+/// `specs/Agent-Session-Supervision.md` §3.1 rule 1 and §6): for every
+/// software with a Supported native recovery entry, neither the REST first
+/// launch's argv nor the dormant relaunch's argv carries the session's
+/// provider key, which any local user can read from a process's command line;
+/// the key reaches the launched process in its environment instead, under the
+/// variable the registry entry's resume recipe declares when it declares one
+/// (`CURSOR_API_KEY` for Cursor CLI).
+///
+/// The launcher is the recording stand-in `ah` of [`LaunchFixture`] (see the
+/// module header for why); the first launch is the real
+/// `TaskExecutor::start_task` and the relaunch the real
+/// `resumed_launch_inputs`, both through `apply_session_llm_provider`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_supported_launch_argv_carries_no_credential()
+-> anyhow::Result<()> {
+    use ah_recovery_capability::{Backend, EnvValue, registry};
+
+    let mut supported: Vec<AgentSoftware> = registry()
+        .entries()
+        .iter()
+        .filter(|entry| entry.key.backend == Backend::NativeCli && entry.supervision_promised())
+        .map(|entry| entry.key.software)
+        .collect();
+    supported.sort_by_key(|software| software.cli_arg());
+    supported.dedup();
+    // Vacuity guard: the Supported set holds both agents whose key used to
+    // travel as `--llm-api-key` (Cursor CLI, agy) and the env-only ones.
+    for required in [
+        AgentSoftware::CursorCli,
+        AgentSoftware::AntiGravity,
+        AgentSoftware::Claude,
+    ] {
+        assert!(
+            supported.contains(&required),
+            "{required:?} must be a Supported entry: {supported:?}"
+        );
+    }
+
+    let provider: LlmProviderConfig = serde_json::from_value(serde_json::json!({
+        "baseUrl": "http://127.0.0.1:9/v1",
+        "apiKey": CANARY_PROVIDER_KEY,
+        // Copilot BYOK refuses to launch without an explicit model.
+        "model": "canary-model",
+    }))?;
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for software in supported {
+        let declared: Vec<String> = registry()
+            .native_resume(software)
+            .map(|resume| {
+                resume
+                    .recipe
+                    .env
+                    .iter()
+                    .filter(|binding| matches!(binding.value, EnvValue::SecretRef { .. }))
+                    .map(|binding| binding.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let canary_in_env = |env: &[(String, String)]| -> bool {
+            if declared.is_empty() {
+                env.iter().any(|(_, value)| value == CANARY_PROVIDER_KEY)
+            } else {
+                env.iter().any(|(name, value)| {
+                    value == CANARY_PROVIDER_KEY && declared.iter().any(|d| d == name)
+                })
+            }
+        };
+
+        // The first launch.
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        let session_id = fixture.create_session(software, Some(provider.clone())).await?;
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+        let args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+        let env: Vec<(String, String)> =
+            std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+        if args.contains(CANARY_PROVIDER_KEY) {
+            failures.push(format!(
+                "{software:?}: first-launch argv holds the key: {args:?}"
+            ));
+        }
+        if args.lines().any(|arg| arg == "--llm-api-key") {
+            failures.push(format!("{software:?}: first-launch argv has --llm-api-key"));
+        }
+        if !canary_in_env(&env) {
+            failures.push(format!(
+                "{software:?}: the key is not in the launched environment under {declared:?}"
+            ));
+        }
+
+        // The dormant relaunch of the same session.
+        let agent_type = ah_core::AgentType::from_software(software)
+            .with_context(|| format!("{software:?} has an agent type"))?;
+        let config = ah_core::AgentLaunchConfig::new_for_fork(
+            agent_type,
+            fixture.workspace_path.clone(),
+            fixture.workspace_path.join("session"),
+        )
+        .with_resume_identifier("0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
+        let mut config = config;
+        if resumed_agent_cli_args(&config).is_err() {
+            // The registry cannot resume this software from a session Agent
+            // Harbor holds (agy: no session writer for its classified entry),
+            // so its relaunch is a fresh launch that replays the prompts.
+            config.resume_mode = false;
+            config.resume_identifier = None;
+            config.replay_turns = vec!["hello".to_string()];
+        }
+        let inputs = fixture.executor.resumed_launch_inputs(&session_id, &config).await?;
+        if inputs.extra_cli_args.iter().any(|arg| arg.contains(CANARY_PROVIDER_KEY))
+            || inputs.extra_cli_args.iter().any(|arg| arg == "--llm-api-key")
+        {
+            failures.push(format!(
+                "{software:?}: relaunch argv holds the key: {:?}",
+                inputs.extra_cli_args
+            ));
+        }
+        if !inputs.extra_cli_args.iter().any(|arg| arg == "--llm-api") {
+            failures.push(format!(
+                "{software:?}: the relaunch lost the provider endpoint: {:?}",
+                inputs.extra_cli_args
+            ));
+        }
+        if !canary_in_env(&inputs.env_vars) {
+            failures.push(format!(
+                "{software:?}: the key is not in the relaunch environment under {declared:?}"
+            ));
+        }
+        checked += 1;
+    }
+    assert!(checked >= 3, "checked {checked} Supported software");
+    assert!(failures.is_empty(), "{failures:#?}");
     Ok(())
 }
