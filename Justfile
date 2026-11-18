@@ -4264,6 +4264,13 @@ webui-storybook: webui-build-libs
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 
+# Measure how quickly stories populate under simulated network profiles
+# (WTA-AREQ12): opens each story against a running Storybook and prints the
+# readiness marks as JSON. Example:
+#   just webui-measure-readiness --story pages-home--default --profile slow-3g
+webui-measure-readiness *args:
+    cd webui/app && npx tsx scripts/measure-story-readiness.ts {{args}}
+
 # Capture Slint Tier-1 launcher screenshots for visual design review
 launcher-screenshot-stories output="target/visual-captures/launcher":
     ./scripts/capture-launcher-visuals.sh "{{output}}"

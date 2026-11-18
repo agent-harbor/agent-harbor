@@ -17,6 +17,12 @@ import { create } from 'storybook/theming';
 
 import '../src/app.css';
 import { darkTheme } from './theme';
+import {
+  DEFAULT_NETWORK_PROFILE_ID,
+  NETWORK_PROFILES,
+  resolveNetworkProfile,
+  setNetworkProfile,
+} from '../src/stories/stand-in-network';
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -61,6 +67,32 @@ const withTheme = (Story: () => any, context: any) => {
       document.documentElement.classList.remove('light');
     }
   }
+  return <Story />;
+};
+
+/**
+ * Network-condition decorator (specs/WebUI-Testing-Architecture.md,
+ * WTA-AREQ12). Publishes the selected `NetworkProfile` to the stand-in
+ * network wrapper (`withNetwork` in src/stories/stand-in-network.ts), which
+ * reads it at each call. A story's `parameters.network` (a profile id such as
+ * `'slow-3g'`, or a `NetworkProfile` object) overrides the toolbar's
+ * "Network" item. The effective profile's name is exposed as
+ * `window.__AH_NETWORK_PROFILE__` for the readiness harness
+ * (scripts/measure-story-readiness.ts).
+ */
+declare global {
+  interface Window {
+    __AH_NETWORK_PROFILE__?: string;
+  }
+}
+
+const withNetworkProfile = (Story: () => any, context: any) => {
+  const profile =
+    resolveNetworkProfile(context.parameters?.network) ??
+    resolveNetworkProfile(context.globals?.network) ??
+    NETWORK_PROFILES[DEFAULT_NETWORK_PROFILE_ID];
+  setNetworkProfile(profile);
+  if (typeof window !== 'undefined') window.__AH_NETWORK_PROFILE__ = profile.name;
   return <Story />;
 };
 
@@ -127,10 +159,27 @@ export const globalTypes = {
       ],
     },
   },
+  network: {
+    name: 'Network',
+    description: 'Simulated network conditions for stand-in services (WTA-AREQ12)',
+    defaultValue: DEFAULT_NETWORK_PROFILE_ID,
+    toolbar: {
+      title: 'Network',
+      icon: 'globe',
+      dynamicTitle: true,
+      items: Object.entries(NETWORK_PROFILES).map(([value, profile]) => ({
+        value,
+        title: profile.name,
+        right: Number.isFinite(profile.bandwidthKbps)
+          ? `${profile.latencyMs} ms · ${profile.bandwidthKbps >= 1000 ? `${profile.bandwidthKbps / 1000} Mbps` : `${profile.bandwidthKbps} kbps`}`
+          : 'no delay',
+      })),
+    },
+  },
 };
 
 const preview: Preview = {
-  decorators: [withMetaProvider, withTheme, withRouter],
+  decorators: [withMetaProvider, withTheme, withNetworkProfile, withRouter],
 
   parameters: {
     controls: {
@@ -167,6 +216,7 @@ const preview: Preview = {
       value: 'dark',
     },
     theme: 'dark',
+    network: DEFAULT_NETWORK_PROFILE_ID,
   },
 };
 
