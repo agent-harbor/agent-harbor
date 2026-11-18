@@ -2051,6 +2051,21 @@ impl RestClient {
         self.get("/api/v1/extensions?category=department-preset").await
     }
 
+    /// The state of each credential an Extension declares in the server's
+    /// device vault (`GET /api/v1/extensions/{name}/credential-status`):
+    /// sealed, missing, ambiguous or unknown, with the OAuth expiry and the
+    /// intersected egress hosts. Never carries a secret or token.
+    pub async fn extension_credential_status(
+        &self,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExtensionCredentialStatusResponse> {
+        self.get(&format!(
+            "/api/v1/extensions/{}/credential-status",
+            encode_path_segment(name)
+        ))
+        .await
+    }
+
     /// Hold a write-gated connector tool call as an approval proposal
     /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
     pub async fn create_proposal(
