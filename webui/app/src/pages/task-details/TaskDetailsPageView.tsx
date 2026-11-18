@@ -435,6 +435,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     workspaceName,
     workspacePath,
     branchName,
+    agentName,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
@@ -1161,6 +1162,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
                         <ActivityTimeline
+                          agentName={agentName()}
                           sessionId={ownerSessionId}
                           subscribeToSessionEvents={events}
                           sessionStatus={focusedSessionStatus()!}

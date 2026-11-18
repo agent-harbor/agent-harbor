@@ -246,6 +246,50 @@ describe('the task details top bar', () => {
   });
 });
 
+describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-11-19)', () => {
+  it("heads the agent's rows with its name and the operator's with You, flush, every other row tinted", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    const feed = await screen.findByTestId('activity-timeline-scroll-container');
+    await waitFor(() =>
+      expect(within(feed).getAllByTestId('activity-card').length).toBeGreaterThan(3),
+    );
+    // No gaps between the rows: a transcript, not separate cards.
+    expect(feed.className).not.toMatch(/space-y-/);
+    // The feed's rows (the starting point leads them, outside the rows).
+    const cards = [
+      ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
+    ];
+    const senders = cards.map(
+      card => card.querySelector('[data-testid="card-sender"]')?.textContent,
+    );
+    expect(senders).toContain('Opus 4.7');
+    // The fallback type label (EDITED · …) is gone from the agent's rows.
+    for (const card of cards) {
+      if (['thought', 'ran', 'edited', 'read'].includes(card.getAttribute('data-card-type')!)) {
+        expect(card.querySelector('[data-testid="card-sender"]')?.textContent).toBe('Opus 4.7');
+      }
+    }
+    // Alternating tint, as in c09a6c019.
+    const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
+    expect(tinted.slice(0, 4)).toEqual([true, false, true, false]);
+  });
+
+  it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    const feed = await screen.findByTestId('activity-timeline-scroll-container');
+    const pipeline = await waitFor(() => {
+      const found = within(feed)
+        .getAllByTestId('command-display')
+        .find(display => display.textContent?.includes('grep'));
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    // The byte labels on the pipes: 1.2K out of cat, 186 out of grep.
+    expect(pipeline.querySelector('[title="1240 bytes"]')).toBeTruthy();
+    expect(pipeline.querySelector('[title="186 bytes"]')).toBeTruthy();
+  });
+});
+
 describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
   it('leads with the view switch and the spend, ends with the context, the composer buttons and Go', async () => {
     renderPage();
