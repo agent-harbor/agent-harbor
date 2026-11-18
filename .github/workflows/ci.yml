@@ -736,11 +736,39 @@ jobs:
         # above continues to compile the complete workspace.
         run: just test-rust-unit-shard ${{ matrix.shard }} ${{ matrix.total }}
 
+      # CAREFUL: the floor below is lowered on purpose, and this is the step
+      # that bought the knowledge. In run 44164801831, job 134368303809 on
+      # gpu-server-002-agent-harbor-002, the shard above ran the complete
+      # 22147-test suite with zero failures over three hours -- and then this
+      # step refused to start:
+      #
+      #   disk-preflight: Cargo target directory=.../cargo-target/28263008...
+      #                   free=15GiB required=20GiB
+      #   error: Recipe `test-rust-package-focused` failed ... exit code 78
+      #
+      # so the leg reported `Rust tests` red with every test passing. The job
+      # began with 71 GiB free, the suite itself took it to 15, and the
+      # per-suite guard's default is 20. That default is sized for the shard:
+      # a whole-workspace build of ~1500 test binaries. These two steps run
+      # after that build, compile one integration target each and run 96 tests
+      # between them, so 20 GiB is the wrong question to ask them -- and the
+      # in-job floor guard cannot help, because it runs before the suite and
+      # the space is consumed after it.
+      #
+      # 8, not `none`: a focused suite does need room, and a volume genuinely
+      # out of space must still refuse here rather than fail opaquely further
+      # in. The repository already scales this guard to what a job does --
+      # `benchmarks.yml` sets 5, `gui-tests.yml` sets 1 -- and 8 is the same
+      # judgement for a one-crate suite behind a workspace build. The `df`
+      # line keeps the number that mattered in the log either way.
       - name: Run session inspection HTTP regressions
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        env:
+          AH_TEST_MIN_FREE_DISK_GB: '8'
         run: |
           export AH_HOME=$(mktemp -d)
           trap 'rm -rf "$AH_HOME"' EXIT
+          df -Pk "${CARGO_TARGET_DIR:-$PWD}" | awk 'NR == 2 { printf "free on the cargo target volume: %d GiB\n", $4 / 1048576 }'
           just test-rust-package-focused ah-rest-server --test complete_rest_m11_session_files
 
       # The ah-cli session-reporting, supervisor-endpoint, daemon, recorder
@@ -752,8 +780,13 @@ jobs:
       # sandboxed `sub_session_reporting` tests run in `sandbox-isolation`
       # below, where those capabilities are verified. `--no-tests=fail` in the
       # recipe: a renamed suite cannot turn this into a run of nothing.
+      # The step above explains the lowered floor; this step sits behind the
+      # same workspace build and never reached its own pre-flight in that run,
+      # because the step before it had already failed the job.
       - name: Run Linux ah-cli integration suites
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        env:
+          AH_TEST_MIN_FREE_DISK_GB: '8'
         run: |
           export AH_HOME=$(mktemp -d)
           trap 'rm -rf "$AH_HOME"' EXIT
