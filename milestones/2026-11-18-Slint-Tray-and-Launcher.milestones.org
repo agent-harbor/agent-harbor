@@ -130,60 +130,68 @@
    fixed. No new features.
 
 *** Deliverables
-    - [ ] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass.
-    - [ ] Remove the dead =TRAY_MENU_SHOW_ID= action: the menu has no Show Window item (the Tier 1 menu, Agent-Harbor-GUI.md), so no mapped action stays unreachable.
-    - [ ] Per-state colour and period assertions from the spec table; all eight audio overlay states pairwise distinct; the macOS light/dark colour selection and the dark-appearance repaint asserted through the model.
-    - [ ] The options shortcut (Cmd+, on macOS, Ctrl+, elsewhere), Esc ordering, launcher position surviving hide and show, and prompt text surviving a mode switch, all asserted under the Slint testing backend.
-    - [ ] =submit_task_to_daemon= tested through the real =ensure_daemon_running= with a stub =ah= that records its arguments, proving the hidden =daemon serve --daemon-child= spawn and the RPC call.
-    - [ ] Q18 (decided A): announced feedback request ids are remembered across a daemon or Tier 1 restart and only new ones are announced.
-    - [ ] A Linux test that a StatusNotifierItem appears with its menu under a session bus and Xvfb (the pattern BPP-M2b established).
+    - [x] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass. (Recorded in ~/ah/fixes/tray-audit/stl-m1-evidence.md (outside the repo, on m3): red on the baseline were the menu-ids test, the two Q18 tests; the rest passed; two launcher tests were red on their first draft because of defects in the tests and were rewritten.)
+    - [x] Remove the dead =TRAY_MENU_SHOW_ID= action: the menu has no Show Window item (the Tier 1 menu, Agent-Harbor-GUI.md), so no mapped action stays unreachable.
+    - [x] Per-state colour and period assertions from the spec table; all eight audio overlay states pairwise distinct; the macOS light/dark colour selection and the dark-appearance repaint asserted through the model.
+    - [ ] The options shortcut (Cmd+, on macOS, Ctrl+, elsewhere), Esc ordering, launcher position surviving hide and show, and prompt text surviving a mode switch, all asserted under the Slint testing backend. (Done under the testing backend: Ctrl+, opens the panel, Esc ordering, prompt and coding selections across a mode switch, and the launcher is placed only on its first show. Not shown: the macOS Command key reaching Slint as =control= (Slint's winit backend does that mapping) and the window manager keeping the moved position; the testing backend has neither. Both stay for STL-M17.)
+    - [x] =submit_task_to_daemon= tested through the real =ensure_daemon_running= with a stub =ah= that records its arguments, proving the hidden =daemon serve --daemon-child= spawn and the RPC call.
+    - [x] Q18 (decided A): announced feedback request ids are remembered across a daemon or Tier 1 restart and only new ones are announced.
+    - [ ] A Linux test that a StatusNotifierItem appears with its menu under a session bus and Xvfb (the pattern BPP-M2b established). (Written as =crates/ah-background/tests/linux_sni_tray.rs= and compile-checked on macOS; NOT RUN: a Linux host must run it.)
 
 *** Verification
     - test_name: test_tray_menu_ids_all_map_to_reachable_actions
-      description: Every id in the built tray menu model maps to an action and every mapped id appears in the menu; fails today on the dead Show Window id.
-      status: pending
+      description: Every id in the built tray menu model maps to an action and every id in the declared action list appears in the menu; fails today on the dead Show Window id. A dead mapping that is not in the list is caught only by the m12g id assertion (verifier finding).
+      status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline (show-window id mapped but not in the menu), green after the fix, red again with the fix reverted
 
     - test_name: test_tray_click_mapping_per_platform
       description: Left and right clicks map to the documented action on macOS, Windows and Linux, asserted per cfg.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when the left-click mapping is broken; only the macOS arm ran here
 
     - test_name: test_tray_state_colours_and_periods_match_spec_table
       description: Each of the eight activity states has the body colour, period and depth in Agent-Harbor-GUI.md.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when a colour is changed
 
     - test_name: test_tray_audio_overlay_states_are_pairwise_distinct
       description: All eight overlay states render non-empty and no two renderings are equal.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when one overlay is removed; 28 pairs compared
       vacuity_guard: Asserts all 28 pairs were compared and that each image has at least one non-transparent overlay pixel.
 
     - test_name: test_launcher_options_shortcut_opens_panel
       description: Ctrl+, opens the options panel in a testing-backend window, and the macOS key mapping is asserted.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when the modifier is changed; the macOS Command key mapping is not shown (see the deliverable)
 
     - test_name: test_escape_closes_autocomplete_then_picker_then_panel_then_launcher
       description: Four Esc presses close the four layers in the PRD's order.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline code; red when the panel's Esc handler or the autocomplete's is broken (mutation checks in the evidence file)
 
     - test_name: test_launcher_position_survives_hide_show
       description: After a move, hide and show, the window position is unchanged.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); asserts the launcher is placed on the first show only (the testing backend keeps no window position); red with the placement guard removed
 
     - test_name: test_launcher_prompt_survives_mode_switch
       description: Text typed in task mode is intact after switching to chat and back, with coding selections restored.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when the prompt is cleared on a switch
 
     - test_name: test_submit_task_to_daemon_spawns_hidden_serve_when_absent
       description: With no daemon, the real ensure path launches the stub with the hidden serve arguments and then calls the RPC.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline code; red with --daemon-child removed from the spawn argv
       allowed_mocks: The spawned ah is a stub script that records its argv; the socket and PID file are real.
 
     - test_name: test_tray_does_not_renotify_seen_requests_after_restart
       description: A request announced before a feed restart is not announced again.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline (a second Tier 1 announced f1 again), green after the fix, red again with the fix reverted
 
     - test_name: e2e_linux_status_notifier_item_appears_with_menu
       description: Under Xvfb and a session bus with a test StatusNotifierWatcher, the tray registers an item and its menu lists the expected entries.
-      status: pending
+      status: pending (written in crates/ah-background/tests/linux_sni_tray.rs, compile-checked on macOS only; NOT RUN, a Linux host must run it)
+
+    - test_name: test_tray_does_not_renotify_seen_requests_after_daemon_restart
+      description: A request announced before the daemon went away is not announced again when the daemon returns with it pending (the same record serves a Tier 1 restart).
+      status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline, green after the fix, red again with the fix reverted
+
+    - test_name: test_tray_macos_ink_follows_dark_appearance_and_repaints
+      description: On macOS the tray ink is black on a light menu bar and white on a dark one, and a dark-appearance update repaints the next frame; elsewhere the state colour is used whatever the appearance.
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); the non-macOS arm did not run here
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/tray.rs= =action_for_tray_input=, =TrayModel=, =build_tray_components=.
