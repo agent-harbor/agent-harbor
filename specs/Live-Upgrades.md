@@ -13,10 +13,14 @@ last_updated: 2026-11-03
 > [§ Decisions](#decisions). The milestones are in
 > `milestones/Live-Upgrades.milestones.org`.
 >
-> LU-AREQ12 to LU-AREQ15 and § Canary Rollout (added 2026-11-18) record the
-> operator's decision of that day, that new pins reach a canary first; their
-> parameters (rings, order, soak, gate, pin files) are ☐ Proposed
-> (agent-upgrades / pin-canary-spec, not the operator) and await approval.
+> LU-AREQ12 to LU-AREQ17 and § Canary Rollout (added 2026-11-18) record the
+> operator's decision of that day, that new pins reach a canary first, and
+> the operator's answers of the same day: the parameters this spec
+> recommended (rings, order, soak, gate, pin files) are decided, the
+> operator adopting the recommendation; the fleet-stable rule (LU-AREQ16) is
+> the operator's own; the user-fleet rings (LU-AREQ17) are decided in
+> principle, with their details ☐ Proposed (agent-upgrades /
+> pin-canary-spec, not the operator).
 >
 > | Component                                                                 | Status                                                                                                                                                                                       |
 > | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -27,7 +31,7 @@ last_updated: 2026-11-03
 > | Windows (runner, viewer host, agent upgrades)                             | ☐ LU-W1 to LU-W3                                                                                                                                                                             |
 > | Agent upgrade policies and safe-checkpoint restart                        | ☐ LU-M5, LU-M6                                                                                                                                                                               |
 > | `ah upgrade` (status, apply, per agent) and the fleet procedure           | ☐ LU-M7                                                                                                                                                                                      |
-> | Canary rollout of pins, hub/client compatibility (LU-AREQ12 to LU-AREQ15) | ☐ proposed 2026-11-18, awaiting the operator's approval; LU-M9 to LU-M14                                                                                                                     |
+> | Canary rollout of pins, hub/client compatibility (LU-AREQ12 to LU-AREQ17) | ☐ decided 2026-11-18, not implemented; LU-M9 to LU-M16                                                                                                                                       |
 
 ## Summary
 
@@ -185,11 +189,12 @@ pin's runners keep recording:
   the decoders of older layouts and the `ahead` tests. It is part of cutting
   every pin.
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator), 2026-11-18:
+Decided (operator, 2026-11-18, adopting the recommendation):
 with canary rings (LU-AREQ12) the span above becomes the hub/client window of
 [REST-Service/API.md HCC-AREQ1](REST-Service/API.md#hcc-areq1-a-supported-version-window-in-both-directions),
-because a canary ring may run up to two pins ahead of the stable ring
-(LU-AREQ13). Until the operator approves that, it stays one pin.
+because a canary ring runs pins the rest of the fleet has not reached yet
+(LU-AREQ13): every pin the fleet still runs, until the whole fleet has run a
+newer one stable for 3 days (LU-AREQ16).
 
 _Observed 2026-11-06 in pin 12's review:_ candidate 9825f3f6 inserted
 `patch_id_sha256` into `SessionGitCommitAttributedEvent`, so commit events
@@ -247,9 +252,9 @@ reaches the hub and the remaining hosts only after it has been promoted
 (LU-AREQ14), and the order in which the hub and the clients move follows the
 hub/client compatibility rules
 ([REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)).
-The rings, the order and the promotion criteria are in § Canary Rollout; every
-parameter there is ☐ Proposed (agent-upgrades / pin-canary-spec, not the
-operator) until the operator approves it.
+The rings, the order and the promotion criteria are in § Canary Rollout,
+recommended by agent-upgrades and adopted by the operator on 2026-11-18
+("Happy to take your recommendation on everything else").
 
 _Rationale:_ on 2026-11-18 pin 22 reached the hub and every host at once; its
 hub slowed pin 21's proxy usage posts to about 10 s each, and pin 21's recorder
@@ -275,8 +280,8 @@ a pin").
 The rollback rules follow from the same window: LU-AREQ7's compatibility "one
 fleet pin in both directions" becomes, for the daemon, its runners and the
 hub's database, the window of HCC-AREQ1, because during a canary rollout the
-canary ring can be up to two pins ahead of the stable ring. ☐ This widens
-LU-AREQ7 and needs the operator's approval.
+canary ring runs pins the stable ring has not reached. This widens LU-AREQ7
+(operator, 2026-11-18, adopting the recommendation).
 
 _Observed by:_ the matrix of HCC-AREQ5 for every pin; § Canary Rollout's
 stages never need two rings to move at once.
@@ -311,6 +316,55 @@ unit does today (dotfiles `docs/agent-harbor-deployment.md` § 7,
 
 _Observed by:_ the canary stage of the Fleet Test Plan rolls one canary host
 back and forward again; a hub rollback test on the fleet end-to-end harness.
+
+### LU-AREQ16: Support for an older pin ends only after the whole fleet has run a newer one stable for 3 days
+
+☐ Not met. Decided by the operator on 2026-11-18:
+
+> We can drop the support for internal pins as soon as the entire fleet is
+> upgraded and demonstrated to run stable for 3 days.
+
+A pin's clients and server stay inside the window of every later pin
+([REST-Service/API.md HCC-AREQ1](REST-Service/API.md#hcc-areq1-a-supported-version-window-in-both-directions))
+until every host of every ring (§ Canary Rollout), the hub among them, runs a
+newer pin, and the fleet has then run stable for 72 consecutive hours.
+"Stable" is the promotion gate of § Canary Rollout, with the same signals and
+thresholds, holding on every fleet host and the hub for the whole 72 hours;
+the evidence is a passing `ah fleet rollout check --stage fleet --hours 72`
+report in the rollout record. Only after that may a later pin raise its fleet
+floor past the older pin, and an older pin's host that reappears is then
+refused clearly (HCC-AREQ4), never served wrongly.
+_Rationale:_ the operator's rule; internal pins have no users outside the
+fleet, so their support can end as soon as no fleet host needs it.
+_Observed by:_ the actions repository's CI refusing a pin whose fleet floor
+is above a pin the record does not show as dropped (§ Pin files).
+
+### LU-AREQ17: A user's fleet with automatic updates can roll out in rings
+
+☐ Not met. Decided by the operator on 2026-11-18:
+
+> I guess we can indeed allow our users to apply similar canary updates when
+> they have configured their agent harbor fleets for automatic updates. Our
+> release publishing channels need to provide any necessary metadata that
+> might be relevant for this.
+
+A user who runs their own Agent Harbor fleet
+([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)) and has configured it to update
+automatically can assign its hosts to rings and have a new release reach them
+in the order, soaks and gate of § Canary Rollout, with the same
+`ah fleet rollout check`. Everything the rollout needs to know about a
+release (its API revision and window, its breaking changes, its urgency and
+soak hints) comes from the release channels' metadata
+([Packaging.md § Release Metadata](Packaging.md#release-metadata)), never
+from the user's own reading of the release notes. The details are in
+§ Canary Rollout, "User fleets", and are ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
+_Rationale:_ users in the wild meet the same hub/client skew as our fleet
+(HCC-AREQ6), and a user fleet that updates every host at once repeats
+2026-11-18.
+_Observed by:_ a self-hosted fleet on the fleet end-to-end harness, with two
+rings and automatic updates, taking a release from a recorded channel
+fixture through both rings, and stopping at the canary on a fixture release
+whose gate fails.
 
 ## Process Model Today (measured 2026-11-03)
 
@@ -2592,11 +2646,9 @@ runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
 **Rings (after LU-M13).** A pin reaches the hosts in the stages of
 § Canary Rollout, never every host in one pass (LU-AREQ12); each stage runs
-the procedure below on its own hosts. ☐ Proposed (agent-upgrades /
-pin-canary-spec, not the operator).
+the procedure below on its own hosts. Decided (operator, 2026-11-18, adopting the recommendation).
 
-**Cutting a pin, compatibility.** ☐ Proposed (agent-upgrades / pin-canary-spec,
-not the operator): `just test-pin-compatibility` also runs the hub/client skew
+**Cutting a pin, compatibility.** Decided (operator, 2026-11-18, adopting the recommendation): `just test-pin-compatibility` also runs the hub/client skew
 matrix (`just test-hub-client-skew`,
 [REST-Service/API.md HCC-AREQ5](REST-Service/API.md#hcc-areq5-every-pin-and-every-release-is-tested-against-the-windows-edges)),
 and a candidate whose server or clients fail it is not cut.
@@ -2635,10 +2687,22 @@ new Agent Harbor session id.
 
 ## Canary Rollout
 
-Serves: LU-AREQ12 to LU-AREQ15, LU-AREQ6. Everything in this section is
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator) until the
-operator approves it; the questions it leaves to the operator are in the
-review notes of the branch that added it.
+Serves: LU-AREQ12 to LU-AREQ17, LU-AREQ6. Recommended by agent-upgrades
+(pin-canary-spec) and decided by the operator on 2026-11-18, who adopted the
+recommendation and added the fleet-stable rule (LU-AREQ16) and user fleets
+(LU-AREQ17):
+
+> I think we need to go for at least 3 months of supporting users in the
+> wild. We can drop the support for internal pins as soon as the entire fleet
+> is upgraded and demonstrated to run stable for 3 days. […] What is ah fleet
+> rollout check? I guess we can indeed allow our users to apply similar
+> canary updates when they have configured their agent harbor fleets for
+> automatic updates. Our release publishing channels need to provide any
+> necessary metadata that might be relevant for this. Happy to take your
+> recommendation on everything else.
+
+What is still ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator) is
+marked where it appears: the details of user fleets, below.
 
 ### Rings
 
@@ -2703,10 +2767,28 @@ A stage passes when, over its whole soak, on the ring's hosts and on the hub:
 | Executors        | every executor in the ring reconnected within 2 minutes of its switch and did not reconnect more than 3 times an hour afterwards; the hub's count is unchanged    | the hub's executor presence (Fleet-Observability.md FOBS-AREQ11) |
 | Use              | each canary host ran at least one real session for 2 hours of the soak, with a daemon hand-over and a recorder reconnect                                          | the session list                                                 |
 
-`ah fleet rollout check --stage <ring> --pin <rev>` evaluates them for the
-soak that just ended and prints a report (`--json` for the record): each
-signal, its value, its threshold and pass or fail. It reads what the hub and
-the hosts already publish; it changes nothing.
+### `ah fleet rollout check`
+
+The operator asked what it is. It is a new, read-only `ah` command (LU-M14)
+that answers one question: "may this pin move to the next ring?" It reads
+what the hub and the hosts already publish (alerts, metrics, the hub's client
+table, the session list), evaluates the promotion gate above for one ring and
+one pin over the soak that just ended, and prints each signal with its
+value, its threshold and pass or fail; it changes nothing on any host. Its
+`--json` report is what a promotion attaches, and the pin files' CI refuses a
+promotion without a passing one, so no pin moves on a person's or an agent's
+impression of the logs.
+
+```sh
+ah fleet rollout check --stage canary --pin <rev>    # after the canary soak
+ah fleet rollout check --stage hub --pin <rev>       # after the hub soak
+ah fleet rollout check --stage fleet --hours 72      # LU-AREQ16: whole fleet stable for 3 days
+```
+
+`--stage fleet` evaluates the same signals on every host of every ring for
+the given hours, and is the evidence LU-AREQ16 asks for before support for
+older pins is dropped. A user fleet (below) runs the same command against its
+own hub.
 
 **Promotion is manual and gated.** The manager (agent-upgrades) or the
 operator promotes, and only with a passing report; a promotion request
@@ -2740,7 +2822,10 @@ pins/agent-harbor.json          tool "agent-harbor"          ring stable (the ag
   ring files of one tool are ordered (each later ring's `rev` is an ancestor
   of, or equal to, the earlier ring's, through the GitHub compare API), and
   the rings span at most the window (the `apiRevision` of each ring's tree,
-  read from the tree). Between rollouts all three files are equal.
+  read from the tree). A third check refuses a pin whose fleet floor
+  (`minPinRevision`) is above a pin the fleet still runs or has not run a
+  newer pin over for a passing `--stage fleet --hours 72` report
+  (LU-AREQ16). Between rollouts all three files are equal.
 - **Readers.** A reader that knows nothing of rings reads `agent-harbor.json`
   and gets the stable pin, as agreed. infra's `lib/agent-harbor-pin.nix`
   takes `{ system, ring }` and reads `agent-harbor-<ring>.json`, or
@@ -2774,7 +2859,48 @@ reads).
 
 Each rollout keeps one record, in the pin's pull requests: the candidate, its
 HCC-AREQ5 report, each stage's start, soak end, gate report and promotion,
-and any rollback with its cause.
+any rollback with its cause, and the fleet-stable report of LU-AREQ16 once
+the whole fleet has run the pin for 3 days.
+
+### User fleets
+
+Serves LU-AREQ17. ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
+
+A user's fleet is a self-hosted hub with its executors and clients
+([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)); "automatic updates" is the
+hub's update policy, `[fleet.updates] mode = "automatic"` (the other modes are
+`notify`, which only reports a new release, and `off`). With automatic
+updates on:
+
+- **Rings.** The fleet's administrator names a ring per host in the hub's
+  fleet configuration (`[fleet.updates.rings] canary = ["host-a"]`); hosts
+  not named are `stable`, and the hub itself is the `hub` ring, as in our
+  fleet. A fleet with no canary host named updates in two stages: hub, then
+  the rest.
+- **What starts a rollout.** The hub reads the release metadata of the channel
+  its hosts install from (Packaging.md § Release Metadata). A release enters
+  the canary ring when it is published and its metadata says the fleet's
+  current release is inside its window; a release whose window would refuse
+  a host the fleet still runs is not taken automatically, and the hub says
+  why (HCC-AREQ6).
+- **Soaks and urgency.** The soaks are the ones above unless the release
+  metadata carries other hints (a security release's shorter soak); the
+  administrator may lengthen them, not shorten them below the metadata's.
+- **Promotion is automatic** for a user fleet, since automatic updates are what
+  the user asked for: the hub promotes a ring when `ah fleet rollout check`
+  passes for its soak. **A failing check stops the rollout** at that ring,
+  leaves the earlier rings on the release, and notifies the administrator
+  (the hub's notification channels); rollback is the administrator's command,
+  `ah fleet rollout rollback --stage <ring>`.
+- **Each host updates itself** through the channel it was installed from (the
+  package manager or the app's updater), at the time its ring is promoted; the
+  hub hands it the version to take, so a host never takes a release its ring
+  has not reached.
+
+The signals a user fleet lacks (it may run none of Fleet-Observability's
+alerts) count as passing only when the administrator has said so in the
+configuration; by default a missing signal fails the check, and the report
+says which one is missing.
 
 ## Defects Found (2026-11-03)
 
