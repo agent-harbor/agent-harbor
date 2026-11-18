@@ -1,10 +1,10 @@
-<!-- cspell:ignore Bitwarden -->
+<!-- cspell:ignore Bitwarden tmpfs mlock ramdisk -->
 
 # Passkey Credential Importer
 
-> **Status:** ☐ Proposed. Nothing here is implemented. The operator decided
-> open questions 1-4 on 2026-11-17 (§ Decisions); questions 5-8 remain open
-> (§ Open Questions). This spec feeds the pool of
+> **Status:** ✓ Approved 2026-11-18 by Zahary Karadjov, on the decisions below
+> (§ Decisions 1-8). Nothing here is implemented yet; the operator wants a final
+> read of the text before implementation starts. This spec feeds the pool of
 > [VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible),
 > whose decisions Q120-Q126 are approved (2026-11-16).
 
@@ -24,8 +24,8 @@ Three rules govern the whole design:
    agent or model context. It moves only machine to machine: source, then vault,
    then authenticator.
 2. **Default off.** The product ships with the importer and the unattended
-   sign-in disabled. An operator enables them per deployment in their personal
-   configuration.
+   sign-in disabled. An operator enables them per deployment, and per provider,
+   in their personal configuration.
 3. **The vault is the one place.** A vaulted passkey follows the vault sync and
    held-entry rules of
    [Vault-Account-Registry.md](Vault-Account-Registry.md) and
@@ -52,8 +52,7 @@ Bitwarden is the workable source for the operator's accounts. The `bw` CLI
 returns a login item's passkeys in a `login.fido2Credentials` array whose
 `keyValue` holds the private key. Community reports indicate that a JSON vault
 export carries the same array, but one report says an export came back with the
-array empty, so the importer must verify the field on each run instead of
-trusting the export format.
+array empty. The importer therefore never uses the bulk export (§ Decisions 6).
 
 ## Source
 
@@ -62,8 +61,9 @@ adapter behind one interface (`PasskeySource`), so the vault and the
 authenticator do not depend on the source.
 
 - **Bitwarden adapter.** Reads the login items that have a non-empty
-  `fido2Credentials` array. It uses the `bw` CLI, or the Bitwarden SDK if the
-  project adopts it. The unlock step is decided (§ Decisions 1).
+  `fido2Credentials` array, one item at a time through the `bw` CLI item query.
+  It never uses `bw export` (§ Decisions 6). The unlock is interactive per run
+  (§ Decisions 1).
 - **Browser-native adapter (software-backed only).** Reads a browser's own
   passkey store only where the browser exposes it for export. It is off by
   default and needs its own decision, because no browser offers a stable export
@@ -71,12 +71,31 @@ authenticator do not depend on the source.
 - **Import file adapter.** Reads a file the operator produced, for a source the
   adapters do not cover. The file is treated as secret material: the importer
   reads it once, seals it, and deletes the plaintext copy at the end of the run
-  (a secure delete is best effort; the spec says so, and the file's location is
-  the operator's responsibility).
+  (§ Decisions 7 on staging and deletion).
 
 Each adapter yields a `PasskeyRecord` with: the relying-party id (`rpId`), the
 credential id, the user handle and user name (for display only), the signing
 algorithm and curve, the private key (secret), and the signature counter.
+
+### Staging of key material (§ Decisions 7)
+
+Key material is staged in a RAM-backed directory while the importer runs:
+
+- **Preferred: tmpfs.** On Linux the importer stages in `/dev/shm` or another
+  mounted tmpfs, so the plaintext never reaches a disk or a backup.
+- **macOS.** There is no native tmpfs. The importer uses a RAM disk the operator
+  creates, or the fallback below.
+- **Fallback: best-effort delete and a loud warning.** When no RAM-backed
+  directory is available, the importer stages on disk, deletes the file at the
+  end of the run, and prints a warning that the deletion is best effort.
+
+Caveats the implementation must state to the operator:
+
+- tmpfs pages can be written to swap. Swap must be off or encrypted, or the
+  staging buffer must be locked in memory (`mlock`). The importer checks what it
+  can and warns when it cannot confirm either.
+- A RAM disk or tmpfs does not stop a copy made by a backup agent that runs
+  while the import is in progress.
 
 ## Sink: the vault, as a hard-factor credential
 
@@ -101,10 +120,9 @@ TOTP seed and the AH-managed soft passkey of
   every enrolled device with `secret: not here` until an authorized device
   obtains it from the vault for a sign-in. A passkey import never creates a
   second vault copy.
-- **Removal.** `remove` of an imported passkey deletes the sealed object and
-  writes a deletion tombstone that the other devices apply. It does not remove
-  the passkey from the provider; that is a separate step the operator takes in
-  the provider's security settings.
+- **Removal.** `remove` deletes the vault copy only (§ Decisions 8). It does not
+  remove the passkey from the provider; the operator does that in the provider's
+  security settings.
 
 ## Use: unattended sign-in through a vault-backed virtual authenticator
 
@@ -131,6 +149,11 @@ vault, the way a hardware token would.
 - **Scope.** Used only to renew or mint a session of the account the passkey
   belongs to, and only when the account's policy allows an unattended sign-in
   (the autonomy setting of the existing hard-credential design).
+- **Self-test.** Before an enabled provider's first unattended use, and on each
+  run of `ah credentials passkey self-test`, AH runs a short first-run check of
+  its own automated WebAuthn flow against the provider's sign-in page. The check
+  validates AH's code path only. It does not prove that the provider accepts
+  passkey sign-in (§ Decisions 5).
 
 ## Hard constraint: no key material in any LLM context
 
@@ -151,13 +174,18 @@ prompt, not a tool result, not a transcript, not a log line an agent reads.
   stdout, stderr, the JSON output and the logs contain no byte of the test
   passkey's private key. A mutation that prints the key must fail that test.
 
-## Policy: default off, enabled per deployment
+## Policy: default off, enabled per deployment and per provider
 
-- **Configuration key.** `credentials.passkey-import` in the user configuration,
-  with `enabled = false` by default. A separate key,
-  `credentials.passkey-unattended`, enables the virtual authenticator, also off
-  by default. The two are independent: an operator may import passkeys and keep
-  every sign-in human.
+- **Import key.** `credentials.passkey-import` in the user configuration, with
+  `enabled = false` by default.
+- **Unattended key, per provider.** `credentials.passkey-unattended.<provider>`
+  enables the virtual authenticator for one provider, also off by default. It is
+  set per provider, never as one universal switch. The two keys are independent:
+  an operator may import passkeys and keep every sign-in human.
+- **Provider support.** A provider's key applies only where the provider supports
+  passkey sign-in. The operator has confirmed `chatgpt` (§ Decisions 5). Other
+  providers, such as `claude`, are not assumed to support it, so their keys stay
+  off until the operator enables them after a self-test.
 - **Enabling.** Only the operator's personal configuration enables either key.
   The product's shipped defaults do not. The configuration layers of
   [Configuration.md](Configuration.md) decide where a deployment sets them, and a
@@ -165,54 +193,75 @@ prompt, not a tool result, not a transcript, not a log line an agent reads.
 - **Per account.** Each imported passkey carries a per-account allow flag, set at
   import time, so that enabling the importer does not enable every account.
 
-## Decisions (operator, 2026-11-17)
+## Provider linkage: the Codex session comes from ChatGPT/OpenAI
 
-1. **Bitwarden unlock: interactive, per run.** The operator unlocks the Bitwarden
-   vault at each import run. The session key lives in memory for that run only.
-   AH stores no Bitwarden secret: no API key in the keyring, no stored session.
-   The Bitwarden SDK path is not used in the first version.
-2. **Cadence: one-time import, manually re-runnable.** Each passkey is imported
-   once. The operator may re-run the importer by hand to resync, and each run is
-   a deliberate act. There is no scheduled or periodic re-import.
-3. **Authenticator: no passkey-specific device restriction.** A passkey is a
-   syncable hard factor. Any authorized device that has unlocked the vault
-   obtains it temporarily for one sign-in and keeps no copy. Only the minted
-   provider session is single-holder (§ Sink). The operator noted that
-   restricting which device may use a vault credential is a general vault
-   capability, not a passkey special case. It is recorded as a separate
-   candidate feature in the specs repository's issues, and this spec does not
-   depend on it.
-4. **Non-importable platform passkeys: explain and propose a menu.** For an
-   account whose passkey cannot be imported (§ Caveat), AH explains the
-   limitation and proposes the enrollments the provider supports. The menu is
-   per provider and per support, and the operator picks from it. The options are:
-   a soft passkey (an AH-managed credential, enrolled through its own flow),
-   TOTP, and email forwarding. There is no single hardcoded fallback.
+Verified 2026-11-18 against the Codex source clone at `third-party/codex`
+(commit `79a19cbb30`):
 
-## Open Questions
+- **Issuer.** Codex signs in at `https://auth.openai.com`
+  (`codex-rs/login/src/server.rs:77`, `DEFAULT_ISSUER`). It exchanges the code at
+  `…/oauth/token` (`server.rs:708`).
+- **Account id.** The ChatGPT account id comes from the `id_token` claim
+  `https://api.openai.com/auth` (`codex-rs/login/src/token_data.rs:92,124`). The
+  same id is sent as the `ChatGPT-Account-ID` header on model calls
+  (`codex-rs/model-provider/src/auth.rs:106`).
+- **Stored session.** `auth.json` holds `tokens` with the `id_token`,
+  `access_token`, `refresh_token` and account id
+  (`codex-rs/login/src/auth/storage.rs:49-57`). This is the rotation family a
+  passkey sign-in mints.
+- **Passkey.** The Codex source has no WebAuthn or passkey code. Passkey sign-in
+  reaches Codex only through the OpenAI sign-in page that Codex's browser flow
+  opens. That page is the one the operator confirmed accepts a passkey
+  (§ Decisions 5). The source check does not verify the page's behaviour.
 
-These remain undecided. Each states the options and the recommendation.
+This linkage is why `chatgpt` is the first enabled provider: a passkey sign-in
+on the ChatGPT account mints the Codex session that the VAR-AREQ3 pool counts.
 
-5. **Whether providers accept a passkey sign-in for a session.** The existing
-   hard-credential design withholds `passkey` from the Codex/ChatGPT
-   `keepSignedIn` methods until a live check confirms it. This importer does not
-   change that: the feature stays off for a provider until the live check passes.
-   The operator must decide whether to run that check.
-6. **Bitwarden export reliability.** A community report says a JSON export came
-   back with an empty `fido2Credentials` array for an item that has a passkey.
-   Options: (a) read the field through the `bw` CLI item query, not the export;
-   (b) verify the field on each run and refuse an empty result loudly. _Recommendation:_
-   (a) plus (b). The operator should check a real item before the first import.
-7. **Secure delete of an import file.** An import file holds secret material. The
-   spec says the importer deletes it best-effort, but a copy can remain on disk or
-   in a backup. Options: (a) require the operator to delete the file, and the
-   importer only warns; (b) the importer refuses a file outside a directory the
-   operator names. _Recommendation:_ (a) plus a warning, because the importer
-   cannot promise a secure delete on every filesystem.
-8. **Passkey removal at the provider.** `remove` deletes the vault copy but not the
-   passkey at the provider. Options: (a) leave the provider step to the operator
-   (as proposed); (b) an AH command that opens the provider's settings (a
-   human-in-the-loop step, not unattended). _Recommendation:_ (a).
+## Decisions (operator)
+
+1. **Bitwarden unlock: interactive, per run (2026-11-17).** The operator unlocks
+   the Bitwarden vault at each import run. The session key lives in memory for
+   that run only. AH stores no Bitwarden secret: no API key in the keyring, no
+   stored session. The Bitwarden SDK path is not used in the first version.
+2. **Cadence: one-time import, manually re-runnable (2026-11-17).** Each passkey
+   is imported once. The operator may re-run the importer by hand to resync, and
+   each run is a deliberate act. There is no scheduled or periodic re-import.
+3. **Authenticator: no passkey-specific device restriction (2026-11-17).** A
+   passkey is a syncable hard factor. Any authorized device that has unlocked the
+   vault obtains it temporarily for one sign-in and keeps no copy. Only the minted
+   provider session is single-holder (§ Sink). The operator noted that restricting
+   which device may use a vault credential is a general vault capability, not a
+   passkey special case. It is recorded as a separate candidate feature in
+   `issues/2026-11-17-a-vault-credential-has-no-per-device-access-policy.org`, and
+   this spec does not depend on it.
+4. **Non-importable platform passkeys: explain and propose a menu (2026-11-17).**
+   For an account whose passkey cannot be imported (§ Caveat), AH explains the
+   limitation and proposes the enrollments the provider supports. The menu is per
+   provider and per support, and the operator picks from it. The options are: a
+   soft passkey (an AH-managed credential, enrolled through its own flow), TOTP,
+   and email forwarding. There is no single hardcoded fallback.
+5. **Provider passkey sign-in is per provider (2026-11-18).** Passkey sign-in is
+   enabled per provider, keeping the existing per-provider `keepSignedIn` shape. It
+   is not a universal switch, and the earlier wording that dropped the
+   provider-capability gate is superseded. `chatgpt` (OpenAI) is confirmed by the
+   operator and enabled. It is the account the Codex session mints from, so it
+   covers the VAR-AREQ3 pool path (§ Provider linkage). Other providers, such as
+   Anthropic/Claude, are not assumed to support passkey login. For them the importer
+   and the virtual authenticator apply only where the provider supports it, and
+   their per-provider config stays off by default. AH keeps a lightweight first-run
+   self-test of its own automated WebAuthn flow for each enabled provider. It
+   validates AH's code path, not the provider's support.
+6. **Bitwarden read path (2026-11-18).** The importer reads `fido2Credentials`
+   through the `bw` CLI item query, never the bulk export. On every run it refuses
+   loudly if the field is empty for an item the operator selected, rather than
+   reporting no passkeys. The operator checks one real item before the first
+   import.
+7. **Import key staging (2026-11-18).** Key material is staged in tmpfs (`/dev/shm`
+   or a mounted RAM disk) when one is available, so it never reaches a disk or a
+   backup. When none is available, the importer falls back to a best-effort delete
+   and prints a loud warning. The caveats are in § Source.
+8. **Passkey removal (2026-11-18).** `remove` deletes the vault copy only. The
+   operator removes the passkey at the provider.
 
 ## Relation to the pool
 
