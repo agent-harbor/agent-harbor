@@ -13,15 +13,21 @@ last_updated: 2026-11-03
 > [§ Decisions](#decisions). The milestones are in
 > `milestones/Live-Upgrades.milestones.org`.
 >
-> | Component                                                       | Status                                                                                                                                                                                       |
-> | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-> | Daemon hot hand-over (`ah server activate-installed-version`)   | ✓ signal-based hand-over ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)); ⚠ the next launch replaced the successor until LU-M1 (§ Defects) |
-> | Sessions surviving a daemon restart                             | ⚠ the agents survive and reconnect, but a non-hand-over restart marks them `stopped` (§ Defects)                                                                                            |
-> | Viewer restart without ending the session                       | ⚠ only for `ah <agent> --detach` + `ah session attach`; the default `ah <agent>` launch hosts the agent PTY in the viewer process                                                           |
-> | Viewer upgrade in the same pane with an "upgrading" placeholder | ☐ LU-M4                                                                                                                                                                                      |
-> | Windows (runner, viewer host, agent upgrades)                   | ☐ LU-W1 to LU-W3                                                                                                                                                                             |
-> | Agent upgrade policies and safe-checkpoint restart              | ☐ LU-M5, LU-M6                                                                                                                                                                               |
-> | `ah upgrade` (status, apply, per agent) and the fleet procedure | ☐ LU-M7                                                                                                                                                                                      |
+> LU-AREQ12 to LU-AREQ15 and § Canary Rollout (added 2026-11-18) record the
+> operator's decision of that day, that new pins reach a canary first; their
+> parameters (rings, order, soak, gate, pin files) are ☐ Proposed
+> (agent-upgrades / pin-canary-spec, not the operator) and await approval.
+>
+> | Component                                                                 | Status                                                                                                                                                                                       |
+> | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | Daemon hot hand-over (`ah server activate-installed-version`)             | ✓ signal-based hand-over ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)); ⚠ the next launch replaced the successor until LU-M1 (§ Defects) |
+> | Sessions surviving a daemon restart                                       | ⚠ the agents survive and reconnect, but a non-hand-over restart marks them `stopped` (§ Defects)                                                                                            |
+> | Viewer restart without ending the session                                 | ⚠ only for `ah <agent> --detach` + `ah session attach`; the default `ah <agent>` launch hosts the agent PTY in the viewer process                                                           |
+> | Viewer upgrade in the same pane with an "upgrading" placeholder           | ☐ LU-M4                                                                                                                                                                                      |
+> | Windows (runner, viewer host, agent upgrades)                             | ☐ LU-W1 to LU-W3                                                                                                                                                                             |
+> | Agent upgrade policies and safe-checkpoint restart                        | ☐ LU-M5, LU-M6                                                                                                                                                                               |
+> | `ah upgrade` (status, apply, per agent) and the fleet procedure           | ☐ LU-M7                                                                                                                                                                                      |
+> | Canary rollout of pins, hub/client compatibility (LU-AREQ12 to LU-AREQ15) | ☐ proposed 2026-11-18, awaiting the operator's approval; LU-M9 to LU-M14                                                                                                                     |
 
 ## Summary
 
@@ -179,6 +185,12 @@ pin's runners keep recording:
   the decoders of older layouts and the `ahead` tests. It is part of cutting
   every pin.
 
+☐ Proposed (agent-upgrades / pin-canary-spec, not the operator), 2026-11-18:
+with canary rings (LU-AREQ12) the span above becomes the hub/client window of
+[REST-Service/API.md HCC-AREQ1](REST-Service/API.md#hcc-areq1-a-supported-version-window-in-both-directions),
+because a canary ring may run up to two pins ahead of the stable ring
+(LU-AREQ13). Until the operator approves that, it stays one pin.
+
 _Observed 2026-11-06 in pin 12's review:_ candidate 9825f3f6 inserted
 `patch_id_sha256` into `SessionGitCommitAttributedEvent`, so commit events
 were lost between that build and pin 11 in both directions. It also added
@@ -221,6 +233,84 @@ logged as an event.
 _Rationale:_ operator direction, 2026-11-03.
 _Observed by:_ every agent spec has one Live-upgrade declaration; the
 discrepancy test (§ Tests).
+
+### LU-AREQ12: A new pin reaches a canary ring first, never every host at once
+
+☐ Not met. Decided by the operator on 2026-11-18:
+
+> Another things it may be wise to adopt is a process with canary deployments
+> where new pins don't reach all hosts right away. Admittedly, this may be a
+> bit tricky with hub updates that also require client updates and vice versa
+
+A new Agent Harbor pin is deployed to a small canary ring of hosts first. It
+reaches the hub and the remaining hosts only after it has been promoted
+(LU-AREQ14), and the order in which the hub and the clients move follows the
+hub/client compatibility rules
+([REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility)).
+The rings, the order and the promotion criteria are in § Canary Rollout; every
+parameter there is ☐ Proposed (agent-upgrades / pin-canary-spec, not the
+operator) until the operator approves it.
+
+_Rationale:_ on 2026-11-18 pin 22 reached the hub and every host at once; its
+hub slowed pin 21's proxy usage posts to about 10 s each, and pin 21's recorder
+wrappers on m4 spun reconnecting to the hub's event stream on 6 to 7 cores.
+Nothing limited how many hosts saw it before anyone did.
+_Observed by:_ the rollout record of every pin shows the canary stage, its
+soak and its gate report before any other host received the pin.
+
+### LU-AREQ13: The hub and its clients move in an order the compatibility window allows
+
+☐ Not met. Decided: the operator's "tricky with hub updates that also require
+client updates and vice versa", answered by the compatibility decision of the
+same message.
+
+No pin requires its hub and its clients to move together. Every pin's hub
+serves the previous stable pin's clients, and every pin's clients work
+against the previous stable pin's hub (HCC-AREQ1, checked by HCC-AREQ5 before
+the pin is cut). A change that cannot meet that is split into an additive pin
+that ships first and a later pin that relies on it, in the way a bridge pin
+precedes a migration the previous pin cannot open (§ Fleet Procedure, "Cutting
+a pin").
+
+The rollback rules follow from the same window: LU-AREQ7's compatibility "one
+fleet pin in both directions" becomes, for the daemon, its runners and the
+hub's database, the window of HCC-AREQ1, because during a canary rollout the
+canary ring can be up to two pins ahead of the stable ring. ☐ This widens
+LU-AREQ7 and needs the operator's approval.
+
+_Observed by:_ the matrix of HCC-AREQ5 for every pin; § Canary Rollout's
+stages never need two rings to move at once.
+
+### LU-AREQ14: A pin is promoted only on health signals and a soak time
+
+☐ Not met. Decided: canary deployments (LU-AREQ12), and "ah in general should
+note have high CPU usage" (the alerts are Fleet-Observability's, owned by
+observability-mgr).
+
+A pin moves from one ring to the next only when the hosts already on it have
+run it for the soak time with every gate signal healthy (§ Canary Rollout,
+"Promotion gate"). The gate is evaluated by a tool, not by reading logs, and
+its report is attached to the promotion.
+
+_Observed by:_ a promotion without a passing report is refused (§ Canary
+Rollout, "Pin files").
+
+### LU-AREQ15: Any stage of a rollout is undone by one step
+
+☐ Not met. Decided: implied by canary deployments, whose point is that a bad
+pin stops at the canary.
+
+Rolling a ring back to the pin it ran before is one change (the ring's pin
+file, § Canary Rollout), deployed by the same path as a promotion, and loses
+no session (LU-AREQ7 in the window of LU-AREQ13). That includes the hub: a
+hub of the previous pin opens the database the new hub migrated, as the
+daemon does (`ahead`, [Local-State-Classes.md § Classes](Local-State-Classes.md#classes)),
+instead of refusing a database newer than its newest migration as infra's hub
+unit does today (dotfiles `docs/agent-harbor-deployment.md` § 7,
+`hubSchemaHead`).
+
+_Observed by:_ the canary stage of the Fleet Test Plan rolls one canary host
+back and forward again; a hub rollback test on the fleet end-to-end harness.
 
 ## Process Model Today (measured 2026-11-03)
 
@@ -2500,6 +2590,17 @@ over pin 11 (efe2c0ec9c0), which predates `ahead`. Its bridge, pin 11b, is
 6222559f486 on branch `pin11b-bridge`: efe2c0ec9c0 plus only the `ahead`
 runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
+**Rings (after LU-M13).** A pin reaches the hosts in the stages of
+§ Canary Rollout, never every host in one pass (LU-AREQ12); each stage runs
+the procedure below on its own hosts. ☐ Proposed (agent-upgrades /
+pin-canary-spec, not the operator).
+
+**Cutting a pin, compatibility.** ☐ Proposed (agent-upgrades / pin-canary-spec,
+not the operator): `just test-pin-compatibility` also runs the hub/client skew
+matrix (`just test-hub-client-skew`,
+[REST-Service/API.md HCC-AREQ5](REST-Service/API.md#hcc-areq5-every-pin-and-every-release-is-tested-against-the-windows-edges)),
+and a candidate whose server or clients fail it is not cut.
+
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
 (the agent-harbor Home Manager module's activation, which the dotfiles must
@@ -2531,6 +2632,149 @@ resume id it prints (`claude --resume <id>`), and in the same pane run
 `ai --ah-lite claude --resume <id>` (or the agent's `resume` from § Per-agent
 declarations). This is the manual form of § Stop and resume, and it starts a
 new Agent Harbor session id.
+
+## Canary Rollout
+
+Serves: LU-AREQ12 to LU-AREQ15, LU-AREQ6. Everything in this section is
+☐ Proposed (agent-upgrades / pin-canary-spec, not the operator) until the
+operator approves it; the questions it leaves to the operator are in the
+review notes of the branch that added it.
+
+### Rings
+
+A ring is a set of hosts that run the same Agent Harbor pin. There are three,
+in rollout order:
+
+| Ring     | Hosts                                                                                                                                                    | Why these                                                                                                                                                                                                                                                                        |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `canary` | nixos-ci-bare-001 (NixOS executor) and m4 (Mac)                                                                                                          | One host per client platform, each with real agent sessions every day. nixos-ci-bare-001 is already the operator's canary for the user-daemon hand-over (2026-11-14), and m4 the darwin module's (dotfiles guide, design step 6). Neither hosts the hub or the remote LLM proxy. |
+| `hub`    | macbook-2012: the fleet hub, the remote LLM proxy and that host's own CLI and daemon; any other host that runs a fleet hub for the fleet joins this ring | The hub is a ring of its own because every client talks to it: moving it is the stage where the new server meets the old clients.                                                                                                                                                |
+| `stable` | every other host: the other NixOS hosts, the other Macs, the self-managed hosts (home-pc, m1-mini) and eli-pc (Windows)                                  | The rest of the fleet.                                                                                                                                                                                                                                                           |
+
+The hosted control plane is not a fleet host: its releases have their own
+staged rollout in infra and are outside this section.
+
+A host's ring is configuration of the host, in infra for the hosts infra
+manages and in the dotfiles for the self-managed ones and eli-pc; a host with
+no ring is `stable`. The ring of a host never lives in the public actions
+repository, so the host list is not published.
+
+### Order of the stages
+
+Each stage moves one ring to the candidate pin C, from the stable pin S:
+
+1. **`canary`.** The canary clients run C against the hub of S: the
+   new-client, old-server direction, which is also the direction of a user in
+   the wild who upgrades their client first. Soak: 24 hours.
+2. **`hub`.** The hub runs C against the stable clients of S: the
+   new-server, old-client direction, the configuration of 2026-11-18, now
+   reached only after HCC-AREQ5 has tested it and the canary has soaked.
+   Soak: 6 hours.
+3. **`stable`.** The remaining hosts move to C. The rollout ends when every
+   host reports C and the Fleet Test Plan's stage 3 holds.
+
+The order is the same for every pin. A pin whose delta touches only the hub
+(no crate any client links, checked from the dependency graph of the diff)
+may skip the canary soak, not the canary stage; a pin that touches only
+clients still passes through the hub stage, which then changes nothing on the
+hub's side but its host's own clients. No stage moves two rings at once, and
+at any time the rings span at most the window of HCC-AREQ1 (LU-AREQ13).
+
+A new candidate may enter `canary` while the previous one is still in a later
+stage, as long as the window holds; the earlier candidate's later stages then
+take the newer one directly once it has passed the canary stage, which skips
+the earlier pin on the hub and stable rings.
+
+**An urgent pin** (a fix for a live incident, or a security fix) goes through
+the same stages with the soaks shortened to 1 hour, on the operator's word,
+recorded in the rollout record.
+
+### Promotion gate
+
+A stage passes when, over its whole soak, on the ring's hosts and on the hub:
+
+| Signal           | Healthy when                                                                                                                                                      | Source                                                           |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Alerts           | none of Fleet-Observability's alerts fired for the ring's hosts or the hub (the alerts observability-mgr is adding, the CPU alert among them)                     | Fleet-Observability.md, as observability-mgr specifies it        |
+| CPU              | no Agent Harbor process (hub, daemon, recorder, follower, viewer, LLM proxy) used more than half of one core averaged over 5 minutes, unless the alerts define it | the alerts, or `ah daemon status` and the process table          |
+| Hub errors       | the hub's `5xx` and timeout ratio, and the p95 latency of each route, no worse than in the 24 hours before the stage, beyond noise (2× ratio, 1.5× latency)       | the hub's metrics (Fleet-Observability.md § 5)                   |
+| Compatibility    | no client listed `incompatible`; every ring host's daemon, recorders and proxy report C to the hub                                                                | the hub's client table (HCC-AREQ2)                               |
+| Session survival | every session running on a ring host before its switch is running after it or ended by its own agent; none `stopped`, `failed` or `interrupted` by the rollout    | `ah upgrade status` before and after, Fleet Test Plan stage 3    |
+| Executors        | every executor in the ring reconnected within 2 minutes of its switch and did not reconnect more than 3 times an hour afterwards; the hub's count is unchanged    | the hub's executor presence (Fleet-Observability.md FOBS-AREQ11) |
+| Use              | each canary host ran at least one real session for 2 hours of the soak, with a daemon hand-over and a recorder reconnect                                          | the session list                                                 |
+
+`ah fleet rollout check --stage <ring> --pin <rev>` evaluates them for the
+soak that just ended and prints a report (`--json` for the record): each
+signal, its value, its threshold and pass or fail. It reads what the hub and
+the hosts already publish; it changes nothing.
+
+**Promotion is manual and gated.** The manager (agent-upgrades) or the
+operator promotes, and only with a passing report; a promotion request
+without one is refused (§ Pin files). Rollback of the `canary` ring is also a
+manual step, one command. Making either automatic waits until the alerts have
+run for a month without false alarms.
+
+### Pin files
+
+The pin moves to `metacraft-labs/metacraft-github-actions` `pins/` (operator
+decision, 2026-11-17; schema agreed: one JSON file per tool, `schema: 1`,
+`tool` equal to the file name, unknown fields refused). Rings fit that schema
+without changing it: **one file per ring**, each a complete schema-1 pin.
+
+```
+pins/agent-harbor-canary.json   tool "agent-harbor-canary"   ring canary
+pins/agent-harbor-hub.json      tool "agent-harbor-hub"      ring hub
+pins/agent-harbor.json          tool "agent-harbor"          ring stable (the agreed file, unchanged meaning)
+```
+
+- **A new candidate** is a change to `agent-harbor-canary.json` only
+  (`tools/update-pin.sh agent-harbor-canary <rev>`).
+- **A promotion** copies `rev`, `narHash` and `attrs` from one ring's file to
+  the next (`tools/promote-pin.sh agent-harbor canary hub`, then
+  `… hub stable`) and refuses any other change. Its pull request carries the
+  gate report.
+- **A rollback** sets a ring's file back to the pin of the ring after it
+  (`tools/promote-pin.sh agent-harbor hub canary --rollback`), or the hub's
+  to the stable pin.
+- **The actions repository's CI** adds two checks to the agreed four: the
+  ring files of one tool are ordered (each later ring's `rev` is an ancestor
+  of, or equal to, the earlier ring's, through the GitHub compare API), and
+  the rings span at most the window (the `apiRevision` of each ring's tree,
+  read from the tree). Between rollouts all three files are equal.
+- **Readers.** A reader that knows nothing of rings reads `agent-harbor.json`
+  and gets the stable pin, as agreed. infra's `lib/agent-harbor-pin.nix`
+  takes `{ system, ring }` and reads `agent-harbor-<ring>.json`, or
+  `agent-harbor.json` for `stable`.
+
+Rejected: a `ring` field in one file per ring (a schema change after the
+schema was agreed, and two files with one `tool`), and one file holding every
+ring (a schema change, and every promotion edits the file every reader
+reads).
+
+### Deployment
+
+- **infra.** Each host declares `mcl.agentHarbor.ring` (default `stable`);
+  its system `ah`, user-daemon hand-over, hub and LLM proxy take the ring's
+  pin. infra's `agent-harbor-system-pin` check compares each host with its
+  ring's file. A promotion reaches infra as a lock bump of its
+  `metacraft-actions` input; the system closures of only that ring's hosts change, so
+  the live CI deploy gate publishes new manifests
+  (`cache.metacraft-labs.com/mcl-deployments/<host>/latest.json`) for those
+  hosts only, and `mcl-deploy-agent` on every other host has nothing to
+  activate. The merge stays the deploy (dotfiles guide § 7).
+- **dotfiles.** home-pc, m1-mini and eli-pc declare their ring in the
+  dotfiles (default `stable`); `home-switch` (and `home-switch.ps1
+-UpdatePins` on eli-pc) takes the ring's file. A self-managed host follows
+  its ring at its next switch after the promotion, as it follows a pin today.
+- **Each stage, on its hosts:** the switch runs `ah upgrade apply` (LU-M7);
+  the manager reads `ah upgrade status` before and after, as the Fleet
+  Procedure says.
+
+### Rollout record
+
+Each rollout keeps one record, in the pin's pull requests: the candidate, its
+HCC-AREQ5 report, each stage's start, soak end, gate report and promotion,
+and any rollback with its cause.
 
 ## Defects Found (2026-11-03)
 
@@ -2990,7 +3234,9 @@ Serves: LU-AREQ5, LU-AREQ6.
 2. **Canary host, the real daemon.** The same with the host's real daemon
    and one real low-stakes session, after telling its owner. Passes when the
    stage-1 checks hold and the session's owner reports no interruption.
-3. **One pin rollout fleet-wide**, with `ah upgrade status` captured on every
+3. **One pin rollout fleet-wide** (☐ Proposed, agent-upgrades /
+   pin-canary-spec: in the stages of § Canary Rollout, each stage's hosts
+   checked as below before the next starts), with `ah upgrade status` captured on every
    host before and after, attached to the rollout's record. Passes when every
    session listed before is listed after, `running` or ended by its own
    agent, with no `stopped`, `failed` or `interrupted` caused by the rollout,
