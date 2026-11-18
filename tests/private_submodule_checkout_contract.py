@@ -59,9 +59,10 @@ YARN_COMMAND = re.compile(r"(?:^|[\s;&|(])yarn(?:\s|$)", re.MULTILINE)
 # this contract. Tightening them is a separate, reviewed change to the release
 # pipeline; until then each is listed so that no NEW job can copy the shape.
 # An entry that no longer needs the exception fails the contract, so the list
-# can only shrink.
+# can only shrink. release.yml's build-linux left it with BPP-M2m: it no
+# longer runs `yarn` in a step of its own (the Electron app it packages is
+# built by build-electron-linux-x64).
 LEGACY_UNSCOPED_TOKEN_JOBS = {
-    ("release.yml", "build-linux"),
     ("release.yml", "build-electron-linux-x64"),
     ("release.yml", "build-electron-linux-arm64"),
     ("release.yml", "build-macos"),
