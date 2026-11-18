@@ -1775,6 +1775,10 @@ which is the `manager-event-forking-ttl = 0` case. With a TTL above zero:
   cost per event, cache-read share, and decisions checked against the same
   scenario files at TTL 0 and at trial TTLs. The default stays `0` until the
   operator changes it on those results.
+- **Roles.** A role's alias resolves to the spawned session handling the role's
+  event, or to the latest one ([Manager Roles](#manager-roles), decided
+  2026-11-17). This section does not restate or extend that rule; how it reads
+  for a live event fork that handles several events is open for the operator.
 - **Visibility.** A live fork is a forked sub-agent of the Manager session like
   any fork (operator decision, 2026-11-17), shown by the Manager visualizer for
   as long as it lives, across its events.
@@ -1960,7 +1964,10 @@ _Serves: `FM-AREQ27`, `FM-AREQ45`..`FM-AREQ49`_
 durable thread between the operator and the workspace's Manager: an id, a
 title, its origin (the operator, an external event, a scheduled task, or a
 split from another conversation, which it names), its state (`active`,
-`settled`, `hidden`) and its turns. Its turns are served by event forks
+`settled`, `hidden`) and its turns. Like a role, a conversation belongs to the
+workspace's configured Manager and its journal, not to any session
+([Manager Roles](#manager-roles), decided 2026-11-17); a conversation held under
+a role is addressed by that role's alias, which resolves as that section says. Its turns are served by event forks
 (FM-AREQ25); the conversation, not any fork, is what the operator sees and
 returns to. The server keeps the registry (`GET /api/v1/manager/conversations`),
 and the WebUI and TUI list the active conversations at the top of the left tree
