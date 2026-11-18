@@ -416,40 +416,83 @@ async fn session_row_exists_in_org(
 /// direct session, which has no task, the user its first registration was
 /// authenticated as; `None` when none is recorded), or `None` when it holds
 /// no row for it there (LRC-AREQ1: the remote proxy's usage records of a
-/// session with a row are its launcher's alone).
+/// session with a row are its launcher's alone). One statement: see
+/// [`session_launchers_in_org`].
 pub(crate) async fn session_launcher_in_org(
     state: &AppState,
     org_id: &str,
     session_id: &str,
 ) -> ServerResult<Option<Option<String>>> {
-    if !session_row_exists_in_org(state, org_id, session_id).await? {
-        return Ok(None);
+    // Boxed: the event stream handler awaits this, and its future sits on
+    // every stream request's stack, which a debug build's test thread
+    // barely holds (see `is_proxy_usage_route`); the lookup's database
+    // futures stay on the heap.
+    Ok(
+        Box::pin(session_launchers_in_org(state, org_id, &[session_id]))
+            .await?
+            .remove(session_id),
+    )
+}
+
+/// [`session_launcher_in_org`] for many sessions at once: the launcher on
+/// record of each of `session_ids` the hub holds a row for in organization
+/// `org_id`, keyed by session id; a session with no row there is absent.
+///
+/// The database answers in one statement for up to
+/// [`ah_local_db::SESSION_LAUNCHERS_CHUNK`] sessions, each table reached by
+/// its key (`ah_local_db::session_launchers_on`), in the organization's
+/// tenant read transaction on the database's read pool
+/// (`Database::begin_tenant_read_tx`). The remote proxy's usage post asks
+/// this for every session of its batch, and it must answer well within the
+/// proxy's 10-second timeout while the hub is busy writing
+/// (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`, "The hub
+/// answers in time"): on the shared pool it queued behind writers that held
+/// every connection while they waited for SQLite's write lock. The direct-session registrations are
+/// joined only off a multi-tenant server: only a single-user server keeps
+/// them, and a hosted deployment's serving role has no authority on that
+/// table. A session the session store holds without a database row (its
+/// cache-before-DB window) has a row with no launcher on record, as when its
+/// row exists and records none; only the ids the statement did not find are
+/// asked of the store, which answers those from memory.
+pub(crate) async fn session_launchers_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_ids: &[&str],
+) -> ServerResult<HashMap<String, Option<String>>> {
+    let unavailable = |error: &dyn std::fmt::Display| {
+        tracing::error!(org_id, error = %error, "failed to read the sessions' launchers");
+        ServerError::Internal("Session launcher lookup is unavailable".to_string())
+    };
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
     }
-    let launcher = ah_local_db::LlmProxyStore::new(state.db.pool())
-        .session_launcher(session_id)
+    let direct_sessions = !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let mut tx = state
+        .db
+        .begin_tenant_read_tx(org_id)
         .await
-        .map_err(|error| {
-            tracing::error!(session_id, error = %error, "failed to read the session's launcher");
-            ServerError::Internal("Session launcher lookup is unavailable".to_string())
-        })?;
-    let launcher = launcher.flatten();
-    // A direct session has no task (`PUT /api/v1/sessions/{id}/direct`): its
-    // registration recorded its launcher. It is read separately, through the
-    // single-user-only route's own store, never joined into the query above:
-    // a hosted deployment's serving role has no authority on that table.
-    if launcher.is_none() {
-        if let Some(direct) =
-            crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id)
-                .await?
-        {
-            return Ok(Some(
-                direct.launcher_user_id.filter(|user| !user.trim().is_empty()),
-            ));
+        .map_err(|error| unavailable(&error))?;
+    let mut launchers =
+        ah_local_db::session_launchers_on(tx.as_mut(), org_id, session_ids, direct_sessions)
+            .await
+            .map_err(|error| unavailable(&error))?;
+    tx.commit().await.map_err(|error| unavailable(&error))?;
+    let without_row: Vec<&str> =
+        session_ids.iter().copied().filter(|id| !launchers.contains_key(*id)).collect();
+    if !without_row.is_empty() {
+        let held = state
+            .session_store
+            .unpersisted_sessions_for_tenant(&without_row, org_id, allow_unscoped_sessions(state))
+            .await
+            .map_err(|error| {
+                tracing::error!(org_id, error = %error, "failed to resolve session ownership");
+                ServerError::Internal("Session ownership authorization is unavailable".to_string())
+            })?;
+        for session_id in held {
+            launchers.insert(session_id, None);
         }
     }
-    // A row the session store sees but the database records no launcher for
-    // is nobody's to post for (unless the deployment's users carry no id).
-    Ok(Some(launcher))
+    Ok(launchers)
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a

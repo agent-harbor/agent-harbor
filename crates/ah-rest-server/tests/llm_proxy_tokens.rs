@@ -2271,3 +2271,179 @@ async fn read_records<B: AsRef<[u8]>>(
     }
     Ok(text)
 }
+
+/// Mint a service token with the `llm-usage:write` scope on `fx`.
+async fn usage_writer(fx: &Fixture) -> String {
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/service-tokens",
+            Some(&format!("ApiKey {}", fx.owner_key)),
+            Some(json!({"name": "usage-proxy", "scopes": ["llm-usage:write"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "mint service token: {body}");
+    serde_json::from_str::<Value>(&body).expect("token JSON")["token"]
+        .as_str()
+        .expect("token")
+        .to_string()
+}
+
+/// Post `items` as one usage batch with `service`; the hub's
+/// `(accepted, refused)`.
+async fn post_usage_items(fx: &Fixture, service: &str, items: &[Value]) -> (Value, Value) {
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/usage",
+            Some(&format!("Bearer {service}")),
+            Some(json!({ "items": items })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "usage post: {body}");
+    let answer: Value = serde_json::from_str(&body).expect("answer JSON");
+    (answer["accepted"].clone(), answer["refused"].clone())
+}
+
+/// Alice's event stream of `session` once it carried every one of `ids`, read
+/// one more second so a copy queued after them is caught too.
+async fn alice_stream_text(fx: &Fixture, session: &str, ids: &[&str]) -> String {
+    use futures::StreamExt as _;
+    let response = fx
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{session}/events",
+            fx.harness.rest_url
+        ))
+        .header("authorization", format!("ApiKey {}", fx.alice_key))
+        .send()
+        .await
+        .expect("events request");
+    assert_eq!(response.status(), StatusCode::OK, "alice's stream");
+    let mut stream = Box::pin(response.bytes_stream());
+    let mut text = read_records(&mut stream, ids).await.unwrap_or_else(|error| panic!("{error}"));
+    let settle = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(settle, stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// LRC-AREQ1 re-posts (`POST /api/v1/llm-proxy/usage`, "Re-posts"): the proxy
+/// posts a batch again when it got no answer, without knowing whether the hub
+/// took it. Here the hub took it: the re-post is answered as taken, item for
+/// item, and the session's stream carries each record once. A later batch
+/// that repeats one record beside a new one adds only the new one.
+///
+/// The hub cannot tell a re-post after a timeout from any other second post
+/// of the same records, so posting the batch twice is that case exactly; the
+/// proxy's timeout itself is driven in llm-api-proxy's
+/// `tests/usage_feed_reposts.rs`.
+#[tokio::test]
+async fn a_reposted_usage_batch_the_hub_took_adds_no_record() {
+    let mut log = TestLog::new("a_reposted_usage_batch_the_hub_took_adds_no_record");
+    let fx = Fixture::start().await;
+    let service = usage_writer(&fx).await;
+    let device = device_id();
+    let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = "ses-repost-taken";
+    let batch = [
+        usage_item(session, &device, &token, None),
+        usage_item(session, &device, &token, Some("req_repost_a")),
+        usage_item(session, &device, &token, Some("req_repost_b")),
+    ];
+    let first = post_usage_items(&fx, &service, &batch).await;
+    log.line(format!("first post: {first:?}"));
+    assert_eq!(first, (json!(3), json!(0)), "the first post");
+    let again = post_usage_items(&fx, &service, &batch).await;
+    log.line(format!("re-post: {again:?}"));
+    assert_eq!(
+        again,
+        (json!(3), json!(0)),
+        "a re-post is answered as taken, so the proxy stops"
+    );
+    let mixed = post_usage_items(
+        &fx,
+        &service,
+        &[
+            usage_item(session, &device, &token, Some("req_repost_b")),
+            usage_item(session, &device, &token, Some("req_repost_c")),
+        ],
+    )
+    .await;
+    assert_eq!(mixed, (json!(2), json!(0)), "a repeated and a new record");
+    let text = alice_stream_text(
+        &fx,
+        session,
+        &["req_repost_a", "req_repost_b", "req_repost_c"],
+    )
+    .await;
+    log.line(format!("stream: {text}"));
+    for id in ["req_repost_a", "req_repost_b", "req_repost_c"] {
+        assert_eq!(
+            text.matches(id).count(),
+            1,
+            "{id} once on the stream: {text}"
+        );
+    }
+}
+
+/// LRC-AREQ1 re-posts, the other side: a post the hub took only part of (the
+/// server drops a handler whose client went away, and the items it had
+/// attached stay) or none of. The whole batch posted again is taken with each
+/// record exactly once.
+#[tokio::test]
+async fn a_reposted_usage_batch_the_hub_took_part_of_is_taken_once() {
+    let mut log = TestLog::new("a_reposted_usage_batch_the_hub_took_part_of_is_taken_once");
+    let fx = Fixture::start().await;
+    let service = usage_writer(&fx).await;
+    let device = device_id();
+    let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = "ses-repost-partial";
+    let batch = [
+        usage_item(session, &device, &token, None),
+        usage_item(session, &device, &token, Some("req_part_a")),
+        usage_item(session, &device, &token, Some("req_part_b")),
+        usage_item(session, &device, &token, Some("req_part_c")),
+    ];
+    // The part the hub took before the post was cut.
+    let part = post_usage_items(&fx, &service, &batch[..2]).await;
+    assert_eq!(part, (json!(2), json!(0)), "the part taken");
+    let whole = post_usage_items(&fx, &service, &batch).await;
+    log.line(format!("re-post: {whole:?}"));
+    assert_eq!(whole, (json!(4), json!(0)), "the whole batch again");
+    // A session the hub took none of: its re-post is its first post.
+    let untouched = "ses-repost-none";
+    let none_taken = [
+        usage_item(untouched, &device, &token, Some("req_none_a")),
+        usage_item(untouched, &device, &token, Some("req_none_b")),
+    ];
+    assert_eq!(
+        post_usage_items(&fx, &service, &none_taken).await,
+        (json!(2), json!(0)),
+        "a batch the hub never took"
+    );
+    let text = alice_stream_text(&fx, session, &["req_part_a", "req_part_b", "req_part_c"]).await;
+    log.line(format!("stream: {text}"));
+    for id in ["req_part_a", "req_part_b", "req_part_c"] {
+        assert_eq!(
+            text.matches(id).count(),
+            1,
+            "{id} once on the stream: {text}"
+        );
+    }
+    let text = alice_stream_text(&fx, untouched, &["req_none_a", "req_none_b"]).await;
+    for id in ["req_none_a", "req_none_b"] {
+        assert_eq!(
+            text.matches(id).count(),
+            1,
+            "{id} once on the stream: {text}"
+        );
+    }
+}

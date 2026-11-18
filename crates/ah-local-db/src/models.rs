@@ -3688,6 +3688,19 @@ impl<'a> RecordingsIndexStore<'a> {
     }
 }
 
+/// The statement of [`TaskLaunchParamsStore::get_by_session`], with `?`
+/// placeholders (session id, then organization). Every session read runs it,
+/// so it must be an index search, never a scan of the table and its launch
+/// prompts: `idx_task_launch_params_session` (migration
+/// `20261118000100_task_launch_params_session_index`) serves the `session_id` term,
+/// since the `CAST` of `org_id` defeats the `(org_id, session_id)` index.
+/// Public so the query-plan test (`tests/session_lookup_plans.rs`) explains
+/// exactly this statement.
+pub const TASK_LAUNCH_PARAMS_BY_SESSION_SQL: &str = r#"
+            SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
+            FROM task_launch_params WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
+            "#;
+
 /// Insert one launch-parameters row for `org_id` on `conn` (inside the
 /// caller's tenant transaction). Shared by [`TaskLaunchParamsStore::insert`]
 /// and [`SessionStore::insert_with_launch_params`].
@@ -3794,13 +3807,7 @@ impl<'a> TaskLaunchParamsStore<'a> {
         session_id: &str,
     ) -> crate::Result<Option<TaskLaunchParamsRecord>> {
         let mut tx = self.begin_operation().await?;
-        let sql = portable_conn(
-            tx.as_mut(),
-            r#"
-            SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
-            FROM task_launch_params WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
-            "#,
-        );
+        let sql = portable_conn(tx.as_mut(), TASK_LAUNCH_PARAMS_BY_SESSION_SQL);
         let row = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())

@@ -2008,7 +2008,25 @@ impl Database {
     /// is absent. SQLite remains the explicit local/single-user compatibility
     /// path and simply receives a normal transaction.
     pub async fn begin_tenant_tx(&self, org_id: &str) -> crate::Result<Transaction<'_, Any>> {
-        let mut tx = self.pool.begin().await?;
+        self.begin_tenant_tx_on(&self.pool, org_id).await
+    }
+
+    /// [`Self::begin_tenant_tx`] on [`Self::read_pool`]: one logical tenant
+    /// read that must answer while the database is busy writing, such as the
+    /// session lookups of the remote proxy's usage post
+    /// (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`). On a
+    /// SQLite file nothing written in it succeeds (`query_only`); elsewhere
+    /// it is [`Self::begin_tenant_tx`].
+    pub async fn begin_tenant_read_tx(&self, org_id: &str) -> crate::Result<Transaction<'_, Any>> {
+        self.begin_tenant_tx_on(self.read_pool(), org_id).await
+    }
+
+    async fn begin_tenant_tx_on<'p>(
+        &self,
+        pool: &'p AnyPool,
+        org_id: &str,
+    ) -> crate::Result<Transaction<'p, Any>> {
+        let mut tx = pool.begin().await?;
         match (&self.backend, &self.tenant_transaction_context) {
             (DatabaseBackend::Postgres, Some(context)) => {
                 context.establish(&mut tx, org_id).await?;

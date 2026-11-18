@@ -1,0 +1,110 @@
+#+TITLE: The remote proxy loses usage records every hour because the hub's usage post outlasts its 10-second timeout and nothing re-posts it
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress M2c of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, landed; closes once the hub and the proxy host's llm-api-proxy are deployed and the hub logs no slow post
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 5176e8f358 (the fleet hub at pin 22) with the remote proxy at pin 21 (0957d4d60c) on macbook-2012
+  :area: crates/ah-rest-server/src/handlers/llm_proxy.rs (post_usage), crates/ah-rest-server/src/handlers/sessions.rs (session_launcher_in_org), crates/ah-local-db/src/models.rs (DbTaskStore::get_by_session), crates/llm-api-proxy/src/remote/usage_feed.rs (UsageForwarder)
+  :spec: specs/LLM-Request-Capture.md LRC-AREQ1; specs/REST-Service/API.md POST /api/v1/llm-proxy/usage
+  :END:
+
+* Observed
+
+  Reported by the manager (ah-status-row), from the fleet. Since the hub
+  restarted onto pin 22 (2026-11-17 04:48 EET), the pin 21 remote proxy on
+  macbook-2012 logs
+
+  #+begin_example
+  posting usage records to the server failed
+  #+end_example
+
+  on every batch, 7 to 232 times an hour. That line is the =Err= branch of
+  =UsageForwarder='s sender (=usage_feed.rs=): reqwest's =send()= failed and
+  no HTTP status came back. The proxy logged the error with =%error=, which
+  prints only the outermost context (=post usage records to the Agent Harbor
+  server=), so the log does not say whether the post timed out, was refused
+  or was reset. The proxy then drops the batch: every such failure loses its
+  usage records, and no device's live view, recording or daemon gets them
+  (the transcript fallback marks the figures partial).
+
+  Measured by =nixos-ci-bare-002:proxy-cutover=: one authenticated =POST
+  /api/v1/llm-proxy/usage= of a batch with *one* session took *9.55 s to
+  first byte* at the pin 22 hub. The proxy's limit on a request to the hub is
+  10 s (=DEFAULT_SERVER_TIMEOUT= in =server_verifier.rs=). The record schema
+  is compatible between the two pins. Whether the hub applied a batch the
+  proxy timed out on was not measured.
+
+* Expected
+
+  LRC-AREQ1 (specs/LLM-Request-Capture.md): "Each LLM request a session makes
+  yields exactly one usage record ... It reaches the live viewer, the =.ahr=
+  and the local daemon while the session runs, whichever proxy serves it",
+  and "Records are de-duplicated by provider request id, so a held, replayed
+  or retried request is counted once." A usage post must therefore be
+  answered within the proxy's limit, a post that got no answer must not lose
+  its records, and posting it again must not count them twice. The spec did
+  not say how fast the hub must answer, whether the proxy posts again, or
+  how either side logs a failure; M2c adds that to REST-Service/API.md
+  (=POST /api/v1/llm-proxy/usage=, "The hub answers in time", "Re-posts",
+  "Diagnostics").
+
+* Evidence
+
+  Read and reproduced on =status-bar= (merged with =agents= at 352b74077f);
+  the hub itself was not measured here.
+
+  1. *Per-session reads on the shared pool.* =post_usage= called
+     =session_launcher_in_org= once per session of the batch, and each call
+     ran about six statements, each in its own transaction on the database's
+     shared (writer) pool: the session row, its launch parameters and its
+     handle (=DatabaseSessionStore::get_session_for_tenant=), its team scope,
+     the task-launcher join, and, for a session whose task records no
+     launcher (every direct session), its direct registration
+     (9e58ca2ee3, 2026-11-14, between pin 21 and pin 22; the lookup itself
+     is d9ef1d20a6, M2). The device-token lookups also used the shared pool.
+     SQLite has one writer, and a writer waiting for the write lock keeps
+     its pooled connection, so a long write leaves that pool with no idle
+     connection and every read through it waits too: the mechanism of
+     Fleet-Session-Archive FSA13 (9d85861918), whose fix moved only the
+     service-token check and introspection to =Database::read_pool=. The pin
+     22 hub restarted into a 37-hour upload backlog (219 registrations and
+     195 finalizations in its first hour, issues/2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it.org),
+     which is when the failures began.
+     =crates/ah-rest-server/tests/usage_post_write_contention.rs= reproduces
+     it: with SQLite's write lock held for 8 s and writers waiting on every
+     shared-pool connection, a post whose launcher lookup used the shared
+     pool did not answer within those 8 s (M2c negative control,
+     2026-11-18), and one that reads through the read pool answered within
+     2 s.
+  2. *A full table scan in every session read.* =DbTaskStore::get_by_session=
+     filters =session_id = ? AND CAST(org_id AS TEXT) = ?=. The only indexes
+     were =(org_id)= and =(org_id, session_id)=, which the =CAST= defeats, so
+     it scanned =task_launch_params=, launch prompts included, on both
+     backends (=CAST= arrived with 63b357c62a, 2026-07-19). EXPLAIN before
+     the fix: SQLite =SCAN task_launch_params=; PostgreSQL =Seq Scan on
+     task_launch_params=. At 5,000 sessions with realistic prompts (a
+     155 MB SQLite file) the scan took 12 ms warm per session read, against
+     0.03 ms for the =sessions= primary-key read beside it.
+  3. *No re-post and an opaque log.* =UsageForwarder= logged =%error= and
+     dropped the batch on any failure (=usage_feed.rs=).
+
+* Suggested direction
+
+  M2c: read the batch's launchers in one statement on the read pool
+  (=session_launchers_in_org=, =ah_local_db::session_launchers_on=); add
+  =idx_task_launch_params_session= by migration; log the hub's failed, slow
+  (2 s and over) and dropped usage posts with their latency and item count;
+  log the proxy's failures with ={error:#}=; re-post a batch that got no answer or
+  a transient one, the same batch, with a bounded doubling backoff; and take a
+  re-post on the hub idempotently by the record's request id, which every
+  proxy since M2 already sends, so no wire change is needed in either
+  direction.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org M2c.
+  - issues/2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it.org
+    (the pin 22 hub's upload backlog).
+  - specs/LLM-Request-Capture.md LRC-AREQ1; specs/REST-Service/API.md
+    =POST /api/v1/llm-proxy/usage=.
