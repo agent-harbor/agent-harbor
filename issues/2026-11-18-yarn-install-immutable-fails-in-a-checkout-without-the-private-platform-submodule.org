@@ -1,0 +1,69 @@
+#+TITLE: =yarn install --immutable= fails in an agent-harbor checkout without the private =platform= submodule
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =agents= @ deb9ad24e2, a fresh =git worktree= on m4 (macOS arm64), yarn 4.13.0
+  :area: =package.json= (=workspaces.packages= names =platform=), =yarn.lock=, =.gitmodules= (=platform=)
+  :END:
+
+* Observed
+
+  In a worktree made with =git worktree add --detach <dir> origin/agents=
+  (submodules not initialised, so =platform/= is an empty directory),
+  =ELECTRON_SKIP_BINARY_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 yarn
+  install --immutable --mode=skip-build= exits 1 in about 2 s:
+
+  #+begin_example
+  ➤ YN0028: │ -"@agent-harbor/platform@workspace:platform":
+  ➤ YN0028: │ -  version: 0.0.0-use.local
+  ...
+  ➤ YN0028: │ The lockfile would have been modified by this install, which is explicitly forbidden.
+  #+end_example
+
+  The root =package.json= lists =platform= among its =workspaces.packages=,
+  and =yarn.lock= records the workspace =@agent-harbor/platform@workspace:platform=,
+  which exists only when the private =platform= submodule is checked out.
+  Without it the only way to install is a mutable install
+  (=YARN_ENABLE_IMMUTABLE_INSTALLS=0=), which rewrites =yarn.lock= (the
+  =platform= entry removed); the file then has to be restored by hand. The
+  error names the lockfile, not the missing submodule. The VMP-M7 sessions of
+  2026-11-03 ran =yarn install --immutable= in checkouts that had the
+  submodule, and so did the landing checkout on home-pc.
+
+* Expected
+
+  Not specified: no spec or contributor doc says whether the JavaScript
+  workspaces install in a checkout without the private submodule. The
+  repository's own precedent for a gate that needs =platform= is to refuse
+  with the step that fixes it: the clippy push gate prints
+  =initialise the platform submodule: git submodule update --init platform=
+  in such a checkout (=docs/contributors/how-to-fix-pre-commit-issues.md=,
+  "Pre-push: what the push changes"), and =specs/Platform-Commercial.md= tells
+  team members to run =git submodule update --init=. Proposed: either the
+  electron-app voice backend and its tests (and every package that does not
+  depend on =platform=) install reproducibly without the submodule and without
+  editing a tracked file, e.g. because the root workspace list no longer names
+  a submodule that may be absent; or an install in such a checkout refuses
+  with one line naming =git submodule update --init platform=, and
+  =AGENTS.md= names that step.
+
+* Evidence
+
+  - =vmp-browser-brain/yarn-install.log= in the VMP session scratchpad on m4:
+    the mutable install that followed the refusal (Resolution step:
+    =@agent-harbor/platform@workspace:platform= removed).
+
+* Notes
+
+  Worked around in the session that found it by a mutable install followed
+  by =git checkout yarn.lock=; nothing was committed.
+
+* Related
+
+  - =issues/2026-11-04-a-repro-branched-workspace-leaves-the-platform-submodule-empty-so-no-cargo-command-resolves.org=:
+    the same empty submodule, for the Cargo workspace.
+  - =issues/2026-11-17-the-eslint-hook-fails-with-a-bare-yarn-usage-error-in-a-fresh-checkout-because-nothing-runs-yarn-install.org=:
+    the install step a fresh checkout is missing; this one is the install
+    failing where the submodule is absent.

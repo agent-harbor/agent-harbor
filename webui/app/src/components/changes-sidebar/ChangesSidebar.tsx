@@ -15,7 +15,9 @@
 
 import {
   For,
+  Match,
   Show,
+  Switch,
   createEffect,
   createMemo,
   createSignal,
@@ -34,9 +36,12 @@ import type {
   FileChange,
   ManagerCommentInput,
   ManagerCommentResult,
+  MilestoneReview,
   NeedsYouItem,
   ReviewRecord,
 } from './changes-api';
+import { createHttpChangesApi } from './changes-api';
+import { sortVerifications } from './milestone-review';
 import {
   CHANGES_POLL_MS,
   DEFAULT_BRANCH_GROUPING,
@@ -48,7 +53,6 @@ import {
 } from './changes-config';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
-import { resolveChangesApi } from './changes-client';
 import type { SelectedRange } from './SelectionComment';
 import {
   areqsInScope,
@@ -57,6 +61,8 @@ import {
   managerCommentText,
   scopeGroups,
   sidebarTabs,
+  specFileSummaries,
+  verificationCounts,
   splitAreqs,
   stageLabel,
   toModifiedFile,
@@ -72,6 +78,12 @@ export interface ChangesSidebarProps {
   scope: ChangesScope;
   /** Poll period in ms; `0` disables polling (tests). Default `CHANGES_POLL_MS`. */
   pollMs?: number;
+  /**
+   * Whether the page holding the sidebar is on screen (a warm task page is
+   * not): the poll skips its ticks while it is not, and while the browser tab
+   * is hidden. Absent: always.
+   */
+  active?: () => boolean;
   /** Opens the Manager conversation an AREQ came from. */
   onOpenConversation?: (conversationId: string) => void;
   /** Opens a session (a "Needs you" item, a session working on an AREQ). */
@@ -82,12 +94,20 @@ export interface ChangesSidebarProps {
   initialTab?: SidebarTabId;
   /** Opens the Undelivered block (Storybook). */
   initialUndeliveredOpen?: boolean;
+  /**
+   * The Code category's view, when the page has its own (the task page's diff
+   * of the session, with Load Full File and the context files). Absent: the
+   * scope groups' diffs.
+   */
+  renderCode?: () => JSX.Element;
+  /** Opens a file a milestone names (Key Source Files, a test's file). */
+  onOpenFile?: (path: string) => void;
   class?: string;
 }
 
 /** Wrapper clients without `sendToManager` post through the REST routes directly. */
 function sendToManagerFallback(input: ManagerCommentInput): Promise<ManagerCommentResult> {
-  const send = resolveChangesApi('?mock=0').sendToManager;
+  const send = createHttpChangesApi().sendToManager;
   if (!send) return Promise.reject(new Error('Sending to the Manager is not available'));
   return send(input);
 }
@@ -98,6 +118,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const [areqs, setAreqs] = createStore<Areq[]>([]);
   const [scopeData, setScopeData] = createSignal<ScopeData | undefined>();
   const [needsYou, setNeedsYou] = createSignal<NeedsYouItem[]>([]);
+  const [milestones, setMilestones] = createSignal<MilestoneReview[]>([]);
   const [error, setError] = createSignal<string | undefined>();
   const [loaded, setLoaded] = createSignal(false);
   const [tab, setTab] = createSignal<SidebarTabId | undefined>(props.initialTab);
@@ -135,8 +156,14 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
               .then((branch): ScopeData => ({ kind: 'branch', branch })),
         props.api.needsYou(scope).catch(() => [] as NeedsYouItem[]),
       ]);
+      // The Tests and Implementation Details tabs read the scope's milestones files.
+      const branches = data.kind === 'manager' ? data.branches : [data.branch];
+      const reviews = props.api.milestoneReviews
+        ? await props.api.milestoneReviews(branches).catch(() => [] as MilestoneReview[])
+        : [];
       if (seq !== refreshSeq) return;
       setAreqs(reconcile(list.items, { key: 'key' }));
+      setMilestones(reviews);
       setScopeData(data);
       setNeedsYou(needs);
       setError(undefined);
@@ -147,11 +174,16 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           chooseInitialTab({
             needsApproval: splitAreqs(list.items).needsApproval.length,
             groups: scopeGroups(data, grouping()),
+            milestones: reviews,
+            fallback: props.renderCode ? 'code' : 'areqs',
           }),
         );
       }
     } catch (e) {
-      if (seq === refreshSeq) setError(e instanceof Error ? e.message : String(e));
+      if (seq !== refreshSeq) return;
+      setError(e instanceof Error ? e.message : String(e));
+      // Without the changes service the page's own diff is what there is to review.
+      if (!loaded() && !userPickedTab() && props.renderCode) setTab('code');
     }
   }
 
@@ -162,6 +194,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       () => {
         setScopeData(undefined);
         setNeedsYou([]);
+        setMilestones([]);
         setLoaded(false);
         setUserPickedTab(false);
         setGrouping(DEFAULT_BRANCH_GROUPING);
@@ -175,7 +208,11 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     void refresh();
     const period = props.pollMs ?? CHANGES_POLL_MS;
     if (period > 0) {
-      const timer = setInterval(() => void refresh(), period);
+      const timer = setInterval(() => {
+        if (props.active && !props.active()) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void refresh();
+      }, period);
       onCleanup(() => clearInterval(timer));
     }
   });
@@ -246,7 +283,8 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         <div role="tablist" class="flex min-w-0 flex-1 flex-wrap gap-x-1" aria-label="Changes">
           <For each={tabs}>
             {t => {
-              const count = () => tabCount(t.id, ledger().needsApproval.length, groups());
+              const count = () =>
+                tabCount(t.id, ledger().needsApproval.length, groups(), milestones());
               return (
                 <button
                   type="button"
@@ -290,46 +328,285 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
 
       {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
       <div class="@container min-h-0 flex-1 overflow-y-auto p-2">
-        <Show when={loaded()} fallback={<p class="p-2 text-xs text-muted">Loading changes…</p>}>
-          <Show
-            when={currentTab() === 'areqs'}
-            fallback={
-              <FilesTab
-                tab={currentTab()}
+        {/* The page's own Code view does not wait for the changes service. */}
+        <Show
+          when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
+          fallback={<p class="p-2 text-xs text-muted">Loading changes…</p>}
+        >
+          <Switch>
+            <Match when={currentTab() === 'areqs'}>
+              <AreqsTab
+                api={props.api}
+                ledger={ledger()}
                 groups={groups()}
-                onComment={commentOnDiff}
-                commentDestination={
-                  managerConversation() ? 'in this conversation' : 'in a new conversation'
-                }
+                allAreqs={areqs}
+                undeliveredOpen={undeliveredOpen()}
+                onToggleUndelivered={() => setUndeliveredOpen(v => !v)}
+                undeliveredBy={undeliveredBy()}
+                onUndeliveredBy={setUndeliveredBy}
+                onChanged={refresh}
+                onComment={commentOnAreq}
+                onOpenConversation={props.onOpenConversation}
+                onOpenSession={props.onOpenSession}
               />
-            }
-          >
-            <AreqsTab
-              api={props.api}
-              ledger={ledger()}
-              groups={groups()}
-              allAreqs={areqs}
-              undeliveredOpen={undeliveredOpen()}
-              onToggleUndelivered={() => setUndeliveredOpen(v => !v)}
-              undeliveredBy={undeliveredBy()}
-              onUndeliveredBy={setUndeliveredBy}
-              onChanged={refresh}
-              onComment={commentOnAreq}
-              onOpenConversation={props.onOpenConversation}
-              onOpenSession={props.onOpenSession}
-            />
-          </Show>
+            </Match>
+            {/* A render function, not an element: a JSX prop would be built again on
+                every read, and the page's diff view loads diffs as it mounts. */}
+            <Match when={currentTab() === 'code' && props.renderCode}>
+              {render => (
+                <div class="-m-2 flex min-h-full flex-col" data-testid="changes-code-view">
+                  {render()()}
+                </div>
+              )}
+            </Match>
+            <Match when={currentTab() !== 'areqs'}>
+              <div class="space-y-4">
+                <Show when={currentTab() === 'spec'}>
+                  <SpecSummaries groups={groups()} />
+                </Show>
+                <Show when={currentTab() === 'tests'}>
+                  <TestsByMilestone milestones={milestones()} onOpenFile={props.onOpenFile} />
+                </Show>
+                <Show when={currentTab() === 'implementation'}>
+                  <ImplementationByMilestone
+                    milestones={milestones()}
+                    onOpenFile={props.onOpenFile}
+                  />
+                </Show>
+                <FilesTab
+                  tab={currentTab()}
+                  groups={groups()}
+                  onComment={commentOnDiff}
+                  commentDestination={
+                    managerConversation() ? 'in this conversation' : 'in a new conversation'
+                  }
+                  {...(currentTab() === 'code' ? {} : { heading: 'Changed files' })}
+                />
+              </div>
+            </Match>
+          </Switch>
         </Show>
       </div>
     </aside>
   );
 }
 
-function tabCount(tab: SidebarTabId, needsApproval: number, groups: readonly ScopeGroup[]): number {
+function tabCount(
+  tab: SidebarTabId,
+  needsApproval: number,
+  groups: readonly ScopeGroup[],
+  milestones: readonly MilestoneReview[],
+): number {
   if (tab === 'areqs') {
     return needsApproval + groups.reduce((n, g) => n + g.record.areq_changes.length, 0);
   }
+  if (tab === 'tests') {
+    const entries = milestones.reduce((n, m) => n + m.verifications.length, 0);
+    if (entries > 0) return entries;
+  }
+  if (tab === 'implementation') {
+    const described = milestones.filter(
+      m => m.implementationDetails !== '' || m.keySourceFiles.length > 0,
+    ).length;
+    if (described > 0) return described;
+  }
   return groups.reduce((n, g) => n + filesForTab(g.record, tab).length, 0);
+}
+
+const STATUS_DOT: Record<string, string> = {
+  passing: 'bg-status-success',
+  failing: 'bg-status-error',
+  pending: 'bg-status-neutral',
+};
+
+function FileLink(props: { path: string; onOpenFile: ((path: string) => void) | undefined }) {
+  return (
+    <Show
+      when={props.onOpenFile}
+      fallback={<span class="truncate font-mono text-[11px] text-muted">{props.path}</span>}
+    >
+      {open => (
+        <button
+          type="button"
+          class="truncate text-left font-mono text-[11px] text-brand/80 hover:text-brand hover:underline"
+          onClick={() => open()(props.path)}
+        >
+          {props.path}
+        </button>
+      )}
+    </Show>
+  );
+}
+
+/** RS-AREQ3 and the summaries: each spec file in one line, wide-blast-radius files first. */
+function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
+  const rows = createMemo(() =>
+    props.groups.flatMap(g => specFileSummaries(g.record).map(summary => ({ group: g, summary }))),
+  );
+  return (
+    <Show when={rows().length > 0}>
+      <section data-testid="spec-summaries" aria-label="Spec changes">
+        <SectionHeading count={rows().length}>Spec changes</SectionHeading>
+        <ul class={CARD_GRID}>
+          <For each={rows()}>
+            {({ group, summary }) => (
+              <li
+                class="min-w-0 rounded border border-bdr-subtle bg-surface-page px-2 py-1.5"
+                data-testid={`spec-summary-${group.key}-${summary.file.path}`}
+              >
+                <div class="flex items-center gap-2">
+                  <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-heading">
+                    {summary.file.path}
+                  </span>
+                  <Show when={summary.wideBlastRadius}>
+                    <span class="rounded bg-amber-500/15 px-1 text-[9px] uppercase text-amber-400">
+                      wide blast radius
+                    </span>
+                  </Show>
+                  <span class="flex-none text-[10px] text-muted">{group.label}</span>
+                </div>
+                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <Show when={summary.areqs.length > 0}>
+                  <div class="mt-1 flex flex-wrap gap-1">
+                    <For each={summary.areqs}>
+                      {a => (
+                        <span
+                          class="rounded border border-bdr-subtle px-1 font-mono text-[10px] text-secondary"
+                          data-testid={`spec-areq-${a.id}`}
+                        >
+                          <span class="uppercase text-muted">{a.change}</span> {a.id}
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </section>
+    </Show>
+  );
+}
+
+/** RS-AREQ5: each milestone's Verification entries, failing first. */
+function TestsByMilestone(props: {
+  milestones: readonly MilestoneReview[];
+  onOpenFile: ((path: string) => void) | undefined;
+}): JSX.Element {
+  const withTests = createMemo(() => props.milestones.filter(m => m.verifications.length > 0));
+  const counts = createMemo(() => verificationCounts(withTests()));
+  return (
+    <Show when={withTests().length > 0}>
+      <section data-testid="tests-by-milestone" aria-label="Tests by milestone">
+        <SectionHeading count={counts().passing + counts().failing + counts().pending}>
+          Verification
+        </SectionHeading>
+        <p class="mb-2 text-[11px] text-muted" data-testid="tests-counts">
+          {counts().failing} failing · {counts().pending} pending · {counts().passing} passing
+          <Show when={counts().added > 0}> · {counts().added} added by these changes</Show>
+        </p>
+        <div class={CARD_GRID}>
+          <For each={withTests()}>
+            {m => (
+              <div
+                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                data-testid={`tests-milestone-${m.id}`}
+              >
+                <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
+                  <span class="font-mono text-muted">{m.id}</span>
+                  <span class="min-w-0 flex-1 truncate">{m.title}</span>
+                </h4>
+                <ul class="space-y-1">
+                  <For each={sortVerifications(m.verifications)}>
+                    {v => (
+                      <li class="text-xs" data-testid="verification-entry" data-status={v.status}>
+                        <div class="flex items-center gap-1.5">
+                          <span
+                            class={`h-2 w-2 flex-none rounded-full ${STATUS_DOT[v.status]}`}
+                            aria-hidden="true"
+                          />
+                          <span class="min-w-0 flex-1 truncate text-primary">{v.name}</span>
+                          <Show when={v.added}>
+                            <span class="rounded bg-brand/15 px-1 text-[9px] uppercase text-brand">
+                              added
+                            </span>
+                          </Show>
+                          <span class="flex-none text-[10px] text-muted">{v.status}</span>
+                        </div>
+                        <Show when={v.description}>
+                          <p class="ml-3.5 text-[11px] text-muted">{v.description}</p>
+                        </Show>
+                        <Show when={v.file}>
+                          {file => (
+                            <div class="ml-3.5 flex min-w-0">
+                              <FileLink path={file()} onOpenFile={props.onOpenFile} />
+                            </div>
+                          )}
+                        </Show>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            )}
+          </For>
+        </div>
+      </section>
+    </Show>
+  );
+}
+
+/** RS-AREQ6: each milestone's Implementation Details as written, and its Key Source Files. */
+function ImplementationByMilestone(props: {
+  milestones: readonly MilestoneReview[];
+  onOpenFile: ((path: string) => void) | undefined;
+}): JSX.Element {
+  const described = createMemo(() =>
+    props.milestones.filter(m => m.implementationDetails !== '' || m.keySourceFiles.length > 0),
+  );
+  return (
+    <Show when={described().length > 0}>
+      <section data-testid="implementation-by-milestone" aria-label="Implementation details">
+        <SectionHeading count={described().length}>Implementation details</SectionHeading>
+        <div class={CARD_GRID}>
+          <For each={described()}>
+            {m => (
+              <article
+                class="min-w-0 rounded border border-bdr-subtle bg-surface-page p-2"
+                data-testid={`implementation-milestone-${m.id}`}
+              >
+                <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
+                  <span class="font-mono text-muted">{m.id}</span>
+                  <span class="min-w-0 flex-1 truncate">{m.title}</span>
+                  <span class="flex-none text-[10px] text-muted">{m.status}</span>
+                </h4>
+                <Show when={m.implementationDetails}>
+                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                    {m.implementationDetails}
+                  </div>
+                </Show>
+                <Show when={m.keySourceFiles.length > 0}>
+                  <h5 class="mt-2 text-[10px] font-semibold uppercase text-muted">
+                    Key source files
+                  </h5>
+                  <ul class="flex flex-col">
+                    <For each={m.keySourceFiles}>
+                      {path => (
+                        <li class="flex min-w-0">
+                          <FileLink path={path} onOpenFile={props.onOpenFile} />
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+              </article>
+            )}
+          </For>
+        </div>
+      </section>
+    </Show>
+  );
 }
 
 function NeedsYouStrip(props: {
@@ -521,6 +798,8 @@ function FilesTab(props: {
     comment: string,
   ) => Promise<void>;
   commentDestination: string;
+  /** A heading over the groups (the categories that show milestone data above them). */
+  heading?: string;
 }): JSX.Element {
   const visible = createMemo(() =>
     props.groups.filter(
@@ -538,6 +817,15 @@ function FilesTab(props: {
       fallback={<p class="p-2 text-xs text-muted">No changes in this category.</p>}
     >
       <div class="space-y-3">
+        <Show when={props.heading}>
+          {heading => (
+            <SectionHeading
+              count={visible().reduce((n, g) => n + filesForTab(g.record, props.tab).length, 0)}
+            >
+              {heading()}
+            </SectionHeading>
+          )}
+        </Show>
         <For each={visible()}>
           {g => {
             const files = createMemo(() =>

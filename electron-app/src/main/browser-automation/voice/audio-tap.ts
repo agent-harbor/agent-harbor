@@ -525,9 +525,17 @@ export function firstAudibleWindow(
   return -1;
 }
 
-/** Index of the last window above `thresholdRms`, or -1. */
-export function lastAudibleWindow(track: TapTrack, thresholdRms = AUDIBLE_RMS_INT16): number {
+/**
+ * Index of the last window above `thresholdRms` that starts before
+ * wall-clock ms `beforeMs` (any window when omitted), or -1.
+ */
+export function lastAudibleWindow(
+  track: TapTrack,
+  thresholdRms = AUDIBLE_RMS_INT16,
+  beforeMs?: number,
+): number {
   for (let i = track.windowRms.length - 1; i >= 0; i--) {
+    if (beforeMs !== undefined && windowTime(track, i) >= beforeMs) continue;
     if (track.windowRms[i] > thresholdRms) return i;
   }
   return -1;

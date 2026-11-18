@@ -94,10 +94,10 @@ describe('TaskDetailsPageView over fake services', () => {
         'analyze the existing auth module',
       ),
     );
-    // The sidebar lists the fixture's other sessions.
+    // The left sidebar lists the stand-in's workspace tree, the home page's own.
     await waitFor(() =>
       expect(screen.getByTestId('task-details-task-list-panel').textContent).toContain(
-        'Fix TypeScript compilation errors',
+        'webui-typeahead: terminal typeahead',
       ),
     );
   });
@@ -127,13 +127,13 @@ describe('TaskDetailsPageView over fake services', () => {
     expect(
       within(screen.getByTestId('task-details-status-bar')).getByTestId('task-details-handle'),
     ).toBeTruthy();
-    // The focused session's row in the sidebar shows it as its second line.
+    // The left sidebar's rows show the handles of the tree's own records (the stand-in's).
     await waitFor(() =>
       expect(
         within(screen.getByTestId('task-details-task-list-panel')).getByTestId(
-          `task-list-item-handle-${base.session.id}`,
+          `sidebar-handle-${base.session.id}`,
         ).textContent,
-      ).toBe('nixos-ci-bare-001:webui-taskpage'),
+      ).toBe('nixos-ci-bare-001:oauth2'),
     );
     // The breadcrumb's current segment stays what it was.
     expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(
@@ -295,6 +295,8 @@ describe('TaskDetailsPageView over fake services', () => {
         if (polyfilled) delete (Blob.prototype as { text?: unknown }).text;
       });
       renderPage();
+      // The session's diff is the right sidebar's Code category (RS-AREQ9).
+      fireEvent.click(await screen.findByTestId('changes-tab-code', {}, { timeout: 5000 }));
       const button = await screen.findByTestId(
         'load-full-file-src-config-ts',
         {},
@@ -315,6 +317,7 @@ describe('TaskDetailsPageView over fake services', () => {
 
   it('the_files_view_load_full_file_of_a_binary_file_shows_the_binary_preview', async () => {
     renderPage();
+    fireEvent.click(await screen.findByTestId('changes-tab-code', {}, { timeout: 5000 }));
     const button = await screen.findByTestId(
       'load-full-file-docs-oauth2-flow-png',
       {},

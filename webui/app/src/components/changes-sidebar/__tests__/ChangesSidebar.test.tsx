@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ChangesScope } from '../changes-api';
 
-import { createMockChangesApi } from '../changes-mock';
+import { createBranchSessionFixture, createMockChangesApi } from '../changes-mock';
 import { ChangesSidebar } from '../ChangesSidebar';
 
 const PROPOSED_A = 'proposal:operator-notified-on-stuck-plans';
@@ -268,5 +268,91 @@ describe('ChangesSidebar', () => {
     await base.approveAreq(PROPOSED_A);
     await new Promise(resolve => setTimeout(resolve, 150));
     expect(screen.queryByTestId('areq-card-' + PROPOSED_A)).toBeNull();
+  });
+
+  describe('the categories a branch session shows (RS-AREQ5, RS-AREQ6, RS-AREQ9)', () => {
+    function renderBranch(props: { codeView?: boolean; onOpenFile?: (path: string) => void } = {}) {
+      const api = createMockChangesApi({
+        fixture: createBranchSessionFixture({
+          sessionId: 'sess-1',
+          fileDiffs: { 'tests/auth.test.ts': '@@ -0,0 +1 @@\n+it()\n' },
+        }),
+      });
+      render(() => (
+        <ChangesSidebar
+          api={api}
+          scope={{ kind: 'branch', sessionId: 'sess-1' }}
+          pollMs={0}
+          {...(props.codeView
+            ? { renderCode: () => <div data-testid="page-code-view">diff</div> }
+            : {})}
+          {...(props.onOpenFile ? { onOpenFile: props.onOpenFile } : {})}
+        />
+      ));
+      return api;
+    }
+
+    it("Spec Changes: each spec file's summary with its AREQs, the wide-blast file marked", async () => {
+      renderBranch();
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-spec'));
+      const spec = await screen.findByTestId('spec-summary-M2-specs/OAuth2.md');
+      expect(spec.textContent).toContain('refresh tokens rotate');
+      expect(within(spec).getByTestId('spec-areq-AUTH-AREQ3').textContent).toContain('added');
+    });
+
+    it('Tests: Verification entries per milestone, failing first, the added ones marked', async () => {
+      renderBranch();
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-tests'));
+      const m2 = await screen.findByTestId('tests-milestone-M2');
+      const entries = within(m2).getAllByTestId('verification-entry');
+      expect(entries.map(e => e.getAttribute('data-status'))).toEqual([
+        'failing',
+        'pending',
+        'pending',
+        'passing',
+      ]);
+      expect(entries[0]!.textContent).toContain('added');
+      expect(screen.getByTestId('tests-counts').textContent).toContain('1 failing');
+      // The tab's count is the number of entries.
+      expect(screen.getByTestId('changes-tab-tests').textContent).toMatch(/12$/);
+    });
+
+    it('Implementation Details: the text as written and the Key Source Files, which open', async () => {
+      const opened: string[] = [];
+      renderBranch({ onOpenFile: path => opened.push(path) });
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-implementation'));
+      const m2 = await screen.findByTestId('implementation-milestone-M2');
+      expect(m2.textContent).toContain('reuse detection');
+      fireEvent.click(within(m2).getByText('src/config.ts'));
+      expect(opened).toEqual(['src/config.ts']);
+    });
+
+    it("Code: the page's own diff view when it gives one", async () => {
+      renderBranch({ codeView: true });
+      await screen.findByTestId('areqs-needs-approval');
+      fireEvent.click(screen.getByTestId('changes-tab-code'));
+      expect(await screen.findByTestId('page-code-view')).toBeTruthy();
+    });
+
+    it('approving a proposal changes what the next read shows (stateful stand-in)', async () => {
+      const api = renderBranch();
+      const card = await screen.findByTestId('areq-card-proposal:refresh-reuse-revokes-family');
+      fireEvent.click(within(card).getByRole('button', { name: /approve/i }));
+      await waitFor(() =>
+        expect(
+          api.state.areqs.find(a => a.key === 'proposal:refresh-reuse-revokes-family')?.stage,
+        ).toBe('approved'),
+      );
+      await waitFor(() =>
+        expect(
+          within(screen.getByTestId('areqs-needs-approval')).queryByTestId(
+            'areq-card-proposal:refresh-reuse-revokes-family',
+          ),
+        ).toBeNull(),
+      );
+    });
   });
 });
