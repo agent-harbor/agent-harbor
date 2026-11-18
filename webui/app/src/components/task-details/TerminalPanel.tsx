@@ -128,7 +128,12 @@ interface TerminalInstance {
    * for the anchor tracker, and the rows the smart links read.
    */
   buffer?: {
-    active: { baseY: number; cursorY: number; cursorX?: number; viewportY?: number } & Partial<BufferLike>;
+    active: {
+      baseY: number;
+      cursorY: number;
+      cursorX?: number;
+      viewportY?: number;
+    } & Partial<BufferLike>;
   };
   /** Visible rows; present on real xterm. */
   rows?: number;
@@ -617,8 +622,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         return {
           col,
           cols: term.cols ?? cols,
-          atLineEnd:
-            pendingWrites === 0 && nothingPrintedFrom(active?.getLine?.(row), col),
+          atLineEnd: pendingWrites === 0 && nothingPrintedFrom(active?.getLine?.(row), col),
         };
       };
 

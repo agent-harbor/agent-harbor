@@ -221,6 +221,13 @@ impl LaunchEnv {
             ("AH_LOG_FILE", log_file.display().to_string()),
             ("AH_REST_HOST", "127.0.0.1".to_string()),
             ("AH_REST_PORT", "0".to_string()),
+            // No managed layer from the host (`/etc/agent-harbor/users/…`):
+            // a file that does not exist
+            // (`ah_test_private_daemon::no_managed_config` says why).
+            (
+                ah_test_private_daemon::MANAGED_CONFIG_ENV,
+                ah_test_private_daemon::absent_managed_config(&ah_home).display().to_string(),
+            ),
             ("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key".to_string()),
             ("AH_CLAUDE_BINARY", agent.display().to_string()),
             (

@@ -315,7 +315,7 @@
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
     - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted
-      renamed: 2026-11-15, from ..._settles_stopped; the row now reads interrupted (NI-M7 (1), Needs-Input-Classifier milestones: a SIGTERM nobody recorded a stop for is a lost execution); not yet run on Linux since
+      renamed: 2026-11-15, from ..._settles_stopped; the row now reads interrupted (NI-M7 (1), Needs-Input-Classifier milestones: a SIGTERM nobody recorded a stop for is a lost execution); passing on Linux under that name 2026-11-18 (nixos-ci-bare-001, a997a163b39, whole file 29/29)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
       description: Higher layer, launcher-commands, Linux. A recorder-wrapped interactive ah agent start --agent claude --sandbox whose claude is signal-counting-agent, found running inside the sandbox in the process table (the sandbox sees the fixture read-only; mock-agent cannot hold a turn open there, see Deviations). The recorded tree is checked to hold the relaunch (a second ah agent start) and the row to read ("high", "running"). SIGTERM to the outermost ah agent start: the launch stops its scope with it, the recorder reports 128 + SIGTERM, nothing of the recorded tree (the daemon excepted) is left running, the row reads ("high", "stopped") straight from the daemon database (("high", "interrupted") since NI-M7 (1)), and the daemon that ran before the signal still runs.
       status: passing 2026-10-23
@@ -406,9 +406,10 @@
       description: Unit, ah-cli, Linux. DelegatedRelaunchEnd::outcome: Exited(0) / Exited(3) are those codes with no stop (completed / failed), Signalled(SIGKILL) is a death by SIGKILL with no stop (failed; the launch then dies by SIGKILL through exit_like), Stopped(SIGTERM) is a death by SIGTERM with that stop (stopped).
       status: passing 2026-10-23
       falsifying_mutation: Reading Signalled(N) as a stop fails it (applied 2026-10-23: red, (Some(9), None, Some(9)); reverted)
-    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_interrupted
+      renamed: 2026-11-18, from ..._settles_failed; the row now reads interrupted (NI-M7 (2), Needs-Input-Classifier milestones: a death by a signal nobody recorded a stop for is a lost execution, as DelegatedRelaunchEnd::outcome's unit test already asserted). The expectation was not updated with the code and failed when the file was first run on Linux since (nixos-ci-bare-001, 2026-11-18); passing there after the rename
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
-      description: Higher layer, launcher-commands, Linux. The sandboxed SIGTERM test's scaffolding, but SIGKILL to the relaunched ah agent start (the one whose parent is an ah agent start) instead of a signal to the launch: the launch terminates the scope, settles the row ("high", "failed") and dies by SIGKILL (the recorder reports 128 + SIGKILL), nothing of the recorded tree is left running, and the daemon that ran before still runs.
+      description: Higher layer, launcher-commands, Linux. The sandboxed SIGTERM test's scaffolding, but SIGKILL to the relaunched ah agent start (the one whose parent is an ah agent start) instead of a signal to the launch: the launch terminates the scope, settles the row ("high", "failed"; ("high", "interrupted") since NI-M7 (2)) and dies by SIGKILL (the recorder reports 128 + SIGKILL), nothing of the recorded tree is left running, and the daemon that ran before still runs.
       status: passing 2026-10-23
       allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
       falsifying_mutation: Reading Signalled(N) as a stop fails it (applied 2026-10-23 with ah rebuilt: red, ("high", "stopped"); reverted)

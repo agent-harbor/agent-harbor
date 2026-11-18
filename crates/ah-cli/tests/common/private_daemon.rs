@@ -11,7 +11,8 @@
 //! is running, and judge one test by another's agents. So every endpoint and
 //! state path the daemon resolves is pointed inside `home`, the REST port is
 //! chosen by the operating system, and the endpoint aliases a runner may export
-//! are removed.
+//! are removed. Nor may the host's managed configuration file reach it (see
+//! [`PrivateDaemon::configure`]).
 //!
 //! Paths stay short: the control socket must fit `SUN_LEN`.
 //!
@@ -114,10 +115,11 @@ impl PrivateDaemon {
     }
 
     /// Point `command` at this namespace's daemon, and at the `ah` binary the
-    /// daemon launches its sessions with. Leaves `AH_DAEMON_DB_PATH`, `AH_BIN`
-    /// and `XDG_STATE_HOME` to the caller when it already chose them; otherwise
-    /// pins the database and the state root inside `home` and the binary to
-    /// this build's `ah`.
+    /// daemon launches its sessions with. Leaves `AH_DAEMON_DB_PATH`, `AH_BIN`,
+    /// `XDG_STATE_HOME` and `AH_MANAGED_CONFIG` to the caller when it already
+    /// chose them; otherwise pins the database and the state root inside
+    /// `home`, the binary to this build's `ah`, and the managed configuration
+    /// to a file that does not exist.
     pub fn configure(&self, command: &mut Command) {
         for key in INHERITED_DAEMON_ENDPOINTS {
             command.env_remove(key);
@@ -126,11 +128,12 @@ impl PrivateDaemon {
         let _ = std::fs::create_dir_all(&sockets);
         let chosen =
             |name: &str| command.get_envs().any(|(key, value)| key == name && value.is_some());
-        let (pinned_database, pinned_bin, pinned_state, pinned_keys) = (
+        let (pinned_database, pinned_bin, pinned_state, pinned_keys, pinned_managed) = (
             chosen("AH_DAEMON_DB_PATH"),
             chosen("AH_BIN"),
             chosen("XDG_STATE_HOME"),
             chosen(ah_local_db::TEST_INJECTED_KEYS_DIR_ENV),
+            chosen(ah_test_private_daemon::MANAGED_CONFIG_ENV),
         );
         // Keys come from the namespace, never from the host's OS keychain
         // (`specs/Encrypted-Chat-History-Database.md` § "Keys in tests").
@@ -150,6 +153,18 @@ impl PrivateDaemon {
             let state_home = self.home.join("xdg-state");
             let _ = std::fs::create_dir_all(&state_home);
             command.env("XDG_STATE_HOME", state_home);
+        }
+        // The host's managed file (`/etc/agent-harbor/users/<account>.toml`)
+        // is not under `home`; one that declares a server to enroll in would
+        // have this namespace's daemon dial that real server. Point the
+        // variable at a file that does not exist, so no managed layer loads
+        // (`ah_test_private_daemon::no_managed_config` says why it must not
+        // exist), unless the case names a managed file of its own.
+        if !pinned_managed {
+            ah_test_private_daemon::apply_env(
+                command,
+                &[ah_test_private_daemon::no_managed_config(&self.home)],
+            );
         }
         // A case about WHICH `ah` runs names its own.
         if !pinned_bin {
