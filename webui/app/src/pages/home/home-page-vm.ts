@@ -300,6 +300,8 @@ export function createHomePageVM(
     mocked: services.mocked,
     /** The deployment's note, shown above the chat. */
     deploymentNote: services.notice,
+    /** The app menu, as the task page's top bar has it. */
+    menuSections: services.menuSections,
     models: () => services.models?.() ?? [],
     changesSidebar: services.changesSidebar,
     /** Re-reads the tree and the open conversation now. */

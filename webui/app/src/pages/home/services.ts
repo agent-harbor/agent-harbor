@@ -11,6 +11,8 @@
 
 import type { Component } from 'solid-js';
 
+import type { NavSection } from '../../lib/nav-registry';
+
 import type { Conversation, ConversationSummary, Initiative, TreeSession, Turn } from './types';
 
 export interface StartConversationRequest {
@@ -65,4 +67,6 @@ export interface HomeServices {
    * (`VITE_HOME_DEMO_NOTE`); absent: none.
    */
   notice?: string;
+  /** The app menu's sections, as the task page's top bar shows them; absent: no menu. */
+  menuSections?: () => NavSection[];
 }

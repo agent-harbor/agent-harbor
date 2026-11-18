@@ -9,7 +9,9 @@
 
 import { createRoot, createSignal } from 'solid-js';
 
+import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
@@ -59,6 +61,8 @@ export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
   const { api, models } = sharedServices();
+  // The same app menu the task page's top bar builds from the platform's capabilities.
+  const { capabilities } = usePlatform();
   const changes = createChangesSidebarSlot(
     path => navigate(path),
     input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
@@ -71,6 +75,7 @@ export function createLiveHomeServices(
     pollMs: HOME_POLL_MS,
     models,
     changesSidebar: changes.component,
+    menuSections: () => getAppMenuSections(capabilities()),
     ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

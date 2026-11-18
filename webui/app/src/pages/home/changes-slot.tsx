@@ -84,6 +84,9 @@ export function createProbedChangesApi(opts: {
     managerChanges: conversationId => changes.then(a => a.managerChanges(conversationId)),
     sessionChanges: sessionId => changes.then(a => a.sessionChanges(sessionId)),
     needsYou: scope => changes.then(a => a.needsYou(scope)),
+    // A comment on a range goes to the Manager the way the ledger goes: the
+    // server's conversations when the ledger is the server's, else the mock.
+    sendToManager: input => areqs.then(a => a.sendToManager!(input)),
   };
 }
 

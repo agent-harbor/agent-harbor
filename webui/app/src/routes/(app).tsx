@@ -9,7 +9,7 @@ import { Navbar } from '../components/layout/Navbar';
 import { InboxNavigation } from '../components/common/InboxNavigation';
 import { AppFrame } from '../components/layout/AppFrame';
 import { FullScreenExit } from '../components/home/FullScreenExit';
-import { DASHBOARD_PATH } from '../pages/home/config';
+import { DASHBOARD_PATH, HOME_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
 import { apiClient } from '../lib/api';
@@ -38,7 +38,11 @@ const submitTemplate: SubmitWorkspaceTemplate = request =>
  * it (TDP-AREQ2): two bars with two breadcrumb trails said the same thing
  * twice. `/tasks/<id>` only; `/tasks` and other paths keep the navbar.
  */
-const hasOwnTopBar = (pathname: string) => /^\/tasks\/[^/]+/.test(pathname);
+const hasOwnTopBar = (pathname: string) =>
+  /^\/tasks\/[^/]+/.test(pathname) ||
+  // The home and Manager conversation pages share the task page's top bar.
+  pathname === HOME_PATH ||
+  /^\/c\/[^/]+/.test(pathname);
 
 export default function AppLayout(props: RouteSectionProps) {
   const location = useLocation();

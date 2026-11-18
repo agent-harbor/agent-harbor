@@ -17,6 +17,11 @@ import { InstructionsCard } from '../../components/task-details/InstructionsCard
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
 
 import { HomeTree } from '../../components/home/HomeTree';
+import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import {
+  PageTopBar,
+  TopBarIconButton,
+} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -134,13 +139,114 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   });
 
   return (
-    <>
+    <div class="flex h-full min-h-0 flex-col">
       <Title>
         {vm.conversation()?.title ? `${vm.conversation()!.title} — Agent Harbor` : 'Agent Harbor'}
       </Title>
+      {/* The task page's top bar (PageTopBar), so the home and conversation pages
+          and the task page share one header; the app's own navbar is not drawn
+          above it (routes/(app).tsx). */}
+      <PageTopBar
+        testId="home-top-bar"
+        left={
+          <>
+            <TaskDetailsSidebarToggleButton
+              side="left"
+              label="Toggle the conversations and initiatives tree"
+              active={vm.layout().isTaskListVisible}
+              onClick={() => vm.toggleTree()}
+            />
+            <Show when={vm.menuSections}>
+              {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
+            </Show>
+          </>
+        }
+        crumbs={
+          <div class="flex min-w-0 items-center gap-2">
+            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
+              {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
+            </h1>
+            <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
+              <span class="shrink-0 text-[10px] text-muted uppercase">
+                started by the Manager ({vm.conversation()!.origin})
+              </span>
+            </Show>
+            <Show when={vm.conversation()?.currentSessionId}>
+              {fork => (
+                <a
+                  class="shrink-0 font-mono text-[10px] text-secondary hover:text-heading"
+                  href={`/tasks/${encodeURIComponent(fork())}`}
+                  title="The fork serving the current turn: its terminal and activity"
+                  data-testid="home-live-fork"
+                >
+                  live: {fork()}
+                </a>
+              )}
+            </Show>
+          </div>
+        }
+        actions={
+          <>
+            <Show when={vm.conversation()}>
+              <Show
+                when={vm.conversation()?.state === 'settled'}
+                fallback={
+                  <button
+                    type="button"
+                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    data-testid="home-conversation-settle"
+                    onClick={() => vm.settle()}
+                  >
+                    Settle
+                  </button>
+                }
+              >
+                <button
+                  type="button"
+                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  data-testid="home-conversation-reopen"
+                  onClick={() => vm.reopen()}
+                >
+                  Reopen
+                </button>
+              </Show>
+            </Show>
+            <TopBarIconButton
+              label="Changes at the full width"
+              pressed={vm.fullWidth() === 'right'}
+              testId="home-changes-fullscreen"
+              onClick={() => vm.toggleChangesFullScreen()}
+            >
+              <svg
+                class="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
+                />
+              </svg>
+            </TopBarIconButton>
+          </>
+        }
+        right={
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            label="Toggle the changes sidebar"
+            active={vm.layout().isFilesVisible}
+            onClick={() => vm.toggleChanges()}
+          />
+        }
+      />
       {/* The task page's shell (TDP-AREQ17): the same collapsible left and right
           sidebars and toggles, with the home tree and the changes sidebar in them. */}
       <TaskDetailsShell
+        class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="home-page"
         taskListAlwaysVisible
@@ -171,89 +277,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             aria-label="Conversation"
             data-testid="home-chat"
           >
-            <header class="flex items-center gap-3 border-b border-bdr px-2 py-1.5">
-              <TaskDetailsSidebarToggleButton
-                side="left"
-                label="Toggle the conversations and initiatives tree"
-                active={vm.layout().isTaskListVisible}
-                onClick={() => vm.toggleTree()}
-              />
-              <h1 class="min-w-0 flex-1 truncate text-sm font-bold text-heading">
-                {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
-              </h1>
-              <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
-                <span class="text-[10px] text-muted uppercase">
-                  started by the Manager ({vm.conversation()!.origin})
-                </span>
-              </Show>
-              <Show when={vm.conversation()?.currentSessionId}>
-                {fork => (
-                  <a
-                    class="font-mono text-[10px] text-secondary hover:text-heading"
-                    href={`/tasks/${encodeURIComponent(fork())}`}
-                    title="The fork serving the current turn: its terminal and activity"
-                    data-testid="home-live-fork"
-                  >
-                    live: {fork()}
-                  </a>
-                )}
-              </Show>
-              <Show when={vm.conversation()}>
-                <Show
-                  when={vm.conversation()?.state === 'settled'}
-                  fallback={
-                    <button
-                      type="button"
-                      class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                      data-testid="home-conversation-settle"
-                      onClick={() => vm.settle()}
-                    >
-                      Settle
-                    </button>
-                  }
-                >
-                  <button
-                    type="button"
-                    class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                    data-testid="home-conversation-reopen"
-                    onClick={() => vm.reopen()}
-                  >
-                    Reopen
-                  </button>
-                </Show>
-              </Show>
-              <TaskDetailsSidebarToggleButton
-                side="right"
-                label="Toggle the changes sidebar"
-                active={vm.layout().isFilesVisible}
-                onClick={() => vm.toggleChanges()}
-              />
-              <button
-                type="button"
-                class="rounded p-1.5 text-muted transition-colors hover:text-primary"
-                title="Changes at the full width"
-                aria-label="Changes at the full width"
-                aria-pressed={vm.fullWidth() === 'right'}
-                data-testid="home-changes-fullscreen"
-                onClick={() => vm.toggleChangesFullScreen()}
-              >
-                <svg
-                  class="h-4 w-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                  />
-                </svg>
-              </button>
-            </header>
-
             <Show when={vm.deploymentNote}>
               <div
                 class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
@@ -375,6 +398,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           }}
         />
       </Show>
-    </>
+    </div>
   );
 }

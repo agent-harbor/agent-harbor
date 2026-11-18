@@ -22,7 +22,9 @@ import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
 import type { HomeApi, HomeServices } from '../../pages/home/services';
 import type { Initiative } from '../../pages/home/types';
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { StorybookProviders } from '../MockProviders';
+import { LOCAL_CAPABILITIES } from './task-details-mock-services';
 
 const meta = {
   title: 'Pages/Home',
@@ -56,6 +58,8 @@ function page(opts: PageOptions = {}) {
       navigate,
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],
+      // The same menu the app's top bar shows, over the task page stories' capabilities.
+      menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
       ...(opts.notice ? { notice: opts.notice } : {}),
       ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
     },
