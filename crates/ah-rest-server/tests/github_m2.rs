@@ -39,6 +39,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SIGNING_SECRET: &str = "test-github-webhook-secret";
+/// The last segment of the App's webhook URL, fixed at App registration. The
+/// server does not read it: a delivery is verified with the App-level secret
+/// and resolved by its `installation.id`.
 const WEBHOOK_SECRET: &str = "wh-secret-github-m2";
 const ORG_LOGIN: &str = "acme";
 const REPO_NAME: &str = "demo";
@@ -110,8 +113,9 @@ async fn seed_github_install(
             org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
-                "webhook_secret": WEBHOOK_SECRET,
-                "signing_secret": SIGNING_SECRET,
+                // No per-install routing or signing secret: deliveries are
+                // verified with the App-level secret and resolved by
+                // `installation_id` (operator decision 2026-11-18).
                 "installation_id": INSTALLATION_ID,
                 "bot_handle": "agent-harbor[bot]",
                 "repos": [
@@ -291,6 +295,15 @@ async fn github_app_install_callback() {
         metadata.get("account_type").and_then(|v| v.as_str()),
         Some("Organization"),
         "metadata carries account_type"
+    );
+    assert_eq!(
+        (
+            metadata.get("webhook_secret"),
+            metadata.get("signing_secret")
+        ),
+        (None, None),
+        "no per-install routing or signing secret is minted for a GitHub install \
+         (the App-level secret verifies every delivery)"
     );
     let repos = metadata.get("repos").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     assert_eq!(repos.len(), 2, "install metadata caches the repo list");

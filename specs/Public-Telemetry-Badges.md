@@ -348,25 +348,29 @@ or `/finalize`:
 
    The rules of the confirmation (badge milestone M3):
    - **Where deliveries arrive and how they are authenticated.** The forge confirmation rides on
-     the deliveries the Agent Harbor GitHub App and GitLab integration already send to
-     `POST /api/v1/chat/{github|gitlab}/webhook/{secret}`: no separate endpoint or secret is
-     registered. The handler resolves the install by the URL secret and verifies the delivery
-     against the install's signing secret before it reads anything else from it: GitHub's
-     `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the raw body under the App's webhook
-     secret), GitLab's `webhook-signature` (`t=<ts>,v1=` HMAC-SHA256 of `t=<ts>.<body>`, at most
-     5 minutes old) or legacy `X-Gitlab-Token` (the hook's secret token), each compared in
-     constant time. A missing or wrong signature is refused with `401` and writes nothing; a body
-     over 2 MiB is refused with `413` before the handler runs.
+     the deliveries the Agent Harbor GitHub App and GitLab integration already send to the chat
+     webhook receivers ([External-Conversation-Routing.md](External-Conversation-Routing.md#webhook-receivers-network--us)):
+     no separate endpoint or secret is registered. GitHub delivers every installation's events to
+     the App's single URL `POST /api/v1/chat/github/webhook/{segment}`; the handler verifies the
+     App-level `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the raw body under the App's
+     webhook secret) before it reads anything else, then resolves the install by the signed
+     payload's `installation.id` (operator decision 2026-11-18). GitLab delivers to the hook the
+     server registered for the install, `POST /api/v1/chat/gitlab/webhook/{install_id}/{secret}`
+     (operator decision 2026-11-17, option (a)); the install resolves by both, then the delivery
+     is verified against the hook's token: `webhook-signature` (`t=<ts>,v1=` HMAC-SHA256 of
+     `t=<ts>.<body>`, at most 5 minutes old) or legacy `X-Gitlab-Token`. Every comparison is
+     constant-time. A missing or wrong signature is refused with `401` and writes nothing; a
+     delivery whose install does not resolve is a `404` that writes nothing; a body over 2 MiB is
+     refused with `413` before the handler runs.
      On the real-hosted plane the installs are stored in the PostgreSQL relation
      `chat_org_installs` under the forced tenant floor
-     ([External-Conversation-Routing.md](External-Conversation-Routing.md#hosted-storage)), and
-     no delivery reaches the confirmation there: a multi-tenant server's tenant middleware answers
-     the route `401` before its handler (the route is not tenant-exempt), and the handler's
-     resolution by the URL secret alone, which names no organization, is refused by the hosted
-     install store. How the route is admitted and resolves its install on that plane is an open
-     decision
-     ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#open-decisions)); once it does, the
-     confirmation runs on the badge service pool, which the real-hosted server already opens.
+     ([External-Conversation-Routing.md](External-Conversation-Routing.md#hosted-storage)). Both
+     routes are exempt from the tenant middleware, and each resolves its install through an
+     id-keyed SECURITY DEFINER resolver
+     ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)); the
+     confirmation then runs on the badge service pool, which the real-hosted server opens at boot.
+     A GitHub installation that two organizations' installs both link resolves to neither, so its
+     merges are not confirmed until one of them is revoked.
    - **Repository.** Every remote the payload names for the request's repository (GitHub
      `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
      `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as
