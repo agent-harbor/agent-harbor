@@ -57,7 +57,8 @@ use ah_rest_api_contract::{
     ApprovalDecisionRecord, ApprovalDecisionRequest, ApprovalDocument, ApprovalListQuery,
     ApprovalOutcome, ApprovalRequest, ApprovalRequestLinks, ApprovalRequestList, ApprovalStep,
     ApprovalStepKind, ApprovalSurface, ApprovalVerdict, CreateApprovalRequest, LoginStatus,
-    PendingGrant, PreparedOrder, SessionEvent, WithdrawApprovalRequest,
+    PendingGrant, PreparedOrder, SITE_PACK_APPROVAL_CATEGORY, SessionEvent,
+    WithdrawApprovalRequest,
 };
 use axum::{
     Extension, Json,
@@ -179,6 +180,26 @@ fn parse_category(raw: &str) -> ServerResult<RequestCategory> {
                 "category must be one of publication.approve, spend.approve, legal.approve; got '{raw}'"
             ))
         })
+}
+
+/// The category a stored request's decider must hold: one of
+/// [`APPROVAL_CATEGORIES`], or, for a site pack's version
+/// ([`ApprovalStepKind::SitePack`], raised only by Agent Harbor's trust gate
+/// in `handlers/site_pack_approvals.rs`), exactly
+/// [`SITE_PACK_APPROVAL_CATEGORY`].
+fn decision_category(document: &ApprovalDocument) -> ServerResult<RequestCategory> {
+    if document.step.kind == ApprovalStepKind::SitePack {
+        return RequestCategory::parse(&document.category)
+            .filter(|category| *category == SITE_PACK_APPROVAL_CATEGORY)
+            .ok_or_else(|| {
+                ServerError::BadRequest(format!(
+                    "a site pack's approval request needs category {}; got '{}'",
+                    SITE_PACK_APPROVAL_CATEGORY.as_str(),
+                    document.category
+                ))
+            });
+    }
+    parse_category(&document.category)
 }
 
 pub(crate) fn parse_expiry(raw: &str) -> ServerResult<String> {
@@ -664,6 +685,14 @@ async fn raise_approval_for_session_with(
 ) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
     let expires_at = parse_expiry(&body.expires_at)?;
+    // A site pack's version is raised only by Agent Harbor's own trust gate
+    // (`handlers/site_pack_approvals.rs`), from the pack's bytes: a caller
+    // could otherwise word a card for a hash it chose.
+    if body.step.kind == ApprovalStepKind::SitePack {
+        return Err(ServerError::BadRequest(
+            "a site_pack step is raised only by Agent Harbor's site-pack trust gate".to_string(),
+        ));
+    }
 
     // `renderedFromTemplate` is Agent Harbor's statement, never the caller's.
     // When the agent supplies template fields, the text is rendered here from
@@ -1478,7 +1507,7 @@ pub async fn decide_approval_request(
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
     let record = load_request(&state, &tenant, &caller, &id).await?;
     let document = approval_document(&record)?;
-    let category = parse_category(&document.category)?;
+    let category = decision_category(&document)?;
 
     // No agent approves a request it or another agent raised (APR-AREQ2).
     if caller.kind != ApprovalActorKind::Person {
