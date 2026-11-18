@@ -6,8 +6,8 @@
  *
  * The shapes are the ones `ux-changes` proposed to `ux-ledger`
  * (`~/ah/ux-changes-questions.md`, P1); JSON is snake_case like
- * `crates/ah-rest-server/src/review_record.rs`. `changes-mock.ts`
- * implements the same `ChangesApi` until the server routes land.
+ * `crates/ah-rest-server/src/review_record.rs`. Storybook injects the stand-in
+ * (`changes-mock.ts`) that implements the same `ChangesApi`.
  */
 
 import { SESSION_CHANGES_PATH } from './changes-config';
@@ -110,6 +110,12 @@ export interface FileChange {
   wide_blast_radius: boolean;
   /** Unified diff for the Code tab, when the server includes it. */
   patch?: string;
+  /**
+   * One line on what a spec file's change does (the Spec Changes tab). Absent
+   * from the server's record; `specSummary` derives one from its AREQ changes
+   * and its diff when a source does not write it.
+   */
+  summary?: string;
 }
 
 export interface AreqChange {
@@ -151,6 +157,39 @@ export interface BranchChanges {
   byCommit: ChangeGroup[];
 }
 
+export type VerificationStatus = 'passing' | 'failing' | 'pending';
+
+/** One `*** Verification` entry of a milestone (RS-AREQ5). */
+export interface VerificationEntry {
+  name: string;
+  description?: string;
+  status: VerificationStatus;
+  /** The test's file, repository-relative. */
+  file?: string;
+  /** The scope's changes add this test (RS-AREQ9: "the tests the changes add marked as added"). */
+  added?: boolean;
+}
+
+/**
+ * One milestone as the Tests and Implementation Details tabs show it
+ * (RS-AREQ5, RS-AREQ6): read from the milestones file the scope changes.
+ */
+export interface MilestoneReview {
+  /** The milestones file, repository-relative. */
+  file: string;
+  /** `FM16`, `M3`. */
+  id: string;
+  title: string;
+  status: string;
+  /** The branch it was read from (the Manager scope has several). */
+  branch?: string;
+  verifications: VerificationEntry[];
+  /** `*** Implementation Details`, as written. */
+  implementationDetails: string;
+  /** `*** Key Source Files`, repository-relative paths. */
+  keySourceFiles: string[];
+}
+
 export interface NeedsYouItem {
   id: string;
   kind: 'feedback' | 'approval';
@@ -176,6 +215,36 @@ export interface ChangesApi {
   managerChanges(conversationId?: string): Promise<BranchChanges[]>;
   sessionChanges(sessionId: string): Promise<BranchChanges>;
   needsYou(scope: ChangesScope): Promise<NeedsYouItem[]>;
+  /**
+   * Sends an operator turn to the Manager (a range comment on an AREQ or a diff):
+   * `POST /api/v1/manager/conversations/{id}/turns {text}` into the conversation the
+   * AREQ came from, or `POST /api/v1/manager/conversations {message}` to start one
+   * when there is none. Optional so a wrapper client that predates it still types;
+   * the sidebar then uses the REST route directly (`sendToManagerOverHttp`).
+   */
+  sendToManager?(input: ManagerCommentInput): Promise<ManagerCommentResult>;
+  /**
+   * The milestones of the scope's branches, with their Verification entries and
+   * Implementation Details (the Tests and Implementation Details tabs). Absent:
+   * those tabs list the changed files alone.
+   */
+  milestoneReviews?(branches: readonly BranchChanges[]): Promise<MilestoneReview[]>;
+  /** `GET /api/v1/tasks/{id}/review-record` (RS-AREQ7): one task's record, ungrouped. */
+  reviewRecord?(taskId: string): Promise<ReviewRecord>;
+}
+
+export interface ManagerCommentInput {
+  /** The conversation to post into; absent or `null` starts a new conversation. */
+  conversationId?: string | null;
+  /** The operator turn, Markdown (`managerCommentText`). */
+  text: string;
+}
+
+export interface ManagerCommentResult {
+  /** The conversation the turn landed in (the new one, when one was started). */
+  conversationId: string;
+  /** The posted turn's `seq`, when the server answered with it. */
+  seq?: number;
 }
 
 export function emptyReviewRecord(): ReviewRecord {
@@ -200,6 +269,28 @@ export class ChangesApiError extends Error {
 }
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+/** The two Manager-conversation routes a range comment uses (ux-ledger API v1.1 §2). */
+export async function sendToManagerOverHttp(
+  input: ManagerCommentInput,
+  call: <T>(method: string, path: string, body?: unknown) => Promise<T>,
+): Promise<ManagerCommentResult> {
+  if (input.conversationId) {
+    const turn = await call<{ seq?: number }>(
+      'POST',
+      `/api/v1/manager/conversations/${encodeURIComponent(input.conversationId)}/turns`,
+      { text: input.text },
+    );
+    return {
+      conversationId: input.conversationId,
+      ...(typeof turn?.seq === 'number' ? { seq: turn.seq } : {}),
+    };
+  }
+  const conversation = await call<{ id: string }>('POST', '/api/v1/manager/conversations', {
+    message: input.text,
+  });
+  return { conversationId: conversation.id };
+}
 
 /** The real client: plain `fetch` against the REST server. */
 export function createHttpChangesApi(options?: {
@@ -261,5 +352,8 @@ export function createHttpChangesApi(options?: {
           )}`,
         )
       ).items,
+    sendToManager: input => sendToManagerOverHttp(input, call),
+    reviewRecord: taskId =>
+      call<ReviewRecord>('GET', `/api/v1/tasks/${encodeURIComponent(taskId)}/review-record`),
   };
 }

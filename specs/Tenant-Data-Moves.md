@@ -74,12 +74,10 @@ whole (a database lift). By the operator's decision of 2026-11-17 the lift,
 including its sessions, recordings and history, is specified in the
 platform repo's `specs/Platform-On-Prem-Migration.md`, together with the
 governance state, identity configuration, executor re-homing and cutover
-that spec already owns. At the platform checkout's `8ec8983a`
-(2026-11-15) that spec describes a signed export bundle for hosted →
-on-premise moves and no lift. Its plan
-`specs/Confidential-Per-Org-Databases.milestones.org` CPO.M8 plans a lift
-for confidential organizations only. Specifying the lift for every tenant
-is an amendment of that spec, made in the platform repo.
+that spec already owns. The lift for every tenant is drafted there, awaiting
+the operator's approval, in § "Tenant database lift" (platform `7ca1f49e`,
+2026-11-18), and the platform plan's CPO.M8 is widened from confidential
+organizations to every tenant.
 
 ## Implementation Status
 

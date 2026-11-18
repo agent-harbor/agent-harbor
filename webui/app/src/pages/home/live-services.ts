@@ -8,15 +8,22 @@
  */
 
 import { createRoot, createSignal } from 'solid-js';
+import { useSearchParams } from '@solidjs/router';
 
+import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
+import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
+import {
+  createLiveWorkspaceSidebarServices,
+  routerUrlQuery,
+  sharedHomeApi,
+} from '../../components/sidebar/live-services';
 import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
-import { createChangesSidebarSlot } from './changes-slot';
-import { createFixtureHomeApi } from './fixture-api';
-import { sessionToTreeSession } from './home-tree';
-import { createRestHomeApi, type RestHomeApi } from './rest-api';
+import { createHomeChangesApi } from './changes-slot';
+import type { RestHomeApi } from './rest-api';
 import type { HomeServices } from './services';
 
 interface Shared {
@@ -33,12 +40,8 @@ let shared: Shared | undefined;
 
 function sharedServices(): Shared {
   if (shared) return shared;
-  const api = createRestHomeApi({
-    fetch: createAuthAwareFetch(),
-    fallback: createFixtureHomeApi(),
-    listSessions: async () =>
-      (await apiClient.listSessions({ perPage: 200 })).items.map(sessionToTreeSession),
-  });
+  // The same API the sidebar reads, so a conversation started here is in its tree.
+  const api = sharedHomeApi();
   const [models, setModels] = createRoot(() => createSignal<string[]>([]));
   if (typeof window !== 'undefined') {
     apiClient.listAgents().then(
@@ -59,18 +62,37 @@ export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
   const { api, models } = sharedServices();
-  const changes = createChangesSidebarSlot(
-    path => navigate(path),
+  // The same app menu the task page's top bar builds from the platform's capabilities.
+  const { capabilities, webSession } = usePlatform();
+  // The sidebar's history search is mirrored in `?q=`, as on the task page.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const changes = createHomeChangesApi(
     input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
+    {
+      read: async (sessionId, path) =>
+        (await apiClient.readSessionFile(sessionId, path)).blob.text(),
+    },
   );
   return {
     api,
     // The banner names every read that is a fixture or a mock, the sidebar's too.
     mocked: () => [...api.mocked(), ...changes.mocked()],
     navigate,
+    sidebar: createLiveWorkspaceSidebarServices(
+      path => navigate(path),
+      routerUrlQuery(
+        () => searchParams as Record<string, string | string[] | undefined>,
+        (next, options) => setSearchParams(next, options),
+      ),
+    ),
     pollMs: HOME_POLL_MS,
     models,
-    changesSidebar: changes.component,
+    changes,
+    // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.
+    menuSections: () =>
+      getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),
+    // The workspace switcher, wired as the app's navbar wires it.
+    workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
     ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

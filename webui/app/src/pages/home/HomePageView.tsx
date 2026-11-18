@@ -2,26 +2,33 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the tree
- * on the left, the Manager conversation as a chat in the middle with an input
+ * The home page (specs/WebUI-PRD.md § Home: the Conversation Page): the left
+ * sidebar (the task page's own, `WorkspaceSidebar`), the Manager conversation as a chat in the middle with an input
  * that names no model or repository, and the changes sidebar on the right
  * (WHOME-AREQ1..WHOME-AREQ6, TDP-AREQ17). Renders only from its ViewModel and
  * from components (WTA-AREQ3).
  */
 
 import { Title } from '@solidjs/meta';
-import { Dynamic } from 'solid-js/web';
 import { For, Show, createEffect, on, type JSX } from 'solid-js';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
 
-import { HomeTree } from '../../components/home/HomeTree';
+import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
+import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
+import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { InboxNavigation } from '../../components/common/InboxNavigation';
+import {
+  PageTopBar,
+  TopBarIconButton,
+} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../../components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Turn as TurnRecord } from './types';
 
@@ -90,7 +97,7 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
       data-testid="home-changes-sidebar"
     >
       <Show
-        when={props.vm.changesSidebar}
+        when={props.vm.changes}
         fallback={
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
@@ -101,7 +108,15 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           </div>
         }
       >
-        {sidebar => <Dynamic component={sidebar()} scope={scope()} />}
+        {api => (
+          <ReviewSidebar
+            api={api()}
+            scope={scope()}
+            onOpenConversation={props.vm.openConversation}
+            onOpenSession={props.vm.openSession}
+            class="min-h-0 flex-1"
+          />
+        )}
       </Show>
     </aside>
   );
@@ -134,99 +149,135 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   });
 
   return (
-    <>
+    <div class="flex h-full min-h-0 flex-col">
       <Title>
         {vm.conversation()?.title ? `${vm.conversation()!.title} — Agent Harbor` : 'Agent Harbor'}
       </Title>
+      {/* The task page's top bar (PageTopBar), so the home and conversation pages
+          and the task page share one header; the app's own navbar is not drawn
+          above it (routes/(app).tsx). */}
+      <PageTopBar
+        testId="home-top-bar"
+        left={
+          <>
+            <TaskDetailsSidebarToggleButton
+              side="left"
+              label="Toggle the conversations and initiatives tree"
+              active={vm.layout().isTaskListVisible}
+              onClick={() => vm.toggleTree()}
+            />
+            <Show when={vm.menuSections}>
+              {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
+            </Show>
+          </>
+        }
+        crumbs={
+          <div class="flex min-w-0 items-center gap-2">
+            {/* The workspace switcher leads the crumbs, as on the task page. */}
+            <div class="flex flex-none items-center gap-1">
+              <PageWorkspaceSwitcher services={vm.workspaceSwitcher} separator />
+            </div>
+            <h1 class="min-w-0 truncate text-sm font-semibold text-heading">
+              {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
+            </h1>
+            <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
+              <span class="shrink-0 text-[10px] text-muted uppercase">
+                started by the Manager ({vm.conversation()!.origin})
+              </span>
+            </Show>
+            <Show when={vm.conversation()?.currentSessionId}>
+              {fork => (
+                <a
+                  class="shrink-0 font-mono text-[10px] text-secondary hover:text-heading"
+                  href={`/tasks/${encodeURIComponent(fork())}`}
+                  title="The fork serving the current turn: its terminal and activity"
+                  data-testid="home-live-fork"
+                >
+                  live: {fork()}
+                </a>
+              )}
+            </Show>
+          </div>
+        }
+        actions={
+          <>
+            {/* The inbox's ‹ Prev, Next › and bell, as on the task page; it draws
+                nothing without the app's InboxProvider (Storybook, tests). */}
+            <InboxNavigation />
+            <Show when={vm.conversation()}>
+              <Show
+                when={vm.conversation()?.state === 'settled'}
+                fallback={
+                  <button
+                    type="button"
+                    class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                    data-testid="home-conversation-settle"
+                    onClick={() => vm.settle()}
+                  >
+                    Settle
+                  </button>
+                }
+              >
+                <button
+                  type="button"
+                  class="h-7 rounded border border-bdr px-2 text-[11px] text-secondary hover:text-heading"
+                  data-testid="home-conversation-reopen"
+                  onClick={() => vm.reopen()}
+                >
+                  Reopen
+                </button>
+              </Show>
+            </Show>
+            <TopBarIconButton
+              label="Changes at the full width"
+              pressed={vm.fullWidth() === 'right'}
+              testId="home-changes-fullscreen"
+              onClick={() => vm.toggleChangesFullScreen()}
+            >
+              <svg
+                class="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
+                />
+              </svg>
+            </TopBarIconButton>
+          </>
+        }
+        right={
+          <TaskDetailsSidebarToggleButton
+            side="right"
+            label="Toggle the changes sidebar"
+            active={vm.layout().isFilesVisible}
+            onClick={() => vm.toggleChanges()}
+          />
+        }
+      />
       {/* The task page's shell (TDP-AREQ17): the same collapsible left and right
-          sidebars and toggles, with the home tree and the changes sidebar in them. */}
+          sidebars and toggles, with the left sidebar and the changes sidebar in them. */}
       <TaskDetailsShell
+        class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="home-page"
         taskListAlwaysVisible
-        taskList={
-          <HomeTree
-            tree={vm.tree()}
-            selectedConversationId={vm.conversationId()}
-            isExpanded={vm.isExpanded}
-            onToggle={vm.toggle}
-            historyOpen={vm.historyOpen()}
-            onToggleHistory={vm.toggleHistory}
-            initiativesShown={vm.initiativesShown}
-            allInitiatives={vm.allInitiatives()}
-            onToggleAllInitiatives={vm.toggleAllInitiatives}
-            onNewConversation={vm.newConversation}
-            onOpenConversation={vm.openConversation}
-            onOpenSession={vm.openSession}
-            onFullScreen={vm.openFullScreen}
-            loading={!vm.loaded()}
-          />
-        }
+        filesAlwaysVisible
+        resizable
+        expanded={vm.fullWidth()}
+        onExpandedChange={vm.setFullWidth}
+        taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
             class="flex min-h-0 min-w-0 flex-1 flex-col"
             aria-label="Conversation"
             data-testid="home-chat"
           >
-            <header class="flex items-center gap-3 border-b border-bdr px-2 py-1.5">
-              <TaskDetailsSidebarToggleButton
-                side="left"
-                label="Toggle the conversations and initiatives tree"
-                active={vm.layout().isTaskListVisible}
-                onClick={() => vm.toggleTree()}
-              />
-              <h1 class="min-w-0 flex-1 truncate text-sm font-bold text-heading">
-                {vm.conversationId() ? (vm.conversation()?.title ?? '…') : 'New conversation'}
-              </h1>
-              <Show when={vm.conversation()?.origin && vm.conversation()!.origin !== 'operator'}>
-                <span class="text-[10px] text-muted uppercase">
-                  started by the Manager ({vm.conversation()!.origin})
-                </span>
-              </Show>
-              <Show when={vm.conversation()?.currentSessionId}>
-                {fork => (
-                  <a
-                    class="font-mono text-[10px] text-secondary hover:text-heading"
-                    href={`/tasks/${encodeURIComponent(fork())}`}
-                    title="The fork serving the current turn: its terminal and activity"
-                    data-testid="home-live-fork"
-                  >
-                    live: {fork()}
-                  </a>
-                )}
-              </Show>
-              <Show when={vm.conversation()}>
-                <Show
-                  when={vm.conversation()?.state === 'settled'}
-                  fallback={
-                    <button
-                      type="button"
-                      class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                      data-testid="home-conversation-settle"
-                      onClick={() => vm.settle()}
-                    >
-                      Settle
-                    </button>
-                  }
-                >
-                  <button
-                    type="button"
-                    class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                    data-testid="home-conversation-reopen"
-                    onClick={() => vm.reopen()}
-                  >
-                    Reopen
-                  </button>
-                </Show>
-              </Show>
-              <TaskDetailsSidebarToggleButton
-                side="right"
-                label="Toggle the changes sidebar"
-                active={vm.layout().isFilesVisible}
-                onClick={() => vm.toggleChanges()}
-              />
-            </header>
-
             <Show when={vm.deploymentNote}>
               <div
                 class="border-b border-sky-500/30 bg-sky-500/10 px-4 py-1 text-[11px] text-sky-300"
@@ -348,6 +399,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           }}
         />
       </Show>
-    </>
+    </div>
   );
 }

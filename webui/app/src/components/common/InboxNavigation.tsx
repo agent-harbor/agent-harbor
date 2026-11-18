@@ -73,8 +73,8 @@ export function InboxNavigation() {
       if (open() && root && !root.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      // Consumed only when it closed something, so a page-level Escape (the
-      // full-screen dashboard's exit) does not also act on the same press.
+      // Consumed only when it closed something, so a page-level Escape (a
+      // widened sidebar's narrowing) does not also act on the same press.
       if (event.key === 'Escape' && open()) {
         setOpen(false);
         event.preventDefault();

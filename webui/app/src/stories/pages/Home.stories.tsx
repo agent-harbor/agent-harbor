@@ -8,21 +8,28 @@
  * state the operator reviews: a new and an open conversation, loading,
  * empty, a server error, a missing conversation, the mock banner, the
  * deployment note, a real workspace's number of initiatives, and the changes
- * sidebar mounted.
+ * sidebar's placeholder. Every story injects the changes stand-in
+ * (`changes-mock.ts`), a fake inbox (the top bar's ‹ Prev, bell and Next ›) and a fake
+ * workspace switcher, as the /home demo shows them.
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import { AppFrame } from '../../components/layout/AppFrame';
-import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
-import { resolveChangesApi } from '../../components/changes-sidebar/changes-client';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
 import { createFixtureHomeApi } from '../../pages/home/fixture-api';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
-import type { HomeApi, HomeServices } from '../../pages/home/services';
+import type { HomeApi } from '../../pages/home/services';
 import type { Initiative } from '../../pages/home/types';
+import { getAppMenuSections } from '../../lib/nav-registry';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
+import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import { LOCAL_CAPABILITIES } from './task-details-mock-services';
 
 const meta = {
   title: 'Pages/Home',
@@ -38,7 +45,8 @@ interface PageOptions {
   api?: Partial<HomeApi>;
   mocked?: string[];
   notice?: string;
-  changesSidebar?: HomeServices['changesSidebar'];
+  /** `null`: no changes service (the placeholder); absent: the changes stand-in. */
+  changes?: ChangesApi | null;
 }
 
 /** The page over the fixture; following a conversation link stays in the story. */
@@ -49,23 +57,40 @@ function page(opts: PageOptions = {}) {
     if (match) setConversationId(decodeURIComponent(match[1]!));
     else if (path === '/home' || path === '/') setConversationId(undefined);
   };
+  // One fixture behind the page and its sidebar: a conversation started shows in the tree.
+  const api = { ...createFixtureHomeApi(), ...opts.api };
   const vm = createHomePageVM(
     {
-      api: { ...createFixtureHomeApi(), ...opts.api },
+      api,
       mocked: () => opts.mocked ?? [],
       navigate,
+      // The left sidebar's stand-in, the very one the task page's stories inject.
+      sidebar: createStandInWorkspaceSidebarServices({
+        tree: api,
+        navigate,
+        pollMs: 2_000,
+        mocked: () => opts.mocked ?? [],
+      }),
       pollMs: 2_000,
       models: () => ['claude-opus', 'gpt-5'],
+      // The same menu the app's top bar shows, over the task page stories' capabilities.
+      menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
       ...(opts.notice ? { notice: opts.notice } : {}),
-      ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+      // The right sidebar's stand-in: the Manager's branches, the ledger, their milestones.
+      ...(opts.changes === null
+        ? {}
+        : { changes: opts.changes ?? createMockChangesApi({ latencyMs: 120 }) }),
+      workspaceSwitcher: createFakeWorkspaceSwitcher(),
     },
     { conversationId },
   );
   return (
     <StorybookProviders>
-      <AppFrame>
-        <HomePageView vm={vm} />
-      </AppFrame>
+      <FakeInboxProvider>
+        <AppFrame>
+          <HomePageView vm={vm} />
+        </AppFrame>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
@@ -168,13 +193,10 @@ export const ManyInitiatives: Story = {
 
 /** ux-changes' changes sidebar in the right column, over its own mock (WHOME-AREQ6). */
 export const WithChangesSidebar: Story = {
-  render: () => {
-    const api = resolveChangesApi('?mock=1');
-    return page({
-      conversationId: 'conv-areq-ledger',
-      changesSidebar: props => (
-        <ChangesSidebar api={api} scope={props.scope} class="min-h-0 flex-1" />
-      ),
-    });
-  },
+  render: () => page({ conversationId: 'conv-areq-ledger' }),
+};
+
+/** No changes sidebar supplied: the right column's placeholder. */
+export const NoChangesSidebar: Story = {
+  render: () => page({ conversationId: 'conv-areq-ledger', changes: null }),
 };

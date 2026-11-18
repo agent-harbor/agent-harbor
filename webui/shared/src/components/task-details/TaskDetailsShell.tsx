@@ -10,7 +10,7 @@
  * sources for the task list, activity timeline, and file diff panels.
  */
 
-import { Show, type JSX } from 'solid-js';
+import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
 
@@ -27,6 +27,25 @@ export interface TaskDetailsShellProps {
    * page's tree) keeps it on narrow windows too.
    */
   taskListAlwaysVisible?: boolean;
+  /**
+   * Show the files sidebar at every width. By default it shows from the `xl`
+   * breakpoint up (in the resizable mode from `md` up, narrowed to fit, and at
+   * any width while it is widened to the full width), so that a phone keeps
+   * the centre column.
+   */
+  filesAlwaysVisible?: boolean;
+  /**
+   * Resizable sidebars (the operator's design, 2026-11-18): drag handles
+   * between the columns, and either sidebar can be widened to the full
+   * width, with a fast animation; each sidebar is a CSS container, so its
+   * content reflows into columns of cards as it grows. Absent: the fixed
+   * widths above.
+   */
+  resizable?: boolean;
+  /** The sidebar shown at the full width, when one is (`resizable` only). */
+  expanded?: 'left' | 'right' | null;
+  /** Called when a handle's double-click or Escape changes `expanded`. */
+  onExpandedChange?: (side: 'left' | 'right' | null) => void;
 }
 
 export interface TaskDetailsSidebarToggleButtonProps {
@@ -69,6 +88,296 @@ export function TaskDetailsSidebarToggleButton(
 
 export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
   return (
+    <Show when={props.resizable} fallback={<FixedShell {...props} />}>
+      <ResizableShell {...props} />
+    </Show>
+  );
+}
+
+const MIN_SIDEBAR = 220;
+const MIN_CENTER = 360;
+
+/**
+ * The widths the two sidebars get in a shell `width` px wide: what the viewer
+ * dragged them to, narrowed (the right one first, then the left, never below
+ * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px. A
+ * sidebar the viewer turned on therefore always shows, whatever the window's
+ * breakpoint (the operator, 2026-11-18: "The button for toggling the right
+ * sidebar also still doesn't work" — below the `xl` breakpoint it used to be
+ * hidden by CSS whatever the toggle said).
+ */
+export function fitSidebarWidths(input: {
+  width: number;
+  left: number;
+  right: number;
+  leftVisible: boolean;
+  rightVisible: boolean;
+}): { left: number; right: number } {
+  let left = input.leftVisible ? input.left : 0;
+  let right = input.rightVisible ? input.right : 0;
+  let excess = left + right + MIN_CENTER - input.width;
+  if (excess > 0 && input.rightVisible) {
+    const give = Math.min(excess, Math.max(0, right - MIN_SIDEBAR));
+    right -= give;
+    excess -= give;
+  }
+  if (excess > 0 && input.leftVisible) {
+    const give = Math.min(excess, Math.max(0, left - MIN_SIDEBAR));
+    left -= give;
+  }
+  return { left, right };
+}
+
+/** How far past the centre's minimum a drag must go to widen a sidebar to the full width. */
+export const FULL_WIDTH_OVERSHOOT = 80;
+
+/** How far an arrow key moves a handle. */
+export const RESIZE_KEY_STEP = 24;
+
+/** Whether `el` takes typed text, where Escape belongs to the field. */
+const isEditable = (el: EventTarget | null) =>
+  el instanceof HTMLElement &&
+  (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+
+/**
+ * A drag handle between two columns; double-click widens its sidebar to the
+ * full width. It is a focusable separator too: ArrowLeft and ArrowRight move
+ * it by {@link RESIZE_KEY_STEP} pixels, Enter toggles the full width.
+ */
+function ResizeHandle(props: {
+  side: 'left' | 'right';
+  /** The sidebar's width and its bounds, for assistive technology. */
+  value: number;
+  min: number;
+  max: number;
+  onDrag: (dx: number) => void;
+  onDragEnd: () => void;
+  onToggleFull: () => void;
+  /** Extra classes (the breakpoint that hides the handle with its sidebar). */
+  class?: string | undefined;
+}): JSX.Element {
+  let stop: (() => void) | undefined;
+  onCleanup(() => stop?.());
+  const start = (e: PointerEvent & { currentTarget: HTMLDivElement }) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    stop?.();
+    const handle = e.currentTarget;
+    const pointerId = e.pointerId;
+    // Captured, the handle keeps the pointer's events while it is over an
+    // iframe or off the window, and a lost capture ends the drag.
+    let captured = false;
+    try {
+      handle.setPointerCapture(pointerId);
+      captured = handle.hasPointerCapture(pointerId);
+    } catch {
+      captured = false;
+    }
+    const target: HTMLElement | Window = captured ? handle : window;
+    let last = e.clientX;
+    const move = (ev: Event) => {
+      const pe = ev as PointerEvent;
+      if (pe.pointerId !== pointerId) return;
+      props.onDrag(pe.clientX - last);
+      last = pe.clientX;
+    };
+    const end = () => {
+      if (stop !== end) return;
+      stop = undefined;
+      target.removeEventListener('pointermove', move);
+      target.removeEventListener('pointerup', end);
+      target.removeEventListener('pointercancel', end);
+      handle.removeEventListener('lostpointercapture', end);
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+      } catch {
+        // already released
+      }
+      props.onDragEnd();
+    };
+    stop = end;
+    target.addEventListener('pointermove', move);
+    target.addEventListener('pointerup', end);
+    target.addEventListener('pointercancel', end);
+    handle.addEventListener('lostpointercapture', end);
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      props.onDrag(e.key === 'ArrowLeft' ? -RESIZE_KEY_STEP : RESIZE_KEY_STEP);
+      props.onDragEnd();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      props.onToggleFull();
+    }
+  };
+  return (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation="vertical"
+      aria-label={props.side === 'left' ? 'Resize the left sidebar' : 'Resize the right sidebar'}
+      aria-valuenow={Math.round(props.value)}
+      aria-valuemin={Math.round(props.min)}
+      aria-valuemax={Math.round(Math.max(props.min, props.max))}
+      title="Drag or use the arrow keys to resize; double-click or Enter for full width"
+      class={`group relative w-1 flex-none cursor-col-resize touch-none bg-bdr-subtle/40 transition-colors hover:bg-brand/50 focus-visible:bg-brand/70 focus-visible:outline-none ${props.class ?? ''}`}
+      data-testid={`task-details-${props.side}-resize-handle`}
+      onPointerDown={start}
+      onKeyDown={onKeyDown}
+      onDblClick={() => props.onToggleFull()}
+    />
+  );
+}
+
+function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
+  let root: HTMLDivElement | undefined;
+  const [left, setLeft] = createSignal(288);
+  const [right, setRight] = createSignal(384);
+  const [dragging, setDragging] = createSignal(false);
+  // The shell's own width, followed as the window (or the Storybook canvas) resizes.
+  const [rootWidth, setRootWidth] = createSignal(1440);
+  const width = () => rootWidth();
+  onMount(() => {
+    if (!root) return;
+    setRootWidth(root.clientWidth || 1440);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
+    observer.observe(root);
+    onCleanup(() => observer.disconnect());
+  });
+  const fitted = () =>
+    fitSidebarWidths({
+      width: width(),
+      left: left(),
+      right: right(),
+      leftVisible: props.layout.isTaskListVisible,
+      rightVisible: props.layout.isFilesVisible,
+    });
+  const clamp = (w: number, other: number) =>
+    Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
+  // The other sidebar's width as drawn (fitted to the shell), not as dragged:
+  // below the widths that fit both, the drawn one is narrower, and measuring
+  // against the dragged one would stop (and widen) a sidebar too early.
+  const otherWidth = (side: 'left' | 'right') => fitted()[side === 'left' ? 'right' : 'left'];
+  const toggleFull = (side: 'left' | 'right') =>
+    props.onExpandedChange?.(props.expanded === side ? null : side);
+  // Where the pointer would have put the edge, unclamped, since the drag began:
+  // the width stops at the centre's minimum, but the pointer goes on.
+  let raw: number | undefined;
+  // Dragging a sidebar past the centre's minimum (by FULL_WIDTH_OVERSHOOT)
+  // widens it to the full width, with the fast animation.
+  const drag = (side: 'left' | 'right', dx: number) => {
+    // Once widened, the rest of the drag is ignored and leaves the widening's
+    // animation running (a drag turns transitions off).
+    if (props.expanded) return;
+    setDragging(true);
+    // From the width as drawn, which a narrow shell fits below the dragged one.
+    raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
+    if (raw > width() - otherWidth(side) - MIN_CENTER + FULL_WIDTH_OVERSHOOT) {
+      raw = undefined;
+      setDragging(false);
+      props.onExpandedChange?.(side);
+      return;
+    }
+    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+  };
+  const dragEnd = () => {
+    raw = undefined;
+    setDragging(false);
+  };
+  onMount(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // Escape in a field is the field's (a draft, a composition), not the layout's.
+      if (e.key === 'Escape' && props.expanded && !e.defaultPrevented && !isEditable(e.target)) {
+        e.preventDefault();
+        props.onExpandedChange?.(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+  });
+  const sideStyle = (side: 'left' | 'right') => {
+    const full = props.expanded === side;
+    const hidden = props.expanded !== null && props.expanded !== undefined && !full;
+    return {
+      width: full ? '100%' : hidden ? '0px' : `${fitted()[side]}px`,
+      transition: dragging() ? 'none' : 'width 150ms ease-out',
+    };
+  };
+  const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
+  // Only on a phone-sized window (below md) do the sidebars give way to the
+  // centre, unless the page keeps them at every width or the sidebar is widened
+  // to the full width. Above that a sidebar shows whenever its toggle is on,
+  // narrowed to fit (`fitSidebarWidths`): a breakpoint that hid it anyway made
+  // the toggle look dead on a 1280 px window.
+  const leftNarrowHidden = () => !props.taskListAlwaysVisible && props.expanded !== 'left';
+  const rightNarrowHidden = () => !props.filesAlwaysVisible && props.expanded !== 'right';
+  return (
+    <div
+      ref={root}
+      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      data-testid={props.testId ?? 'task-details-shell'}
+      data-expanded={props.expanded ?? undefined}
+    >
+      <Show when={props.layout.isTaskListVisible}>
+        <aside
+          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay`}
+          style={sideStyle('left')}
+          data-testid="task-details-task-list-panel"
+        >
+          {props.taskList}
+        </aside>
+        <Show when={!props.expanded}>
+          <ResizeHandle
+            side="left"
+            value={left()}
+            min={MIN_SIDEBAR}
+            max={width() - otherWidth('left') - MIN_CENTER}
+            onDrag={dx => drag('left', dx)}
+            onDragEnd={dragEnd}
+            onToggleFull={() => toggleFull('left')}
+            class={leftNarrowHidden() ? 'hidden md:block' : undefined}
+          />
+        </Show>
+      </Show>
+
+      <section
+        class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay"
+        classList={{ hidden: centerHidden() }}
+        data-testid="task-details-activity-panel"
+      >
+        {props.center}
+      </section>
+
+      <Show when={props.layout.isFilesVisible}>
+        <Show when={!props.expanded}>
+          <ResizeHandle
+            side="right"
+            value={right()}
+            min={MIN_SIDEBAR}
+            max={width() - otherWidth('right') - MIN_CENTER}
+            onDrag={dx => drag('right', dx)}
+            onDragEnd={dragEnd}
+            onToggleFull={() => toggleFull('right')}
+            class={rightNarrowHidden() ? 'hidden md:block' : undefined}
+          />
+        </Show>
+        <aside
+          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-page`}
+          style={sideStyle('right')}
+          data-testid="task-details-files-panel"
+        >
+          {props.files}
+        </aside>
+      </Show>
+    </div>
+  );
+}
+
+function FixedShell(props: TaskDetailsShellProps): JSX.Element {
+  return (
     <div
       class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
@@ -97,7 +406,7 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 
       <Show when={props.layout.isFilesVisible}>
         <aside
-          class="hidden min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page xl:flex"
+          class={`${props.filesAlwaysVisible ? 'flex' : 'hidden xl:flex'} min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page`}
           data-testid="task-details-files-panel"
         >
           {props.files}

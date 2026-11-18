@@ -513,7 +513,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                     .find(|(key, _)| key == RUNTIME_ROOT_ENV)
                     .map(|(_, value)| value.as_os_str());
                 let same_package = instance_running
-                    && runs_this_package(pf.pid, client_runtime_root).unwrap_or(false)
+                    && runs_this_package(&pf, client_runtime_root).unwrap_or(false)
                     && opts.expected_version.as_deref().is_some_and(|expected_version| {
                         payload_version_matches(
                             &payload_version_without_binary(&pf.version),
@@ -1218,14 +1218,8 @@ mod tests {
             version: "test".into(),
             started_at: "now".into(),
             control_sock: directory.path().join("control.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(directory.path().join("task-manager.sock")),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
         assert_eq!(
@@ -1541,14 +1535,7 @@ mod tests {
                 version: "test".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1615,14 +1602,7 @@ mod tests {
                             version: "test".to_string(),
                             started_at: chrono::Utc::now().to_rfc3339(),
                             control_sock: opts.control_sock_path,
-                            rest: None,
-                            fleet: None,
-                            acp_sock: None,
-                            task_manager_sock: None,
-                            database: None,
-                            build: None,
-                            commit: None,
-                            log_file: None,
+                            ..Default::default()
                         },
                     )?;
                     Ok(())
@@ -1686,14 +1666,7 @@ mod tests {
                 version: "test".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1781,14 +1754,7 @@ mod tests {
                 version: "test".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1823,14 +1789,7 @@ mod tests {
                         version: "test".to_string(),
                         started_at: chrono::Utc::now().to_rfc3339(),
                         control_sock: opts.control_sock_path,
-                        rest: None,
-                        fleet: None,
-                        acp_sock: None,
-                        task_manager_sock: None,
-                        database: None,
-                        build: None,
-                        commit: None,
-                        log_file: None,
+                        ..Default::default()
                     },
                 )?;
                 Ok(())
@@ -1873,14 +1832,7 @@ mod tests {
                 version: "test".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1915,14 +1867,7 @@ mod tests {
                         version: "test".to_string(),
                         started_at: chrono::Utc::now().to_rfc3339(),
                         control_sock: opts.control_sock_path,
-                        rest: None,
-                        fleet: None,
-                        acp_sock: None,
-                        task_manager_sock: None,
-                        database: None,
-                        build: None,
-                        commit: None,
-                        log_file: None,
+                        ..Default::default()
                     },
                 )?;
                 Ok(())
@@ -1967,14 +1912,7 @@ mod tests {
                 version: "same-build|bin:/opt/ah:1:2:3|runtime-tools:qemu=/old".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2011,14 +1949,7 @@ mod tests {
                         version: opts.expected_version.unwrap_or_else(|| "test".to_string()),
                         started_at: chrono::Utc::now().to_rfc3339(),
                         control_sock: opts.control_sock_path,
-                        rest: None,
-                        fleet: None,
-                        acp_sock: None,
-                        task_manager_sock: None,
-                        database: None,
-                        build: None,
-                        commit: None,
-                        log_file: None,
+                        ..Default::default()
                     },
                 )?;
                 Ok(())
@@ -2068,14 +1999,7 @@ mod tests {
                 version: "old-build".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2110,14 +2034,7 @@ mod tests {
                         version: opts.expected_version.unwrap_or_else(|| "test".to_string()),
                         started_at: chrono::Utc::now().to_rfc3339(),
                         control_sock: opts.control_sock_path,
-                        rest: None,
-                        fleet: None,
-                        acp_sock: None,
-                        task_manager_sock: None,
-                        database: None,
-                        build: None,
-                        commit: None,
-                        log_file: None,
+                        ..Default::default()
                     },
                 )?;
                 Ok(())
@@ -2167,14 +2084,7 @@ mod tests {
                 version: "old-build".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2209,14 +2119,7 @@ mod tests {
                         version: opts.expected_version.unwrap_or_else(|| "test".to_string()),
                         started_at: chrono::Utc::now().to_rfc3339(),
                         control_sock: opts.control_sock_path,
-                        rest: None,
-                        fleet: None,
-                        acp_sock: None,
-                        task_manager_sock: None,
-                        database: None,
-                        build: None,
-                        commit: None,
-                        log_file: None,
+                        ..Default::default()
                     },
                 )?;
                 Ok(())

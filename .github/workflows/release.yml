@@ -710,10 +710,15 @@ jobs:
   #   - .deb: Debian/Ubuntu package
   #   - .rpm: Fedora/RHEL package
   #
-  # Output naming (electron-builder conventions):
-  #   agent-harbor-gui-<version>-<arch>.AppImage
-  #   agent-harbor-gui_<version>_<arch>.deb
-  #   agent-harbor-gui-<version>.<arch>.rpm
+  # Output naming (electron-builder 26.18.1; the AppImage carries the
+  # productName, and only the arm64 one an architecture):
+  #   Agent Harbor-<version>.AppImage, Agent Harbor-<version>-arm64.AppImage
+  #   agent-harbor-gui_<version>_<amd64|arm64>.deb
+  #   agent-harbor-gui-<version>.<x86_64|aarch64>.rpm
+  # GitHub publishes the AppImage as `Agent.Harbor-<version>[-arm64].AppImage`
+  # (it replaces the space). `just collect-electron-artifacts <arch>` copies
+  # exactly one of each format into dist/, or fails
+  # (tests/collect_electron_artifacts_test.py).
   #
   # The x64 build runs on x86-64-v3 runner, arm64 on aarch64 runner.
   # --------------------------------------------------------------------------
@@ -913,6 +918,22 @@ jobs:
 
       - name: List artifacts
         run: ls -la dist/
+
+      # verify-electron-linux.sh skips a format it cannot find, so on its own
+      # it passed v0.6.17's artifact, which had no AppImage
+      # (issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org).
+      # Run by tests/collect_electron_artifacts_test.py.
+      - name: Require the x64 AppImage, deb and rpm
+        run: |
+          missing=0
+          for pattern in '*.AppImage' '*_amd64.deb' '*.x86_64.rpm'; do
+            count="$(find dist -maxdepth 1 -type f -name "$pattern" | wc -l)"
+            if [[ "$count" -ne 1 ]]; then
+              echo "Error: expected one ${pattern} in the electron-linux-x64 artifact, found ${count}" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - name: Verify Electron packages
         run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/

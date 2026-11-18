@@ -17,6 +17,15 @@ import { create } from 'storybook/theming';
 
 import '../src/app.css';
 import { darkTheme } from './theme';
+import { useEffect, useGlobals } from 'storybook/preview-api';
+import {
+  DEFAULT_NETWORK_PROFILE_ID,
+  NETWORK_PROFILES,
+  createNetworkSelection,
+  networkProfileId,
+  setNetworkProfile,
+  storyNetworkDefault,
+} from '../src/stories/stand-in-network';
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -61,6 +70,58 @@ const withTheme = (Story: () => any, context: any) => {
       document.documentElement.classList.remove('light');
     }
   }
+  return <Story />;
+};
+
+/**
+ * Network-condition decorator (specs/WebUI-Testing-Architecture.md,
+ * WTA-AREQ12). Publishes the selected `NetworkProfile` to the stand-in
+ * network wrapper (`withNetwork` in src/stories/stand-in-network.ts), which
+ * reads it at each call. A story (or its meta) may declare a default profile
+ * with `parameters: { network: { default: 'slow-3g' } }`: on arrival at the
+ * story the toolbar's "Network" item is set to it and shows it, and the
+ * operator can still switch from there (`createNetworkSelection`). The
+ * effective profile's name is exposed as `window.__AH_NETWORK_PROFILE__` for
+ * the readiness harness (scripts/measure-story-readiness.ts).
+ */
+declare global {
+  interface Window {
+    __AH_NETWORK_PROFILE__?: string;
+  }
+}
+
+const selectNetwork = createNetworkSelection(DEFAULT_NETWORK_PROFILE_ID);
+
+/** True when the preview was opened with `network` in its URL globals. */
+function networkInUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const globals = new URLSearchParams(window.location.search).get('globals') ?? '';
+  return globals.split(';').some(entry => entry.split(':')[0] === 'network');
+}
+
+const withNetworkProfile = (Story: () => any, context: any) => {
+  const [globals, updateGlobals] = useGlobals();
+  const storyDefault = storyNetworkDefault(context.parameters);
+  // Docs pages render several stories at once; they do not drive the toolbar.
+  const decision =
+    context.viewMode === 'story'
+      ? selectNetwork({
+          storyId: context.id,
+          selected: globals.network,
+          storyDefault,
+          explicitInUrl: networkInUrl(),
+        })
+      : {
+          profileId:
+            storyDefault ?? networkProfileId(globals.network) ?? DEFAULT_NETWORK_PROFILE_ID,
+        };
+  const update = 'update' in decision ? decision.update : undefined;
+  useEffect(() => {
+    if (update) updateGlobals({ network: update });
+  }, [update]);
+  const profile = NETWORK_PROFILES[decision.profileId];
+  setNetworkProfile(profile);
+  if (typeof window !== 'undefined') window.__AH_NETWORK_PROFILE__ = profile.name;
   return <Story />;
 };
 
@@ -127,10 +188,27 @@ export const globalTypes = {
       ],
     },
   },
+  network: {
+    name: 'Network',
+    description: 'Simulated network conditions for stand-in services (WTA-AREQ12)',
+    defaultValue: DEFAULT_NETWORK_PROFILE_ID,
+    toolbar: {
+      title: 'Network',
+      icon: 'globe',
+      dynamicTitle: true,
+      items: Object.entries(NETWORK_PROFILES).map(([value, profile]) => ({
+        value,
+        title: profile.name,
+        right: Number.isFinite(profile.bandwidthKbps)
+          ? `${profile.latencyMs} ms · ${profile.bandwidthKbps >= 1000 ? `${profile.bandwidthKbps / 1000} Mbps` : `${profile.bandwidthKbps} kbps`}`
+          : 'no delay',
+      })),
+    },
+  },
 };
 
 const preview: Preview = {
-  decorators: [withMetaProvider, withTheme, withRouter],
+  decorators: [withMetaProvider, withTheme, withNetworkProfile, withRouter],
 
   parameters: {
     controls: {
@@ -167,6 +245,7 @@ const preview: Preview = {
       value: 'dark',
     },
     theme: 'dark',
+    network: DEFAULT_NETWORK_PROFILE_ID,
   },
 };
 

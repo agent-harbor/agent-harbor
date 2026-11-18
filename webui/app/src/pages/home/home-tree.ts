@@ -10,7 +10,9 @@
  * ones ("History"). Computed from records alone, with no LLM call (FM-AREQ11).
  */
 
-import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
+import type { Session } from '@agent-harbor/rest-client';
+
+import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 
 import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
 
@@ -185,6 +187,7 @@ export function sessionToTreeSession(s: Session): TreeSession {
   const fallback = `${s.agent?.type ?? 'session'}${host ? ` on ${host}` : ''} · ${s.id.slice(0, 8)}`;
   const title = (s.prompt ?? '').split('\n')[0]!.trim() || fallback;
   const parent = s.parentSessionIds?.[0];
+  const handle = sessionHandleDisplay(s);
   return {
     id: s.id,
     title,
@@ -192,33 +195,9 @@ export function sessionToTreeSession(s: Session): TreeSession {
     inbox: s.awaiting_input ? 1 : 0,
     ...(s.agent?.type ? { agent: s.agent.type } : {}),
     ...(parent ? { parentId: parent } : {}),
+    ...(handle ? { handle } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
-  };
-}
-
-/**
- * A campaign as the task page's milestone progress (one `.milestones.org`
- * file), for `MilestoneProgressBar`: the campaign records carry the counts and
- * the current milestone, not the milestones themselves.
- */
-export function campaignAsMilestoneProgress(c: CampaignNode): MilestoneProgressResponse {
-  return {
-    taskId: '',
-    files: [
-      {
-        path: c.planPath,
-        title: c.title,
-        status: c.state,
-        milestones: [],
-        summary: {
-          totalMilestones: c.total,
-          completedMilestones: c.completed,
-          progressPercent: c.total > 0 ? Math.round((c.completed / c.total) * 100) : 0,
-          ...(c.currentMilestone ? { currentMilestoneTitle: c.currentMilestone } : {}),
-        },
-      },
-    ],
-    pendingFeedback: [],
+    record: s,
   };
 }
 

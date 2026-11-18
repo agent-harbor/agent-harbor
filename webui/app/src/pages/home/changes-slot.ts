@@ -8,27 +8,33 @@
  * conversations and the task pages.
  *
  * Its data comes from the server where the server has the routes: the AREQ
- * ledger (`GET /api/v1/areqs`, ux-ledger) and the branch changes
- * (`GET /api/v1/manager/changes`, ux-changes) are probed once each; a group
- * whose route answers uses ux-changes' REST client, the other its mock, and
- * `mocked()` names what is mock for the page's banner. `?mock=1|0` in the URL
- * still forces one or the other (ux-changes' switch).
+ * ledger (`GET /api/v1/areqs`, ux-ledger), the branch changes
+ * (`GET /api/v1/manager/changes`, ux-changes) and the Manager's conversations
+ * (`GET /api/v1/manager/conversations`, where a range comment is sent) are
+ * probed once each; a group whose route answers uses ux-changes' REST client,
+ * the other its in-memory client, and `mocked()` names what is mock for the
+ * page's banner. Storybook injects its stand-in through the page's services
+ * instead (WTA-AREQ10); nothing here reads the URL.
  */
 
-import { createSignal, type Component } from 'solid-js';
+import { createSignal } from 'solid-js';
 
-import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
-import { resolveChangesApi } from '../../components/changes-sidebar/changes-client';
-import { conversationPath } from './config';
-import type { ChangesSidebarScope } from './services';
+import { createLiveChangesApi } from '../../components/changes-sidebar/changes-client';
+import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
+import {
+  readMilestoneReviews,
+  type MilestoneFileReader,
+} from '../../components/changes-sidebar/milestone-review';
 
 // A filter that matches little: the probe asks whether the route exists, not for the ledger.
 const AREQ_PROBE_QUERY = '?stage=withdrawn';
 const AREQ_PROBE = '/api/v1/areqs';
 const CHANGES_PROBE = '/api/v1/manager/changes';
+const CONVERSATIONS_PROBE = '/api/v1/manager/conversations';
 const AREQS_LABEL = 'AREQs';
 const CHANGES_LABEL = 'changes (branches, needs you)';
+const COMMENTS_LABEL = 'comments to the Manager';
 
 export type ProbedChangesApi = ChangesApi & { mocked: () => string[] };
 
@@ -75,6 +81,7 @@ export function createProbedChangesApi(opts: {
     );
   const areqs = choose(AREQ_PROBE, AREQS_LABEL);
   const changes = choose(CHANGES_PROBE, CHANGES_LABEL);
+  const conversations = choose(CONVERSATIONS_PROBE, COMMENTS_LABEL);
   return {
     mocked,
     listAreqs: () => areqs.then(a => a.listAreqs()),
@@ -84,54 +91,43 @@ export function createProbedChangesApi(opts: {
     managerChanges: conversationId => changes.then(a => a.managerChanges(conversationId)),
     sessionChanges: sessionId => changes.then(a => a.sessionChanges(sessionId)),
     needsYou: scope => changes.then(a => a.needsYou(scope)),
+    // A comment on a range (an AREQ's or a diff's) goes to the server's
+    // conversations whenever the server has them, whatever the ledger is.
+    sendToManager: input => conversations.then(a => a.sendToManager!(input)),
   };
 }
 
 /** One changes client per browser tab, like the home API; the server builds one per render. */
 let sharedApi: ProbedChangesApi | undefined;
 
-function changesApi(fetchImpl: (input: string) => Promise<Response>): ProbedChangesApi {
+/**
+ * The home page's changes service: the REST client for each group of routes
+ * the server has, ux-changes' in-memory client for a group it lacks (named in
+ * `mocked()` for the page's banner), and the milestones the Manager's branches
+ * change read through the session file route (the Tests and Implementation
+ * Details tabs).
+ */
+export function createHomeChangesApi(
+  fetchImpl: (input: string) => Promise<Response>,
+  milestones: MilestoneFileReader,
+): ProbedChangesApi {
   if (sharedApi) return sharedApi;
-  const search = typeof window !== 'undefined' ? window.location.search : '';
-  const forced = new URLSearchParams(search).get('mock');
   const probe = async (path: string) => {
-    if (forced === '1' || forced === 'true') return false;
-    if (forced === '0' || forced === 'false') return true;
     // On the server nothing is probed and nothing is called mock: the sidebar
     // reads only in the browser, and the banner then starts the same on both.
     if (typeof window === 'undefined') return true;
     return routeIsPresent(path === AREQ_PROBE ? `${path}${AREQ_PROBE_QUERY}` : path, fetchImpl);
   };
-  const api = createProbedChangesApi({
-    http: resolveChangesApi('?mock=0'),
-    mock: () => resolveChangesApi('?mock=1'),
+  const probed = createProbedChangesApi({
+    http: createLiveChangesApi(),
+    mock: () => createMockChangesApi({ latencyMs: 120 }),
     probe,
   });
+  const api: ProbedChangesApi = {
+    ...probed,
+    mocked: probed.mocked,
+    milestoneReviews: branches => readMilestoneReviews(branches, milestones),
+  };
   if (typeof window !== 'undefined') sharedApi = api;
   return api;
-}
-
-export interface ChangesSidebarSlot {
-  component: Component<{ scope: ChangesSidebarScope }>;
-  /** What the sidebar shows from ux-changes' mock, for the page's banner. */
-  mocked: () => string[];
-}
-
-export function createChangesSidebarSlot(
-  navigate: (path: string) => void,
-  fetchImpl: (input: string) => Promise<Response>,
-): ChangesSidebarSlot {
-  const api = changesApi(fetchImpl);
-  return {
-    mocked: api.mocked,
-    component: props => (
-      <ChangesSidebar
-        api={api}
-        scope={props.scope}
-        onOpenConversation={id => navigate(conversationPath(id))}
-        onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-        class="min-h-0 flex-1"
-      />
-    ),
-  };
 }
