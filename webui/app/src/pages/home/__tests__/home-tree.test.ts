@@ -169,6 +169,21 @@ describe('buildHomeTree', () => {
     expect(tree.otherSessions.map(s => s.id)).toEqual(['loose']);
   });
 
+  it('shows a session named by two campaigns once, under the first', () => {
+    const second: Initiative = {
+      ...INITIATIVE,
+      id: 'i2',
+      campaigns: [campaign({ id: 'k9', sessionIds: ['s1'] })],
+    };
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [INITIATIVE, second],
+      sessions: [sess({ id: 's1' })],
+    });
+    expect(tree.initiatives[0]!.campaigns[0]!.sessions.map(s => s.id)).toEqual(['s1']);
+    expect(tree.initiatives[1]!.campaigns[0]!.sessions).toEqual([]);
+  });
+
   it('moves finished sessions in no initiative to History', () => {
     const tree = buildHomeTree({
       conversations: [],
