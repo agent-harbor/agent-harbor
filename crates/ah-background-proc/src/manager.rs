@@ -2664,7 +2664,20 @@ exit 0;
     /// restricted-`/proc` fix had just brought down from 25.001242198s. What
     /// this test defends is that order of magnitude; a regression to waiting
     /// out a grace period is seconds, not milliseconds, and still fails.
-    const MEASUREMENT_NOISE: Duration = Duration::from_millis(500);
+    ///
+    /// 500ms was not enough once the shards began finishing on busy runners.
+    /// The same sweep, in one draw (run 44300242055): **1.752898869s** on
+    /// gpu-server-002-agent-harbor-002 and **2.450898292s** on
+    /// m3-agent-harbor-001, both against the 1.5s this allowance then gave,
+    /// with 21194 and 22142 tests running beside them. Taking the best of
+    /// several samples would not have helped -- the *floor* under sustained
+    /// load is above the old bound on both platforms, which is what those two
+    /// numbers are. So the allowance is 2s, and what it still catches is
+    /// unchanged in kind: the behaviour this test is really about is asserted
+    /// without a clock (the tree is dead, the lease is kept, the next sweep
+    /// removes it), and the regression that produced 25.001242198s fails this
+    /// bound by eight times over.
+    const MEASUREMENT_NOISE: Duration = Duration::from_secs(2);
 
     /// `ah_background_proc::STARTUP_REAP_BUDGET`, named here so the bound the
     /// test asserts is the one `ah` actually uses.

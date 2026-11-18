@@ -1290,8 +1290,15 @@ mod tests {
         writer.flush().await.expect("flush");
         let mut reader = BufReader::new(reader);
         let mut first = String::new();
+        // The bound is here so a wedged endpoint fails this test instead of
+        // hanging it; what the test asserts is that the first request *is*
+        // answered and the second is not, which is not a claim about
+        // latency. One second was a claim about latency: on a runner
+        // finishing 22142 tests it expired before the answer arrived (run
+        // 44300242055, job 134807678854, "the first request must be
+        // answered: Elapsed(())").
         tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(30),
             reader.read_line(&mut first),
         )
         .await

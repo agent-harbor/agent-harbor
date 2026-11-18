@@ -1640,9 +1640,27 @@ async fn run_unmount_strategies(
     mount_point: &Path,
     strategies: &[(&str, &[&str])],
 ) -> Result<(), FuseError> {
+    run_unmount_strategies_within(mount_point, strategies, UNMOUNT_COMMAND_TIMEOUT).await
+}
+
+/// [`run_unmount_strategies`] with each strategy's bound explicit.
+///
+/// The bound is a parameter so a test can exercise the *fallback* without
+/// also depending on how fast this host can spawn a process. The unmount
+/// strategy test spawns two deliberately failing scripts and requires both
+/// diagnostics in the error; on a runner finishing 21194 tests the second
+/// script did not get to run inside [`UNMOUNT_COMMAND_TIMEOUT`] and the error
+/// read "timed out after 5s" instead of carrying its failure (run
+/// 44300242055, job 134807678926). Production keeps the 5s: an unmount that
+/// does not answer in five seconds is one to fall back from.
+async fn run_unmount_strategies_within(
+    mount_point: &Path,
+    strategies: &[(&str, &[&str])],
+    timeout: Duration,
+) -> Result<(), FuseError> {
     let mut failures = Vec::with_capacity(strategies.len());
     for (binary, args) in strategies {
-        match run_umount(binary, args, mount_point).await {
+        match run_umount_with_timeout(binary, args, mount_point, timeout).await {
             Ok(()) => return Ok(()),
             Err(error) => failures.push(error.to_string()),
         }
@@ -1653,10 +1671,6 @@ async fn run_unmount_strategies(
         mount_point.display(),
         failures.join("; ")
     )))
-}
-
-async fn run_umount(binary: &str, base_args: &[&str], mount_point: &Path) -> Result<(), FuseError> {
-    run_umount_with_timeout(binary, base_args, mount_point, UNMOUNT_COMMAND_TIMEOUT).await
 }
 
 async fn run_umount_with_timeout(
@@ -1851,9 +1865,12 @@ while true; do sleep 1; done
         let second = second.to_string_lossy().into_owned();
         let no_args: &[&str] = &[];
 
-        let result = run_unmount_strategies(
+        // Generous on purpose: this test is about both diagnostics surviving
+        // the fallback, not about how fast a loaded host spawns a script.
+        let result = run_unmount_strategies_within(
             mount_dir.path(),
             &[(first.as_str(), no_args), (second.as_str(), no_args)],
+            Duration::from_secs(60),
         )
         .await;
         let diagnostics = format!("result={result:?}\n");
