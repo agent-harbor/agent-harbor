@@ -163,12 +163,15 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
   });
 
-  it('widens the sidebar in place from its full-width button, and back, never navigating (WHOME-AREQ3)', async () => {
+  it("maximizes the sidebar in place from its toggle's double click, and back, never navigating (WHOME-AREQ3)", async () => {
     const { navigate } = setup();
     const shell = await screen.findByTestId('home-page');
+    const toggle = screen.getByTestId('task-details-left-sidebar-toggle');
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('left');
+    expect(toggle.hasAttribute('data-maximized')).toBe(true);
     // At the full width the rows are the dashboard's cards.
     await waitFor(() =>
       expect(
@@ -177,9 +180,10 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     );
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    fireEvent.dblClick(toggle);
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
     expect(navigate).not.toHaveBeenCalled();
   });
 
@@ -191,13 +195,20 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it('widens the changes sidebar from its header button', async () => {
+  it("maximizes the changes sidebar from its toggle's double click, and a click hides it", async () => {
     setup();
     const shell = await screen.findByTestId('home-page');
-    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
+    expect(screen.queryByTestId('home-changes-fullscreen')).toBeNull();
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('right');
-    fireEvent.click(screen.getByTestId('home-changes-fullscreen'));
+    // A (keyboard) click, maximized, hides it and leaves the maximized state.
+    fireEvent.click(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    fireEvent.click(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
   });
 
   it('has resize handles between the columns', async () => {

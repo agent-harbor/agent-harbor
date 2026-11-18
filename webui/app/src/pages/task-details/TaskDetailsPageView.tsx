@@ -32,12 +32,10 @@ import {
 import { TaskProgressViewer } from '../../components/task-details/TaskProgressViewer';
 import {
   PageTopBar,
-  TopBarIconButton,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   PageStatusBar,
-  STATUS_BAR_CHIP_CLASS,
   StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { LlmTrafficTab } from './LlmTrafficTab';
@@ -321,7 +319,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     workspaceSwitcher,
     expandedSidebar,
     setExpandedSidebar,
-    toggleFilesFullWidth,
     filesListPinned,
     events,
     activeChatSession,
@@ -623,6 +620,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   if (expandedSidebar() === 'left') setExpandedSidebar(null);
                   setTaskListVisible(visible => !visible);
                 }}
+                maximized={expandedSidebar() === 'left'}
+                onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'left' : null)}
               />
               <HamburgerMenu sections={menuSections()} isActive={() => false} />
             </>
@@ -816,29 +815,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           right={
             <>
-              {/* The Files view at the full width, as the home page's changes
-                  sidebar: the diff and the pinned list reflow to the page's width. */}
-              <TopBarIconButton
-                label="Files at the full width"
-                pressed={expandedSidebar() === 'right'}
-                testId="task-details-files-fullscreen"
-                onClick={() => toggleFilesFullWidth()}
-              >
-                <svg
-                  class="h-4 w-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                  />
-                </svg>
-              </TopBarIconButton>
               <TaskDetailsSidebarToggleButton
                 side="right"
                 active={taskDetailsLayout().isFilesVisible}
@@ -847,6 +823,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   if (expandedSidebar() === 'right') setExpandedSidebar(null);
                   setFilesVisible(visible => !visible);
                 }}
+                // Double-click (or Shift+Enter) maximizes the Files view, as the
+                // home page's changes sidebar: the diff and the pinned list
+                // reflow to the page's width.
+                maximized={expandedSidebar() === 'right'}
+                onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'right' : null)}
               />
             </>
           }
@@ -1357,11 +1338,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"
                 />
-                <Show when={semanticIndexStatus()?.exists}>
-                  <span class={STATUS_BAR_CHIP_CLASS} data-testid="semantic-index-badge">
-                    {semanticIndexStatus()!.documentCount ?? 0} docs
-                  </span>
-                </Show>
                 {/* WPAR-AREQ1, WPAR-AREQ2: cost, spending rate and context. Each opens
                     its popup (upward, from here); none shows without a usage source. */}
                 <StatusRowChips

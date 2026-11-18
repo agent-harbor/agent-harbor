@@ -47,6 +47,8 @@ interface PageOptions {
   notice?: string;
   /** `null`: no changes service (the placeholder); absent: the changes stand-in. */
   changes?: ChangesApi | null;
+  /** The sidebar maximized at first; the toggles' double click maximizes and restores either one. */
+  expanded?: 'left' | 'right';
 }
 
 /** The page over the fixture; following a conversation link stays in the story. */
@@ -82,7 +84,7 @@ function page(opts: PageOptions = {}) {
         : { changes: opts.changes ?? createMockChangesApi({ latencyMs: 120 }) }),
       workspaceSwitcher: createFakeWorkspaceSwitcher(),
     },
-    { conversationId },
+    { conversationId, ...(opts.expanded ? { expanded: opts.expanded } : {}) },
   );
   return (
     <StorybookProviders>
@@ -194,6 +196,19 @@ export const ManyInitiatives: Story = {
 /** ux-changes' changes sidebar in the right column, over its own mock (WHOME-AREQ6). */
 export const WithChangesSidebar: Story = {
   render: () => page({ conversationId: 'conv-areq-ledger' }),
+};
+
+/**
+ * The left sidebar maximized, as a double click on its top-bar toggle leaves it:
+ * a double click (or Shift+Enter) on the toggle restores it, a click hides it.
+ */
+export const LeftSidebarMaximized: Story = {
+  render: () => page({ conversationId: 'conv-areq-ledger', expanded: 'left' }),
+};
+
+/** The changes sidebar maximized, from its toggle's double click. */
+export const ChangesSidebarMaximized: Story = {
+  render: () => page({ conversationId: 'conv-areq-ledger', expanded: 'right' }),
 };
 
 /** No changes sidebar supplied: the right column's placeholder. */

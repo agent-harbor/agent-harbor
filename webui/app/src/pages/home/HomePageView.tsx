@@ -19,10 +19,7 @@ import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { InboxNavigation } from '../../components/common/InboxNavigation';
-import {
-  PageTopBar,
-  TopBarIconButton,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -165,6 +162,8 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               label="Toggle the conversations and initiatives tree"
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
+              maximized={vm.fullWidth() === 'left'}
+              onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
             />
             <Show when={vm.menuSections}>
               {sections => <HamburgerMenu sections={sections()()} isActive={() => false} />}
@@ -228,27 +227,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
-            <TopBarIconButton
-              label="Changes at the full width"
-              pressed={vm.fullWidth() === 'right'}
-              testId="home-changes-fullscreen"
-              onClick={() => vm.toggleChangesFullScreen()}
-            >
-              <svg
-                class="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-                />
-              </svg>
-            </TopBarIconButton>
           </>
         }
         right={
@@ -257,6 +235,8 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             label="Toggle the changes sidebar"
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
+            maximized={vm.fullWidth() === 'right'}
+            onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
           />
         }
       />

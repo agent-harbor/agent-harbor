@@ -35,13 +35,11 @@ function setup(selection: SidebarSelection = { kind: 'new' }, options: StandInSi
   const navigate = vi.fn();
   const services = createStandInWorkspaceSidebarServices({ navigate, ...options });
   const [selected, setSelected] = createSignal<SidebarSelection>(selection);
-  const toggleFullWidth = vi.fn();
   let vm!: WorkspaceSidebarVM;
   render(() => {
     vm = createWorkspaceSidebarVM(services, {
       selection: selected,
       fullWidth: () => false,
-      toggleFullWidth,
     });
     return <WorkspaceSidebar vm={vm} />;
   });
@@ -49,7 +47,7 @@ function setup(selection: SidebarSelection = { kind: 'new' }, options: StandInSi
   const row = (id: string, node = '') =>
     sidebar.querySelector<HTMLElement>(`[data-node${node ? `="${node}"` : ''}][data-id="${id}"]`);
   const loaded = () => waitFor(() => expect(row('conv-areq-ledger')).toBeTruthy());
-  return { vm, navigate, services, sidebar, row, loaded, setSelected, toggleFullWidth };
+  return { vm, navigate, services, sidebar, row, loaded, setSelected };
 }
 
 const FCM = 'agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org';
@@ -127,15 +125,16 @@ describe('the workspace tree reads', () => {
 });
 
 describe('the left sidebar', () => {
-  it('has the header, New conversation, the history search and the groups', async () => {
-    const { sidebar, loaded, toggleFullWidth } = setup();
+  it('has New conversation, the history search and the groups, and no header row', async () => {
+    const { sidebar, loaded } = setup();
     await loaded();
     expect(
       [...sidebar.querySelectorAll('[data-group]')].map(g => g.getAttribute('data-group')),
     ).toEqual(['conversations', 'initiatives', 'other-sessions', 'history']);
     expect(sidebar.querySelector('input')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
-    expect(toggleFullWidth).toHaveBeenCalledTimes(1);
+    // Maximizing is the top bar's toggle's double click (operator, 2026-11-18).
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    expect(sidebar.textContent).not.toContain('Agent Harbor');
   });
 
   it("gives every row kind the task list's spacing and size", async () => {
@@ -419,27 +418,10 @@ describe('the widened sidebar (the operator, 2026-11-18)', () => {
         vm={createWorkspaceSidebarVM(services, {
           selection: () => null,
           fullWidth: () => true,
-          toggleFullWidth: () => undefined,
         })}
       />
     ));
     await waitFor(() => expect(screen.getAllByTestId('task-card').length).toBeGreaterThan(0));
-    expect(navigate).not.toHaveBeenCalled();
-  });
-
-  it('keeps its own full width when the page gives none, without navigating', async () => {
-    const navigate = vi.fn();
-    const services = createStandInWorkspaceSidebarServices({ navigate });
-    let vm!: WorkspaceSidebarVM;
-    render(() => {
-      vm = createWorkspaceSidebarVM(services, { selection: () => null });
-      return <WorkspaceSidebar vm={vm} />;
-    });
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
-    expect(vm.fullWidth()).toBe(true);
-    expect(screen.getByTestId('left-sidebar-fullscreen').getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
-    expect(vm.fullWidth()).toBe(false);
     expect(navigate).not.toHaveBeenCalled();
   });
 

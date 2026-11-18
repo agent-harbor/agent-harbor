@@ -3,16 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The left sidebar (specs/WebUI-PRD.md, WHOME-AREQ2/3), the same on the home
- * page and the task page: a header with the full-width button, New
- * conversation and the history search, then Manager conversations,
+ * page and the task page: New conversation and the history search, then Manager conversations,
  * initiatives with their campaigns, other sessions and History. Every row has
  * the task list's spacing and size (`TaskListItem`: `px-3 py-2 rounded-lg`,
  * `text-xs`, session prompts in `font-mono`). A progress pie is a button that
  * opens the progress popup; a row with more than one active session under it
  * ends with a count pill that shows those sessions as an indented tree.
  *
- * Widening it (dragging its handle, or the full-width button, which widens it
- * in place and never changes the URL) reflows it progressively, the operator's
+ * Widening it (dragging its handle, or maximizing it with a double click on the
+ * top bar's sidebar toggle, which widens it in place and never changes the URL) reflows it progressively, the operator's
  * design of 2026-11-18: from about 640 px (600) the rows become the dashboard's
  * own cards (`LiveSessionCard`, the dashboard `SessionCard`'s body, for
  * sessions; the same card frame for conversations, initiatives and history
@@ -789,40 +788,6 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         data-testid="left-sidebar"
         data-cards={vm.cards() ? '' : undefined}
       >
-        <div class="flex items-center justify-between border-b border-bdr px-3 py-2">
-          <span class="text-xs font-bold text-heading">Agent Harbor</span>
-          <button
-            type="button"
-            class={`rounded p-1 hover:bg-surface-hover hover:text-heading ${
-              vm.fullWidth() ? 'text-brand' : 'text-secondary'
-            }`}
-            title={
-              vm.fullWidth()
-                ? 'Back to the sidebar width (Esc)'
-                : 'Widen the sidebar to the full width (or double-click its edge)'
-            }
-            aria-label="Sidebar at the full width"
-            aria-pressed={vm.fullWidth()}
-            data-testid="left-sidebar-fullscreen"
-            onClick={() => vm.toggleFullWidth()}
-          >
-            <svg
-              class="h-3.5 w-3.5"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4"
-              />
-            </svg>
-          </button>
-        </div>
-
         <div class="space-y-2 border-b border-bdr-subtle p-2">
           <button
             type="button"

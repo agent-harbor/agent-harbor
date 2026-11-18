@@ -42,7 +42,11 @@ function settleRefusal(error: unknown): string | undefined {
 
 export function createHomePageVM(
   services: HomeServices,
-  params: { conversationId: () => string | undefined },
+  params: {
+    conversationId: () => string | undefined;
+    /** The sidebar maximized at first (a story's starting point). */
+    expanded?: 'left' | 'right' | null;
+  },
 ) {
   const { api } = services;
 
@@ -64,7 +68,7 @@ export function createHomePageVM(
   // the changes sidebar its files column.
   const [treeVisible, setTreeVisible] = createSignal(true);
   const [changesVisible, setChangesVisible] = createSignal(true);
-  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
+  const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(params.expanded ?? null);
   const layout = () =>
     new TaskDetailsLayoutVM({
       initialTaskListVisible: treeVisible(),
@@ -78,7 +82,6 @@ export function createHomePageVM(
       return id ? { kind: 'conversation', id } : { kind: 'new' };
     },
     fullWidth: () => fullWidth() === 'left',
-    toggleFullWidth: () => setFullWidth(e => (e === 'left' ? null : 'left')),
   });
 
   /** The Send to choice made in the dialog; `undefined` until one is made. */
@@ -295,16 +298,11 @@ export function createHomePageVM(
 
     /**
      * The sidebar shown at the full width (WHOME-AREQ3, the operator's design
-     * of 2026-11-18): widening a sidebar reflows it into cards.
+     * of 2026-11-18): widening a sidebar reflows it into cards. The top bar's
+     * toggles maximize and restore it on a double click (or Shift+Enter).
      */
     fullWidth,
     setFullWidth,
-    /**
-     * The sidebar's full-width button: widen the sidebar in place, or narrow it
-     * back. It never navigates: the dashboard is a page of its own, in the menu.
-     */
-    openFullScreen: sidebar.toggleFullWidth,
-    toggleChangesFullScreen: () => setFullWidth(e => (e === 'right' ? null : 'right')),
     newConversation: () => services.navigate(HOME_PATH),
     openConversation: (id: string) => services.navigate(conversationPath(id)),
     openSession: (id: string) => services.navigate(`/tasks/${encodeURIComponent(id)}`),

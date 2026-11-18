@@ -13,14 +13,17 @@
  * rows at 320 px; the dashboard's session cards (and the same card frame for
  * conversations, initiatives and history) in two columns at 640, three at 960
  * and four at 1280. `InPage` and `FullScreen` put it in the pages' resizable
- * shell: drag its edge, double-click it or press the full-width button to
- * widen it in place (Escape or the button narrows it back).
+ * shell under a top bar with the sidebar toggle: drag its edge, double-click the
+ * edge, or double-click the toggle (or Shift+Enter on it) to maximize it in
+ * place; Escape, or the toggle's double click, restores it, and the toggle's
+ * click hides it.
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { TaskDetailsShell } from '../task-details/TaskDetailsShell';
+import { TaskDetailsShell, TaskDetailsSidebarToggleButton } from '../task-details/TaskDetailsShell';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -55,17 +58,35 @@ function sidebar(
     {
       selection: () => selection,
       fullWidth: () => expanded() === 'left',
-      toggleFullWidth: () => setExpanded(e => (e === 'left' ? null : 'left')),
     },
   );
+  const [visible, setVisible] = createSignal(true);
   const width = options.width ?? 288;
   return (
     <StorybookProviders>
       {width === 'shell' ? (
         <div class="flex h-screen flex-col">
+          <PageTopBar
+            testId="story-top-bar"
+            left={
+              <TaskDetailsSidebarToggleButton
+                side="left"
+                label="Toggle the conversations and initiatives tree"
+                active={visible()}
+                onClick={() => setVisible(v => !v)}
+                maximized={expanded() === 'left'}
+                onMaximizedChange={maximized => setExpanded(maximized ? 'left' : null)}
+              />
+            }
+          />
           <TaskDetailsShell
             class="min-h-0 flex-1"
-            layout={new TaskDetailsLayoutVM({ initialFilesVisible: false })}
+            layout={
+              new TaskDetailsLayoutVM({
+                initialTaskListVisible: visible(),
+                initialFilesVisible: false,
+              })
+            }
             taskListAlwaysVisible
             resizable
             expanded={expanded()}
@@ -137,13 +158,13 @@ export const Width1280: Story = {
 
 /**
  * In the pages' resizable shell: drag the sidebar's edge to widen it (its rows
- * reflow into cards), double-click the edge or press the full-width button.
+ * reflow into cards), double-click the edge, or double-click the top bar's toggle.
  */
 export const InPage: Story = {
   render: () => sidebar({ kind: 'conversation', id: 'conv-areq-ledger' }, { width: 'shell' }),
 };
 
-/** Widened to the full width in place (Escape or the button narrows it back). */
+/** Maximized in place (Escape, or the toggle's double click, restores it). */
 export const FullScreen: Story = {
   render: () =>
     sidebar({ kind: 'conversation', id: 'conv-areq-ledger' }, { width: 'shell', expanded: true }),

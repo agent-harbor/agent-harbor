@@ -19,7 +19,6 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { SessionPriority } from '@agent-harbor/rest-client';
 import {
   PageTopBar,
-  TopBarIconButton,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
@@ -118,14 +117,33 @@ function Frame(props: { children: JSX.Element; note: string }): JSX.Element {
   );
 }
 
-function Sides(props: { left: boolean; setLeft: (v: boolean) => void }): JSX.Element {
+/**
+ * The two sidebars' state behind the toggles, as the pages keep it: each one's
+ * visibility, and the one maximized (a toggle's double click or Shift+Enter).
+ */
+function createSidebars(initial: { left: boolean; right: boolean }) {
+  const [left, setLeft] = createSignal(initial.left);
+  const [right, setRight] = createSignal(initial.right);
+  const [maximized, setMaximized] = createSignal<'left' | 'right' | null>(null);
+  const toggle = (side: 'left' | 'right') => ({
+    side,
+    active: side === 'left' ? left() : right(),
+    onClick: () => (side === 'left' ? setLeft(v => !v) : setRight(v => !v)),
+    maximized: maximized() === side,
+    onMaximizedChange: (next: boolean) => setMaximized(next ? side : null),
+  });
+  const describe = () =>
+    `Left ${left() ? 'shown' : 'hidden'}, right ${right() ? 'shown' : 'hidden'}` +
+    (maximized() ? `; the ${maximized()} sidebar maximized.` : '.');
+  return { toggle, describe };
+}
+
+type Sidebars = ReturnType<typeof createSidebars>;
+
+function Sides(props: { sidebars: Sidebars }): JSX.Element {
   return (
     <>
-      <TaskDetailsSidebarToggleButton
-        side="left"
-        active={props.left}
-        onClick={() => props.setLeft(!props.left)}
-      />
+      <TaskDetailsSidebarToggleButton {...props.sidebars.toggle('left')} />
       <HamburgerMenu sections={getAppMenuSections(CAPABILITIES)} isActive={() => false} />
     </>
   );
@@ -136,16 +154,17 @@ function Sides(props: { left: boolean; setLeft: (v: boolean) => void }): JSX.Ele
  * IDE and priority as small icons, the progress; search on the right; the strip.
  */
 function TaskPageBar(): JSX.Element {
-  const [left, setLeft] = createSignal(true);
-  const [right, setRight] = createSignal(true);
+  const sidebars = createSidebars({ left: true, right: true });
   const [priority, setPriority] = createSignal<SessionPriority>('high');
   const [last, setLast] = createSignal('');
   const workspaces = createFakeWorkspaceSwitcher();
   return (
-    <Frame note={last() || 'Hover the strip, press Ctrl+K, or click the icons.'}>
+    <Frame
+      note={`${last() || 'Hover the strip, press Ctrl+K, or click the icons; double-click a sidebar toggle to maximize it.'} ${sidebars.describe()}`}
+    >
       <PageTopBar
         testId="story-top-bar"
-        left={<Sides left={left()} setLeft={setLeft} />}
+        left={<Sides sidebars={sidebars} />}
         crumbs={
           <>
             <PageWorkspaceSwitcher services={workspaces} separator />
@@ -187,18 +206,9 @@ function TaskPageBar(): JSX.Element {
         actions={
           <>
             <TopBarSearch onOpen={() => setLast('Search opened')} />
-            <TopBarIconButton label="Files at the full width" onClick={() => setLast('Full width')}>
-              <Icon d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4" />
-            </TopBarIconButton>
           </>
         }
-        right={
-          <TaskDetailsSidebarToggleButton
-            side="right"
-            active={right()}
-            onClick={() => setRight(!right())}
-          />
-        }
+        right={<TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} />}
         edge={
           <div class="px-3">
             <ActivityStrip
@@ -228,15 +238,16 @@ function TaskPageBar(): JSX.Element {
 
 /** A Manager conversation: no initiative in focus, so no priority, branch, share or strip. */
 function ConversationBar(): JSX.Element {
-  const [left, setLeft] = createSignal(true);
-  const [right, setRight] = createSignal(false);
+  const sidebars = createSidebars({ left: true, right: false });
   const [last, setLast] = createSignal('');
   const workspaces = createFakeWorkspaceSwitcher();
   return (
-    <Frame note={last() || 'The same bar with only the slots a conversation needs.'}>
+    <Frame
+      note={`${last() || 'The same bar with only the slots a conversation needs.'} ${sidebars.describe()}`}
+    >
       <PageTopBar
         testId="story-top-bar"
-        left={<Sides left={left()} setLeft={setLeft} />}
+        left={<Sides sidebars={sidebars} />}
         crumbs={
           <nav class="flex min-w-0 items-center gap-1 text-xs" aria-label="Breadcrumb">
             <PageWorkspaceSwitcher services={workspaces} separator />
@@ -245,12 +256,7 @@ function ConversationBar(): JSX.Element {
         }
         actions={<TopBarSearch onOpen={() => setLast('Search opened')} />}
         right={
-          <TaskDetailsSidebarToggleButton
-            side="right"
-            active={right()}
-            onClick={() => setRight(!right())}
-            label="Toggle changes"
-          />
+          <TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} label="Toggle changes" />
         }
       />
     </Frame>

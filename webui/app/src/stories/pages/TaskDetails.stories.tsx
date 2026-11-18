@@ -91,8 +91,9 @@ export const LeftCollapsed: Story = {
 };
 
 /**
- * The left sidebar at the full width (its header's full-width button, the same
- * sidebar as the home page's): the groups reflow into cards.
+ * The left sidebar maximized (a double click, or Shift+Enter, on its top-bar
+ * toggle; the same sidebar as the home page's): the groups reflow into cards.
+ * The toggle's double click restores it; a click hides it.
  */
 export const LeftWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'left' }),
@@ -119,9 +120,9 @@ export const Narrow: Story = {
 };
 
 /**
- * The right sidebar's Code category widened to the full width (the full-width
- * icon beside the right sidebar toggle): the session's continuous diff with the
- * file list pinned beside it.
+ * The right sidebar's Code category maximized (a double click, or Shift+Enter,
+ * on the right sidebar toggle): the session's continuous diff with the file
+ * list pinned beside it.
  */
 export const CodeWide: Story = {
   render: () =>

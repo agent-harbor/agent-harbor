@@ -223,24 +223,37 @@ describe('the task details top bar', () => {
   });
 });
 
-describe("the task page's left sidebar at the full width", () => {
-  it('widens in place from its full-width button and narrows back: no navigation, the URL stays', async () => {
+describe("the task page's sidebars at the full width", () => {
+  it("maximizes the left sidebar in place from its toggle's double click and restores it: no navigation, the URL stays", async () => {
     const { navigated, history } = renderPage();
-    const button = await screen.findByTestId('left-sidebar-fullscreen');
+    const toggle = await screen.findByTestId('task-details-left-sidebar-toggle');
     const shell = screen.getByTestId('task-details-shell');
     const before = history.get();
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(button);
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBe('left');
     // Widened, the sidebar shows the dashboard's cards.
     expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
-    fireEvent.click(button);
+    fireEvent.dblClick(toggle);
     expect(shell.getAttribute('data-expanded')).toBeNull();
-    fireEvent.click(button);
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+    fireEvent.dblClick(toggle);
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(shell.getAttribute('data-expanded')).toBeNull();
     expect(navigated).toEqual([]);
     expect(history.get()).toBe(before);
+  });
+
+  it('maximizes the Files view from the right toggle (Shift+Enter), with no full-width button', async () => {
+    renderPage();
+    const toggle = await screen.findByTestId('task-details-right-sidebar-toggle');
+    const shell = screen.getByTestId('task-details-shell');
+    expect(screen.queryByTestId('task-details-files-fullscreen')).toBeNull();
+    fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
   });
 });
 

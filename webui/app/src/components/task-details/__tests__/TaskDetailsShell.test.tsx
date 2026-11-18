@@ -9,6 +9,7 @@ import { createSignal } from 'solid-js';
 
 import {
   TaskDetailsShell,
+  SIDEBAR_TOGGLE_DOUBLE_CLICK_MS,
   TaskDetailsSidebarToggleButton,
   fitSidebarWidths,
 } from '../TaskDetailsShell';
@@ -87,6 +88,129 @@ describe('TaskDetailsShell', () => {
     await fireEvent.click(toggle);
 
     expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+
+  describe('sidebar toggle click semantics (operator, 2026-11-18)', () => {
+    afterEach(() => vi.useRealTimers());
+
+    function renderToggle(initial: { visible?: boolean; maximized?: boolean } = {}) {
+      vi.useFakeTimers();
+      const [visible, setVisible] = createSignal(initial.visible ?? true);
+      const [maximized, setMaximized] = createSignal(initial.maximized ?? false);
+      const onClick = vi.fn(() => setVisible(v => !v));
+      const onMaximizedChange = vi.fn((next: boolean) => setMaximized(next));
+      render(() => (
+        <TaskDetailsSidebarToggleButton
+          side="left"
+          label="Toggle the tree"
+          active={visible()}
+          onClick={onClick}
+          maximized={maximized()}
+          onMaximizedChange={onMaximizedChange}
+        />
+      ));
+      const toggle = screen.getByTestId('task-details-left-sidebar-toggle');
+      // A mouse double click: two clicks (detail 1, 2), then dblclick.
+      const doubleClick = () => {
+        fireEvent.click(toggle, { detail: 1 });
+        fireEvent.click(toggle, { detail: 2 });
+        fireEvent.dblClick(toggle, { detail: 2 });
+      };
+      return { toggle, visible, maximized, onClick, onMaximizedChange, doubleClick };
+    }
+
+    it('a single click toggles the visibility once the double-click window has passed', () => {
+      const { toggle, visible, onClick, onMaximizedChange } = renderToggle();
+      fireEvent.click(toggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS - 1);
+      expect(onClick).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(visible()).toBe(false);
+      fireEvent.click(toggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
+      expect(visible()).toBe(true);
+      expect(onClick).toHaveBeenCalledTimes(2);
+      expect(onMaximizedChange).not.toHaveBeenCalled();
+    });
+
+    it('a double click maximizes without toggling the visibility', () => {
+      const { toggle, visible, maximized, onClick, doubleClick } = renderToggle();
+      doubleClick();
+      vi.advanceTimersByTime(1000);
+      expect(maximized()).toBe(true);
+      expect(visible()).toBe(true);
+      expect(onClick).not.toHaveBeenCalled();
+      expect(toggle.hasAttribute('data-maximized')).toBe(true);
+      expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    });
+
+    it('a double click on a hidden sidebar shows it, then maximizes it', () => {
+      const { visible, maximized, doubleClick } = renderToggle({ visible: false });
+      doubleClick();
+      vi.advanceTimersByTime(1000);
+      expect(visible()).toBe(true);
+      expect(maximized()).toBe(true);
+    });
+
+    it('maximized, a single click hides it, and showing it again is the normal width', () => {
+      const { toggle, visible, maximized } = renderToggle({ maximized: true });
+      fireEvent.click(toggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
+      expect(visible()).toBe(false);
+      expect(maximized()).toBe(false);
+      fireEvent.click(toggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
+      expect(visible()).toBe(true);
+      expect(maximized()).toBe(false);
+    });
+
+    it('maximized, a double click restores the normal width, still visible', () => {
+      const { visible, maximized, onClick, doubleClick } = renderToggle({ maximized: true });
+      doubleClick();
+      vi.advanceTimersByTime(1000);
+      expect(maximized()).toBe(false);
+      expect(visible()).toBe(true);
+      expect(onClick).not.toHaveBeenCalled();
+    });
+
+    it('a slow double click, whose first click already ran, still maximizes', () => {
+      const { toggle, visible, maximized } = renderToggle();
+      fireEvent.click(toggle, { detail: 1 });
+      vi.advanceTimersByTime(SIDEBAR_TOGGLE_DOUBLE_CLICK_MS + 50);
+      expect(visible()).toBe(false);
+      fireEvent.click(toggle, { detail: 2 });
+      fireEvent.dblClick(toggle, { detail: 2 });
+      vi.advanceTimersByTime(1000);
+      expect(visible()).toBe(true);
+      expect(maximized()).toBe(true);
+    });
+
+    it('Shift+Enter and Shift+Space maximize and restore; a keyboard click toggles at once', () => {
+      const { toggle, visible, maximized, onClick } = renderToggle();
+      fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+      expect(maximized()).toBe(true);
+      fireEvent.keyDown(toggle, { key: ' ', shiftKey: true });
+      fireEvent.keyUp(toggle, { key: ' ', shiftKey: true });
+      expect(maximized()).toBe(false);
+      expect(visible()).toBe(true);
+      expect(onClick).not.toHaveBeenCalled();
+      // Enter or Space alone activate the button (a click with no detail): no wait.
+      fireEvent.click(toggle, { detail: 0 });
+      expect(visible()).toBe(false);
+    });
+
+    it('names both actions in its accessible name and tooltip', () => {
+      const { toggle, doubleClick } = renderToggle();
+      expect(toggle.getAttribute('aria-label')).toBe(
+        'Toggle the tree (double-click or Shift+Enter to maximize)',
+      );
+      expect(toggle.getAttribute('title')).toBe(toggle.getAttribute('aria-label'));
+      expect(toggle.getAttribute('aria-keyshortcuts')).toContain('Shift+Enter');
+      doubleClick();
+      expect(toggle.getAttribute('aria-label')).toBe(
+        'Toggle the tree (double-click or Shift+Enter to restore)',
+      );
+    });
   });
 
   describe('resizable', () => {

@@ -50,23 +50,115 @@ export interface TaskDetailsShellProps {
 
 export interface TaskDetailsSidebarToggleButtonProps {
   side: 'left' | 'right';
+  /** Whether the sidebar shows (`aria-pressed`). */
   active: boolean;
+  /** Toggles the sidebar's visibility. */
   onClick: () => void;
   label?: string;
   class?: string;
+  /** Whether the sidebar is maximized (the shell's `expanded` side). */
+  maximized?: boolean;
+  /**
+   * Maximizes (`true`) or restores (`false`) the sidebar. Given, the button
+   * takes the operator's click semantics (2026-11-18): a single click toggles
+   * the sidebar (and, maximized, hides it and leaves the maximized state); a
+   * double click, or Shift+Enter / Shift+Space, maximizes it (showing it first)
+   * or, maximized, restores its normal width. A single click then waits
+   * {@link SIDEBAR_TOGGLE_DOUBLE_CLICK_MS} for a second one.
+   */
+  onMaximizedChange?: (maximized: boolean) => void;
 }
+
+/** How long a sidebar toggle's single click waits for a second click (a double click). */
+export const SIDEBAR_TOGGLE_DOUBLE_CLICK_MS = 220;
+
+/** Whether a key event is the toggle's keyboard maximize/restore (Shift+Enter or Shift+Space). */
+const isMaximizeKey = (e: KeyboardEvent) =>
+  e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'Enter' || e.key === ' ');
 
 export function TaskDetailsSidebarToggleButton(
   props: TaskDetailsSidebarToggleButtonProps,
 ): JSX.Element {
-  const label = () =>
+  const baseLabel = () =>
     props.label ?? (props.side === 'left' ? 'Toggle task list' : 'Toggle files panel');
+  const label = () =>
+    props.onMaximizedChange
+      ? `${baseLabel()} (double-click or Shift+Enter to ${props.maximized ? 'restore' : 'maximize'})`
+      : baseLabel();
   const guideX = () => (props.side === 'left' ? '9' : '15');
+
+  // The single click, deferred until a double click can no longer follow it.
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  // Whether the sidebar was maximized when the click (or double click) began:
+  // a double click goes to the state its first click saw, so a slow double
+  // click, whose first click has already run, still lands where it should.
+  let maximizedAtFirstClick: boolean | undefined;
+  const cancelPending = () => {
+    if (pending !== undefined) clearTimeout(pending);
+    pending = undefined;
+  };
+  onCleanup(cancelPending);
+
+  const single = () => {
+    if (props.maximized) {
+      props.onMaximizedChange?.(false);
+      if (props.active) props.onClick();
+    } else {
+      props.onClick();
+    }
+  };
+  const double = (wasMaximized: boolean) => {
+    if (!props.active) props.onClick();
+    props.onMaximizedChange?.(!wasMaximized);
+  };
+
+  const onClick = (e: MouseEvent) => {
+    if (!props.onMaximizedChange) {
+      props.onClick();
+      return;
+    }
+    // The second click of a double click: the dblclick event acts.
+    if (e.detail >= 2) return;
+    maximizedAtFirstClick = !!props.maximized;
+    cancelPending();
+    // A keyboard activation (Enter, Space) has no double click to wait for.
+    if (e.detail === 0) {
+      maximizedAtFirstClick = undefined;
+      single();
+      return;
+    }
+    pending = setTimeout(() => {
+      pending = undefined;
+      single();
+    }, SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
+  };
+  const onDblClick = () => {
+    if (!props.onMaximizedChange) return;
+    cancelPending();
+    const was = maximizedAtFirstClick ?? !!props.maximized;
+    maximizedAtFirstClick = undefined;
+    double(was);
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!props.onMaximizedChange || !isMaximizeKey(e)) return;
+    // Prevented, the key does not also activate the button (a click).
+    e.preventDefault();
+    if (e.repeat) return;
+    cancelPending();
+    double(!!props.maximized);
+  };
+  const onKeyUp = (e: KeyboardEvent) => {
+    // Space activates a button on its release.
+    if (props.onMaximizedChange && isMaximizeKey(e)) e.preventDefault();
+  };
 
   return (
     <button
       type="button"
-      onClick={props.onClick}
+      onClick={onClick}
+      onDblClick={onDblClick}
+      onKeyDown={onKeyDown}
+      onKeyUp={onKeyUp}
       class={`
         rounded p-1.5 transition-colors duration-150 cursor-pointer
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
@@ -76,9 +168,11 @@ export function TaskDetailsSidebarToggleButton(
       title={label()}
       aria-label={label()}
       aria-pressed={props.active}
+      aria-keyshortcuts={props.onMaximizedChange ? 'Shift+Enter Shift+Space' : undefined}
+      data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}
     >
-      <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
         <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
         <line x1={guideX()} y1="3" x2={guideX()} y2="21" stroke-width="1.5" />
       </svg>
