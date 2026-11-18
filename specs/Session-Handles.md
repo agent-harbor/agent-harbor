@@ -198,6 +198,65 @@ session when its tmux window is renamed.
 
 _Observed by:_ `sh_areq8_rename_moves_the_handle`.
 
+### SH-AREQ9: A responsibility names the session that holds it `[status:proposed]`
+
+A **responsibility** is a slug (SH-AREQ2's grammar, without `@`) that the
+operator binds to a handle on the hub, such as `main-manager` bound to
+`m4:main-manager`. The binding is to the handle, not to a session id, so it
+follows the handle to each session that takes it over (SH-AREQ5): a manager
+relaunched in the same window with `--replace` is still the holder, and
+nobody rebinds anything.
+
+- The binding is made with `ah session responsibility bind <LABEL> <HANDLE>`
+  and removed with `ah session responsibility unbind <LABEL>`, by the hub's
+  operator (a tenant administrator on a multi-tenant server). It can also be
+  declared in the hub's configuration, under
+  `[session-directory.responsibilities]` (`main-manager = "m4:main-manager"`).
+  A label is bound to at most one handle in a tenant.
+- `responsibility:<LABEL>` is accepted wherever SH-AREQ7 accepts a session
+  reference, and `GET /api/v1/sessions/resolve?ref=responsibility:<LABEL>`
+  answers the session that holds the bound handle now. A label with no
+  binding answers `404`. A bound handle whose holder has ended answers `410`
+  with the last holder's id and handle, never that ended session as if it
+  were live.
+- `ah session show` prints `Responsible for: <LABEL>, ...` on the holder,
+  `ah session responsibility list` prints every binding with its handle and
+  the live holder or `none`, and the REST `Session` carries
+  `responsibilities: [<LABEL>]`.
+- This is the explicit directory entry that
+  [Cross-Agent-Messaging.md](Cross-Agent-Messaging.md#the-recipient-directory-and-addressing)
+  names as a source of `by_responsibility { label }`, and that descriptor
+  resolves through it.
+
+_Why:_ the operator, 2026-11-17, on delivering alerts to the home fleet's main
+manager: "The notification system intended for reaching agents in the
+`ah agent monitor` mechanism. It needs to know that a particular session is
+the main manager". A handle is a name the window happens to have. A producer
+that reaches "the main manager" by a hard-coded handle breaks silently when
+the manager moves to another window or host. The binding says which session
+it is, in one place the operator controls.
+_Observed by:_ `sh_areq9_binding_follows_the_handle_to_its_replacement`,
+`sh_areq9_unbound_label_is_404_and_ended_holder_is_410`,
+`sh_areq9_show_and_list_print_responsibilities`.
+
+### SH-AREQ10: The holder of a responsibility is on the hub `[status:proposed]`
+
+A session whose handle is bound to a responsibility is registered with the
+hub for as long as it is live, and its record says so. When the daemon of the
+holder's machine cannot register it, or loses the registration, it retries,
+and `ah session responsibility list` marks the binding `unregistered since
+<time>` with the daemon's last error, rather than showing an ended earlier
+holder as the holder.
+
+_Why:_ on 2026-11-18 the hub's only record named `m4:main-manager` had ended
+on 2026-11-17 at 15:07Z (`agent exited with status 129 (SIGHUP)`), while the
+main manager kept running in that window on `m4` and was absent from all
+6047 sessions the hub listed. Without its registration no hub-side producer
+can reach it, and nothing said so. The same gap is recorded for other hosts
+in `issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org`.
+_Observed by:_ `sh_areq10_relaunched_holder_registers_and_takes_the_handle`,
+`sh_areq10_unregistered_holder_is_reported_not_hidden`.
+
 ## Interfaces
 
 ### CLI
@@ -213,7 +272,16 @@ DESCRIPTION: Rename a live session
 
 ah session list --handle <HANDLE>      Sessions shown with a handle (or a name, in any scope)
 ah session list --manager <MANAGER>    Sessions whose name ends in @<MANAGER>
+
+ah session responsibility bind <LABEL> <HANDLE>    Bind a responsibility to a handle (SH-AREQ9)
+ah session responsibility unbind <LABEL>
+ah session responsibility list                     Bindings, their live holders, unregistered holders (SH-AREQ10)
 ```
+
+For the home fleet the operator binds `main-manager` to the main manager's
+handle (`m4:main-manager` today), and the main manager's window is launched
+with `ai --ah-lite --ah-name main-manager --ah-replace`, so each relaunch
+takes the handle and with it the responsibility.
 
 `ai --ah-lite` passes the tmux window name, normalized to SH-AREQ2, as
 `--name`. It no longer fills `--description` from `--as` or `-w`.
@@ -232,6 +300,13 @@ names the handle as the identifier to quote.
   resolution order of SH-AREQ7.
 - **Persistent-Agents.md, CLI/session.md § Planned aliases:** an alias is the
   handle written in short. `--alias` becomes `--name` (D1).
+- **Cross-Agent-Messaging.md, § The Recipient Directory and Addressing:**
+  `by_responsibility { label }` resolves an operator's binding (SH-AREQ9).
+- **Notification-Routing.md and Agent-Notification-Channel.md:** a
+  notification is addressed to `responsibility:<LABEL>`, and the
+  `alerts.digest` kind is admitted only for such a recipient
+  (Notification-Routing.md § Publish from outside the substrate,
+  ANC-AREQ3).
 
 ## Implementation status
 

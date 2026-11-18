@@ -164,6 +164,12 @@ pub enum NotificationRecipient {
     Role { tenant_id: TenantId, role: RoleName },
     /// Programmatic recipient (e.g. webhook-only).
     Service { service_id: String },
+    /// An agent session named by a reference (Session-Handles.md SH-AREQ7,
+    /// SH-AREQ9): `responsibility:<label>`, a handle or an id. Resolved once,
+    /// at publish, to the session holding it; the resolved id is stored
+    /// beside the reference. Proposed with § Publish from outside the
+    /// substrate.
+    Session { reference: String },
 }
 
 pub enum NotificationKind {
@@ -202,6 +208,9 @@ pub enum NotificationKind {
 
     // Inbox-driven
     SessionCacheExpiring,     // a boosted inbox item's cache deadline is within inbox.notify-before (see Inbox-Prioritization.md)
+
+    // Operator-assigned duties (proposed; Agent-Notification-Channel.md ANC-AREQ3)
+    AlertsDigest,             // a digest of new actionable alerts for the session holding a responsibility
 }
 
 pub enum Urgency {
@@ -217,6 +226,9 @@ pub enum NotificationSource {
     DelegatedAgent { delegated_agent_id: Uuid, session_id: Option<Uuid> },
     AmpaAdapter { install_id: ChatOrgInstallId, adapter: String },
     Infrastructure { component: String },
+    /// Set by the server from the source token that authenticated the POST,
+    /// never from the body (proposed; § Publish from outside the substrate).
+    ExternalService { token_name: String },
 }
 
 pub struct NotificationPayload {
@@ -734,6 +746,78 @@ Authentication via an internal source token (SPIFFE for executor-resident
 sources; bearer for external services). Returns the persisted
 `Notification` including `id` for later correlation.
 
+As implemented, the route publishes under the caller's tenant and marks every
+notification it accepts `trust: external`, whatever the body claims; it takes
+no source token yet, and its recipients are users, roles and services only.
+
+### Publish from outside the substrate `[status:proposed]`
+
+Proposed 2026-11-18 for the home fleet's alert digest (infra OBS-M6), and for
+any later producer that runs outside every Agent Harbor session (a systemd
+timer, a monitoring script, a CI job) and must reach one agent session.
+
+**Who may publish.** A process outside any session authenticates with a
+**source token** the hub's operator issues:
+
+```
+ah notify source-token create <NAME> --kind <KIND>... --recipient <REFERENCE>...
+ah notify source-token list | revoke <NAME>
+```
+
+The token is a bearer secret shown once and stored hashed. It names the
+kinds it may publish and the recipient references it may address, and the
+route refuses anything else (`403`, naming the kind or recipient). This holds
+on a single-user hub without REST authentication too: tenant zero's open path
+does not extend to this route when the recipient is an agent session, since
+anyone who can reach the port could otherwise write into an agent's context.
+Session capability tokens and SDK tokens are refused here as on the other
+notification routes.
+
+**What it may say.** The body is a `NewNotification` with
+`recipient: { session: { reference } }`, a `kind` the token names, a
+`payload` (its `title` and `body` are kept as data), and an
+`idempotency_key`. The route stores `trust: external` and
+`source: external_service { token_name }` (the token's name, never a name
+the body supplies). A retried POST with the same `idempotency_key` returns the
+first notification and publishes nothing new.
+
+**Where it goes.** The route resolves the reference
+(Session-Handles.md SH-AREQ7, SH-AREQ9) once, at publish, and stores the
+session id it found beside the reference. A reference that resolves to no
+live session answers `404` or `410` (SH-AREQ9) and publishes nothing, so the
+producer learns now that nobody holds the responsibility. The agent session
+sink appends the event to that session's queue. When the session runs on
+another executor than the server that accepted the POST (a hub publish for a
+session on `m4`), the server forwards the publish to that executor's daemon
+over the connection it already uses for session control there, and the
+daemon's sink appends it. A server with no such connection to the executor
+answers `502` naming it. Delivering through the feed of
+[Fleet-Monitoring.md](Fleet-Monitoring.md) instead is the alternative for the
+owner to choose.
+
+**What the agent sees.** Only what
+[Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
+admits for the kind: a pointer whose summary Agent Harbor composes and whose
+`follow_up` is `ah notify show <id>`, never the payload. `ah notify show <id>`
+prints that notification's payload, and those of earlier notifications of its
+correlation not yet acknowledged (oldest first), each under a line labelling
+it as the external source's data, not instructions, and marks them
+acknowledged.
+
+**When nobody reads it.** A kind admitted under § 4 has no human fallback:
+when no monitor is attached to the holder, the delivery stays pending and is
+retried when one attaches, until the notification's `expires_at`. It does not
+fall through to the operator's channels, because a digest that never pages
+must not become a page.
+
+_Observed by:_ `nr_publish_refuses_a_kind_or_recipient_the_token_does_not_name`,
+`nr_publish_open_tenant_zero_still_needs_a_source_token_for_a_session`,
+`nr_publish_resolves_a_responsibility_once_and_stores_the_id`,
+`nr_publish_unheld_responsibility_is_410_and_publishes_nothing`,
+`nr_publish_same_idempotency_key_publishes_once`,
+`nr_publish_forwards_to_the_holders_executor`,
+`nr_publish_pending_until_a_monitor_attaches_and_never_pages`.
+
 ## Rust API for Sources
 
 ```rust
@@ -1150,6 +1234,10 @@ ah notify respond <notification-id> --body "approve" --decision approve
 
 # Watch for incoming notifications
 ah notify watch
+
+# Proposed (§ Publish from outside the substrate)
+ah notify source-token create alert-digest --kind AlertsDigest --recipient responsibility:main-manager
+ah notify show <notification-id>     # the payload, labelled as the source's data; acknowledges it
 ```
 
 ## Verification Points

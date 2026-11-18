@@ -72,6 +72,38 @@ cells), `monitor_bootstrap_harness`'s
 (or the workspace itself) and pass under the macOS default profile, with
 their assertions unchanged.
 
+### ANC-AREQ3: The main manager receives one alert-digest pointer per wake `[status:proposed]`
+
+The kind `alerts.digest` is admitted, under class 4 (§ "4. Duties the
+operator assigned to a responsibility"), for the session holding the
+responsibility it is addressed to (Session-Handles.md SH-AREQ9) and for no
+other recipient. A digest reaches that session's queue as one pointer line
+whose summary Agent Harbor composes and whose `follow_up` is
+`ah notify show <id>`. While a digest pointer is unread, a newer digest
+replaces it, so a reader that wakes finds one line, and the one command it
+names prints every digest not yet acknowledged, oldest first. A digest is
+never delivered to a person: with no monitor attached to the holder it waits
+for one.
+
+Rationale: the operator, 2026-11-17: "The notification system intended for
+reaching agents in the `ah agent monitor` mechanism. It needs to know that a
+particular session is the main manager". The home fleet's specification
+(metacraft-pm `infrastructure/fleet-observability.md`, OBS-AREQ8) asks that
+the main manager get one digest of actionable alerts per wake and that it
+never page. The digest is built outside Agent Harbor (infra
+`scripts/alert-digest`), so its text is external content and stays behind a
+command boundary, as class 3's answers do.
+
+Observed when it holds: an `alerts.digest` addressed to
+`responsibility:main-manager` appends one pointer to the holder's queue; one
+addressed to a session id, or published by a token that does not name the
+kind, is refused; two digests published before the reader reads leave one
+line, and `ah notify show` prints both; with no monitor attached the
+notification stays pending and no human sink receives it
+(`anc_areq3_digest_reaches_only_the_responsibility_holder`,
+`anc_areq3_unread_digest_is_replaced_and_show_prints_all`,
+`anc_areq3_digest_never_falls_through_to_a_person`).
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -170,7 +202,8 @@ competes with the work the agent is doing, so an event that did not change what
 the agent should do next is worse than no event — it is a distraction the agent
 pays for twice, once reading it and once reasoning about whether it matters.
 
-Exactly three classes are admitted, and within them only enumerated kinds.
+Exactly three classes are admitted, and within them only enumerated kinds
+(a fourth, § 4, is proposed and not yet approved).
 Anything else is routed to human sinks only. A kind is admitted because a
 specific detector exists and the parent would otherwise act on stale
 information or wait indefinitely — not because a category sounds relevant.
@@ -906,6 +939,48 @@ system prompt directs agents to that guide.
 Whether this is sufficient is an empirical question. The test that settles it
 measures whether the blocked decision is revisited, not whether the message was
 acknowledged — acknowledgement is cheap and would look like success either way.
+
+### 4. Duties the operator assigned to a responsibility
+
+☐ Proposed (2026-11-18, ANC-AREQ3), not yet approved.
+
+The operator binds a responsibility to a session's handle
+(Session-Handles.md SH-AREQ9: `main-manager` to `m4:main-manager`) and gives
+a producer outside the substrate a source token for one kind and that
+responsibility (Notification-Routing.md § Publish from outside the
+substrate). The holder has a standing duty to act on what that producer
+reports, so it is told, and nobody else is. Nothing waits on the holder as in
+class 3. The class is admitted because the operator assigned the duty, the
+producer's report is the only way the holder learns of it, and without it the
+holder polls (the baseline this channel is measured against).
+
+| Kind            | Published when                                                                            | `follow_up`           |
+| --------------- | ----------------------------------------------------------------------------------------- | --------------------- |
+| `alerts.digest` | a producer the operator authorized posts a digest of new actionable alerts for the holder | `ah notify show <id>` |
+
+The rules for this class are stricter than class 3's:
+
+- **A recipient, not an address.** The kind is admitted only for a
+  notification addressed to `responsibility:<label>` and resolved to its
+  holder. A session id or a handle in the recipient is refused, so a token
+  cannot be pointed at an arbitrary session.
+- **A pointer, never the payload.** The summary is composed by Agent Harbor
+  from fields it checked: the token's name, the kind and the count of unread
+  digests (`alert-digest has posted 1 digest for main-manager`). The
+  producer's title and body are fetched with `ah notify show <id>`, printed
+  under a line that labels them as that producer's data, not instructions.
+  The event is `trust: substrate` because Agent Harbor wrote every byte of
+  it, as in class 3.
+- **One line per wake.** The queue entry carries
+  `correlation_id: "<kind>:<label>"`. A digest published while the previous
+  one is unread **replaces** it (`supersession: "replacement"`): the reader
+  that wakes sees one line, and `ah notify show` prints every digest of that
+  correlation not yet acknowledged, oldest first, and acknowledges them.
+- **No person.** The kind has no human fallback. With no monitor attached to
+  the holder, the delivery stays pending until one attaches or the
+  notification expires.
+
+Adding another kind to this class is a spec change, like any other.
 
 ### Keeping the bar high
 
