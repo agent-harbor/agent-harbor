@@ -52,6 +52,9 @@ function sharedServices(): Shared {
   return built;
 }
 
+/** The deployment's note for the page (a demo's ledger, for one), from the build's environment. */
+const DEPLOYMENT_NOTE = (import.meta.env['VITE_HOME_DEMO_NOTE'] as string | undefined)?.trim();
+
 export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
@@ -68,5 +71,6 @@ export function createLiveHomeServices(
     pollMs: HOME_POLL_MS,
     models,
     changesSidebar: changes.component,
+    ...(DEPLOYMENT_NOTE ? { notice: DEPLOYMENT_NOTE } : {}),
   };
 }

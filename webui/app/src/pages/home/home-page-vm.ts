@@ -282,6 +282,8 @@ export function createHomePageVM(
     error: () => actionError() ?? conversationError() ?? treeError(),
     notice,
     mocked: services.mocked,
+    /** The deployment's note, shown above the chat. */
+    deploymentNote: services.notice,
     models: () => services.models?.() ?? [],
     changesSidebar: services.changesSidebar,
     /** Re-reads the tree and the open conversation now. */
