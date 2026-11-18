@@ -673,6 +673,46 @@ gpu STT, the brain through `ah acp server`, the note spoken). The bench now
 stops on such a refusal (exit 6, above), and the key no longer reaches the
 brain (it did in that run: `with-gemini-key` wrapped the whole bench).
 
+**Measured on 2026-11-18 on m1-mini, with the brain's account pinned.** The
+operator chose one stored account for the brain's launch (call it
+account-B; Q5 (b), decided 2026-11-17 by Zahary Karadjov), pinned through
+`ah agent access-point --account` (`AH_ACP_ACCOUNT`, `../brain/README.md`;
+`specs/ACP.md`, "An operator's account pin"), with `ah` 0.6.17 built from
+agents `f54f288fe2`. Early-facts, branch and repos × 3, stamp
+`20261118-m1-gemini-brain-b`: 6 of 6 runs accepted, 0 rejected, every run
+answered. The access point's log names account-B for all 6 sessions, with
+no account refusal, and the access point's environment had no
+`GEMINI_API_KEY` or `GOOGLE_API_KEY`. The export,
+[results/2026-11-18-m1-mini-gemini-brain.md](results/2026-11-18-m1-mini-gemini-brain.md)
+(and `.json`), and its check:
+
+```bash
+python3 latency/check_brain_results.py latency/results/2026-11-18-m1-mini-gemini-brain.json --host-mode m1-mini \
+    --cloud gemini --variants early-facts
+```
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under
+its everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures. m1-mini's 1-minute load was 5.5–12.5 before and after
+the runs, memory pressure warning (30–38 % free). Medians of 3, seconds
+from the true end of speech (range in brackets):
+
+| Question | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 2.64 (2.36–3.21)              | 6.16 (4.38–7.46)             | 2.54 (1.96–3.98)    |
+| repos    | 3.88 (3.81–4.13)              | 7.04 (6.87–24.64)            | 2.72 (2.36–3.82)    |
+
+The answer spoken is each run's `from_true_end.note_audible`, which the
+export's markdown does not tabulate. In one repos run Gemini held the
+injected note for about 19 s (injected at 5.74 s, audible at 24.64 s); in
+every other run it was spoken 1–2 s after injection. On the gpu path
+(VMP-M5's export, pre-fetched facts) the answer was spoken at 7.58 and
+13.66 s: Gemini's holding reply ("Let me check.") ends sooner, so the note
+waits less behind it. The export's validity line says the ACP server
+"selected each session's account"; with the pin it did not select, and the
+export does not record the pin
+(`issues/2026-11-18-the-brain-export-says-ah-selected-the-account-when-the-access-point-was-pinned.org`).
+
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
 into model, tool, hook and other time from timestamps (`../brain/README.md`,
