@@ -2310,7 +2310,7 @@
     - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
     - [x] The Department Connector catalog API: `GET /api/v1/extensions?category=saas-connector` and `?category=department-preset` (contract types in `ah-rest-api-contract`, `list_saas_connectors` / `list_department_presets` in `ah-rest-client`, `listSaasConnectors` / `listDepartmentPresets` in the TypeScript client, `public-repo/api/openapi.json` regenerated), the read-only projection of each manifest's department, tool tiers, egress hosts and access mode.
     - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
-    - [ ] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
+    - [x] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
     - [ ] (Blocked on decision H, still open; F was decided 2026-11-15.) The **Configure Credentials** wizard (`webui/app/src/components/portal/CredentialsManager.tsx`).
     - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server; the next M6 work, now unblocked. The read-only proposal cards of 95d8c0ac96 are only a first step and do not satisfy this item.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
 
@@ -2334,6 +2334,16 @@
       sections: Capabilities and Grant Bundles for Connector Tool Calls (new, proposed: argument-conditioned selection, the legal and knowledge capabilities)
       summary: Proposal for decision O, part of the capability model whose full entry is in M5 (P needs it first). `escalate = [{ field, in_option, capability }]` selects a refinement when a target field is in a `json` string-list option read only from user or organization scope; a missing field or untrusted list selects the stricter capability. The Google Docs suggestion and reply tools take `folder_id` and the connector refuses unless it is the document's Drive parent (`docs.suggest`, escalated to `docs.suggest.legal` on `legal_folder_ids`); PandaDoc/DocuSign drafts get `contracts.draft`, sends `contracts.send`, the Notion writes `knowledge.write`.
       commits: 57323a2887
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Extensions (`GET /api/v1/extensions/{name}/credential-status`, new; the catalog's credentials sentence)
+      summary: Decision R (a), approved 2026-11-15; this wording is agent-proposed. A read-only `GET` per Extension answers `ExtensionCredentialStatusResponse`: `vault` (`readable`, `absent`, `locked`, `unreadable`, with `vaultProblem`) and, per declared `[[credentials]]` entry in manifest order, `state` (`sealed`, `missing`, `ambiguous`, `unknown`), the matched entry's vault `service`, `oauth` (`expiresAt`, `expired` against the server clock, `refreshTokenStored`) and, for a connector, `intersectedHosts` (the hosts both the sealed list and the manifest's `allowed_egress_hosts` name, by the broker binding's rule; a static credential sealed with no list takes the manifest's). It never returns a secret, token or client secret. Until decision H a declared credential is matched as a launch matches it, by sealed name alone. Settled here because the decision did not: `400` for a name that is not an Extension name, `404` for an unknown Extension, a multi-tenant server or one with no device vault, `422` for an unreadable installed manifest; the vault is not read for an Extension with no credentials; one read's secret-free facts answer for 15 seconds, because each read unlocks the vault with Argon2id and the tab asks once per connector.
+      commits: 9ad63aa6d1
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: WebUI Surface (item 2 wording; the decision-R paragraph replacing its "Not built" entry); Implementation; Key Integration Tests
+      summary: Decision R (a) and (x), approved 2026-11-15; this wording is agent-proposed. "The remaining role spend envelope" becomes "the role spend envelope". The badge rules, first that applies: no declared credential, no badge; a vault the server cannot read or a failed request, no badge and the reason; a credential missing, ambiguous or sealed with no intersected host, `Needs Setup`; an expired OAuth access token, `Token Expired` (a stored refresh token does not change it, because until M7c/M7d a launch injects the sealed access token and nothing refreshes it); otherwise `Connected`. A `404` is shown as a server that reports no credential status. The envelope shown is what the `Proposal` carries: for a proposal with an amount, whether each route level's role envelope covers it (`role_covers`); none applies without an amount or on an `unrestricted` route; no dollar figure, because the contract carries none.
+      commits: 9ad63aa6d1
       approval: pending
 
 *** Verification
@@ -2413,8 +2423,8 @@
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
       file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
-      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; held proposals render read-only with their parameters, authority badge, amount, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or credential badge is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. The vault health badges (decision R) and Approve/Reject (decision Q) remain unbuilt.
-      status: passing 2026-11-15 (the read-only part; the badges and decisions, decided 2026-11-15 as R and Q, are not built yet)
+      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; each connector card shows the badge computed from its credential status (Connected, Token Expired, Needs Setup with the missing credential named; no badge for no credentials, a locked vault and a 404); held proposals render read-only with their parameters, authority badge, amount, role spend envelope, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or Configure Credentials wizard is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. Approve/Reject (decision Q) remains unbuilt.
+      status: passing 2026-11-18
       allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins answering fixtures, as in marketplace.install.test.tsx; the endpoints are tested over a real server in connector_catalog.rs and connector_proposals.rs
     - test_name: department-connectors-vm and connector-proposal-card-vm
       file: webui/app/src/viewmodel/__tests__/department-connectors-vm.test.ts, webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts
@@ -2445,6 +2455,45 @@
       file: crates/ah-rest-api-contract/src/connector_catalog.rs
       description: The catalog's camelCase wire shape round-trips, the category response serializes untagged, and the types are in the OpenAPI schema
       status: passing 2026-11-15
+    - test_name: test_credential_status_reports_sealed_credentials_without_any_secret
+      file: crates/ah-rest-server/tests/connector_credentials.rs
+      description: Decision R. Over a real server and the real ah-rest-client, with a real vault (created with a passphrase) holding a Google Workspace OAuth bundle and a Stripe restricted key sealed with known access-token, refresh-token, client-secret and API-key values, the credential status of google-workspace-docs, stripe-finance, notion-knowledge and legal-suite answers 200 and no response body contains any of the four values; the bundle is sealed, expired, with a refresh token stored and the intersected hosts exactly those both the bundle and the manifest name; the key is sealed with api.stripe.com; Notion's credentials are missing; the preset declares none
+      status: passing 2026-11-18
+      falsifying_mutation: Reading the facts' `service` from the payload's `secret` (service_credential_status.rs) puts the sealed key in the stripe-finance body and fails the test (2026-11-18, applied together with the four mutations below)
+    - test_name: test_credential_status_refusals_and_a_locked_vault
+      file: crates/ah-rest-server/tests/connector_credentials.rs
+      description: A vault the daemon cannot unlock answers 200 with vault locked, the reason and every credential unknown; an unknown Extension is 404, a name starting with '.' is 400, and a server with no device vault is 404
+      status: passing 2026-11-18
+      falsifying_mutation: Treating every vault as readable in `credential_status` reports a locked vault's credentials as missing, not unknown, and fails the test (2026-11-18, in the joint mutation run)
+    - test_name: test_credential_status_is_not_served_by_a_multi_tenant_server
+      file: crates/ah-rest-server/tests/connector_credentials.rs
+      description: A multi-tenant server configured with a readable vault answers an authenticated tenant 404 from the endpoint itself (the body names the multi-tenant refusal) with no sealed secret in it, and 401 to a request without a credential
+      status: passing 2026-11-18
+      falsifying_mutation: Removing the multi-tenant refusal from `extension_credential_status` answers the tenant 200 and fails the test (confirmed 2026-11-18)
+    - test_name: declared_credentials_are_matched_by_name_and_reported_without_secrets, vault_states_and_static_hosts_follow_the_spec, extension_names_cannot_leave_the_store
+      file: crates/ah-rest-server/src/handlers/connector_credentials.rs
+      description: The projection over the real built-in manifests - sealed, missing and ambiguous by sealed name, expired at and after expiresAt, a sealed host the manifest does not name dropped from the intersected hosts, a static credential sealed with no list taking the manifest's, locked and unreadable vaults leaving every credential unknown with the reason, an absent vault leaving them missing, a preset with no credentials; names that could leave the store refused
+      status: passing 2026-11-18
+      falsifying_mutation: `expired` as `at < now` instead of `at <= now` fails the expired-at-expiry assertion (2026-11-18, in the joint mutation run)
+    - test_name: the_facts_of_sealed_credentials_hold_no_secret, a_read_is_reused_within_its_ttl
+      file: crates/ah-rest-server/src/service_credential_status.rs
+      description: Against a real vault, an OAuth bundle and a static key read back as exactly their facts (name, service, expiry, refresh-token presence, host lists) with none of the four sealed secret values in them; a missing vault is Absent and a wrong passphrase Locked; one read answers within its TTL and a zero TTL reads again
+      status: passing 2026-11-18
+      falsifying_mutation: Ignoring the TTL in `VaultServiceCredentialFacts::read` re-reads the vault and fails a_read_is_reused_within_its_ttl (2026-11-18, in the joint mutation run)
+    - test_name: credential_release_hosts_intersects_the_sealed_and_manifest_lists
+      file: crates/ah-domain-types/src/egress_host.rs
+      description: The broker binding's release rule, shared with the credential status - the intersection in the sealed order, a static credential with no sealed list taking the manifest's, an OAuth bundle never doing so, no list releasing nowhere, duplicates folded
+      status: passing 2026-11-18
+      falsifying_mutation: Dropping the static-credential fallback to the manifest list fails the no-sealed-list assertion (2026-11-18, in the joint mutation run)
+    - test_name: credential_status_wire_shape_round_trips, connector_catalog_types_are_in_the_generated_openapi_schema
+      file: crates/ah-rest-api-contract/src/connector_catalog.rs
+      description: The credential status's camelCase, kebab-case-state wire shape round-trips with absent optional fields omitted, and its five types are in the OpenAPI schema
+      status: passing 2026-11-18
+    - test_name: connector-credential-health-vm and spendEnvelope
+      file: webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts, webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts
+      description: The badge rules in order (Connected; Token Expired with or without a refresh token; Needs Setup for missing, ambiguous, hostless and an absent vault, before Token Expired; no badge for no credentials and for locked or unreadable vaults, with the reason), the credential rows, the loader's 404 and failure states; the role spend envelope per route level (covers or not, a level without role_covers not covering), none without an amount or on an unrestricted route, no role envelope for the grant-holders level
+      status: passing 2026-11-18
+      falsifying_mutation: Checking Token Expired before Needs Setup fails the expired-and-missing case; `role_covers !== false` fails the level without role_covers (confirmed 2026-11-18)
     - test_name: e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox
       description: Decision Q's condition, kept as a test: inside a real agent sandbox, neither the GUI token (AhUiToken) nor the ah_ui_session cookie store is readable, so a sandboxed process cannot decide a proposal with the WebUI credentials that a single-user server now accepts
       status: pending
@@ -2541,6 +2590,59 @@
       `amount_usd` argument: the proposal does not carry the policy's
       `amount_field`, so another amount path is shown but not highlighted.
 
+    Built (2026-11-17, decision R: the credential status and the role spend
+    envelope; 9ad63aa6d1):
+    - Spec first: REST-Service/API.md § Extensions gains
+      `GET /api/v1/extensions/{name}/credential-status`, and § WebUI Surface
+      its badge rules and "the role spend envelope" (Spec Changes above,
+      both pending).
+    - Server: `handlers/connector_credentials.rs` resolves the manifest in
+      the layered store and projects it over the vault facts
+      (`credential_status`); `service_credential_status.rs` reads the
+      daemon's vault the way the payment-method and endpoint stores do
+      (passphrase from the environment, else the OS keystore), keeps only
+      names, service, host lists, the expiry and whether a refresh token is
+      stored, and caches one read for 15 s (Argon2id unlock per request
+      would cost seconds for the tab's one request per connector).
+      `ServerConfig::service_credential_facts` is filled from the
+      credential registry at startup; the route is
+      `/api/v1/extensions/:name/credential-status`. Contract types in
+      `ah-rest-api-contract/src/connector_catalog.rs`, in the OpenAPI
+      schema, `public-repo/api/openapi.json` regenerated;
+      `RestClient::extension_credential_status`.
+    - The intersected hosts are the broker binding's own rule, moved into
+      `ah_domain_types::egress_host::credential_release_hosts` and now
+      called by both `broker_bridge::load_connector_relay` (ah-cli) and the
+      status, so the two cannot drift.
+    - WebUI: `connector-credential-health-vm.ts` computes the badge
+      (`credentialHealth`, `loadCredentialHealth`); each connector card
+      loads its own status and lists every declared credential with its
+      state, service, expiry, intersected hosts and problem.
+      `connector-proposal-card-vm.ts` gains `spendEnvelope` and
+      `roleCovers`, shown as the card's "Role spend envelope" section.
+      `getExtensionCredentialStatus` and the credential-status types in the
+      TypeScript client; fixtures and a Storybook story.
+    - Verified 2026-11-18 on 61725be6be plus the tree:
+      `just test-rust-package-focused` ah-rest-server (the new tests and
+      `connector_catalog`) 10/10, ah-rest-api-contract (catalog, credential
+      status, `public_contract_tests` against the regenerated
+      `openapi.json`) 11/11, ah-domain-types 1/1, ah-cli
+      `service_credentials::` (the broker binding now on the shared rule)
+      12/12; the rest-client test 3/3, the four WebUI test files 37/37 and
+      `tsc -b` clean. Mutations: the five Rust mutations named in
+      Verification were applied together in one run, and every test each
+      targets failed (ah-rest-server 6 of the 7 selected, the domain test
+      1 of 1); the two WebUI ones each fail the one test named.
+    - Reviewed 2026-11-18 (independent review): added
+      `test_credential_status_is_not_served_by_a_multi_tenant_server` (a
+      multi-tenant server with a readable vault configured answers an
+      authenticated tenant `404` with no secret, and `401` without a
+      credential); the WebUI's 404 reason now names a multi-tenant server
+      as well as one with no device vault. Re-run: ah-rest-server 11/11,
+      ah-rest-api-contract 11/11, ah-domain-types 1/1, ah-cli
+      `service_credentials::` 12/12, the rest-client test 3/3, the four WebUI files 37/37 and `tsc -b` clean,
+      `openapi.json` matches a fresh dump.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
@@ -2566,6 +2668,11 @@
     - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The read-only proposal card
     - webui/app/src/viewmodel/department-connectors-vm.ts, webui/app/src/viewmodel/connector-proposal-card-vm.ts - The view-models
     - webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx - The route test
+    - crates/ah-rest-server/src/handlers/connector_credentials.rs - `GET /api/v1/extensions/{name}/credential-status`, `credential_status`
+    - crates/ah-rest-server/src/service_credential_status.rs - The secret-free vault facts and their cache
+    - crates/ah-domain-types/src/egress_host.rs - `credential_release_hosts`, shared with the broker binding
+    - crates/ah-rest-server/tests/connector_credentials.rs - The credential status over a real server and vault
+    - webui/app/src/viewmodel/connector-credential-health-vm.ts - The vault credential health badges
     - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (blocked on decision H)
 
 *** Outstanding Tasks
@@ -2588,7 +2695,7 @@
     - [ ] The clause diff pairs clauses by heading words (score at least 0.5) and diffs bodies line by line, which is a pending spec rule of § Legal and knowledge connector handlers, not a reviewed legal method: synonyms ("Fees" against "Pricing") are not paired, and the shipped template is guidance prose, so a contract clause paired with it shows as all removed and added lines. A playbook of standard clause text (`playbook_markdown`) gives meaningful redlines; whether Agent Harbor should ship such a playbook is open.
     - [ ] The forbidden tiers (Drive delete, trash and sharing; Notion archival and block deletion; PandaDoc and DocuSign deletion) were chosen here; the catalog names no forbidden tool for this group. Any other tool stays refused as unclassified.
     Found while building the WebUI part (2026-11-15):
-    - [ ] Decision H (still open; F was decided 2026-11-15) blocks the **Configure Credentials** wizard of § WebUI Surface (`CredentialsManager.tsx`): the tab has no credential action at all until it is decided, and until decision R's status API is built none of its cards says whether a connector's credentials are set up.
+    - [ ] Decision H (still open; F was decided 2026-11-15) blocks the **Configure Credentials** wizard of § WebUI Surface (`CredentialsManager.tsx`): the tab has no credential action at all until it is decided. Decision R's status (built 2026-11-17) matches a declared credential by sealed name alone, as a launch does; H's `service` would make it match by service too.
     - [ ] Unspecified: § WebUI Surface calls the proposal cards "domain-specific diff cards", but a proposal records only the call to run, not the provider state it would change, so there is nothing to diff against; the cards show the exact arguments, one row per leaf. A real diff (a refund against its charge, a journal entry against the ledger, a redline against the current document) needs a per-tool read of the current state that no spec names. Either the spec says "parameter cards" or it specifies those reads.
     - [ ] Unspecified: the card's "active access policy" is shown as the manifest's mode default. The effective mode at a scope (an `access_mode` option value set in an `extensions` fragment) would come from the enablement listing of `GET /api/v1/extensions`, which is not implemented (REST-Service/API.md, "Implementation status").
 
