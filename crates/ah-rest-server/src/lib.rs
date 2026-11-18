@@ -126,6 +126,7 @@ pub mod mock_account_limits;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;
+pub mod mock_spend_ledger;
 pub mod models;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
