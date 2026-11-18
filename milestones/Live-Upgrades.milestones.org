@@ -55,12 +55,20 @@
    compatibility for the fleet and for users in the wild), after pin 22's hub
    broke pin 21's clients. Specs: REST-Service/API.md § Hub/client version
    compatibility (HCC-AREQ1 to HCC-AREQ6); Live-Upgrades.md LU-AREQ12 to
-   LU-AREQ15 and § Canary Rollout; Auto-Daemonization.md AD-AREQ8;
+   LU-AREQ17 and § Canary Rollout; Auto-Daemonization.md AD-AREQ8;
    Self-Hosted-Fleet.md SHF-AREQ4; Daemon-Hot-Upgrades.md § Client Reconnect
-   Contracts. Every parameter of those sections is ☐ Proposed
-   (agent-upgrades / pin-canary-spec, not the operator), so LU-M9 is the only
-   milestone that starts before the operator approves them: it removes the
-   spinning the operator's own words already rule out.
+   Contracts; Versioning-Strategy.md § Release Manager; Packaging.md
+   PKG-AREQ6 and § Release Metadata.
+
+   The operator's answers of the same day decided the parameters: the window
+   in the operator's own words (at least 3 months for users in the wild;
+   internal pins until the whole fleet has run a newer pin stable for 3
+   days), the rest by adopting agent-upgrades' recommendation. LU-M9 to
+   LU-M14 can therefore start. Two parts were decided in principle only, and
+   their details are still ☐ Proposed (agent-upgrades / pin-canary-spec, not
+   the operator): the release manager with the release metadata (LU-M15) and
+   user fleets' rings (LU-M16). Each starts once the operator has read its
+   section.
 
    Why here and not in a new plan: the track extends this plan's fleet
    procedure (LU-M7) and LU-AREQ7's per-pin compatibility, and the same
@@ -70,21 +78,24 @@
    on its first adoption PR.
 
    #+begin_example
-   M9 (no spin) ──────────────┐
+      M9 (no spin) ──────────────┐
    M10 (version, capabilities)├── M11 (contract check, skew matrix) ──┐
-                              │                                        ├── M14 (gate tool, first canary rollout)
-   pin move adopted ── M12 (ring pin files) ── M13 (infra, dotfiles) ──┘
-                                     observability-mgr's alerts ───────┘
+                              │                                        ├── M14 (gate tool, first canary rollout) ── M16 (user fleets)
+   pin move adopted ── M12 (ring pin files) ── M13 (infra, dotfiles) ──┘                                               │
+                                     observability-mgr's alerts ───────┘                                               │
+   M10 ── M15 (release manager, release metadata) ─────────────────────────────────────────────────────────────────────┘
    #+end_example
 
-   | Milestone | Repo(s)                          | Suggested host                          | Parallel                              | Depends on                                           |
-   |-----------+----------------------------------+-----------------------------------------+---------------------------------------+------------------------------------------------------|
-   | LU-M9     | agent-harbor                     | nixos-ci-bare-003; m3 for the Mac run   | yes                                   | none                                                 |
-   | LU-M10    | agent-harbor                     | nixos-ci-bare-002                       | yes                                   | operator approval of HCC-AREQ2                       |
-   | LU-M11    | agent-harbor                     | nixos-ci-bare-003 (after LU-M9)         | no (after LU-M10's revision file)     | LU-M10                                               |
-   | LU-M12    | metacraft-github-actions         | any Linux host                          | yes                                   | pin-move adoption PR; operator approval of rings     |
-   | LU-M13    | infra, dotfiles, agent-harbor    | nixos-ci-bare-002; m4 for the Mac check | no                                    | LU-M12                                               |
-   | LU-M14    | agent-harbor; the fleet          | m4 (agent-upgrades runs the rollout)    | no                                    | LU-M10, LU-M11, LU-M13, observability-mgr's alerts   |
+   | Milestone | Repo(s)                         | Suggested host                          | Parallel                          | Depends on                                         |
+   |-----------+---------------------------------+-----------------------------------------+-----------------------------------+----------------------------------------------------|
+   | LU-M9     | agent-harbor                    | nixos-ci-bare-003; m3 for the Mac run   | yes                               | none                                               |
+   | LU-M10    | agent-harbor                    | nixos-ci-bare-002                       | yes                               | none                                               |
+   | LU-M11    | agent-harbor                    | nixos-ci-bare-003 (after LU-M9)         | no (after LU-M10's revision file) | LU-M10                                             |
+   | LU-M12    | metacraft-github-actions        | any Linux host                          | yes                               | pin-move adoption PR                               |
+   | LU-M13    | infra, dotfiles, agent-harbor   | nixos-ci-bare-002; m4 for the Mac check | no                                | LU-M12                                             |
+   | LU-M14    | agent-harbor; the fleet         | m4 (agent-upgrades runs the rollout)    | no                                | LU-M10, LU-M11, LU-M13, observability-mgr's alerts |
+   | LU-M15    | agent-harbor (release workflow) | nixos-ci-bare-002 (after LU-M10)        | yes (beside LU-M11 to LU-M14)     | LU-M10; the operator reads its sections            |
+   | LU-M16    | agent-harbor                    | nixos-ci-bare-003                       | no                                | LU-M14, LU-M15; the operator reads its section     |
 
    No session is launched by this plan; agent-upgrades launches each
    milestone's worker and a separate adversarial reviewer, as for LU-M1 to
@@ -1600,9 +1611,9 @@
    Spec: REST-Service/API.md HCC-AREQ4 ("Never spin"); Auto-Daemonization.md
    AD-AREQ8; Daemon-Hot-Upgrades.md § Client Reconnect Contracts. The
    operator's "ah in general should note have high CPU usage" (2026-11-18)
-   already decides that a reconnect loop may not spin, so this milestone does
-   not wait for the proposed parameters; it uses them (1 s to 60 s back-off,
-   2 % of a core) and adjusts if the operator changes them. The 2026-11-18
+   already decides that a reconnect loop may not spin; the bounds (1 s to
+   60 s back-off, 2 % of a core) were decided on 2026-11-18, the operator
+   adopting the recommendation. The 2026-11-18
    incident: pin 21's recorder wrappers on m4 reconnecting to pin 22's hub
    event stream on 6 to 7 cores.
 
@@ -1643,12 +1654,12 @@
 
    Spec: REST-Service/API.md HCC-AREQ1 (the revision and floors), HCC-AREQ2,
    HCC-AREQ3's client rules, HCC-AREQ4's refusals, HCC-AREQ6's notice;
-   Self-Hosted-Fleet.md SHF-AREQ4. Starts once the operator approves those
-   sections.
+      Self-Hosted-Fleet.md SHF-AREQ4. Decided by the operator on 2026-11-18.
 
 *** Deliverables
-    - [ ] =apiRevision=, =minClientRevision= and =minServerRevision= declared
-      in one file of the tree, read by the build and by the actions
+        - [ ] =apiRevision= and the window (=minPinRevision=,
+      =minReleaseRevision=, =releasedRevisions= generated from the release
+      tags) declared in one file of the tree, read by the build and by the actions
       repository's window check (LU-M12); a pin or release history beside
       it.
     - [ ] =GET /api/v1/version='s =api= object; the =AH-Api-Revision=
@@ -1672,8 +1683,9 @@
       =a_client_refuses_a_server_below_its_floor=,
       =an_unknown_session_status_degrades_one_item=,
       =the_hub_lists_every_connected_client_with_its_build=,
-      =an_executor_below_the_floor_is_listed_incompatible=, each failing
-      before its change.
+            =an_executor_below_the_floor_is_listed_incompatible=,
+      =a_dropped_internal_pin_is_refused_while_an_older_release_is_served=,
+      each failing before its change.
 
 ** LU-M11: The contract check and the hub/client skew matrix
    :PROPERTIES:
@@ -1719,8 +1731,8 @@
 
    Spec: Live-Upgrades.md § Canary Rollout, "Pin files". Repository
    =metacraft-labs/metacraft-github-actions= (public, default branch =dev=,
-   PR-gated). Starts after the pin-move adoption PR has merged and the
-   operator has approved the ring design.
+      PR-gated). Starts after the pin-move adoption PR has merged; the ring
+   design was decided by the operator on 2026-11-18.
 
 *** Deliverables
     - [ ] =pins/agent-harbor-canary.json= and =pins/agent-harbor-hub.json=,
@@ -1728,15 +1740,17 @@
     - [ ] =tools/promote-pin.sh <tool> <from> <to> [--rollback]=, refusing any
       change but =rev=, =narHash= and =attrs=, and requiring a gate report
       reference for a forward promotion.
-    - [ ] The two CI checks: ring order by ancestry, and the rings' span within
-      the window (each ring's =apiRevision= from LU-M10's file).
+        - [ ] The three CI checks: ring order by ancestry; the rings' span within
+      the window (each ring's =apiRevision= from LU-M10's file); and no fleet
+      floor above a pin the rollout record has not shown dropped (LU-AREQ16).
     - [ ] No host name in the public repository: rings are named, hosts are
       not.
 
 *** Verification
     - CI refuses a canary file that is not a descendant of the hub file, a
       span wider than the window, and a promotion that changes another
-      field; it accepts a valid promotion and a rollback.
+            field, and a fleet floor raised without a fleet-stable report; it
+      accepts a valid promotion and a rollback.
 
 ** LU-M13: infra and the dotfiles deploy each ring's pin
    :PROPERTIES:
@@ -1787,14 +1801,17 @@
 
 *** Deliverables
     - [ ] =ah fleet rollout check --stage <ring> --pin <rev> [--json]=, which
-      evaluates every signal of the gate table from what the hub and the
-      hosts publish and changes nothing.
+            evaluates every signal of the gate table from what the hub and the
+      hosts publish and changes nothing; =--stage fleet --hours 72= for
+      LU-AREQ16.
     - [ ] The Fleet Procedure and the dotfiles deployment guide rewritten to
       the three stages.
     - [ ] The first pin rolled out through =canary=, =hub= and =stable=, with
       its rollout record.
-    - [ ] A rollback drill: one canary host rolled back to the stable pin and
+        - [ ] A rollback drill: one canary host rolled back to the stable pin and
       forward again, losing no session.
+    - [ ] The first fleet-stable report (=--stage fleet --hours 72=) in the
+      record, after which a later pin may raise the fleet floor.
 
 *** Verification
     - The check fails on each signal when that signal is made unhealthy on
@@ -1802,3 +1819,80 @@
       executor that does not reconnect, a session marked stopped).
     - The first rollout's record: each stage's gate report, soak and
       promotion; the drill's =ah upgrade status= before and after.
+
+** LU-M15: The release manager and the release metadata
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on: LU-M10
+   :END:
+
+   Spec: Versioning-Strategy.md § Release Manager; Packaging.md PKG-AREQ6
+   and § Release Metadata; REST-Service/API.md HCC-AREQ6. Decided in
+   principle by the operator on 2026-11-18 (agents run the whole process,
+   people may review and give feedback, breaking changes are part of it, the
+   channels publish the metadata user fleets need); the details are
+   ☐ Proposed, so it starts once the operator has read those sections.
+
+*** Deliverables
+    - [ ] =release-notes/unreleased/= with the entry format, and the check
+      that requires an entry for an =apiRevision= bump, a contract-check
+      difference or a breaking Conventional Commit, run by the gates of
+      =agents= and =dev=.
+    - [ ] The release-manager agent definition and its instructions, and
+      =release-notes/STYLE.md=.
+    - [ ] =release.yml=: the release-manager step before the tag (collect,
+      cross-check, draft the notes, the announcement and =release.json=,
+      open the pull request, wait as § Release Manager says), and the GitHub
+      release body taken from the merged notes instead of
+      =generate_release_notes: true=.
+    - [ ] =release.json=, its signature and =releases/index.json= on
+      channel 3 and as release assets; the =public-channels-gate= and the
+      channel probe check them.
+    - [ ] Feedback: a review comment on the notes pull request and a
+      message to the release-manager session each produce one commit and an
+      answer.
+
+*** Verification
+    - A dry-run release from a branch with a planted breaking commit and no
+      entry stops at the cross-check; with the entry it drafts notes whose
+      Breaking changes and Compatibility sections match =release.json=.
+    - A review comment asking for a different emphasis changes the
+      announcement, and the agent's answer names the change.
+    - The gate fails a release whose =release.json= is missing, unsigned or
+      disagrees with the build's =apiRevision=.
+
+** LU-M16: Rings for users' fleets with automatic updates
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on: LU-M14, LU-M15
+   :END:
+
+   Spec: Live-Upgrades.md LU-AREQ17, § Canary Rollout ("User fleets");
+   Self-Hosted-Fleet.md § 3.11. Decided in principle by the operator on
+   2026-11-18; the details are ☐ Proposed, so it starts once the operator
+   has read "User fleets".
+
+*** Deliverables
+    - [ ] The hub's update policy (=[fleet.updates] mode=) and rings
+      (=[fleet.updates.rings]=) in the configuration schema.
+    - [ ] The hub reads and verifies =release.json= (LU-M15), refuses to
+      start a rollout whose window would refuse a host the fleet runs, and
+      hands each host the version its ring may take.
+    - [ ] Automatic promotion on a passing =ah fleet rollout check=; a stop
+      and a notification on a failing one; =ah fleet rollout rollback
+      --stage <ring>=.
+    - [ ] Each host updates through the channel it was installed from, to
+      the version its ring was handed.
+
+*** Verification
+    - On the fleet end-to-end harness, a self-hosted fleet with two rings
+      takes a release from a recorded channel fixture through both rings,
+      and stops at the canary on a fixture release whose gate fails.
+    - A fixture release whose window excludes a host's build is not taken,
+      and the hub says why.
