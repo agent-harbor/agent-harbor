@@ -110,9 +110,11 @@ fn gated_recording_ah(dir: &Path) -> anyhow::Result<PathBuf> {
          dir=\"$(dirname \"$0\")\"\n\
          for arg in \"$@\"; do\n\
            if [ \"$arg\" = --print-launch-secret-needs ]; then\n\
+             if [ -e \"$dir/needs.json\" ]; then cat \"$dir/needs.json\"; exit 0; fi\n\
              echo '{\"vault_passphrase\":false,\"platform_token\":false}'; exit 0\n\
            fi\n\
          done\n\
+         if [ -n \"$AH_LAUNCH_SECRETS_FD\" ]; then cat \"/proc/self/fd/$AH_LAUNCH_SECRETS_FD\" > \"$dir/secrets\"; fi\n\
          if [ \"$1\" = branch ] && [ \"$2\" = create ]; then\n\
            printf '%s\\n' \"$@\" > \"$dir/branch-create-args\"\n\
            if [ -e \"$dir/fail-branch-create\" ]; then echo 'injected branch create failure' >&2; exit 1; fi\n\
@@ -499,6 +501,132 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
     assert!(
         capsule.credential_references.is_empty(),
         "an unregistered one-off key has no credential reference to record"
+    );
+    Ok(())
+}
+
+/// The secret shield's values (`AH_SHIELD_SECRET`) reach a server-launched `ah`
+/// only through its launch-secrets descriptor (`ah_proc_contain::launch_secrets`),
+/// when it says it shields secrets: never through the environment it inherits,
+/// and never in the durable launch capsule. The stand-in `ah` answers the needs
+/// question from `needs.json` and copies what the descriptor holds to `secrets`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_shield_values_reach_the_launch_only_through_its_descriptor() -> anyhow::Result<()> {
+    const SHIELD_VALUE: &str = "planted-shield-value-2f8e61c0";
+    // SAFETY: serialized with every other test that touches the environment.
+    unsafe {
+        std::env::set_var("AH_SECRET_SHIELD_MODE", "on");
+        std::env::set_var("AH_SHIELD_SECRET", SHIELD_VALUE);
+    }
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var("AH_SECRET_SHIELD_MODE");
+                std::env::remove_var("AH_SHIELD_SECRET");
+            }
+        }
+    }
+    let _unset = Unset;
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    std::fs::write(
+        fixture.launcher_dir.path().join("needs.json"),
+        r#"{"vault_passphrase":false,"platform_token":false,"shield":true}"#,
+    )?;
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key("sk-unrelated")),
+        )
+        .await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let handed = std::fs::read_to_string(fixture.launcher_dir.path().join("secrets"))?;
+    let handed: ah_proc_contain::launch_secrets::LaunchSecrets = serde_json::from_str(&handed)?;
+    assert_eq!(
+        handed.shield_value("AH_SHIELD_SECRET"),
+        Some(SHIELD_VALUE),
+        "the descriptor carries the shield's values"
+    );
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    assert!(
+        child_env.contains("AH_SECRET_SHIELD_MODE=on"),
+        "vacuity: the mode is the child's"
+    );
+    assert!(
+        !child_env.contains(SHIELD_VALUE) && !child_env.contains("AH_SHIELD_SECRET="),
+        "the launch inherited the shield's values"
+    );
+    assert!(
+        !fixture.persisted_text(&session_id).await?.contains(SHIELD_VALUE),
+        "the shield's values reached the durable supervision record"
+    );
+    Ok(())
+}
+
+/// A launch that needs nothing is handed nothing: while this server holds a
+/// launch secret (so it asks the launch what it needs), a launch that answers
+/// that it needs none gets no launch-secrets descriptor and no socket, the
+/// variables naming neither, and the secret is in neither its environment nor
+/// anything it was handed (`ah_proc_contain::launch_secrets`).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_a_launch_that_needs_nothing_is_handed_no_descriptor() -> anyhow::Result<()> {
+    const PASSPHRASE: &str = "planted-passphrase-91c4e7";
+    // SAFETY: serialized with every other test that touches the environment.
+    unsafe {
+        std::env::set_var("AH_VAULT_PASSPHRASE", PASSPHRASE);
+    }
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var("AH_VAULT_PASSPHRASE");
+            }
+        }
+    }
+    let _unset = Unset;
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    std::fs::write(
+        fixture.launcher_dir.path().join("needs.json"),
+        r#"{"vault_passphrase":false,"platform_token":false,"shield":false}"#,
+    )?;
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key("sk-unrelated")),
+        )
+        .await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    assert!(
+        child_env.contains("PATH="),
+        "vacuity: the launch's environment was read"
+    );
+    for name in [
+        ah_proc_contain::launch_secrets::FD_ENV,
+        ah_proc_contain::launch_secrets::SOCKET_ENV,
+    ] {
+        assert!(
+            !child_env.contains(&format!("{name}=")),
+            "a launch that needs nothing was handed {name}"
+        );
+    }
+    assert!(
+        !fixture.launcher_dir.path().join("secrets").exists(),
+        "a launch that needs nothing was handed a descriptor"
+    );
+    assert!(
+        !child_env.contains(PASSPHRASE),
+        "the launch inherited the passphrase"
     );
     Ok(())
 }

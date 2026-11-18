@@ -1100,6 +1100,12 @@ impl Server {
                 "/extensions",
                 get(handlers::workspace_templates::list_extensions),
             )
+            // Department SaaS Connectors M6, operator decision R: each declared
+            // credential's state in the device vault, never a secret.
+            .route(
+                "/extensions/:name/credential-status",
+                get(handlers::connector_credentials::extension_credential_status),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -1507,6 +1513,10 @@ impl Server {
                 "/notifications/:id/remote-view/ws",
                 get(crate::handoff_view_proxy::socket),
             )
+            // A person's terminal command (`ah browser real-sites sign-in`)
+            // registers so its handoffs' views can be served the same way
+            // (`crate::handoff_hosts`, "A person's terminal command").
+            .merge(terminal_handoff_host_routes())
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -4667,6 +4677,25 @@ fn start_imap_inbound_source(
     )
     .map_err(|e| ServerError::Internal(format!("inbound email IMAP source: {e}")))?;
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
+}
+
+/// The routes a person's terminal command registers its handoff view
+/// with, relative to `/api/v1` (`crate::handoff_hosts`, "A person's
+/// terminal command"; `crate::handoff_view_proxy::register_terminal_host`).
+/// Built here, not in `build_app`'s route chain, whose frame in an
+/// unoptimized build is already close to a test thread's stack (see
+/// [`ServerFuture`]).
+#[inline(never)]
+fn terminal_handoff_host_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/browser-handoff-hosts",
+            post(crate::handoff_view_proxy::register_terminal_host),
+        )
+        .route(
+            "/browser-handoff-hosts/:id",
+            delete(crate::handoff_view_proxy::unregister_terminal_host),
+        )
 }
 
 /// The budget-approval routes, relative to `/api/v1`

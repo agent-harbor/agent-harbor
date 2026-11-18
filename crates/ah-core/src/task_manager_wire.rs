@@ -866,26 +866,32 @@ pub fn runner_agent_file_for_manifest(manifest: &std::path::Path) -> std::path::
 /// directory or selecting its fallback.
 fn configured_socket_dir() -> std::path::PathBuf {
     // Prefer explicit override for tests or custom deployments
-    if let Some(dir) = std::env::var_os("AH_SOCKET_DIR") {
-        std::path::PathBuf::from(dir)
-    } else if cfg!(target_os = "linux") {
-        // Linux: prefer XDG_RUNTIME_DIR, fallback to /tmp
+    match std::env::var_os("AH_SOCKET_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => platform_runtime_base().join("ah"),
+    }
+}
+
+/// The platform directory the default socket directories sit in, without the
+/// application name: `XDG_RUNTIME_DIR` (else `/tmp`) on Linux, `TMPDIR` (else
+/// `/private/tmp`) on macOS, the temporary directory on Windows and `/tmp` on
+/// other Unix-like systems. The release directory is its `ah/`, a dev-mode
+/// worktree's task-manager socket directory its `ah-dev/<checkout>/`
+/// (`specs/Local-State-Channels.md` § State roots).
+fn platform_runtime_base() -> std::path::PathBuf {
+    if cfg!(target_os = "linux") {
         std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-            .join("ah")
     } else if cfg!(target_os = "macos") {
-        // macOS: use TMPDIR, fallback to /private/tmp
         std::env::var_os("TMPDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("/private/tmp"))
-            .join("ah")
     } else if cfg!(windows) {
         // Windows: keep a temp base for generated IPC identifiers.
-        std::env::temp_dir().join("ah")
+        std::env::temp_dir()
     } else {
-        // Other Unix-like systems: /tmp
-        std::path::PathBuf::from("/tmp").join("ah")
+        std::path::PathBuf::from("/tmp")
     }
 }
 
@@ -1704,6 +1710,11 @@ pub fn same_socket_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 /// Path for the shared task manager socket used by recorder ↔ task manager IPC
+///
+/// On Unix the first that applies: a socket in `AH_SOCKET_DIR`; else
+/// `$AH_HOME/task-manager.sock`; else, in a dev-mode worktree of a `dev`
+/// build, one in `ah-dev/<checkout>/` ([`dev_task_manager_socket_dir`]); else
+/// the per-user one in `ah/` (`specs/Local-State-Channels.md` § State roots).
 pub fn task_manager_socket_path() -> std::path::PathBuf {
     #[cfg(windows)]
     {
@@ -1735,11 +1746,38 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
     }
     #[cfg(not(windows))]
     {
-        match ah_home_scoped_socket_base() {
-            Some(ah_home) => ah_home.join("task-manager.sock"),
-            None => portable_socket_path("task-manager.sock"),
+        if let Some(ah_home) = ah_home_scoped_socket_base() {
+            return ah_home.join("task-manager.sock");
         }
+        if std::env::var_os("AH_SOCKET_DIR").is_none() {
+            if let Some(checkout) = ah_domain_types::workspace::get_worktree_suffix() {
+                // Validating the base creates its missing directories
+                // owner-only, as for the release `ah/` directory.
+                return portable_socket_path_in(
+                    &dev_task_manager_socket_dir(&checkout),
+                    "task-manager.sock",
+                );
+            }
+        }
+        portable_socket_path("task-manager.sock")
     }
+}
+
+/// The task-manager socket directory of the dev-mode worktree `checkout` (the
+/// worktree suffix, `<dir>-<hash>`): `ah-dev/<checkout>/` in the platform
+/// runtime base, beside the release `ah/` and never inside it
+/// (`specs/Local-State-Channels.md` § State roots).
+///
+/// A dev-mode daemon keeps its PID file and control socket in its worktree's
+/// state root, so it does not share the user's instance lock. With the
+/// task-manager socket at the per-user path, such a daemon (a debug build
+/// started from a dev shell) unlinked the path the user's daemon served and
+/// bound its own, and every recorder started afterwards reported to it, so
+/// none of those sessions reached the fleet hub (issue
+/// `2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub`).
+#[cfg(not(windows))]
+fn dev_task_manager_socket_dir(checkout: &str) -> std::path::PathBuf {
+    platform_runtime_base().join("ah-dev").join(checkout)
 }
 
 /// The `AH_HOME` the task-manager socket follows by default: set and
@@ -3801,6 +3839,86 @@ mod tests {
             "AH_SOCKET_DIR wins over AH_HOME"
         );
         assert_eq!(empty_home, per_user, "an empty AH_HOME is no AH_HOME");
+    }
+
+    /// A dev-mode worktree's task-manager socket is its own, in
+    /// `ah-dev/<checkout>/` beside the per-user `ah/`
+    /// (`specs/Local-State-Channels.md` § State roots). At the per-user path a
+    /// dev-shell daemon unlinked the socket the user's daemon served and took
+    /// every recorder started afterwards, so their sessions never reached the
+    /// fleet hub (arch, 2026-11-16). `AH_HOME` and `AH_SOCKET_DIR` still win.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn task_manager_socket_path_is_per_worktree_in_dev_mode() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let names = [
+            "AH_DEV_MODE",
+            "AH_HOME",
+            "AH_SOCKET_DIR",
+            "XDG_RUNTIME_DIR",
+            "TMPDIR",
+        ];
+        let saved: Vec<_> = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        // A private runtime base, so the test creates nothing in the user's.
+        let runtime = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let ah_home = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let socket_dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        for name in ["AH_HOME", "AH_SOCKET_DIR"] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("XDG_RUNTIME_DIR", runtime.path());
+        std::env::set_var("TMPDIR", runtime.path());
+
+        std::env::remove_var("AH_DEV_MODE");
+        let per_user = task_manager_socket_path();
+        std::env::set_var("AH_DEV_MODE", "1");
+        // Read while AH_DEV_MODE is set: without it there is no suffix.
+        let checkout = ah_domain_types::workspace::get_worktree_suffix();
+        let dev = task_manager_socket_path();
+        std::env::set_var("AH_HOME", ah_home.path());
+        let dev_with_home = task_manager_socket_path();
+        std::env::set_var("AH_SOCKET_DIR", socket_dir.path());
+        let dev_with_socket_dir = task_manager_socket_path();
+
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        // Expected through the same resolver: on macOS it spells a `/tmp`
+        // base as `/private/tmp`.
+        assert_eq!(
+            per_user,
+            portable_socket_path_in(&runtime.path().join("ah"), "task-manager.sock")
+        );
+        // The suffix needs a git checkout; a source tree without one (a
+        // packaged build) has none, and the per-user path is then correct.
+        let Some(checkout) = checkout else {
+            assert_eq!(dev, per_user, "outside a checkout dev mode changes nothing");
+            return;
+        };
+        assert_eq!(
+            dev,
+            portable_socket_path_in(
+                &runtime.path().join("ah-dev").join(&checkout),
+                "task-manager.sock"
+            ),
+            "a dev-mode worktree's socket is in ah-dev/<checkout>/"
+        );
+        assert_ne!(dev, per_user, "never the per-user daemon's socket");
+        assert_eq!(
+            dev_with_home,
+            ah_home.path().join("task-manager.sock"),
+            "AH_HOME wins"
+        );
+        assert_eq!(
+            dev_with_socket_dir,
+            portable_socket_path_in(socket_dir.path(), "task-manager.sock"),
+            "AH_SOCKET_DIR wins"
+        );
     }
 
     /// Production keeps the well-known pipe name, because that is the name

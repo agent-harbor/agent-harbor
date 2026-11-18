@@ -13057,6 +13057,7 @@ impl AgentStartArgs {
                 .iter()
                 .any(|item| !item.extra.manifest.credentials.is_empty()),
             platform_token: resolved.iter().any(|item| item.extra.paid_sku().is_some()),
+            shield: crate::agent_launchers::secret_shield_mode().is_some(),
         })
     }
 

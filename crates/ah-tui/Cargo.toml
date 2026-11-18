@@ -157,6 +157,10 @@ ah-server = { workspace = true, features = ["test-support"] }
 # `tests/account_limits_page_hub.rs` runs the `ah` binary the nextest setup
 # script `build-workspace-bin-ah` names (`ah_test_paths::require_workspace_binary`).
 ah-test-paths = { workspace = true }
+# `tests/account_limits_page_hub.rs` includes `ah-cli`'s
+# `tests/common/private_daemon.rs`, which keeps the host's managed
+# configuration away from the daemon it starts.
+ah-test-private-daemon = { workspace = true }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
 # `tests/account_limits_page_hub.rs` includes `ah-cli`'s account limits fleet

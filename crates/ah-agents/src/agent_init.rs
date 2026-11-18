@@ -333,6 +333,11 @@ pub fn build_agent_command(command: &AcpLaunchCommand, config: &AgentInitConfig)
 
     // Spawn the agent subprocess with piped stdin/stdout
     let mut cmd = Command::new(&launch.program);
+    // Started by a server (the access point's model discovery at start-up, a
+    // session), the agent is the server's child: it gets none of the server's
+    // secrets (`ah_proc_contain::server_secrets`). The launch's own variables
+    // are set after the scrub, so what it hands the agent explicitly wins.
+    ah_proc_contain::server_secrets::scrub_tokio(&mut cmd);
     #[cfg(unix)]
     if let Some(argv0) = &launch.argv0 {
         use std::os::unix::process::CommandExt as _;
@@ -1195,5 +1200,64 @@ mod agent_launch_command_tests {
             agent_launch_command(&command, std::slice::from_ref(&path), None),
             as_given
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod server_secret_tests {
+    use super::{AgentInitConfig, spawn_and_initialize};
+    use ah_domain_types::AcpLaunchCommand;
+
+    /// An ACP agent started through [`spawn_and_initialize`] (the access
+    /// point's model discovery, a session) is a real child that reports its
+    /// environment and exits: none of the server's secrets planted here reaches
+    /// it, a name that is not one does, and the launch's own variable is set.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn an_acp_agent_inherits_no_server_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("env.txt");
+        let agent = dir.path().join("reporting-acp-agent");
+        ah_test_process_tree::write_executable(
+            &agent,
+            format!("#!/bin/sh\nenv > '{}'\nexit 0\n", report.display()),
+        )
+        .expect("write stand-in");
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+            std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+            std::env::set_var("AH_SESSION_ID", "kept-session");
+        }
+        let mut config = AgentInitConfig::new();
+        config.env_vars.push((
+            "AH_EXPLICIT_TOKEN".to_string(),
+            "the launch's own".to_string(),
+        ));
+        let command = AcpLaunchCommand {
+            binary: agent.clone(),
+            args: Vec::new(),
+        };
+        // The stand-in exits without answering `initialize`: only its report matters.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            spawn_and_initialize(&command, &config),
+        )
+        .await;
+        unsafe {
+            std::env::remove_var("AH_VAULT_PASSPHRASE");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SESSION_ID");
+        }
+        let seen = std::fs::read_to_string(&report).expect("the agent ran and reported");
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(
+            seen.contains("AH_EXPLICIT_TOKEN=the launch's own"),
+            "{seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
     }
 }

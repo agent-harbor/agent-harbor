@@ -13,11 +13,10 @@
  *
  * # What the cards do not show
  *
- * The spec's vault credential health badge and **Configure Credentials**
- * wizard are not here: no endpoint reports whether a connector's credentials
- * are sealed, expired or missing (operator decision R), and the wizard waits
- * on decisions H and F. The catalog is read-only; nothing here enables,
- * configures or installs a connector.
+ * The vault credential health badge is computed per card from a separate
+ * request (`connector-credential-health-vm.ts`, operator decision R). The
+ * **Configure Credentials** wizard waits on decisions H and F. The catalog is
+ * read-only; nothing here enables, configures or installs a connector.
  */
 
 import type {
