@@ -34,6 +34,9 @@ toml = { workspace = true }
 # tested here, where the plain Git adapter's binary is built
 # (`tests/wa3_contract_preparation.rs`), with the contract types it reads.
 ah-execution-profiles = { workspace = true }
+# NSP1: named starting-point definitions resolved through this adapter's
+# binary (`tests/nsp1_named_starting_points_e2e.rs`).
+ah-named-starting-points = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # Locates `ah-materializer-conformance`, the suite's runner built by

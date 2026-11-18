@@ -3132,6 +3132,44 @@ impl RestClient {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
     }
 
+    /// The named starting-point definitions of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/starting-points`).
+    pub async fn list_named_starting_points(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointList> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points"
+        ))
+        .await
+    }
+
+    /// One named starting-point definition of workspace `workspace_id`.
+    pub async fn get_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPoint> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}"
+        ))
+        .await
+    }
+
+    /// Resolve a named starting point of workspace `workspace_id` to its
+    /// descriptor (`GET .../starting-points/{name}/resolution`). Pure: the
+    /// server plans from a recorded snapshot and never fetches.
+    pub async fn resolve_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointResolution> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}/resolution"
+        ))
+        .await
+    }
+
     /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
     /// (`GET /api/v1/workspaces/{id}/org-chart`).
     pub async fn get_workspace_org_chart(

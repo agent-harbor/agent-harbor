@@ -28,6 +28,11 @@ export interface InboxItemStripProps {
   cacheWarmth: SessionCacheWarmth | undefined;
   /** Whether the page is on screen; a warm page leaves the inbox's "seen" mark alone (TDP-AREQ1). */
   active?: boolean;
+  /**
+   * `strip` (the default): its own row under a header. `inline`: the same
+   * items as a group of the page status bar.
+   */
+  variant?: 'strip' | 'inline';
 }
 
 export function InboxItemStrip(props: InboxItemStripProps) {
@@ -43,14 +48,23 @@ export function InboxItemStrip(props: InboxItemStripProps) {
 
   return (
     <div
-      class="flex flex-wrap items-center gap-2 border-b border-bdr-subtle bg-surface-page/60 px-4 py-1.5 text-xs"
+      class={
+        props.variant === 'inline'
+          ? 'flex flex-none items-center gap-1.5 whitespace-nowrap text-[11px]'
+          : 'flex flex-wrap items-center gap-2 border-b border-bdr-subtle bg-surface-page/60 px-4 py-1.5 text-xs'
+      }
       data-testid="inbox-item-strip"
       data-session-id={props.sessionId}
     >
       <WarmthChip warmth={warmth()} serverNowMs={serverNow()} />
       <Present when={item()}>
         {current => (
-          <span class="min-w-0 truncate text-secondary" data-testid="inbox-explanation">
+          <span
+            class="min-w-0 truncate text-secondary"
+            classList={{ 'max-w-[22rem]': props.variant === 'inline' }}
+            title={liveExplanation(current(), serverNow())}
+            data-testid="inbox-explanation"
+          >
             {liveExplanation(current(), serverNow())}
           </span>
         )}
