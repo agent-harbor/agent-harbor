@@ -979,6 +979,65 @@ pub(crate) async fn admit_dispatch(
     }
 }
 
+/// The policy's cap of one ledger window as the layers resolve it now, with
+/// its hard threshold: the `base_policy_ceiling` a budget approval adds the
+/// window's approved top-ups to (`specs/Spend-Circuit-Breakers.md`
+/// § "Authority Check and Audit Trail", step 3).
+///
+/// `key` is the tripped window, `branch_role` the role whose `per_branch`
+/// caps a branch runs under (the role of a `role:<id>` scope, else the
+/// session's). `usd` picks the cap's unit: microdollars, else tokens.
+/// `None` when the policy no longer caps that window in that unit.
+pub(crate) async fn policy_ceiling(
+    state: &AppState,
+    target: &DispatchTarget,
+    branch_role: &str,
+    key: &ah_local_db::SpendRollupKey,
+    usd: bool,
+) -> ServerResult<Option<(u64, u8)>> {
+    let mut roles = vec![branch_role.to_string()];
+    if key.scope_kind == SpendScopeKind::Role {
+        roles.push(key.scope_id.clone());
+    }
+    roles.sort();
+    roles.dedup();
+    let caps = scope_caps(state, target, &roles).await?;
+    // A `per_branch` window is keyed by the branch (the session id).
+    let branch_id = if key.window_kind == SpendWindowKind::PerBranch {
+        key.window_id.as_str()
+    } else {
+        ""
+    };
+    let mut limits = caps.limits.clone();
+    limits.extend(caps.branch_limits(branch_role, branch_id));
+    Ok(limits
+        .iter()
+        .find(|limit| {
+            limit.scope_kind == key.scope_kind
+                && limit.scope_id == key.scope_id
+                && limit.window == key.window_kind
+        })
+        .and_then(|limit| {
+            let cap = if usd {
+                limit.usd_microdollars
+            } else {
+                limit.tokens
+            };
+            cap.map(|cap| (cap, limit.hard_limit_percent))
+        }))
+}
+
+/// The role a session runs as (its SDK role label), `unknown` without one,
+/// as the ledger and the dispatch gate name it.
+pub(crate) fn session_role(session: &Session) -> String {
+    session
+        .task
+        .labels
+        .get(SDK_ROLE_LABEL)
+        .cloned()
+        .unwrap_or_else(|| String::from("unknown"))
+}
+
 /// The soft warning in effect for work in `target` running as `roles`: the
 /// most used scope-window of the hierarchy at or above its
 /// `soft_warn_percent` and below its hard threshold

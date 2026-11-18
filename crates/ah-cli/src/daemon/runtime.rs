@@ -540,7 +540,8 @@ pub(crate) fn resolve_daemon_remote_server(
     match explicit_remote_server {
         Some(value) => {
             if let Some(cfg) = cfg {
-                let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+                let ctx =
+                    crate::server_access::ServerAccessContext::from_config_result(cfg).read_only();
                 if let Ok(access) = crate::server_access::resolve_server_access(&value, &ctx) {
                     return (Some(access.url.clone()), Some(access));
                 }
@@ -551,10 +552,11 @@ pub(crate) fn resolve_daemon_remote_server(
             let Some(cfg) = cfg else {
                 return (None, None);
             };
-            let Ok(url) = crate::login::resolve_server(None, cfg) else {
+            let Ok(url) = crate::login::resolve_server_read_only(None, cfg) else {
                 return (None, None);
             };
-            let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+            let ctx =
+                crate::server_access::ServerAccessContext::from_config_result(cfg).read_only();
             match crate::server_access::resolve_server_access(&url, &ctx) {
                 Ok(access) if access.renewal.is_some() => (Some(access.url.clone()), Some(access)),
                 _ => (None, None),
@@ -1017,6 +1019,29 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
+/// Install the session writer helper of this build's `ah` (`AH_BIN`, else
+/// this executable) for this process
+/// (`ah_agents::session_writer_helper::install_for_process`). A daemon whose
+/// executable cannot be located keeps the writers in-process and says so.
+fn install_session_writer_helper() {
+    let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
+        Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
+        None => std::env::current_exe(),
+    };
+    match program {
+        Ok(program) => {
+            ah_agents::session_writer_helper::install_for_process(
+                ah_agents::session_writer_helper::SessionWriterHelper::with_program(program),
+            );
+        }
+        Err(error) => warn!(
+            error = %error,
+            "could not locate this ah executable; the goose and opencode session writers run \
+             in the daemon process"
+        ),
+    }
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -1028,6 +1053,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // SDS3: the goose and opencode session writers parse SQLite databases
+    // Agent Harbor did not create. The daemon will hold the history key, which
+    // must never share a process with such a parse (the SDS2 isolation rule),
+    // so every writer set built in this process runs that work in a helper
+    // process of this build's `ah` (`ah session-file writer-helper`).
+    install_session_writer_helper();
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);

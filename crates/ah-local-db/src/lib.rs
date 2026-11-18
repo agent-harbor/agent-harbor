@@ -251,8 +251,9 @@ pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetApproval, BudgetApprovalOutcome, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
-    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
+    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
+    SpendWindowRollup, SpendWindowShare,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -874,7 +875,8 @@ pub use chat_history::{
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
 };
 
 #[cfg(test)]

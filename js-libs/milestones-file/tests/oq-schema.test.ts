@@ -310,6 +310,66 @@ describe('list-entry record rules', () => {
     }));
 });
 
+describe('deliverable rows addressed without being implemented', () => {
+  const DECIDED =
+    'addressed: finding (decided 2026-11-17 by Zahary Karadjov) the page offers no voice control';
+
+  it('test_parser_exposes_a_rows_addressed_line_apart_from_its_description', () =>
+    logged('parser-addressed', record => {
+      // ah-lib/specs/Milestones-Files.md "Deliverable Rows": the line is a
+      // continuation line of the row; the description stays as written.
+      const source = VALID_PLAN.replace(
+        '      wrapped onto a second line\n',
+        `      wrapped onto a second line\n      ${DECIDED}\n`,
+      );
+      expect(source).not.toBe(VALID_PLAN);
+      const plan = parseStatusFile(source);
+      record('deliverables', plan.milestones[0]?.deliverables);
+      expect(plan.milestones[0]?.deliverables[0]).toEqual({
+        description: 'Done item\n      wrapped onto a second line',
+        completed: true,
+        addressed:
+          'finding (decided 2026-11-17 by Zahary Karadjov) the page offers no voice control',
+      });
+      // Control arm: a row without the line has no `addressed` key at all.
+      expect(plan.milestones[0]?.deliverables[1]).toEqual({
+        description: 'Open item',
+        completed: false,
+      });
+    }));
+
+  it('test_oq_validate_reports_a_malformed_addressed_line', () =>
+    logged('oq-validate-addressed', record => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-oq-addressed-'));
+      try {
+        const file = path.join(dir, 'plan.milestones.org');
+        const decided = VALID_PLAN.replace(
+          '    - [ ] Open item',
+          `    - [x] Open item\n      ${DECIDED}`,
+        );
+        fs.writeFileSync(file, decided);
+        expect(oqValidate(SHIPPED_SCHEMA, file)).toEqual({ mode: 'inline', diagnostics: [] });
+        fs.writeFileSync(file, decided.replace('by Zahary Karadjov', 'by @vmp-mgr'));
+        const report = oqValidate(SHIPPED_SCHEMA, file);
+        record('report', report);
+        expect(report).toEqual({
+          mode: 'inline',
+          diagnostics: [
+            {
+              rule_id: 'deliverables.addressed',
+              severity: 'error',
+              line: 28,
+              message:
+                "milestone M1 deliverable 'Open item': decider '@vmp-mgr' is not a named human (an agent alias or the bare word operator)",
+            },
+          ],
+        });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }));
+});
+
 describe('reading list items through oq', () => {
   it('test_parser_keeps_list_text_around_a_bare_double_colon', () =>
     logged('parser-double-colon', record => {

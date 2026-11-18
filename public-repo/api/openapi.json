@@ -6224,6 +6224,65 @@
           }
         }
       },
+      "BudgetSpendShare": {
+        "type": "object",
+        "description": "One session's or one model's part of a window's spend.",
+        "required": [
+          "id",
+          "tokens",
+          "costMicrodollars"
+        ],
+        "properties": {
+          "costMicrodollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its priced turns' cost, microdollars.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The session id, or the model id."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its tokens in the window, all categories.",
+            "minimum": 0
+          }
+        }
+      },
+      "BudgetTokenBreakdown": {
+        "type": "object",
+        "description": "A window's tokens by category. `cache_write` is the sum of the ledger's\nthree cache-write categories (5-minute, 1-hour and default lifetime).",
+        "required": [
+          "uncachedInput",
+          "cacheRead",
+          "cacheWrite",
+          "output"
+        ],
+        "properties": {
+          "cacheRead": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cacheWrite": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "output": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "uncachedInput": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "BudgetTopUpMode": {
         "type": "string",
         "description": "Whether [`ApproveBudgetRequest::amount`] is added to the tripped ceiling or\nis the new ceiling.",
@@ -14339,6 +14398,60 @@
               "type": "string"
             },
             "description": "Every session paused on this cap, earliest first; the item's\n`session` is the first."
+          },
+          "spend": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBudgetSpend",
+                "description": "What consumed the tripped window, from the spend ledger: its tokens\nby category and the sessions and models that spent most of it.\nAbsent when the ledger could not be read or the window has no turns."
+              }
+            ]
+          }
+        }
+      },
+      "InboxBudgetSpend": {
+        "type": "object",
+        "description": "The spend recorded in a tripped window (`spend_ledger_entries`), as the\nbudget approval card shows it (`specs/Spend-Circuit-Breakers.md`\n§ \"Smart Inbox Escalation & Notification Routing\", item 1).",
+        "required": [
+          "tokens",
+          "costMicrodollars",
+          "unpricedTurns",
+          "topSessions",
+          "topModels"
+        ],
+        "properties": {
+          "costMicrodollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The priced turns' API-equivalent cost, microdollars.",
+            "minimum": 0
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/BudgetTokenBreakdown",
+            "description": "The window's tokens in the four categories of the card."
+          },
+          "topModels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetSpendShare"
+            },
+            "description": "The models that spent most of the window, ordered as\n[`Self::top_sessions`]."
+          },
+          "topSessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetSpendShare"
+            },
+            "description": "The sessions that spent most of the window, most first (at most\nfive), by the tripped unit: cost for `usd`, tokens otherwise."
+          },
+          "unpricedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Turns recorded with no price (their tokens are counted, no cost).",
+            "minimum": 0
           }
         }
       },

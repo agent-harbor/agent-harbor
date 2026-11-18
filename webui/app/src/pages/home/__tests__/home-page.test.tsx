@@ -1,0 +1,336 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The home page (specs/WebUI-PRD.md § Home: the Conversation Page,
+ * WHOME-AREQ1..WHOME-AREQ6; specs/WebUI-Task-Details-Page.md TDP-AREQ17) as a
+ * View over its ViewModel over fake services (WTA-AREQ3/4). No network: the
+ * services are the fixture API with polling off, and navigation is recorded.
+ */
+
+import { MetaProvider } from '@solidjs/meta';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { HomePageView } from '../HomePageView';
+import { createHomePageVM, type HomePageVM } from '../home-page-vm';
+import { createFixtureHomeApi } from '../fixture-api';
+import type { HomeApi, HomeServices } from '../services';
+import { HomeProblemError } from '../types';
+
+afterEach(() => cleanup());
+
+function setup(
+  opts: {
+    conversationId?: string;
+    mocked?: string[];
+    api?: Partial<HomeApi>;
+    changesSidebar?: HomeServices['changesSidebar'];
+  } = {},
+) {
+  const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
+  const navigate = vi.fn();
+  const [conversationId, setConversationId] = createSignal(opts.conversationId);
+  const services: HomeServices = {
+    api,
+    mocked: () => opts.mocked ?? [],
+    navigate,
+    pollMs: 0,
+    models: () => ['claude-opus', 'gpt-5'],
+    ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+  };
+  let vm!: HomePageVM;
+  // Built inside `render`, under its owner, as a route builds it.
+  render(() => {
+    vm = createHomePageVM(services, { conversationId });
+    return (
+      <MetaProvider>
+        <HomePageView vm={vm} />
+      </MetaProvider>
+    );
+  });
+  return { api, navigate, vm, setConversationId };
+}
+
+describe('the new-conversation page (WHOME-AREQ1)', () => {
+  it('shows the tree, an empty chat with the input, and the changes sidebar', async () => {
+    setup();
+    expect(await screen.findByTestId('home-tree')).toBeTruthy();
+    expect(screen.getByTestId('home-new-conversation')).toBeTruthy();
+    expect(screen.getByTestId('instructions-input')).toBeTruthy();
+    expect(screen.getByTestId('home-changes-sidebar')).toBeTruthy();
+  });
+
+  it('names no model or repository in the input (WHOME-AREQ4)', async () => {
+    setup();
+    await screen.findByTestId('instructions-input');
+    expect(screen.queryByLabelText('Model selection')).toBeNull();
+    expect(screen.queryByTestId('home-send-to-chip')).toBeNull();
+  });
+
+  it('lists conversations, then initiatives with per-campaign progress (WHOME-AREQ2)', async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() => expect(tree.querySelectorAll('[data-node="conversation"]').length).toBe(3));
+    const groups = [...tree.querySelectorAll('[data-group]')].map(g =>
+      g.getAttribute('data-group'),
+    );
+    expect(groups.slice(0, 2)).toEqual(['conversations', 'initiatives']);
+    await waitFor(() =>
+      expect(tree.querySelectorAll('[data-testid="campaign-progress"]').length).toBeGreaterThan(1),
+    );
+  });
+
+  it('expands an initiative down to its campaigns and sessions', async () => {
+    setup();
+    const tree = await screen.findByTestId('home-tree');
+    const toggle = await waitFor(() => {
+      const t = tree.querySelector('[data-node="initiative"] [data-testid="tree-toggle"]');
+      if (!t) throw new Error('no initiative yet');
+      return t as HTMLElement;
+    });
+    expect(tree.querySelector('[data-node="campaign"]')).toBeNull();
+    fireEvent.click(toggle);
+    expect(tree.querySelector('[data-node="campaign"]')).toBeTruthy();
+  });
+
+  it('opens the current dashboard from the sidebar full-screen button (WHOME-AREQ3)', async () => {
+    const { navigate } = setup();
+    fireEvent.click(await screen.findByTestId('home-sidebar-fullscreen'));
+    expect(navigate).toHaveBeenCalledWith('/dashboard', { fullScreenFrom: '/home' });
+  });
+
+  it('starts a Manager conversation from the first message and opens it', async () => {
+    const { navigate, api } = setup();
+    const input = await screen.findByTestId('instructions-input');
+    fireEvent.input(input, { target: { value: 'Plan the home page' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    await waitFor(() => expect(navigate).toHaveBeenCalled());
+    const path = navigate.mock.calls[0]![0] as string;
+    expect(path).toMatch(/^\/c\//);
+    const id = decodeURIComponent(path.slice(3));
+    const detail = await api.getConversation(id);
+    expect(detail.turns[0]).toMatchObject({ author: 'operator', text: 'Plan the home page' });
+  });
+
+  it('opens the Advanced Launch Task dialog with Send to from the settings icon', async () => {
+    setup();
+    fireEvent.click(await screen.findByTestId('options-button'));
+    const select = (await screen.findByTestId('launch-send-to')) as HTMLSelectElement;
+    expect([...select.options].map(o => o.value)).toEqual([
+      'auto',
+      'manager',
+      'web-chat',
+      'coding-task',
+    ]);
+    fireEvent.change(select, { target: { value: 'manager' } });
+    fireEvent.click(screen.getByTestId('launch-options-apply'));
+    const chip = await screen.findByTestId('home-send-to-chip');
+    expect(chip.textContent).toContain('Manager conversation');
+    fireEvent.click(screen.getByTestId('home-send-to-clear'));
+    expect(screen.queryByTestId('home-send-to-chip')).toBeNull();
+  });
+
+  it('says which data is a fixture', async () => {
+    setup({ mocked: ['conversations'] });
+    expect((await screen.findByTestId('home-mock-badge')).textContent).toContain('conversations');
+  });
+});
+
+describe('a Manager conversation page (TDP-AREQ17)', () => {
+  it('shows the turns as a chat and sends the next message to that conversation', async () => {
+    const { api } = setup({ conversationId: 'conv-areq-ledger' });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    const before = (await api.getConversation('conv-areq-ledger')).turns.length;
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Approve it' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    await waitFor(async () =>
+      expect((await api.getConversation('conv-areq-ledger')).turns.length).toBeGreaterThan(before),
+    );
+    const server = await api.getConversation('conv-areq-ledger');
+    expect(server.turns.some(t => t.author === 'operator' && t.text === 'Approve it')).toBe(true);
+    // The server's turn replaces the pending one: the text is shown once.
+    await waitFor(() =>
+      expect(
+        [...chat.querySelectorAll('[data-role="operator"]')].filter(e =>
+          e.textContent?.includes('Approve it'),
+        ),
+      ).toHaveLength(1),
+    );
+  });
+
+  it('links the live fork serving the current turn (TDP-AREQ17)', async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    const link = await screen.findByTestId('home-live-fork');
+    expect(link.getAttribute('href')).toBe('/tasks/fork-b7');
+  });
+
+  it('marks the open conversation selected in the tree', async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    const tree = await screen.findByTestId('home-tree');
+    await waitFor(() =>
+      expect(
+        tree
+          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          ?.getAttribute('aria-current'),
+      ).toBe('page'),
+    );
+  });
+
+  it('settles a conversation from its header, which sinks it below the active ones', async () => {
+    setup({ conversationId: 'conv-release-0617' });
+    fireEvent.click(await screen.findByTestId('home-conversation-settle'));
+    const tree = screen.getByTestId('home-tree');
+    await waitFor(() =>
+      expect(
+        tree
+          .querySelector('[data-node="conversation"][data-id="conv-release-0617"]')
+          ?.getAttribute('data-state'),
+      ).toBe('settled'),
+    );
+    expect(await screen.findByTestId('home-conversation-reopen')).toBeTruthy();
+  });
+
+  it('says why a settle was refused while proposed AREQs wait (FM-AREQ46)', async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    fireEvent.click(await screen.findByTestId('home-conversation-settle'));
+    expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
+    expect(
+      screen
+        .getByTestId('home-tree')
+        .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+        ?.getAttribute('data-state'),
+    ).toBe('active');
+  });
+
+  it('marks an unread conversation read when it is opened', async () => {
+    const { api } = setup({ conversationId: 'conv-areq-ledger' });
+    await waitFor(async () =>
+      expect((await api.listConversations()).find(c => c.id === 'conv-areq-ledger')?.unread).toBe(
+        false,
+      ),
+    );
+  });
+});
+
+describe('robustness (review of increment 1)', () => {
+  it('keeps the rows of the tree and the chat across a refresh', async () => {
+    const { vm } = setup({ conversationId: 'conv-areq-ledger' });
+    const tree = await screen.findByTestId('home-tree');
+    const chat = screen.getByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');
+    const turn = chat.querySelector('[data-turn="1"]');
+    expect(row && turn).toBeTruthy();
+    await vm.refresh();
+    expect(tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')).toBe(row);
+    expect(chat.querySelector('[data-turn="1"]')).toBe(turn);
+  });
+
+  it('a failed send removes its pending turn and gives the text back', async () => {
+    setup({
+      conversationId: 'conv-areq-ledger',
+      api: { postTurn: () => Promise.reject(new Error('POST failed: 500')) },
+    });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Lost?' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'POST failed: 500');
+    expect(chat.textContent).not.toContain('Lost?');
+    expect(screen.queryByTestId('home-awaiting-reply')).toBeNull();
+    await waitFor(() =>
+      expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('Lost?'),
+    );
+  });
+
+  it('a destination that is not wired yet keeps the typed text', async () => {
+    const { navigate } = setup();
+    fireEvent.click(await screen.findByTestId('options-button'));
+    fireEvent.change(await screen.findByTestId('launch-send-to'), {
+      target: { value: 'web-chat' },
+    });
+    fireEvent.click(screen.getByTestId('launch-options-apply'));
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Hello web' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    expect((await screen.findByRole('status')).textContent).toContain('not wired yet');
+    await waitFor(() =>
+      expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe(
+        'Hello web',
+      ),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('says an unknown conversation is not found', async () => {
+    setup({ conversationId: 'conv-missing' });
+    expect(await screen.findByTestId('home-conversation-missing')).toBeTruthy();
+    expect(screen.queryByTestId('home-conversation-settle')).toBeNull();
+  });
+
+  it('switches to another conversation', async () => {
+    const { setConversationId } = setup({ conversationId: 'conv-areq-ledger' });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.textContent).toContain('level-triggered'));
+    setConversationId('conv-release-0617');
+    await waitFor(() => expect(chat.textContent).toContain('Keychain'));
+    expect(chat.textContent).not.toContain('level-triggered');
+  });
+
+  it("shows the waiting AREQs of a server's 409 refusal", async () => {
+    setup({
+      conversationId: 'conv-release-0617',
+      api: {
+        settleConversation: () =>
+          Promise.reject(
+            new HomeProblemError('POST …/settle: 409', 409, {
+              type: 'conversation-has-waiting',
+              proposedAreqs: ['agent-harbor:FM-AREQ40'],
+            }),
+          ),
+      },
+    });
+    fireEvent.click(await screen.findByTestId('home-conversation-settle'));
+    expect((await screen.findByRole('alert')).textContent).toContain('agent-harbor:FM-AREQ40');
+  });
+
+  it('keeps a failed send out of the conversation switched to meanwhile', async () => {
+    let fail!: (e: Error) => void;
+    const { setConversationId } = setup({
+      conversationId: 'conv-areq-ledger',
+      api: { postTurn: () => new Promise((_, reject) => (fail = reject)) },
+    });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'For A' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    setConversationId('conv-release-0617');
+    await waitFor(() => expect(chat.textContent).toContain('Keychain'));
+    fail(new Error('POST failed: 500'));
+    await new Promise(r => setTimeout(r, 0));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  describe('the changes sidebar (WHOME-AREQ6)', () => {
+    it("mounts ux-changes' sidebar in the right column with the page's scope", async () => {
+      const { setConversationId } = setup({
+        changesSidebar: props => (
+          <div data-testid="fake-changes" data-scope={JSON.stringify(props.scope)} />
+        ),
+      });
+      const fake = await screen.findByTestId('fake-changes');
+      expect(screen.queryByTestId('home-changes-placeholder')).toBeNull();
+      expect(JSON.parse(fake.getAttribute('data-scope')!)).toEqual({ kind: 'manager' });
+      setConversationId('conv-areq-ledger');
+      await waitFor(() =>
+        expect(JSON.parse(screen.getByTestId('fake-changes').getAttribute('data-scope')!)).toEqual({
+          kind: 'manager',
+          conversationId: 'conv-areq-ledger',
+        }),
+      );
+    });
+  });
+});
