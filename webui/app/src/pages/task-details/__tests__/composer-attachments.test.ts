@@ -32,7 +32,7 @@ describe('the composer attachments', () => {
         ['voice-1.wav', 'voice'],
       ]);
       expect(attachmentsNote(vm.attachments())).toBe(
-        'Attached: a.png (2.0 KB), voice-1.wav (voice, 2 s)',
+        'Attached (names only, the files were not uploaded): a.png (2.0 KB), voice-1.wav (voice, 2 s)',
       );
       vm.remove(vm.attachments()[0]!.id);
       expect(vm.attachments()).toHaveLength(1);

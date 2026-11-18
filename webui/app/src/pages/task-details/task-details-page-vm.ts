@@ -1662,6 +1662,7 @@ export function createTaskDetailsPageVM(
         setSelectedSessionId(response.id);
         setSelectedBranchId(response.branchId);
         setPendingBranchPoint(null);
+        composer.clear();
         refetchTaskSessions();
         refetchSessionTimeline();
         setPromptSubmissionState('confirmed');

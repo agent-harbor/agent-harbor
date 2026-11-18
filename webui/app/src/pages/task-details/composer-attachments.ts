@@ -57,7 +57,7 @@ export function attachmentsNote(attachments: readonly ComposerAttachment[]): str
       ? `${a.name} (voice, ${Math.round(a.durationMs / 1000)} s)`
       : `${a.name} (${formatAttachmentSize(a.sizeBytes)})`,
   );
-  return `Attached: ${names.join(', ')}`;
+  return `Attached (names only, the files were not uploaded): ${names.join(', ')}`;
 }
 
 export interface ComposerAttachmentsVM {

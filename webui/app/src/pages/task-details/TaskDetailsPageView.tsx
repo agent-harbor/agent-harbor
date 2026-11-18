@@ -772,7 +772,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <button
         type="button"
         class="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.1] text-muted transition-colors hover:border-white/[0.18] hover:text-primary focus-visible:ring-2 focus-visible:ring-cyan-400"
-        title="Attach files"
+        title="Attach files (sent by name only: uploading is not supported yet)"
         aria-label="Attach files"
         data-testid="composer-attach"
         onClick={() => filePicker?.click()}
@@ -803,7 +803,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           title={
             composer.recording() ? 'Stop recording and attach the clip' : 'Record a voice message'
           }
-          aria-label={composer.recording() ? 'Stop recording' : 'Record a voice message'}
+          aria-label="Record a voice message"
           aria-pressed={composer.recording()}
           data-testid="composer-record"
           onClick={() => void composer.toggleRecording()}
@@ -1308,6 +1308,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <Show when={focusedFeedbackRequests().length > 0}>
                   <div
                     class="max-h-[50vh] space-y-1 overflow-y-auto border-t border-bdr px-3 py-2"
+                    role="group"
                     data-testid="feedback-requests"
                     aria-label="Feedback requests"
                   >

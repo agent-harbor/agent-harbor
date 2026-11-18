@@ -322,14 +322,16 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
       </Show>
 
-      {/* Action bar — single row: [leading] [model selector] … [trailing] [composer] [GO] */}
+      {/* Action bar — one row: [leading] [model selector] … [trailing] [composer] [GO]; when
+          the column is too narrow the right group wraps under it (right-aligned)
+          rather than being clipped, so Go stays reachable. */}
       <div
-        class={`flex items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-white/[0.04]'}`}
+        class={`flex flex-wrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-white/[0.04]'}`}
         data-testid="instructions-bottom-row"
       >
         <Show when={props.leading}>
           <div
-            class="flex min-w-0 flex-none items-center gap-1.5"
+            class="flex min-w-0 max-w-full flex-none flex-wrap items-center gap-1.5"
             data-testid="instructions-leading"
           >
             {props.leading}
