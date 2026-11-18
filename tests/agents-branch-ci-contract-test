@@ -11,16 +11,36 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
 mkdir -p "$log_dir"
 log_file="$(mktemp "${log_dir}/agents-branch-ci-contract.XXXXXX.log")"
+# How much of the log a failure prints to stderr. In CI the log file lives on
+# the runner, under a private /tmp, and is collected by nothing: when this
+# went red on the promotion branch (run 44257087809, job 134641616482) the
+# only readable line was the path, and the reason -- two mutation fixtures
+# left matching nothing by an `env:` key added to the step they pinned --
+# took another draw to recover. Bounded, so it cannot bury the step summary.
+tail_lines=40
 
+# On failure, say what failed in the job log, not only where the file is. In
+# CI that file lives on the runner, under a private /tmp, and is collected by
+# nothing: when this went red on the promotion branch (run 44257087809, job
+# 134641616482) the only line anyone could read was the path, and the reason
+# -- two stale mutation fixtures -- took a fresh draw to recover. The tail is
+# bounded so a long contract failure cannot bury the step's own summary.
+# Each branch keeps its own explicit `exit 1`: the contract itself requires
+# that shape of this file (`check_lint`, "must execute ... and propagate
+# failure"), and it caught the refactor that hid it inside a function.
 if ! python3 "${root}/tests/agents_branch_ci_contract.py" "$1" >"$log_file" 2>&1; then
   printf 'agents-branch CI contract failed; log: %s (%s bytes)\n' \
     "$log_file" "$(wc -c <"$log_file")" >&2
+  printf -- '--- last %s lines ---\n' "$tail_lines" >&2
+  tail -n "$tail_lines" "$log_file" >&2
   exit 1
 fi
 
 if ! python3 "${root}/tests/agents_branch_ci_contract_mutations.py" "$1" >>"$log_file" 2>&1; then
   printf 'agents-branch CI contract mutation harness failed; log: %s (%s bytes)\n' \
     "$log_file" "$(wc -c <"$log_file")" >&2
+  printf -- '--- last %s lines ---\n' "$tail_lines" >&2
+  tail -n "$tail_lines" "$log_file" >&2
   exit 1
 fi
 
