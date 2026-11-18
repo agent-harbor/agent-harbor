@@ -2,9 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * In-memory `ChangesApi` for the demo, Storybook and tests, until
- * `ux-ledger`'s REST routes land. Mutations (approve, reject, reword) act on
- * the in-memory ledger, so a click-through behaves like the real thing.
+ * The in-memory `ChangesApi`: Storybook's stand-in (injected by the stories'
+ * setup, WTA-AREQ10), the tests', and the home page's for a route group the
+ * server lacks. Mutations (approve, reject, reword, a comment to the Manager)
+ * act on the in-memory state, so later reads show them (WTA-AREQ11).
  */
 
 import {
@@ -15,6 +16,7 @@ import {
   type ChangesScope,
   type FileChange,
   type ManagerCommentInput,
+  type MilestoneReview,
   type NeedsYouItem,
   type ReviewRecord,
 } from './changes-api';
@@ -149,6 +151,8 @@ export interface MockChangesFixture {
   areqs: Areq[];
   branches: BranchChanges[];
   needsYou: NeedsYouItem[];
+  /** The milestones the branches change (the Tests and Implementation Details tabs). */
+  milestones?: MilestoneReview[];
   /** The operator turns range comments sent to the Manager (`sendToManager`). */
   sentToManager?: (ManagerCommentInput & { conversationId: string })[];
 }
@@ -472,7 +476,392 @@ whether it is stuck.`,
     },
   ];
 
-  return { areqs, branches, needsYou };
+  const milestones: MilestoneReview[] = [
+    {
+      file: 'milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
+      id: 'FM16',
+      title: 'The changes sidebar: AREQs category, scopes, approve and reword',
+      status: 'in_progress',
+      branch: 'ux-changes',
+      verifications: [
+        {
+          name: 'changes_vm_orders_the_categories',
+          description: 'AREQs, Spec Changes, Tests, Implementation Details, Code (RS-AREQ9).',
+          status: 'passing',
+          file: 'webui/app/src/components/changes-sidebar/__tests__/changes-vm.test.ts',
+          added: true,
+        },
+        {
+          name: 'approve_moves_a_proposal_to_undelivered',
+          description: 'One click approves; the card leaves Needs your approval (RS-AREQ11).',
+          status: 'failing',
+          file: 'webui/e2e-tests/tests/review-sidebar-areqs.spec.ts',
+        },
+        {
+          name: 'manager_scope_groups_by_branch',
+          description: 'Every active branch the Manager created is a group (RS-AREQ10).',
+          status: 'pending',
+        },
+      ],
+      implementationDetails: `The sidebar is one component for every page: the task page passes the
+branch scope, the home page the Manager scope. The categories are tabs in the
+spec's order; the AREQs tab has three blocks (needs approval, in this scope,
+undelivered), and the file categories are the review record's lists.`,
+      keySourceFiles: [
+        'webui/app/src/components/changes-sidebar/ChangesSidebar.tsx',
+        'webui/app/src/components/changes-sidebar/changes-vm.ts',
+      ],
+    },
+    {
+      file: 'milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
+      id: 'FM15',
+      title: 'The AREQ ledger',
+      status: 'completed',
+      branch: 'ux-ledger',
+      verifications: [
+        {
+          name: 'rebuild_equals_incremental',
+          description: 'A full rebuild and the incremental updates agree.',
+          status: 'passing',
+          file: 'crates/ah-areq-ledger/tests/rebuild_equals_incremental.rs',
+          added: true,
+        },
+      ],
+      implementationDetails: `The ledger reads every spec file of every workspace repository at its
+branch roles and keeps one entry per AREQ, level-triggered.`,
+      keySourceFiles: ['crates/ah-areq-ledger/src/lib.rs'],
+    },
+    {
+      file: 'milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
+      id: 'FM18',
+      title: 'The home page is a conversation with the Manager',
+      status: 'in_progress',
+      branch: 'ux-home',
+      verifications: [
+        {
+          name: 'the home page opens on the Manager conversation',
+          status: 'passing',
+          file: 'webui/e2e-tests/tests/home-conversation.spec.ts',
+          added: true,
+        },
+      ],
+      implementationDetails: `The home route renders the conversation page: the tree on the left, the
+chat in the middle and the changes sidebar in the Manager scope on the right.`,
+      keySourceFiles: ['webui/app/src/pages/home/HomePageView.tsx'],
+    },
+  ];
+
+  return { areqs, branches, needsYou, milestones };
+}
+
+const OAUTH_SPEC_PATCH = `@@ -18,6 +18,22 @@ ## Requirements
+ ### AUTH-AREQ1: Sign-in uses the authorization code flow with PKCE
+ 
+-Access tokens live for an hour.
++Access tokens live for fifteen minutes; the client refreshes them silently.
++
++### AUTH-AREQ3: Refresh tokens rotate on every use
++
++Each refresh returns a new refresh token and revokes the one presented. A
++revoked token presented again revokes the whole family (reuse detection).
++
++### AUTH-AREQ4: Sessions can be revoked from the account page
++
++Revoking a session revokes its refresh-token family at once.
+`;
+
+const OAUTH_PLAN_PATCH = `@@ -40,7 +40,9 @@ ** M2: Refresh tokens with rotation
+ *** Deliverables
+-- [ ] Refresh endpoint
++- [x] Refresh endpoint
++- [x] Rotation on every refresh
++- [ ] Reuse detection revokes the family
+`;
+
+const AGENTS_PATCH = `@@ -12,3 +12,6 @@ ## Testing
+ Run the unit tests before every commit.
++
++Auth changes run \`tests/auth.test.ts\` and the token-rotation property tests;
++never mock the token store in them.
+`;
+
+/**
+ * A branch session's stand-in data (the task page's right sidebar in Storybook):
+ * the OAuth2 task's branch, its AREQs, spec, test and implementation changes
+ * per milestone and per commit, and its plan's milestones with Verification
+ * entries passing, failing and pending. `fileDiffs` are the page's own diffs,
+ * so the Code category and the other categories agree.
+ */
+export function createBranchSessionFixture(input: {
+  sessionId: string;
+  fileDiffs: Record<string, string>;
+  now?: number;
+}): MockChangesFixture {
+  const now = input.now ?? Date.now();
+  const base = createMockFixture(now);
+  const diff = (path: string) => input.fileDiffs[path];
+  const spec = file('specs/OAuth2.md', 'spec', 'modified', OAUTH_SPEC_PATCH);
+  const plan = file('specs/OAuth2.milestones.org', 'spec', 'modified', OAUTH_PLAN_PATCH);
+  const agents = file('AGENTS.md', 'other', 'modified', AGENTS_PATCH, true);
+  spec.summary =
+    'Shorter access tokens; refresh tokens rotate with reuse detection; sessions are revocable.';
+  plan.summary = 'M2 deliverables: the refresh endpoint and rotation are done.';
+  const tests = file('tests/auth.test.ts', 'test', 'added', diff('tests/auth.test.ts'));
+  const oauth = file(
+    'src/auth/oauth2.ts',
+    'implementation',
+    'modified',
+    diff('src/auth/oauth2.ts'),
+  );
+  const config = file('src/config.ts', 'implementation', 'modified', diff('src/config.ts'));
+  const areqChanges = [
+    { id: 'AUTH-AREQ1', path: 'specs/OAuth2.md', change: 'modified' as const },
+    { id: 'AUTH-AREQ3', path: 'specs/OAuth2.md', change: 'added' as const },
+    { id: 'AUTH-AREQ4', path: 'specs/OAuth2.md', change: 'added' as const },
+  ];
+  const branch: BranchChanges = {
+    repo: 'agent-harbor',
+    branch: 'feature/oauth2',
+    sessionId: input.sessionId,
+    sessionAlias: 'oauth2',
+    stage: 'working',
+    record: record({
+      areq_changes: areqChanges,
+      wide_blast_radius: [agents],
+      spec_files: [spec, plan],
+      test_files: [tests],
+      implementation_files: [oauth, config],
+      other_files: [agents],
+    }),
+    byMilestone: [
+      {
+        key: 'M1',
+        label: 'OAuth2 client and token exchange',
+        kind: 'milestone',
+        record: record({
+          areq_changes: [areqChanges[0]!],
+          spec_files: [spec],
+          implementation_files: [oauth],
+        }),
+      },
+      {
+        key: 'M2',
+        label: 'Refresh tokens with rotation',
+        kind: 'milestone',
+        record: record({
+          areq_changes: areqChanges.slice(1),
+          wide_blast_radius: [agents],
+          spec_files: [spec, plan],
+          test_files: [tests],
+          implementation_files: [config],
+          other_files: [agents],
+        }),
+      },
+    ],
+    byCommit: [
+      {
+        key: '3f2a9c1d7e5b',
+        label: 'feat(auth): token exchange with PKCE',
+        kind: 'commit',
+        record: record({
+          areq_changes: [areqChanges[0]!],
+          spec_files: [spec],
+          implementation_files: [oauth],
+        }),
+      },
+      {
+        key: '8b6e4d2c0a19',
+        label: 'feat(auth): rotate refresh tokens',
+        kind: 'commit',
+        record: record({
+          areq_changes: areqChanges.slice(1),
+          spec_files: [spec, plan],
+          implementation_files: [config],
+        }),
+      },
+      {
+        key: 'c47d1e90b2f3',
+        label: 'test(auth): rotation and reuse detection',
+        kind: 'commit',
+        record: record({ test_files: [tests], wide_blast_radius: [agents], other_files: [agents] }),
+      },
+    ],
+  };
+  const areqs: Areq[] = [
+    {
+      key: 'proposal:refresh-reuse-revokes-family',
+      id: null,
+      repo: 'agent-harbor',
+      specPath: 'specs/OAuth2.md',
+      title: 'A reused refresh token revokes its whole family',
+      text: `When a refresh token that was already rotated is presented again, the server
+revokes every token descended from the same sign-in and the client must sign in
+again. The event is logged with the client's address.`,
+      stage: 'proposed',
+      stageSince: ago(25 * 60 * 1000, now),
+      stuck: false,
+      sessions: [input.sessionId],
+      milestones: [{ file: 'specs/OAuth2.milestones.org', id: 'M2' }],
+      conversationId: 'conv-oauth',
+      origin: 'the implementation agent, while writing the rotation tests',
+    },
+    {
+      key: 'agent-harbor:AUTH-AREQ3',
+      id: 'AUTH-AREQ3',
+      repo: 'agent-harbor',
+      specPath: 'specs/OAuth2.md',
+      title: 'Refresh tokens rotate on every use',
+      text: 'Each refresh returns a new refresh token and revokes the one presented.',
+      stage: 'implemented',
+      stageSince: ago(3 * 3600 * 1000, now),
+      stuck: false,
+      initiative: 'OAuth2',
+      sessions: [input.sessionId],
+      milestones: [{ file: 'specs/OAuth2.milestones.org', id: 'M2' }],
+    },
+    {
+      key: 'agent-harbor:AUTH-AREQ4',
+      id: 'AUTH-AREQ4',
+      repo: 'agent-harbor',
+      specPath: 'specs/OAuth2.md',
+      title: 'Sessions can be revoked from the account page',
+      text: 'Revoking a session revokes its refresh-token family at once.',
+      stage: 'approved',
+      stageSince: ago(DAY, now),
+      stuck: false,
+      initiative: 'OAuth2',
+      sessions: [],
+      milestones: [{ file: 'specs/OAuth2.milestones.org', id: 'M3' }],
+    },
+    {
+      key: 'agent-harbor:AUTH-AREQ1',
+      id: 'AUTH-AREQ1',
+      repo: 'agent-harbor',
+      specPath: 'specs/OAuth2.md',
+      title: 'Sign-in uses the authorization code flow with PKCE',
+      text: 'Access tokens live for fifteen minutes; the client refreshes them silently.',
+      stage: 'reviewed',
+      stageSince: ago(2 * DAY, now),
+      stuck: false,
+      initiative: 'OAuth2',
+      sessions: [input.sessionId],
+      milestones: [{ file: 'specs/OAuth2.milestones.org', id: 'M1' }],
+    },
+    // The global proposals (RS-AREQ9 block 1: approvable from every session).
+    ...base.areqs.filter(a => a.stage === 'proposed'),
+  ];
+  const planFile = 'specs/OAuth2.milestones.org';
+  const m = (
+    id: string,
+    title: string,
+    status: string,
+    verifications: MilestoneReview['verifications'],
+    implementationDetails: string,
+    keySourceFiles: string[],
+  ): MilestoneReview => ({
+    file: planFile,
+    id,
+    title,
+    status,
+    branch: 'feature/oauth2',
+    verifications,
+    implementationDetails,
+    keySourceFiles,
+  });
+  const milestones: MilestoneReview[] = [
+    m(
+      'M0',
+      'Environment setup',
+      'completed',
+      [
+        { name: 'dev shell builds', status: 'passing' },
+        { name: 'test database migrates', status: 'passing' },
+      ],
+      'The dev shell pins the OAuth provider mock and the test database.',
+      ['flake.nix'],
+    ),
+    m(
+      'M1',
+      'OAuth2 client and token exchange',
+      'completed',
+      [
+        { name: 'pkce_challenge_is_s256', status: 'passing', file: 'tests/auth.test.ts' },
+        { name: 'code_exchange_returns_tokens', status: 'passing', file: 'tests/auth.test.ts' },
+        { name: 'state_mismatch_is_rejected', status: 'passing', file: 'tests/auth.test.ts' },
+      ],
+      `The client builds the authorization URL with an S256 PKCE challenge and a
+random state, and exchanges the code at the token endpoint. Tokens are kept in
+the server-side session, never in the browser.`,
+      ['src/auth/oauth2.ts', 'src/auth/token.ts'],
+    ),
+    m(
+      'M2',
+      'Refresh tokens with rotation',
+      'in_progress',
+      [
+        {
+          name: 'refresh_rotates_the_token',
+          description: 'A refresh returns a new refresh token and revokes the old one.',
+          status: 'passing',
+          file: 'tests/auth.test.ts',
+          added: true,
+        },
+        {
+          name: 'reused_token_revokes_the_family',
+          description: 'Presenting a rotated token again revokes every descendant.',
+          status: 'failing',
+          file: 'tests/auth.test.ts',
+          added: true,
+        },
+        {
+          name: 'refresh_is_silent_before_expiry',
+          description: 'The client refreshes a minute before the access token expires.',
+          status: 'pending',
+        },
+        { name: 'concurrent_refreshes_share_one_rotation', status: 'pending' },
+      ],
+      `Refresh tokens are opaque, stored hashed with their family id and parent.
+A refresh marks the presented token used and issues a child; presenting a used
+token revokes the family (reuse detection). The access-token lifetime moves to
+the config (fifteen minutes by default).`,
+      ['src/auth/oauth2.ts', 'src/config.ts', 'src/auth/refresh-store.ts'],
+    ),
+    m(
+      'M3',
+      'Session revocation',
+      'planned',
+      [
+        { name: 'revoking_a_session_revokes_its_family', status: 'pending' },
+        { name: 'account_page_lists_sessions', status: 'pending' },
+      ],
+      'The account page lists the signed-in sessions; revoking one revokes its family.',
+      ['src/routes/account.tsx'],
+    ),
+    m(
+      'M4',
+      'Security review',
+      'planned',
+      [{ name: 'threat model reviewed', status: 'pending' }],
+      '',
+      [],
+    ),
+  ];
+  return {
+    areqs,
+    branches: [branch, ...base.branches],
+    needsYou: [
+      {
+        id: 'fb-oauth',
+        kind: 'feedback',
+        sessionId: input.sessionId,
+        sessionAlias: 'oauth2',
+        title: 'Should a reused token also sign out the other devices?',
+        question: 'Revoke only the family, or every session of the account?',
+        since: ago(15 * 60 * 1000, now),
+      },
+    ],
+    milestones: [...milestones, ...(base.milestones ?? [])],
+  };
 }
 
 export interface MockChangesOptions {
@@ -555,6 +944,18 @@ export function createMockChangesApi(options?: MockChangesOptions): ChangesApi &
       return delay(structuredClone(found));
     },
     needsYou: (_scope: ChangesScope) => delay(structuredClone(state.needsYou)),
+    milestoneReviews: branches => {
+      const names = new Set(branches.map(b => b.branch));
+      return delay(
+        structuredClone((state.milestones ?? []).filter(m => !m.branch || names.has(m.branch))),
+      );
+    },
+    reviewRecord: taskId => {
+      const found = state.branches.find(b => b.sessionId === taskId || b.sessionAlias === taskId);
+      return found
+        ? delay(structuredClone(found.record))
+        : Promise.reject(new Error(`no record for ${taskId}`));
+    },
     sendToManager: input => {
       const conversationId = input.conversationId || `conv-mock-${++conversations}`;
       sent.push({ ...input, conversationId });

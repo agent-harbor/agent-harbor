@@ -62,8 +62,9 @@ async function renderAtRoute(
   );
   // ...and the Manager hook's first read of the task's sessions arrived (the live-agents row).
   await screen.findByTestId('active-agents-row');
-  // ...and the modified files the events describe were listed with their diffs.
-  if (options.filesPanel) await screen.findAllByTestId('file-diff-header');
+  // ...and the right sidebar (the changes sidebar) read its scope and opened on what needs
+  // the operator (RS-AREQ13).
+  if (options.filesPanel) await screen.findAllByTestId('areqs-needs-approval');
   return root;
 }
 

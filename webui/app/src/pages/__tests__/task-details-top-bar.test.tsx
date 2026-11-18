@@ -108,13 +108,51 @@ describe('the task details top bar', () => {
     fireEvent.click(within(header).getByTestId('copy-branch-button'));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('feature/oauth2'));
 
-    // "2/5" opens the milestones and sessions.
+    // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
-    expect(progress.textContent).toContain('2/5');
+    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    expect(
+      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
+    ).toBe('0.4');
+    expect(progress.textContent).not.toContain('2/5');
+    const crumbName = within(header)
+      .getByTestId('session-breadcrumbs')
+      .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    expect(
+      progress.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it('puts the live agents after the crumb icons, outside the crumbs', async () => {
+    const base = defaultTaskDetailsFixture();
+    const session = (id: string, role: string) => ({
+      id,
+      role,
+      status: 'running',
+      started_at: '2026-01-26T10:22:00Z',
+      prompt: base.session.prompt,
+    });
+    renderPage({
+      ...base,
+      sessions: {
+        task_id: base.taskId,
+        total: 3,
+        sessions: [
+          session('mgr-1', 'manager'),
+          session(base.session.id, 'implementation'),
+          session('rev-sec', 'reviewer'),
+        ],
+      } as TaskDetailsFixture['sessions'],
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const pill = await within(header).findByTestId('active-agents-row');
+    expect(within(header).getByTestId('session-breadcrumbs').contains(pill)).toBe(false);
+    const light = await within(header).findByTestId('priority-light');
+    expect(light.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('ends the crumbs with share, IDE and priority after the copy icon; the search stays on the right', async () => {
@@ -141,6 +179,16 @@ describe('the task details top bar', () => {
       ).toBeTruthy();
     }
     for (const control of order) expect(control.className).toContain('h-6');
+    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    for (const cls of [
+      'rounded',
+      'text-muted',
+      'hover:bg-surface-hover',
+      'focus-visible:ring-brand/60',
+    ]) {
+      expect(light.className.split(/\s+/)).toContain(cls);
+      expect(copy.className.split(/\s+/)).toContain(cls);
+    }
     // The editor stays reachable from the IDE icon's own caret.
     fireEvent.click(within(actions).getByTestId('open-ide-editor-toggle'));
     expect(within(actions).getByTestId('open-ide-editor-menu')).toBeTruthy();

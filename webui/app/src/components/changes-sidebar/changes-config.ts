@@ -27,16 +27,5 @@ export const CHANGES_POLL_MS = 5000;
 /** RS-AREQ14: the review record's route for one branch session; `{id}` is the session id. */
 export const SESSION_CHANGES_PATH = '/api/v1/sessions/{id}/changes';
 
-/**
- * The ledger's REST routes (`/api/v1/areqs`) and the scope routes
- * (`/api/v1/manager/changes`, `/api/v1/sessions/{id}/changes`) are on `agents`, so the
- * sidebar reads real data by default. `?mock=1` in the page URL switches to the in-memory
- * mock (scripted demos, Playwright); `?mock=0` forces the real client.
- */
-export const USE_MOCK_CHANGES_API_BY_DEFAULT = false;
-
-/** Which panel the task-details page's right sidebar opens on. */
-export const TASK_PAGE_DEFAULT_RIGHT_PANEL: 'files' | 'changes' = 'files';
-
 export type BranchGrouping = 'milestone' | 'commit';
 export type UndeliveredGrouping = 'stage' | 'initiative';
