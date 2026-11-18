@@ -5252,12 +5252,13 @@ completely (no number can be assigned safely; `detail` names what failed). The M
 authentication as implemented). Approve, reject and reword are the operator's: they
 need an organization `owner` or `operator`, and a request carrying an agent session's
 credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
-deployment grants (implemented). Planned next: the conversation routes and the AREQ
-reads are allowlisted on the daemon's token-only session listener, so a sandboxed
-Manager can use them, and a conversation turn's author and the Manager-only check
-derive from the session capability token (its session's `ah.manager.role` label),
-never from the request body. Until then the `author` field of a posted turn is
-trusted as sent.
+deployment grants. The conversation routes and the AREQ and initiative reads
+are allowlisted on the daemon's token-only session listener for a live session's
+capability token, so a sandboxed Manager can use them. A conversation turn's author,
+and whether a caller may start or post as the Manager, derive from that token (its
+session's `ah.manager.role` label), never from the request body: a request without an
+agent credential is the operator's and may not claim `author: manager` or a non-operator
+`origin` (`403`), and a session that is not the Manager's is refused (`403`).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
