@@ -11,11 +11,9 @@
 
 import { For, Show, type JSX } from 'solid-js';
 
-import { MilestoneProgressBar } from '../task-details/MilestoneProgress';
 import { TaskListItem } from '../task-details/TaskListItem';
-import { campaignAsMilestoneProgress, taskListStatus } from '../../pages/home/home-tree';
+import { taskListStatus } from '../../pages/home/home-tree';
 import type {
-  CampaignNode,
   ConversationNode,
   HomeTree as HomeTreeData,
   InitiativeNode,
@@ -182,36 +180,49 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
   );
 }
 
-/** A campaign's progress: the task page's `MilestoneProgressBar`, under its name when it has one. */
-function CampaignProgress(props: { campaign: CampaignNode; named: boolean }) {
+const percent = (completed: number, total: number) =>
+  total > 0 ? Math.round((completed / total) * 100) : 0;
+
+/**
+ * A tree row whose progress is drawn as a faint fill behind it (the
+ * operator's design): no bar below the label, so a row stays one line.
+ */
+function ProgressRow(props: {
+  percent: number;
+  title: string;
+  class?: string;
+  children: JSX.Element;
+}): JSX.Element {
   return (
-    <div
-      data-testid="campaign-progress"
-      title={`${props.campaign.title}: ${props.campaign.completed}/${props.campaign.total} milestones, ${props.campaign.state}${
-        props.campaign.currentMilestone ? ` — ${props.campaign.currentMilestone}` : ''
-      }`}
-    >
-      <Show when={props.named}>
-        <span class="block truncate text-[10px] text-secondary">{props.campaign.title}</span>
-      </Show>
-      <MilestoneProgressBar data={campaignAsMilestoneProgress(props.campaign)} />
+    <div class={`relative overflow-hidden rounded-md ${props.class ?? ''}`} title={props.title}>
+      <div
+        class="pointer-events-none absolute inset-y-0 left-0 bg-cyan-400/10"
+        style={{ width: `${props.percent}%` }}
+        data-testid="progress-fill"
+        aria-hidden="true"
+      />
+      <div class="relative flex items-center gap-1.5">{props.children}</div>
     </div>
   );
 }
 
 function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
   const open = () => props.tree.isExpanded(props.node.id);
+  const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
+  const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
   return (
     <div data-node="initiative" data-id={props.node.id} class="px-1">
-      <div class="flex items-center gap-1.5 rounded-md px-2 pt-1.5 text-xs text-heading">
+      <ProgressRow
+        percent={percent(completed(), total())}
+        title={`${props.node.title}: ${completed()}/${total()} milestones`}
+        class="px-2 py-1 text-xs text-heading"
+      >
         <Toggle
           open={open()}
           onClick={() => props.tree.onToggle(props.node.id)}
           label={`Campaigns of ${props.node.title}`}
         />
-        <span class="truncate font-semibold" title={props.node.title}>
-          {props.node.title}
-        </span>
+        <span class="min-w-0 flex-1 truncate font-semibold">{props.node.title}</span>
         <Show when={props.node.undeliveredAreqs > 0}>
           <span
             class="shrink-0 text-[9px] text-muted"
@@ -221,26 +232,24 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
             {props.node.undeliveredAreqs} undelivered
           </span>
         </Show>
+        <span class="shrink-0 font-mono text-[9px] text-muted">
+          {completed()}/{total()}
+        </span>
         <Badge count={props.node.inbox} label="Sessions waiting on you" />
-      </div>
-      <div class="space-y-1 pt-1 pr-2 pb-1.5 pl-7">
-        <For each={props.node.campaigns}>
-          {c => (
-            // A lone plan is its own initiative: its title is already the row's.
-            <CampaignProgress
-              campaign={c}
-              named={props.node.campaigns.length > 1 || c.title !== props.node.title}
-            />
-          )}
-        </For>
-      </div>
+      </ProgressRow>
       <Show when={open()}>
         <For each={props.node.campaigns}>
           {campaign => {
             const key = `${props.node.id}/${campaign.id}`;
             return (
-              <div data-node="campaign" data-id={campaign.id}>
-                <div class="flex items-center gap-1.5 py-1 pr-3 pl-6 text-xs text-secondary">
+              <div data-node="campaign" data-id={campaign.id} class="pl-5">
+                <ProgressRow
+                  percent={percent(campaign.completed, campaign.total)}
+                  title={`${campaign.title}: ${campaign.completed}/${campaign.total} milestones, ${campaign.state}${
+                    campaign.currentMilestone ? ` — ${campaign.currentMilestone}` : ''
+                  }`}
+                  class="py-1 pr-2 text-xs text-secondary"
+                >
                   <Show
                     when={campaign.sessions.length > 0}
                     fallback={<span class="w-4 shrink-0" />}
@@ -255,14 +264,14 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
                     class={`h-1.5 w-1.5 shrink-0 rounded-full ${dot(campaign.state)}`}
                     title={campaign.state}
                   />
-                  <span class="truncate" title={campaign.planPath}>
-                    {campaign.title}
+                  <span class="min-w-0 flex-1 truncate">{campaign.title}</span>
+                  <span class="shrink-0 font-mono text-[9px] text-muted">
+                    {campaign.completed}/{campaign.total}
                   </span>
-                  <span class="ml-auto shrink-0 text-[9px] text-muted">{campaign.state}</span>
-                </div>
+                </ProgressRow>
                 <Show when={props.tree.isExpanded(key)}>
                   <For each={campaign.sessions}>
-                    {s => <SessionRow node={s} depth={2} tree={props.tree} />}
+                    {s => <SessionRow node={s} depth={1} tree={props.tree} />}
                   </For>
                 </Show>
               </div>
