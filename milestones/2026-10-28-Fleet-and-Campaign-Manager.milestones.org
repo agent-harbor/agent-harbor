@@ -878,7 +878,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Manager-Agent.md
       sections: Manager Roles (the operator's ruling; A role belongs to the configured Manager; the role table; the manager registry)
       summary: Replaces the open 2026-11-13 question with the operator's ruling: a manager role belongs to the workspace's configured Manager (its configuration entry and its journal), not to a session; the role's alias resolves to the spawned session handling that role's event, or the latest one; the registry records the role on the configuration; the role's monitor is its journal and event subscription; ah manager assign and retire edit the configuration, and ah manager list shows the roles with their live sessions.
-      commits: uncommitted
+      commits: 4c8cf86222c
       approval: approved 2026-11-17 by operator (relayed by agent-upgrades and fm-mgr)
 
 *** Deliverables
