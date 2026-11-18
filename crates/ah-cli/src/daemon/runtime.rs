@@ -1871,14 +1871,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
                 ah_rest_server::areq_ledger::AreqLedgerSettings {
                     clock_path: Some(areq_stage_clock_path),
-                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                    ..crate::areq_ledger_settings::configured_areq_ledger()
                 },
             ),
             manager_conversations: std::sync::Arc::new(
                 ah_rest_server::manager_conversations::ConversationStore::open(
-                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                    crate::areq_ledger_settings::configured_conversations(
                         manager_conversations_dir,
-                    )),
+                    ),
                 ),
             ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
