@@ -143,25 +143,9 @@ pub enum Selection {
 }
 
 /// The cache algebra mode (`specs/Named-Starting-Points.md` § "Cache
-/// algebra").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CacheMode {
-    /// `produce` per repository, `combine` into any selection.
-    Composable,
-    /// `produce` only over the exact selection (the default).
-    WholeWorkspace,
-}
-
-impl CacheMode {
-    /// The configuration spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CacheMode::Composable => "composable",
-            CacheMode::WholeWorkspace => "whole-workspace",
-        }
-    }
-}
+/// algebra"): the declaration is the same value a cache backend's `describe`
+/// reports, so it is defined once, by the backend contract.
+pub use ah_cache_algebra::CacheMode;
 
 /// The recipe of a definition.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
