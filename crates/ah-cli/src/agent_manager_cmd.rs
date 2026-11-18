@@ -103,6 +103,23 @@ pub enum AreqCommands {
     List(ListArgs),
     /// One AREQ of the ledger
     Show(ShowArgs),
+    /// Hand an approved AREQ's prepared spec edit to its repository's landing
+    /// route: the landing queue, or a pull request to `latest` (run it in the
+    /// repository's dev shell: pushing runs its pre-push gate)
+    Land(LandArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LandArgs {
+    #[command(flatten)]
+    pub root: WorkspaceRootArg,
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// `proposal:<slug>` of an approved proposal
+    pub key: String,
+    /// The handle the landing queue sends its notices to, `<host>:<window>@<manager>`
+    #[arg(long, value_name = "HANDLE", env = "AH_LAND_QUEUE_SESSION")]
+    pub session: String,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -487,6 +504,27 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             )?;
             refresh_daemon(&args.rest, config).await;
             show_record_result(json, &args.key, "tracked")
+        }
+        AreqCommands::Land(args) => {
+            let root = args.root.resolve()?;
+            let key = record_key(&args.key)?;
+            let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
+            let landing = ah_areq_ledger::landing::land(&root, &input, &key, &args.session)?;
+            refresh_daemon(&args.rest, config).await;
+            if json {
+                return print_json(&serde_json::json!({
+                    "key": args.key,
+                    "state": landing.state,
+                    "branch": landing.branch,
+                    "url": landing.url,
+                    "message": landing.message,
+                }));
+            }
+            write_stdout_line(format!(
+                "{}: {}",
+                landing.state,
+                landing.message.unwrap_or_default()
+            ))
         }
         AreqCommands::Withdraw(args) => {
             require_manager_session("areq withdraw")?;
