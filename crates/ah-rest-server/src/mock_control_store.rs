@@ -1131,14 +1131,25 @@ mod tests {
             vec!["config", "user.name", "Test"],
         ] {
             anyhow::ensure!(
-                std::process::Command::new("git").args(&args).current_dir(dir.path()).status()?.success(),
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()?
+                    .success(),
                 "git {args:?}"
             );
         }
-        std::fs::write(dir.path().join("feature.nim"), "proc featureValue*(): int = 1\n")?;
+        std::fs::write(
+            dir.path().join("feature.nim"),
+            "proc featureValue*(): int = 1\n",
+        )?;
         for args in [vec!["add", "."], vec!["commit", "-q", "-m", "base"]] {
             anyhow::ensure!(
-                std::process::Command::new("git").args(&args).current_dir(dir.path()).status()?.success(),
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()?
+                    .success(),
                 "git {args:?}"
             );
         }
