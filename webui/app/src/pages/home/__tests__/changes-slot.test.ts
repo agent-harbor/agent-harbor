@@ -1,0 +1,64 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The home page's changes sidebar reads the server where it has the routes:
+ * the AREQ ledger (`/api/v1/areqs`, ux-ledger) and the branch changes
+ * (`/api/v1/manager/changes`, ux-changes) are probed separately, a group
+ * whose route answers uses the REST client, the other ux-changes' mock, and
+ * the page is told which group is mock. An explicit `?mock=` still decides.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+
+import type { ChangesApi } from '../../../components/changes-sidebar/changes-api';
+import { createProbedChangesApi } from '../changes-slot';
+
+function fakeApi(tag: string): ChangesApi {
+  const value = (method: string) => vi.fn(async () => `${tag}:${method}` as never);
+  return {
+    listAreqs: value('listAreqs'),
+    approveAreq: value('approveAreq'),
+    rejectAreq: value('rejectAreq'),
+    rewordAreq: value('rewordAreq'),
+    managerChanges: value('managerChanges'),
+    sessionChanges: value('sessionChanges'),
+    needsYou: value('needsYou'),
+  };
+}
+
+describe('createProbedChangesApi', () => {
+  it('uses the server for AREQs and the mock for branch changes when only the ledger answers', async () => {
+    const api = createProbedChangesApi({
+      http: fakeApi('http'),
+      mock: fakeApi('mock'),
+      probe: async path => path === '/api/v1/areqs',
+    });
+    expect(await api.listAreqs()).toBe('http:listAreqs');
+    expect(await api.approveAreq('k')).toBe('http:approveAreq');
+    expect(await api.managerChanges()).toBe('mock:managerChanges');
+    expect(await api.needsYou({ kind: 'manager' })).toBe('mock:needsYou');
+    expect(api.mocked()).toEqual(['changes (branches, needs you)']);
+  });
+
+  it('uses the server for everything when both answer, and says nothing is mock', async () => {
+    const api = createProbedChangesApi({
+      http: fakeApi('http'),
+      mock: fakeApi('mock'),
+      probe: async () => true,
+    });
+    expect(await api.sessionChanges('s')).toBe('http:sessionChanges');
+    expect(await api.rewordAreq('k', {})).toBe('http:rewordAreq');
+    expect(api.mocked()).toEqual([]);
+  });
+
+  it('reports both groups as mock when neither route answers', async () => {
+    const api = createProbedChangesApi({
+      http: fakeApi('http'),
+      mock: fakeApi('mock'),
+      probe: async () => false,
+    });
+    expect(await api.listAreqs()).toBe('mock:listAreqs');
+    expect(api.mocked()).toEqual(['AREQs', 'changes (branches, needs you)']);
+  });
+});

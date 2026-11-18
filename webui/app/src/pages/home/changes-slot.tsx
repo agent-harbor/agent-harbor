@@ -6,9 +6,16 @@
  * changes sidebar (specs/Task-Details-Review-Sidebar.md RS-AREQ9..RS-AREQ15) in
  * the Manager-conversation scope, its links opening the home page's own
  * conversations and the task pages.
+ *
+ * Its data comes from the server where the server has the routes: the AREQ
+ * ledger (`GET /api/v1/areqs`, ux-ledger) and the branch changes
+ * (`GET /api/v1/manager/changes`, ux-changes) are probed once each; a group
+ * whose route answers uses ux-changes' REST client, the other its mock, and
+ * `mocked()` names what is mock for the page's banner. `?mock=1|0` in the URL
+ * still forces one or the other (ux-changes' switch).
  */
 
-import type { Component } from 'solid-js';
+import { createSignal, type Component } from 'solid-js';
 
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
@@ -16,27 +23,90 @@ import { resolveChangesApi } from '../../components/changes-sidebar/changes-clie
 import { conversationPath } from './config';
 import type { ChangesSidebarScope } from './services';
 
+// A filter that matches little: the probe asks whether the route exists, not for the ledger.
+const AREQ_PROBE_QUERY = '?stage=withdrawn';
+const AREQ_PROBE = '/api/v1/areqs';
+const CHANGES_PROBE = '/api/v1/manager/changes';
+const AREQS_LABEL = 'AREQs';
+const CHANGES_LABEL = 'changes (branches, needs you)';
+
+export type ProbedChangesApi = ChangesApi & { mocked: () => string[] };
+
+/** A changes client that uses `http` for each group of routes the server answers, `mock` otherwise. */
+export function createProbedChangesApi(opts: {
+  http: ChangesApi;
+  mock: ChangesApi;
+  probe: (path: string) => Promise<boolean>;
+}): ProbedChangesApi {
+  const [mocked, setMocked] = createSignal<string[]>([]);
+  const choose = (path: string, label: string) =>
+    opts.probe(path).then(
+      ok => {
+        if (!ok) setMocked(m => [...m, label].sort());
+        return ok ? opts.http : opts.mock;
+      },
+      () => {
+        setMocked(m => [...m, label].sort());
+        return opts.mock;
+      },
+    );
+  const areqs = choose(AREQ_PROBE, AREQS_LABEL);
+  const changes = choose(CHANGES_PROBE, CHANGES_LABEL);
+  return {
+    mocked,
+    listAreqs: () => areqs.then(a => a.listAreqs()),
+    approveAreq: (key, reworded) => areqs.then(a => a.approveAreq(key, reworded)),
+    rejectAreq: (key, reason) => areqs.then(a => a.rejectAreq(key, reason)),
+    rewordAreq: (key, patch) => areqs.then(a => a.rewordAreq(key, patch)),
+    managerChanges: conversationId => changes.then(a => a.managerChanges(conversationId)),
+    sessionChanges: sessionId => changes.then(a => a.sessionChanges(sessionId)),
+    needsYou: scope => changes.then(a => a.needsYou(scope)),
+  };
+}
+
 /** One changes client per browser tab, like the home API; the server builds one per render. */
-let sharedApi: ChangesApi | undefined;
-function changesApi(): ChangesApi {
+let sharedApi: ProbedChangesApi | undefined;
+
+function changesApi(fetchImpl: (input: string) => Promise<Response>): ProbedChangesApi {
   if (sharedApi) return sharedApi;
-  const api = resolveChangesApi(typeof window !== 'undefined' ? window.location.search : '');
+  const search = typeof window !== 'undefined' ? window.location.search : '';
+  const forced = new URLSearchParams(search).get('mock');
+  const probe = async (path: string) => {
+    if (forced === '1' || forced === 'true') return false;
+    if (forced === '0' || forced === 'false') return true;
+    if (typeof window === 'undefined') return false;
+    return (await fetchImpl(path === AREQ_PROBE ? `${path}${AREQ_PROBE_QUERY}` : path)).ok;
+  };
+  const api = createProbedChangesApi({
+    http: resolveChangesApi('?mock=0'),
+    mock: resolveChangesApi('?mock=1'),
+    probe,
+  });
   if (typeof window !== 'undefined') sharedApi = api;
   return api;
 }
 
+export interface ChangesSidebarSlot {
+  component: Component<{ scope: ChangesSidebarScope }>;
+  /** What the sidebar shows from ux-changes' mock, for the page's banner. */
+  mocked: () => string[];
+}
+
 export function createChangesSidebarSlot(
   navigate: (path: string) => void,
-): Component<{ scope: ChangesSidebarScope }> {
-  // `?mock=1|0` picks the sidebar's mock or its REST client (ux-changes).
-  const api = changesApi();
-  return props => (
-    <ChangesSidebar
-      api={api}
-      scope={props.scope}
-      onOpenConversation={id => navigate(conversationPath(id))}
-      onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-      class="min-h-0 flex-1"
-    />
-  );
+  fetchImpl: (input: string) => Promise<Response>,
+): ChangesSidebarSlot {
+  const api = changesApi(fetchImpl);
+  return {
+    mocked: api.mocked,
+    component: props => (
+      <ChangesSidebar
+        api={api}
+        scope={props.scope}
+        onOpenConversation={id => navigate(conversationPath(id))}
+        onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
+        class="min-h-0 flex-1"
+      />
+    ),
+  };
 }

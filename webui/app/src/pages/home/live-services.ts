@@ -56,12 +56,17 @@ export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
   const { api, models } = sharedServices();
+  const changes = createChangesSidebarSlot(
+    path => navigate(path),
+    input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
+  );
   return {
     api,
-    mocked: api.mocked,
+    // The banner names every read that is a fixture or a mock, the sidebar's too.
+    mocked: () => [...api.mocked(), ...changes.mocked()],
     navigate,
     pollMs: HOME_POLL_MS,
     models,
-    changesSidebar: createChangesSidebarSlot(path => navigate(path)),
+    changesSidebar: changes.component,
   };
 }
