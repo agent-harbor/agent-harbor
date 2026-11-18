@@ -63,6 +63,12 @@ export interface SessionBreadcrumbsProps {
   onCloseManagerPopup?: () => void;
   /** Renders the body of the Manager popup. */
   renderManagerPopup?: () => JSX.Element;
+  /**
+   * What follows the current crumb, before the badges: the task page puts the
+   * copy-branch and the milestone-progress buttons there (the April design,
+   * `c09a6c019:webui/app/src/stories/Pages.stories.tsx`).
+   */
+  trailing?: JSX.Element;
 }
 
 // =============================================================================
@@ -114,7 +120,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
   return (
     <nav
-      class="flex min-w-0 max-w-full items-center gap-1 overflow-hidden text-sm"
+      class="flex min-w-0 max-w-full items-center gap-1 overflow-x-clip text-sm"
       aria-label="Session navigation"
       data-testid="session-breadcrumbs"
     >
@@ -125,7 +131,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
             e.stopPropagation();
             props.onWorkspaceClick?.();
           }}
-          class="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 rounded px-2 py-1 text-secondary transition-colors hover:bg-surface-hover hover:text-heading sm:flex-none"
+          class="hidden min-w-0 flex-none items-center gap-1.5 rounded px-2 py-1 text-secondary transition-colors hover:bg-surface-hover hover:text-heading sm:flex"
           title="Go to workspace"
           aria-label="Go to workspace"
           data-testid="workspace-link"
@@ -203,7 +209,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       setIsDropdownOpen(!isDropdownOpen());
                     }}
                     class={`
-                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[150px]
+                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[22rem]
                       ${session.isActive ? 'text-cyan-300 font-medium' : 'text-secondary'}
                       hover:bg-surface-hover cursor-pointer
                     `}
@@ -259,6 +265,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
           );
         }}
       </For>
+
+      {props.trailing}
 
       {/* Depth indicator */}
       <Show when={props.sessionPath.length > 1}>

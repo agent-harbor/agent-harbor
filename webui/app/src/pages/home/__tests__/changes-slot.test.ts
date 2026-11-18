@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The home page's changes sidebar reads the server where it has the routes:
- * the AREQ ledger (`/api/v1/areqs`, ux-ledger) and the branch changes
- * (`/api/v1/manager/changes`, ux-changes) are probed separately, a group
+ * the AREQ ledger (`/api/v1/areqs`, ux-ledger), the branch changes
+ * (`/api/v1/manager/changes`, ux-changes) and the Manager's conversations
+ * (`/api/v1/manager/conversations`, where comments go) are probed separately, a group
  * whose route answers uses the REST client, the other ux-changes' mock, and
  * the page is told which group is mock. An explicit `?mock=` still decides.
  */
@@ -24,6 +25,7 @@ function fakeApi(tag: string): ChangesApi {
     managerChanges: value('managerChanges'),
     sessionChanges: value('sessionChanges'),
     needsYou: value('needsYou'),
+    sendToManager: value('sendToManager'),
   };
 }
 
@@ -38,7 +40,8 @@ describe('createProbedChangesApi', () => {
     expect(await api.approveAreq('k')).toBe('http:approveAreq');
     expect(await api.managerChanges()).toBe('mock:managerChanges');
     expect(await api.needsYou({ kind: 'manager' })).toBe('mock:needsYou');
-    expect(api.mocked()).toEqual(['changes (branches, needs you)']);
+    expect(await api.sendToManager!({ text: 'x' })).toBe('mock:sendToManager');
+    expect(api.mocked()).toEqual(['changes (branches, needs you)', 'comments to the Manager']);
   });
 
   it('uses the server for everything when both answer, and says nothing is mock', async () => {
@@ -49,6 +52,7 @@ describe('createProbedChangesApi', () => {
     });
     expect(await api.sessionChanges('s')).toBe('http:sessionChanges');
     expect(await api.rewordAreq('k', {})).toBe('http:rewordAreq');
+    expect(await api.sendToManager!({ text: 'x' })).toBe('http:sendToManager');
     expect(api.mocked()).toEqual([]);
   });
 
@@ -59,7 +63,33 @@ describe('createProbedChangesApi', () => {
       probe: async () => false,
     });
     expect(await api.listAreqs()).toBe('mock:listAreqs');
+    expect(api.mocked()).toEqual([
+      'AREQs',
+      'changes (branches, needs you)',
+      'comments to the Manager',
+    ]);
+  });
+
+  it('sends a comment to the server when it has the conversations, even with a mock ledger', async () => {
+    const api = createProbedChangesApi({
+      http: fakeApi('http'),
+      mock: () => fakeApi('mock'),
+      probe: async path => path === '/api/v1/manager/conversations',
+    });
+    expect(await api.listAreqs()).toBe('mock:listAreqs');
+    expect(await api.sendToManager!({ text: 'x' })).toBe('http:sendToManager');
     expect(api.mocked()).toEqual(['AREQs', 'changes (branches, needs you)']);
+  });
+
+  it('keeps a comment off the server when the server lacks the conversations, even with a real ledger', async () => {
+    const api = createProbedChangesApi({
+      http: fakeApi('http'),
+      mock: () => fakeApi('mock'),
+      probe: async path => path !== '/api/v1/manager/conversations',
+    });
+    expect(await api.listAreqs()).toBe('http:listAreqs');
+    expect(await api.sendToManager!({ text: 'x' })).toBe('mock:sendToManager');
+    expect(api.mocked()).toEqual(['comments to the Manager']);
   });
 
   it('keeps the server for a group whose probe failed, so a passing outage never shows mock AREQs', async () => {

@@ -93,6 +93,7 @@ vi.mock('../../../contexts/BreadcrumbContext', () => ({
 
 vi.mock('../../../contexts/PlatformContext', () => ({
   usePlatform: () => ({
+    webSession: () => null,
     capabilities: () => ({
       mode: 'local',
       auth: false,

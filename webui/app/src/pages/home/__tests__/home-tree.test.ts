@@ -12,12 +12,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import {
-  buildHomeTree,
-  campaignAsMilestoneProgress,
-  sessionToTreeSession,
-  taskListStatus,
-} from '../home-tree';
+import { buildHomeTree, sessionToTreeSession, taskListStatus } from '../home-tree';
 import type { ConversationSummary, Initiative, TreeSession } from '../types';
 
 const conv = (over: Partial<ConversationSummary>): ConversationSummary => ({
@@ -252,26 +247,6 @@ describe('sessionToTreeSession', () => {
 });
 
 describe('reusing the task page components', () => {
-  it("states a campaign's progress as one milestones file", () => {
-    const progress = campaignAsMilestoneProgress({
-      id: 'k',
-      title: 'FM plan',
-      planPath: 'milestones/fm.milestones.org',
-      state: 'running',
-      completed: 3,
-      total: 8,
-      currentMilestone: 'FM4',
-      sessions: [],
-    });
-    expect(progress.files).toHaveLength(1);
-    expect(progress.files[0]).toMatchObject({
-      path: 'milestones/fm.milestones.org',
-      title: 'FM plan',
-      status: 'running',
-      summary: { completedMilestones: 3, totalMilestones: 8, progressPercent: 38 },
-    });
-  });
-
   it("maps every session status onto the task list's", () => {
     const expected: Record<string, string> = {
       queued: 'queued',

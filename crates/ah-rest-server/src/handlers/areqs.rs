@@ -178,14 +178,23 @@ pub async fn approve_areq(
         .config
         .areq_ledger
         .write(move |root, input| {
-            ops::approve(
+            let approved = ops::approve(
                 root,
                 input,
                 &record,
                 reword.title.as_deref(),
                 reword.text.as_deref(),
                 Utc::now(),
-            )
+            )?;
+            // Prepare the spec edit on its branch now (a local commit, no
+            // push); `ah agent areq land` hands it to the landing queue or a
+            // pull request. A failure is shown on the AREQ, and the approval
+            // stands.
+            if let Err(error) = ah_areq_ledger::landing::prepare(root, input, &approved.key) {
+                tracing::warn!(key = %approved.key.ledger_key(), %error, "could not prepare the approved AREQ's spec edit");
+                ah_areq_ledger::landing::note_failure(root, &approved.key, &error.to_string())?;
+            }
+            Ok(approved)
         })
         .await?;
     after_write(&ledger, &key)
