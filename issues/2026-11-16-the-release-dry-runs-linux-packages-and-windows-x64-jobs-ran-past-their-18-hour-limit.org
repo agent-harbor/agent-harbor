@@ -61,3 +61,45 @@
   regressed and needs bisecting (compile times of =ah-cli= at 0b96a40d536
   vs the 2026-11-08 commit on the same host). Raising =timeout-minutes= is
   not a fix for either case.
+
+* Two more runs (2026-11-17)
+
+  Both timed out the same way:
+
+  | Run (head)                    | Linux packages (host)                              | Windows x64                                  |
+  |-------------------------------+----------------------------------------------------+----------------------------------------------|
+  | 43882771512 (=ab21c834d42=)   | gpu-server-001: Electron 8 h 51 m, fs .deb 4 h 39 m, cancelled in the Nix bundler .deb | cancelled in =build-cli-windows-x64= (=ah-cli= lib 2.8 h, binary > 3.7 h) |
+  | 44049785248 (=a01dcc6af69=)   | gpu-server-001: Electron 10 h 06 m, cancelled in the lightweight fs .deb after 7 h 46 m | cancelled in the NSIS + MSI step after 15 h 30 m |
+
+  The separate "Build Electron Linux (x64)" job passed in both, on
+  gpu-server-002, but slowly. In 43771904139 its steps on gpu-server-002
+  took 2.5 to 6.6 times their 2026-11-08 durations on the same runner:
+  =cargo build --release= 105 min against 40 min 25 s, and the Nix
+  =llm-api-proxy= musl build 86 min against about 13 min.
+
+* The build itself grew about 20 %, not 2.5-6.6 times (measured 2026-11-17)
+
+  On home-pc, cold, one after the other, with identical settings
+  (=build-cli-linux-x64='s =cargo build --release --target
+  x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+  --package llm-api-proxy=, =-j 16 --timings=, rustc 1.94.1 in both dev
+  shells, comparable background load):
+
+  | Commit                     | Wall      | CPU (user + sys) | Max RSS |
+  |----------------------------+-----------+------------------+---------|
+  | =e02ab8096523= (2026-11-08) | 48 m 55 s | 10,263 s         | 11.7 GB |
+  | =a01dcc6af699= (2026-11-17) | 58 m 36 s | 12,149 s         | 13.7 GB |
+
+  =[profile.release]= is identical. The growth is in our own crates:
+  =ah-rest-server='s codegen grew 51 % (source 16 %) and is now the
+  longest chain (=codegen-units = 1=, one core); =ah-cli='s library and
+  the =ah= link grew 28 % and 14 %; and since e5d11e52fab (2026-11-08)
+  =llm-api-proxy= depends on =ah-server=, so its binaries wait for
+  =ah-rest-server=. That explains about 20 %, so most of the CI slowdown is
+  the runner hosts being busy. We cannot log in to the gpu-servers to
+  confirm their load. The Windows build was not reproduced here.
+
+  Three dry runs in a row now fail this way, so retrying does not verify
+  BPP-M2h/M2l (Docker amd64 runs after Linux packages) or the Windows half
+  of BPP-M2i. The options for the operator are in the BPP-M2i report of
+  2026-11-18.

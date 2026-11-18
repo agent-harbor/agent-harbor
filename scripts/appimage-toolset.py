@@ -29,6 +29,12 @@ files exist. This script is what checks it:
     AppImage of that architecture electron-builder wrote to RELEASE_DIR
     (``electron-app/release/<version>``), of which there must be one.
 
+``release-images RELEASE_DIR --arch x64|arm64``
+    Print the AppImages of that architecture in RELEASE_DIR, one path per
+    line, by the same rule as ``verify-release``.
+    ``scripts/collect-electron-artifacts.sh`` takes the release's AppImage
+    from it, so it collects the image the post-build check verified.
+
 Usable as a library: ``verify_toolset`` and ``verify_image`` raise
 ``ToolsetError``.
 """
@@ -297,11 +303,17 @@ def main(argv: list[str] | None = None) -> int:
     release_cmd.add_argument("release_dir", type=Path)
     release_cmd.add_argument("--toolset", type=Path, required=True)
     release_cmd.add_argument("--arch", choices=ARCHES, required=True)
+    images_cmd = sub.add_parser("release-images")
+    images_cmd.add_argument("release_dir", type=Path)
+    images_cmd.add_argument("--arch", choices=ARCHES, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "verify-toolset":
             manifest = verify_toolset(args.toolset, args.run_version)
             print(f"AppImage toolset verified: {args.toolset} ({manifest['runtimeSource']['commitUrl']})")
+        elif args.command == "release-images":
+            for image in release_images(args.release_dir, args.arch):
+                print(image)
         elif args.command == "verify-image":
             verify_image(args.image, args.toolset, args.arch)
             print(f"{args.image}: runtime is the toolset's runtime-{args.arch}")
