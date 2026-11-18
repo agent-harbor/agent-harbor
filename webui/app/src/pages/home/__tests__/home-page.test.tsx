@@ -17,6 +17,7 @@ import { HomePageView } from '../HomePageView';
 import { createHomePageVM, type HomePageVM } from '../home-page-vm';
 import { createFixtureHomeApi } from '../fixture-api';
 import type { HomeApi, HomeServices } from '../services';
+import { HomeProblemError } from '../types';
 
 afterEach(() => cleanup());
 
@@ -262,5 +263,40 @@ describe('robustness (review of increment 1)', () => {
     setConversationId('conv-release-0617');
     await waitFor(() => expect(chat.textContent).toContain('Keychain'));
     expect(chat.textContent).not.toContain('level-triggered');
+  });
+
+  it("shows the waiting AREQs of a server's 409 refusal", async () => {
+    setup({
+      conversationId: 'conv-release-0617',
+      api: {
+        settleConversation: () =>
+          Promise.reject(
+            new HomeProblemError('POST …/settle: 409', 409, {
+              type: 'conversation-has-waiting',
+              proposedAreqs: ['agent-harbor:FM-AREQ40'],
+            }),
+          ),
+      },
+    });
+    fireEvent.click(await screen.findByTestId('home-conversation-settle'));
+    expect((await screen.findByRole('alert')).textContent).toContain('agent-harbor:FM-AREQ40');
+  });
+
+  it('keeps a failed send out of the conversation switched to meanwhile', async () => {
+    let fail!: (e: Error) => void;
+    const { setConversationId } = setup({
+      conversationId: 'conv-areq-ledger',
+      api: { postTurn: () => new Promise((_, reject) => (fail = reject)) },
+    });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'For A' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    setConversationId('conv-release-0617');
+    await waitFor(() => expect(chat.textContent).toContain('Keychain'));
+    fail(new Error('POST failed: 500'));
+    await new Promise(r => setTimeout(r, 0));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('');
   });
 });

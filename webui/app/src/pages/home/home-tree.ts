@@ -29,6 +29,7 @@ export interface ConversationNode {
   badge: number;
   origin: ConversationSummary['origin'];
   lastActivityAt: string;
+  settledAt: string | null;
 }
 
 export interface SessionNode extends TreeSession {
@@ -75,6 +76,10 @@ const FINISHED = new Set([
 
 export const isFinished = (status: string) => FINISHED.has(status);
 
+/** Settled ones newest-settled first, as the server lists them. */
+const bySettled = (a: ConversationNode, b: ConversationNode) =>
+  (b.settledAt ?? '').localeCompare(a.settledAt ?? '');
+
 const byRecent = (a: ConversationNode, b: ConversationNode) =>
   b.lastActivityAt.localeCompare(a.lastActivityAt);
 
@@ -87,6 +92,7 @@ function toConversationNode(c: ConversationSummary): ConversationNode {
     badge: c.waiting.proposedAreqs + (c.waiting.feedbackRequests ?? 0),
     origin: c.origin,
     lastActivityAt: c.lastActivityAt,
+    settledAt: c.settledAt,
   };
 }
 
@@ -159,7 +165,7 @@ export function buildHomeTree(input: {
   return {
     conversations: {
       active: conversations.filter(c => c.state === 'active').sort(byRecent),
-      settled: conversations.filter(c => c.state === 'settled').sort(byRecent),
+      settled: conversations.filter(c => c.state === 'settled').sort(bySettled),
     },
     initiatives,
     otherSessions: unclaimed.filter(s => !isFinished(s.status)),

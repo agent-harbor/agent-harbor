@@ -279,7 +279,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                     : 'Message the Manager… (Ctrl+Enter)'
                 }
                 disabled={vm.sending()}
-                registerPromptTextarea={el => (input = el)}
+                registerPromptTextarea={el => {
+                  input = el;
+                  // A message given back lands in a fresh input: keep the focus there.
+                  if (draft.text) queueMicrotask(() => el.focus());
+                }}
               />
             )}
           </Show>

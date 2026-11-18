@@ -91,6 +91,28 @@ describe('buildHomeTree', () => {
     expect(tree.conversations.settled.map(c => c.id)).toEqual(['settled']);
   });
 
+  it('orders settled conversations newest-settled first', () => {
+    const tree = buildHomeTree({
+      conversations: [
+        conv({
+          id: 'early',
+          state: 'settled',
+          settledAt: '2026-11-17T00:00:00Z',
+          lastActivityAt: '2026-11-17T00:00:00Z',
+        }),
+        conv({
+          id: 'late',
+          state: 'settled',
+          settledAt: '2026-11-18T00:00:00Z',
+          lastActivityAt: '2026-11-01T00:00:00Z',
+        }),
+      ],
+      initiatives: [],
+      sessions: [],
+    });
+    expect(tree.conversations.settled.map(c => c.id)).toEqual(['late', 'early']);
+  });
+
   it('badges a conversation by what waits on the operator in it', () => {
     const tree = buildHomeTree({
       conversations: [conv({ id: 'a', waiting: { proposedAreqs: 2, feedbackRequests: 1 } })],

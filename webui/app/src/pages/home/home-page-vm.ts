@@ -16,7 +16,7 @@ import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptio
 import { DASHBOARD_PATH, DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { buildHomeTree, type HomeTree } from './home-tree';
 import type { HomeServices } from './services';
-import { HomeNotFoundError } from './types';
+import { HomeNotFoundError, HomeProblemError } from './types';
 import type {
   Conversation,
   ConversationSummary,
@@ -36,6 +36,14 @@ export const SEND_TO_CHOICES: { value: SendTo; label: string }[] = [
 export const sendToLabel = (v: SendTo) => SEND_TO_CHOICES.find(c => c.value === v)?.label ?? v;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** A settle refused while proposed AREQs wait (409 `conversation-has-waiting`, FM-AREQ46). */
+function settleRefusal(error: unknown): string | undefined {
+  if (!(error instanceof HomeProblemError) || error.status !== 409) return undefined;
+  const waiting = error.problem?.['proposedAreqs'];
+  if (!Array.isArray(waiting) || waiting.length === 0) return undefined;
+  return `Settle refused: proposed AREQs wait in this conversation (${waiting.join(', ')}).`;
+}
 
 export function createHomePageVM(
   services: HomeServices,
@@ -238,8 +246,12 @@ export function createHomePageVM(
       void refreshTree();
     } catch (e) {
       setPending(p => p.filter(x => x.turn.seq !== pendingSeqNo));
-      setActionError(message(e));
-      setDraft({ text });
+      // Only where it was typed: after a switch, another conversation's input
+      // must not receive it, nor its error.
+      if (params.conversationId() === id) {
+        setActionError(message(e));
+        setDraft({ text });
+      }
     } finally {
       setSending(false);
     }
@@ -253,7 +265,7 @@ export function createHomePageVM(
       await (settle ? api.settleConversation(id) : api.reopenConversation(id));
       await refresh();
     } catch (e) {
-      setActionError(message(e));
+      setActionError(settleRefusal(e) ?? message(e));
     }
   };
 
