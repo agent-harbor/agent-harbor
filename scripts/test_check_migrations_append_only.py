@@ -574,6 +574,37 @@ class AllowListTests(HookTestCase):
                 self.assertIsNotNone(verdict)
                 self.assertIn(needle, verdict)
 
+    def test_a_column_level_test_does_not_read_inside_a_parenthesised_span(self) -> None:
+        """A `CHECK (...)` expression is not part of the column's own
+        definition, and reading it as if it were decided both ways wrongly.
+
+        On the promotion range of PR #663 the raw-definition tests produced
+        two false refusals -- a nullable column whose CHECK names another
+        column's `IS NOT NULL` -- and, in the other direction, accepted a
+        genuinely `NOT NULL` column because the word DEFAULT appeared inside
+        its CHECK. Both are the same bug: the span belongs to an expression,
+        not to the column.
+        """
+        allowed = (
+            "ALTER TABLE a ADD COLUMN session_id TEXT CHECK (scope <> 'session' OR session_id IS NOT NULL);"
+            "ALTER TABLE a ADD COLUMN amount NUMERIC(10, 2) NOT NULL DEFAULT 0;"
+            "ALTER TABLE a ADD COLUMN created TIMESTAMPTZ NOT NULL DEFAULT (now());"
+        )
+        self.assertEqual(self.verdicts(allowed), [None] * 3)
+        refused = {
+            "ALTER TABLE a ADD COLUMN x TEXT NOT NULL CHECK (x <> 'DEFAULT');": (
+                "nullable or have a default"
+            ),
+            "ALTER TABLE a ADD COLUMN y TEXT UNIQUE CHECK (y <> 'q');": (
+                "PRIMARY KEY or UNIQUE"
+            ),
+        }
+        for sql, needle in refused.items():
+            with self.subTest(sql=sql):
+                (verdict,) = self.verdicts(sql)
+                self.assertIsNotNone(verdict)
+                self.assertIn(needle, verdict)
+
     def test_pg_trigger_with_raising_function_is_refused(self) -> None:
         sql = (
             "CREATE FUNCTION g() RETURNS trigger AS $body$ BEGIN RAISE EXCEPTION 'no'; END; $body$ LANGUAGE plpgsql;"
