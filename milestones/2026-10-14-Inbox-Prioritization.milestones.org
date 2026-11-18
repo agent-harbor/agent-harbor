@@ -1490,20 +1490,20 @@
       - it is updated at every ingest path from the stored row plus one event (WaitFold::apply), from one ordered stream per server (amended 2026-11-18, specs/Session-Activity-States.md § The wait state is kept per session): on a server that keeps recordings, the session's events.ahr, which mirrors store events and deliveries and holds local recordings and uploads, folded by the recording-summary maintainer in the summary's transaction; otherwise session_events, in the append's transaction. Import, status changes, creation and deletion write it too;
       - a high-water mark per stream (store_seq, recording_seq = the record's ordinal in the file) ignores a replayed event;
       - origin is live, backfill or partial (a row a live event made for a session with no row yet); version is raised by every write, and the backfill and the maintainer write back only over the version they read.
-    - [ ] The reads. The inbox, the session list and the session detail copy the row's projection (awaiting_input, state, kind, item id, question) and never fold or re-apply a status. The inbox reads no history, and does not wait for a cache-warmth hydration. InboxTracker keeps only its settings, its change signal and the budget trips. recording_summaries.fold_state no longer carries the wait.
-    - [ ] The backfill. A background task builds the rows of sessions with no row, a partial row or an older fold version from a replay, newest first, a bounded number at a time, without overwriting a live event that landed during the replay. Progress is shown as GET /api/v1/inbox's backfill {done, total} and unknown count (REST contract and specs/REST-Service/API.md#inbox), in ah health, and in the WebUI's inbox loading line.
+    - [X] The reads. The inbox, the session list and the session detail copy the row's projection (awaiting_input, state, kind, item id, question) and never fold or re-apply a status. The inbox reads no history, and does not wait for a cache-warmth hydration. On a server that reads the rows, InboxTracker keeps only its settings, its change signal and the budget trips (a multi-tenant server, or one over a store that keeps no rows, keeps today's path and its folds: specs/Session-Activity-States.md § The wait state is kept per session, amendment 10). recording_summaries.fold_state no longer carries the wait (FOLD_VERSION 3).
+    - [X] The backfill. A background task builds the rows of sessions with no row, a partial row or an older fold version from a replay, newest first, a bounded number at a time, without overwriting a live event that landed during the replay. Progress is shown as GET /api/v1/inbox's backfill {done, total} and unknown count (REST contract and specs/REST-Service/API.md#inbox), in ah health, and in the WebUI's inbox loading line.
     - [X] The spec amendments: specs/Session-Activity-States.md (the two stream marks, origin, the inbox not waiting for cache warmth, readers copying the row) and specs/REST-Service/API.md#inbox.
 
 *** Verification
     - test_name: test_list_detail_and_inbox_agree_on_every_wait_fixture
       file: crates/ah-rest-server/src/inbox_tests.rs
       description: The list, the detail and the inbox give the same awaiting_input, state, kind and item id on every fixture: a store-only park and release, a recording-only park, a row status that differs from the recording's, and a fold-version bump while the backfill refolds.
-      status: pending
+      status: passing 2026-11-18
       falsifying_mutation: Letting the list re-apply its recording-reconciled status to the row makes the status-mismatch fixture disagree with the inbox.
     - test_name: test_restart_reads_rows_with_zero_replay_for_5k_sessions
       file: crates/ah-rest-server/src/inbox_tests.rs
       description: A server restarted over 5k sessions with rows loads no session history (the history loader is counted), and GET /api/v1/inbox answers in under 100 ms.
-      status: pending
+      status: passing 2026-11-18
       falsifying_mutation: Hydrating the inbox from the history again (the old InboxTracker path) loads every waiting session's history and fails the count.
     - test_name: test_wait_state_seq_guard_ignores_replayed_and_out_of_order_events
       file: crates/ah-rest-server/src/wait_state.rs
@@ -1512,7 +1512,7 @@
     - test_name: test_wait_state_backfill_progress_and_no_lost_live_event
       file: crates/ah-rest-server/src/inbox_tests.rs
       description: The backfill's done count rises from 0 to total, partial rows are rebuilt, and a live event stored during a replay is kept.
-      status: pending
+      status: passing 2026-11-18
     - test_name: test_failed_wait_state_write_rolls_back_the_event
       file: crates/ah-local-db/src/session_wait_state.rs
       description: An append whose row write fails stores neither the event nor the row.
