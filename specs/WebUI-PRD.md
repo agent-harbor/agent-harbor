@@ -163,8 +163,9 @@ screen, the sidebar **is the existing dashboard page**
 ([Dashboard Layout](#dashboard-layout)), with its own initiative indicators (the
 task cards, the [Managers Strip](#managers-strip) and its plan progress) and its
 advanced filter controls ([Filter Bar](#filter-bar)); nothing is rebuilt for
-the mode. The dashboard may also show the undelivered inventory of
-[Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory).
+the mode. The dashboard also shows the undelivered inventory, as
+[Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
+specifies.
 The button again, or `Escape`, returns to the page the operator came from. The
 URL follows the mode (`/dashboard`), so the browser's Back works. The
 `toggle-sidebar-fullscreen` shortcut is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
@@ -189,7 +190,7 @@ first goes through the conversation-kind router, which picks a Manager
 conversation or a web chat, and its trigger words force a mode
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)).
 The page shows which way the message went and a one-click **Send to … instead**
-that re-sends it the other way. A message typed in an existing conversation goes
+that re-sends it the other way (the button is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)). A message typed in an existing conversation goes
 to that conversation; the router runs only for new conversations.
 
 ### WHOME-AREQ6: The changes sidebar is managed by the system
@@ -746,7 +747,7 @@ pairing. See [ArenaMode.md](ArenaMode.md) for the full specification.
 
 Accessed via an Options button, the Advanced Options Modal provides:
 
-- ☐ **Send to** (operator, 2026-11-18): Auto (the router), Manager conversation, Web chat or Coding task; opened from the home input's settings icon as the **Advanced Launch Task dialog** ([WHOME-AREQ4](#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
+- ☐ **Send to** (the operator, 2026-11-18, asked to choose "whether I'm sending a prompt to a manager or not, under what model"): Auto (the router), Manager conversation, Web chat, or Coding task (this last option is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)); opened from the home input's settings icon as the **Advanced Launch Task dialog** ([WHOME-AREQ4](#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
 - **Execution strategy**: Auto (default), One-off, Planning, Research, Custom
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
@@ -1193,7 +1194,7 @@ Implementation Details, Code), their order, the scope per page, the
 AREQ approval, reword and undo actions, the "Needs you" strip and the
 `GET /api/v1/tasks/{id}/review-record` route are owned by
 [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
-(`RS-AREQ1`..`RS-AREQ14`; since 2026-11-18,
+(`RS-AREQ1`..`RS-AREQ17`; since 2026-11-18,
 [The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar)), from
 `FM-AREQ10`, `FM-AREQ11` and `FM-AREQ29`. This page only places it: a
 collapsible right column, opened by the right sidebar toggle of the header

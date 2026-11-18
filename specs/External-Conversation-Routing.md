@@ -1460,8 +1460,9 @@ recorded on the new conversation and shown with it.
 
 ### CKR-AREQ2: Trigger words force a mode
 
-A trigger word at the very start of the message skips the router (☐ Proposed;
-open for the operator):
+A trigger word at the very start of the message skips the router. The operator
+said trigger words exist ("with the trigger words that can force a mode") but no
+spec named any; the words below are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator), open for the operator:
 
 | Trigger                                                                                                                  | Forces                                              | Removed from the message                 |
 | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |

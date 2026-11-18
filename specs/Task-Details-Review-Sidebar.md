@@ -78,8 +78,11 @@ links every `*** Key Source Files` entry. Parent: WebUI-PRD Review Sidebar.
 `GET /api/v1/tasks/{id}/review-record` returns the `ReviewRecord` JSON built
 from the session's changed paths and the before/after text of its spec files.
 It makes zero LLM calls. `ah session show --review` and `ah review` print the
-same record ([CLI/session.md](CLI/session.md), [CLI/review.md](CLI/review.md)).
-Parent: `FM-AREQ11`.
+same record ([CLI/session.md](CLI/session.md), [CLI/review.md](CLI/review.md)),
+and the same record feeds the inbox item page and `ah session status --review`.
+The route parses the plan at the task's current revision with the shared
+milestone parser and joins the session diff for the spec diffs and the Code
+tab. Parent: `FM-AREQ11`.
 
 ### RS-AREQ8: The derivation is pure, deterministic and read-only
 
@@ -87,6 +90,37 @@ Path classification, the AREQ diff and the grouping are functions of their
 inputs. The derivation runs no git command and writes no file. The tabs are
 views: nothing is written to the repository to render them. Parent: `FM-AREQ29`
 ("post-hoc review", not pre-approval).
+
+<!-- RS-AREQ15..RS-AREQ17 moved here unchanged in substance from WebUI-PRD.md §
+Review Sidebar on 2026-11-18, when that section became a pointer to this spec. -->
+
+### RS-AREQ15: Cards show their origin, their approval state and a Summary ⇄ Diff toggle
+
+Each AREQ and wide-blast-radius card carries an origin badge,
+`operator-distilled` or `branch-commit`. Each spec card shows its path, its
+sections, the summary, its commits and its approval state: pending is amber,
+with an **Approve** action while a feedback request for it is open. Every spec
+card has a **Summary ⇄ Diff** toggle and the post-hoc **Undo / Revert** and
+**Request Changes** of RS-AREQ4; **Request Changes** opens an inline feedback
+input anchored to the card. Parent: `FM-AREQ29`.
+
+### RS-AREQ16: Under `require-approval`, distilled updates are staged cards
+
+When a workspace sets `[manager_agent.distillation] approval =
+"require-approval"`, distilled updates appear in the same blocks as staged
+amber cards with a one-click **Approve & Apply** button beside **Discard** and
+**Request Changes**, and nothing is written to the target file until applied.
+Under the default `post-hoc-review` they land at once and the cards offer
+**Undo / Revert** instead. Parent: `FM-AREQ29`.
+
+### RS-AREQ17: The scope of a task, with a milestone selector, and a task with no plan
+
+For an `ah implement` task, the tabs cover the milestones of its plan that were
+in progress or completed during the task, and a selector narrows them to one
+milestone. A task with no plan shows only **Code**, plus **Spec Changes**
+(with its extracted AREQ and wide-blast-radius cards) built from the diff's
+changed files, without milestone summaries. RS-AREQ10 adds the scopes of a
+Manager conversation and of a branch session. Parent: `FM-AREQ10`.
 
 <a id="the-changes-sidebar"></a>
 
@@ -150,6 +184,11 @@ Implementation Details stays a tab.
   review, landing). A branch leaves the list when it lands or is abandoned. A
   filter narrowing the groups to the branches one conversation led to may be
   offered (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)); it is never the default.
+- **Another Manager conversation** (one the Manager started on an event or a
+  schedule, or split off a topic): the operator's message names only the main
+  conversation's scope. ☐ Open for the operator; ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator): the
+  branches that conversation led to, with a one-click switch to all of the
+  Manager's branches.
 - **A session working in a branch** (a campaign driver, an implementation agent,
   a reviewer): the changes of **that branch**, grouped **per milestone** (the
   default, from the milestones files the branch changes, as RS-AREQ5 groups

@@ -1657,7 +1657,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] `.ah/areqs/` records and `ah-lib/specs/areq-record.schema.toml`, validated by `ah lint` through oq.
     - [ ] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory.
     - [ ] Recomputation from scratch on start, on a timer and on push or record events, with an equality test between the two.
-    - [ ] `GET /api/v1/areqs` (filters by stage, repo, conversation; `undelivered`, `stuck`), `POST /api/v1/areqs/{id}/approve|reject`, `PATCH /api/v1/areqs/{id}` (reword), committing as the operator.
+    - [ ] `GET /api/v1/areqs` (filters by stage, repo, conversation; `undelivered`, `stuck`), `POST /api/v1/areqs/{id}/approve|reject`, `PATCH /api/v1/areqs/{id}` (reword), as REST-Service/API.md § AREQ Ledger specifies them. Approve records the approval at once and the AREQ enters the undelivered inventory; its spec edit lands later through the landing queue (repositories with `agents`) or as a pull request to `latest` (spec repositories), never by a direct commit unless the operator picks that alternative.
     - [ ] `ah agent areq propose|track|withdraw|list|show`.
     - [ ] Manager prompt instructions (`ah-lib/agents/Manager-Agent.md`, `manager/Distill-Operator-Message.md`): propose, track, withdraw, raise a stuck AREQ.
 
@@ -1699,7 +1699,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 *** Verification
     - test_name: review sidebar areq approve and reword
       file: webui/e2e-tests/tests/review-sidebar-areqs.spec.ts
-      description: A proposed AREQ appears in the AREQs tab of an unrelated session's page; reword then one click on Approve writes the spec file with `[status:approved]`, and the AREQ moves to the Undelivered block.
+      description: A proposed AREQ appears in the AREQs tab of an unrelated session's page; reword then one click on Approve records the approval at once (the card and the ledger show `approved` and the AREQ moves to the Undelivered block) and queues the spec edit, as reworded with `[status:approved]`, for the landing queue (or a pull request to `latest`); the spec file on the target branch is unchanged until that edit lands.
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
     - test_name: review_record_scopes_by_branch_milestone_commit

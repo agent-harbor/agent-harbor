@@ -1748,8 +1748,8 @@ are keys of `[manager]`:
 
 ```toml
 [manager]
-event-forking-ttl = "0s"        # 0: each event gets a fresh fork (the 2026-11-13 design)
-max-tokens-in-fork = 100000     # a fork whose context reaches this takes no further event
+event-forking-ttl = "0s"        # see Manager-Agent.md FM-AREQ25
+max-tokens-in-fork = 100000     # see Manager-Agent.md FM-AREQ25
 ```
 
 - `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**

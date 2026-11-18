@@ -228,13 +228,15 @@ ah agent conversation current
   in the Manager's words (the event, the scheduled task's finding, or the topic
   split off), shown with the conversation's origin.
 - `reply` posts the Manager's answer as a Manager turn of the conversation; the
-  turn carries the session id of the fork that wrote it (from `AH_SESSION_ID`),
+  turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
   so `history` and `ah session transcript` can find it.
 - `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
   `settle` is refused, naming them, while a proposed AREQ or an open feedback
   request belongs to the conversation).
-- `history` prints the turns, oldest first, each with the event fork that served
-  it (its session id, for `ah session transcript`); `--turns` keeps the last N.
+- `history` prints the turns, oldest first, each with the id of the session
+  that served it, for `ah session transcript`: the conversation's session, or
+  the fresh fork of a continuation, never an event fork. `--turns` keeps the
+  last N.
 - `current` prints the conversation the calling fork is serving, if any.
 - `reopen` and `current` are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); the operator asked
   for starting and settling.

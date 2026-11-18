@@ -656,8 +656,8 @@ branching model. ☐ Proposed. A repository with no `unstable` branch skips
 
 An approved AREQ is **stuck** when its stage has not changed for
 `areq-ledger.stuck-after` (default 3 days), or when a plan or spec change citing
-it has waited on an operator approval longer than that (☐ Proposed).
-Stuck is a flag, not a stage.
+it has waited on an operator approval longer than that. The stuck rule and its
+default are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator). Stuck is a flag, not a stage.
 
 ### FM-AREQ43: The Manager keeps who works on each AREQ
 
@@ -1887,16 +1887,16 @@ While teams may optionally gate distilled updates behind a pre-commit approval b
 **`"post-hoc-review"`**: updates land immediately so the fleet benefits right away,
 and the UI makes them effortless to inspect, undo, or refine after the fact:
 
-- In the Task Details **Review Sidebar** (owned by
-  [Task-Details-Review-Sidebar.md → The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar);
-  since 2026-11-18 **AREQs** is its first tab, RS-AREQ9, and the items below
-  describe where the cards sit within it) and in the Manager Chat / Workspace Feed:
-  1. **AREQ Changes at a Glance**: A pinned section at the very top of **Spec Changes**
-     renders every added, modified, or removed `<NS>-AREQ<n>` requirement card across
-     all repositories in the branch/workspace.
-  2. **Wide-Blast-Radius Behavior Changes at a Glance**: Directly below `AREQ` changes,
-     a dedicated section highlights any edits to `AGENTS.md`, Manager behavior files
-     (`.ah/manager/**`), `.ah/autonomy.md`, or workspace role definitions.
+- In the Task Details **Review Sidebar**, whose layout is owned by
+  [Task-Details-Review-Sidebar.md → The Changes Sidebar](Task-Details-Review-Sidebar.md#the-changes-sidebar),
+  and in the Manager Chat / Workspace Feed:
+  1. **AREQ changes at a glance**: every added, modified, or removed
+     `<NS>-AREQ<n>` requirement card across all repositories in the
+     branch/workspace, in the sidebar's first tab, **AREQs** (RS-AREQ9; until
+     2026-11-18 a block pinned at the top of Spec Changes).
+  2. **Wide-blast-radius behavior changes at a glance**: edits to `AGENTS.md`,
+     Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace
+     role definitions, at the top of **Spec Changes** (RS-AREQ3).
   3. **1-Click Undo & Request Changes**: Every `AREQ` and wide-blast-radius change card
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
@@ -1921,7 +1921,11 @@ across many repositories. The **AREQ ledger** is the one place that lists them
 all with where each one stands. It is what the changes sidebar's AREQs category
 shows ([Task-Details-Review-Sidebar.md → RS-AREQ9](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)),
 what `ah agent areq` prints ([CLI/manager.md → ah agent areq](CLI/manager.md#ah-agent-areq)),
-and what the Manager reads to know which AREQs are waiting on whom.
+and what the Manager reads to know which AREQs are waiting on whom. This
+section and FM-AREQ39..FM-AREQ44 own the ledger's behaviour (stages, approval,
+rewording, what is global); the REST surface is owned by
+[REST-Service/API.md → AREQ Ledger](REST-Service/API.md#areq-ledger), which
+follows them where the two differ.
 
 #### Approving, rewording and rejecting
 
@@ -1967,10 +1971,16 @@ title, its origin (the operator, an external event, a scheduled task, or a
 split from another conversation, which it names), its state (`active`,
 `settled`, `hidden`) and its turns. Like a role, a conversation belongs to the
 workspace's configured Manager and its journal, not to any session
-([Manager Roles](#manager-roles), decided 2026-11-17); a conversation held under
-a role is addressed by that role's alias, which resolves as that section says. Its turns are served by event forks
-(FM-AREQ25); the conversation, not any fork, is what the operator sees and
-returns to. The server keeps the registry (`GET /api/v1/manager/conversations`),
+([Manager Roles](#manager-roles), decided 2026-11-17). That a conversation held
+under a role is addressed by that role's alias, resolving as that section says,
+is this spec's inference from the ruling, not the operator's words. Its turns are
+served by the conversation's own session during a live back-and-forth
+(FM-AREQ27's stickiness) and, after it has gone quiet, by a fresh fork from the
+latest journal seed (FM-AREQ47); never by an event fork (FM-AREQ25). The
+conversation, not any session, is what the operator sees and returns to. This
+section owns the conversations' behaviour; the REST surface is owned by
+[REST-Service/API.md → Manager Conversations](REST-Service/API.md#manager-conversations).
+The server keeps the registry (`GET /api/v1/manager/conversations`),
 and the WebUI and TUI list the active conversations at the top of the left tree
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page)).
 
@@ -3191,12 +3201,8 @@ manager-journal-window-tokens = 30000
 manager-journal-retain-tokens = 15000
 conversation-stickiness-secs = 1800
 
-# ☐ Proposed (operator, 2026-11-18): how long an event fork lives (FM-AREQ25).
-# Keys of the [manager] section of Configuration.md; the operator's names are the flags
-# --manager-event-forking-ttl and --manager-max-tokens-in-fork.
-[manager]
-event-forking-ttl = "0s"                # 0: each event gets a fresh fork
-max-tokens-in-fork = 100000             # a fork whose context reaches this takes no further event
+# ☐ Proposed (operator, 2026-11-18): the event-fork knobs of FM-AREQ25 are keys of
+# Configuration.md's [manager] section, which owns them.
 
 # ☐ Proposed: operator message distillation (FM-AREQ28, FM-AREQ29)
 [manager_agent.distillation]
