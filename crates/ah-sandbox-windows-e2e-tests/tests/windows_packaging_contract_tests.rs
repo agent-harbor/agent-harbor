@@ -57,6 +57,7 @@ fn read(p: &Path) -> String {
 ///   - specs/Sandboxing/Local-Sandboxing-on-Windows.md §15
 ///   - specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
 ///   - ah-lib/specs/Milestones-Files.md § "Declarative Org-Document Schema & oq"
+///   - specs/Department-SaaS-Connectors.md § "The connector server"
 const REQUIRED_WIN_BINARIES: &[&str] = &[
     "cli/ah.exe",
     "cli/llm-api-proxy.exe",
@@ -65,6 +66,9 @@ const REQUIRED_WIN_BINARIES: &[&str] = &[
     // The bundled oq (ah-lib/specs/Milestones-Files.md § "Declarative
     // Org-Document Schema & oq"), which ah.exe names in AH_OQ_BIN.
     "cli/oq.exe",
+    // The built-in SaaS connector server, which the Connector Tool Gateway
+    // starts only from beside ah.exe (decision S).
+    "cli/ah-mcp-connector.exe",
 ];
 
 /// Voice runtime assets the installer must bundle so `ah`'s voice features

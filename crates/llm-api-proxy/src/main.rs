@@ -949,6 +949,10 @@ enum Commands {
         #[arg(long = "inject-codex-ca")]
         inject_codex_ca: bool,
 
+        /// Inject GOOSE_CA_CERT_PATH pointing at the per-session MITM CA.
+        #[arg(long = "inject-goose-ca")]
+        inject_goose_ca: bool,
+
         /// Inherit child stdio instead of redirecting it to artifact logs.
         #[arg(long = "inherit-child-stdio")]
         inherit_child_stdio: bool,
@@ -1714,6 +1718,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_node_extra_ca,
             inject_curl_ca,
             inject_codex_ca,
+            inject_goose_ca,
             inherit_child_stdio,
             strip_cmdtrace_skip_guard,
             populate_command_allowlist,
@@ -1791,6 +1796,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         node_extra_ca: inject_node_extra_ca,
                         curl_ca: inject_curl_ca,
                         codex_ca: inject_codex_ca,
+                        goose_ca: inject_goose_ca,
                     },
                     inherit_child_stdio,
                     strip_cmdtrace_skip_guard,
@@ -1818,6 +1824,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_node_extra_ca,
                 inject_curl_ca,
                 inject_codex_ca,
+                inject_goose_ca,
                 inherit_child_stdio,
                 strip_cmdtrace_skip_guard,
                 populate_command_allowlist,
@@ -3463,6 +3470,7 @@ async fn run_raw_tls_mitm_launch(
     inject_node_extra_ca: bool,
     inject_curl_ca: bool,
     inject_codex_ca: bool,
+    inject_goose_ca: bool,
     inherit_child_stdio: bool,
     strip_cmdtrace_skip_guard: bool,
     populate_command_allowlist: bool,
@@ -4389,6 +4397,7 @@ async fn run_raw_tls_mitm_launch(
             node_extra_ca: inject_node_extra_ca,
             curl_ca: inject_curl_ca,
             codex_ca: inject_codex_ca,
+            goose_ca: inject_goose_ca,
         },
     )?
     .apply_to(&mut child);
@@ -12901,6 +12910,28 @@ timeline:
                 "say hi",
             ])
             .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
+    }
+
+    #[test]
+    fn raw_mitm_goose_ca_injection_flag_is_supported_by_cli() {
+        use clap::CommandFactory;
+
+        Cli::command()
+            .try_get_matches_from([
+                "llm-api-proxy",
+                "raw-tls-mitm-launch",
+                "--origin",
+                "93.184.216.34:443",
+                "--route",
+                "api.openai.com=https://api.openai.com",
+                "--out-dir",
+                "/tmp/ah-raw-mitm",
+                "--inject-goose-ca",
+                "--",
+                "goose",
+                "acp",
+            ])
+            .expect("raw-tls-mitm-launch should accept --inject-goose-ca");
     }
 
     /// A provider keep-alive handler can retain a capture sender after the

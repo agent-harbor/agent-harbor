@@ -79,7 +79,7 @@ Test Runner
                     └─ codex agent → LLM API Proxy → scenario responses
 ```
 
-A launch that registers a session starts the local daemon (`ah server start`,
+A launch that registers a session starts the local daemon (`ah daemon serve`,
 no idle timeout), which outlives the launch. Every test that runs such a launch
 gives it the isolation of `private_daemon::private_daemon_env` and holds a
 `PrivateDaemonStop` (or a fixture whose `Drop` calls

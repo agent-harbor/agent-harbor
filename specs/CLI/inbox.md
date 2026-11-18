@@ -56,7 +56,10 @@ OPTIONS
 ```
 
 A filtered list keeps each item's `position` in the whole inbox. With nothing
-waiting the list is empty and stderr says so.
+waiting the list is empty and stderr says so. A read still running after 3 s
+says so on stderr (`still loading the inbox (N s)`), and again every 10 s,
+because a server that just restarted reads every session's history before it
+answers; stdout carries only the list.
 
 **Browser handoffs.** The person's inbox also holds the browser handoffs
 waiting for them ([Browser-Command.md § Handing the page to a person](../Browser-Automation/Browser-Command.md#handing-the-page-to-a-person)):

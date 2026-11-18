@@ -12,13 +12,13 @@
 
 * Introduction
 :PROPERTIES:
-:initiative_goals: Deliver CLK-AREQ1 to CLK-AREQ9 of the governing spec: (1) file paths keep working (CLK-AREQ1); (2) milestone, issue, requirement, commit and session identifiers join them (CLK-AREQ2); (3) clickable text is visibly marked in one style definition read by both viewers (CLK-AREQ3) on every surface (CLK-AREQ4); (4) recognition is a lookup in a registry populated from several sources, constant in the registry size (CLK-AREQ5); (5) marks and click targets always match the displayed content (CLK-AREQ6); (6) the TUI opens each kind with its own configurable command, the WebUI in the sidebar (CLK-AREQ7); (7) every split goes through one routine (CLK-AREQ8); (8) one filter serves every surface and every text source (CLK-AREQ9).
+:initiative_goals: Deliver CLK-AREQ1 to CLK-AREQ10 of the governing spec: (1) file paths keep working (CLK-AREQ1); (2) milestone, issue, requirement, commit and session identifiers join them (CLK-AREQ2); (3) clickable text is visibly marked in one style definition read by both viewers (CLK-AREQ3) on every surface (CLK-AREQ4); (4) recognition is a lookup in a registry populated from several sources, constant in the registry size (CLK-AREQ5); (5) marks and click targets always match the displayed content (CLK-AREQ6); (6) the TUI opens each kind with its own configurable command, the WebUI in the sidebar (CLK-AREQ7); (7) every split goes through one routine (CLK-AREQ8); (8) one filter serves every surface and every text source (CLK-AREQ9); (9) glossary terms are marked and show their definition in a tooltip after a delay (CLK-AREQ10), the glossary being an org file with an enforced schema.
 :related_specs: [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/Session-Handles.md][Session-Handles.md]], [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Testing-External-TUI-Programs.md][Testing-External-TUI-Programs.md]], [[file:../specs/Spec-Writing.md][Spec-Writing.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]]
 :prior_milestones: Session-Viewer-UI-Extensions.milestones.org (M1-M8), Session-Viewer-UI-Extensions-Followups.milestones.org (FM1-FM5)
 :END:
 
   The governing spec is =specs/Clickable-Identifiers.md=. Its authoritative requirements
-  (=CLK-AREQ1= to =CLK-AREQ9=) were stated by the developer on 2026-11-16 and approved. This
+  (=CLK-AREQ1= to =CLK-AREQ9= on 2026-11-16, =CLK-AREQ10= on 2026-11-18) were stated by the developer and approved. This
   plan never restates or changes them; a milestone that finds one unachievable stops and asks
   (a =requirements.change= decision), it does not adapt the requirement.
 
@@ -52,7 +52,7 @@
 
 | Host | OS | Workspace / Window | Milestone Queue (in order) |
 | --- | --- | --- | --- |
-| =nixos-ci-bare-004= | Linux (NixOS, ZFS) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK1=, =CLK2=, =CLK3=, =CLK4=, =CLK5=, =CLK6=, =CLK7=, =CLK8=, =CLK9=, =CLK10= |
+| =nixos-ci-bare-004= | Linux (NixOS, ZFS) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK1=, =CLK2=, =CLK3=, =CLK4=, =CLK5=, =CLK6=, =CLK7=, =CLK8=, =CLK9=, =CLK12=, =CLK13=, =CLK10= |
 | =m4= | macOS (Apple Silicon) | =~/ah/clickable-identifiers= (=clickable-identifiers@clk-mgr=) | =CLK11= (started after =CLK10= is completed) |
 
   The Linux host takes every platform-neutral milestone; =m4= is kept for the one milestone that
@@ -471,11 +471,84 @@ Serves =CLK-AREQ7=, =CLK-AREQ8=.
 - crates/ah-config-types/src/ui.rs - configuration keys
 - webui/app/src/lib/file-link-opener.ts - sidebar opener, generalized to kinds
 
+** CLK12: The glossary becomes an org file with a schema
+:PROPERTIES:
+:status: planned
+:complexity: medium
+:depends_on: CLK1
+:END:
+
+Serves =CLK-AREQ10=. The glossary today is a Markdown file (=specs/Glossary.md=, about 460
+entries) that a program cannot check. The developer decided on 2026-11-18 that it becomes an org
+document with an enforced schema, in the family of the issue and milestone files.
+
+*** Deliverables
+- [ ] =ah-lib/specs/Glossary-Files.md=: the format specification, modeled on =Issue-Files.md= and
+  =Milestones-Files.md=: one heading per term, a property drawer (optional =:aliases:=, the section),
+  the first paragraph as the definition a tooltip shows, and the rules a lint enforces (a definition
+  exists, terms and aliases are unique across the file, an alias is not another entry's term).
+- [ ] =ah lint= checks glossary files against it (extend the lint the way it already checks issue
+  and milestone files), with the lint's own unit tests and a fixture for each rule.
+- [ ] =specs/Glossary.org= holds every entry of =specs/Glossary.md= with its definition, code
+  pointers and notes unchanged in meaning; the conversion is done by a script kept under =scripts/=
+  and the result passes the lint. =specs/Glossary.md= is removed in the same change, and every
+  reference to it in specs, guides, AGENTS files, code comments and the lychee/cspell configuration
+  is updated to the org file in that change.
+- [ ] Any tool that reads the Markdown glossary (search for it) reads the org file.
+
+*** Verification
+- test_name: test_glossary_lint_accepts_conforming_and_rejects_each_malformed_entry
+  description: The lint passes the real =specs/Glossary.org= and fails each fixture (missing definition, duplicate term, alias equal to another term); a lint that accepts everything fails the fixtures.
+  status: pending
+  file: crates/ah-cli/tests/glossary_files_lint.rs
+- test_name: test_glossary_org_has_every_markdown_entry
+  description: The converted file has one entry per term of the last =Glossary.md= (the count and every term name are asserted against the pre-migration list kept as a test fixture).
+  status: pending
+  file: crates/ah-cli/tests/glossary_files_lint.rs
+
+*** Key Source Files
+- ah-lib/specs/Glossary-Files.md, specs/Glossary.org, the =ah lint= implementation, scripts/
+
+** CLK13: Glossary terms: marks and hover tooltips
+:PROPERTIES:
+:status: planned
+:complexity: large
+:depends_on: CLK12 CLK2 CLK8
+:END:
+
+Serves =CLK-AREQ10= and the glossary kind of =CLK-AREQ2=.
+
+*** Deliverables
+- [ ] The glossary registry source reads =specs/Glossary.org= and keeps current on change (the
+  [[file:../specs/Clickable-Identifiers.md][Clickable-Identifiers.md]] "Glossary terms and tooltips" section), with the glossary kind's
+  index, last place in kind precedence, longest-term-wins and whole-word matching.
+- [ ] The glossary target in the source map (term, definition, anchor) and its entry in the shared
+  style table, read by both viewers.
+- [ ] The tooltip after the configurable delay (=session-viewer.tooltip-delay-ms=, default 500) in
+  the WebUI terminal, the WebUI timeline, the terminal viewer's native-TUI view and its Agent
+  Activity view; dismissal on pointer move-off and when the term leaves the screen.
+- [ ] The glossary kind's open command and placement keys (=open.glossary.*=), default: the glossary
+  file at the entry.
+- [ ] Spec changes the work needs, in the same change, reported to the manager.
+
+*** Verification
+- test_name: test_glossary_term_matching_is_whole_word_and_never_inside_another_identifier
+  description: A term inside a path, URL or commit is not marked; the longest overlapping term wins; an alias marks its entry; a non-term of the same shape is inert.
+  status: pending
+  file: crates/ah-identifiers/tests/glossary_kind.rs
+- test_name: e2e_glossary_tooltip_after_delay_on_every_surface
+  description: One scenario prints a term; a hover shorter than the delay shows nothing, one that rests for the delay shows the definition, moving away or scrolling the term off dismisses it; asserted on all four surfaces. A tooltip that appears instantly or never fails it.
+  status: pending
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+
+*** Key Source Files
+- crates/ah-identifiers/, specs/Glossary.org, webui/shared/src/lib/terminal-links.ts, crates/ah-tui/src/click_to_open.rs
+
 ** CLK10: Cross-surface acceptance and spec status
 :PROPERTIES:
 :status: planned
 :complexity: medium
-:depends_on: CLK4 CLK9
+:depends_on: CLK4 CLK9 CLK13
 :END:
 
 Serves every requirement; this milestone adds no new behavior.
@@ -483,7 +556,7 @@ Serves every requirement; this milestone adds no new behavior.
 *** Deliverables
 - [ ] The cross-surface matrix runs every kind through every surface with the real agents the
   harness supports, with the LLM mocked, and the CLK4 screen-change scenarios run on all of them.
-- [ ] A review of the final diff against CLK-AREQ1 to CLK-AREQ9, one by one, recorded in the spec's
+- [ ] A review of the final diff against CLK-AREQ1 to CLK-AREQ10, one by one, recorded in the spec's
   status line: each requirement marked implemented, with the test that observes it.
 - [ ] Update the spec's "Key implementation files and integration tests" section to the final set,
   and remove "design not yet written" from its status.

@@ -131,12 +131,19 @@ impl SourceKind {
 /// `.agents/workspace.toml` for the root source); all three of them are `None`
 /// for a `db-only` source, and `revision` is `None` when the source had no
 /// committed workspace file to accept.
+///
+/// `materializer` is the id of the project materializer the workspace names
+/// (`specs/Workspace-Repositories.md` "Tracked branches"): the registered
+/// implementation that plans its membership. `None` is the built-in plain Git
+/// materializer, which every enrollment that did not name one used. The server
+/// looks the id up in its own registry; it never names an executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedSource {
     pub kind: SourceKind,
     pub repository: Option<String>,
     pub path: Option<String>,
     pub revision: Option<String>,
+    pub materializer: Option<String>,
 }
 
 /// A workspace's enrollment as recorded.
@@ -252,8 +259,8 @@ pub struct WorkspaceCatalog;
 
 const SELECT_COLUMNS: &str = "id, uid, CAST(org_id AS TEXT) AS org_id, team_id, name, \
      CAST(created_at AS TEXT) AS created_at, enrollment_state, source_kind, \
-     source_repository, source_path, source_revision, enrolled_by, enrolled_at, \
-     unenrolled_by, unenrolled_at";
+     source_repository, source_path, source_revision, source_materializer, enrolled_by, \
+     enrolled_at, unenrolled_by, unenrolled_at";
 
 impl WorkspaceCatalog {
     /// `workspaces.org_id` is UUID in the hosted PostgreSQL schema and TEXT in
@@ -275,6 +282,7 @@ impl WorkspaceCatalog {
                 repository: row.try_get("source_repository")?,
                 path: row.try_get("source_path")?,
                 revision: row.try_get("source_revision")?,
+                materializer: row.try_get("source_materializer")?,
             }),
             None => None,
         };
@@ -540,7 +548,7 @@ impl WorkspaceCatalog {
             conn,
             "UPDATE workspaces SET enrollment_state = ?, source_kind = ?, \
                  source_repository = ?, source_path = ?, source_revision = ?, \
-                 enrolled_by = ?, enrolled_at = ?, unenrolled_by = NULL, unenrolled_at = NULL \
+                 source_materializer = ?, enrolled_by = ?, enrolled_at = ?, unenrolled_by = NULL, unenrolled_at = NULL \
              WHERE CAST(org_id AS TEXT) = ? AND uid = ?",
         );
         sqlx::query(&sql)
@@ -549,6 +557,7 @@ impl WorkspaceCatalog {
             .bind(source.repository.as_deref())
             .bind(source.path.as_deref())
             .bind(source.revision.as_deref())
+            .bind(source.materializer.as_deref())
             .bind(enrollment.principal)
             .bind(&now)
             .bind(org_id)
@@ -656,6 +665,7 @@ mod tests {
             repository: Some(".".to_string()),
             path: Some(".agents/workspace.toml".to_string()),
             revision: Some(revision.to_string()),
+            materializer: None,
         }
     }
 
@@ -716,6 +726,39 @@ mod tests {
         assert_eq!(listed, ["ws_A"]);
     }
 
+    /// The materializer an enrollment names is recorded with the accepted
+    /// source, read back, kept by the sweep's listing, and replaced (or
+    /// cleared back to the built-in default) by the next enrollment.
+    #[tokio::test]
+    async fn an_enrollment_records_the_materializer_it_names() {
+        let db = Database::open_in_memory().await.expect("db");
+        let mut tx = db.begin_tenant_tx(ORG).await.expect("tx");
+        let conn = tx.as_mut();
+        WorkspaceCatalog::create(conn, ORG, None, "ws_M", "m").await.expect("create");
+        let named = AcceptedSource {
+            materializer: Some("reprobuild".to_string()),
+            ..root_source(&"a".repeat(40))
+        };
+        WorkspaceCatalog::enroll(conn, ORG, None, "ws_M", enrollment("m", &named))
+            .await
+            .expect("enroll");
+        let read =
+            |w: CatalogWorkspace| w.enrollment.active_source().and_then(|s| s.materializer.clone());
+        let recorded = WorkspaceCatalog::get(conn, ORG, "ws_M").await.expect("get").expect("row");
+        assert_eq!(read(recorded), Some("reprobuild".to_string()));
+
+        let unnamed = root_source(&"b".repeat(40));
+        WorkspaceCatalog::enroll(conn, ORG, None, "ws_M", enrollment("m", &unnamed))
+            .await
+            .expect("enroll again");
+        let recorded = WorkspaceCatalog::get(conn, ORG, "ws_M").await.expect("get").expect("row");
+        assert_eq!(
+            read(recorded),
+            None,
+            "a later enrollment replaces the named materializer"
+        );
+    }
+
     /// The workspace feed sweep's listing crosses organizations and holds
     /// exactly the enrollments in force that accepted a revision: not a
     /// workspace that was never enrolled, an unenrolled one, or one whose
@@ -729,6 +772,7 @@ mod tests {
             repository: None,
             path: None,
             revision: None,
+            materializer: None,
         };
         for (org, uid, source) in [
             (ORG, "ws_ENROLLED", Some(root_source("aaaa"))),

@@ -1,0 +1,16 @@
+{
+  "id": "span-panels",
+  "version": "0.1.0",
+  "experimental": true,
+  "surfaces": ["web"],
+  "contributes": {
+    "panels": [
+      { "id": "manifest-row", "title": "Row in the manifest", "span": "row" },
+      { "id": "registered-row", "title": "Row at registration" },
+      { "id": "unknown-string", "title": "Unknown string", "span": "column" },
+      { "id": "unknown-number", "title": "Unknown number", "span": 2 },
+      { "id": "none", "title": "No span" }
+    ]
+  },
+  "capabilities": {}
+}

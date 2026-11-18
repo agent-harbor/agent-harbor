@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:next_steps: FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini audited 2026-11-16 at the operator's instruction, M13–M17 fixed, its one remaining failure a corrupt fragment in AntiGravity's own file; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
 :last_updated: 2026-11-07
 :current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
@@ -2256,10 +2256,9 @@ as milestones of their own.
   Support=). Before on 2026-10-21, after on 2026-10-23 (Implementation
   Details).
 - [x] Audit read-only over SSH on m1 and m3: before on 2026-10-21, after on
-  2026-10-23 (Implementation Details). The plan also named m1-mini; it is
-  excluded by the operator's decision of 2026-10-23 (its port 22 is closed,
-  and its audit is the operator's call), so it is not part of this tick or
-  of FSA2m.
+  2026-10-23 (Implementation Details). m1-mini, which the plan also
+  named, was first left out (its port 22 was closed) and then audited on
+  the operator's instruction of 2026-11-16 ("m1-mini, first audit").
 - [x] Fixtures and fixes for each new failure class, as in FSA2: classes
   M1–M12 and the residual class of the final m4 audit, each with a
   synthetic fixture and a test that failed before its fix.
@@ -2273,7 +2272,12 @@ as milestones of their own.
   =50c07e7cd=) have zero parse failures, record
   parse failures, panics, conversion failures, timeouts, AHR count
   mismatches, provenance and index-text failures, and no =unknown=,
-  =no-event= or orphan record. m1-mini is excluded (above).
+  =no-event= or orphan record.
+- [x] m1-mini (2026-11-16/17): 230 failures before; classes M13–M17 fixed.
+  After: no =unknown=, =no-event= or orphan record, no conversion failure
+  or timeout from a release build; one record parse failure remains, a
+  stray fragment that is corrupt in AntiGravity's own file (see "m1-mini,
+  first audit").
 
 *** Verification
 - test_name: just test-rust-package-focused ah-agents
@@ -2305,8 +2309,8 @@ SSH from m4 came back on 2026-10-23 (as =m1.local= and =m3.local=), and
 m1 and m3 were re-audited. m3 was clean. m1 showed one new class, M12 (a
 Codex rollout with multi-megabyte records whose line framing was
 quadratic), fixed in =06669fa41=; the m1 Codex audit from that build is
-clean. m1-mini is left out by the operator's decision (see "SSH, m1-mini
-and rerunning the audits").
+clean. m1-mini was audited later, on 2026-11-16 ("m1-mini, first
+audit").
 
 The FSA2m commits on =origin/agents=, in order: =76a976e87= (claim),
 =cbeb0daf5=, =3d894c80e= (M1), =1719d17a9= (M2, M3), =dbb81516f= (M10),
@@ -2334,10 +2338,9 @@ two pre-existing ah-agents failures").
 - *After (2026-10-23).* The dev-shell =ah= at =de9d1f84a= (ah 0.6.16), on
   m4, =nice -n 19 taskpolicy -b ah session-file audit --json --jobs 2=,
   all agents (1 h 44 min, exit 0, empty stderr).
-- *After on m1 and m3 (2026-10-23).* =nix build .#ah= fails at the
-  =agents= head
-  (=issues/2026-10-23-nix-build-of-ah-fails-on-the-patched-openssl-src-git-dependency.org=,
-  =d92f7435f=), so no closure was shipped: a cargo-built =ah= was copied
+- *After on m1 and m3 (2026-10-23).* =nix build .#ah= failed at the
+  =agents= head (the issue recorded in =d92f7435f=, fixed since by
+  =c56b25da9=), so no closure was shipped: a cargo-built =ah= was copied
   with =scp= into a =mktemp -d /tmp/fsa2m-audit.XXXXXX= directory on each
   host. Its only non-system libraries are the Nix store paths of
   onnxruntime 1.24.4 and libiconv 109.100.2, both already present on m1
@@ -2944,11 +2947,15 @@ a crashed writer, rollback journal; every byte of the directory compared)
 and one per store kind through
 =test_support::assert_reads_leave_store_untouched=.
 
-**** Side files left under =~/.cursor= on m4 (for the operator)
+**** Side files left under =~/.cursor= on m4 (removed 2026-11-16)
 
-The operator asked to see this list. Whether to clean the files up is the
-operator's decision; it is not an FSA2m task, and nothing below is waiting
-on it.
+The operator asked to see this list, and on 2026-11-16 had the 12 created
+pairs below deleted, exactly those files and nothing else. Before the
+deletion each =-wal= was checked to be still 0 bytes and each =-shm= 32
+KiB, and no process held a =store.db= under =~/.cursor/chats= open; each
+of the 12 directories now holds only its =store.db=. The 8 rewritten
+=-shm= files (the second list) were left in place: they are Cursor's own
+WAL indexes.
 
 During the M6 survey on 2026-10-22, before the Cursor reader existed in its
 final form, the implementation agent opened m4's Cursor CLI stores
@@ -3026,15 +3033,119 @@ unchanged. The Verification run at =996aed25d= passes (1,763 of 1,763).
   checks the preload value wherever the variable actually reaches the
   protected shell.
 
-Outside FSA2m's scope, and open: the browser cookie readers open browser
-profiles with the plain read-only open and can create or write
-=-wal=/=-shm= there. Recorded as
-=issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=
-(=eb766d4c2=); the operator decides separately whether to fix it. So is
-=nix build .#ah=, which fails at the =agents= head on the patched
-=openssl-src= git dependency (since =c34e6994c=):
-=issues/2026-10-23-nix-build-of-ah-fails-on-the-patched-openssl-src-git-dependency.org=
-(=d92f7435f=). FSA2m worked around it for the m1 and m3 audits (above).
+Two issues FSA2m recorded are closed. The browser cookie readers opened
+browser profiles with the plain read-only open and could create or write
+=-wal=/=-shm= there (recorded in =eb766d4c2=); on the operator's
+instruction of 2026-11-16 =0795c0251= opens every cookie store with
+=ForeignOpenMode::NoSideFiles=, with tests that fail before the fix. =nix
+build .#ah= failed at the =agents= head on the patched =openssl-src= git
+dependency (since =c34e6994c=, recorded in =d92f7435f=); =c56b25da9=
+fixed it (the fork made public, its stray =[workspace]= dropped, its hash
+added), verified on x86_64-linux. On m4 (aarch64-darwin) a build of
+=.#ah= vendored the patched =openssl-src= and built every dependency
+derivation without error; it was stopped at the operator's request during
+the final =agent-harbor-cli= compile, to free m4. Both issue files are
+deleted.
+
+**** m1-mini, first audit (2026-11-16)
+
+The operator had m1-mini audited for the first time (read-only, debug
+build of =ah 0.6.17-dev= at =origin/agents= ~=0795c0251=;
+=fsa2m-m1-mini.json=). It had 230 failures and 216 =unknown= records in
+five classes new to the fleet, M13–M17. Each was surveyed in place (key
+paths, value kinds, lengths; enum-like values such as =synthetic_reason=
+and leading tag names; no content), reduced to a synthetic fixture, and
+fixed. The audit also gained a structural class for the refusal that was
+=other=.
+
+- *M13, the conversion refusal was =other=.* The conversion's R2 refusal
+  ("parsed no conversation events …") was a plain error, so the audit
+  classed all 228 conversion failures =other=. It is now the typed
+  =session_import::NoConversationEvents=, classed
+  =convert:no-conversation-events:unrecognized-records= or
+  =…:all-known-records= (=session_audit::error_class=). Tests:
+  =session_audit::tests::error_classes_never_carry_messages=, and the
+  integration test below (its unknown-only Grok file).
+- *M14, Grok 1.0.77 transcripts without a prompt* (125 sessions, all
+  =conversion-failure other=). 1.0.77 writes =chat_history.jsonl= with its
+  =system= record when a session starts; 125 transcripts held only it.
+  Grok's line vocabulary was not pinned, so the conversion refused instead
+  of calling the session empty. Fix: =convert_lines= pins Grok's
+  vocabulary (every record understood and none converted is
+  =EmptySession=). Found with it: 1.0.77 writes context for the model as
+  =user= records (=synthetic_reason= =system_reminder= 140,
+  =compaction_meta= 4, =task_completed= 2, =project_instructions= 1, and
+  =<user_info>= environment blocks without one); they converted as
+  prompts, so 121 more sessions (system + reminder) held a fake prompt.
+  =grok::user_record_kind= makes them =injected-context= /
+  =instructions=; a =compaction_meta= summary still converts; an unknown
+  =synthetic_reason= is =Unknown=. Test:
+  =grok::tests::fsa2m_synthetic_user_records_are_not_prompts=.
+- *M15, Muse sessions that only ran =/usage=* (103 sessions, 1.4.14 95 and
+  1.4.8 8, =conversion-failure other=). =command.invoked= (a TUI slash
+  command by name; all 103 were =/usage=) was =Unknown=, so the session was
+  not header-only. Now =ui-notice= (like Claude Code's
+  =system/local_command=); =session.resource_pressure.observed= (5) is
+  =telemetry=; a =reasoning_committed= run event (3) is
+  =unreadable-reasoning= without =text= (every one on m1-mini) and a
+  thinking message with it. Test:
+  =muse::tests::fsa2m_command_pressure_and_reasoning_records_are_decided=.
+- *M16, Claude Code session-state records* (=unknown=, 1.0.0 as recorded
+  and 2.1.272–2.1.312): =custom-title= and =tools-used=
+  =session-metadata= (both added to =CLAUDE_RECORD_TYPES=),
+  =attachment/session_cron_carry= =runtime-state=,
+  =attachment/bash_output_audience_note= =injected-context=. Fixture
+  =crates/ah-agents/tests/fixtures/claude-code/fsa2m-m1-mini-session-state-records.jsonl=;
+  test =claude_code::tests::fsa2m_m1_mini_session_state_records_name_their_reason=.
+- *M17, AntiGravity =BROWSER_SUBAGENT=* (2 =unknown=): the result of the
+  planner's =browser_subagent= call; added to =TOOL_RESULT_TYPES=. Test:
+  =agy::tests::fsa2m_a_browser_subagent_step_answers_its_call=.
+
+All five were checked to fail with their fix reverted (ah-agents: 4 of 4
+new tests fail). Through the real audit:
+=tests/session_file_audit.rs=
+=fsa2m_m1_mini_sessions_without_a_turn_are_empty_and_records_are_decided=.
+Docs: the Grok, Muse, Claude and AntiGravity format documents.
+
+Not fixed, by design:
+- *AntiGravity =malformed-json=, 1 record.* A =transcript_full.jsonl=
+  line 267 lines before the end of a file last written four months ago is
+  a 27-byte fragment: the tail of a nested JSON object, preceded by a
+  valid record and followed by the next =step_index= with no gap. The file
+  is complete (newline-terminated) and not being written; the fragment is
+  stray bytes agy wrote, genuinely corrupt, and correctly counted as one
+  record parse failure (the session's other records convert). The same
+  conversation's lossy =transcript.jsonl= copies hold three more torn
+  records (a record's head lost, the tail of its =content= left, one
+  =step_index= missing); they are lower-ranked copies, not audited.
+- *Codex 0.160.0 timeout, 1 session* (debug build, 600 s): environmental,
+  not a converter class. The rollout is 786 MB, 107,775 lines, its
+  largest record 24 MB (118 records over 1 MB: 102
+  =custom_tool_call_output=, 16 =item_completed= CommandExecution), so it
+  is M12's shape at 1.7× M12's size, and M12's file read in 49 s from a
+  release build. Rerun with =--agents codex --file-timeout-secs 7200=
+  (same debug build, =nice -n 19 taskpolicy -b=,
+  =fsa2m-m1-mini-after-codex-7200s.json=): 0 failures, 92 sessions, the
+  whole Codex audit in 2,411 s. A =sample= of the worker on that file
+  (function names only) showed no dominant frame: =serde_json=
+  (de)serialization, debug-build =precondition_check= frames and slice
+  iteration spread thin, and the newline search (=Iterator::position=,
+  M12's hot frame) a small share. The worker had about a third of a core
+  under =taskpolicy -b= (7 CPU-minutes in 22 wall-minutes). As in M12's
+  note, only a release build's timeout counts, and the release build
+  passes: m1-mini's installed =ah 0.6.17= (Nix, channel =release=) ran
+  =--agents codex= with the default 600 s limit on 2026-11-17 (same
+  =nice=/=taskpolicy=, scratch =TMPDIR=; =fsa2m-m1-mini-after-codex-release.json=):
+  92 sessions, 1.03 GB, 0 failures, 0 timeouts, 213 s for the whole
+  Codex audit, exit 0, empty stderr.
+
+Re-audit (=fsa2m-m1-mini-after.json=, debug build of this change,
+=--agents grok,muse,anti-gravity,claude-code,codex=, default limits,
+70 min): *2 failures* (230 before): the AntiGravity fragment above and the
+Codex timeout, which the release build clears (above); 0 =unknown=, 0 =no-event=, 0 orphans, 0 conversion
+failures. grok 254 sessions, 246 empty, 0 failures; muse 1.4.14 95/95
+empty, 1.4.8 8 of 9 empty, 0 failures. No key or value of either after
+report holds a =/=, =\=, =~= or quote.
 
 **** SSH, m1-mini and rerunning the audits
 
@@ -3042,15 +3153,13 @@ profiles with the plain read-only open and can create or write
   forwarded agent socket of 2026-10-23); the after audits above ran through
   them. The plain =m1= alias routes over NetBird and times out; that SSH
   configuration is being fixed outside FSA2m.
-- *m1-mini is excluded by the operator's decision* (fsa-mgr, 2026-10-23:
-  "Leave m1-mini out: its port 22 is closed, and its audit is the
-  operator's decision."). It has never been audited. Whether and when to
-  audit it is the operator's call, not an FSA2m task; a class such an
-  audit finds would be new work.
+- *m1-mini* was left out on 2026-10-23 (port 22 closed) and audited on
+  2026-11-16 at the operator's instruction, once its port 22 answered
+  ("m1-mini, first audit"). It is reached as =m1-mini= (=m1-mini.local=).
 
-To rerun the macOS audits from m4 while =nix build .#ah= is broken
-(=issues/2026-10-23-nix-build-of-ah-fails-on-the-patched-openssl-src-git-dependency.org=),
-copy a cargo-built binary, as the after audits did:
+To rerun the macOS audits from m4, copy a cargo-built binary, as the after
+audits did, or use the host's installed release =ah= when it is recent
+enough (m1-mini's Codex check did):
 
 #+begin_src sh
 # On m4: build ah (all the hosts are arm64 macOS).
@@ -3074,7 +3183,7 @@ done
 #+end_src
 
 Use a release build: a debug build times out on large files (see M12).
-Once =nix build .#ah= works again, the before audit's method also works:
+Since =c56b25da9=, the before audit's method also works again:
 =nix copy --no-check-sigs --to ssh-ng://<host>= of the closure, then the
 same audit command. Check each report as Round F did (no =/=, =\=, =~= or
 quote in any key or value) before using it.
@@ -6868,6 +6977,24 @@ phase's questions:
   deployments and points to it. That spec does not yet specify a lift (read
   at the platform checkout's =8ec8983a=): widening CPO.M8 to every tenant
   is an amendment made in the platform repo.
+- *Exports to OSS wait for per-tenant databases too* (operator decision,
+  2026-11-17, relayed by the fleet manager): no export path is built from
+  today's shared tables, so a commercial tenant's data moves to OSS only
+  from its own database (Tenant-Data-Moves.md).
+- *The lift amendment* is drafted in the platform repo's
+  =specs/Platform-On-Prem-Migration.md= (operator instruction, 2026-11-17),
+  as a draft awaiting approval.
+
+*Manager decisions (2026-11-17, fsa-mgr; reversible)*:
+- *Membership re-check: yes.* The member transaction
+  (=Database::begin_tenant_member_tx=) re-checks the member's active
+  membership of the organization inside the transaction, as the vault's
+  transaction (=begin_vault_tx=) does, instead of relying on the tenant
+  middleware alone.
+- *Single-user owner on PostgreSQL:* a single-user server on PostgreSQL
+  writes its configured single user as =owner_user_id=, and a migration
+  step moves existing empty-owner rows to that user. The owner rule stays
+  strict (=owner_user_id <> ''=).
 
 *** Deliverables
 - [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
@@ -6893,8 +7020,11 @@ phase's questions:
   with =org_id= and =owner_user_id=, their hosted posture, the store's
   tenant and member scoping, and =open_store_for_tenant= on a single-user
   server; the content routes still =501= on a multi-tenant server.
-  Implemented 2026-11-17, not yet reviewed (Implementation Details, "Code
-  phase").
+  Implemented and reviewed 2026-11-17, landed on =agents= in
+  =26bf19f5a6c6= (Implementation Details, "Code phase").
+- [ ] The manager decisions of 2026-11-17: the member transaction re-checks
+  membership, and a single-user server on PostgreSQL writes its configured
+  user as the owner, with existing empty-owner rows migrated to it.
 - [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
   full-text search, replacing =chat_sessions= and =chat_blind_index= there;
   =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant

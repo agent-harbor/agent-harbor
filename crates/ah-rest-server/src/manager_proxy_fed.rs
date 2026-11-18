@@ -61,12 +61,14 @@ pub const FEED_LEDGER_KIND: &str = "manager_feed_turn";
 #[async_trait]
 pub trait ManagerLauncher: ManagerSessionHost {
     /// Launch `prompt` as a Manager session labelled `role`, with
-    /// `settings` on its agent entry; returns its session id.
+    /// `settings` on its agent entry, as a sub-agent session of `parent`
+    /// when one is given; returns its session id.
     async fn launch(
         &self,
         prompt: String,
         role: &str,
         settings: serde_json::Map<String, serde_json::Value>,
+        parent: Option<&str>,
     ) -> anyhow::Result<String>;
 }
 
@@ -135,6 +137,12 @@ struct Baseline {
     /// The prompts it was fed, in order: the seed's start, then each
     /// journal item.
     fed: Vec<String>,
+    /// The Manager session: the session of S's start (`--session-id S`),
+    /// once it was launched. Every later feed and every fork of S is a
+    /// sub-agent session of it (`specs/Manager-Agent.md` § Mechanism
+    /// selection follows the session UI style), so the session list shows
+    /// the Manager with its feeds and evaluations under it.
+    manager_session: Option<String>,
 }
 
 /// The proxy-fed baseline mechanism for Claude Code launched directly. It
@@ -225,12 +233,13 @@ impl ProxyFedBaselineHost {
             conversation,
             state_dir,
             fed: Vec::new(),
+            manager_session: None,
         })
     }
 
     /// Feed `prompt` to `baseline` as a start (its first) or a resume, wait
     /// for its turn, end its session, and check that the proxy answered it.
-    async fn feed(&self, baseline: &Baseline, prompt: &str) -> anyhow::Result<()> {
+    async fn feed(&self, baseline: &mut Baseline, prompt: &str) -> anyhow::Result<()> {
         let kind = if baseline.fed.is_empty() {
             ManagerFeedLaunchKind::Start
         } else {
@@ -240,8 +249,18 @@ impl ProxyFedBaselineHost {
         let launched_ms = wall_clock_ms();
         let session = self
             .launcher
-            .launch(prompt.to_string(), FEED_ROLE, self.settings(baseline, kind))
+            .launch(
+                prompt.to_string(),
+                FEED_ROLE,
+                self.settings(baseline, kind),
+                baseline.manager_session.as_deref(),
+            )
             .await?;
+        // The start's session is the Manager session, even when its turn
+        // then fails: it was launched, and is listed.
+        if baseline.manager_session.is_none() {
+            baseline.manager_session = Some(session.clone());
+        }
         let turn =
             tokio::time::timeout(self.feed_timeout, turn_of(self.launcher.as_ref(), &session))
                 .await;
@@ -320,6 +339,7 @@ impl ManagerSessionHost for ProxyFedBaselineHost {
                 spawn.event_part.clone(),
                 EVALUATION_ROLE,
                 self.settings(baseline, ManagerFeedLaunchKind::Fork),
+                baseline.manager_session.as_deref(),
             )
             .await;
         if fork.is_err() {

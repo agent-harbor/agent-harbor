@@ -51,16 +51,18 @@
 import { test, expect } from '@playwright/test';
 import type { Page } from 'playwright';
 import { execFileSync } from 'child_process';
+import { monitorEventLoopDelay } from 'perf_hooks';
 import {
   AUTOMATION_CONTROLLED_DISABLED_ARG,
   OFFSCREEN_WINDOW_ARGS,
 } from '../../../real-chromium.js';
 import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import {
   type AudioDeviceReport,
   browserRootOf,
+  MONITOR_COMMANDS,
   noRealAudioDevice,
   parseAudioAssertions,
 } from '../audio-device-monitor.js';
@@ -111,8 +113,8 @@ let replyWav: string;
 /** say -o (never plays anything), then a 16 kHz PCM16 WAV, as the latency bench makes them. */
 function sayWav(path: string, text: string): void {
   const aiff = `${path}.aiff`;
-  execFileSync('say', ['-v', 'Samantha', '-o', aiff, text]);
-  execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', aiff, path]);
+  execFileSync('/usr/bin/say', ['-v', 'Samantha', '-o', aiff, text]);
+  execFileSync('/usr/bin/afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', aiff, path]);
   rmSync(aiff);
 }
 
@@ -171,6 +173,17 @@ test.describe('browser voice backend', () => {
       out: [],
       in: [],
     });
+  });
+
+  test('the audio monitor runs its tools by absolute path, not through PATH', () => {
+    // A bare name makes libuv try posix_spawn once per PATH entry on the
+    // event loop's thread: 1-3 s per sample in the dev shell (222 entries)
+    // on a loaded m4, which stalled the worker that drives the browser and
+    // serves the test page (MONITOR_COMMANDS in audio-device-monitor.ts).
+    for (const path of Object.values(MONITOR_COMMANDS)) {
+      expect(isAbsolute(path)).toBe(true);
+      expect(existsSync(path)).toBe(true);
+    }
   });
 
   test('flags a real microphone or the browser running audio IO as not isolated', () => {
@@ -476,6 +489,8 @@ test.describe('browser voice backend', () => {
     const executablePath = resolveVoiceBrowserExecutable({}, browserWindow);
     const server = await startVoiceTestPage(replyWav, opts.server);
     let page: PageRecord = { events: [], errors: [] };
+    const loop = monitorEventLoopDelay({ resolution: 10 });
+    loop.enable();
     try {
       const report = await runVoiceTurn({
         controls: LOCAL_TEST_PAGE_CONTROLS,
@@ -501,6 +516,11 @@ test.describe('browser voice backend', () => {
       });
       return { report, page };
     } finally {
+      loop.disable();
+      test.info().annotations.push({
+        type: 'worker event loop delay',
+        description: `max ${(loop.max / 1e6).toFixed(0)} ms, p99 ${(loop.percentile(99) / 1e6).toFixed(0)} ms`,
+      });
       await server.close();
     }
   }
@@ -515,10 +535,10 @@ test.describe('browser voice backend', () => {
    * --enable-automation) the command line is read from
    * the process table, for the worker's own children only (pgrep -P, then
    * ps -p for those pids), since Playwright spawns the browser as a direct
-   * child of the test worker. That read costs 0.3-2 s on a loaded m4 (a
-   * read of the whole table cost 2-3 s and pushed the reply tests past their
-   * budgets), so only the end-user tests pay it. Throws unless exactly one
-   * child runs `executable`.
+   * child of the test worker. Both by absolute path, as the audio monitor
+   * runs its tools (`MONITOR_COMMANDS`): a bare name makes libuv try PATH
+   * entry by entry on the worker's event loop, 1-3 s per spawn in the dev
+   * shell on a loaded m4. Throws unless exactly one child runs `executable`.
    */
   async function browserCommandLine(
     p: Page,
@@ -535,12 +555,16 @@ test.describe('browser voice backend', () => {
         await cdp.detach().catch(() => undefined);
       }
     }
-    const children = execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' })
+    const children = execFileSync('/usr/bin/pgrep', ['-P', String(process.pid)], {
+      encoding: 'utf8',
+    })
       .split(/\s+/)
       .filter(Boolean);
-    const table = execFileSync('ps', ['-ww', '-o', 'pid=,command=', '-p', children.join(',')], {
-      encoding: 'utf8',
-    });
+    const table = execFileSync(
+      MONITOR_COMMANDS.ps,
+      ['-ww', '-o', 'pid=,command=', '-p', children.join(',')],
+      { encoding: 'utf8' },
+    );
     const mine = table
       .split('\n')
       .map(line => /^\s*(\d+)\s+(.*)$/.exec(line))
@@ -747,6 +771,8 @@ test.describe('browser voice backend', () => {
   test('feeds the WAV and captures a media element reply with sane stages', async () => {
     test.setTimeout(60_000);
     const { report, page } = await turn('element');
+    // The page asked a loaded element to play (the test page's `element` mode).
+    expect(at(page, 'reply_element_ready')).toBeDefined();
     expectGoodTurn(report, page, 0);
     expect(report.reply.sources.map(src => src.kind)).toEqual(['media-element']);
   });
