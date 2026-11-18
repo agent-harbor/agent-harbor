@@ -2193,6 +2193,16 @@
       account, so with no =rolling_5h= row it is =NoReading= at 2 (spec § Availability). SEL-T-135
       gains that case at both entry points; MUT-118 (the weekly row handed to a =present=
       account) turns it red.
+    - 2026-11-17, the operator's decision ("Make tau 0.5 days until a better solution lands"):
+      the shipped default =τ= of the overdue boost is half a day; =N= stays 2 days and =B= 2500.
+      =PolicyWeights::default= is its one source, and both sites, the config layer and the =X14=
+      grid read it (the grid's shipped label and its per-account and per-window rows follow the
+      default). The =X14= row of the fleet configuration (admission, cap 25, interactive
+      openings, the proxy's reading cadence), N 2 d, τ 0.5 d: (a) 0.195, (b) 2 windows, FM-23
+      1.595, (c) 0.003 (1/393), (d) 3.604. It meets (b), (c) and (d) and misses (a) (at least
+      0.9). The rows at N 1 d and N 3 d with τ 0.5 d are about the same, so =N= stays 2 days.
+      Revisited when a better solution lands. MUT-119 (the default back at 1 day) turns the
+      default-settings tests and SEL-T-516 red. No threshold changed.
 
 ** EWS9: Weekly-window admission for accounts with no 5-hour limit (MAS-AREQ9)
    :PROPERTIES:
