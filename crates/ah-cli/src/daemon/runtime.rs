@@ -540,7 +540,8 @@ pub(crate) fn resolve_daemon_remote_server(
     match explicit_remote_server {
         Some(value) => {
             if let Some(cfg) = cfg {
-                let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+                let ctx =
+                    crate::server_access::ServerAccessContext::from_config_result(cfg).read_only();
                 if let Ok(access) = crate::server_access::resolve_server_access(&value, &ctx) {
                     return (Some(access.url.clone()), Some(access));
                 }
@@ -551,10 +552,11 @@ pub(crate) fn resolve_daemon_remote_server(
             let Some(cfg) = cfg else {
                 return (None, None);
             };
-            let Ok(url) = crate::login::resolve_server(None, cfg) else {
+            let Ok(url) = crate::login::resolve_server_read_only(None, cfg) else {
                 return (None, None);
             };
-            let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+            let ctx =
+                crate::server_access::ServerAccessContext::from_config_result(cfg).read_only();
             match crate::server_access::resolve_server_access(&url, &ctx) {
                 Ok(access) if access.renewal.is_some() => (Some(access.url.clone()), Some(access)),
                 _ => (None, None),

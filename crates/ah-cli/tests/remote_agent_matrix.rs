@@ -588,27 +588,14 @@ fn require_shim() -> PathBuf {
     )
 }
 
-/// Locate the AgentHarborFS e2e helper binary built by `just build-rust-test-binaries`.
+/// The AgentHarborFS e2e helper binary (`agentharborfs-e2e-tests`), current
+/// with its sources. It belongs to another package, which `cargo nextest run
+/// -p ah-cli` never builds or rebuilds, so it is taken only from the
+/// `build-workspace-bin-agentharborfs-e2e-test-helper` nextest setup script
+/// (`.config/nextest.toml`), never from whatever an earlier build left in the
+/// target directory.
 fn require_agentharborfs_helper() -> PathBuf {
-    #[cfg(windows)]
-    const BIN: &str = "agentharborfs-e2e-test-helper.exe";
-    #[cfg(not(windows))]
-    const BIN: &str = "agentharborfs-e2e-test-helper";
-
-    let target_dir = cargo_target_dir();
-    for profile in ["debug", "release"] {
-        let direct = target_dir.join(profile).join(BIN);
-        if direct.exists() {
-            return direct;
-        }
-        let deps = target_dir.join(profile).join("deps").join(BIN);
-        if deps.exists() {
-            return deps;
-        }
-    }
-    panic!(
-        "agentharborfs-e2e-test-helper not found; build it with `just build-rust-test-binaries`"
-    );
+    ah_test_paths::require_workspace_binary("agentharborfs-e2e-test-helper")
 }
 
 #[test]

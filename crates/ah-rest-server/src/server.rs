@@ -3367,6 +3367,9 @@ impl Server {
             // application state (the real store and UI auth), so they stay
             // `Router<AppState>` and take it below (AL5).
             router = router.merge(crate::mock_account_limits::mock_account_limits_router());
+            // The spend ledger seeding route (Spend-Circuit-Breakers M5)
+            // writes the mock's real ledger, so it takes the state too.
+            router = router.merge(crate::mock_spend_ledger::mock_spend_ledger_router());
             router = router.layer(axum::middleware::from_fn_with_state(
                 mock_state.clone(),
                 crate::mock_control::mock_expectation_middleware,
