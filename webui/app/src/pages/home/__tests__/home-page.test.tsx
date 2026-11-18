@@ -27,6 +27,7 @@ function setup(
     mocked?: string[];
     api?: Partial<HomeApi>;
     changesSidebar?: HomeServices['changesSidebar'];
+    notice?: string;
   } = {},
 ) {
   const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
@@ -39,6 +40,7 @@ function setup(
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
     ...(opts.changesSidebar ? { changesSidebar: opts.changesSidebar } : {}),
+    ...(opts.notice ? { notice: opts.notice } : {}),
   };
   let vm!: HomePageVM;
   // Built inside `render`, under its owner, as a route builds it.
@@ -162,6 +164,17 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(chip.textContent).toContain('Manager conversation');
     fireEvent.click(screen.getByTestId('home-send-to-clear'));
     expect(screen.queryByTestId('home-send-to-chip')).toBeNull();
+  });
+
+  it("shows the deployment's note (a demo ledger), and none by default", async () => {
+    setup({ notice: 'Demo ledger: approvals write only local records.' });
+    expect((await screen.findByTestId('home-deployment-note')).textContent).toContain(
+      'Demo ledger',
+    );
+    cleanup();
+    setup();
+    await screen.findByTestId('home-tree');
+    expect(screen.queryByTestId('home-deployment-note')).toBeNull();
   });
 
   it('says which data is a fixture', async () => {
