@@ -329,9 +329,14 @@ Outside HOME-relative XDG paths:
     [inferred]. A Seatbelt-sandboxed launch that denies the directory runs
     without it (see Tests below).
   - **Linux:** `~/.local/share/muse/session-name-authority/`, under the XDG
-    data root [verified location, 1.4.15, gpu-server-002]; whether it follows
-    `$XDG_DATA_HOME` (and so a synthetic HOME) was not run-tested
-    [inferred].
+    data root [verified location, 1.4.15, gpu-server-002]. An offline
+    `muse exec --provider echo` in a synthetic HOME, XDG roots and `TMPDIR`,
+    run under `strace -f -e trace=%file` in a mount namespace with a tmpfs
+    over the real `~/.local/share/muse`, made no access at all to the real
+    data root and touched no `session-name-authority` path, real or
+    synthetic [verified, 1.4.15, gpu-server-002, 2026-11-18], so the Linux
+    real-binary tests leave the real authority alone. Whether a run that
+    does allocate a name follows `$XDG_DATA_HOME` is not known [inferred].
   - **Tests:** the real-binary tests in `crates/ah-agents` launch `muse` on
     macOS through a wrapper that runs it under `/usr/bin/sandbox-exec` with
     a profile denying reads and writes (`file-read*`, `file-write*`) under
