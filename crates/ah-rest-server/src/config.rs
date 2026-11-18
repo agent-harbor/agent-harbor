@@ -795,6 +795,13 @@ pub struct ServerConfig {
     /// Mechanism selection follows the session UI style). `None` by default.
     pub manager_acp_command: Option<String>,
 
+    /// The agent UI style the Manager's sessions follow (`task.agent-ui-style`
+    /// from the host's layers; `specs/Manager-Agent.md` § Mechanism selection
+    /// follows the session UI style): `native`, the default, makes them
+    /// native TUI processes under the normal runner; `ah` runs them on the
+    /// long-lived ACP host when the agent has an ACP command.
+    pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1509,6 +1516,7 @@ impl Default for ServerConfig {
             manager_spawn: None,
             manager_account: None,
             manager_acp_command: None,
+            manager_agent_ui_style: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

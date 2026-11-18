@@ -141,7 +141,8 @@ export function buildHomeTree(input: {
       const campaigns = i.campaigns.map<CampaignNode>(c => {
         const sessions = c.sessionIds
           .map(id => nodes.get(id))
-          .filter((n): n is SessionNode => !!n && roots.includes(n));
+          // A session named by two plans' AREQ records is shown once, under the first.
+          .filter((n): n is SessionNode => !!n && roots.includes(n) && !claimed.has(n.id));
         for (const s of sessions) claimed.add(s.id);
         return {
           id: c.id,

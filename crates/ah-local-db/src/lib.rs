@@ -61,6 +61,7 @@ pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
 pub mod pending_drafts;
+pub mod person_passkeys;
 pub mod placement;
 pub mod policy_decision_log;
 pub mod prompt_snapshots;
@@ -278,6 +279,10 @@ pub use pending_drafts::{
     DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
+
+/// The passkeys people register to confirm themselves on a hosted deployment
+/// (APR-AREQ6).
+pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
