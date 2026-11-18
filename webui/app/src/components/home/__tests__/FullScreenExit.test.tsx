@@ -83,4 +83,14 @@ describe('FullScreenExit', () => {
     expect(screen.getByTestId('dashboard')).toBeTruthy();
     dialog.remove();
   });
+
+  it('leaves Escape to whatever consumed it first (an open list closing)', async () => {
+    setup('/dashboard');
+    await screen.findByTestId('dashboard');
+    const consume = (e: KeyboardEvent) => e.preventDefault();
+    document.addEventListener('keydown', consume, { capture: true });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    document.removeEventListener('keydown', consume, { capture: true });
+    expect(screen.getByTestId('dashboard')).toBeTruthy();
+  });
 });
