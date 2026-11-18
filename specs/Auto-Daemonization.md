@@ -673,6 +673,16 @@ The new spawn path uses the same primitives. Differences:
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
   appear and the control socket to accept a connection, then proceeds.
+- A daemon that exits during initialisation, before it signals readiness,
+  is respawned a bounded number of times (5), because under load that is
+  usually transient. It is not respawned when the directory of its PID
+  file, its home, existed when it was spawned and is gone when it has
+  exited: the home was removed under it (a test ended and dropped its
+  temporary home, § Test-run binding; or a person deleted it), and a
+  respawn would only recreate it for a daemon nobody runs there any more.
+  The discovery then fails, naming the directory
+  (`ensure_daemon_does_not_respawn_into_a_removed_home` in
+  `crates/ah-server/tests/readiness_handshake.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
