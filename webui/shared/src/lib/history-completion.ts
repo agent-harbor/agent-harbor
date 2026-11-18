@@ -22,6 +22,14 @@
  */
 
 import {
+  desugarFilterTerm,
+  type FilterQueryError,
+  type FilterQuerySpan,
+  type FilterSigil,
+} from './filter-language.js';
+import {
+  HISTORY_SIGILS,
+  canonicalHistoryQuery,
   HISTORY_HAS_VALUES,
   HISTORY_KIND_VALUES,
   HISTORY_ORIGIN_VALUES,
@@ -31,7 +39,6 @@ import {
   type HistoryQueryError,
   type HistoryQueryKey,
   type HistoryQueryParseOptions,
-  type HistoryQueryTerm,
 } from './history-query.js';
 
 /** One facet value with the number of sessions carrying it. */
@@ -116,16 +123,18 @@ const KNOWN_CHAT_PROVIDERS = ['chatgpt', 'claude', 'gemini', 'grok'] as const;
 export type HistoryCompletionContext =
   | {
       type: 'key';
-      /** The typed key prefix, without the `-`. */
+      /** The typed key prefix, without the `-` (or the `?`). */
       prefix: string;
       negated: boolean;
+      /** Opened by `?` (the operator's key menu): every key is offered. */
+      menu?: boolean;
       /** Range of the term to replace with `key:`. */
       start: number;
       end: number;
     }
   | {
       type: 'value';
-      key: HistoryQueryKey;
+      key: string;
       negated: boolean;
       /** The typed part of the current alternative, unquoted. */
       prefix: string;
@@ -134,6 +143,11 @@ export type HistoryCompletionContext =
       end: number;
       /** The term's other alternatives, which are not offered again. */
       siblings: string[];
+      /**
+       * A sigil or `?key:` term: accepting a value writes the term out in
+       * canonical form from here (`#ma` → `branch:manager-ux`).
+       */
+      canonical?: { start: number; prefix: string; valueStart: number };
     };
 
 export interface HistoryCompletionItem {
@@ -165,8 +179,35 @@ export interface HistoryCompletionOptions extends HistoryQueryParseOptions {
 const KEY_PREFIX = /^(-?)([A-Za-z][A-Za-z0-9_]*)$/;
 const VALUE_TERM = /^(-?)([A-Za-z][A-Za-z0-9_]*):/;
 
-function termAt(terms: readonly HistoryQueryTerm[], cursor: number): HistoryQueryTerm | null {
+/** A term as completion needs it: its span, its text, its error if invalid. */
+type CompletionTerm = FilterQuerySpan & {
+  type: string;
+  text: string;
+  error?: HistoryQueryError | FilterQueryError;
+};
+
+function termAt<T extends FilterQuerySpan>(terms: readonly T[], cursor: number): T | null {
   return terms.find(t => t.start <= cursor && cursor <= t.end) ?? null;
+}
+
+/**
+ * What completion needs of a sidebar's filter language: its keys and their
+ * descriptions, its sigils, its parse, what it negates, and the values of
+ * each key. The history search's is {@link historyCompletionLanguage}; the
+ * changes filter's is built over the shared {@link FilterLanguageSpec}.
+ */
+export interface FilterCompletionLanguage {
+  keys: readonly string[];
+  describe: (key: string) => string | undefined;
+  sigils: Partial<Record<FilterSigil, string>>;
+  parse: (text: string) => { terms: readonly CompletionTerm[] };
+  negatable: (key: string) => boolean;
+  /** The values offered for `key` (`text` is the whole query, for narrowing). */
+  candidates: (key: string, text: string) => Candidate[];
+  /** Whether `key`'s values keep their order (enumerations) instead of ranking by count. */
+  fixedOrder: (key: string) => boolean;
+  /** The query in canonical form (the box shows it once it loses focus). */
+  canonical: (text: string) => string;
 }
 
 interface Segment {
@@ -210,18 +251,55 @@ function splitAlternatives(text: string): Segment[] {
 }
 
 /**
- * Determines what completion applies at `cursor` in `text`: a key, a value
- * of a known key, or nothing (whitespace, free text that prefixes no key, a
- * quoted phrase, an unknown key, or a cursor inside the `key:` part).
+ * Determines what completion applies at `cursor` in `text`: a key (typed, or
+ * the `?` menu), a value of a known key (after `key:`, `?key:` or a sigil), or
+ * nothing (whitespace, free text that prefixes no key, a quoted phrase, an
+ * unknown key, or a cursor inside the `key:` part).
  */
-export function historyCompletionContext(
+export function filterCompletionContext(
   text: string,
   cursor: number,
-  options: HistoryQueryParseOptions = {},
+  language: FilterCompletionLanguage,
 ): HistoryCompletionContext | null {
-  const term = termAt(parseHistoryQuery(text, options).terms, cursor);
+  const term = termAt(language.parse(text).terms, cursor);
   if (!term) return null;
   const typed = text.slice(term.start, cursor);
+
+  // The shortcuts: `?` (the key menu), `?key:` and the sigils (values).
+  const sugar = desugarFilterTerm(term.text, language.sigils);
+  if (sugar.kind === 'pending') {
+    return {
+      type: 'key',
+      prefix: sugar.keyPrefix.toLowerCase(),
+      negated: sugar.negated,
+      menu: true,
+      start: term.start,
+      end: term.end,
+    };
+  }
+  if (sugar.prefix !== '') {
+    if (cursor < term.start + sugar.typedPrefixLength) return null;
+    const m = VALUE_TERM.exec(sugar.text);
+    const key = (m?.[2] ?? '').toLowerCase();
+    if (!m || !language.keys.includes(key)) return null;
+    const value = valueContext(
+      term.text.slice(sugar.typedPrefixLength),
+      cursor - term.start - sugar.typedPrefixLength,
+      term.start + sugar.typedPrefixLength,
+    );
+    if (!value) return null;
+    return {
+      type: 'value',
+      key,
+      negated: m[1] === '-',
+      ...value,
+      canonical: {
+        start: term.start,
+        prefix: sugar.prefix,
+        valueStart: term.start + sugar.typedPrefixLength,
+      },
+    };
+  }
 
   if (!term.text.includes(':')) {
     const m = KEY_PREFIX.exec(typed);
@@ -238,22 +316,27 @@ export function historyCompletionContext(
   const m = VALUE_TERM.exec(term.text);
   if (!m) return null;
   const key = (m[2] ?? '').toLowerCase();
-  if (!(HISTORY_QUERY_KEYS as readonly string[]).includes(key)) return null;
+  if (!language.keys.includes(key)) return null;
   const valueStart = term.start + m[0].length;
   if (cursor < valueStart) return null;
-  const segments = splitAlternatives(term.text.slice(m[0].length));
-  const offset = cursor - valueStart;
+  const value = valueContext(term.text.slice(m[0].length), cursor - valueStart, valueStart);
+  if (!value) return null;
+  return { type: 'value', key, negated: m[1] === '-', ...value };
+}
+
+/** The alternative of `valueText` at `offset`: its typed part, its span, the others. */
+function valueContext(
+  valueText: string,
+  offset: number,
+  valueStart: number,
+): { prefix: string; start: number; end: number; siblings: string[] } | null {
+  const segments = splitAlternatives(valueText);
   const index = segments.findIndex(s => s.start <= offset && offset <= s.end);
   const current = segments[index];
   if (!current) return null;
   // Only the part of the alternative before the cursor narrows the list.
-  const typedValue = splitAlternatives(
-    term.text.slice(m[0].length + current.start, m[0].length + offset),
-  )[0];
+  const typedValue = splitAlternatives(valueText.slice(current.start, offset))[0];
   return {
-    type: 'value',
-    key: key as HistoryQueryKey,
-    negated: m[1] === '-',
     prefix: typedValue?.value ?? '',
     start: valueStart + current.start,
     end: valueStart + current.end,
@@ -261,7 +344,20 @@ export function historyCompletionContext(
   };
 }
 
-interface Candidate {
+/** The history search's {@link filterCompletionContext}. */
+export function historyCompletionContext(
+  text: string,
+  cursor: number,
+  options: HistoryQueryParseOptions = {},
+): HistoryCompletionContext | null {
+  return filterCompletionContext(
+    text,
+    cursor,
+    historyCompletionLanguage(emptyHistoryFacets(), options),
+  );
+}
+
+export interface Candidate {
   value: string;
   detail?: string;
   count?: number;
@@ -330,17 +426,17 @@ function localDate(now: Date, timeZone: string | undefined): string {
 }
 
 function valueCandidates(
-  context: Extract<HistoryCompletionContext, { type: 'value' }>,
+  key: HistoryQueryKey,
   text: string,
   facets: HistoryFacets,
   options: HistoryQueryParseOptions,
 ): Candidate[] {
   const enumerated = (values: readonly string[]): Candidate[] =>
     values.map(v => {
-      const detail = ENUM_DESCRIPTIONS[`${context.key}:${v}`];
+      const detail = ENUM_DESCRIPTIONS[`${key}:${v}`];
       return detail ? { value: v, detail } : { value: v };
     });
-  switch (context.key) {
+  switch (key) {
     case 'kind':
       return enumerated(HISTORY_KIND_VALUES);
     case 'origin':
@@ -369,7 +465,7 @@ function valueCandidates(
       // Narrow by the provider filters of the *other* terms: the term being
       // completed is an account/profile term, so it contributes none.
       const { filters } = parseHistoryQuery(text, options);
-      const entries = context.key === 'account' ? facets.accounts : facets.profiles;
+      const entries = key === 'account' ? facets.accounts : facets.profiles;
       const narrowed = entries.filter(e => {
         const p = e.provider.toLowerCase();
         if (filters.provider.length > 0 && !filters.provider.includes(p)) return false;
@@ -390,56 +486,57 @@ function rankFixed(candidates: readonly Candidate[], prefix: string, exclude: re
 }
 
 /**
- * The completion items at `cursor`, and the error of the invalid term under
- * it. Keys are offered in canonical order; values as described in the module
- * comment. An item whose insertion would leave the text unchanged (the value
- * is already fully typed) is not offered.
+ * The completion items at `cursor` in a sidebar's language, and the error of
+ * the invalid term under it. Keys are offered in canonical order (every key
+ * after `?`; accepting one writes `key:` without the `?`); values as described
+ * in the module comment. An item whose insertion would leave the text
+ * unchanged (the value is already fully typed) is not offered.
  */
-export function computeHistoryCompletions(
+export function computeFilterCompletions(
   text: string,
   cursor: number,
-  facets: HistoryFacets,
-  options: HistoryCompletionOptions = {},
+  language: FilterCompletionLanguage,
+  limit = 8,
 ): HistoryCompletionResult {
-  const limit = options.limit ?? 8;
-  const parsed = parseHistoryQuery(text, options);
-  const term = termAt(parsed.terms, cursor);
-  const error = term?.type === 'invalid' ? term.error : null;
-  const context = historyCompletionContext(text, cursor, options);
+  const term = termAt(language.parse(text).terms, cursor);
+  const error = term?.type === 'invalid' && term.error ? (term.error as HistoryQueryError) : null;
+  const context = filterCompletionContext(text, cursor, language);
   if (!context) return { context, items: [], error };
 
   let items: HistoryCompletionItem[];
   if (context.type === 'key') {
-    const keys = HISTORY_QUERY_KEYS.filter(
-      k => k.startsWith(context.prefix) && (!context.negated || k === 'provider'),
+    const keys = language.keys.filter(
+      k => k.startsWith(context.prefix) && (!context.negated || language.negatable(k)),
     );
-    items = keys.map(k => ({
-      kind: 'key',
-      label: `${context.negated ? '-' : ''}${k}:`,
-      detail: HISTORY_KEY_DESCRIPTIONS[k],
-      insertText: `${context.negated ? '-' : ''}${k}:`,
-      start: context.start,
-      end: context.end,
-    }));
+    items = keys.map(k => {
+      const item: HistoryCompletionItem = {
+        kind: 'key',
+        label: `${context.negated ? '-' : ''}${k}:`,
+        insertText: `${context.negated ? '-' : ''}${k}:`,
+        start: context.start,
+        end: context.end,
+      };
+      const detail = language.describe(k);
+      if (detail !== undefined) item.detail = detail;
+      return item;
+    });
   } else {
-    const candidates = valueCandidates(context, text, facets, options);
-    const fixed =
-      context.key === 'kind' ||
-      context.key === 'origin' ||
-      context.key === 'has' ||
-      context.key === 'after' ||
-      context.key === 'before';
-    const ranked = fixed
+    const candidates = language.candidates(context.key, text);
+    const ranked = language.fixedOrder(context.key)
       ? rankFixed(candidates, context.prefix, context.siblings)
       : rankHistoryCompletionCandidates(candidates, context.prefix, context.siblings);
-    const current = text.slice(context.start, context.end);
+    const current = text.slice(context.canonical?.start ?? context.start, context.end);
+    // A shortcut term is written out in canonical form with the value.
+    const lead = context.canonical
+      ? context.canonical.prefix + text.slice(context.canonical.valueStart, context.start)
+      : '';
     items = ranked
       .map(c => {
         const item: HistoryCompletionItem = {
           kind: 'value',
           label: c.value,
-          insertText: formatHistoryQueryValue(c.value),
-          start: context.start,
+          insertText: lead + formatHistoryQueryValue(c.value),
+          start: context.canonical?.start ?? context.start,
           end: context.end,
         };
         if (c.detail !== undefined) item.detail = c.detail;
@@ -449,6 +546,38 @@ export function computeHistoryCompletions(
       .filter(item => item.insertText !== current);
   }
   return { context, items: items.slice(0, limit), error };
+}
+
+/** The history search's language: its keys, `@` for the provider, the facets' values. */
+export function historyCompletionLanguage(
+  facets: HistoryFacets,
+  options: HistoryQueryParseOptions = {},
+): FilterCompletionLanguage {
+  return {
+    keys: HISTORY_QUERY_KEYS,
+    describe: key => HISTORY_KEY_DESCRIPTIONS[key as HistoryQueryKey],
+    sigils: HISTORY_SIGILS,
+    parse: text => parseHistoryQuery(text, options),
+    negatable: key => key === 'provider',
+    candidates: (key, text) => valueCandidates(key as HistoryQueryKey, text, facets, options),
+    fixedOrder: key => ['kind', 'origin', 'has', 'after', 'before'].includes(key),
+    canonical: text => canonicalHistoryQuery(text, options),
+  };
+}
+
+/** The history search's completions ({@link computeFilterCompletions}). */
+export function computeHistoryCompletions(
+  text: string,
+  cursor: number,
+  facets: HistoryFacets,
+  options: HistoryCompletionOptions = {},
+): HistoryCompletionResult {
+  return computeFilterCompletions(
+    text,
+    cursor,
+    historyCompletionLanguage(facets, options),
+    options.limit ?? 8,
+  );
 }
 
 /**

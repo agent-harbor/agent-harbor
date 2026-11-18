@@ -51,13 +51,23 @@ import {
   type UndeliveredGrouping,
 } from './changes-config';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+import { replaceFilterKey } from '@agent-harbor/webui-shared/lib/filter-language';
+import {
+  CHANGES_FILTER_SPEC,
+  changesCompletionLanguage,
+  changesFilterValues,
+  parseChangesQuery,
+} from './changes-query';
 import { HistorySearch } from '../task-details/HistorySearch';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
 import {
+  areqFilterItem,
   areqsInScope,
   chooseInitialTab,
+  groupFilterItem,
+  milestoneFilterItem,
   filterAreqs,
   filterMilestones,
   filterScopeGroups,
@@ -141,7 +151,26 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const ledger = createMemo(() => splitAreqs(filterAreqs(areqs, filter())));
   const groups = createMemo<ScopeGroup[]>(() => {
     const data = scopeData();
-    return data ? filterScopeGroups(scopeGroups(data, grouping()), filter()) : [];
+    return data
+      ? filterScopeGroups(
+          scopeGroups(data, grouping()),
+          filter(),
+          data.kind === 'branch' ? data.branch.branch : undefined,
+        )
+      : [];
+  });
+  // The filter box's language: the left sidebar's, over the changes' keys and
+  // the values this scope has (completion of `#`, `@`, `!` and `key:`).
+  const filterLanguage = createMemo(() => {
+    const data = scopeData();
+    const branch = data?.kind === 'branch' ? data.branch.branch : undefined;
+    return changesCompletionLanguage(
+      changesFilterValues([
+        ...areqs.map(areqFilterItem),
+        ...(data ? scopeGroups(data, grouping()) : []).map(g => groupFilterItem(g, branch)),
+        ...milestones().map(milestoneFilterItem),
+      ]),
+    );
   });
   const shownMilestones = createMemo(() => filterMilestones(milestones(), filter()));
 
@@ -286,11 +315,11 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           the task page's centre column's, above the instructions card. */}
       <div class="border-b border-bdr-subtle p-2">
         <HistorySearch
-          language={false}
+          language={filterLanguage()}
           value={filter()}
           onChange={setFilter}
           facets={NO_FACETS}
-          placeholder="Filter changes…"
+          placeholder="Filter: #branch @agent !status path: …"
           inputLabel="Filter the changes"
           advancedLabel="Filter options"
           testId="changes-filter"
@@ -303,6 +332,8 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
               grouping={grouping()}
               onGrouping={setGrouping}
               filter={filter()}
+              onFilter={setFilter}
+              values={filterLanguage().candidates}
               onClear={() => setFilter('')}
             />
           )}
@@ -641,8 +672,42 @@ function ChangesFilterPanel(props: {
   grouping: BranchGrouping;
   onGrouping: (grouping: BranchGrouping) => void;
   filter: string;
+  onFilter: (text: string) => void;
+  /** The values the scope has per key (the completion's). */
+  values: (key: string, text: string) => { value: string }[];
   onClear: () => void;
 }): JSX.Element {
+  // The panel edits the same terms as the box (`status:`, `branch:`).
+  const chosen = (key: string) => {
+    const clause = parseChangesQuery(props.filter).clauses.find(c => c.key === key && !c.negated);
+    return clause?.values[0] ?? '';
+  };
+  const termSelect = (key: 'status' | 'branch', label: string) => (
+    <label class="flex items-center gap-2">
+      <span class="w-20 flex-none text-muted">{label}</span>
+      <select
+        data-testid={`changes-filter-${key}`}
+        aria-label={`Filter by ${key}`}
+        class="min-w-0 flex-1 rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+        value={chosen(key)}
+        onChange={e =>
+          props.onFilter(
+            replaceFilterKey(
+              props.filter,
+              CHANGES_FILTER_SPEC,
+              key,
+              e.currentTarget.value ? [e.currentTarget.value] : [],
+            ),
+          )
+        }
+      >
+        <option value="">Any</option>
+        <For each={props.values(key, props.filter)}>
+          {v => <option value={v.value}>{v.value}</option>}
+        </For>
+      </select>
+    </label>
+  );
   return (
     <div
       id={props.id}
@@ -667,9 +732,11 @@ function ChangesFilterPanel(props: {
           </select>
         </Show>
       </label>
+      {termSelect('status', 'Status (!)')}
+      {termSelect('branch', 'Branch (#)')}
       <div class="flex items-center justify-between gap-2">
         <span class="text-[11px] text-muted">
-          The text matches AREQs, files, milestones and tests.
+          Type ? for the keys; #branch, @agent, !status; - excludes.
         </span>
         <button
           type="button"

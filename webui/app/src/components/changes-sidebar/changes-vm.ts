@@ -18,6 +18,14 @@ import {
   type ReviewRecord,
 } from './changes-api';
 import type { BranchGrouping, UndeliveredGrouping } from './changes-config';
+import {
+  clauseAdmits,
+  isEmptyChangesQuery,
+  parseChangesQuery,
+  queryAdmits,
+  wordsMatch,
+  type FilterableItem,
+} from './changes-query';
 
 export type SidebarTabId = 'areqs' | 'spec' | 'tests' | 'implementation' | 'code';
 
@@ -444,43 +452,91 @@ export function uniqueFiles(files: readonly FileChange[]): FileChange[] {
 }
 
 // ---------------------------------------------------------------------------
-// The filter box (the operator, 2026-11-19: "a filter control at the top of the sidebars")
+// The filter box (the operator, 2026-11-19: "a filter control at the top of the
+// sidebars"), in the filter language the left sidebar's search speaks
+// (`changes-query.ts`)
 // ---------------------------------------------------------------------------
 
-/**
- * Whether `fields` match the filter text: every word of it, case-insensitive,
- * appears in one of them. An empty filter matches everything.
- */
+/** Whether `fields` contain every free word of `query` (an empty one: always). */
 export function matchesFilter(query: string, ...fields: (string | null | undefined)[]): boolean {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return true;
-  const haystack = fields
-    .filter((f): f is string => !!f)
-    .join('\n')
-    .toLowerCase();
-  return words.every(w => haystack.includes(w));
+  return wordsMatch(parseChangesQuery(query).words, { attrs: {}, text: fields });
 }
 
-/** The AREQs the filter matches: by key, id, title, text, repository or spec file. */
+/** What an AREQ offers the filter. */
+export function areqFilterItem(a: Areq): FilterableItem {
+  return {
+    attrs: {
+      status: [a.stage],
+      repo: [a.repo],
+      path: [a.specPath],
+      milestone: a.milestones.flatMap(m => [m.id, m.file]),
+      agent: a.sessions,
+    },
+    text: [a.key, a.id, a.title, a.text, a.initiative],
+  };
+}
+
+/** What a scope group offers the filter (its files are matched one by one). */
+export function groupFilterItem(g: ScopeGroup, branch?: string): FilterableItem {
+  return {
+    attrs: {
+      branch: [branch ?? g.label],
+      repo: [g.subtitle],
+      agent: [g.subtitle],
+      milestone: [g.key, g.label],
+      ...(g.stageLabel ? { status: [g.stageLabel] } : {}),
+    },
+    text: [g.label, g.subtitle],
+  };
+}
+
+/** What a milestone offers the filter. */
+export function milestoneFilterItem(m: MilestoneReview): FilterableItem {
+  return {
+    attrs: {
+      milestone: [m.id, m.title],
+      status: [m.status, ...m.verifications.map(v => v.status)],
+      path: [m.file, ...m.keySourceFiles, ...m.verifications.map(v => v.file)],
+      ...(m.branch ? { branch: [m.branch] } : {}),
+    },
+    text: [m.title, m.implementationDetails, ...m.verifications.map(v => v.name)],
+  };
+}
+
+/** The AREQs the filter admits. */
 export function filterAreqs(areqs: readonly Areq[], query: string): Areq[] {
-  return areqs.filter(a => matchesFilter(query, a.key, a.id, a.title, a.text, a.repo, a.specPath));
+  const q = parseChangesQuery(query);
+  return isEmptyChangesQuery(q) ? [...areqs] : areqs.filter(a => queryAdmits(q, areqFilterItem(a)));
 }
 
 /**
- * The scope's groups narrowed to what the filter matches: a group whose label
- * matches keeps everything; otherwise only its files (by path) and AREQ
- * changes (by id or path) that match.
+ * The scope's groups narrowed to what the filter admits: a group whose own
+ * values fail a clause shows nothing; otherwise its files (by `path:` and the
+ * free words, unless the group's label has them) and AREQ changes that match.
  */
-export function filterScopeGroups(groups: readonly ScopeGroup[], query: string): ScopeGroup[] {
-  if (!query.trim()) return [...groups];
+export function filterScopeGroups(
+  groups: readonly ScopeGroup[],
+  query: string,
+  branch?: string,
+): ScopeGroup[] {
+  const q = parseChangesQuery(query);
+  if (isEmptyChangesQuery(q)) return [...groups];
+  const fileClauses = q.clauses.filter(c => c.key === 'path');
+  const groupClauses = q.clauses.filter(c => c.key !== 'path');
   return groups.map(g => {
-    if (matchesFilter(query, g.label, g.subtitle)) return g;
-    const files = (list: FileChange[]) => list.filter(f => matchesFilter(query, f.path));
+    const item = groupFilterItem(g, branch);
+    const admitted = groupClauses.every(c => clauseAdmits(c, item));
+    const wholeGroup = wordsMatch(q.words, { attrs: {}, text: item.text });
+    const fileAdmitted = (path: string) =>
+      admitted &&
+      fileClauses.every(c => clauseAdmits(c, { attrs: { path: [path] }, text: [] })) &&
+      (wholeGroup || wordsMatch(q.words, { attrs: {}, text: [path] }));
+    const files = (list: FileChange[]) => list.filter(f => fileAdmitted(f.path));
     const r = g.record;
     return {
       ...g,
       record: {
-        areq_changes: r.areq_changes.filter(c => matchesFilter(query, c.id, c.path)),
+        areq_changes: r.areq_changes.filter(c => fileAdmitted(c.path) || fileAdmitted(c.id)),
         wide_blast_radius: files(r.wide_blast_radius),
         spec_files: files(r.spec_files),
         test_files: files(r.test_files),
@@ -491,21 +547,15 @@ export function filterScopeGroups(groups: readonly ScopeGroup[], query: string):
   });
 }
 
-/** The milestones the filter matches: by id, title, details, key files or test names. */
+/** The milestones the filter admits. */
 export function filterMilestones(
   milestones: readonly MilestoneReview[],
   query: string,
 ): MilestoneReview[] {
-  return milestones.filter(m =>
-    matchesFilter(
-      query,
-      m.id,
-      m.title,
-      m.implementationDetails,
-      ...m.keySourceFiles,
-      ...m.verifications.flatMap(v => [v.name, v.file]),
-    ),
-  );
+  const q = parseChangesQuery(query);
+  return isEmptyChangesQuery(q)
+    ? [...milestones]
+    : milestones.filter(m => queryAdmits(q, milestoneFilterItem(m)));
 }
 
 /**

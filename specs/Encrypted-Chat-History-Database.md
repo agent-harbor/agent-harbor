@@ -2618,6 +2618,58 @@ the query, which is the quickest way to browse one account.
 The query is reflected in the URL (`?q=` on the history route), so a filtered
 view survives a reload and can be bookmarked.
 
+#### ☐ Amended (operator, 2026-11-19): shortcuts, the `?` key menu, negation, and the changes filter
+
+The operator: "typing ? can be something special bringing a completion menu
+for the key terms; ?key: would be a valid alias for key:, but the completion
+menu would collapse to key without a question mark for aesthetic purposes."
+
+The language gains shortcuts, shared by every box that speaks it: one
+tokenizer, one desugaring of the shortcuts, one generic parser and one
+completion (`webui/shared/src/lib/filter-language.ts`; `history-query.ts` and
+`history-completion.ts` are the history's language over it).
+
+- **Sigils.** A term may start with a sigil that stands for a key, and
+  completes that key's values from its first keystroke: `#` a branch or plan,
+  `@` an agent, person or account, `!` a priority or status. Each box maps
+  them to its own keys; a sigil a box does not map is free text.
+- **Negation.** A `-` before any term negates it (`-#ux-home`,
+  `-status:done`) where the box's key can be excluded. The history route
+  excludes providers only (`not_provider`), so in the history search `-`
+  stays `provider`'s (and `-@grok` is `-provider:grok`); other keys keep the
+  `negation_unsupported` error.
+- **`?`.** Typing `?` at the start of a term opens the menu of the box's keys
+  (`?st` narrows it). Choosing one writes `key:` with no `?`, and value
+  completion continues. `?key:value` typed in full parses exactly as
+  `key:value`. A lone `?` (or `?` with the start of a key) is not a search
+  term and no error.
+- **Canonical form.** A sigil or `?key:` term's canonical form is
+  `key:value`. Accepting a value from completion writes the term canonical
+  (`#ma` → `branch:manager-ux`); a chip's tooltip names its canonical form;
+  the box writes every term out canonically once it loses focus (a lone `?`
+  is dropped). The URL's `?q=` holds the box's text: as typed while typing,
+  canonical once the box loses focus; both parse to the same filters, so a
+  reload is stable.
+- **The advanced panels** edit the same terms (the changes panel's Status and
+  Branch controls write `status:` and `branch:`).
+
+The keys each box maps:
+
+| Box                                                                                         | `#`      | `@`                                 | `!`                                                          | Keys                                                                                  |
+| ------------------------------------------------------------------------------------------- | -------- | ----------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| History search (left sidebar)                                                               | —        | `provider`                          | —                                                            | `kind`, `provider`, `account`, `profile`, `origin`, `model`, `after`, `before`, `has` |
+| Changes filter (right sidebar, `webui/app/src/components/changes-sidebar/changes-query.ts`) | `branch` | `agent` (the session working on it) | `status` (an AREQ's stage, a milestone's or a test's status) | `branch`, `agent`, `status`, `repo`, `milestone`, `path`                              |
+
+The right sidebar's filter box is the same `HistorySearch` box with the
+changes' language: its values come from what the scope shows; it filters on
+the page, case-insensitive substrings, values of one key as alternatives; a
+key an item does not carry leaves the item in (an AREQ has no branch). Its
+advanced panel also groups a branch's changes per milestone or per commit.
+
+_Observed:_ `webui/shared/src/lib/filter-language.test.ts` (each sigil,
+negation, the `?key:` alias, a lone `?`, the round trip through `?q=`, the
+`?` key menu, the sigils' value lists) and the changes sidebar's tests.
+
 #### Tests
 
 - Parser unit tests: every key, quoting, commas, negation, relative dates

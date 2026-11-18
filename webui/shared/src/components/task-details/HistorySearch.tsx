@@ -30,16 +30,13 @@ import { For, Show, createMemo, createSignal, createUniqueId, type JSX } from 's
 
 import {
   applyHistoryCompletion,
-  computeHistoryCompletions,
+  computeFilterCompletions,
+  historyCompletionLanguage,
+  type FilterCompletionLanguage,
   type HistoryCompletionItem,
-  type HistoryCompletionResult,
   type HistoryFacets,
 } from '../../lib/history-completion.js';
-import {
-  parseHistoryQuery,
-  type HistoryQueryParseOptions,
-  type HistoryQueryTerm,
-} from '../../lib/history-query.js';
+import { type HistoryQueryParseOptions } from '../../lib/history-query.js';
 import { HistoryAdvancedSearchPanel } from './HistoryAdvancedSearchPanel.js';
 
 export interface HistorySearchProps {
@@ -53,12 +50,13 @@ export interface HistorySearchProps {
   parseOptions?: HistoryQueryParseOptions;
   placeholder?: string;
   /**
-   * Whether the text is the history filter language (chips, completion; the
-   * default). `false`: plain text, for another sidebar's filter box that
-   * shares this box's look (the changes sidebar's, operator 2026-11-19).
+   * The filter language of the box: its keys, sigils, values and parse. The
+   * default is the history's (`historyCompletionLanguage` over `facets`); the
+   * changes sidebar's filter box gives its own, so both sidebars share one
+   * box, one parser and one completion (operator, 2026-11-19).
    */
-  language?: boolean;
-  /** The advanced panel's contents in place of the history's (with `language: false`). */
+  language?: FilterCompletionLanguage;
+  /** The advanced panel's contents in place of the history's. */
   advancedPanel?: (panelId: string) => JSX.Element;
   /** The input's accessible name; default "Search coding and chat history". */
   inputLabel?: string;
@@ -70,10 +68,22 @@ export interface HistorySearchProps {
   advancedLabel?: string;
 }
 
-/** A run of query text, either between terms or one term. */
-type MirrorSegment = { text: string; term?: HistoryQueryTerm };
+/** A term as the mirror draws it (any language's). */
+type MirrorTerm = {
+  type: string;
+  start: number;
+  end: number;
+  text: string;
+  key?: string;
+  negated?: boolean;
+  canonical?: string;
+  error?: { code: string; message: string };
+};
 
-function mirrorSegments(text: string, terms: readonly HistoryQueryTerm[]): MirrorSegment[] {
+/** A run of query text, either between terms or one term. */
+type MirrorSegment = { text: string; term?: MirrorTerm };
+
+function mirrorSegments(text: string, terms: readonly MirrorTerm[]): MirrorSegment[] {
   const segments: MirrorSegment[] = [];
   let at = 0;
   for (const term of terms) {
@@ -97,19 +107,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   const [panelOpen, setPanelOpen] = createSignal(false);
 
   const options = () => props.parseOptions ?? {};
-  const language = () => props.language !== false;
-  const parsed = createMemo(() =>
-    language() ? parseHistoryQuery(props.value, options()) : { terms: [] as HistoryQueryTerm[] },
+  const language = createMemo(
+    () => props.language ?? historyCompletionLanguage(props.facets, options()),
   );
+  const parsed = createMemo(() => language().parse(props.value));
   const completion = createMemo(() =>
-    language()
-      ? computeHistoryCompletions(
-          props.value,
-          Math.min(cursor(), props.value.length),
-          props.facets,
-          options(),
-        )
-      : ({ context: null, items: [], error: null } satisfies HistoryCompletionResult),
+    computeFilterCompletions(props.value, Math.min(cursor(), props.value.length), language()),
   );
   // A term still being typed (`provider:` with nothing after it yet) is not
   // an error worth shouting about while values are on offer.
@@ -183,8 +186,8 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
     }
   };
 
-  const termIsUnderlined = (term: HistoryQueryTerm) => {
-    if (term.type !== 'invalid') return false;
+  const termIsUnderlined = (term: MirrorTerm) => {
+    if (term.type !== 'invalid' || !term.error) return false;
     // `key:` still being typed at the caret: not (yet) an error.
     return !(
       term.error.code === 'missing_value' &&
@@ -209,13 +212,25 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                 {segment => {
                   const term = segment.term;
                   if (!term || term.type === 'text') return <span>{segment.text}</span>;
+                  if (term.type === 'pending') {
+                    // A `?` choosing a key: no term yet.
+                    return (
+                      <span class="text-muted" data-history-pending>
+                        {segment.text}
+                      </span>
+                    );
+                  }
                   if (term.type === 'filter') {
+                    // A shortcut chip says its canonical form (`branch:…`) in its
+                    // tooltip; the box writes it out once it loses focus.
                     return (
                       <span
                         class="rounded-sm bg-brand/15 text-brand ring-1 ring-brand/30"
                         data-history-chip
                         data-key={term.key}
                         data-negated={term.negated ? 'true' : 'false'}
+                        data-canonical={term.canonical}
+                        title={term.canonical}
                       >
                         {segment.text}
                       </span>
@@ -229,7 +244,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                           : ''
                       }
                       data-history-invalid={termIsUnderlined(term) ? 'true' : 'false'}
-                      title={term.error.message}
+                      title={term.error?.message}
                     >
                       {segment.text}
                     </span>
@@ -273,6 +288,10 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             onBlur={() => {
               setFocused(false);
               setPopupWanted(false);
+              // Shortcuts are written out once the box loses focus: `#ux` is
+              // `branch:ux`, `?kind:chat` is `kind:chat`, a lone `?` goes.
+              const canonical = language().canonical(props.value);
+              if (canonical !== props.value) props.onChange(canonical);
             }}
           />
           <button

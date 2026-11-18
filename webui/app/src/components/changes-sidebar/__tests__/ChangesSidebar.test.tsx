@@ -67,8 +67,24 @@ describe('ChangesSidebar', () => {
         within(screen.getByTestId('areqs-needs-approval')).getAllByTestId(/^areq-card-/),
       ).toHaveLength(1),
     );
-    // Clear, from the advanced panel.
+    // The same language as the left sidebar's: !status is the AREQ's stage, - excludes.
+    fireEvent.input(screen.getByTestId('changes-filter-input'), {
+      target: { value: '-!proposed' },
+    });
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('areqs-needs-approval')).queryAllByTestId(/^areq-card-/),
+      ).toHaveLength(0),
+    );
+    // The advanced panel edits the same terms: its Status control writes status:.
     fireEvent.click(screen.getByTestId('changes-filter-advanced-toggle'));
+    fireEvent.change(screen.getByTestId('changes-filter-status'), {
+      target: { value: 'proposed' },
+    });
+    expect((screen.getByTestId('changes-filter-input') as HTMLInputElement).value).toBe(
+      'status:proposed -!proposed',
+    );
+    // Clear, from the advanced panel.
     fireEvent.click(screen.getByTestId('changes-filter-clear'));
     await waitFor(() =>
       expect(

@@ -115,6 +115,15 @@ export const BranchCodeFiltered: Story = {
   render: () => sidebar(640, BRANCH, { tab: 'code', filter: 'changes' }),
 };
 
+/**
+ * The filter language's shortcuts (the left sidebar's language): `!proposed`
+ * is `status:proposed`; type `?` for the keys, `#`, `@` or `!` for their
+ * values (completed from what the scope shows); `-` excludes.
+ */
+export const ManagerFilterShortcuts: Story = {
+  render: () => sidebar(640, MANAGER, { filter: '!proposed' }),
+};
+
 /** A branch session's Specs: the spec diff and the wide-blast-radius files. */
 export const BranchSpecMedium: Story = {
   render: () => sidebar(640, BRANCH, { tab: 'spec' }),
