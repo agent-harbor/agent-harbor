@@ -3112,10 +3112,21 @@ fn select_live_codex_session_file(
         .map(|candidate| candidate.path)
 }
 
+/// `ps -axo command=`, which lists every process's command line where there is
+/// no /proc to read. It is the server's child, so it inherits none of the
+/// server's secrets (ah_core::server_secrets).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn agent_record_ps_command() -> std::process::Command {
+    let mut command = std::process::Command::new("ps");
+    ah_core::server_secrets::scrub_std(&mut command);
+    command.args(["-axo", "command="]);
+    command
+}
+
 #[cfg(not(target_os = "linux"))]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return false;
     };
     if !output.status.success() {
@@ -3131,7 +3142,7 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return None;
     };
     if !output.status.success() {
@@ -3147,7 +3158,7 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_session_ids_impl() -> HashSet<String> {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return HashSet::new();
     };
     if !output.status.success() {
@@ -4835,6 +4846,7 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
+    crate::session_list_filters::validate(&filters)?;
     let live_recorder_session_ids = live_agent_record_session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
@@ -4969,14 +4981,14 @@ pub async fn list_sessions(
         .await;
     }
     // Each session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
-    // § "Where it lives"), for the page being returned only.
-    state
-        .cache_warmth
-        .attach(&mut filtered_sessions, |session_id| {
-            let state = &state;
-            async move { load_session_events_with_ahr(state, &session_id).await.events }
-        })
-        .await;
+    // § "Where it lives"), for the page being returned only: the estimates
+    // the tracker holds, with the others rebuilt in the background rather
+    // than one whole history per row before the page is answered.
+    // A request for the whole table (`perPage=0`) queues no rebuilds.
+    state.cache_warmth.attach_held(
+        &mut filtered_sessions,
+        !session_list_requests_full_reconciliation(&filters),
+    );
     // The `running` sessions whose recorder has not reconnected since this
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
@@ -5111,6 +5123,15 @@ fn session_list_page_window(
     }
     if let Some(task_id) = &filters.task_id {
         serializer.append_pair("task_id", task_id);
+    }
+    if let Some(handle) = &filters.handle {
+        serializer.append_pair("handle", handle);
+    }
+    if let Some(manager) = &filters.manager {
+        serializer.append_pair("manager", manager);
+    }
+    if let Some(parent) = &filters.parent_session_id {
+        serializer.append_pair("parentSessionId", parent);
     }
     match next_page {
         Some(next_page) => serializer.append_pair("page", &next_page.to_string()),
@@ -5263,9 +5284,12 @@ async fn append_legacy_recording_sessions(
 /// such a session carries no project, task or agent, and belongs to the
 /// caller's organization.
 fn recording_only_sessions_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    // A session known only from its recording has no handle and no parent
+    // edge the list could test, so a list narrowed by either holds none.
     filters.project_id.is_none()
         && filters.task_id.is_none()
         && filters.agent.is_none()
+        && !filters.has_identity_filter()
         && filters.org_id.as_deref().is_none_or(|filter_org| filter_org == org_id)
 }
 
@@ -19541,7 +19565,10 @@ mod tests {
             task_id: Some("task-1".to_string()),
             page: Some(2),
             per_page: Some(2),
-            offset: None,
+            handle: Some("host-a:term@mgr".to_string()),
+            manager: Some("mgr".to_string()),
+            parent_session_id: Some("s-1".to_string()),
+            ..FilterQuery::default()
         };
         let (start, end, next_page) = session_list_page_window(&filters, 5).unwrap();
 
@@ -19549,7 +19576,7 @@ mod tests {
         assert_eq!(
             next_page.as_deref(),
             Some(
-                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&page=3&perPage=2"
+                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&handle=host-a%3Aterm%40mgr&manager=mgr&parentSessionId=s-1&page=3&perPage=2"
             )
         );
     }
@@ -22019,5 +22046,19 @@ mod tests {
 
         let owner = redact_rendered_export(rendered.clone(), RedactionPolicy::None);
         assert_eq!(owner, rendered, "None must leave the export unchanged");
+    }
+}
+
+#[cfg(test)]
+mod agent_record_ps_tests {
+    use super::*;
+
+    /// The `ps` listing used where there is no /proc inherits none of the
+    /// server's secrets; built on every platform so this runs on Linux too.
+    #[test]
+    fn the_process_listing_inherits_no_server_secret() {
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            &agent_record_ps_command()
+        ));
     }
 }

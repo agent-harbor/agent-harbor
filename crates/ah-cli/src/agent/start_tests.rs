@@ -629,12 +629,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
             host: "127.0.0.1".to_string(),
             port: 33749,
         }),
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -655,17 +650,11 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         version: "test".to_string(),
         started_at: "2026-06-22T00:00:00Z".to_string(),
         control_sock: PathBuf::from("/tmp/ah.sock"),
-        rest: None,
         fleet: Some(crate::daemon::RestEndpoint {
             host: "::1".to_string(),
             port: 4433,
         }),
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
 
     let endpoints = daemon_endpoints_from_pid_file(Some(&pid), 3999);
@@ -799,13 +788,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
                 host: "127.0.0.1".to_string(),
                 port: 3001,
             }),
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         },
     )
     .expect("write pid file");
@@ -8217,6 +8200,7 @@ async fn test_mcp_config_tilde_expansion() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        acp_stdio: false,
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
@@ -8367,6 +8351,7 @@ async fn test_mcp_config_absolute_path() {
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        acp_stdio: false,
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
@@ -9340,14 +9325,8 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         version: "test".into(),
         started_at: "now".into(),
         control_sock: dir.path().join("control.sock"),
-        rest: None,
-        fleet: None,
-        acp_sock: None,
         task_manager_sock: Some(custom.clone()),
-        database: None,
-        build: None,
-        commit: None,
-        log_file: None,
+        ..Default::default()
     };
     let observe = |label: &str| {
         let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
@@ -11690,6 +11669,7 @@ fn vm_orch_test_args(
         extra_mcp_servers: vec![],
         monitor_bootstrap: None,
         manager_feed: None,
+        acp_stdio: false,
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
@@ -17781,5 +17761,78 @@ fn the_prefix_normalization_flag_parses_a_validated_spec() {
             Cli::try_parse_from(["ah", "--agent", "agy", "--prefix-normalization", bad]).is_err(),
             "{bad}"
         );
+    }
+}
+
+/// Agent Session Supervision M2 P9b: the REST executor hands Cursor CLI its
+/// provider key as `CURSOR_API_KEY`, never as `--llm-api-key`, so a Cursor
+/// CLI launch at a custom `--llm-api` endpoint keeps an exported key (in any
+/// form of its credential role) instead of configuring the custom-endpoint
+/// placeholder, which its launcher would take for the remote LLM proxy's.
+/// No other agent changes: each applies the placeholder precedence itself.
+#[test]
+fn test_session_supervision_cursor_cli_keeps_its_exported_key_at_a_custom_endpoint() {
+    let exporting = |names: &'static [&'static str]| {
+        move |name: &str| names.contains(&name).then(|| "exported-value".to_string())
+    };
+    let keeps = AgentStartArgs::exported_credential_reaches_custom_endpoint;
+    assert!(keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+    assert!(keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["CURSOR_AUTH_TOKEN"])
+    ));
+    assert!(!keeps(AgentSoftware::CursorCli, &exporting(&[])));
+    assert!(!keeps(
+        AgentSoftware::CursorCli,
+        &exporting(&["OPENAI_API_KEY"])
+    ));
+    // The Cursor GUI and every other agent keep the placeholder path.
+    assert!(!keeps(
+        AgentSoftware::Cursor,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+    assert!(!keeps(
+        AgentSoftware::Claude,
+        &exporting(&["ANTHROPIC_API_KEY"])
+    ));
+    assert!(!keeps(
+        AgentSoftware::AntiGravity,
+        &exporting(&["CURSOR_API_KEY"])
+    ));
+}
+
+/// `--acp-stdio` hands an ACP agent's stdio to the launch's caller: it is
+/// refused without an ACP agent to hand over, with a prompt (the caller
+/// sends its own), and where the caller's pipes cannot reach (a server, a
+/// devcontainer or VM).
+#[test]
+fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
+    let cmd = Some("claude-code-acp");
+    assert!(
+        acp_stdio_launch_check(false, false, AgentSoftware::Codex, None, true, true, true).is_ok()
+    );
+    assert!(
+        acp_stdio_launch_check(true, false, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+    );
+    // The long-lived ACP host's launch (feed role host) needs it.
+    assert!(
+        acp_stdio_launch_check(true, true, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+    );
+    let error = acp_stdio_launch_check(false, true, AgentSoftware::Acp, cmd, false, false, false)
+        .expect_err("role host without --acp-stdio");
+    assert!(error.to_string().contains("--acp-stdio"), "{error}");
+    for (agent, acp_cmd, prompt, server, container) in [
+        (AgentSoftware::Claude, cmd, false, false, false),
+        (AgentSoftware::Acp, None, false, false, false),
+        (AgentSoftware::Acp, cmd, true, false, false),
+        (AgentSoftware::Acp, cmd, false, true, false),
+        (AgentSoftware::Acp, cmd, false, false, true),
+    ] {
+        let error = acp_stdio_launch_check(true, false, agent, acp_cmd, prompt, server, container)
+            .expect_err("refused");
+        assert!(error.to_string().contains("--acp-stdio"), "{error}");
     }
 }

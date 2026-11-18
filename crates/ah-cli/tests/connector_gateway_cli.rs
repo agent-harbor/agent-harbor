@@ -222,13 +222,8 @@ fn advertise_as_local_daemon(env: &Env, server: &str) {
             host: url.host_str().unwrap().to_string(),
             port: url.port().unwrap(),
         }),
-        fleet: None,
-        acp_sock: None,
-        task_manager_sock: None,
-        commit: None,
-        log_file: None,
         database: Some(env.home.join("daemon.sqlite")),
-        build: None,
+        ..Default::default()
     };
     ah_server::pidfile::write_pid_file_atomic(&pid_file(env), &pid).unwrap();
 }
@@ -782,5 +777,181 @@ async fn the_gateway_refuses_to_start_without_a_connector_policy() {
         String::from_utf8_lossy(&output.stderr).contains("no-such-connector"),
         "{}",
         text(&output)
+    );
+}
+
+/// A stand-in connector server for the decision-S tests: it appends
+/// `<label> <argv...>` to `$SERVER_LOG` and exits, so the log says which file
+/// the gateway started. The tests only ask which program ran, not what it
+/// serves.
+fn server_script(label: &str) -> String {
+    format!("#!/bin/sh\nprintf '%s %s\\n' '{label}' \"$*\" >> \"$SERVER_LOG\"\n")
+}
+
+/// Write an executable script.
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A copy of the `ah` under test in a directory of its own, so the test
+/// decides what lies beside it (the build's own `target/debug/` may hold an
+/// `ah-mcp-connector` from another test). A hard link when the file system
+/// allows one (`CARGO_TARGET_TMPDIR` is inside the target directory), else a
+/// copy; `current_exe` reports the linked path, not the original.
+struct InstalledAh {
+    _root: tempfile::TempDir,
+    bin: PathBuf,
+    path_dir: PathBuf,
+    log: PathBuf,
+}
+
+impl InstalledAh {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("decision-s-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let bin = root.path().join("bin");
+        let path_dir = root.path().join("on-path");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let ah = bin.join("ah");
+        if std::fs::hard_link(env!("CARGO_BIN_EXE_ah"), &ah).is_err() {
+            std::fs::copy(env!("CARGO_BIN_EXE_ah"), &ah).unwrap();
+        }
+        // The impostor a workspace-controlled PATH entry could plant.
+        write_script(&path_dir.join("ah-mcp-connector"), &server_script("path"));
+        let log = root.path().join("server.log");
+        Self {
+            bin,
+            path_dir,
+            log,
+            _root: root,
+        }
+    }
+
+    /// Ship the connector server beside this `ah`.
+    fn ship_server_beside_ah(&self) {
+        write_script(&self.bin.join("ah-mcp-connector"), &server_script("beside"));
+    }
+
+    /// `ah extensions connector-gateway --extension <extension> -- <command>`
+    /// with an agent that sends nothing, the impostor first on `PATH`.
+    fn gateway(&self, env: &Env, extension: &str, command: &[&str]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.path_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new(self.bin.join("ah"))
+            .args(["extensions", "connector-gateway", "--extension", extension])
+            // Nothing is held, so the server is never reached; naming one keeps
+            // the gateway from starting a daemon in the test home.
+            .args(["--server", "http://127.0.0.1:9", "--"])
+            .args(command)
+            .env("PATH", path)
+            .env("SERVER_LOG", &self.log)
+            .env("HOME", &env.home)
+            .env("AH_HOME", &env.home)
+            .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+            .env("AH_DAEMON_PID_FILE", pid_file(env))
+            .env("XDG_CONFIG_HOME", env.home.join(".config"))
+            .env("XDG_RUNTIME_DIR", &env.home)
+            .stdin(std::process::Stdio::null())
+            .reliable_output()
+            .expect("run ah");
+        env.record(
+            &format!(
+                "{} extensions connector-gateway --extension {extension} -- {}",
+                self.bin.join("ah").display(),
+                command.join(" ")
+            ),
+            &output,
+        );
+        output
+    }
+
+    /// The servers that ran, one `<label> <args>` line each.
+    fn started(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// Decision S: a built-in connector's bare `ah-mcp-connector` runs only from
+/// beside `ah`. With no server there the gateway refuses to start, naming the
+/// connector and the path it looked for, although an `ah-mcp-connector` is on
+/// `PATH`; once the server ships beside `ah`, that file runs and the one on
+/// `PATH` never does.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[test]
+fn a_builtin_connectors_server_runs_only_from_beside_ah() {
+    let env = env("a_builtin_connectors_server_runs_only_from_beside_ah");
+    let installed = InstalledAh::new();
+    // `mercury-brex-treasury` is not installed in the test home, so it
+    // resolves to the built-in Extension.
+    let command = ["ah-mcp-connector", "mercury-brex", "--mode", "read-only"];
+
+    let refused = installed.gateway(&env, "mercury-brex-treasury", &command);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    // Beside the canonical path of `ah` (the target directory may itself be
+    // reached through a link).
+    let expected = std::fs::canonicalize(&installed.bin).unwrap().join("ah-mcp-connector");
+    assert!(
+        stderr.contains("mercury-brex-treasury")
+            && stderr.contains("is not installed beside the `ah` executable")
+            && stderr.contains(&expected.display().to_string()),
+        "{}",
+        text(&refused)
+    );
+    assert_eq!(
+        installed.started(),
+        Vec::<String>::new(),
+        "no server ran, in particular not the one on PATH"
+    );
+
+    installed.ship_server_beside_ah();
+    let ran = installed.gateway(&env, "mercury-brex-treasury", &command);
+    assert!(ran.status.success(), "{}", text(&ran));
+    assert_eq!(
+        installed.started(),
+        ["beside mercury-brex --mode read-only"],
+        "the server beside ah ran with the declared arguments, and nothing from PATH"
+    );
+}
+
+/// Decision S: an installed Extension's command keeps the ordinary
+/// resolution, even when it is the bare `ah-mcp-connector` and a server ships
+/// beside `ah`. The test home installs its own `stripe-finance`
+/// ([`install_connector`]), which shadows the built-in of that name, so the
+/// gateway treats it as a third-party Extension and the spawn finds the
+/// program on `PATH`.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[test]
+fn an_installed_connectors_command_keeps_the_ordinary_resolution() {
+    let env = env("an_installed_connectors_command_keeps_the_ordinary_resolution");
+    let installed = InstalledAh::new();
+    installed.ship_server_beside_ah();
+    let ran = installed.gateway(
+        &env,
+        "stripe-finance",
+        &["ah-mcp-connector", "stripe", "--mode", "read-only"],
+    );
+    assert!(ran.status.success(), "{}", text(&ran));
+    assert_eq!(
+        installed.started(),
+        ["path stripe --mode read-only"],
+        "the installed Extension's bare command was found on PATH"
     );
 }

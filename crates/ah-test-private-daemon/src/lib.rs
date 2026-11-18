@@ -6,18 +6,20 @@
 //!
 //! Test support shared by the test crates that run real `ah` launches
 //! (`tests/e2e-tests/launcher-commands`, which re-exports it as
-//! `launcher_commands_e2e::private_daemon`, and `ah-command-trace-e2e-tests`).
+//! `launcher_commands_e2e::private_daemon`, `ah-command-trace-e2e-tests`, and
+//! `ah-cli`'s integration tests for [`no_managed_config`]).
 //! It is a crate of its own so that neither test crate depends on the other.
 //! `crates/ah-cli/tests/common/private_daemon.rs` is a different shape, kept
 //! there: it owns a whole daemon namespace for `ah-cli`'s workflow tests
 //! (endpoint aliases removed, provider calls confined to loopback) and adds an
 //! owner watchdog that stops the daemon when the test process is killed;
-//! here only `Drop` stops it.
+//! here only `Drop` stops it. Every harness that runs `ah` shares
+//! [`no_managed_config`], `ah-cli`'s included.
 //!
 //! A recorded `ah <agent> --non-interactive` launch registers its session with
 //! the local daemon and starts one when none answers
 //! (`crate::rest_cli::ensure_local_daemon_started` in `ah-cli`). The daemon it
-//! spawns (`ah --log-file <log> server start …`) has no idle timeout, so it
+//! spawns (`ah --log-file <log> daemon serve --daemon-child …`) has no idle timeout, so it
 //! outlives the launch, and without isolation it shares the caller's pid file,
 //! sockets and database, and logs to the caller's `daemon.log`.
 //!
@@ -81,7 +83,8 @@ pub type EnvChange = (&'static str, Option<PathBuf>);
 /// The environment that gives a launch its own local daemon: `HOME`, and
 /// `AH_HOME` (the daemon's `daemon.log` lands in it, never in the caller's
 /// `~/Library/Logs`), database, pid file and sockets under `root`, and no
-/// ambient log override, REST target or agent shell.
+/// ambient log override, REST target, agent shell or managed configuration
+/// (see [`no_managed_config`]).
 ///
 /// `ah_home` is normally a directory under `root`. The directories are not
 /// created here; `ah` creates the ones it writes.
@@ -94,6 +97,7 @@ pub fn private_daemon_env(root: &Path, ah_home: &Path) -> Vec<EnvChange> {
         ("AH_DAEMON_CONTROL_SOCK", Some(ah_home.join("control.sock"))),
         ("AH_SOCKET_DIR", Some(root.join("sockets"))),
         ("AH_DETACHED_RUNS_DIR", Some(root.join("detached-runs"))),
+        no_managed_config(ah_home),
         ("AH_LOG_FILE", None),
         ("AH_INSTANCE_NAME", None),
         ("AH_DETACH_AGENTS", None),
@@ -102,6 +106,44 @@ pub fn private_daemon_env(root: &Path, ah_home: &Path) -> Vec<EnvChange> {
         ("AH_REMOTE_SERVER", None),
         ("AH_REST_BASE_URL", None),
     ]
+}
+
+/// The variable naming the managed configuration file
+/// (`config_core::paths::MANAGED_CONFIG_ENV`, spelled out here so that test
+/// support does not link the configuration crate).
+pub const MANAGED_CONFIG_ENV: &str = "AH_MANAGED_CONFIG";
+
+/// The change that keeps the host's **managed** configuration away from an
+/// `ah` a test runs: [`MANAGED_CONFIG_ENV`] naming a file under `ah_home`
+/// that does not exist and that nothing creates.
+///
+/// The managed layer (`specs/Configuration.md` § "The managed layer") is not
+/// under `HOME`, so isolating `HOME` and `AH_HOME` does not isolate it: by
+/// default it is the per-account file beside the system file
+/// (`/etc/agent-harbor/users/<account>.toml`), which a host's deployment
+/// (NixOS, Home Manager) writes. A host whose file declares a server to
+/// enroll in would have every `ah` of the test, its daemon included, dial
+/// that real server, and a test's result would depend on the host's
+/// configuration (seen on a Linux test host, 2026-11-18, where
+/// `launcher_muse_basic_scenario` caught its daemon dialling the host's
+/// server).
+///
+/// A named file replaces the per-account default, and a named file that is
+/// absent is no layer and no error
+/// (`config_core::paths::managed_config_path_with_source`), so the file must
+/// not exist: whatever it held would be loaded as the managed layer. `ah`
+/// never writes it. The path is absolute because a relative value is
+/// rejected with a warning. A test that wants a managed layer names its own
+/// file instead, setting [`MANAGED_CONFIG_ENV`] after this.
+pub fn no_managed_config(ah_home: &Path) -> EnvChange {
+    (MANAGED_CONFIG_ENV, Some(absent_managed_config(ah_home)))
+}
+
+/// The file [`no_managed_config`] points [`MANAGED_CONFIG_ENV`] at, for a
+/// harness that sets the variable itself (a shell prelude, a
+/// `std::env::set_var` guard, a builder chain).
+pub fn absent_managed_config(ah_home: &Path) -> PathBuf {
+    ah_home.join("no-managed-config.toml")
 }
 
 /// Apply `changes` to `command`. A `tokio::process::Command` is reached through

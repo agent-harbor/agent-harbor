@@ -28,6 +28,14 @@
 //!   (one dialog at a time), and its answer, if it comes after the bound, is
 //!   handed to the next load.
 //!
+//! **Tests never reach the real entries** (§ "Key storage", "Keys in tests").
+//! A debug build of a process started by a test harness takes its keys from
+//! [`TEST_INJECTED_KEYS_DIR_ENV`] when the harness names a directory there,
+//! and otherwise, during a test run ([`TEST_RUN_MARKER_ENVS`]), treats the
+//! process-default OS store as absent unless the harness declared it private
+//! ([`TEST_ISOLATED_OS_STORE_ENV`]). A release build reads none of these
+//! variables ([`TestKeyCustody::of_process`]).
+//!
 //! The platform is a value ([`KeyStorePlatform`]) rather than only a `cfg`, and
 //! the credential store is injectable ([`KeyStoreSource`]), so the macOS and
 //! Windows policies are exercised by tests on every host against the
@@ -35,6 +43,7 @@
 //! [`ChatHistoryMasterKeyLoader::new`], selects the running platform and the
 //! process-wide native store.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -61,6 +70,114 @@ pub const CHAT_HISTORY_KEY_FILE_NAME: &str = "chat-history.master.key";
 /// Environment variable naming an explicit key-file path (Linux file storage,
 /// and the legacy mirror location on macOS and Windows).
 pub const CHAT_HISTORY_KEY_FILE_ENV: &str = "AH_CHAT_HISTORY_KEY_FILE";
+
+/// Test harnesses only: an absolute directory from which a **debug build**
+/// loads every key a production loader ([`ChatHistoryMasterKeyLoader::new`])
+/// asks for, as an owner-only file per entry ([`injected_key_file_name`]),
+/// created on first use. Neither the OS store nor any other key file is
+/// consulted. It covers the chat-history master key and the daemon key
+/// (`agent-harbor.daemon-db`) alike, in the daemon, the CLI and every server
+/// a test starts, because they all build their loader with
+/// [`ChatHistoryMasterKeyLoader::new`].
+///
+/// A release build ignores the variable: it is read only under
+/// `debug_assertions` ([`TestKeyCustody::of_process`]), so no setting of a
+/// shipped install can move its keys out of the OS store. This follows the
+/// proxy CA's `AH_TEST_PROXY_CA_KEY_IN_FILE`
+/// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody, "Tests").
+/// A value that is not an absolute path fails every load instead of falling
+/// back to the OS store.
+pub const TEST_INJECTED_KEYS_DIR_ENV: &str = "AH_TEST_INJECTED_KEYS_DIR";
+
+/// Test harnesses only: set to `1`, a debug build in a test run uses the
+/// process-default OS store even though no keys are injected. A harness sets
+/// it when it gave the process a private store: a macOS login Keychain in the
+/// test's own `HOME` (`tests/common/isolated_keychain.rs`), or a Secret
+/// Service on a private session bus. Ignored by release builds.
+pub const TEST_ISOLATED_OS_STORE_ENV: &str = "AH_TEST_ISOLATED_OS_STORE";
+
+/// Variables whose presence marks a test run: cargo-nextest sets
+/// `NEXTEST_RUN_ID` in every test process
+/// (<https://nexte.st/docs/configuration/env-vars/>), and
+/// `scripts/run-test-suite.sh` exports `AH_TEST_SUITE_RUN_ID`. Processes a
+/// test starts inherit them unless the test clears the environment.
+pub const TEST_RUN_MARKER_ENVS: [&str; 2] = ["NEXTEST_RUN_ID", "AH_TEST_SUITE_RUN_ID"];
+
+/// How this process's production key loaders find their keys: the
+/// production policy, or one of the test-harness arrangements above.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestKeyCustody {
+    /// The production policy (every release build, and a debug build outside
+    /// a test run).
+    Production,
+    /// Keys are files in this directory ([`TEST_INJECTED_KEYS_DIR_ENV`]).
+    Injected(PathBuf),
+    /// [`TEST_INJECTED_KEYS_DIR_ENV`] is set to something that is not an
+    /// absolute path; every load fails.
+    InvalidInjection(OsString),
+    /// A test run without injected keys: the process-default OS store is
+    /// treated as absent, so the real entry is never read or created. On
+    /// Linux the loader then uses its key file, as on a host without a
+    /// Secret Service; on macOS and Windows the key is unavailable.
+    TestRunWithoutOsStore,
+    /// A test run whose harness declared the process-default OS store private
+    /// ([`TEST_ISOLATED_OS_STORE_ENV`]).
+    IsolatedOsStore,
+}
+
+impl TestKeyCustody {
+    /// This process's custody: [`Self::resolve`] over the build kind and the
+    /// process environment.
+    pub fn of_process() -> Self {
+        Self::resolve(cfg!(debug_assertions), |name| std::env::var_os(name))
+    }
+
+    /// The custody of a `debug_build` (or release) process whose environment
+    /// is `var`. A release build is always [`Self::Production`].
+    pub fn resolve(debug_build: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
+        if !debug_build {
+            return Self::Production;
+        }
+        if let Some(dir) = var(TEST_INJECTED_KEYS_DIR_ENV) {
+            let path = PathBuf::from(&dir);
+            return if path.is_absolute() {
+                Self::Injected(path)
+            } else {
+                Self::InvalidInjection(dir)
+            };
+        }
+        let in_test_run = TEST_RUN_MARKER_ENVS
+            .iter()
+            .any(|name| var(name).is_some_and(|value| !value.is_empty()));
+        if !in_test_run {
+            return Self::Production;
+        }
+        if var(TEST_ISOLATED_OS_STORE_ENV).is_some_and(|value| value == "1") {
+            Self::IsolatedOsStore
+        } else {
+            Self::TestRunWithoutOsStore
+        }
+    }
+}
+
+/// The file name of entry `service`/`account` in an injected key directory:
+/// `<service>.<account>.key`, with every character other than ASCII letters,
+/// digits, `.`, `-` and `_` replaced by `_`, so an entry name can never name
+/// a path outside the directory.
+pub fn injected_key_file_name(service: &str, account: &str) -> String {
+    let clean = |part: &str| -> String {
+        part.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!("{}.{}.key", clean(service), clean(account))
+}
 
 /// `[history] key-storage`: where the master key may be kept
 /// ([`ah_domain_types::history_key_storage::HistoryKeyStorage`], shared with
@@ -212,6 +329,9 @@ pub struct ChatHistoryMasterKeyLoader {
     interaction: KeystoreInteraction,
     /// Overrides [`KeystoreInteraction::wait_bound`] (tests).
     wait_bound: Option<Duration>,
+    /// Where a test harness keeps this process's keys ([`TestKeyCustody`]);
+    /// applies only while the store is [`KeyStoreSource::ProcessDefault`].
+    test_custody: TestKeyCustody,
     /// The load currently running, or finished but not yet collected. Shared
     /// by clones, so a daemon that clones its loader still raises one dialog
     /// at a time.
@@ -223,6 +343,9 @@ impl ChatHistoryMasterKeyLoader {
     /// production Keychain entry, and the default key-file path. It may not
     /// prompt ([`KeystoreInteraction::NotAllowed`]) unless
     /// [`Self::with_interaction`] says a user can answer.
+    ///
+    /// In a debug build started by a test harness, the process's
+    /// [`TestKeyCustody`] applies: injected keys, or no OS store.
     pub fn new(storage: ChatHistoryKeyStorage) -> Self {
         Self {
             service: CHAT_HISTORY_KEYCHAIN_SERVICE.to_string(),
@@ -233,8 +356,22 @@ impl ChatHistoryMasterKeyLoader {
             store: KeyStoreSource::ProcessDefault,
             interaction: KeystoreInteraction::NotAllowed,
             wait_bound: None,
+            test_custody: TestKeyCustody::of_process(),
             in_flight: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Apply `custody` instead of the process's [`TestKeyCustody`] (tests of
+    /// the custody itself).
+    #[must_use]
+    pub fn with_test_custody(mut self, custody: TestKeyCustody) -> Self {
+        self.test_custody = custody;
+        self
+    }
+
+    /// The test-harness custody this loader applies.
+    pub const fn test_custody(&self) -> &TestKeyCustody {
+        &self.test_custody
     }
 
     /// Whether the OS store may ask the user (a Keychain dialog).
@@ -395,6 +532,27 @@ impl ChatHistoryMasterKeyLoader {
 
     /// The load itself, on the worker thread: may block on the store.
     fn load_now(&self) -> ChatHistoryResult<SymmetricKey> {
+        // A test harness's custody replaces the process-default store only;
+        // a loader given an explicit store (`with_store`) uses that store.
+        if matches!(self.store, KeyStoreSource::ProcessDefault) {
+            match &self.test_custody {
+                TestKeyCustody::Injected(dir) => return self.load_injected_key(dir),
+                TestKeyCustody::InvalidInjection(value) => {
+                    return Err(ChatHistoryError::KeyUnavailable(format!(
+                        "{TEST_INJECTED_KEYS_DIR_ENV} must name an absolute directory, not \
+                         {value:?}"
+                    )));
+                }
+                TestKeyCustody::TestRunWithoutOsStore => {
+                    return self.without_store(StoreProblem::Absent(format!(
+                        "a test run never uses {} (set {TEST_INJECTED_KEYS_DIR_ENV} to inject \
+                         keys)",
+                        self.platform.store_name()
+                    )));
+                }
+                TestKeyCustody::Production | TestKeyCustody::IsolatedOsStore => {}
+            }
+        }
         if matches!(self.storage, ChatHistoryKeyStorage::File) && !self.platform.allows_key_file() {
             tracing::warn!(
                 store = self.platform.store_name(),
@@ -567,6 +725,14 @@ impl ChatHistoryMasterKeyLoader {
         ChatHistoryError::KeyUnavailable(format!("{why} {}", self.platform.approval_remedy()))
     }
 
+    /// A test harness's injected key for this entry: read it from `dir`, or
+    /// create it there (owner-only, atomically) on first use.
+    fn load_injected_key(&self, dir: &Path) -> ChatHistoryResult<SymmetricKey> {
+        let path = dir.join(injected_key_file_name(&self.service, &self.account));
+        tracing::debug!(path = %path.display(), "loading a test harness's injected key");
+        read_or_create_key_file(&path)
+    }
+
     /// Linux file storage: read the key file, or create it.
     fn load_or_create_key_file(&self) -> ChatHistoryResult<SymmetricKey> {
         let Some(path) = self.key_file.as_deref() else {
@@ -580,27 +746,7 @@ impl ChatHistoryMasterKeyLoader {
             "the chat history key is kept in a key file; any process running as this user can \
              read it (configure a Secret Service to keep it in the OS store)"
         );
-        for _ in 0..2 {
-            if let Some(key) = read_key_file(path)? {
-                return Ok(key);
-            }
-            let fresh = SymmetricKey::generate();
-            match create_secret_file(path, fresh.as_bytes()) {
-                Ok(SecretFileCreation::Created) => return Ok(fresh),
-                // Another process created it first: read theirs.
-                Ok(SecretFileCreation::AlreadyExists) => {}
-                Err(err) => {
-                    return Err(ChatHistoryError::KeyUnavailable(format!(
-                        "could not create the key file {}: {err}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        Err(ChatHistoryError::KeyUnavailable(format!(
-            "the key file {} disappeared while it was being created",
-            path.display()
-        )))
+        read_or_create_key_file(path)
     }
 
     /// Read a legacy mirror for import. A malformed or unreadable mirror holds
@@ -647,6 +793,32 @@ impl ChatHistoryMasterKeyLoader {
             ),
         }
     }
+}
+
+/// Read the key file at `path`, or create it with a fresh key (owner-only,
+/// never replacing a file another process created first).
+fn read_or_create_key_file(path: &Path) -> ChatHistoryResult<SymmetricKey> {
+    for _ in 0..2 {
+        if let Some(key) = read_key_file(path)? {
+            return Ok(key);
+        }
+        let fresh = SymmetricKey::generate();
+        match create_secret_file(path, fresh.as_bytes()) {
+            Ok(SecretFileCreation::Created) => return Ok(fresh),
+            // Another process created it first: read theirs.
+            Ok(SecretFileCreation::AlreadyExists) => {}
+            Err(err) => {
+                return Err(ChatHistoryError::KeyUnavailable(format!(
+                    "could not create the key file {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(ChatHistoryError::KeyUnavailable(format!(
+        "the key file {} disappeared while it was being created",
+        path.display()
+    )))
 }
 
 /// A wait bound for messages: whole seconds, or milliseconds below a second.

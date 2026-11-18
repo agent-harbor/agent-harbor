@@ -1,0 +1,79 @@
+#+TITLE: The daemon process still opens foreign SQLite databases outside the session writers
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-18)
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ fc7fac0fda2c (`session-archive`, origin/agents), with SDS3 step 1 applied
+  :area: crates/ah-cli/src/daemon/runtime.rs (the processes that run the REST server), and the call sites below
+  :END:
+
+* Observed
+
+  SDS3 step 1 moved the goose and opencode session writers' foreign SQLite
+  work out of the daemon process (=ah session-file writer-helper=). An audit
+  of every =ah_foreign_sqlite= caller and every raw SQLite open, traced from
+  the daemon's entry points (=run_unified_server=, which runs =ah daemon= and
+  =ah agent access-point=), found these paths still parsing a database Agent
+  Harbor did not create inside the daemon process:
+
+  - =POST /ask= (=CliAskService::ask=):
+    - provider discovery, =agent-browser-profiles-utils= =verify_profile_cookies=
+      (the managed profile's Chromium =Cookies=);
+    - login acquisition after an authentication error,
+      =ah-browser-detect= =classify_chromium_store=, and the importer's
+      =validate_sqlite_cookie_store= and =read_chromium_cookies=, which hands a
+      validated =PrivateSnapshot= copy to =rookie=, whose own SQLite then
+      parses it in the daemon;
+    - agent discovery with Cursor installed, =ah_agents::cursor=
+      =extract_all_cursor_auth_data= (=state.vscdb=).
+  - =GET /onboard/browser-profiles= and =POST /onboard/migrate-cookies=:
+    =browser-credentials-migration= Chromium and Firefox cookie reads, and the
+    read-write open of the managed profile's cookie store.
+  - A fleet session the daemon's own enrollment pool runs as the daemon's
+    user (=InVmLocalServices=, =run_native_session_event_uploader= with no
+    =drop_target=): the goose, opencode and agy watchers and the recorder
+    ingest's declared-session lookups. With a =drop_target= the same work
+    already runs in a child.
+  - =POST /semantic-search=, its status, and =POST /tasks= through
+    =query_semantic_index=: =SqliteSemanticIndex::open= opens
+    =<workspace>/.ah/semantic-index.db= read-write with a plain
+    =rusqlite::Connection::open=. Agent Harbor creates that file, but it lives
+    in a workspace an agent can write, so its content is not Agent Harbor's.
+
+  The standalone =ah-rest-server= binary (=crates/ah-rest-server/src/main.rs=)
+  installs no session writer helper, so its writers still run in-process.
+
+* Expected
+
+  specs/Encrypted-Chat-History-Database.md § "Page-level encryption of the
+  history database (SDS2, SDS3)", "Foreign opens leave the daemon", and the
+  SDS2 isolation condition in specs/Sensitive-Data-Sources.md: the history
+  key must never share a process with the parse of a foreign database. The
+  daemon will hold the history key (SDS3's live cutover), so none of these
+  parses may run in it. Each path moves to a helper process with a bounded
+  contract, as =ah history read-apple-messages= and =ah session-file
+  writer-helper= do, before the daemon keys =history.sqlite=.
+
+* Notes
+
+  - Until then, keying =history.sqlite= in the daemon would make the first of
+    the two (a history read or one of these opens) succeed and every later
+    one of the other kind fail (=KeyHolderProcess= or
+    =ForeignDatabaseAlreadyOpened=).
+  - The semantic index is a judgement call on "foreign": it may instead be
+    opened with =ah_foreign_sqlite='s hardening as an untrusted file, but the
+    isolation condition still requires another process.
+
+* Resolution (2026-11-18)
+
+  Every path listed above now runs in a helper process: the generic
+  =ah_foreign_helper= (=ah foreign-helper <operation>=) for Cursor,
+  the cookie stores, the =v11= probe, the profile cookie check, the importer
+  and the semantic index; the native-session child for the watchers without
+  a drop target. The daemon and the standalone =ah-rest-server= declare
+  =require_isolation= and install the helpers; in such a process a routed
+  operation without a helper fails, and the hardened open itself refuses
+  (=ForeignSqliteError::IsolatedProcess=), so any missed path is an error.
+  See specs/Encrypted-Chat-History-Database.md, "Foreign opens leave the
+  daemon".

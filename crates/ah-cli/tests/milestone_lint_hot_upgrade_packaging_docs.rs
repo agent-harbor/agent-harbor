@@ -912,6 +912,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`llm-api-proxy`",
             aliases: &["`llm-api-proxy`"],
         },
+        // The built-in SaaS connector server, shipped beside `ah` in every
+        // package (decision S, specs/Department-SaaS-Connectors.md).
+        "ah-mcp-connector" | "ah-mcp-connector-musl" => ComponentRequirement {
+            canonical: "`ah-mcp-connector`",
+            aliases: &["`ah-mcp-connector`"],
+        },
         "ah-lib" | "ah-lib-docker" => ComponentRequirement {
             canonical: "`ah-lib` runtime assets",
             aliases: &["`ah-lib` runtime assets"],

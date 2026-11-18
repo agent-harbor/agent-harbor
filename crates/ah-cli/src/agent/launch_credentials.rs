@@ -26,6 +26,13 @@
 //!
 //! [`AdapterSelection::pool_key`] names the account, so the server keys its
 //! adapter processes by (agent, account).
+//!
+//! An operator may pin the server to one stored account (`--account`,
+//! `specs/ACP.md` § "An operator's account pin", approved 2026-11-17). The
+//! selection is then made for the same launch with that `--account`, through
+//! the launcher's own label handling
+//! ([`AgentStartArgs::bind_explicit_account`]) and resolution, and it never
+//! falls back: a pin that cannot be honoured fails the session.
 
 use std::path::{Path, PathBuf};
 
@@ -94,6 +101,9 @@ pub struct AdapterSelectionRequest<'a> {
     /// The ACP session the selection is made for; names the capture session
     /// in remote mode.
     pub session_id: &'a str,
+    /// The operator's account pin (the server's `--account`), as given: the
+    /// session runs on that account or is not started.
+    pub account: Option<&'a str>,
 }
 
 /// The selection made for one session, before anything is started.
@@ -206,6 +216,15 @@ pub async fn select_for_adapter(
         remote_launch.as_ref().map(remote_llm_proxy::RemoteLlmProxyLaunch::served_agent)
     });
     let Some(served_agent) = served_agent else {
+        // An adapter of no known agent has no account to carry the pin; it
+        // is refused rather than left to its own login, which would be
+        // another account than the one pinned.
+        if let Some(account) = request.account {
+            anyhow::bail!(
+                "the ACP adapter `{command}` names no agent Agent Harbor knows, so it cannot run \
+                 on the pinned account {account:?}; the session is not started on any other login"
+            );
+        }
         // Unreachable in remote mode, which refuses an unknown adapter above.
         tracing::info!(
             adapter = %command,
@@ -225,7 +244,14 @@ pub async fn select_for_adapter(
         });
     };
 
-    let mut launch = Box::new(adapter_launch_args(served_agent, request.cwd));
+    let mut launch = Box::new(adapter_launch_args(
+        served_agent,
+        request.cwd,
+        request.account,
+    ));
+    launch
+        .bind_explicit_account()
+        .with_context(|| format!("pin the account of the ACP adapter `{command}`"))?;
     let selection = launch
         .select_launch_account(
             remote_launch,
@@ -267,12 +293,19 @@ pub async fn release_adapter_projections() {
 }
 
 /// The launch an adapter's selection is made for: `ah agent start --agent
-/// <served agent> --home-isolation host --non-interactive` without a sandbox
-/// and without `--account`, in `cwd`. An adapter runs with the server's HOME
-/// and outside any sandbox, and nobody is there to answer a prompt, so the
-/// account is chosen by the selection policy
-/// (`specs/Credentials-Management.md` § "Stored accounts with the host HOME").
-fn adapter_launch_args(agent: AgentSoftware, cwd: Option<&Path>) -> AgentStartArgs {
+/// <served agent> --home-isolation host --non-interactive` without a sandbox,
+/// in `cwd`, and with `--account` only when the operator pinned one. An
+/// adapter runs with the server's HOME and outside any sandbox, and nobody is
+/// there to answer a prompt, so without a pin the account is chosen by the
+/// selection policy (`specs/Credentials-Management.md` § "Stored accounts with
+/// the host HOME"). The served agent is named, as `--agent` names it, so a pin
+/// is narrowed to that agent's accounts and a label of another agent's account
+/// is refused ([`AgentStartArgs::pinned_account_agent`]).
+fn adapter_launch_args(
+    agent: AgentSoftware,
+    cwd: Option<&Path>,
+    account: Option<&str>,
+) -> AgentStartArgs {
     use clap::Parser as _;
 
     #[derive(clap::Parser)]
@@ -286,7 +319,8 @@ fn adapter_launch_args(agent: AgentSoftware, cwd: Option<&Path>) -> AgentStartAr
     args.sandbox = false;
     args.non_interactive = true;
     args.cwd = cwd.map(Path::to_path_buf);
-    args.account = None;
+    args.launch_affinity.agent_pinned = true;
+    args.account = account.map(str::to_string);
     args.accounts_strategy = None;
     // Read from the server's environment by the flags' `env` defaults, and
     // not the adapter's: an access-point session has no session row, and the
@@ -525,7 +559,7 @@ mod tests {
     fn the_selection_is_a_host_home_unsandboxed_non_interactive_launch() {
         let _session = EnvGuard::set("AH_SESSION_ID", "outer-session");
         let _bridge = EnvGuard::set("AH_ACP_AGENT_CMD", "codex-acp");
-        let args = adapter_launch_args(AgentSoftware::Claude, Some(Path::new("/work")));
+        let args = adapter_launch_args(AgentSoftware::Claude, Some(Path::new("/work")), None);
         assert_eq!(args.agent, AgentSoftware::Claude);
         assert_eq!(args.home_isolation, HomeIsolationMode::Host);
         assert!(!args.sandbox);
@@ -538,6 +572,53 @@ mod tests {
         assert_eq!(args.accounts_strategy, None);
         assert_eq!(args.session_id, None);
         assert_eq!(args.acp_agent_cmd, None);
+        assert!(
+            args.launch_affinity.agent_pinned,
+            "the adapter names its agent, as `--agent` does"
+        );
+    }
+
+    /// An operator's pin is the launch's `--account`, bound as a launcher
+    /// binds it: a label of the served agent's account is reduced to the bare
+    /// name and narrows the lookup to that agent, a bare name is narrowed to
+    /// the served agent, and a label of another agent's account is refused,
+    /// naming both agents (`specs/ACP.md` § "An operator's account pin").
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_pin_is_the_launchs_account_narrowed_to_the_served_agent() {
+        let mut labelled = adapter_launch_args(AgentSoftware::Claude, None, Some("claude:pinned"));
+        labelled.bind_explicit_account().expect("the served agent's label binds");
+        assert_eq!(labelled.account.as_deref(), Some("pinned"));
+        assert_eq!(
+            labelled.launch_affinity.explicit_account_agent,
+            Some(AgentSoftware::Claude)
+        );
+        assert_eq!(labelled.accounts_strategy, None, "a pin takes no strategy");
+
+        let mut bare = adapter_launch_args(AgentSoftware::Claude, None, Some("pinned"));
+        bare.bind_explicit_account().expect("a bare name binds");
+        assert_eq!(bare.account.as_deref(), Some("pinned"));
+        assert_eq!(
+            bare.launch_affinity.explicit_account_agent,
+            Some(AgentSoftware::Claude),
+            "a bare pin is looked up among the served agent's accounts only"
+        );
+
+        let mut foreign = adapter_launch_args(AgentSoftware::Claude, None, Some("codex:pinned"));
+        let error = foreign
+            .bind_explicit_account()
+            .expect_err("another agent's label is refused")
+            .to_string();
+        assert!(
+            error.contains("names a codex account") && error.contains("needs a claude account"),
+            "the refusal names both agents: {error}"
+        );
+
+        let mut malformed = adapter_launch_args(AgentSoftware::Claude, None, Some(""));
+        assert!(
+            malformed.bind_explicit_account().is_err(),
+            "an empty pin names no account"
+        );
     }
 
     /// Restores a process environment variable on drop.

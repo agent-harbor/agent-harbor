@@ -383,6 +383,11 @@ struct PoolShared {
     /// The executable that serves the adapters' group watchdogs (this
     /// process's own; `None` starts none).
     group_watchdog: Option<PathBuf>,
+
+    /// The operator's account pin (`--account`): every session's adapter
+    /// runs on this account or the session is not started (`specs/ACP.md`
+    /// § "An operator's account pin"). `None` selects per session.
+    account_pin: Option<String>,
 }
 
 impl PoolShared {
@@ -428,7 +433,11 @@ impl PoolShared {
 }
 
 impl AgentProcessPool {
-    fn new(idle_timeout: Duration, group_watchdog: Option<PathBuf>) -> Self {
+    fn new(
+        idle_timeout: Duration,
+        group_watchdog: Option<PathBuf>,
+        account_pin: Option<String>,
+    ) -> Self {
         Self {
             shared: Arc::new(PoolShared {
                 processes: RwLock::new(HashMap::new()),
@@ -438,6 +447,7 @@ impl AgentProcessPool {
                 retiring: tokio::sync::Mutex::new(()),
                 retirements: tokio::sync::RwLock::new(()),
                 group_watchdog,
+                account_pin,
             }),
         }
     }
@@ -446,10 +456,12 @@ impl AgentProcessPool {
     /// the session among its sessions.
     ///
     /// The session's account is selected first, in every case
-    /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
+    /// ([`crate::agent::launch_credentials::select_for_adapter`]), on the
+    /// operator's pinned account when there is one: an adapter
     /// already carrying that account is reused; otherwise a new one is
     /// started with that account's credentials. A selection that fails fails
-    /// the session and starts nothing. The session_registry is used for
+    /// the session and starts nothing; a pin is never replaced by another
+    /// account. The session_registry is used for
     /// message routing.
     async fn get_or_spawn(
         &self,
@@ -471,6 +483,7 @@ impl AgentProcessPool {
                 adapter: &agent.cmd,
                 cwd,
                 session_id,
+                account: pool.account_pin.as_deref(),
             },
         )
         .await?;
@@ -2113,6 +2126,67 @@ pub struct FleetServerIdentityArgs {
 /// `--server-token-key` is absent (Self-Hosted-Fleet.md §3.3).
 const DEFAULT_TOKEN_SIGNING_KEY_FILE: &str = "token-signing.key";
 
+/// The token-signing key file a server given no `--server-token-key` uses, or
+/// `None` when it has none: an API-key hub with no `AH_JWT_SECRET` uses
+/// [`default_token_signing_key_path`], so its exchanged sessions are signed
+/// with a key that survives restarts (Self-Hosted-Fleet.md §3.3); a server
+/// with no API-key authentication gets no file. Shared with `ah daemon
+/// serve`, the on-demand spawn, so that it signs as `ah server start
+/// --no-access-point-loop` does.
+fn implicit_token_signing_key_path() -> Result<Option<PathBuf>> {
+    if crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
+        || !crate::daemon::runtime::api_key_auth_configured_from_env()
+    {
+        return Ok(None);
+    }
+    default_token_signing_key_path().map(Some)
+}
+
+/// The token-signing key of a per-user daemon started with no identity
+/// options (`ah daemon serve`, the on-demand spawn): the one `ah server start
+/// --no-access-point-loop` loads with the same environment
+/// ([`implicit_token_signing_key_path`], generated when absent).
+pub(crate) async fn per_user_daemon_token_signing_key()
+-> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
+    load_token_signing_key_at(
+        implicit_token_signing_key_path()?,
+        ah_rest_server::enrollment::persistent::GenerationPolicy::GenerateIfAbsent,
+    )
+    .await
+}
+
+/// Load the token-signing key at `path` (generating it under `policy`), or
+/// none when there is no `path`.
+async fn load_token_signing_key_at(
+    path: Option<PathBuf>,
+    policy: ah_rest_server::enrollment::persistent::GenerationPolicy,
+) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
+    use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
+
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let (key, origin) = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || TokenSigningKey::load_or_generate(&path, policy)
+    })
+    .await
+    .context("join token-signing key loader")?
+    .with_context(|| {
+        format!(
+            "token-signing key {} could not be loaded or generated; pass \
+             --server-token-key <PATH> to use another file",
+            path.display()
+        )
+    })?;
+    if origin == MaterialOrigin::Generated {
+        info!(path = %path.display(), "generated a persistent token-signing key (first start)");
+    } else {
+        info!(path = %path.display(), "loaded the persistent token-signing key");
+    }
+    Ok(Some(Arc::new(key)))
+}
+
 /// The default token-signing key path: [`DEFAULT_TOKEN_SIGNING_KEY_FILE`] in
 /// the agent-harbor state directory, resolved by the same
 /// `ah_domain_types::ah_state_base_dir` that places the state database
@@ -2222,6 +2296,12 @@ pub struct AccessPointArgs {
         value_name = "BOOL"
     )]
     pub acp_standard_agents: bool,
+
+    /// The operator's account pin. Only `ah agent access-point` sets it
+    /// ([`AgentAccessPointArgs::account`]); `ah server` has no `--account`
+    /// (`specs/ACP.md` § "An operator's account pin").
+    #[arg(skip)]
+    pub account: Option<String>,
 
     // --- Fleet service flags (M11.1) ---
     /// Address to listen for fleet executor connections (e.g., "0.0.0.0:4433").
@@ -2443,6 +2523,40 @@ pub struct AccessPointArgs {
     pub server_llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
+/// `ah agent access-point`: the access point's flags, and the operator's
+/// account pin, which only this command takes (`specs/ACP.md` § "An
+/// operator's account pin", approved 2026-11-17). `ah server` and
+/// `ah server start` take [`AccessPointArgs`] alone and so have no
+/// `--account`: a server may start many sessions on different accounts.
+#[derive(Debug, Clone, Args)]
+pub struct AgentAccessPointArgs {
+    /// The access point's own flags, shared with `ah server`.
+    #[command(flatten)]
+    pub access_point: AccessPointArgs,
+
+    /// Pin every session's adapter to this stored account: its name or
+    /// alias, or the `<agent>:<name>` label `ah accounts list` prints, as
+    /// `ah agent start --account` takes it. Never falls back: a session whose
+    /// adapter cannot run on it fails, and no other account is tried
+    /// (`specs/ACP.md` § "An operator's account pin"). Default: the account is
+    /// selected per session.
+    #[arg(
+        long = "account",
+        value_name = "NAME",
+        conflicts_with = "no_access_point_loop"
+    )]
+    pub account: Option<String>,
+}
+
+impl AgentAccessPointArgs {
+    /// Run the access point with the pin, if one was given.
+    pub async fn run(self) -> Result<()> {
+        let mut access_point = self.access_point;
+        access_point.account = self.account;
+        access_point.run().await
+    }
+}
+
 impl AccessPointArgs {
     fn executor_peer_policy(&self) -> PeerPolicy {
         let default_uri = self.fleet_identity.default_executor_spiffe_pattern();
@@ -2629,6 +2743,14 @@ impl AccessPointArgs {
             let _ = std::fs::remove_file(&uds);
         }
 
+        // A malformed pin stops the server before it listens; whether the
+        // account exists and serves the adapter's agent is decided by each
+        // session's selection (`specs/ACP.md` § "An operator's account pin").
+        if let Some(account) = &self.account {
+            crate::agent::account_resolution::LaunchAccount::parse(account)
+                .context("the access point's --account pin")?;
+            info!(account = %account, "every access-point session is pinned to this account");
+        }
         let commands = build_agent_commands(&self)?;
         let agents = build_agent_descriptors(commands).await?;
 
@@ -2668,7 +2790,8 @@ impl AccessPointArgs {
         );
         #[cfg(not(unix))]
         let group_watchdog = None;
-        let agent_pool = AgentProcessPool::new(adapter_idle_timeout, group_watchdog);
+        let agent_pool =
+            AgentProcessPool::new(adapter_idle_timeout, group_watchdog, self.account.clone());
         info!(
             idle_timeout_secs = adapter_idle_timeout.as_secs(),
             "Agent process pool initialized"
@@ -3800,13 +3923,10 @@ impl AccessPointArgs {
         if let Some(path) = self.fleet_identity.server_token_key.clone() {
             return Ok(Some(path));
         }
-        if self.fleet_identity.require_existing_identity
-            || crate::daemon::runtime::nonempty_env("AH_JWT_SECRET").is_some()
-            || !crate::daemon::runtime::api_key_auth_configured_from_env()
-        {
+        if self.fleet_identity.require_existing_identity {
             return Ok(None);
         }
-        default_token_signing_key_path().map(Some)
+        implicit_token_signing_key_path()
     }
 
     /// Whether this process idles out (Auto-Daemonization.md §_Activity and
@@ -3837,31 +3957,11 @@ impl AccessPointArgs {
     async fn load_token_signing_key(
         &self,
     ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
-        use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
-
-        let Some(path) = self.token_signing_key_path()? else {
-            return Ok(None);
-        };
-        let policy = self.fleet_identity.generation_policy();
-        let (key, origin) = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || TokenSigningKey::load_or_generate(&path, policy)
-        })
+        load_token_signing_key_at(
+            self.token_signing_key_path()?,
+            self.fleet_identity.generation_policy(),
+        )
         .await
-        .context("join token-signing key loader")?
-        .with_context(|| {
-            format!(
-                "token-signing key {} could not be loaded or generated; pass \
-                 --server-token-key <PATH> to use another file",
-                path.display()
-            )
-        })?;
-        if origin == MaterialOrigin::Generated {
-            info!(path = %path.display(), "generated a persistent token-signing key (first start)");
-        } else {
-            info!(path = %path.display(), "loaded the persistent token-signing key");
-        }
-        Ok(Some(Arc::new(key)))
     }
 
     async fn build_server_tls(
@@ -7644,6 +7744,37 @@ mod tests {
         args: AccessPointArgs,
     }
 
+    /// `ah agent access-point`'s arguments, parsed as clap parses them.
+    #[derive(Parser, Debug)]
+    struct AgentAccessPointCli {
+        #[command(flatten)]
+        args: AgentAccessPointArgs,
+    }
+
+    /// The operator's account pin (`specs/ACP.md` § "An operator's account
+    /// pin"): `ah agent access-point --account` is taken as given, absent by
+    /// default, and refused with `--no-access-point-loop`, which starts no
+    /// adapter; the server's own arguments have no `--account`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_agent_access_point_takes_an_account_pin() {
+        let pinned = AgentAccessPointCli::try_parse_from(["ah", "--account", "claude:pinned"])
+            .expect("--account parses");
+        assert_eq!(pinned.args.account.as_deref(), Some("claude:pinned"));
+        let unpinned = AgentAccessPointCli::try_parse_from(["ah"]).expect("no flags parse");
+        assert_eq!(
+            unpinned.args.account, None,
+            "the default selects per session"
+        );
+        let error =
+            AgentAccessPointCli::try_parse_from(["ah", "--account", "x", "--no-access-point-loop"])
+                .expect_err("a pin needs the access-point loop");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let error = TestCli::try_parse_from(["ah", "--account", "x"])
+            .expect_err("the server's arguments take no pin");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
     // Self-Hosted-Fleet M3: a hub listening on 0.0.0.0 must present a fleet
     // certificate valid for the address it advertises in
     // AH_EXECUTOR_GATEWAY_URL, or executors enrolling by IP fail TLS.
@@ -7931,7 +8062,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stale_idle_timer_does_not_retire_the_adapter() {
         const IDLE: Duration = Duration::from_secs(2);
-        let pool = AgentProcessPool::new(IDLE, None);
+        let pool = AgentProcessPool::new(IDLE, None, None);
         let adapter = pooled_test_adapter(&pool).await;
 
         join_test_adapter(&pool, &adapter, "first").await;
@@ -7993,7 +8124,7 @@ mod tests {
     /// adapter had already left the pool when the stop drained it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_waits_for_retirements_in_flight() {
-        let pool = AgentProcessPool::new(Duration::from_secs(600), None);
+        let pool = AgentProcessPool::new(Duration::from_secs(600), None, None);
         let adapter = pooled_test_adapter(&pool).await;
         // An idle timer's retirement, held in flight after it took the
         // adapter out of the pool.
@@ -8458,14 +8589,7 @@ mod tests {
             version: "test".to_string(),
             started_at: "2026-06-22T00:00:00Z".to_string(),
             control_sock: dir.path().join("daemon.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -8495,14 +8619,7 @@ mod tests {
             version: "test".to_string(),
             started_at: "2026-06-22T00:00:00Z".to_string(),
             control_sock: dir.path().join("daemon.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: None,
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -8761,6 +8878,7 @@ mod tests {
             acp_uds: None,
             acp_agent_cmd: vec![],
             acp_standard_agents: true,
+            account: None,
             fleet_listen: None,
             fleet_name: None,
             fleet_config: None,
@@ -8819,6 +8937,7 @@ mod tests {
             acp_uds: None,
             acp_agent_cmd: vec![],
             acp_standard_agents: true,
+            account: None,
             fleet_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),

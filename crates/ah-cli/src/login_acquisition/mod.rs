@@ -7,7 +7,7 @@
 //! Linux/macOS, best-effort browser-session import before interactive fallback.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod import;
+pub(crate) mod import;
 
 mod gateway;
 pub use gateway::{RestLoginRequestGateway, discover_rest_login_gateway};

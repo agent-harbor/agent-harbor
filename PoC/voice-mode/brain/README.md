@@ -178,6 +178,14 @@ starts the adapter (agent-harbor `specs/ACP.md`, "Credentials"). `AH_BIN`
 names the `ah` to use (default: `ah` on PATH) and `AH_ACP_ADAPTER` the
 adapter (default: `claude-code-acp`).
 
+`AH_ACP_ACCOUNT` pins the access point to one stored account: when it is set
+and not empty, `ah-acp-agent.sh` passes it as `--account <value>` (a name, an
+alias, or the `<agent>:<name>` label `ah accounts list` prints). Every brain
+session then runs on that account or fails with the reason; ah never falls
+back to another account (agent-harbor `specs/ACP.md`, "An operator's account
+pin"). It needs an `ah` built after 2026-11-17; an older one refuses the
+flag and the brain fails at start. Unset, ah selects the account per session.
+
 On this route `run.sh` gives `brain.py`
 `--agent-command "ah-acp-agent.sh <ah> <adapter>"`. `brain.py` starts that
 script as its agent, and the script:

@@ -41,8 +41,9 @@
 //! The candidate is admitted iff it passes every gated window; the window with
 //! the largest load is the binding one. When the gate has no information
 //! (no capacity, a stale or unusable reading, no estimate, no window to test)
-//! it is [`AdmissionOutcome::Unavailable`] and the shipped per-account cap
-//! applies (`MAS-INV4`, [`concurrency_bound`]).
+//! it is [`AdmissionOutcome::Unavailable`] and a per-account cap applies
+//! (`MAS-INV4`, [`concurrency_bound`]): the configured one when the account
+//! has no window of 24 hours or less, the shipped one otherwise.
 //!
 //! Burns, totals, capacities and the background drain share the account's
 //! capacity unit (`#mas-forecast` § Capacity units); burns and drains are in
@@ -251,7 +252,9 @@ pub struct SessionProgress {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountGateInput {
     /// The account's windows. [`admission_windows`] prepares them by the
-    /// account's 5-hour state; windows longer than 24 hours are ignored.
+    /// account's 5-hour state. The gate tests only those of 24 hours or less;
+    /// a longer one (the weekly window) only tells an account with no binding
+    /// window from one with no reading at all (`without_binding_window`).
     pub windows: Vec<GateWindow>,
     /// The live sessions on the account, including bindings made without
     /// admission (named, affinity, restored, load fallback), which still count
@@ -302,14 +305,25 @@ pub struct WindowBudget {
     pub r_eff: f64,
 }
 
-/// Why the gate cannot decide; the per-account cap applies (`MAS-INV4`).
+/// Why the gate cannot decide; a per-account cap applies (`MAS-INV4`,
+/// [`concurrency_bound`]): the configured cap for
+/// [`UnavailableReason::NoBindingWindow`], the shipped one for every other
+/// reason ([`UnavailableReason::takes_configured_cap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnavailableReason {
     /// A setting of [`AdmissionConfig`] is out of range.
     InvalidConfig,
-    /// The account has no window of 24 hours or less to test (`OD-5`): for
-    /// example an account with no 5-hour limit whose only window is weekly
-    /// (`AL48-SEL`).
+    /// The account has no window of 24 hours or less to test (`OD-5`) and
+    /// reports a longer (non-binding) window, in practice the weekly one,
+    /// with a usable reading no older than `telemetry-max-age`: for example an
+    /// account with no 5-hour limit whose only window is weekly (`AL48-SEL`).
+    /// An account with no reading of any window is [`Self::NoReading`], and
+    /// one whose longer window is read only stale is [`Self::StaleReading`]
+    /// (`without_binding_window`). The only
+    /// reason under which the configured cap applies (`#mas-admission`
+    /// § Availability and the concurrency cap; `OD-40`, decided by the
+    /// operator on 2026-11-17); weekly-window admission (`MAS-AREQ9`) will
+    /// gate such accounts within it.
     NoBindingWindow,
     /// A gated window has no calibrated capacity.
     NoCapacity,
@@ -337,6 +351,33 @@ impl UnavailableReason {
             UnavailableReason::StaleReading { .. } => "stale_reading",
             UnavailableReason::UnusableInput => "unusable_input",
             UnavailableReason::NoEstimate => "no_estimate",
+        }
+    }
+
+    /// Whether the configured cap (`max-concurrent-per-account`), rather
+    /// than the shipped cap, bounds an account whose gate is unavailable for
+    /// this reason (`#mas-admission` § Availability and the concurrency cap).
+    ///
+    /// Only [`UnavailableReason::NoBindingWindow`] does: the account has no
+    /// window of 24 hours or less, so there is no 5-hour (or daily) window
+    /// the shipped cap of 2 keeps it from exhausting, and holding it at 2
+    /// strands its weekly capacity. `OD-40` (decided by the operator on
+    /// 2026-11-17) gives such an account the same configured cap as a
+    /// 5-hour-limited one; weekly-window admission (`MAS-AREQ9`, EWS9) will
+    /// gate it on its weekly window within that cap. Every
+    /// other reason means a binding window exists, or may exist, that the
+    /// gate cannot read (no capacity, no or a stale reading, unusable input,
+    /// no estimate, a bad setting): the shipped cap protects it, so it stays.
+    /// The match names every reason, so a new one must choose.
+    pub fn takes_configured_cap(self) -> bool {
+        match self {
+            UnavailableReason::NoBindingWindow => true,
+            UnavailableReason::InvalidConfig
+            | UnavailableReason::NoCapacity
+            | UnavailableReason::NoReading
+            | UnavailableReason::StaleReading { .. }
+            | UnavailableReason::UnusableInput
+            | UnavailableReason::NoEstimate => false,
         }
     }
 }
@@ -459,32 +500,36 @@ pub struct AdmissionEta {
 /// (`#mas-admission` § Availability and the concurrency cap, `OD-10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcurrencyBounds {
-    /// `max-concurrent-per-account`, the shipped cap (2 by default): the
-    /// admission rule when the gate is unavailable (`MAS-INV4`).
+    /// The shipped cap, `min(max-concurrent-per-account, 2)` at both sites:
+    /// the admission rule when the gate is unavailable for any reason but
+    /// [`UnavailableReason::NoBindingWindow`] (`MAS-INV4`).
     pub no_telemetry_cap: u32,
-    /// The very conservative fail-safe hard cap that bounds the gate's dynamic
-    /// cap when it is available (`OD-10`: no fixed ceiling, any hard cap only a
-    /// fail-safe).
+    /// The configured `max-concurrent-per-account`: the very conservative
+    /// fail-safe hard cap that bounds the gate's dynamic cap when it is
+    /// available (`OD-10`: no fixed ceiling, any hard cap only a fail-safe),
+    /// and the cap of an account with no binding window.
     pub fail_safe_cap: u32,
 }
 
 /// The most live sessions an account may hold for `outcome`'s gate state: the
-/// shipped cap when the gate is unavailable, the fail-safe when it decided.
-/// The fail-safe is never below the shipped cap, because a bound that is
-/// tighter with information than without it is not a fail-safe (`E20`: a
-/// ceiling is lowered "down to the cap", not below).
+/// fail-safe (the configured cap) when the gate decided or the account has no
+/// binding window ([`UnavailableReason::takes_configured_cap`]), and the
+/// shipped cap when the gate is unavailable for any other reason. The
+/// fail-safe is never below the shipped cap, because a bound that is tighter
+/// with information than without it is not a fail-safe (`E20`: a ceiling is
+/// lowered "down to the cap", not below).
 pub fn concurrency_bound(outcome: &AdmissionOutcome, bounds: &ConcurrencyBounds) -> u32 {
+    let configured = bounds.fail_safe_cap.max(bounds.no_telemetry_cap);
     match outcome {
+        AdmissionOutcome::Unavailable { why } if why.takes_configured_cap() => configured,
         AdmissionOutcome::Unavailable { .. } => bounds.no_telemetry_cap,
-        AdmissionOutcome::Admitted { .. } | AdmissionOutcome::Denied { .. } => {
-            bounds.fail_safe_cap.max(bounds.no_telemetry_cap)
-        }
+        AdmissionOutcome::Admitted { .. } | AdmissionOutcome::Denied { .. } => configured,
     }
 }
 
 /// Whether an account with `live_sessions` may take one more session under
 /// [`concurrency_bound`]. An unavailable gate never denies by itself: it
-/// applies the cap exactly as the shipped policy does (`MAS-INV4`).
+/// applies a cap, as the shipped policy does (`MAS-INV4`).
 pub fn within_concurrency_bound(
     outcome: &AdmissionOutcome,
     live_sessions: u32,
@@ -497,8 +542,8 @@ pub fn within_concurrency_bound(
 /// (`AL48-SEL`, `OD-5`). An account with no 5-hour limit (`Absent`) has its
 /// superseded `rolling_5h` row dropped, so it is tested on the window of 24
 /// hours or less that binds it and never on an invented 5-hour one; with no
-/// such window it is [`UnavailableReason::NoBindingWindow`] and the shipped cap
-/// applies. `Present` and `Unknown` read every window, as before AL48 (row 1
+/// such window it is [`UnavailableReason::NoBindingWindow`] and the configured
+/// cap applies ([`concurrency_bound`]). `Present` and `Unknown` read every window, as before AL48 (row 1
 /// of the AL48-SEL decisions).
 pub fn admission_windows(
     five_hour: FiveHourLimitState,
@@ -1118,6 +1163,40 @@ fn gate_load(demand: f64, r_eff: f64, margin: f64) -> f64 {
     if load.is_nan() { f64::INFINITY } else { load }
 }
 
+/// Why the gate cannot decide for an account with no window of 24 hours or
+/// less (`#mas-admission` § Availability and the concurrency cap, `OD-40`).
+///
+/// [`UnavailableReason::NoBindingWindow`], the one reason that takes the
+/// configured cap, needs evidence that the account is read: a longer
+/// (non-binding) window, in practice the weekly one, whose newest usable
+/// reading is no older than `telemetry-max-age`. Without that the account is
+/// one the gate knows nothing about, not one with no 5-hour limit, and it
+/// keeps the shipped cap: a longer window read only longer ago than the
+/// max age is [`UnavailableReason::StaleReading`] (the freshest such
+/// reading's age), and no usable reading of any window is
+/// [`UnavailableReason::NoReading`].
+fn without_binding_window(
+    input: &AccountGateInput,
+    now_ms: i64,
+    cfg: &AdmissionConfig,
+) -> UnavailableReason {
+    // The hygiene notes of a window the gate does not test are not part of
+    // the decision's audit trail.
+    let mut ignored = Vec::new();
+    let freshest_age_ms = input
+        .windows
+        .iter()
+        .filter(|w| w.length_ms > MAX_BINDING_WINDOW_MS)
+        .filter_map(|w| effective_reading(&w.readings, now_ms, &mut ignored).ok())
+        .map(|reading| now_ms.saturating_sub(reading.newest_observed_at_ms).max(0))
+        .min();
+    match freshest_age_ms {
+        Some(age_ms) if age_ms <= cfg.telemetry_max_age_ms => UnavailableReason::NoBindingWindow,
+        Some(age_ms) => UnavailableReason::StaleReading { age_ms },
+        None => UnavailableReason::NoReading,
+    }
+}
+
 /// Validate the inputs and compute every gated window's budget at `now`.
 fn prepare(
     input: &AccountGateInput,
@@ -1177,7 +1256,7 @@ fn prepare(
         });
     }
     if windows.is_empty() {
-        return Err(UnavailableReason::NoBindingWindow);
+        return Err(without_binding_window(input, now_ms, cfg));
     }
     if candidate.level.is_none() {
         return Err(UnavailableReason::NoEstimate);
@@ -2048,6 +2127,136 @@ mod tests {
             fail_safe_cap: 3,
         };
         assert_eq!(concurrency_bound(&admitted, &inverted), 4);
+    }
+
+    /// SEL-T-135 (`OD-40`, decided 2026-11-17; `#mas-admission`
+    /// § Availability and the concurrency cap; MUT-115, MUT-116, MUT-117): an account
+    /// with no binding window takes the configured cap, and every other
+    /// `Unavailable` reason keeps the shipped one. The reasons come from
+    /// [`admit`] itself, so the test cannot pass without constructing each
+    /// case: a weekly-only account is `NoBindingWindow` (no 5-hour window is
+    /// invented, `AL48-SEL`), the same account with a 5-hour reading 16
+    /// minutes old, or with only a weekly reading 16 minutes old, is
+    /// `StaleReading`, and an account with no reading of any window (no
+    /// window, or a weekly window with no reading) is `NoReading` (MUT-117).
+    #[test]
+    fn sel_t_135_no_binding_window_takes_the_configured_cap() {
+        let bounds = ConcurrencyBounds {
+            no_telemetry_cap: 2,
+            fail_safe_cap: 25,
+        };
+        let candidate = forecast(1_000.0, None);
+        let weekly = GateWindow {
+            kind: WindowKind::Weekly,
+            length_ms: 7 * 24 * HOUR,
+            ..open_window(40.0, 3 * 24 * HOUR, 0)
+        };
+        let gate = |five_hour: FiveHourLimitState, windows: Vec<GateWindow>| {
+            let input = AccountGateInput {
+                windows: admission_windows(five_hour, windows),
+                live: vec![live(1_000.0)],
+                background_drain_per_hour: None,
+            };
+            decide(&input, &candidate).outcome
+        };
+
+        // Weekly only, the 5-hour state unknown or absent; and absent with
+        // the superseded 5-hour row, which `admission_windows` drops.
+        for outcome in [
+            gate(FiveHourLimitState::Unknown, vec![weekly.clone()]),
+            gate(FiveHourLimitState::Absent, vec![weekly.clone()]),
+            gate(
+                FiveHourLimitState::Absent,
+                vec![open_window(95.0, HOUR, 0), weekly.clone()],
+            ),
+        ] {
+            assert_eq!(
+                outcome,
+                AdmissionOutcome::Unavailable {
+                    why: UnavailableReason::NoBindingWindow
+                }
+            );
+            assert_eq!(concurrency_bound(&outcome, &bounds), 25);
+            assert!(within_concurrency_bound(&outcome, 24, &bounds));
+            assert!(!within_concurrency_bound(&outcome, 25, &bounds));
+        }
+
+        // A 5-hour reading past `telemetry-max-age`: still the shipped cap.
+        let stale = gate(
+            FiveHourLimitState::Unknown,
+            vec![open_window(10.0, HOUR, 16 * MIN), weekly.clone()],
+        );
+        assert!(
+            matches!(
+                stale,
+                AdmissionOutcome::Unavailable {
+                    why: UnavailableReason::StaleReading { age_ms }
+                } if age_ms == 16 * MIN
+            ),
+            "{stale:?}"
+        );
+        assert_eq!(concurrency_bound(&stale, &bounds), 2);
+        assert!(!within_concurrency_bound(&stale, 2, &bounds));
+
+        // Only a stale weekly reading: not known to be read now, 2.
+        let stale_weekly = gate(
+            FiveHourLimitState::Absent,
+            vec![GateWindow {
+                kind: WindowKind::Weekly,
+                length_ms: 7 * 24 * HOUR,
+                ..open_window(40.0, 3 * 24 * HOUR, 16 * MIN)
+            }],
+        );
+        assert_eq!(
+            stale_weekly,
+            AdmissionOutcome::Unavailable {
+                why: UnavailableReason::StaleReading { age_ms: 16 * MIN }
+            }
+        );
+        assert_eq!(concurrency_bound(&stale_weekly, &bounds), 2);
+
+        // No reading of any window: an account the gate knows nothing about
+        // is not one with no 5-hour limit, and keeps 2.
+        let mut unread_weekly = weekly.clone();
+        unread_weekly.readings.clear();
+        for unread in [
+            gate(FiveHourLimitState::Unknown, vec![]),
+            gate(FiveHourLimitState::Unknown, vec![unread_weekly]),
+        ] {
+            assert_eq!(
+                unread,
+                AdmissionOutcome::Unavailable {
+                    why: UnavailableReason::NoReading
+                }
+            );
+            assert_eq!(concurrency_bound(&unread, &bounds), 2);
+        }
+
+        // Every reason, named: only `NoBindingWindow` widens.
+        for why in [
+            UnavailableReason::InvalidConfig,
+            UnavailableReason::NoCapacity,
+            UnavailableReason::NoReading,
+            UnavailableReason::StaleReading { age_ms: 1 },
+            UnavailableReason::UnusableInput,
+            UnavailableReason::NoEstimate,
+        ] {
+            assert!(!why.takes_configured_cap(), "{why:?}");
+            let outcome = AdmissionOutcome::Unavailable { why };
+            assert_eq!(concurrency_bound(&outcome, &bounds), 2, "{why:?}");
+        }
+        assert!(UnavailableReason::NoBindingWindow.takes_configured_cap());
+
+        // The configured cap never falls below the shipped one, and a
+        // configured cap below 2 bounds both (`min(configured, 2)`).
+        let low = ConcurrencyBounds {
+            no_telemetry_cap: 1,
+            fail_safe_cap: 1,
+        };
+        let no_window = AdmissionOutcome::Unavailable {
+            why: UnavailableReason::NoBindingWindow,
+        };
+        assert_eq!(concurrency_bound(&no_window, &low), 1);
     }
 
     /// OD-5 and AL48-SEL: the gate tests the binding window of 24 hours or

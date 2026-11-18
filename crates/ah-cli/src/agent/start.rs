@@ -672,6 +672,58 @@ pub(crate) fn manager_feed_launch_check(
     Ok(())
 }
 
+/// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
+/// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
+/// hand over, has no prompt of its own to send, and must run where its
+/// caller's pipes are: not handed to a server, not in a devcontainer or VM.
+/// A `--manager-feed` of role `host` (`feed_host`) is the long-lived ACP
+/// host's launch, whose stdio the host must be handed, so it needs
+/// `--acp-stdio`.
+pub(crate) fn acp_stdio_launch_check(
+    acp_stdio: bool,
+    feed_host: bool,
+    agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
+    has_prompt: bool,
+    handed_to_server: bool,
+    in_container: bool,
+) -> anyhow::Result<()> {
+    if feed_host && !acp_stdio {
+        anyhow::bail!(
+            "--manager-feed role host is the Manager's long-lived ACP host's launch, which is \
+             handed the agent's stdio: it needs --acp-stdio"
+        );
+    }
+    if !acp_stdio {
+        return Ok(());
+    }
+    if agent != AgentSoftware::Acp || acp_agent_cmd.is_none() {
+        anyhow::bail!(
+            "--acp-stdio hands an ACP agent's stdio to the caller: it needs --agent acp and \
+             --acp-agent-cmd"
+        );
+    }
+    if has_prompt {
+        anyhow::bail!(
+            "--acp-stdio takes no --prompt: the caller is the agent's ACP client and sends its \
+             own prompts"
+        );
+    }
+    if handed_to_server {
+        anyhow::bail!(
+            "--acp-stdio is not carried to a server (--server, --api-base-url): the agent's stdio \
+             must reach this launch's caller"
+        );
+    }
+    if in_container {
+        anyhow::bail!(
+            "--acp-stdio is not carried into a devcontainer or VM sandbox: the agent's stdio must \
+             reach this launch's caller"
+        );
+    }
+    Ok(())
+}
+
 /// The Manager's prefix-normalization stage (FM-AREQ37) rewrites agy's
 /// requests in the capture proxy of a launch on this host: its rules are agy's,
 /// so a launch that names one is refused for any other agent, for a launch
@@ -2839,22 +2891,9 @@ fn egress_agent_software(
     if agent_software != AgentSoftware::Acp {
         return agent_software;
     }
-    let Some(program) = acp_agent_cmd.and_then(|cmd| cmd.split_whitespace().next()) else {
-        return agent_software;
-    };
-    let binary = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program);
-    match binary {
-        b if b.starts_with("claude") => AgentSoftware::Claude,
-        b if b.starts_with("codex") => AgentSoftware::Codex,
-        b if b.starts_with("gemini") => AgentSoftware::Gemini,
-        b if b.starts_with("opencode") => AgentSoftware::Opencode,
-        b if b.starts_with("goose") => AgentSoftware::Goose,
-        b if b.starts_with("grok") => AgentSoftware::Grok,
-        b if b.starts_with("qwen") => AgentSoftware::Qwen,
-        // `agy acp`, the Antigravity CLI's ACP mode.
-        b if b.starts_with("agy") => AgentSoftware::AntiGravity,
-        _ => agent_software,
-    }
+    acp_agent_cmd
+        .and_then(crate::agent_launchers::acp_adapter_agent_software)
+        .unwrap_or(agent_software)
 }
 
 /// EG3: assemble the sandbox's deny-by-default base egress allowlist.
@@ -3431,6 +3470,17 @@ pub struct AgentStartArgs {
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
     pub acp_agent_cmd: Option<String>,
+
+    /// Hand the ACP agent's stdio to this launch's caller instead of driving
+    /// it: this process's stdin and stdout become the agent's, and the
+    /// caller is its ACP client, for as long as the agent runs. The launch
+    /// still selects the account, isolates the home and wraps the agent in
+    /// request capture. Used by the Manager's long-lived ACP host
+    /// (`specs/Manager-Agent.md` § "The long-lived ACP agent host"). Needs
+    /// `--agent acp` and `--acp-agent-cmd`, takes no `--prompt`, and runs
+    /// on this host only.
+    #[arg(long = "acp-stdio")]
+    pub acp_stdio: bool,
 
     /// Restore workspace from filesystem snapshot (enables fast task launch).
     ///
@@ -5708,6 +5758,12 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        if self.acp_stdio {
+            // `ah tui acp-client` hands the agent its own stdin and stdout
+            // instead of driving it (`acp_stdio_launch_check` made sure this
+            // is an ACP launch with no prompt).
+            prepared.arg("--stdio-bridge");
+        }
         // This process starts what `prepared` runs (the agent, or its launch
         // wrapper) — directly, or through the request-capture wrapper below,
         // which copies the environment and marks its own child: never a
@@ -5995,6 +6051,8 @@ impl AgentStartArgs {
             && self.adopted_session_row.is_none()
             && git_worktree.is_none()
             && self.required_proxy_stage_flag().is_none()
+            // `--acp-stdio` adds its bridge flag to the prepared command.
+            && !self.acp_stdio
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -6015,7 +6073,9 @@ impl AgentStartArgs {
         let (command, capture_wrapped, shield_secrets_file) = self
             .prepare_agent_command_with_optional_request_capture(agent, agent_software, config)
             .await?;
-        let limit_rollover = if capture_wrapped {
+        // Not for `--acp-stdio`: its stdin is the caller's ACP stream, which
+        // a re-made launch on another account cannot replay.
+        let limit_rollover = if capture_wrapped && !self.acp_stdio {
             self.limit_rollover_watch(agent_software)?
         } else {
             None
@@ -8812,6 +8872,17 @@ impl AgentStartArgs {
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
+        acp_stdio_launch_check(
+            self.acp_stdio,
+            self.manager_feed.as_ref().is_some_and(|spec| {
+                spec.role == ah_domain_types::manager_feed::ManagerFeedRole::Host
+            }),
+            self.agent,
+            self.acp_agent_cmd.as_deref(),
+            self.prompt.is_some(),
+            self.direct_remote_base_url().is_some(),
+            self.skips_host_workspace_prep_for_remote_sandbox(),
+        )?;
         prefix_normalization_launch_check(
             self.agent,
             self.acp_agent_cmd.as_deref(),
@@ -8819,34 +8890,7 @@ impl AgentStartArgs {
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
-        if let Some(given) = self.account.take() {
-            let account = super::account_resolution::LaunchAccount::parse(&given)?;
-            // The ACP client's bridged agent, and a placed session's agent
-            // (a server's executor runs `self.agent`, and the projection reads
-            // the label's account), must be the label's: checked here, before
-            // the Direct API dispatch builds its REST client.
-            // A launch whose agent is named (`pinned_account_agent`) takes
-            // only that agent's accounts: a label of another agent is
-            // refused here, and a bare name is narrowed to that agent's
-            // accounts as a label is, so an account of another agent is never
-            // found for it (the account's agent would otherwise replace the
-            // launched one, `effective_agent_for_account`). The ACP client's
-            // bridged agent and a placed session's agent (a server's executor
-            // runs `self.agent`, and the projection reads the label's account)
-            // must be the label's too, checked before the Direct API dispatch
-            // builds its REST client.
-            let pinned = self.pinned_account_agent();
-            let account = if self.agent == AgentSoftware::Acp
-                || self.direct_remote_base_url().is_some()
-                || pinned.is_some()
-            {
-                account.for_agent(&given, self.credential_agent())?
-            } else {
-                account
-            };
-            self.launch_affinity.explicit_account_agent = account.agent.or(pinned);
-            self.account = Some(account.name);
-        }
+        self.bind_explicit_account()?;
         // FC10: what a re-made launch needs if the agent meets a usage limit at
         // start (`crate::agent::limit_rollover`): the moves made so far, and
         // the environment before the scrub below and anything the launch sets
@@ -9180,11 +9224,14 @@ impl AgentStartArgs {
         // the standard path instead, whose `ah tui acp-client` runs under the
         // relay and carries the same direct route itself
         // (`ah_agents::acp::AcpAgent::prepare_launch`).
+        // Never for `--acp-stdio`: in-process forwarding drives the agent
+        // itself, and the caller must be handed its stdio.
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
             self.sandbox,
-        ) && self.remote_llm_proxy.is_none();
+        ) && self.remote_llm_proxy.is_none()
+            && !self.acp_stdio;
 
         let phase_clock = std::time::Instant::now();
         tracing::info!(
@@ -12797,7 +12844,19 @@ impl AgentStartArgs {
         }
 
         // Inject the privileged-commands preamble (sudo) and the network-access
-        // preamble (domain), each gated on its own vertical being armed.
+        // preamble (domain), each gated on its own vertical being armed. Not
+        // under `--acp-stdio`: that launch has no prompt of its own (the
+        // caller is the agent's ACP client and sends its prompts), and a
+        // prompt would be refused next to `ah tui acp-client --stdio-bridge`.
+        if self.acp_stdio {
+            if armed.prompt_preamble().is_some() || armed.domain_preamble().is_some() {
+                tracing::info!(
+                    "--acp-stdio: the broker is armed, but its prompt preamble is left to the \
+                     ACP client"
+                );
+            }
+            return Ok(Some(armed));
+        }
         if let Some(preamble) = armed.prompt_preamble() {
             config.prompt = Some(match config.prompt.take() {
                 Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
@@ -12998,6 +13057,7 @@ impl AgentStartArgs {
                 .iter()
                 .any(|item| !item.extra.manifest.credentials.is_empty()),
             platform_token: resolved.iter().any(|item| item.extra.paid_sku().is_some()),
+            shield: crate::agent_launchers::secret_shield_mode().is_some(),
         })
     }
 
@@ -13738,7 +13798,12 @@ impl AgentStartArgs {
         // Set API key if provided (will be overridden if using proxy)
         if let Some(key) = &self.llm_api_key {
             config = config.api_key(key.clone());
-        } else if self.should_use_custom_llm_api_placeholder_key(resolved_credentials) {
+        } else if self.should_use_custom_llm_api_placeholder_key(resolved_credentials)
+            && !Self::exported_credential_reaches_custom_endpoint(
+                agent_software,
+                &ah_agents::llm_credentials::exported_in_process_env,
+            )
+        {
             // Custom endpoints are explicit backend overrides. Do not require
             // ambient provider credentials for local mocks, and do not leak
             // stored user credentials to arbitrary compatible endpoints.
@@ -15023,6 +15088,42 @@ impl AgentStartArgs {
         })
     }
 
+    /// Reduce `--account` as `ah accounts list` prints it (`<agent>:<name>`)
+    /// or bare to the bare name every later reader takes, keeping the label's
+    /// agent in `LaunchAffinityState::explicit_account_agent`, or refuse it
+    /// with the reason, before any side effect. Shared by [`Self::run`] and an
+    /// ACP server's operator pin ([`super::launch_credentials`], `specs/ACP.md`
+    /// § "An operator's account pin"), which selects for its adapter without
+    /// running a launcher.
+    pub(super) fn bind_explicit_account(&mut self) -> anyhow::Result<()> {
+        let Some(given) = self.account.take() else {
+            return Ok(());
+        };
+        let account = super::account_resolution::LaunchAccount::parse(&given)?;
+        // A launch whose agent is named (`pinned_account_agent`) takes
+        // only that agent's accounts: a label of another agent is
+        // refused here, and a bare name is narrowed to that agent's
+        // accounts as a label is, so an account of another agent is never
+        // found for it (the account's agent would otherwise replace the
+        // launched one, `effective_agent_for_account`). The ACP client's
+        // bridged agent and a placed session's agent (a server's executor
+        // runs `self.agent`, and the projection reads the label's account)
+        // must be the label's too, checked before the Direct API dispatch
+        // builds its REST client.
+        let pinned = self.pinned_account_agent();
+        let account = if self.agent == AgentSoftware::Acp
+            || self.direct_remote_base_url().is_some()
+            || pinned.is_some()
+        {
+            account.for_agent(&given, self.credential_agent())?
+        } else {
+            account
+        };
+        self.launch_affinity.explicit_account_agent = account.agent.or(pinned);
+        self.account = Some(account.name);
+        Ok(())
+    }
+
     /// The agent whose stored accounts this launch selects among: the
     /// launched agent itself, or, for the ACP client (`--agent acp`), the
     /// agent its bridged command (`--acp-agent-cmd`, `AH_ACP_AGENT_CMD`)
@@ -15288,6 +15389,34 @@ impl AgentStartArgs {
 
     fn should_skip_stored_credentials_for_custom_llm_api(&self) -> bool {
         self.llm_api.is_some() && self.account.is_none()
+    }
+
+    /// Whether `agent` takes the credential the operator (or the REST server
+    /// that launched this process) exported for it to a custom `--llm-api`
+    /// endpoint itself, so the custom-endpoint placeholder must not be
+    /// configured in its place.
+    ///
+    /// Cursor CLI only. Its launcher treats a placeholder key as the remote
+    /// LLM proxy's (`CursorAgent`: no endpoint override, the placeholder as
+    /// `--api-key`), so a placeholder would take the session off the endpoint
+    /// and hide the exported key. Without one, the launcher points
+    /// `cursor-agent` at the endpoint and passes `CURSOR_API_KEY` on in the
+    /// environment, never in argv (Agent Session Supervision M2 deliverable 2:
+    /// the REST executor hands Cursor CLI its provider key as
+    /// `CURSOR_API_KEY`, the credential its recovery registry entry declares,
+    /// not as `--llm-api-key`). Any exported form of the role counts
+    /// (`specs/LLM-Request-Capture.md` §"Credential precedence for a proxied
+    /// agent", rule 2). `exported` answers what the environment holds, blank
+    /// counting as unset.
+    fn exported_credential_reaches_custom_endpoint(
+        agent: AgentSoftware,
+        exported: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        agent == AgentSoftware::CursorCli
+            && ah_agents::llm_credentials::launch_credential_roles(agent.cli_arg())
+                .iter()
+                .flat_map(|role| role.vars.iter().chain(role.equivalents.iter()))
+                .any(|name| exported(name).is_some())
     }
 
     fn should_use_custom_llm_api_placeholder_key(

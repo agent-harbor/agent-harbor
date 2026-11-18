@@ -286,6 +286,89 @@ session's estimate stays unknown.
   and its description, and print no working directory, prompt or placeholder
   for them.
 
+### AD-AREQ7: The on-demand spawn runs the hidden `ah daemon serve`, which prints no deprecation banner
+
+✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
+and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+
+Decision of the operator, 2026-11-17, settling the two argv this spec and
+[CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
+the spawn: CLI/server.md, the later decision, is followed. Every on-demand
+spawner of the per-user daemon — an `ah` command that finds no daemon
+(`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
+--execution server`), the recorder, the background service, the daemon port
+helper, the footprint measurement — runs the hidden
+`ah daemon serve --daemon-child`, never `ah server start
+--no-access-point-loop`. The deprecation banner of `ah daemon serve` is
+addressed to a person who runs it; a spawn writes none, to its stderr or to
+the daemon's log. The spawner marks itself with `--daemon-child`
+([CLI/server.md § Planned Changes](CLI/server.md#planned-changes) says how).
+A spawned `ah daemon serve` serves as `ah server start --no-access-point-loop`
+does with the same environment, including the persistent token-signing key of
+an API-key daemon.
+
+Not covered: the per-user startup service and a hot upgrade's successor are
+not on-demand spawns. They still start `ah server start --no-access-point-loop`
+(§ Toggling afterwards, [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
+until the `ah daemon start` of [CLI/server.md § Planned Changes](CLI/server.md#planned-changes)
+replaces it. The startup service's registration takes the on-demand spawn's
+executable, log file, sockets and environment, so the daemon it starts has
+the same payload identity, but keeps its own command, because
+`--at-startup` is a flag of `ah server start` alone. The per-user daemon a
+VM or devcontainer session starts also keeps `ah server start
+--no-access-point-loop --fleet-listen …`: it needs the fleet listener, which
+`ah daemon serve` does not host.
+
+- _Rationale:_ one argv for the spawn, named the same in both specs; a notice
+  nobody can act on, written into every spawned daemon's log, only hides the
+  lines that matter there.
+- _Observed:_ a daemon an `ah` command started lists as
+  `ah … daemon serve --daemon-child …`, and its `daemon.log` has no line
+  saying `ah daemon serve` is deprecated.
+
+### AD-AREQ8: An upstream server of another build is served within the window, refused outside it, and never spun on
+
+☐ Not met. Decided by the operator on 2026-11-18, after pin 21's recorder
+wrappers on m4 spun reconnecting to pin 22's hub (6 to 7 cores):
+
+> ah in general should note have high CPU usage. [...] we need to be smart
+> about hub/client compatibility anyway because we cannot guarantees that
+> agent harbor users in the wild will use the latest agent harbor version
+
+The daemon, and every process of this machine that reaches an upstream server
+through it or beside it (session recorders and followers, the in-tree LLM
+proxy relay), follows the hub/client compatibility rules of
+[REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility):
+
+- It reads each upstream server's version and capabilities when its link to
+  that server opens and when the server's `AH-Api-Revision` header changes
+  (HCC-AREQ2), and uses a feature only on a server that lists it.
+- Against a server inside the window it degrades the features that server
+  lacks; against one outside the window it marks the link `incompatible`,
+  logs one WARN naming both versions, keeps serving local work (AD-AREQ4) and
+  keeps the session's events for the server as for an unreachable one
+  (AD-AREQ3) (HCC-AREQ4).
+- Every reconnect and every repeated upload backs off by HCC-AREQ4's policy;
+  none retries at once after a refusal, a decode failure, a timeout or a
+  `5xx`.
+
+Each upstream server is judged on its own (AD-AREQ5): one incompatible
+server does not affect the others.
+
+What is decided is the rule: serve a server of another build, and never spin
+on one. The window, the `incompatible` state and the back-off bounds are
+HCC-AREQ1 and HCC-AREQ4's, decided by the operator on 2026-11-18 (the
+window's length in the operator's own words, the rest adopting the
+recommendation).
+
+- _Rationale:_ the operator's decision; a client in the wild meets servers it
+  was not built with.
+- _Observed:_ against a fake server that refuses with `426`, one that answers
+  `5xx`, and one that closes every stream at once, the daemon's link reads
+  `incompatible` or `reconnecting` in `ah hubs status`, local sessions keep
+  working, and the daemon's CPU stays under HCC-AREQ4's bound.
+
 ## Architecture
 
 ### Components
@@ -376,9 +459,46 @@ JSON contents extend the structure already used for `webui.pid`
   "rest": { "host": "127.0.0.1", "port": 3001 },
   "control_sock": "/run/user/1000/agentharbor/daemon.sock",
   "task_manager_sock": "/run/user/1000/ah/task-manager.sock",
-  "acp_sock": "/run/user/1000/agentharbor/acp.sock"
+  "acp_sock": "/run/user/1000/agentharbor/acp.sock",
+  "executable": { "device": 2049, "inode": 1234567 },
+  "runtime_root": "/nix/store/…-agent-harbor",
+  "activation_store": "/home/user/.local/state/agent-harbor/activation",
+  "path_env": "/home/user/.nix-profile/bin:/usr/bin"
 }
 ```
+
+`executable` is the device and inode of the file the daemon runs
+(`/proc/self/exe` on Linux, `current_exe()` on other Unix systems; absent on
+Windows). `runtime_root`, `activation_store` and `path_env` are its
+`AH_RUNTIME_ROOT`, `AH_ACTIVATION_STORE` and `PATH` at startup, each absent
+when it has none (`path_env` also when it is not UTF-8). Clients read these
+from `/proc/<pid>/{exe,environ}`: to tell whether the daemon runs its own
+package (§ _One package, whichever side of the wrapper_ in
+[Live-Upgrades.md](Live-Upgrades.md)), whether it already runs the installed
+version (§ activation keep rule in [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
+and which `PATH` a hand-over successor inherits (OD-18 in Live-Upgrades.md).
+The kernel refuses those entries for a non-dumpable daemon (APR-AREQ6), even
+to the same user, and the PID file's values stand in for a refused entry, and
+only for one: a readable `/proc` entry always decides. A file written before
+the fields existed has none of them, and a reader tells it apart from a daemon
+without a runtime root by whether `executable` is present.
+
+Trusting these values trusts the PID file. It lives in the user's own runtime
+directory, so only that user can write it, and whoever can forge it can
+already run that user's binaries as that user; the client still keeps a daemon
+only while one holds the instance lock. A refusal is the kernel's answer for
+another user's process too, so the fallback applies only to a process whose
+real uid (`/proc/<pid>/status`, readable for any process) is the client's: a
+stale PID file whose pid another user's process reused does not speak for it.
+
+On macOS (and other Unix systems) the fields are written but not read: there is
+no `/proc` to be refused and no non-dumpable state (`PR_SET_DUMPABLE` is Linux
+only), and the comparisons that read `/proc` are Linux-only by design — the
+same-package rule does not apply there, the keep rule decides by the identity
+executable alone, and the hand-over successor's `PATH` comes from the Home
+Manager activation (Live-Upgrades.md OD-18). Reading the published values there
+would extend those rules on the PID file's word alone, which no refusal calls
+for.
 
 Atomic write, stale-detection, and cleanup-on-shutdown follow
 `webui.rs:211–238` and `acp.rs:1190–1197` (`SocketCleanup` Drop impl).
@@ -498,7 +618,7 @@ drop guard from unlinking a newer daemon's replacement socket after a stale
 PID/socket recovery.
 
 A daemon with a state root of its own (a non-empty `AH_HOME` or
-`AH_SOCKET_DIR`) unlinks an existing socket path before binding it only when nothing
+`AH_SOCKET_DIR`, or a dev-mode worktree of a `dev` build) unlinks an existing socket path before binding it only when nothing
 serves it: the path is missing or not a socket, or the connection is refused.
 A path another process accepts a connection on, or keeps one pending on for
 2 s, is not stale: the daemon refuses to start, naming the path and the
@@ -508,11 +628,15 @@ the same socket. The user's own daemon still reclaims its default paths from
 whatever serves them (a stray daemon an older build left there), and a
 hot-upgrade successor rebinds the sockets its drained predecessor hands over.
 The check runs before the startup work that precedes binding; a daemon that
-binds the path in between is not detected. A daemon
-of a dev-mode worktree with no such root still binds the per-user
-task-manager socket on Unix and is not refused
-([Local-State-Channels.md](Local-State-Channels.md) § State roots places its
-socket under `ah-dev/<checkout>/`, which is not implemented yet).
+binds the path in between is not detected. A dev-mode worktree's
+task-manager socket is its own, under `ah-dev/<checkout>/`
+([Local-State-Channels.md](Local-State-Channels.md) § State roots), unless
+`AH_SOCKET_DIR` or `AH_HOME` places it; outside a git checkout dev mode has
+no `<checkout>` and uses the per-user path. A hot-upgrade successor keeps
+the task-manager socket its predecessor names, so a dev daemon of an older
+build keeps a per-user socket it holds until it is restarted. A `release`
+build ignores `AH_DEV_MODE`, so a release daemon started from a dev shell is
+the user's own daemon and still reclaims its default paths.
 
 ## Daemon lifecycle
 
@@ -533,11 +657,14 @@ cmd.envs(std::env::vars())     // forward env so PATH / agent
 
 The new spawn path uses the same primitives. Differences:
 
-- Subcommand becomes `ah server start --no-access-point-loop --pid-file <path>
---control-sock <path> --task-manager-sock <path> --acp-sock <path>
---rest-host 127.0.0.1 --idle-timeout <secs>` (a single new
-  internal subcommand replaces both `ah acp server --daemon-child` and
-  the foreground `ah webui`).
+- Subcommand becomes the hidden `ah daemon serve --daemon-child`, with
+  `--pid-file <path> --control-sock <path> --task-manager-sock <path>
+--acp-sock <path> --rest-port <port> --idle-timeout <secs>` as a spawner
+  needs them (a single internal subcommand replaces both
+  `ah acp server --daemon-child` and the foreground `ah webui`). It is the
+  argv of every internal spawner, and `--daemon-child` keeps the deprecation
+  banner a person running `ah daemon serve` is shown out of the daemon's log
+  (AD-AREQ7, operator decision of 2026-11-17).
 - A daemon-mode log file (`ah_logging::get_standard_log_path_for_component("daemon")`)
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
@@ -623,8 +750,9 @@ that never itself waits for the child.
 
 ### Activity and idle shutdown
 
-The per-user daemon — `ah server start --no-access-point-loop`, the argv both
-the on-demand spawn and the resident registration start — shuts itself down
+The per-user daemon — `ah daemon serve --daemon-child`, the argv of the
+on-demand spawn (AD-AREQ7), and `ah server start --no-access-point-loop`, the
+one the resident registration starts — shuts itself down
 once it has been idle for `daemon.idle-timeout-secs`. That includes the
 per-user daemon the VM-session path starts with `--fleet-listen`: its fleet
 listener holds it up only while an executor is connected (below). Only the
@@ -2177,7 +2305,8 @@ Required updates (out of scope here, listed for traceability):
   reference Auto-Daemonization for the daemon lifecycle.
 - **[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_WebUI Process
   Management_** — `ah webui` becomes an alias / thin wrapper that
-  delegates to `ah server start --no-access-point-loop`; the PID-file path moves to
+  starts the per-user daemon with the on-demand spawn
+  (`ah daemon serve --daemon-child`, AD-AREQ7); the PID-file path moves to
   `server.pid` (with a deprecation period accepting `webui.pid` as
   fallback for older GUI builds).
 - **[REST-Service/API.md](REST-Service/API.md)** — add the AHR
@@ -2211,6 +2340,11 @@ Required updates (out of scope here, listed for traceability):
   daemon shutdown (a control-socket `Shutdown` RPC) and respawns
   itself. Within a major version, forward compatibility is
   required.
+- **Version skew with upstream servers** (decided by the operator,
+  2026-11-18): the daemon and an upstream server of
+  another build follow AD-AREQ8 and
+  [REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility);
+  the local CLI-and-daemon rule above is unchanged.
 
 ## Testing
 

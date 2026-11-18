@@ -336,6 +336,8 @@ pub async fn put_capability_policy(
             &state,
             &headers,
             &Method::PUT,
+            tenant.org_id().as_str(),
+            &caller.id,
             "making the payment capability a default of every new Agent Harbor session",
         ))
         .await
@@ -811,6 +813,8 @@ pub async fn create_capability_grants(
             &state,
             &headers,
             &Method::POST,
+            tenant.org_id().as_str(),
+            &caller.id,
             &format!(
                 "granting Agent Harbor session {} the payment capability",
                 body.session_id

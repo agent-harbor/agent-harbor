@@ -22,6 +22,7 @@ ah-credentials = { workspace = true }
 # SDS2: the source cookie stores are opened with the untrusted-database
 # hardening (read-only, trusted_schema off, cell_size_check, defensive,
 # quick_check).
+ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 ah-process-output = { workspace = true }
 # `alloc` enables `decrypt_padded_vec_mut` (default features already provide

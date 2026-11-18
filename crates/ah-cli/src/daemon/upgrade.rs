@@ -84,25 +84,55 @@ pub(crate) struct ActivationSuccessor<'a> {
     pub publish_on_commit: Option<PublishOnCommit<'a>>,
 }
 
-/// The `PATH` the predecessor daemon `pid` runs with, read from
+/// The `PATH` the predecessor daemon `existing` runs with, read from
 /// `/proc/<pid>/environ` (the same user's process, so readable). `None` when it
 /// cannot be read, or off Linux, where clients tolerate host-tool drift from
 /// the current daemon instead (`ah_server::current_build`).
-fn predecessor_path_env(pid: u32) -> Option<std::ffi::OsString> {
+///
+/// A non-dumpable predecessor (APR-AREQ6) refuses the read even to its own
+/// user; the `PATH` it published in its PID file
+/// ([`DaemonPidFile::path_env`]) stands in for it. Without it the successor
+/// would run with the activation hook's `PATH`, and so would every session it
+/// launches.
+fn predecessor_path_env(existing: &DaemonPidFile) -> Option<std::ffi::OsString> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-        environ.split(|byte| *byte == 0).find_map(|entry| {
-            entry
-                .strip_prefix(b"PATH=")
-                .map(|path| std::ffi::OsStr::from_bytes(path).to_os_string())
-        })
+        predecessor_path_env_given(
+            std::fs::read(format!("/proc/{}/environ", existing.pid)),
+            existing,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
+        let _ = existing;
         None
+    }
+}
+
+/// [`predecessor_path_env`] over the predecessor's environment block as
+/// read (`environ`). Separate so that tests can refuse the read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn predecessor_path_env_given(
+    environ: std::io::Result<Vec<u8>>,
+    existing: &DaemonPidFile,
+) -> Option<std::ffi::OsString> {
+    match environ {
+        Ok(environ) => environ.split(|byte| *byte == 0).find_map(|entry| {
+            let path = entry.strip_prefix(b"PATH=")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                Some(std::ffi::OsStr::from_bytes(path).to_os_string())
+            }
+            #[cfg(not(unix))]
+            {
+                Some(String::from_utf8_lossy(path).into_owned().into())
+            }
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            existing.path_env.clone().map(Into::into)
+        }
+        Err(_) => None,
     }
 }
 
@@ -171,7 +201,7 @@ pub(crate) fn spawn_activation_successor(
     // Without the directories whose `ah` is another build's: the
     // predecessor's launcher prepended its own, and inherited they would
     // pin the old build into every session the successor launches.
-    if let Some(path) = predecessor_path_env(successor.existing.pid) {
+    if let Some(path) = predecessor_path_env(successor.existing) {
         let path = match ah_server::current_build::CurrentBuild::from_root(successor.runtime_root) {
             Some(successor_build) => successor_build.scrub_path(&path),
             None => path,
@@ -1226,6 +1256,43 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tracing_subscriber::fmt::MakeWriter;
+
+    /// Issue `2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package`:
+    /// a non-dumpable predecessor's environment is refused, and the `PATH`
+    /// its PID file publishes is the one the successor inherits. A readable
+    /// environment still decides, and any other failure, or a PID file that
+    /// predates the field, gives none.
+    #[test]
+    fn a_refused_predecessor_environment_is_read_from_the_published_path() {
+        let refused = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let publishing = |path_env: Option<&str>| DaemonPidFile {
+            pid: 4242,
+            path_env: path_env.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(
+            predecessor_path_env_given(refused(), &publishing(Some("/home/u/.nix-profile/bin"))),
+            Some(OsString::from("/home/u/.nix-profile/bin"))
+        );
+        assert_eq!(
+            predecessor_path_env_given(refused(), &publishing(None)),
+            None
+        );
+        assert_eq!(
+            predecessor_path_env_given(
+                Err(io::Error::from(io::ErrorKind::NotFound)),
+                &publishing(Some("/published"))
+            ),
+            None
+        );
+        assert_eq!(
+            predecessor_path_env_given(
+                Ok(b"HOME=/home/u\0PATH=/from/environ\0".to_vec()),
+                &publishing(Some("/published"))
+            ),
+            Some(OsString::from("/from/environ"))
+        );
+    }
 
     #[derive(Clone)]
     struct SharedTraceBuffer(Arc<Mutex<Vec<u8>>>);

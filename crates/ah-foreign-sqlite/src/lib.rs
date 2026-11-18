@@ -249,6 +249,13 @@ pub enum ForeignSqliteError {
          history key"
     )]
     KeyHolderProcess { path: PathBuf },
+    /// The process declared it must never parse a foreign database
+    /// ([`isolation::require_isolation`]): the operation belongs in its helper.
+    #[error(
+        "refusing to open foreign SQLite database {path} in this process: it must not parse a \
+         database Agent Harbor did not create, and the operation was not sent to its helper"
+    )]
+    IsolatedProcess { path: PathBuf },
     #[error("cannot resolve the path of foreign SQLite database {path}: {source}")]
     Path {
         path: PathBuf,

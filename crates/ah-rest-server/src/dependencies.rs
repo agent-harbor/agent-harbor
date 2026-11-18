@@ -119,12 +119,15 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
 /// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+/// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
+/// and given a new counter or disabled by the person-passkey routes; nothing
+/// deletes one (no DELETE, no sequence).
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
 /// privileges, no sequence, and the RESTRICTIVE owner policy
 /// ([`RelationAccess::member_owner`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -158,6 +161,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
+    ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
@@ -294,9 +298,9 @@ const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "last_seen
 /// `WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES: &str = "DELETE,INSERT,SELECT";
 const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "enrolled_at:UPDATE,\
-     enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_path:UPDATE,\
-     source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,unenrolled_at:UPDATE,\
-     unenrolled_by:UPDATE";
+     enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_materializer:UPDATE,\
+     source_path:UPDATE,source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,\
+     unenrolled_at:UPDATE,unenrolled_by:UPDATE";
 const REAL_HOSTED_WORKSPACES_REQUEST_SEQUENCE_PRIVILEGES: &str = "USAGE";
 
 /// The SQLite URL of the file the notification store opens, or `None` when the
@@ -406,6 +410,29 @@ impl TenantTransactionContext for PlatformTenantTransactionContext {
         user_id: &str,
     ) -> std::result::Result<(), sqlx::Error> {
         ah_platform_api::security::set_user_context(tx, &self.signer, user_id).await
+    }
+
+    /// The vault's membership guard (`ah_vault_sync::auth`): an **active**
+    /// `org_members` row in an **active** organization, read inside the
+    /// transaction signed for both (`org_members` is forced-RLS). Both ids
+    /// are compared as text: `org_members.org_id` is a UUID on PostgreSQL.
+    async fn active_member(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+        user_id: &str,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT 1 FROM org_members om \
+               JOIN orgs t ON CAST(t.id AS TEXT) = CAST(om.org_id AS TEXT) \
+              WHERE CAST(om.org_id AS TEXT) = $1 AND om.user_id = $2 \
+                AND om.status = 'active' AND t.status = 'active' LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        Ok(row.is_some())
     }
 }
 
@@ -5666,6 +5693,19 @@ impl DefaultServerDependencies {
                         as crate::payment_methods::SharedPaymentMethods,
                 )
             });
+        }
+        // The facts the credential status reads (operator decision R): the
+        // same vault, read through a cache, unless the configuration names a
+        // reader.
+        if config.service_credential_facts.is_none() {
+            config.service_credential_facts =
+                config.credential_registry.as_ref().and_then(|registry| {
+                    let dir = registry.storage_dir().ok()?;
+                    Some(Arc::new(
+                        crate::service_credential_status::VaultServiceCredentialFacts::from_environment(dir),
+                    )
+                        as crate::service_credential_status::SharedServiceCredentialFacts)
+                });
         }
         let state = AppState {
             db,

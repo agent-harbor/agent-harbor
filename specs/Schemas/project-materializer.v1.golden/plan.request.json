@@ -59,6 +59,12 @@
     },
     "projects": [
       "web"
-    ]
+    ],
+    "paths": {
+      "repository": "app",
+      "prefixes": [
+        "src"
+      ]
+    }
   }
 }

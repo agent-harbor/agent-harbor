@@ -37,6 +37,8 @@ PAYLOAD = (
     "ah_sandbox_interpose_shim.dll",
     # The bundled oq beside ah.exe (operator decision 2026-11-15).
     "oq.exe",
+    # The built-in SaaS connector server beside ah.exe (decision S).
+    "ah-mcp-connector.exe",
 )
 OQ_BUILD_SCRIPT = ROOT / "scripts/build-oq-from-cargo-lock.py"
 BUILDER_CONFIG = ROOT / "electron-app/electron-builder.yml"
@@ -154,6 +156,9 @@ class WindowsCliStaging(unittest.TestCase):
                 stage = next(i for i, line in enumerate(lines) if str(SCRIPT) in line)
                 package = next(i for i, line in enumerate(lines) if "yarn electron-builder" in line)
                 self.assertIn("--package ah-background", lines[cargo])
+                # The connector server is built by the same cargo invocation,
+                # so the staging step below finds a fresh one (decision S).
+                self.assertIn("--package ah-mcp-connector", lines[cargo])
                 self.assertEqual(
                     shlex.split(lines[oq]), ["python3", str(OQ_BUILD_SCRIPT), "--target", target]
                 )

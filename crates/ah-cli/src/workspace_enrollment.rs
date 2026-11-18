@@ -360,6 +360,7 @@ pub fn accepted_source_of(entry: &CatalogEntry) -> Result<Option<AcceptedSource>
         repository: source.repository.clone(),
         path: source.path.clone(),
         revision: entry.enrollment.revision.clone(),
+        materializer: source.materializer.clone(),
     }))
 }
 
@@ -460,6 +461,7 @@ mod tests {
             repository: Some(".".to_string()),
             path: Some(".agents/workspace.toml".to_string()),
             revision: Some("1".repeat(40)),
+            materializer: None,
         }
     }
 
@@ -475,6 +477,7 @@ mod tests {
                     kind: "root".to_string(),
                     repository: Some(".".to_string()),
                     path: Some(".agents/workspace.toml".to_string()),
+                    materializer: None,
                 }),
                 revision: Some(revision.to_string()),
                 enrolled_by: Some("admin".to_string()),

@@ -448,6 +448,151 @@ pub(crate) struct HandoffContext {
     /// The profile's site modes, for `ah.solveCaptcha`
     /// (`crate::browser_captcha`): `None` gives no site to a solver.
     pub site_policy: Option<agent_browser_profiles::SitePolicy>,
+    /// Print each request to this process's stderr as soon as it is in the
+    /// store ([`raised_announcement`]): set only for `ah browser real-sites
+    /// sign-in` ([`Self::announcing_to_the_terminal`]), a person's own
+    /// command outside every agent session, so the person who started it
+    /// sees where to go even when they come back to it later.
+    pub announce_to_terminal: bool,
+    /// The local daemon's registration of this terminal command
+    /// ([`TerminalViewHost`]): its requests carry the attestation that lets
+    /// the daemon serve their view to the person
+    /// (`/api/v1/notifications/{id}/remote-view`). `None` for every other
+    /// run, and when no daemon runs.
+    pub terminal_host: Option<Arc<TerminalViewHost>>,
+}
+
+/// A person's terminal command (`ah browser real-sites sign-in`) registered
+/// with the running local daemon as the host of its handoffs' views
+/// (`ah_rest_server::handoff_hosts`, "A person's terminal command"): the
+/// daemon's REST base, the registration's id and key, and the
+/// connection-bound UI credential it was made with. The credential lives
+/// as long as the control connection held here; when it closes (the
+/// command ends, however it ends) the daemon revokes it and the
+/// registration attests nothing more.
+pub(crate) struct TerminalViewHost {
+    base: String,
+    org: String,
+    id: String,
+    key: zeroize::Zeroizing<Vec<u8>>,
+    token: zeroize::Zeroizing<String>,
+    http: reqwest::Client,
+    _control: tokio::sync::Mutex<ah_ipc::BoxedIpcStream>,
+}
+
+impl std::fmt::Debug for TerminalViewHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalViewHost")
+            .field("base", &self.base)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TerminalViewHost {
+    /// Register with the running local daemon; `Ok(None)` when none runs
+    /// (never starts one).
+    pub async fn register() -> Result<Option<Self>> {
+        let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+        let pid = match crate::daemon::read_pid_file_opt(&pid_file_path) {
+            Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid,
+            _ => return Ok(None),
+        };
+        let Some(rest) = pid.rest.as_ref() else {
+            return Ok(None);
+        };
+        let base = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, rest)?;
+        let base = base.trim_end_matches('/').to_string();
+        let mut control = match ah_ipc::connect(&pid.control_sock).await {
+            Ok(stream) => Box::new(stream) as ah_ipc::BoxedIpcStream,
+            Err(_) => return Ok(None),
+        };
+        let token = zeroize::Zeroizing::new(
+            ah_server::rpc::client::request_ui_credential_on_stream(
+                &mut control,
+                ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+            )
+            .await
+            .map_err(|error| anyhow!("obtaining a UI credential from the daemon: {error}"))?,
+        );
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .context("building the HTTP client")?;
+        let response = http
+            .post(format!("{base}/api/v1/browser-handoff-hosts"))
+            .header("Authorization", format!("AhUiToken {}", token.as_str()))
+            .send()
+            .await
+            .context("registering with the daemon")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("the daemon refused the registration ({status})");
+        }
+        let body: Value = response.json().await.context("the daemon's registration")?;
+        let (Some(id), Some(key), Some(org)) = (
+            body["id"].as_str(),
+            body["key"].as_str(),
+            body["org"].as_str(),
+        ) else {
+            bail!("the daemon's registration lacks its id, key or organization");
+        };
+        let key = zeroize::Zeroizing::new(
+            hex::decode(key).map_err(|_| anyhow!("the daemon's registration key is not hex"))?,
+        );
+        Ok(Some(Self {
+            base,
+            org: org.to_string(),
+            id: id.to_string(),
+            key,
+            token,
+            http,
+            _control: tokio::sync::Mutex::new(control),
+        }))
+    }
+
+    /// The daemon's route to request `id`'s view.
+    pub fn view_route(&self, id: uuid::Uuid) -> String {
+        format!("{}/api/v1/notifications/{id}/remote-view", self.base)
+    }
+
+    /// The `raised_by_host` attestation of a request of `org` whose view is
+    /// `view_url`; `None` when the daemon registered this command in another
+    /// organization (its proxy would not serve the request anyway).
+    fn attestation(&self, org: &str, view_url: &str) -> Option<Value> {
+        (org == self.org).then(|| {
+            json!({
+                "id": self.id,
+                "mac": ah_notification_routing::session_handoff::host_attestation(
+                    &self.key,
+                    org,
+                    ah_rest_server::handoff_hosts::TERMINAL_HOST_SESSION,
+                    view_url,
+                ),
+            })
+        })
+    }
+
+    /// End the registration (best effort: closing the control connection,
+    /// when this is dropped, revokes its credential anyway).
+    pub async fn unregister(&self) {
+        let result = self
+            .http
+            .delete(format!(
+                "{}/api/v1/browser-handoff-hosts/{}",
+                self.base, self.id
+            ))
+            .header(
+                "Authorization",
+                format!("AhUiToken {}", self.token.as_str()),
+            )
+            .send()
+            .await;
+        if let Err(error) = result {
+            tracing::debug!(%error, "could not end the handoff view registration");
+        }
+    }
 }
 
 impl HandoffContext {
@@ -468,7 +613,23 @@ impl HandoffContext {
                 .filter(|_| crate::browser::daemon_hosted_run()),
             agent_session_id,
             site_policy: None,
+            announce_to_terminal: false,
+            terminal_host: None,
         })
+    }
+
+    /// This context, printing each raised request to stderr
+    /// ([`Self::announce_to_terminal`]).
+    pub fn announcing_to_the_terminal(mut self) -> Self {
+        self.announce_to_terminal = true;
+        self
+    }
+
+    /// This context, its requests attested for `host`'s daemon
+    /// ([`Self::terminal_host`]).
+    pub fn with_terminal_host(mut self, host: Option<Arc<TerminalViewHost>>) -> Self {
+        self.terminal_host = host;
+        self
     }
 
     /// This context with the profile's site modes.
@@ -1202,6 +1363,7 @@ impl BrokerParts {
         let guard = InstanceIdleGuard::new(&self.context.instance_id);
         let parts = self.clone();
         let handoff_id = params.handoff_id.clone();
+        let announce = self.context.announce_to_terminal.then(|| params.clone());
         // A session's handoffs are bounded (open at once and per hour), the
         // check serialized with the insert across the session's helpers; the
         // reservation is released once the request is in the store.
@@ -1237,6 +1399,23 @@ impl BrokerParts {
                 );
             }
         }
+        // A person's terminal command registered with the daemon: its
+        // request names no session and is attested as that command's.
+        let terminal_attestation = match (
+            &self.context.raised_for_session,
+            self.context.terminal_host.as_deref(),
+            params.visual_handoff_url.as_deref(),
+        ) {
+            (None, Some(host), Some(view)) => host.attestation(&self.context.org_id, view),
+            _ => None,
+        };
+        if let Some(attestation) = terminal_attestation {
+            extras.insert(
+                ah_notification_routing::session_handoff::RAISED_BY_HOST_EXTRAS_KEY.to_string(),
+                attestation,
+            );
+        }
+        let daemon_view = self.context.terminal_host.clone();
         ah_notification_routing::request_human_attention_via_store_with_extras(
             &router,
             handoff_recipient(&self.context.org_id),
@@ -1247,6 +1426,13 @@ impl BrokerParts {
             move |notification| {
                 drop(reservation);
                 let id = notification.id;
+                if let Some(params) = &announce {
+                    let route = daemon_view.as_deref().map(|host| host.view_route(id));
+                    // The person's own terminal (Logging-Guidelines.md: a
+                    // command's output to its user, not a log line).
+                    let text = raised_announcement(id, params, route.as_deref(), Utc::now());
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+                }
                 let record = parts.note_published(&handoff_id, id);
                 let record = record.unwrap_or(initial);
                 // The measurements are in the request from the start; the
@@ -1257,6 +1443,62 @@ impl BrokerParts {
         .await
         .map_err(HandoffWaitError::Router)
     }
+}
+
+/// What `ah browser real-sites sign-in` prints to its stderr once its
+/// request is in the store ([`HandoffContext::announce_to_terminal`]): the
+/// inbox request's id, until when it is open, how to list it, the daemon's
+/// route to its view (`daemon_view`, when the command registered with a
+/// running daemon, [`TerminalViewHost`]; the WebUI inbox opens the same
+/// route) and the remote view's own loopback address.
+///
+/// The address carries the view's token, the handoff's secret
+/// (Browser-Command.md § Handing the page to a person). It goes only to the
+/// terminal of the person's own command: the sign-in refuses to run inside
+/// an agent session, and an unsandboxed process of the same user could
+/// read the same address from the store. It is never logged.
+pub(crate) fn raised_announcement(
+    id: uuid::Uuid,
+    params: &HandoffParams,
+    daemon_view: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    let mut text = format!(
+        "ah browser: waiting for a person: inbox request {id} ({}: {})",
+        params.kind.as_extras_str(),
+        params.title
+    );
+    if let Some(secs) = params.expires_in_secs {
+        let until = now + chrono::Duration::seconds(i64::from(secs));
+        text.push_str(&format!(
+            ", open until {} ({} min)",
+            until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            secs.div_ceil(60)
+        ));
+    }
+    text.push('\n');
+    text.push_str("  list it:     ah inbox list --kind browser_handoff\n");
+    match daemon_view {
+        Some(route) => text.push_str(&format!(
+            "  open it:     the inbox's Open (signed in), or {route}\n"
+        )),
+        None => text.push_str(
+            "  open it:     no daemon serves this view: use the remote view's address below\n",
+        ),
+    }
+    if let Some(view) = params.visual_handoff_url.as_deref() {
+        text.push_str(&format!("  remote view: {view}\n"));
+        if let Some(port) = url::Url::parse(view).ok().and_then(|url| url.port()) {
+            text.push_str(&format!(
+                "               on this machine; from another, forward the port first \
+                 (ssh -L {port}:127.0.0.1:{port} <this machine>)\n"
+            ));
+        }
+        text.push_str(
+            "  the view's address is this request's secret: whoever opens it answers as you\n",
+        );
+    }
+    text
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1530,7 +1772,62 @@ mod tests {
             agent_session_id: None,
             raised_for_session: None,
             site_policy: None,
+            announce_to_terminal: false,
+            terminal_host: None,
         }
+    }
+
+    /// What the sign-in prints once its request is raised: the request's
+    /// id, its kind and title, until when it is open, how to list it and the
+    /// view's address with the port to forward.
+    #[test]
+    fn the_sign_in_announcement_names_the_request_and_the_view() {
+        let parsed = HandoffParams::parse(&params(json!({
+            "kind": "login_expired",
+            "title": "Sign in for the real-site suite",
+            "expires_in_secs": 1770,
+            "visualHandoffUrl": "http://127.0.0.1:5123/handoff/abc123",
+        })))
+        .expect("valid");
+        let id = uuid::Uuid::now_v7();
+        let now = DateTime::parse_from_rfc3339("2026-11-17T13:20:00Z").unwrap().to_utc();
+        let text = raised_announcement(id, &parsed, None, now);
+        assert!(
+            text.starts_with(&format!(
+                "ah browser: waiting for a person: inbox request {id} \
+                 (login_expired: Sign in for the real-site suite), \
+                 open until 2026-11-17T13:49:30Z (30 min)\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("ah inbox list --kind browser_handoff\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("remote view: http://127.0.0.1:5123/handoff/abc123\n"),
+            "{text}"
+        );
+        assert!(text.contains("ssh -L 5123:127.0.0.1:5123"), "{text}");
+        assert!(
+            text.contains("  open it:     no daemon serves this view"),
+            "{text}"
+        );
+        let route = format!("http://127.0.0.1:9/api/v1/notifications/{id}/remote-view");
+        let text = raised_announcement(id, &parsed, Some(&route), now);
+        assert!(
+            text.contains(&format!(
+                "  open it:     the inbox's Open (signed in), or {route}\n"
+            )),
+            "{text}"
+        );
+        // Without an expiry the request is open until the run ends.
+        let open = HandoffParams::parse(&params(json!({}))).expect("valid");
+        let text = raised_announcement(id, &open, None, now);
+        assert!(
+            text.lines().next().is_some_and(|l| !l.contains("open until")),
+            "{text}"
+        );
     }
 
     #[test]

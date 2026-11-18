@@ -516,6 +516,30 @@ async function realSiteFlow(CFG) {
     }
   }
 
+  // `ah browser real-sites sign-in`'s check, after the person's turn
+  // (`CFG.sign_in_check`): is the console signed in? Where the person left
+  // the page says nothing (they may press Done on a bot-check interstitial
+  // or any account page), so the check loads the site's start page (a GET)
+  // as the suite does and judges it by the suite's own rules (`visit`): a
+  // redirect to a sign-in page is `still_on_sign_in`, a challenge page is
+  // `interstitial`. A start page that lands on another host than its own
+  // (an account host of the same site, say, after an OAuth redirect) has
+  // not opened the console either. Only a start page that loads on its own
+  // host, is no sign-in page and no challenge is `pass`.
+  async function signInCheck() {
+    const r = await visit('start', CFG.start_url);
+    if (r.verdict === 'challenge') return { verdict: 'error', reason: 'interstitial' };
+    if (r.verdict === 'error' && r.reason === 'sign_in_required')
+      return { verdict: 'error', reason: 'still_on_sign_in' };
+    if (r.verdict !== 'ok') return { verdict: 'error', reason: 'start_page_failed' };
+    const host = String(await browser.evaluate('location.hostname')).toLowerCase();
+    // The host it landed on goes back too, so the operator can be told
+    // where to point `start_url`.
+    if (host !== new URL(CFG.start_url).hostname.toLowerCase())
+      return { verdict: 'error', reason: 'left_the_start_page', landed_host: host };
+    return { verdict: 'pass', reason: null };
+  }
+
   async function flow() {
     let r = await visit('start', CFG.start_url);
     if (r.verdict !== 'ok') return r;
@@ -592,7 +616,7 @@ async function realSiteFlow(CFG) {
   const listings = [];
   let verdict;
   try {
-    verdict = await flow();
+    verdict = await (CFG.sign_in_check === true ? signInCheck() : flow());
   } catch (error) {
     // An unexpected failure of the flow itself; its message may quote the
     // page, so only its code travels.
@@ -606,6 +630,7 @@ async function realSiteFlow(CFG) {
     outcome: verdict.verdict,
     reason: verdict.reason,
     error_code: verdict.error_code || null,
+    landed_host: verdict.landed_host || null,
     steps,
     results_found,
     results_opened,

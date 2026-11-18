@@ -1,0 +1,60 @@
+#+TITLE: Inbox question excerpts recognized from the screen drop and interleave characters
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: the fleet hub on pin 22 (agent-harbor 5176e8f358); sessions recorded on m4 and the CI hosts
+  :area: crates/ah-tui/src/native_tui_question_pipe.rs (the screen-recognized fallback, ROLLING_WINDOW_BYTES), crates/ah-agents native_tui_question (recognize_from_bytes, recognized_to_contract)
+  :END:
+
+* Observed
+
+  =GET /api/v1/inbox= on the hub, 2026-11-17 about 16:08 EET. Several
+  =blocked_question= items carry a =question= with characters missing or
+  mixed with others:
+  - "leftover stopped conta  ers. How shoul  it unblock them?"
+    (=m4:main-manager=)
+  - "m1-mini stay until M7 cl ses, b cau e option (a) of Q1 would reuse the
+    checkout." (=m4:voice-campaign@voice-mgr=)
+  - The operator's =ah inbox list= at about 16:30, item 1:
+    "? ⏺ Tlaude resuming /loop wakeupe(Novn17 4:08pm)". Letters of two
+    screen rows are interleaved, and a status line is read as the question.
+
+  The text in the inbox is the operator's first view of the question, and
+  in these items it is unreadable.
+
+* Likely cause (not yet verified)
+
+  When no proxy tool-call signal carries the question, the recorder's
+  question pipe falls back to the screen-recognized content
+  (=recognized_to_contract=). That screen is a vt100 emulation of the last
+  =ROLLING_WINDOW_BYTES= (32 KiB) of terminal output, so it starts mid-stream.
+
+  Claude Code repaints differentially: it moves the cursor and rewrites
+  only the cells that changed. Applied to a grid that never saw the earlier
+  full paint, those writes leave cells blank (the missing letters) or keep
+  cells from an earlier screen (the interleaved letters). The live viewer
+  showed the same symptom:
+  =issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org=.
+
+  To check:
+  - Whether these sessions had a proxy question signal at all.
+  - Whether the recognizer should keep a persistent emulated screen (fed
+    every chunk) instead of re-emulating a truncated window on each settle.
+
+* A related item: a 16-day question
+
+  The hub's item 4 / position 12, =0a1ee825-7039-4c25-acf8-f3f08345447e=
+  ("Claude Code · 0a1ee825", status =stopped=), is a =blocked_question=
+  entered 2026-10-31T19:53Z whose whole question text is "settings.json".
+
+  Keeping it is the spec's rule, not a defect of the inbox. A question
+  outlives its agent, and the inbox has no age limit: abandoning a session
+  is deleting it (=specs/Session-Activity-States.md= § A question outlives
+  its agent; operator decision NI-OD6, 2026-11-10).
+
+  Its text, however, suggests the park itself was a misrecognized screen (a
+  file name read as the question), the same fallback path as above. The
+  operator can clear it by deleting the session. Whether the recognizer
+  should have parked it at all belongs to this issue.

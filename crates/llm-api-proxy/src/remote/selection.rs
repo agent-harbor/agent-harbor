@@ -680,7 +680,8 @@ pub struct RankedAccount {
     pub weekly_expiry: Option<ah_account_limits::WeeklyExpiry>,
     /// How a scored account passed the five-hour admission stage
     /// ([`candidate_order_admitted`]): `Admitted`, `Unavailable` (the shipped
-    /// cap applied) or `Overridden` (with its warning). `None` for an account
+    /// cap applied, or the configured one for `NoBindingWindow`) or
+    /// `Overridden` (with its warning). `None` for an account
     /// the stage did not rank (a named, affinity or hint binding, the load
     /// fallback) and for every account of [`candidate_order_explained`].
     pub admission: Option<SlotAdmission>,

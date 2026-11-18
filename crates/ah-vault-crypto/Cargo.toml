@@ -12,18 +12,16 @@ repository.workspace = true
 
 [dependencies]
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
+
+# Key derivation.
+argon2 = { version = "0.5", features = ["std", "zeroize"] }
 # AEAD backends. XChaCha20-Poly1305 is the default (192-bit nonce, constant-time
 # without AES-NI); AES-256-GCM is the hardware-accelerated alternate.
 chacha20poly1305 = { version = "0.10.1", features = ["alloc"] }
 
 # Public-key primitives.
 ed25519-dalek = { version = "2.2.0", features = ["rand_core", "zeroize"] }
-x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
-
-# Key derivation.
-argon2 = { version = "0.5", features = ["std", "zeroize"] }
 hkdf = "0.12.4"
-sha2 = "0.10.9"
 # Shamir Secret Sharing is implemented from scratch over GF(256) in src/shamir.rs
 # (the milestone explicitly permits a correct from-scratch GF(256) implementation),
 # so no external SSS crate is needed.
@@ -31,14 +29,16 @@ sha2 = "0.10.9"
 # Randomness. getrandom-backed OsRng from rand_core.
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 
-# Memory hygiene.
-zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
-
 # Serialization of crypto parameters (Argon2id cost, key version, AEAD id).
 serde = { workspace = true, features = ["derive"] }
+sha2 = "0.10.9"
 
 # Error handling.
 thiserror = { workspace = true }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
+
+# Memory hygiene.
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
 [dev-dependencies]
 proptest = "1.11.0"

@@ -390,6 +390,9 @@ jobs:
       - name: Build portable oq binary (bundled beside ah)
         run: just build-portable-oq
 
+      - name: Build portable ah-mcp-connector binary (bundled beside ah)
+        run: just build-portable-ah-mcp-connector
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -404,6 +407,7 @@ jobs:
           just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-ah-mcp-connector
 
       # Prove the shipped portable `ah` actually SERVES the WebUI from its
       # embedded CSR bundle (not the "WebUI not available" fallback). This runs
@@ -428,6 +432,7 @@ jobs:
       #   agent-harbor-portable-x86_64-linux/
       #     bin/ah
       #     bin/oq
+      #     bin/ah-mcp-connector
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
@@ -667,6 +672,9 @@ jobs:
       - name: Build portable oq binary (bundled beside ah)
         run: just build-portable-oq
 
+      - name: Build portable ah-mcp-connector binary (bundled beside ah)
+        run: just build-portable-ah-mcp-connector
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -681,6 +689,7 @@ jobs:
           just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-ah-mcp-connector
 
       - name: Create portable binaries tarball
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64

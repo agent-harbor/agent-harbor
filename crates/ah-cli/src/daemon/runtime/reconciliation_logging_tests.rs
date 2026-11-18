@@ -152,14 +152,8 @@ fn daemon_started_names_the_build_the_process_and_its_log() {
         version: "0.6.17".to_string(),
         started_at: "2026-11-07T00:00:00Z".to_string(),
         control_sock: PathBuf::from("/run/ah/control.sock"),
-        rest: None,
-        fleet: None,
-        acp_sock: None,
-        task_manager_sock: None,
-        database: None,
-        build: None,
         commit: Some("abc1234".to_string()),
-        log_file: None,
+        ..Default::default()
     };
     tracing::subscriber::with_default(subscriber, || {
         super::log_daemon_started(&pid_file, true);

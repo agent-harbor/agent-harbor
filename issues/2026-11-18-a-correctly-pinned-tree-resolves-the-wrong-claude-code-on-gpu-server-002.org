@@ -1,0 +1,155 @@
+#+TITLE: On gpu-server-002 the dev shell resolves Claude Code 2.1.272 from a tree that pins 2.1.322, so a version-pinned measurement there silently measures the wrong release
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ b5c6700972b and @ 6d0a72565, on gpu-server-002
+  :area: `scripts/nix-env.sh`; `nix/agent-versions.nix`; `nix/package-sets/tools.nix` (`claude-code-default-package`)
+  :END:
+
+  A correctly-pinned checkout yields an unpinned binary. The failure is silent:
+  nothing refuses, and the release that gets measured has a catalogue column of
+  its own, so the run can go green while answering a question nobody asked.
+
+* Observed
+
+  In `/home/zahary/ah/safety-prompts/agent-harbor`, at
+  `HEAD=b5c6700972bea1572abf1a7817c318b518bc9fc9`, `nix/agent-versions.nix:19`
+  reads:
+
+  ```nix
+  claude-code-default = "2.1.322";
+  ```
+
+  The dev shell of that same tree answers with a different release:
+
+  ```console
+  $ ./scripts/nix-env.sh -c 'command -v claude; claude --version'
+  /nix/store/yd4w6bkqgzq15g0dsqp5pp2bzwf7160q-claude-code-2.1.272/bin/claude
+  2.1.272 (Claude Code)
+  ```
+
+  **It is not a tip difference.** The same pin value is present at
+  `6d0a72565cc4a5ab071b6926074d9f85b9108a87`, and a fresh clone of that tip on
+  this host resolved 2.1.272 as well -- two independent trees, same host, same
+  pin, same wrong answer.
+
+  **It is not a missing or unfetchable dependency.** The pinned build is
+  already in this host's store:
+
+  ```console
+  $ ls -d /nix/store/6hzwz1y6jciaxx2z9hy3s2k1iyqrhj4n-claude-code-2.1.322
+  /nix/store/6hzwz1y6jciaxx2z9hy3s2k1iyqrhj4n-claude-code-2.1.322
+  ```
+
+  So the evaluation is selecting a package other than the one the pin names,
+  with the pinned one sitting there unused.
+
+  **It is specific to this host.** Fresh clones of the SAME tip
+  `6d0a72565` on two other hosts resolve the pin correctly, from exactly the
+  store path above:
+
+  | host | tree | `claude --version` | path |
+  |------|------|--------------------|------|
+  | gpu-server-002 | b5c6700972b, 6d0a72565 | `2.1.272 (Claude Code)` | `…-claude-code-2.1.272/bin/claude` |
+  | home-pc | 6d0a72565 | `2.1.322 (Claude Code)` | `…6hzwz1y6…-claude-code-2.1.322/bin/claude` |
+  | nixos-ci-bare-003 | 6d0a72565 | `2.1.322 (Claude Code)` | `…6hzwz1y6…-claude-code-2.1.322/bin/claude` |
+
+  For completeness, the 2.1.272 on gpu-server-002 comes from the dev shell
+  itself and not from the ambient profile -- the user profile there holds a
+  2.1.322 build (`…42v08djl…-claude-code-2.1.322/bin/claude`) and is shadowed
+  by the dev shell's entry, which is the reverse of the usual footgun. `nix`
+  is 2.34.8.
+
+  A neighbouring observation that is NOT this bug, recorded because it cost a
+  reviewer a false positive: nb003 also has a pre-existing checkout at
+  `cd6871c146a`, whose `agent-versions.nix` pins `2.1.272`, and whose dev shell
+  therefore answers `2.1.272` correctly. Checking the wrong tree reads as this
+  bug without being it. The question is only ever what a tree pinning 2.1.322
+  resolves.
+
+* Cause
+
+  **Not established, and stated as a hypothesis rather than asserted.** The
+  shape of it -- a correct pin, an available pinned output, and a stale
+  selection on one host only -- is consistent with a cached dev-shell
+  evaluation on that host outliving the pin change, so the shell is built from
+  an evaluation that predates `claude-code-default = "2.1.322"`. What would
+  confirm or refute it is a diagnosis this issue does not attempt: whether
+  forcing a re-evaluation (a `--refresh`-equivalent, or clearing the relevant
+  eval cache) changes the answer. I did not try, because the host is in use by
+  other sessions and a cache-clearing experiment is not mine to run there.
+
+* Why this is worth fixing rather than documenting
+
+  Because the failure is **silent and it produces a plausible green**.
+
+  `2.1.272` is a catalogued release: it has its own column in
+  `specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md` and in
+  `CATALOGUED_VERSIONS`. So the version guards that exist do not fire --
+  `test_safety_prompt_catalogue_probe`'s assertion is that the measured
+  release *has a column*, and 2.1.272 does. A capstone or probe run on this
+  host would execute normally, assert against the 2.1.272 column, and pass.
+  The run would be recorded as evidence for whatever the operator believed was
+  pinned.
+
+  This campaign came within one step of exactly that: gpu-server-002 was
+  placed as a capstone host, and the discrepancy was found only because the
+  dev shell's `claude --version` was read by hand before arming. Had it not
+  been, S4's capstone would have been recorded as a 2.1.322 measurement while
+  driving 2.1.272 -- and the two releases differ on nine rows of that very
+  table (16, 17, 19, 23, 24, 25, 26 among them), so the result would not even
+  have been equivalent.
+
+  The blast radius is wider than this milestone: **any** campaign that pins an
+  agent version and measures on this host inherits the same silent
+  substitution, and nothing in the repo would tell it.
+
+* Candidate fixes, none taken here
+
+  1. **Assert the pin in the dev shell itself.** On entry, compare the
+     resolved `claude --version` against `claude-code-default` and fail loudly
+     when they differ. This turns a silent substitution into a refusal at the
+     one moment every caller passes through, and it is the only option that
+     protects callers who never think about versions. The cost is a `claude`
+     invocation on every shell entry, which wants to be cheap or cached.
+  2. **Assert it in the harness instead**, where a version-pinned measurement
+     is actually made: the probe and the capstone already resolve `claude`, so
+     each could require the resolved version to equal the pin rather than
+     merely to be catalogued. Narrower blast radius and no cost to ordinary
+     shell use, but it leaves every other consumer of the dev shell exposed.
+  3. **Make the selection unmistakable** -- have the dev shell put the
+     `claude-code-default-package` output on `PATH` by store path rather than
+     by a name that something else can win, so a stale evaluation cannot
+     resolve to a different build at all.
+
+  Pinning the host's nix evaluation cache, or clearing it as a matter of
+  routine, is a fourth option and the weakest. It treats one host's symptom,
+  leaves the silent-substitution class intact everywhere else, and would have
+  to be repeated after every pin change -- precisely the maintenance that gets
+  forgotten and then produces a measurement nobody can trust.
+
+* Suggested regression check
+
+  Fix 2's assertion is directly testable and the check already exists in
+  working form. While arming this campaign's runners I added exactly it:
+
+  ```sh
+  # the resolved version must equal the pin, or refuse to arm
+  MEASURED=$(nix-env.sh -c 'claude --version' | grep -F '(Claude Code)' \
+             | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  [ "$MEASURED" = "$PINNED" ] || exit 95
+  ```
+
+  It refuses on gpu-server-002 and passes on home-pc and nixos-ci-bare-003,
+  which is the discrimination a regression test needs. One note for whoever
+  lands it: anchor the extraction on Claude's own `(Claude Code)` output line.
+  A bare semver grep over the dev shell's stdout reads the banner instead --
+  my first attempt returned Playwright's `1.59.1` -- which would make the
+  guard fail closed for the wrong reason.
+
+  A matching unit-level check belongs beside the existing
+  `claude-code-default-floor` check in `nix/package-sets/tools.nix`: the floor
+  assertion already refuses a default *below* the floor, and what is missing is
+  an assertion that the package actually selected *is* the default.

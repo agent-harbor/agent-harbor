@@ -1,7 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! X6 — Stabilize v1 Contracts. The three verification tests:
+//! X6 — Stabilize v1 Contracts. The three verification tests, plus the check
+//! that each recorded minor is additive over the one before it: 1.1 (the
+//! `slot/upsert` method) over the 1.0 freeze, and 1.2 (the 2026-11-11
+//! additions' `span`, PMON-M2) over 1.1 and 1.0:
 //!
 //! - the v1 protocol/extension-point/service contracts are versioned, frozen,
 //!   and carry a documented back-compat guarantee;
@@ -15,8 +18,8 @@ use ah_plugin_protocol::capabilities::{
 };
 use ah_plugin_protocol::conformance::{
     self, BreakKind, CONTRACT_MAJOR, CONTRACT_MINOR, Compatibility, FROZEN_EXTENSION_POINTS,
-    FROZEN_SERVICE_INTERFACES, MockHost, MockPlugin, V1_BACKCOMPAT_GUARANTEE, check_compatibility,
-    compute_baseline, recorded_baseline, run_conformance,
+    FROZEN_SERVICE_INTERFACES, FrozenBaseline, MockHost, MockPlugin, V1_BACKCOMPAT_GUARANTEE,
+    check_compatibility, compute_baseline, recorded_baseline, run_conformance,
 };
 use ah_plugin_protocol::marketplace::{
     HostContract, InstallError, commit_install, disable, plan_install,
@@ -24,6 +27,7 @@ use ah_plugin_protocol::marketplace::{
 use ah_plugin_protocol::messages::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use ah_plugin_protocol::schema;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 // ===========================================================================
@@ -36,7 +40,9 @@ fn test_v1_contracts_frozen_and_documented() {
     assert_eq!(PROTOCOL_MAJOR, 1, "protocol frozen at major 1");
     // Minor 1: the `slot/upsert` method and the manifest's slot `location`,
     // an additive minor re-frozen deliberately (`tests/slot_upsert.rs`).
-    assert_eq!(PROTOCOL_MINOR, 1, "protocol frozen at minor 1");
+    // Minor 2: the optional `span` placement hint (`tests/panel_span.rs`),
+    // re-frozen additive over the recorded 1.1 and 1.0 contracts (below).
+    assert_eq!(PROTOCOL_MINOR, 2, "protocol frozen at minor 2");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
 
@@ -63,7 +69,7 @@ fn test_v1_contracts_frozen_and_documented() {
          intended and back-compatible it still requires a deliberate re-freeze \
          (BLESS_GOLDENS=1) and a review"
     );
-    assert_eq!(recorded.protocol, "1.1");
+    assert_eq!(recorded.protocol, "1.2");
     assert_eq!(recorded.extension_points.len(), 4);
     assert_eq!(recorded.schema_sha256.len(), 64);
     assert!(
@@ -104,6 +110,159 @@ fn test_v1_contracts_frozen_and_documented() {
 
 fn spec_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/Plugin-Framework.md")
+}
+
+fn v1_baseline_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/v1-baseline")
+}
+
+// ===========================================================================
+// 1b. Each recorded minor is additive over the one before it.
+// ===========================================================================
+
+/// One frozen minor, recorded beside the current baseline: its fingerprint
+/// file (`contract-v1.<minor>.json`, the baseline as it was frozen before the
+/// next re-freeze) and its schema text (`plugin-protocol-1.<minor>.schema.json`).
+/// The schema copy is checked against the fingerprint's `schema_sha256`, so it
+/// is the schema that was frozen and not a hand-made one.
+fn recorded_minor(minor: u32) -> (FrozenBaseline, serde_json::Value) {
+    let dir = v1_baseline_dir();
+    let frozen: FrozenBaseline = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("contract-v1.{minor}.json")))
+            .unwrap_or_else(|e| panic!("read the 1.{minor} baseline: {e}")),
+    )
+    .unwrap_or_else(|e| panic!("parse the 1.{minor} baseline: {e}"));
+    assert_eq!(frozen.protocol, format!("1.{minor}"));
+    let text = std::fs::read_to_string(dir.join(format!("plugin-protocol-1.{minor}.schema.json")))
+        .unwrap_or_else(|e| panic!("read the 1.{minor} schema: {e}"));
+    assert_eq!(
+        conformance::sha256_hex(text.as_bytes()),
+        frozen.schema_sha256,
+        "the kept 1.{minor} schema is the one the 1.{minor} baseline pinned"
+    );
+    (
+        frozen,
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse the 1.{minor} schema: {e}")),
+    )
+}
+
+/// The current tree's goldens that a frozen minor recorded.
+fn goldens_of(
+    frozen: &FrozenBaseline,
+    all: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, serde_json::Value> {
+    all.iter()
+        .filter(|(name, _)| frozen.goldens.contains_key(*name))
+        .map(|(name, packet)| (name.clone(), packet.clone()))
+        .collect()
+}
+
+/// The chain 1.0 → 1.1 (`slot/upsert`, the slot `location`) → 1.2 (`span`,
+/// PMON-M2) is additive at every step: the kit's checker classifies 1.1 against
+/// the recorded 1.0, and the current contract against the recorded 1.1 and the
+/// recorded 1.0; every golden either recorded minor froze is still in the tree,
+/// byte for byte; and the 1.2 goldens are the `span` ones, accepted by a 1.2, a
+/// 1.1 and a 1.0 host.
+#[test]
+fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
+    let (frozen_1_0, schema_1_0) = recorded_minor(0);
+    let (frozen_1_1, schema_1_1) = recorded_minor(1);
+    let current = compute_baseline();
+    assert_eq!(current.protocol, "1.2");
+    let current_schema = schema::schema_value();
+
+    // A minor adds packets, it never edits a frozen one: every 1.0 golden is
+    // recorded unchanged in 1.1, and every 1.0 and 1.1 golden is still in the
+    // tree with the hash it was frozen with.
+    for (name, hash) in &frozen_1_0.goldens {
+        assert_eq!(
+            frozen_1_1.goldens.get(name),
+            Some(hash),
+            "1.1 edited or dropped the frozen 1.0 golden `{name}`"
+        );
+    }
+    for (minor, frozen) in [(0, &frozen_1_0), (1, &frozen_1_1)] {
+        for (name, hash) in &frozen.goldens {
+            assert_eq!(
+                current.goldens.get(name),
+                Some(hash),
+                "frozen 1.{minor} golden `{name}` changed or disappeared"
+            );
+        }
+        assert_eq!(
+            frozen.interfaces, current.interfaces,
+            "1.{minor} interfaces"
+        );
+        assert_eq!(
+            frozen.extension_points, current.extension_points,
+            "1.{minor} extension points"
+        );
+    }
+    let all_goldens = conformance::load_goldens();
+    let goldens_1_0 = goldens_of(&frozen_1_0, &all_goldens);
+    let goldens_1_1 = goldens_of(&frozen_1_1, &all_goldens);
+
+    // The kit classifies each step as additive.
+    for (step, baseline_schema, baseline_goldens, candidate) in [
+        ("1.1 over 1.0", &schema_1_0, &goldens_1_0, &schema_1_1),
+        ("1.2 over 1.1", &schema_1_1, &goldens_1_1, &current_schema),
+        ("1.2 over 1.0", &schema_1_0, &goldens_1_0, &current_schema),
+    ] {
+        let verdict = check_compatibility(baseline_schema, baseline_goldens, candidate);
+        assert_eq!(
+            verdict,
+            Compatibility::Compatible,
+            "protocol {step} must be additive: {:?}",
+            verdict.changes()
+        );
+    }
+
+    // The 1.2 goldens are exactly the `span` ones, and each carries span "row".
+    let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !frozen_1_1.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        new_names,
+        ["panel_web_frame_span", "panels_register_span"],
+        "the 1.2 goldens"
+    );
+    for (name, packet) in &new_goldens {
+        let span = if name == "panel_web_frame_span" {
+            &packet["params"]["span"]
+        } else {
+            &packet["params"]["panel"]["span"]
+        };
+        assert_eq!(span, "row", "golden `{name}` carries span \"row\"");
+    }
+
+    // A 1.2 host accepts them, and so do a 1.1 and a 1.0 host: to those `span`
+    // is an unknown field, preserved and ignored (one grid cell), never a
+    // rejection.
+    let plugin = MockPlugin::from_packets(new_goldens);
+    let at_1_2 = run_conformance(&plugin, &MockHost::at_v1());
+    assert!(at_1_2.passed(), "a 1.2 host: {:?}", at_1_2.failures);
+    let at_1_1 = run_conformance(&plugin, &MockHost::from_schema(&schema_1_1));
+    assert!(at_1_1.passed(), "a 1.1 host: {:?}", at_1_1.failures);
+    let at_1_0 = run_conformance(&plugin, &MockHost::from_schema(&schema_1_0));
+    assert!(at_1_0.passed(), "a 1.0 host: {:?}", at_1_0.failures);
+
+    // An unknown span value is not a schema error either (ignored, never
+    // rejected), while the frame's own required fields still are.
+    let host = MockHost::at_v1();
+    for span in [json!("column"), json!(2), json!(null), json!({ "cols": 2 })] {
+        let frame = json!({
+            "method": "panel/web/frame",
+            "params": { "contributionId": "p:panel", "html": "<div></div>", "span": span }
+        });
+        assert!(host.accepts(&frame).is_ok(), "span {span} must be accepted");
+    }
+    let no_html = json!({
+        "method": "panel/web/frame",
+        "params": { "contributionId": "p:panel", "span": "row" }
+    });
+    assert!(host.accepts(&no_html).is_err(), "html stays required");
 }
 
 // ===========================================================================

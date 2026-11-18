@@ -12,7 +12,11 @@
 
   The reply is played the way providers play theirs (query `play`):
     webaudio  decodeAudioData + AudioBufferSourceNode -> destination
-    element   a detached `new Audio(url).play()`
+    element   a detached `new Audio(url).play()`, the element loaded when
+              voice mode starts (readyState HAVE_ENOUGH_DATA), so `reply_play`
+              is when playback was asked of a ready element, not when this
+              page's server got round to the request (the server shares the
+              test's Node process, which a loaded m4 stalls for up to 1-3 s)
     rtc       through a local RTCPeerConnection pair into <audio srcObject>,
               as WebRTC voice modes deliver their reply
     element-muted  like element, but the element is muted, so a user would
@@ -63,6 +67,7 @@
         let ctx = null;
         let stream = null;
         let replyBuffer = null;
+        let replyElement = null;
         let rtc = null;
         let timer = null;
 
@@ -102,8 +107,7 @@
             status('listening');
           };
           if (cfg.play === 'element' || cfg.play === 'element-muted') {
-            const a = new Audio('/reply.wav');
-            a.muted = cfg.play === 'element-muted';
+            const a = replyElement;
             a.onended = done;
             a.play().catch(err => page.errors.push(String(err)));
           } else if (cfg.play === 'webaudio' || cfg.play === 'rtc') {
@@ -158,6 +162,27 @@
             const wav = await (await fetch('/reply.wav')).arrayBuffer();
             replyBuffer = await ctx.decodeAudioData(wav);
             mark('reply_loaded', { duration_ms: replyBuffer.duration * 1000 });
+            if (cfg.play === 'element' || cfg.play === 'element-muted') {
+              replyElement = new Audio();
+              replyElement.preload = 'auto';
+              replyElement.muted = cfg.play === 'element-muted';
+              const ready = new Promise((resolve, reject) => {
+                replyElement.addEventListener('canplaythrough', resolve, { once: true });
+                replyElement.addEventListener(
+                  'error',
+                  () =>
+                    reject(
+                      new Error(
+                        'reply element: ' + (replyElement.error && replyElement.error.message),
+                      ),
+                    ),
+                  { once: true },
+                );
+              });
+              replyElement.src = '/reply.wav';
+              await ready;
+              mark('reply_element_ready', { ready_state: replyElement.readyState });
+            }
             if (cfg.play === 'rtc') rtc = await setupRtc();
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             mark('mic_opened', { label: stream.getAudioTracks()[0].label });
