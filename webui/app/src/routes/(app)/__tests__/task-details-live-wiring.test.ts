@@ -83,14 +83,18 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('const taskSessionGraph = createMemo');
     expect(source, `log: ${logPath}`).toContain('services.api.listSessions({ perPage: 200 })');
     expect(source, `log: ${logPath}`).toContain('const modifiedFilesResult = useModifiedFiles');
-    // The starting-point chips left the status bar (operator, 2026-11-18:
-    // "technical information that's not that relevant"); the page draws none
-    // and no longer fetches the branch-maintenance and image-GC statuses.
-    expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary');
-    expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus');
-    expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus');
-    expect(source, `log: ${logPath}`).not.toContain('getStartingPointBranchMaintenanceStatus');
-    expect(source, `log: ${logPath}`).not.toContain('getStartingPointImageGcStatus');
+    // The starting-point chips left the status bar (operator, 2026-11-18); the
+    // starting point is the activity timeline's first event instead ("The
+    // starting point is a timeline event"), whose build and image-cleanup
+    // statuses the page reads once per session.
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointSummary ');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointMaintenanceStatus ');
+    expect(source, `log: ${logPath}`).not.toContain('<StartingPointImageGcStatus ');
+    expect(source, `log: ${logPath}`).toContain('<StartingPointCard event={event()} />');
+    expect(source, `log: ${logPath}`).toContain(
+      'services.api.getStartingPointBranchMaintenanceStatus()',
+    );
+    expect(source, `log: ${logPath}`).toContain('services.api.getStartingPointImageGcStatus()');
     expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
     expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
     expect(source, `log: ${logPath}`).toContain(

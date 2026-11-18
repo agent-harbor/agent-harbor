@@ -71,8 +71,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
-#[cfg(not(target_os = "linux"))]
-use std::process::Command;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;

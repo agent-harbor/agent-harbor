@@ -2,9 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Serves the local voice test page (voice-test-page.html) and its reply WAV
- * on 127.0.0.1, so the browser voice backend can be tested end to end, and
- * the latency bench can run against it, without any provider login.
+ * Serves the local voice test page (voice-test-page.html), its reply WAV and
+ * the WAV it answers a typed message with, on 127.0.0.1, so the browser
+ * voice backend can be tested end to end, and the latency bench can run
+ * against it, without any provider login.
  */
 
 import { createServer, type Server } from 'http';
@@ -32,6 +33,10 @@ export interface TestPageParams {
   userText?: string;
   /** Text the page shows as the assistant's transcript. */
   replyText?: string;
+  /** Wait this long after a typed message before answering it aloud (ms, default 300). */
+  noteReplyDelayMs?: number;
+  /** Text the page shows as its answer to a typed message. */
+  noteReplyText?: string;
 }
 
 /** A running test page server. */
@@ -48,6 +53,7 @@ export const LOCAL_TEST_PAGE_CONTROLS: VoiceModeControls = Object.freeze({
   url: 'http://127.0.0.1/',
   start: ['button[aria-label="Start voice mode"]'],
   stop: ['button[aria-label="End voice mode"]'],
+  composer: ['textarea[aria-label="Type a message"]'],
   userTranscript: '[data-role="user-transcript"]',
   assistantTranscript: '[data-role="assistant-transcript"]',
   verification: {
@@ -64,11 +70,16 @@ export interface VoiceTestPageOptions {
    * tap's AudioWorklet module).
    */
   contentSecurityPolicy?: string;
+  /**
+   * The WAV the page answers a typed message with (default: the reply WAV).
+   */
+  noteReplyWavPath?: string;
 }
 
 /**
- * Serve the test page with `replyWavPath` as its reply, on an ephemeral port
- * of 127.0.0.1 (never another interface).
+ * Serve the test page with `replyWavPath` as its reply (and
+ * `options.noteReplyWavPath` as its answer to a typed message), on an
+ * ephemeral port of 127.0.0.1 (never another interface).
  */
 export async function startVoiceTestPage(
   replyWavPath: string,
@@ -76,6 +87,7 @@ export async function startVoiceTestPage(
 ): Promise<VoiceTestPageServer> {
   const page = readFileSync(PAGE_PATH);
   const reply = readFileSync(replyWavPath);
+  const noteReply = options.noteReplyWavPath ? readFileSync(options.noteReplyWavPath) : reply;
   const server: Server = createServer((req, res) => {
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     if (path === '/') {
@@ -90,6 +102,9 @@ export async function startVoiceTestPage(
     } else if (path === '/reply.wav') {
       res.writeHead(200, { 'content-type': 'audio/wav', 'cache-control': 'no-store' });
       res.end(reply);
+    } else if (path === '/note-reply.wav') {
+      res.writeHead(200, { 'content-type': 'audio/wav', 'cache-control': 'no-store' });
+      res.end(noteReply);
     } else {
       res.writeHead(404, { 'content-type': 'text/plain' });
       res.end('not found');
@@ -110,6 +125,10 @@ export async function startVoiceTestPage(
       if (params.vadRms !== undefined) q.set('vad_rms', String(params.vadRms));
       if (params.userText) q.set('user_text', params.userText);
       if (params.replyText) q.set('reply_text', params.replyText);
+      if (params.noteReplyDelayMs !== undefined) {
+        q.set('note_reply_delay_ms', String(params.noteReplyDelayMs));
+      }
+      if (params.noteReplyText) q.set('note_reply_text', params.noteReplyText);
       const s = q.toString();
       return `${origin}/${s ? `?${s}` : ''}`;
     },

@@ -17,11 +17,14 @@ import { create } from 'storybook/theming';
 
 import '../src/app.css';
 import { darkTheme } from './theme';
+import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
   DEFAULT_NETWORK_PROFILE_ID,
   NETWORK_PROFILES,
-  resolveNetworkProfile,
+  createNetworkSelection,
+  networkProfileId,
   setNetworkProfile,
+  storyNetworkDefault,
 } from '../src/stories/stand-in-network';
 
 /**
@@ -74,11 +77,12 @@ const withTheme = (Story: () => any, context: any) => {
  * Network-condition decorator (specs/WebUI-Testing-Architecture.md,
  * WTA-AREQ12). Publishes the selected `NetworkProfile` to the stand-in
  * network wrapper (`withNetwork` in src/stories/stand-in-network.ts), which
- * reads it at each call. A story's `parameters.network` (a profile id such as
- * `'slow-3g'`, or a `NetworkProfile` object) overrides the toolbar's
- * "Network" item. The effective profile's name is exposed as
- * `window.__AH_NETWORK_PROFILE__` for the readiness harness
- * (scripts/measure-story-readiness.ts).
+ * reads it at each call. A story (or its meta) may declare a default profile
+ * with `parameters: { network: { default: 'slow-3g' } }`: on arrival at the
+ * story the toolbar's "Network" item is set to it and shows it, and the
+ * operator can still switch from there (`createNetworkSelection`). The
+ * effective profile's name is exposed as `window.__AH_NETWORK_PROFILE__` for
+ * the readiness harness (scripts/measure-story-readiness.ts).
  */
 declare global {
   interface Window {
@@ -86,11 +90,36 @@ declare global {
   }
 }
 
+const selectNetwork = createNetworkSelection(DEFAULT_NETWORK_PROFILE_ID);
+
+/** True when the preview was opened with `network` in its URL globals. */
+function networkInUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const globals = new URLSearchParams(window.location.search).get('globals') ?? '';
+  return globals.split(';').some(entry => entry.split(':')[0] === 'network');
+}
+
 const withNetworkProfile = (Story: () => any, context: any) => {
-  const profile =
-    resolveNetworkProfile(context.parameters?.network) ??
-    resolveNetworkProfile(context.globals?.network) ??
-    NETWORK_PROFILES[DEFAULT_NETWORK_PROFILE_ID];
+  const [globals, updateGlobals] = useGlobals();
+  const storyDefault = storyNetworkDefault(context.parameters);
+  // Docs pages render several stories at once; they do not drive the toolbar.
+  const decision =
+    context.viewMode === 'story'
+      ? selectNetwork({
+          storyId: context.id,
+          selected: globals.network,
+          storyDefault,
+          explicitInUrl: networkInUrl(),
+        })
+      : {
+          profileId:
+            storyDefault ?? networkProfileId(globals.network) ?? DEFAULT_NETWORK_PROFILE_ID,
+        };
+  const update = 'update' in decision ? decision.update : undefined;
+  useEffect(() => {
+    if (update) updateGlobals({ network: update });
+  }, [update]);
+  const profile = NETWORK_PROFILES[decision.profileId];
   setNetworkProfile(profile);
   if (typeof window !== 'undefined') window.__AH_NETWORK_PROFILE__ = profile.name;
   return <Story />;
