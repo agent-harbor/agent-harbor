@@ -37,6 +37,7 @@ use futures::StreamExt;
 #[cfg(target_os = "linux")]
 use global_hotkey::hotkey::{Code, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use shortcuts::{HotKeyRegistrar, ShortcutKind, UnavailableRegistrar, register_startup_shortcuts};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 #[doc(hidden)]
@@ -47,6 +48,7 @@ mod audio;
 pub mod autostart;
 mod mentions;
 mod notifications;
+pub mod shortcuts;
 pub mod tray;
 pub mod tray_activity;
 pub mod tray_feedback;
@@ -2408,7 +2410,8 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
             animation: controller.animation_state(),
             audio_controller,
         },
-    )?;
+        &tray_update_tx,
+    );
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
     let _tray_action_thread = spawn_tray_action_dispatcher(
@@ -4196,7 +4199,8 @@ impl RegisteredLauncherShortcuts {
         chat_hotkey: HotKey,
         hold_to_talk_hotkey: HotKey,
         context: LauncherShortcutContext,
-    ) -> anyhow::Result<Self> {
+        tray_updates: &mpsc::Sender<tray::TrayUpdate>,
+    ) -> Self {
         #[cfg(target_os = "linux")]
         if env::var_os("WAYLAND_DISPLAY").is_some() {
             match LinuxPortalLauncherHotKeys::new(
@@ -4205,7 +4209,7 @@ impl RegisteredLauncherShortcuts {
                 hold_to_talk_hotkey,
                 context.clone(),
             ) {
-                Ok(portal) => return Ok(Self::Portal(portal)),
+                Ok(portal) => return Self::Portal(portal),
                 Err(err) => {
                     write_diagnostic(format_args!(
                         "ah-background wayland global shortcuts portal unavailable: {err:#}; falling back to global-hotkey"
@@ -4214,16 +4218,20 @@ impl RegisteredLauncherShortcuts {
             }
         }
 
-        RegisteredLauncherHotKeys::new(coding_hotkey, chat_hotkey, hold_to_talk_hotkey, context)
-            .map(Self::Global)
+        Self::Global(RegisteredLauncherHotKeys::new(
+            coding_hotkey,
+            chat_hotkey,
+            hold_to_talk_hotkey,
+            context,
+            tray_updates,
+        ))
     }
 }
 
 struct RegisteredLauncherHotKeys {
-    manager: GlobalHotKeyManager,
-    coding_hotkey: HotKey,
-    chat_hotkey: HotKey,
-    hold_to_talk_hotkey: HotKey,
+    registrar: Box<dyn HotKeyRegistrar>,
+    /// The shortcuts the registrar accepted; the others are in the tray menu.
+    registered: Vec<HotKey>,
 }
 
 impl RegisteredLauncherHotKeys {
@@ -4232,18 +4240,26 @@ impl RegisteredLauncherHotKeys {
         chat_hotkey: HotKey,
         hold_to_talk_hotkey: HotKey,
         context: LauncherShortcutContext,
-    ) -> anyhow::Result<Self> {
-        let manager =
-            GlobalHotKeyManager::new().context("failed to create global hotkey manager")?;
-        manager
-            .register(coding_hotkey)
-            .with_context(|| format!("failed to register coding hotkey {coding_hotkey}"))?;
-        manager
-            .register(chat_hotkey)
-            .with_context(|| format!("failed to register web chat hotkey {chat_hotkey}"))?;
-        manager.register(hold_to_talk_hotkey).with_context(|| {
-            format!("failed to register hold-to-talk hotkey {hold_to_talk_hotkey}")
-        })?;
+        tray_updates: &mpsc::Sender<tray::TrayUpdate>,
+    ) -> Self {
+        // A shortcut that cannot be registered degrades: the failure goes to
+        // the tray menu and the diagnostic stream, and the launcher runs on.
+        let registrar: Box<dyn HotKeyRegistrar> = match GlobalHotKeyManager::new() {
+            Ok(manager) => Box::new(manager),
+            Err(err) => Box::new(UnavailableRegistrar {
+                reason: format!("failed to create global hotkey manager: {err}"),
+            }),
+        };
+        let outcome = register_startup_shortcuts(
+            registrar.as_ref(),
+            &[
+                (ShortcutKind::Coding, coding_hotkey),
+                (ShortcutKind::WebChat, chat_hotkey),
+                (ShortcutKind::HoldToTalk, hold_to_talk_hotkey),
+            ],
+            tray_updates,
+            &mut |line| write_diagnostic(format_args!("{line}")),
+        );
 
         let coding_hotkey_id = coding_hotkey.id();
         let chat_hotkey_id = chat_hotkey.id();
@@ -4305,21 +4321,19 @@ impl RegisteredLauncherHotKeys {
             }
         }));
 
-        Ok(Self {
-            manager,
-            coding_hotkey,
-            chat_hotkey,
-            hold_to_talk_hotkey,
-        })
+        Self {
+            registrar,
+            registered: outcome.registered.into_iter().map(|(_, hotkey)| hotkey).collect(),
+        }
     }
 }
 
 impl Drop for RegisteredLauncherHotKeys {
     fn drop(&mut self) {
         GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
-        let _ = self.manager.unregister(self.coding_hotkey);
-        let _ = self.manager.unregister(self.chat_hotkey);
-        let _ = self.manager.unregister(self.hold_to_talk_hotkey);
+        for hotkey in &self.registered {
+            self.registrar.unregister(*hotkey);
+        }
     }
 }
 
