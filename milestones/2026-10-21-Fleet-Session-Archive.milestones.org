@@ -7022,9 +7022,19 @@ phase's questions:
   server; the content routes still =501= on a multi-tenant server.
   Implemented and reviewed 2026-11-17, landed on =agents= in
   =26bf19f5a6c6= (Implementation Details, "Code phase").
-- [ ] The manager decisions of 2026-11-17: the member transaction re-checks
+- [x] The manager decisions of 2026-11-17: the member transaction re-checks
   membership, and a single-user server on PostgreSQL writes its configured
-  user as the owner, with existing empty-owner rows migrated to it.
+  user as the owner, with existing empty-owner rows migrated to it. — Done
+  2026-11-18: =TenantTransactionContext::active_member= (the hosted provider
+  runs the vault's =org_members= query inside the signed transaction; a
+  removed member gets =MembershipInactive=, =403=); the store maps the
+  single-user scope to =SINGLE_OWNER_PRINCIPAL= (=single-user=) on
+  PostgreSQL. No empty-owner row can exist to migrate: the PostgreSQL
+  relations carried the CHECK from their creation. Tests:
+  =chat_history_sync_state_tenant_pg= (real memberships; a removed member is
+  refused, another keeps access) with =hosted_rls_boot= 34/34;
+  =single_owner_postgres= (the owner principal is stored, no =''= row);
+  =chat_history_sync_state= 3/3.
 - [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
   full-text search, replacing =chat_sessions= and =chat_blind_index= there;
   =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant

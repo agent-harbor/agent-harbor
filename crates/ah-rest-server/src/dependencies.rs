@@ -331,6 +331,29 @@ impl TenantTransactionContext for PlatformTenantTransactionContext {
     ) -> std::result::Result<(), sqlx::Error> {
         ah_platform_api::security::set_user_context(tx, &self.signer, user_id).await
     }
+
+    /// The vault's membership guard (`ah_vault_sync::auth`): an **active**
+    /// `org_members` row in an **active** organization, read inside the
+    /// transaction signed for both (`org_members` is forced-RLS). Both ids
+    /// are compared as text: `org_members.org_id` is a UUID on PostgreSQL.
+    async fn active_member(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+        user_id: &str,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT 1 FROM org_members om \
+               JOIN orgs t ON CAST(t.id AS TEXT) = CAST(om.org_id AS TEXT) \
+              WHERE CAST(om.org_id AS TEXT) = $1 AND om.user_id = $2 \
+                AND om.status = 'active' AND t.status = 'active' LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        Ok(row.is_some())
+    }
 }
 
 /// The production adapter that signs a hosted request transaction for an

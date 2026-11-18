@@ -845,7 +845,10 @@ once_cell = "1.19"
 # `ah lint` evaluates ah-lib/specs/{milestones-file,manager-journal}
 # .schema.toml with it, and nix/packages.nix builds the `oq` CLI from the
 # same revision. Move the pin only to a reviewed, published revision.
-oq-core = { git = "https://github.com/agent-harbor/oq.git", rev = "4a2b979480ea1bf1c2ef28133762b5e0006dabd8" }
+# The package is `org-query` (the CLI's is `org-query-cli`, operator
+# decision 2026-11-17); its library keeps the crate name `oq_core`, so code
+# still imports `oq_core::`.
+org-query = { git = "https://github.com/agent-harbor/oq.git", rev = "e6c2c57710ef913763614c1070a932de73ea91ab" }
 overlay-enforcement = { path = "./tests/overlay-enforcement" }
 pkg-config = "0.3"
 predicates = "3.1"
@@ -1183,7 +1186,7 @@ opt-level = 2
 # in-process lint of every tracked plan (`milestone_lint_exclude_list`) ran
 # past nextest's 600s budget (2026-11-13). The engine crates are optimised in
 # debug builds so the debug `ah` the pre-commit hook builds stays usable.
-[profile.dev.package.oq-core]
+[profile.dev.package.org-query]
 opt-level = 3
 
 [profile.dev.package.jaq-core]

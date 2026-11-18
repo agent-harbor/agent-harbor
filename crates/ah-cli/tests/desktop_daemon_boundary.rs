@@ -125,14 +125,7 @@ impl HostedDaemon {
                 ))),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock,
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write the daemon PID file");

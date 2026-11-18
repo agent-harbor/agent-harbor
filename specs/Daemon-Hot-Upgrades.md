@@ -721,7 +721,11 @@ serving after it. There is no hand-over when a live daemon that already runs wha
 and only the current pointer is published: its identity executable is the
 daemon binary the activation would hand over to and, where the process's
 environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
-version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+version and its `AH_ACTIVATION_STORE` the store. Where the kernel refuses the
+environment (a non-dumpable daemon, APR-AREQ6), the `runtime_root` and
+`activation_store` its PID file publishes must name them instead; a PID file
+that predates those fields leaves the identity executable to decide, as an
+unreadable environment does. `home-switch` activates on
 every switch, so without this rule an unchanged pin restarted the daemon
 every time (issue
 `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).

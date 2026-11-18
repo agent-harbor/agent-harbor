@@ -473,15 +473,40 @@ Every distributable artifact is composed from these components:
 that Agent Harbor's TypeScript workflows and loops run to read milestone plans
 and Manager Journal entries ([Milestones-Files.md § Declarative Org-Document
 Schema & oq](../ah-lib/specs/Milestones-Files.md#declarative-org-document-schema--oq-ah-libspecsmilestones-fileschematoml)).
-Every package builds it from the revision `Cargo.lock` pins for `oq-core` and
-installs it in the directory of the `ah` executable (`cli/` in the app
-bundles and installers, `bin/` elsewhere): Nix from `nix/packages.nix`
+Its Cargo packages are `org-query`, the library `ah` links (crate name
+`oq_core`), and `org-query-cli`, whose binary is `oq` (operator decision
+2026-11-17). Every package builds it from the revision `Cargo.lock` pins for
+`org-query` and installs it in the directory of the `ah` executable (`cli/` in
+the app bundles and installers, `bin/` elsewhere): Nix from `nix/packages.nix`
 (`oq`, and `oq-portable`, a static musl build, for the native Linux packages,
 the portable tarballs and the Electron Linux payload), and the cargo-built
 Electron payloads through `scripts/build-oq-from-cargo-lock.py`, which reads the
-pin from `Cargo.lock`. `ah` names the bundled file in `AH_OQ_BIN` for the
-processes it starts, so it need not be on `PATH`; no package adds an `oq`
-launcher to `/usr/bin`.
+pin from `Cargo.lock` and installs the `oq` binary of `org-query-cli`. `ah`
+names the bundled file in `AH_OQ_BIN` for the processes it starts, so `ah`
+itself never depends on an `oq` on `PATH`.
+
+The Nix packages and the native Linux packages also put `oq` on `PATH`
+(operator decision 2026-11-17). In the Nix packages it is the package's
+`bin/oq`. The `agent-harbor` and `agent-harbor-cli` nFPM packages (`.deb`,
+`.rpm`, `.pkg.tar.zst`, `.apk`) install `/usr/bin/oq` as the same stable
+launcher as `/usr/bin/ah` (`packaging/nfpm/launchers/agent-harbor-launcher`),
+which runs `bin/oq` of the activated payload, else of the newest versioned
+package source under `/usr/lib/agent-harbor/pkg/`.
+
+`/usr/bin/oq` is also the path of an unrelated tool named `oq` (a `jq` wrapper
+for YAML and XML, `github.com/Blacksmoke16/oq`). On 2026-11-17 Alpine shipped
+it as the `community` package `oq` (v3.21, v3.22, v3.23 and edge), the AUR as
+`oq` and `oq-bin`, and Homebrew and nixpkgs as `oq`. Debian (bookworm to sid)
+and Ubuntu (jammy, noble, questing) had no package with a file named `oq`, and
+Fedora (43 and rawhide) and Arch's official repositories no package named `oq`
+(a name lookup, not a file search). Where such a package
+is installed, the package manager refuses to install `agent-harbor` or
+`agent-harbor-cli` (and refuses that package once ours is installed), because
+both own `/usr/bin/oq`; a Nix profile or environment holding both reports a
+`bin/oq` collision. The nFPM packages declare no `conflicts:` for it, as they
+declare none for any package; the package manager's file-ownership check is
+what reports the conflict. `ah` is unaffected either way, because it runs the
+`oq` beside it through `AH_OQ_BIN`.
 
 `ah-mcp-connector` is the stdio MCP server that hosts every built-in Department
 SaaS connector ([Department-SaaS-Connectors.md § The connector
@@ -1369,7 +1394,7 @@ sandbox:
 | Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                                                                                                                                    |
 | Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists. `scripts/check-electron-app-payload.py` then checks the output against `electron-app/bundle-files.json` (every preload and renderer the main process loads), here and again on the finished bundle before signing; the DMG script runs the same check before electron-builder ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) DAPP-AREQ1). |
 | `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `ah-mcp-connector`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim and the flake's `oq` (the `oq-core` revision `Cargo.lock` pins). [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                    |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `ah-mcp-connector`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim and the flake's `oq` (the `org-query` revision `Cargo.lock` pins). [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                  |
 | `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input).                                                                                                           |
 | `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                                                                                                                                    |
@@ -2859,7 +2884,7 @@ force-close active runner processes.
 | `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS/MSI prerequisite checks, voice assets, sign hook, publish                               |
 | `Justfile` `build-cli-windows-x64`                                              | Builds `ah.exe` with `--features ah-cli/voice`, `llm-api-proxy.exe`, `agentharborfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
-| `scripts/build-oq-from-cargo-lock.py`                                           | Builds `oq.exe` at the `oq-core` revision `Cargo.lock` pins (`cargo install --locked`), beside `ah.exe`                                   |
+| `scripts/build-oq-from-cargo-lock.py`                                           | Builds `oq.exe` at the `org-query` revision `Cargo.lock` pins (`cargo install --locked`), beside `ah.exe`                                 |
 | `Justfile` `provision-voice-models-windows`                                     | Downloads and checksum-verifies the bundled voice runtime into `resources/voice-models/`                                                  |
 | `scripts/provision-voice-local-models.py` (`windows-package` profile)           | Pinned URLs/checksums for the bundled Whisper model and Piper runtime/voice                                                               |
 | `crates/ah-voice/src/bundled.rs`                                                | Resolves bundled voice assets relative to `ah.exe` at runtime                                                                             |
