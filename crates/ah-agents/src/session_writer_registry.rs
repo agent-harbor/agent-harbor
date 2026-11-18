@@ -371,6 +371,19 @@ pub fn has_production_session_writer(agent_type: &AgentType) -> bool {
         .any(|(registered, _)| registered == agent_type)
 }
 
+/// The agent types [`register_production_session_writers`] registers a
+/// writer for in this build, in registration order. `ah session-file
+/// convert`'s writer map (`ah-cli` `session_file_cmd::writer_for_agent`) must
+/// write exactly these agents; `ah-cli`'s
+/// `test_session_supervision_registry_writer_maps_agree` compares the two
+/// and the recovery capability registry's AHR import targets.
+pub fn production_session_writer_agent_types() -> Vec<AgentType> {
+    production_session_writers()
+        .into_iter()
+        .map(|(agent_type, _)| agent_type)
+        .collect()
+}
+
 /// Construct a production [`SessionForker`] with every supported writer registered.
 ///
 /// REST/time-travel/session-branching paths should use this constructor instead

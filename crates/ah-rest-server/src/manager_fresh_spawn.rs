@@ -386,6 +386,10 @@ impl crate::manager_proxy_fed::ManagerLauncher for FreshSpawnHost {
     }
 }
 
+/// `AH_MANAGER_MECHANISM`: `fresh-spawn` makes every agent's Manager use the
+/// fresh spawn, even an agent that declares a more efficient mechanism first.
+pub const MANAGER_MECHANISM_ENV: &str = "AH_MANAGER_MECHANISM";
+
 /// Install the Manager over the fresh-spawn mechanism when the server
 /// starts, unless one is installed already: for the agent and model
 /// `manager.agent` and `manager.model` resolve to, made from
@@ -436,7 +440,14 @@ pub async fn install(state: &AppState) -> anyhow::Result<()> {
             // 2026-11-14), which it declares before the fresh spawn,
             // launching through the same host so its sessions are made the
             // same way: native TUI processes, the default UI style.
-            if agent == ManagerAgent::ClaudeCode {
+            //
+            // `AH_MANAGER_MECHANISM=fresh-spawn` keeps the fresh spawn for every
+            // agent: the baseline needs a runtime whose `ah claude` takes
+            // `--manager-feed`, and a server launching on an older installed runtime
+            // (a development daemon) has none.
+            let fresh_spawn_only = std::env::var(MANAGER_MECHANISM_ENV)
+                .is_ok_and(|value| value.trim() == "fresh-spawn");
+            if agent == ManagerAgent::ClaudeCode && !fresh_spawn_only {
                 let baseline = crate::manager_proxy_fed::ProxyFedBaselineHost::new(
                     host.clone(),
                     Arc::new(crate::manager_proxy_fed::CaptureDirLedger::claude()),
