@@ -57,8 +57,11 @@ function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {})
   );
 }
 
-/** A task with a Manager, an implementation agent and two reviewers running (the live-agents pill). */
-function manyAgentsFixture(): TaskDetailsFixture {
+/**
+ * A task with `count` live agents (the live-agents pill): the implementation
+ * agent, then a Manager, then reviewers, a researcher and a planner.
+ */
+function agentsFixture(count: number): TaskDetailsFixture {
   const base = defaultTaskDetailsFixture();
   const session = (id: string, role: string, status: string) => ({
     id,
@@ -67,20 +70,26 @@ function manyAgentsFixture(): TaskDetailsFixture {
     started_at: '2026-01-26T10:22:00Z',
     prompt: base.session.prompt,
   });
+  const all = [
+    session(base.session.id, 'implementation', 'running'),
+    session('mgr-1', 'manager', 'running'),
+    session('rev-sec', 'reviewer', 'running'),
+    session('rev-perf', 'reviewer', 'paused'),
+    session('research-1', 'research', 'running'),
+    session('plan-1', 'planning', 'running'),
+  ].slice(0, count);
   return {
     ...base,
     sessions: {
       task_id: base.taskId,
-      total: 4,
-      sessions: [
-        session('mgr-1', 'manager', 'running'),
-        session(base.session.id, 'implementation', 'running'),
-        session('rev-sec', 'reviewer', 'running'),
-        session('rev-perf', 'reviewer', 'running'),
-      ],
+      total: all.length,
+      sessions: all,
     } as TaskDetailsFixture['sessions'],
   };
 }
+
+/** A Manager, an implementation agent and two reviewers running. */
+const manyAgentsFixture = () => agentsFixture(4);
 
 /** The task details page as the operator reviews it: header, left sidebar, activity, files. */
 export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
@@ -91,8 +100,9 @@ export const LeftCollapsed: Story = {
 };
 
 /**
- * The left sidebar at the full width (its header's full-width button, the same
- * sidebar as the home page's): the groups reflow into cards.
+ * The left sidebar maximized (a double click, or Shift+Enter, on its top-bar
+ * toggle; the same sidebar as the home page's): the groups reflow into cards.
+ * The toggle's double click restores it; a click hides it.
  */
 export const LeftWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'left' }),
@@ -111,6 +121,18 @@ export const CenterOnly: Story = {
 /** Several agents live: the pill, the Manager chevron and the session graph in the header. */
 export const ManyAgents: Story = { render: () => page(manyAgentsFixture()) };
 
+/** One live agent: the pill's single avatar. */
+export const OneAgent: Story = { render: () => page(agentsFixture(1)) };
+
+/** Two live agents: the implementation agent and the Manager with its chevron. */
+export const TwoAgents: Story = { render: () => page(agentsFixture(2)) };
+
+/** Three live agents: the avatars overlap slightly. */
+export const ThreeAgents: Story = { render: () => page(agentsFixture(3)) };
+
+/** Six live agents: three leaf avatars, then "+2" (a click shows the rest), and the Manager. */
+export const SixAgents: Story = { render: () => page(agentsFixture(6)) };
+
 /** The same page at phone width: the header's two rows and the single-column layout. */
 export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
@@ -119,9 +141,9 @@ export const Narrow: Story = {
 };
 
 /**
- * The right sidebar's Code category widened to the full width (the full-width
- * icon beside the right sidebar toggle): the session's continuous diff with the
- * file list pinned beside it.
+ * The right sidebar's Code category maximized (a double click, or Shift+Enter,
+ * on the right sidebar toggle): the session's continuous diff with the file
+ * list pinned beside it.
  */
 export const CodeWide: Story = {
   render: () =>
