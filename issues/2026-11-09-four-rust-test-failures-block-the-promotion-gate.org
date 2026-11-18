@@ -2399,3 +2399,37 @@
    
        /// `sec_websocket_accept`'s unreachability premise, asserted rather than
   #+end_src
+
+* How much memory one compiler needs, measured -- and why the repository cannot help
+
+  The last repository-side hypothesis about =Build package | x86_64-linux= was
+  that =[profile.release]='s =codegen-units = 1= inflates a single =rustc='s
+  peak memory, and that raising it would let the build fit. Measured on m3
+  (=/usr/bin/time -l=, release profile, the crate the ninth draw died on,
+  deps already built, =cargo rustc -p ah-rest-server --release --lib= with
+  =-C codegen-units= on the final crate only):
+
+  | codegen-units       | peak RSS   |
+  |---------------------+------------|
+  | 1 (what we compile) | *8.14 GiB* |
+  | 8                   | 9.78 GiB   |
+  | 16                  | 9.86 GiB   |
+
+  The hypothesis is wrong, and wrong in the useful direction: =codegen-units =
+  1= is already the *frugal* setting for this crate. Raising it costs about
+  20% more memory, because the parallel codegen units each hold their own
+  LLVM module at once. There is no knob here to turn, and none of =lto=,
+  =panic= or debug info is a candidate either (release already carries no
+  debug info, and thin LTO's cost is at link time, not in this compile).
+
+  So the number to carry into the infrastructure decision is *8 GiB for one
+  compiler*. That is what the ninth draw could not get, bounded to a single
+  derivation on a single core on an ephemeral incus runner with no memory
+  reservation, on a host with 125 GiB of which 32 are held by ZFS ARC. A
+  reservation of 12-16 GiB for the leg that runs this build would cover it
+  with headroom; six concurrent crate derivations, which is what the eighth
+  draw was killed with, would need 48 GiB or more and is the thing to stop
+  rather than to size for.
+
+  This is the end of the repository's levers, by measurement rather than by
+  assertion: the build is already as small as this workspace can make it.
