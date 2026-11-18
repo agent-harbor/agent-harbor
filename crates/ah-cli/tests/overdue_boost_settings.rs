@@ -121,7 +121,7 @@ fn proxy_first(selection: &str) -> String {
 
 /// `test_operator_overdue_settings_change_the_ranking_at_both_sites`:
 ///
-/// * with nothing set the shipped defaults (2 days, 1 day, the dominant scale)
+/// * with nothing set the shipped defaults (2 days, half a day, the dominant scale)
 ///   rank `zed` first at both sites and the reset ordering decided it;
 /// * the operator's `N` per agent (`6d`: the target lies past `zed`'s week) or
 ///   per account (`claude:zed`), and the `τ` per agent (`2h`: the boost is
@@ -182,7 +182,7 @@ async fn test_operator_overdue_settings_change_the_ranking_at_both_sites() {
     assert_eq!(weights.overdue_tau_seconds, shipped.overdue_tau_seconds);
     assert_eq!(weights.w_overdue, shipped.w_overdue);
     assert_eq!(shipped.overdue_target_seconds, 2.0 * 86_400.0);
-    assert_eq!(shipped.overdue_tau_seconds, 86_400.0);
+    assert_eq!(shipped.overdue_tau_seconds, 43_200.0);
     assert!(unset.overdue.is_default());
 
     // `B`: the boost scales exactly with the operator's scale, and a scale

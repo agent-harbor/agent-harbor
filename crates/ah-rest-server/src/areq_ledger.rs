@@ -1,0 +1,345 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The server's AREQ ledger (`specs/Manager-Agent.md` § The AREQ Ledger,
+//! `FM-AREQ39`..`FM-AREQ44`; `specs/REST-Service/API.md` § AREQ Ledger).
+//!
+//! The ledger is computed by `ah_areq_ledger` from the workspace's files,
+//! branches and records. This service only decides **when** to recompute
+//! (`FM-AREQ40`): at its first read, every `areq-ledger.refresh-interval`,
+//! and right after a write through the API. It keeps the last result for the
+//! readers in between. A missed recomputation delays a change by at most one
+//! interval; it can never lose one, since each computation starts from the
+//! workspace as it is.
+//!
+//! The one piece of state kept across computations is the stage clock (when
+//! each AREQ entered its stage), persisted beside the server's database so
+//! ages and the stuck flag survive a restart. Losing the file loses ages,
+//! nothing else.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_areq_ledger::ops::{self, OpError};
+use ah_areq_ledger::record::AreqRecord;
+use ah_areq_ledger::{
+    LedgerInput, LedgerPolicy, RolesSource, StageClock, WorkspaceReader, compute,
+};
+use ah_config_types::duration::parse_config_duration;
+use ah_rest_api_contract::areq_ledger::{
+    AreqLedgerError, AreqListResponse, InitiativeListResponse,
+};
+use chrono::Utc;
+use tokio::sync::RwLock;
+
+use crate::error::{ServerError, ServerResult};
+
+/// `AH_AREQ_LEDGER_WORKSPACE_ROOT`: the workspace whose repositories and
+/// `.ah/areqs` records the ledger reads.
+pub const WORKSPACE_ROOT_ENV: &str = "AH_AREQ_LEDGER_WORKSPACE_ROOT";
+/// `areq-ledger.stuck-after` (`specs/Configuration.md` § `[areq-ledger]`).
+pub const STUCK_AFTER_ENV: &str = "AH_AREQ_LEDGER_STUCK_AFTER";
+/// `areq-ledger.refresh-interval`.
+pub const REFRESH_INTERVAL_ENV: &str = "AH_AREQ_LEDGER_REFRESH_INTERVAL";
+
+const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_STUCK_AFTER: Duration = Duration::from_secs(3 * 24 * 3600);
+
+/// The ledger's settings, as the embedding daemon resolves them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreqLedgerSettings {
+    /// The workspace root. `None` serves an empty, incomplete ledger that
+    /// says why.
+    pub workspace_root: Option<PathBuf>,
+    pub stuck_after: Duration,
+    pub refresh_interval: Duration,
+    /// Where the stage clock is kept; `None` keeps it in memory only.
+    pub clock_path: Option<PathBuf>,
+}
+
+impl Default for AreqLedgerSettings {
+    fn default() -> Self {
+        Self {
+            workspace_root: None,
+            stuck_after: DEFAULT_STUCK_AFTER,
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            clock_path: None,
+        }
+    }
+}
+
+impl AreqLedgerSettings {
+    /// From the environment. A malformed or zero duration is logged, naming
+    /// its variable, and the default applies (`specs/Configuration.md`:
+    /// it never keeps the server from starting).
+    pub fn from_env() -> Self {
+        let duration = |name: &str, default: Duration| match std::env::var(name) {
+            Ok(raw) => match parse_config_duration(&raw) {
+                Ok(value) if !value.is_zero() => value,
+                Ok(_) | Err(_) => {
+                    tracing::warn!(variable = name, value = %raw, "invalid duration; using the default");
+                    default
+                }
+            },
+            Err(_) => default,
+        };
+        Self {
+            workspace_root: std::env::var_os(WORKSPACE_ROOT_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            stuck_after: duration(STUCK_AFTER_ENV, DEFAULT_STUCK_AFTER),
+            refresh_interval: duration(REFRESH_INTERVAL_ENV, DEFAULT_REFRESH_INTERVAL),
+            clock_path: None,
+        }
+    }
+}
+
+/// What the blocking computation owns.
+struct Engine {
+    reader: Option<WorkspaceReader>,
+    clock: StageClock,
+    clock_path: Option<PathBuf>,
+    policy: LedgerPolicy,
+    /// Counts computations, so a slow one cannot replace a newer result.
+    generation: u64,
+}
+
+/// The newest computation's result.
+struct Latest {
+    generation: u64,
+    ledger: Arc<AreqListResponse>,
+    input: Arc<LedgerInput>,
+}
+
+impl Engine {
+    /// Read the workspace and compute the ledger, returning the input too
+    /// (approval numbers from it).
+    fn compute(&mut self) -> (AreqListResponse, LedgerInput) {
+        let input = match self.reader.as_mut() {
+            Some(reader) => reader.read(),
+            None => LedgerInput {
+                errors: vec![AreqLedgerError {
+                    repo: None,
+                    message: format!(
+                        "no workspace root is configured for the AREQ ledger; set {WORKSPACE_ROOT_ENV}"
+                    ),
+                }],
+                ..LedgerInput::default()
+            },
+        };
+        let before = self.clock.clone();
+        let ledger = compute(&input, &self.policy, &mut self.clock, Utc::now());
+        if self.clock != before {
+            self.save_clock();
+        }
+        (ledger, input)
+    }
+
+    fn save_clock(&self) {
+        let Some(path) = &self.clock_path else { return };
+        let result =
+            serde_json::to_vec(&self.clock)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| {
+                    let tmp = path.with_extension("json.tmp");
+                    std::fs::write(&tmp, bytes)?;
+                    std::fs::rename(&tmp, path)
+                });
+        if let Err(error) = result {
+            tracing::warn!(path = %path.display(), %error, "could not save the AREQ stage clock");
+        }
+    }
+}
+
+fn load_clock(path: Option<&Path>) -> StageClock {
+    let Some(path) = path else {
+        return StageClock::default();
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            tracing::warn!(path = %path.display(), %error, "unreadable AREQ stage clock; ages restart");
+            StageClock::default()
+        }),
+        Err(_) => StageClock::default(),
+    }
+}
+
+/// The ledger the REST API serves.
+pub struct AreqLedgerService {
+    settings: AreqLedgerSettings,
+    engine: Arc<Mutex<Engine>>,
+    /// The newest ledger and the workspace it was computed from.
+    latest: RwLock<Option<Latest>>,
+    /// Held across a write's read-decide-write, so two approvals never
+    /// assign the same number.
+    writes: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for AreqLedgerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AreqLedgerService").field("settings", &self.settings).finish()
+    }
+}
+
+impl AreqLedgerService {
+    /// The service over the workspace's repositories as `repro ws
+    /// branch-roles` lists them.
+    pub fn new(settings: AreqLedgerSettings) -> Arc<Self> {
+        Self::with_source(settings, RolesSource::Repro)
+    }
+
+    /// The service over exactly these repositories (a workspace with no
+    /// `repro` metadata, and tests).
+    pub fn with_roles(
+        settings: AreqLedgerSettings,
+        roles: Vec<ah_areq_ledger::source::RepoRoles>,
+    ) -> Arc<Self> {
+        Self::with_source(settings, RolesSource::Fixed(roles))
+    }
+
+    fn with_source(settings: AreqLedgerSettings, roles: RolesSource) -> Arc<Self> {
+        let policy = LedgerPolicy {
+            stuck_after: chrono::Duration::from_std(settings.stuck_after)
+                .unwrap_or_else(|_| chrono::Duration::days(3)),
+            ..LedgerPolicy::default()
+        };
+        let engine = Engine {
+            reader: settings.workspace_root.clone().map(|root| WorkspaceReader::new(root, roles)),
+            clock: load_clock(settings.clock_path.as_deref()),
+            clock_path: settings.clock_path.clone(),
+            policy,
+            generation: 0,
+        };
+        Arc::new(Self {
+            settings,
+            engine: Arc::new(Mutex::new(engine)),
+            latest: RwLock::new(None),
+            writes: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn settings(&self) -> &AreqLedgerSettings {
+        &self.settings
+    }
+
+    /// The workspace root, or a `409` naming the setting.
+    pub fn workspace_root(&self) -> ServerResult<&Path> {
+        self.settings.workspace_root.as_deref().ok_or_else(|| {
+            ServerError::Conflict(format!(
+                "no workspace root is configured for the AREQ ledger; set {WORKSPACE_ROOT_ENV}"
+            ))
+        })
+    }
+
+    /// Recompute now and keep the result.
+    pub async fn refresh(&self) -> ServerResult<Arc<AreqListResponse>> {
+        Ok(self.refresh_with_input().await?.0)
+    }
+
+    async fn refresh_with_input(&self) -> ServerResult<(Arc<AreqListResponse>, LedgerInput)> {
+        let engine = self.engine.clone();
+        let (generation, ledger, input) = tokio::task::spawn_blocking(move || {
+            let mut engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            engine.generation += 1;
+            let (ledger, input) = engine.compute();
+            (engine.generation, ledger, input)
+        })
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("the AREQ ledger computation failed: {error}"))
+        })?;
+        let ledger = Arc::new(ledger);
+        let mut latest = self.latest.write().await;
+        // Computations run one at a time but may store out of order on a
+        // loaded host: keep the newest.
+        if latest.as_ref().is_none_or(|l| l.generation < generation) {
+            *latest = Some(Latest {
+                generation,
+                ledger: ledger.clone(),
+                input: Arc::new(input.clone()),
+            });
+        }
+        Ok((ledger, input))
+    }
+
+    /// The last computed ledger, computing it on first use.
+    pub async fn current(&self) -> ServerResult<Arc<AreqListResponse>> {
+        if let Some(ledger) = self.latest.read().await.as_ref().map(|l| l.ledger.clone()) {
+            return Ok(ledger);
+        }
+        self.refresh().await
+    }
+
+    /// The initiatives and their campaigns (`WHOME-AREQ2`), from the
+    /// workspace as the last ledger computation read it.
+    pub async fn initiatives(&self) -> ServerResult<InitiativeListResponse> {
+        self.current().await?;
+        let (ledger, input) = match self.latest.read().await.as_ref() {
+            Some(latest) => (latest.ledger.clone(), latest.input.clone()),
+            None => {
+                return Err(ServerError::Internal(
+                    "the AREQ ledger is not computed".into(),
+                ));
+            }
+        };
+        Ok(ah_areq_ledger::initiatives::initiatives(
+            &input,
+            &ledger,
+            Utc::now(),
+        ))
+    }
+
+    /// Run a record write on a blocking thread, then recompute so readers
+    /// see it at once. The write gets the freshly read workspace (approval
+    /// numbers from it).
+    pub async fn write<F>(&self, write: F) -> ServerResult<(AreqRecord, Arc<AreqListResponse>)>
+    where
+        F: FnOnce(&Path, &LedgerInput) -> Result<AreqRecord, OpError> + Send + 'static,
+    {
+        let root = self.workspace_root()?.to_path_buf();
+        let _serialized = self.writes.lock().await;
+        let (_, input) = self.refresh_with_input().await?;
+        let record = tokio::task::spawn_blocking(move || write(&root, &input))
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("the AREQ record write failed: {error}"))
+            })?
+            .map_err(op_error)?;
+        let ledger = self.refresh().await?;
+        Ok((record, ledger))
+    }
+
+    /// Recompute every `refresh-interval`, for as long as the service lives.
+    pub fn start_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        let interval = self.settings.refresh_interval;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(service) = weak.upgrade() else {
+                    return;
+                };
+                if let Err(error) = service.refresh().await {
+                    tracing::warn!(%error, "AREQ ledger refresh failed");
+                }
+            }
+        })
+    }
+}
+
+/// Map a record operation's refusal onto the API's status codes.
+pub fn op_error(error: OpError) -> ServerError {
+    match error {
+        OpError::NotFound(key) => ServerError::NotFound(format!("no AREQ `{key}`")),
+        OpError::Conflict(message) => ServerError::Conflict(message),
+        OpError::Invalid(message) => ServerError::BadRequest(message),
+        OpError::Io(message) => ServerError::Internal(message),
+    }
+}
+
+/// Every operation of `ops` takes the workspace root first; re-exported for
+/// the handlers.
+pub use ops::record_key;

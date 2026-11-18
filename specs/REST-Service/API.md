@@ -5112,11 +5112,15 @@ Response `200 OK`:
 
 ☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
 [Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
-(`FM-AREQ39`..`FM-AREQ44`) and
+(`FM-AREQ39`..`FM-AREQ44`),
 [Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
-(`FM-AREQ45`..`FM-AREQ49`). The `ah agent areq` and `ah agent conversation`
-commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with `--json`.
-Field names are camelCase, timestamps RFC 3339 UTC, errors Problem+JSON.
+(`FM-AREQ45`..`FM-AREQ49`) and the home tree's initiatives
+([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
+The links to those sections resolve once the `manager-ux-spec` branch, which
+adds them, lands on `agents`. The `ah agent areq` and `ah agent conversation`
+commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
+`--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
+Problem+JSON.
 
 ##### AREQ Ledger
 
@@ -5203,6 +5207,8 @@ Query (all optional, combinable):
 - `stuck=true`;
 - `global=true` (only what the sidebar shows from every session);
 - `q=<text>` substring over id, title and text.
+- `refresh=true` recomputes before answering (the CLI uses it after a write; the
+  UI should not: it would recompute on every poll).
 
 `200`:
 
@@ -5224,17 +5230,34 @@ Query (all optional, combinable):
 ###### `PATCH /api/v1/areqs/{key}` (reword)
 
 Body: `{ "title"?: string, "text"?: string }` (at least one).
-`200 AreqEntry`. Allowed while `stage = proposed`. For a proposal it rewrites the
-proposal record; the Manager's next fork reads it. `409` (problem type
-`areq-not-proposed`) for any other stage in v1 (rewording a committed,
-approved heading is a later increment).
+`200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
+stage (its `detail` names the stage). For a proposal it rewrites the proposal
+record, which the Manager's next fork reads. For a committed heading tagged
+`[status:proposed]` the reworded text is a spec edit and lands the way approval's
+does, through the landing queue or a pull request to `latest`
+([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
+☐ TODO (ux-ledger): the committed-heading path is not implemented yet; until it
+is, the server answers it with `409`.
 
 ###### `POST /api/v1/areqs/{key}/approve`
 
 Body (optional): `{ "title"?: string, "text"?: string }`: approve as reworded,
 in one click. `200 AreqEntry` with `stage: "approved"` and `approval.landing`.
-`409 areq-not-proposed` when it is not proposed. The Manager may not call it
+`409 Conflict` when it is not proposed, or when the workspace could not be read
+completely (no number can be assigned safely; `detail` names what failed). The Manager may not call it
 (`403`): approval is the operator's.
+
+**Who may decide, and the session listener** (agent-upgrades P3, 2026-11-18;
+☐ sign-off by the SDS5 owner pending, `specs/Sensitive-Data-Sources.md` § Daemon
+authentication as implemented). Approve, reject and reword are the operator's: they
+need an organization `owner` or `operator`, and a request carrying an agent session's
+credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
+deployment grants (implemented). Planned next: the conversation routes and the AREQ
+reads are allowlisted on the daemon's token-only session listener, so a sandboxed
+Manager can use them, and a conversation turn's author and the Manager-only check
+derive from the session capability token (its session's `ah.manager.role` label),
+never from the request body. Until then the `author` field of a posted turn is
+trusted as sent.
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -5261,8 +5284,9 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "unread": true,                       // a Manager/system turn after the operator's last read
   "turnCount": 4,
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
-  "waiting": { "proposedAreqs": 2 },   // badge source (feedback requests: later)
-  "summary": null                       // written on expiry (FM-AREQ48), Markdown
+  "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
+  "summary": null,                      // written on expiry (FM-AREQ48), Markdown
+  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
 }
 ```
 
@@ -5309,17 +5333,24 @@ live conversation.
 
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
-Body: `{ "text": string }`. The operator's message (from the Manager's session
-it is a `manager` turn). `201 Turn`. A turn in a settled or hidden conversation
-makes it `active` again (FM-AREQ46). The server hands an operator turn to the
-Manager (a fresh fork from the latest journal with the conversation kick-off,
-FM-AREQ47); its reply arrives as a later `manager` turn, so poll `turns?afterSeq=`.
+Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
+The WebUI sends only `text` (an operator turn). The Manager's
+`ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
+makes it `active` again (FM-AREQ46). Where an operator turn goes
+(FM-AREQ27, FM-AREQ47): while the conversation is live, within
+`conversation-stickiness-secs`, to the conversation's own session (stickiness,
+independent of the event-fork knobs); once it has gone quiet, to a fresh fork
+from the latest journal whose kick-off prompt names the conversation and its
+history. ☐ TODO (ux-ledger): delivery is not wired yet; the sticky path follows
+the fresh-fork path. In either case the reply arrives as a later `manager` turn,
+so poll `turns?afterSeq=`.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
-Body: `{ "note"?: string }`. `200 ConversationSummary`. `409` problem type
-`conversation-has-waiting` with `"proposedAreqs": ["proposal:...", ...]` while a
-proposed AREQ belongs to it.
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
+conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
+forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
 
 ###### `POST /api/v1/manager/conversations/{id}/reopen` → `200 ConversationSummary`
 
@@ -5331,6 +5362,59 @@ Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
 ###### `PATCH /api/v1/manager/conversations/{id}`
 
 Body: `{ "title": string }`. `200 ConversationSummary`.
+
+##### Initiatives
+
+No spec declares where an initiative lives yet (open question). Until it does: a
+**campaign** is a `.milestones.org` plan of any workspace repository, read at its
+unstable branch (or mainline); an **initiative** is the plans whose `* Document`
+carries the same `:initiative:`, or one plan alone. State is computed from the
+milestones (most plans keep no document `:status:`).
+
+###### `GET /api/v1/initiatives?state=active|all`
+
+Default `active`: initiatives with a running or planned campaign. `200`:
+
+```text
+{
+  "computedAt": "...",
+  "items": [
+    {
+      "id": "initiative:Manager UX",            // or the campaign id for a lone plan
+      "title": "Manager UX",
+      "state": "planned" | "running" | "completed",   // running first, then planned, then completed
+      "undeliveredAreqs": 4,                    // undelivered AREQs whose record names this initiative
+      "campaigns": [
+        {
+          "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "title": "Fleet and Campaign Manager Architecture, ...",
+          "repo": "agent-harbor",
+          "planPath": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
+          "branch": "agents",
+          "state": "running",
+          "milestonesCompleted": 7,
+          "milestonesTotal": 19,
+          "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
+          "manager": "@fm-mgr",                 // the plan's :manager:, or null
+          "sessionIds": []                      // sessions the AREQ records name for its milestones
+        }
+      ]
+    }
+  ]
+}
+```
+
+Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
+ux-home planned. Sessions in no initiative go under **Other sessions**.
+
+##### Changes (owned by ux-changes)
+
+`GET /api/v1/manager/changes` and `GET /api/v1/sessions/{id}/changes`, the changes
+sidebar's data in the Manager-conversation and branch-session scopes, are owned by
+ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
+Their shapes are specified with the sidebar
+([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
+not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
 
 #### TaskOrchestrationSDK
 

@@ -135,9 +135,9 @@ async fn is_approval_request(state: &AppState, tenant: &TenantContext, request_i
 
 /// The person credential of APR-AREQ6 on a request to approval request
 /// `request_id`'s surface: on a single-user daemon, the person's UI credential
-/// holding the operating system's confirmation for this request. A
-/// multi-tenant deployment keeps the owner check alone (see
-/// `crate::person_credential`).
+/// holding the operating system's confirmation for this request; on a
+/// multi-tenant deployment, the caller's credential holding a passkey
+/// confirmation for it (`crate::person_passkey`).
 fn person_credential_admits(
     state: &AppState,
     tenant: &TenantContext,
@@ -148,7 +148,18 @@ fn person_credential_admits(
         state.config.deployment_mode,
         crate::config::DeploymentMode::MultiTenant
     ) {
-        return Ok(());
+        // The hosted person credential: a passkey assertion with user
+        // verification for this request (`crate::person_passkey`).
+        let credential = crate::person_passkey::hosted_person_credential(headers)
+            .ok_or("no credential to hold a passkey confirmation")?;
+        return if state
+            .person_credentials
+            .holds(tenant.org_id().as_str(), request_id, &credential)
+        {
+            Ok(())
+        } else {
+            Err("no passkey confirmation of the person for this request")
+        };
     }
     let credential = crate::data_auth::person_ui_credential(state, headers, &Method::GET)
         .ok_or("no person UI credential")?;

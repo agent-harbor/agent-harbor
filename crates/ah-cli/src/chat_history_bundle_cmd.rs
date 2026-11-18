@@ -134,6 +134,7 @@ fn open_vault(config: &crate::config::ConfigResult) -> Result<Vault, Failure> {
     let base = crate::config::base_config_dir(&config.paths);
     let mut credentials = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
+        &config.provenance,
         base.clone(),
     )
     .map_err(|e| Failure::new("no-vault", format!("credentials configuration: {e:#}")))?;

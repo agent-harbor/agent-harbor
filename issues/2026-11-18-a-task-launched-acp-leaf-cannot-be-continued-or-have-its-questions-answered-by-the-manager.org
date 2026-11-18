@@ -1,0 +1,59 @@
+#+TITLE: A task-launched ACP leaf cannot be continued, or have its questions and permission requests answered, by the Manager
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =inbox6-acp-stdio= at =e1abe69368= (agents =d81dd12e0c=), by reading the code while planning the Manager's full-loop end-to-end test (milestone M15 of =milestones/2026-10-14-Inbox-Prioritization.milestones.org=)
+  :area: =crates/ah-rest-server/src/models.rs= (=non_interactive=), =crates/ah-cli/src/agent/start.rs= (=direct_acp_structured_prompt_enabled=), =crates/ah-agents/src/acp_session.rs= (turn end, =request_permission=), =crates/ah-rest-server/src/acp_bridge.rs= (no question park)
+  :END:
+
+* Expected
+
+  The Manager evaluates an ACP session's ended turn, blocking question and
+  permission gate as it does a native TUI session's, and delivers its
+  decision back into the session, which continues:
+
+  - specs/Manager-Agent.md § The evaluation scheduler, and § How a decision
+    is delivered;
+  - specs/Agent-Question-Automation.md § "Delivering to a held question",
+    and § "Answering a permission gate".
+
+* Observed
+
+  For an ACP agent launched as a REST task by the production
+  =TaskExecutor= (=ah agent start --agent acp=), none of the three reach
+  the Manager.
+
+  1. *The session ends after one turn.*
+     - A task request with no =output= is stored with =output: None=, which
+       =InternalSession::non_interactive= reads as non-interactive.
+     - The executor passes =--non-interactive=, so
+       =direct_acp_structured_prompt_enabled= is false and no
+       structured-prompt subscriber is registered.
+     - =AcpSession= then stops the agent after =end_turn=, and the session
+       ends =Completed=.
+     - Delivery requires a =Running= session (=RestSessionInbox::send_via=),
+       so even a Manager decision would be refused.
+  2. *Its turn end is not an inbox item.* Nothing on this path emits
+     =session_awaiting_input= at a turn end. The producers are the native
+     TUI recorder's hooks (=crates/ah-tui/src/record.rs=), the native
+     question pipe and the Manager's ACP recorder.
+  3. *Its permission requests are approved locally.*
+     =acp_session.rs= (=request_permission=, about lines 3340-3401) sets
+     =WaitingForInput=, then picks the allow option at once. No
+     =agent_question= reaches the server.
+  4. *Its questions are not parked.* The park machinery is wired only in
+     tests: =RestAcpClient::set_question_park=, =ParkedQuestionRegistry= and
+     =BlockingQuestionAgent= (=blocking_question_bridge.rs=).
+     =acp_bridge.rs= builds its =RestAcpClient= without a park.
+
+  The native TUI path has each of these: =ah agent record='s turn-end
+  hooks, =native_tui_question_pipe.rs= and PTY injection. So the Manager's
+  full-loop end-to-end test runs a native TUI leaf first.
+
+* Impact
+
+  - The Manager cannot keep an ACP session going, or answer one's questions,
+    when that session is launched as a task.
+  - The full-loop test's ACP-mode leg (milestone M15) waits on this.

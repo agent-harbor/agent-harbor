@@ -2950,6 +2950,69 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  // A sign-in run (`options.personSignIn`) may ask for up to an hour, so a
+  // person who arrives late can still sign in; the same request without the
+  // option is refused, and so is a sign-in run past the hour. The accepted
+  // request goes on to the sign-in's own check (this profile names no
+  // read-only site), which proves it passed the limit.
+  test('sessionEvalScript gives only a sign-in run the longer limit', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('sign-in-limit-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+          117,
+        );
+        const instanceId = rpcResponse(openMessages, 117).result;
+        expect(instanceId).toEqual(expect.any(String));
+        const evalWith = async (id: number, options: Record<string, unknown>) =>
+          rpcResponse(
+            await invokeRpc(
+              server,
+              'sessionEvalScript',
+              {
+                instance_id: instanceId,
+                profile: { name: 'sign-in-limit-profile', root: profilePath },
+                script: 'return "ok";',
+                options,
+              },
+              id,
+            ),
+            id,
+          ).error as { code?: number; message?: string } | undefined;
+        const signIn = {
+          hostRequests: ['requestHumanAttention'],
+          personSignIn: { site: 'console.example' },
+        };
+
+        expect(await evalWith(118, { timeoutMs: 1_800_000 })).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeoutMs must be an integer between 1 and 300000',
+        });
+        expect(
+          await evalWith(119, { timeoutMs: 1_800_000, hostRequests: ['requestHumanAttention'] }),
+        ).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeoutMs must be an integer between 1 and 300000',
+        });
+        expect(await evalWith(120, { ...signIn, timeoutMs: 3_600_001 })).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          message: 'options.timeoutMs must be an integer between 1 and 3600000',
+        });
+        const accepted = await evalWith(121, { ...signIn, timeoutMs: 3_600_000 });
+        expect(accepted).toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+        expect(String(accepted?.message)).toContain('personSignIn');
+        expect(String(accepted?.message)).not.toContain('timeoutMs');
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('sessionEvalScript browser.fetch omits response bodies unless requested', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();

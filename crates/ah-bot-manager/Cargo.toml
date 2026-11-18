@@ -14,37 +14,57 @@ repository.workspace = true
 # AES-256-GCM symmetric encryption for the master KEK + per-tenant DEKs.
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 
-# Base64 URL-safe encoding (start-token JTI ids, etc.).
-base64 = { workspace = true }
-
 # Database backing store for ChannelStore / channel_secrets / tenant_data_keys.
 ah-local-db = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
 
+# Email-Channel M1+M2: async IMAP client.  M2 wires the credentials-
+# validation path against `async-imap` over a tokio TcpStream bridged
+# via `tokio-util::compat`; M3's `MailboxPollWorker` supervisor adds
+# the IDLE wait-loop + TLS wrapper for production deployments.  M1
+# integration tests + the M2 round-trip tests still exercise the
+# Mailpit HTTP-API client (Mailpit 1.29.6 has no IMAP listener); the
+# M2 credentials-validation test uses an embedded fake-IMAP TCP
+# listener so we can verify LOGIN handshakes without needing a real
+# IMAP server in the test fixture.
+async-imap = { workspace = true }
+
 # Async traits for the ChannelStore abstraction.
 async-trait = { workspace = true }
+
+# Base64 URL-safe encoding (start-token JTI ids, etc.).
+base64 = { workspace = true }
+
+# Email-Channel M1: DKIM signature verification.  Accepts a custom
+# resolver via the `cfdkim::DnsLookup` trait — tests provide a stub
+# that returns the fixture's public TXT record without hitting real
+# DNS.
+cfdkim = { workspace = true }
 
 # Time stamping
 chrono = { workspace = true }
 
-# HTTP client for the RealTelegramApiClient (Bot API send / long-poll).
-reqwest = { workspace = true }
+# Ed25519 keypair generation + PKCS8 encoding for StartTokenSigner.
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "rand_core",
+  "pkcs8",
+  "alloc",
+] }
 
-# URL-encoding for GitLab group id/path encoding in the adapter's group
-# webhook + group lookup endpoints (GitLab-Channel M3).
-urlencoding = "2"
+# Email-Channel M1: futures combinators used by the cfdkim Lookup
+# trait return type and the IMAP/HTTP-poll stream surface.
+futures = { workspace = true }
+
+# Hex parsing for the 64-hex master-key file convention.
+hex = "0.4"
 
 # HMAC-SHA256 for Slack signing-secret webhook verification (M1 of the
 # Slack-Chat initiative).  Hand-rolled in `adapters::slack::signature`
 # per Slack's `v0=HMAC-SHA256(secret, "v0:" + ts + ":" + body)` spec.
 hmac = "0.12"
-sha2 = { workspace = true }
-
-# Markdown → Slack Block Kit transformer for the agent's canonical reply
-# (M1 Slack-Chat).  See `adapters::slack::block_kit`.
-pulldown-cmark = { version = "0.10", default-features = false }
 
 # JWT signing/verification.  Used by:
 # - StartTokenSigner (Ed25519, M1 of Telegram-Chat).
@@ -55,23 +75,42 @@ jsonwebtoken = { version = "10.0", default-features = false, features = [
   "use_pem",
 ] }
 
-# Ed25519 keypair generation + PKCS8 encoding for StartTokenSigner.
-ed25519-dalek = { version = "2.2", default-features = false, features = [
-  "std",
-  "rand_core",
-  "pkcs8",
-  "alloc",
-] }
+# Email-Channel M1: SMTP transport for outbound replies.
+lettre = { workspace = true }
+
+# Email-Channel M1: MIME parser used to extract Message-ID /
+# In-Reply-To / References / From / To / Cc / Subject and the
+# text+html bodies from the raw RFC 5322 blob the IMAP/HTTP-API
+# fetch returns.
+mail-parser = { workspace = true }
+
+# Email-Channel M1: low-level RFC 5322 parser used by the DKIM
+# verifier — cfdkim's verify_email_with_resolver takes a
+# `mailparse::ParsedMail`, so the adapter needs the same crate for
+# the verify_dkim path.  Already pulled transitively by cfdkim 0.3.
+mailparse = "0.14"
+
+# Markdown → Slack Block Kit transformer for the agent's canonical reply
+# (M1 Slack-Chat).  See `adapters::slack::block_kit`.
+pulldown-cmark = { version = "0.10", default-features = false }
 
 # Random number generation for nonces.
 rand = "0.8"
 
-# Hex parsing for the 64-hex master-key file convention.
-hex = "0.4"
+# HTTP client for the RealTelegramApiClient (Bot API send / long-poll).
+reqwest = { workspace = true }
 
 # Serde for channel records.
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+# Email-Channel M1: structured logging facade `slog`.  cfdkim's
+# verifier API requires an `slog::Logger`.  We construct
+# `Logger::root(slog::Discard, slog::o!())` to discard log output
+# (production uses the `tracing` stack; DKIM internals are
+# debug-level only).
+slog = "2.7"
 
 # SQL driver (matches ah-local-db).
 sqlx = { version = "0.8", default-features = false, features = [
@@ -88,45 +127,13 @@ thiserror = { workspace = true }
 # Async runtime for trait methods that need to call into ah-local-db.
 tokio = { workspace = true }
 
-# Logging
-tracing = { workspace = true }
-
-# UUID generation for channel ids.
-uuid = { workspace = true }
-
-# Zeroize plaintext key material on drop.
-zeroize = { version = "1.6", features = ["zeroize_derive"] }
-
-# Email-Channel M1: SMTP transport for outbound replies.
-lettre = { workspace = true }
-
-# Email-Channel M1: MIME parser used to extract Message-ID /
-# In-Reply-To / References / From / To / Cc / Subject and the
-# text+html bodies from the raw RFC 5322 blob the IMAP/HTTP-API
-# fetch returns.
-mail-parser = { workspace = true }
-
-# Email-Channel M1+M2: async IMAP client.  M2 wires the credentials-
-# validation path against `async-imap` over a tokio TcpStream bridged
-# via `tokio-util::compat`; M3's `MailboxPollWorker` supervisor adds
-# the IDLE wait-loop + TLS wrapper for production deployments.  M1
-# integration tests + the M2 round-trip tests still exercise the
-# Mailpit HTTP-API client (Mailpit 1.29.6 has no IMAP listener); the
-# M2 credentials-validation test uses an embedded fake-IMAP TCP
-# listener so we can verify LOGIN handshakes without needing a real
-# IMAP server in the test fixture.
-async-imap = { workspace = true }
-
 # Email-Channel M2: tokio<->futures compat shim so `tokio::net::TcpStream`
 # can be passed to `async-imap::Client`, which requires
 # `futures::AsyncRead + futures::AsyncWrite + Unpin`.
 tokio-util = { version = "0.7", features = ["compat"] }
 
-# Email-Channel M1: DKIM signature verification.  Accepts a custom
-# resolver via the `cfdkim::DnsLookup` trait — tests provide a stub
-# that returns the fixture's public TXT record without hitting real
-# DNS.
-cfdkim = { workspace = true }
+# Logging
+tracing = { workspace = true }
 
 # Email-Channel M1: DNS resolver used by the production DKIM/SPF
 # paths.  cfdkim 0.3 ships against trust-dns-resolver 0.23; we use
@@ -134,22 +141,15 @@ cfdkim = { workspace = true }
 # without a second DNS-client dep.
 trust-dns-resolver = { workspace = true }
 
-# Email-Channel M1: futures combinators used by the cfdkim Lookup
-# trait return type and the IMAP/HTTP-poll stream surface.
-futures = { workspace = true }
+# URL-encoding for GitLab group id/path encoding in the adapter's group
+# webhook + group lookup endpoints (GitLab-Channel M3).
+urlencoding = "2"
 
-# Email-Channel M1: low-level RFC 5322 parser used by the DKIM
-# verifier — cfdkim's verify_email_with_resolver takes a
-# `mailparse::ParsedMail`, so the adapter needs the same crate for
-# the verify_dkim path.  Already pulled transitively by cfdkim 0.3.
-mailparse = "0.14"
+# UUID generation for channel ids.
+uuid = { workspace = true }
 
-# Email-Channel M1: structured logging facade `slog`.  cfdkim's
-# verifier API requires an `slog::Logger`.  We construct
-# `Logger::root(slog::Discard, slog::o!())` to discard log output
-# (production uses the `tracing` stack; DKIM internals are
-# debug-level only).
-slog = "2.7"
+# Zeroize plaintext key material on drop.
+zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]
 ah-process-output = { workspace = true }

@@ -148,6 +148,15 @@ pub trait ManagerAcpAgentStarter: Send + Sync {
 /// tests.
 #[async_trait]
 pub trait ManagerSessionRecorder: Send + Sync {
+    /// Create the row of the Manager session `session` before its agent is
+    /// launched: `ah agent start --session-id` reads the row, it does not
+    /// make one. The default makes nothing, for a recorder whose sessions
+    /// exist already (the tests' in-memory one registers them itself).
+    async fn open_manager(&self, session: &str) -> anyhow::Result<()> {
+        let _ = session;
+        Ok(())
+    }
+
     /// Open a sub-session of `manager_session` for the fork whose ACP
     /// session is `fork`, with the relation `fork`; returns its session id.
     async fn open_fork(&self, manager_session: &str, fork: &str) -> anyhow::Result<String>;

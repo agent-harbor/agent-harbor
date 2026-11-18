@@ -200,6 +200,12 @@ import type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  PersonPasskeyAssertion,
+  PersonPasskeyAssertionOptionsRequest,
+  PersonPasskeyConfirmation,
+  PersonPasskeyOptions,
+  PersonPasskeyRegistered,
+  RegisterPersonPasskey,
   ComputeOrder,
   CreateComputeOrder,
   CreateLoginResponse,
@@ -6322,6 +6328,60 @@ export class ApiClient {
     return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+
+  // ===========================================================================
+  // The hosted person credential (specs/Interactive-Login-Requests.md APR-AREQ6)
+  // ===========================================================================
+
+  /**
+   * Starts registering a passkey of the signed-in person (hosted deployments;
+   * the browser session only). Backed by
+   * `POST /api/v1/person-passkeys/registration/options`.
+   */
+  async personPasskeyRegistrationOptions(): Promise<PersonPasskeyOptions> {
+    return this.request('/person-passkeys/registration/options', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  /**
+   * Finishes registering a passkey with the credential
+   * `navigator.credentials.create()` returned. Backed by
+   * `POST /api/v1/person-passkeys/registration`.
+   */
+  async registerPersonPasskey(body: RegisterPersonPasskey): Promise<PersonPasskeyRegistered> {
+    return this.request('/person-passkeys/registration', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Starts an assertion confirming `purpose` (for `approval_request`, the
+   * challenge carries `requestId`). Backed by
+   * `POST /api/v1/person-passkeys/assertion/options`.
+   */
+  async personPasskeyAssertionOptions(
+    request: PersonPasskeyAssertionOptionsRequest,
+  ): Promise<PersonPasskeyOptions> {
+    return this.request('/person-passkeys/assertion/options', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Finishes an assertion with the credential `navigator.credentials.get()`
+   * returned; the server then holds the confirmation the decision, surface or
+   * payment-grant route accepts. Backed by `POST /api/v1/person-passkeys/assertion`.
+   */
+  async assertPersonPasskey(body: PersonPasskeyAssertion): Promise<PersonPasskeyConfirmation> {
+    return this.request('/person-passkeys/assertion', {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   }
 

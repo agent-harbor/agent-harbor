@@ -1099,6 +1099,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             "could not raise the daemon's open-file soft limit; running at the inherited limit"
         ),
     }
+    // APR-AREQ6 (milestone AQ10): a daemon that provisions approval surfaces
+    // holds the server's ends of each surface browser's debugging channel,
+    // so it is made non-dumpable before it opens anything: another process of
+    // the user can then neither attach to it nor read its `/proc/<pid>`
+    // entries (`fd/`, `environ`, `mem`). The cost, which is why this is gated
+    // on surface provisioning (`AH_LOGIN_AUTO_PROVISION=1`, the only path that
+    // creates daemon-held surface ends) rather than done for every daemon: no
+    // core dump when it crashes, no debugger or profiler attach without root,
+    // and the same-user `/proc` introspection of the daemon falls to its
+    // "cannot be read" branches while it runs (`ah daemon footprint`'s fd
+    // count, `ah_server::current_build::runs_this_package`,
+    // `daemon::upgrade::predecessor_path_env`,
+    // `daemon::activate::process_environment`). `debugging_pipe` makes any
+    // process that creates the ends non-dumpable regardless, so a daemon
+    // started without the setting still never holds one dumpable.
+    #[cfg(target_os = "linux")]
+    if std::env::var("AH_LOGIN_AUTO_PROVISION").ok().as_deref() == Some("1") {
+        match ah_approval_surface::nodump::make_process_non_dumpable() {
+            Ok(()) => {
+                info!("the daemon provisions approval surfaces and is non-dumpable (APR-AREQ6)")
+            }
+            Err(error) => warn!(
+                error = %error,
+                "could not make the daemon non-dumpable; approval surfaces will be refused (APR-AREQ6)"
+            ),
+        }
+    }
     // The activation store's runtime-root pin is part of the Unix packaging /
     // hot-upgrade story (live references + Nix GC roots), which has no Windows
     // counterpart. Skipping it there costs nothing: `AH_ACTIVATION_STORE` is
@@ -1601,6 +1628,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         let webui_passkey_path =
             ah_rest_server::webui_passkey::passkey_file_beside(&daemon_db_path);
         let database_path = daemon_db_path.to_string_lossy().into_owned();
+        // The AREQ ledger's stage clock and the Manager conversation registry
+        // (Manager-Agent.md FM-AREQ40, FM-AREQ45..48) are state beside the
+        // database too. The registry's directory is created now, before any
+        // session starts, so the sandboxes hide it like the rest of this
+        // state (a sandbox hides only paths that exist when it starts).
+        let areq_stage_clock_path = daemon_db_path.with_file_name("areq-stage-clock.json");
+        let manager_conversations_dir = daemon_db_path.with_file_name("manager-conversations");
+        if let Err(err) = std::fs::create_dir_all(&manager_conversations_dir) {
+            warn!(
+                path = %manager_conversations_dir.display(),
+                %err,
+                "could not create the Manager conversation directory"
+            );
+        }
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
         let lease_db_path = database_path.clone();
@@ -1767,9 +1808,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
             manager_acp_command: manager.acp_command,
+            manager_agent_ui_style: manager.agent_ui_style,
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
+            areq_ledger: ah_rest_server::areq_ledger::AreqLedgerService::new(
+                ah_rest_server::areq_ledger::AreqLedgerSettings {
+                    clock_path: Some(areq_stage_clock_path),
+                    ..ah_rest_server::areq_ledger::AreqLedgerSettings::from_env()
+                },
+            ),
+            manager_conversations: std::sync::Arc::new(
+                ah_rest_server::manager_conversations::ConversationStore::open(
+                    ah_rest_server::manager_conversations::ConversationSettings::from_env(Some(
+                        manager_conversations_dir,
+                    )),
+                ),
+            ),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
