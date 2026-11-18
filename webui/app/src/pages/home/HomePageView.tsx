@@ -11,7 +11,7 @@
 
 import { Title } from '@solidjs/meta';
 import { Dynamic } from 'solid-js/web';
-import { For, Show, createEffect, type JSX } from 'solid-js';
+import { For, Show, createEffect, on, type JSX } from 'solid-js';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
@@ -19,21 +19,22 @@ import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptio
 import { HomeTree } from '../../components/home/HomeTree';
 import { Markdown } from '../../components/markdown/Markdown';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
-import type { ConversationTurn } from './types';
+import type { Turn as TurnRecord } from './types';
 
-const ROLE_LABEL: Record<ConversationTurn['role'], string> = {
+const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   operator: 'You',
   manager: 'Manager',
   system: 'System',
 };
 
-function Turn(props: { turn: ConversationTurn }) {
-  const mine = () => props.turn.role === 'operator';
+function Turn(props: { turn: TurnRecord }) {
+  const mine = () => props.turn.author === 'operator';
   return (
     <div
       class={`flex ${mine() ? 'justify-end' : 'justify-start'}`}
-      data-turn={props.turn.id}
-      data-role={props.turn.role}
+      data-turn={props.turn.seq}
+      data-role={props.turn.author}
+      data-pending={props.turn.seq < 0 ? '' : undefined}
     >
       <div
         class={`max-w-[80%] rounded-lg border px-3 py-2 text-sm ${
@@ -43,15 +44,15 @@ function Turn(props: { turn: ConversationTurn }) {
         }`}
       >
         <div class="mb-1 flex items-center gap-2 text-[10px] text-muted">
-          <span class="font-bold">{ROLE_LABEL[props.turn.role]}</span>
+          <span class="font-bold">{AUTHOR_LABEL[props.turn.author]}</span>
           <span>{new Date(props.turn.at).toLocaleTimeString()}</span>
-          <Show when={props.turn.session_id}>
+          <Show when={props.turn.forkSessionId}>
             <a
               class="font-mono hover:text-primary"
-              href={`/tasks/${encodeURIComponent(props.turn.session_id!)}`}
+              href={`/tasks/${encodeURIComponent(props.turn.forkSessionId!)}`}
               title="The fork that served this turn"
             >
-              {props.turn.session_id}
+              {props.turn.forkSessionId}
             </a>
           </Show>
         </div>
@@ -110,11 +111,23 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   let scroller: HTMLDivElement | undefined;
   let input: HTMLTextAreaElement | undefined;
 
-  // Keep the newest turn in view, and the input focused on a new conversation.
-  createEffect(() => {
-    vm.turns();
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
-  });
+  // Follow new turns only while the reader is at the bottom: a refresh that
+  // brings nothing new, or a reader scrolled up to an older turn, is left alone.
+  let atBottom = true;
+  const onScroll = () => {
+    if (scroller)
+      atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  };
+  createEffect(
+    on(
+      () => vm.turns().length,
+      (count, previous) => {
+        if (scroller && (previous === undefined || count > previous) && atBottom)
+          scroller.scrollTop = scroller.scrollHeight;
+      },
+    ),
+  );
+  createEffect(on(vm.conversationId, () => (atBottom = true)));
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
   });
@@ -154,27 +167,29 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 started by the Manager ({vm.conversation()!.origin})
               </span>
             </Show>
-            <Show
-              when={vm.conversation()?.state === 'settled'}
-              fallback={
+            <Show when={vm.conversation()}>
+              <Show
+                when={vm.conversation()?.state === 'settled'}
+                fallback={
+                  <button
+                    type="button"
+                    class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
+                    data-testid="home-conversation-settle"
+                    onClick={() => vm.settle()}
+                  >
+                    Settle
+                  </button>
+                }
+              >
                 <button
                   type="button"
                   class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                  data-testid="home-conversation-settle"
-                  onClick={() => vm.settle()}
+                  data-testid="home-conversation-reopen"
+                  onClick={() => vm.reopen()}
                 >
-                  Settle
+                  Reopen
                 </button>
-              }
-            >
-              <button
-                type="button"
-                class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                data-testid="home-conversation-reopen"
-                onClick={() => vm.reopen()}
-              >
-                Reopen
-              </button>
+              </Show>
             </Show>
           </header>
         </Show>
@@ -196,8 +211,20 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           </div>
         </Show>
 
-        <div ref={scroller} class="flex flex-1 flex-col overflow-y-auto px-4 py-4">
+        <div
+          ref={scroller}
+          onScroll={onScroll}
+          class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
+        >
           <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
+            <Show when={vm.missing()}>
+              <div
+                class="mx-auto mt-8 max-w-md text-center text-sm text-secondary"
+                data-testid="home-conversation-missing"
+              >
+                This conversation does not exist, or no longer does. Start a new one from the tree.
+              </div>
+            </Show>
             <div class="mx-auto flex w-full max-w-3xl flex-col gap-3">
               <For each={vm.turns()}>{turn => <Turn turn={turn} />}</For>
               <Show when={vm.awaitingReply()}>
@@ -237,18 +264,25 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </div>
             )}
           </Show>
-          <InstructionsCard
-            onSubmit={text => vm.send(text)}
-            showModelSelector={false}
-            onOptionsClick={() => vm.openSettings()}
-            placeholder={
-              vm.conversationId()
-                ? 'Reply to the Manager… (Ctrl+Enter)'
-                : 'Message the Manager… (Ctrl+Enter)'
-            }
-            disabled={vm.sending()}
-            registerPromptTextarea={el => (input = el)}
-          />
+          {/* Keyed on the draft: a message that could not be sent comes back
+              into a fresh input instead of being lost. */}
+          <Show keyed when={vm.draft()}>
+            {draft => (
+              <InstructionsCard
+                initialText={draft.text}
+                onSubmit={text => vm.send(text)}
+                showModelSelector={false}
+                onOptionsClick={() => vm.openSettings()}
+                placeholder={
+                  vm.conversationId()
+                    ? 'Reply to the Manager… (Ctrl+Enter)'
+                    : 'Message the Manager… (Ctrl+Enter)'
+                }
+                disabled={vm.sending()}
+                registerPromptTextarea={el => (input = el)}
+              />
+            )}
+          </Show>
         </div>
       </section>
 
@@ -263,8 +297,6 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           sendTo={{
             choices: SEND_TO_CHOICES,
             initial: vm.sendTo() ?? 'auto',
-            models: vm.models(),
-            initialModel: vm.sendToModel(),
           }}
         />
       </Show>

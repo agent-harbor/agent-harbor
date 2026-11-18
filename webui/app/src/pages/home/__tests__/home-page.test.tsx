@@ -14,16 +14,16 @@ import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HomePageView } from '../HomePageView';
-import { createHomePageVM } from '../home-page-vm';
+import { createHomePageVM, type HomePageVM } from '../home-page-vm';
 import { createFixtureHomeApi } from '../fixture-api';
-import type { HomeServices } from '../services';
+import type { HomeApi, HomeServices } from '../services';
 
 afterEach(() => cleanup());
 
-function setup(opts: { conversationId?: string; mocked?: string[] } = {}) {
-  const api = createFixtureHomeApi({ replyDelayMs: 0 });
+function setup(opts: { conversationId?: string; mocked?: string[]; api?: Partial<HomeApi> } = {}) {
+  const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
   const navigate = vi.fn();
-  const [conversationId] = createSignal(opts.conversationId);
+  const [conversationId, setConversationId] = createSignal(opts.conversationId);
   const services: HomeServices = {
     api,
     mocked: () => opts.mocked ?? [],
@@ -31,13 +31,17 @@ function setup(opts: { conversationId?: string; mocked?: string[] } = {}) {
     pollMs: 0,
     models: () => ['claude-opus', 'gpt-5'],
   };
-  const vm = createHomePageVM(services, { conversationId });
-  render(() => (
-    <MetaProvider>
-      <HomePageView vm={vm} />
-    </MetaProvider>
-  ));
-  return { api, navigate, vm };
+  let vm!: HomePageVM;
+  // Built inside `render`, under its owner, as a route builds it.
+  render(() => {
+    vm = createHomePageVM(services, { conversationId });
+    return (
+      <MetaProvider>
+        <HomePageView vm={vm} />
+      </MetaProvider>
+    );
+  });
+  return { api, navigate, vm, setConversationId };
 }
 
 describe('the new-conversation page (WHOME-AREQ1)', () => {
@@ -98,7 +102,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(path).toMatch(/^\/c\//);
     const id = decodeURIComponent(path.slice(3));
     const detail = await api.getConversation(id);
-    expect(detail.turns[0]).toMatchObject({ role: 'operator', text: 'Plan the home page' });
+    expect(detail.turns[0]).toMatchObject({ author: 'operator', text: 'Plan the home page' });
   });
 
   it('opens the Advanced Launch Task dialog with Send to from the settings icon', async () => {
@@ -136,7 +140,16 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     await waitFor(async () =>
       expect((await api.getConversation('conv-areq-ledger')).turns.length).toBeGreaterThan(before),
     );
-    await waitFor(() => expect(chat.textContent).toContain('Approve it'));
+    const server = await api.getConversation('conv-areq-ledger');
+    expect(server.turns.some(t => t.author === 'operator' && t.text === 'Approve it')).toBe(true);
+    // The server's turn replaces the pending one: the text is shown once.
+    await waitFor(() =>
+      expect(
+        [...chat.querySelectorAll('[data-role="operator"]')].filter(e =>
+          e.textContent?.includes('Approve it'),
+        ),
+      ).toHaveLength(1),
+    );
   });
 
   it('marks the open conversation selected in the tree', async () => {
@@ -151,16 +164,103 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     );
   });
 
-  it('settles a conversation from its menu, which sinks it below the active ones', async () => {
-    setup({ conversationId: 'conv-areq-ledger' });
+  it('settles a conversation from its header, which sinks it below the active ones', async () => {
+    setup({ conversationId: 'conv-release-0617' });
     fireEvent.click(await screen.findByTestId('home-conversation-settle'));
     const tree = screen.getByTestId('home-tree');
     await waitFor(() =>
       expect(
         tree
-          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          .querySelector('[data-node="conversation"][data-id="conv-release-0617"]')
           ?.getAttribute('data-state'),
       ).toBe('settled'),
     );
+    expect(await screen.findByTestId('home-conversation-reopen')).toBeTruthy();
+  });
+
+  it('says why a settle was refused while proposed AREQs wait (FM-AREQ46)', async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    fireEvent.click(await screen.findByTestId('home-conversation-settle'));
+    expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
+    expect(
+      screen
+        .getByTestId('home-tree')
+        .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+        ?.getAttribute('data-state'),
+    ).toBe('active');
+  });
+
+  it('marks an unread conversation read when it is opened', async () => {
+    const { api } = setup({ conversationId: 'conv-areq-ledger' });
+    await waitFor(async () =>
+      expect((await api.listConversations()).find(c => c.id === 'conv-areq-ledger')?.unread).toBe(
+        false,
+      ),
+    );
+  });
+});
+
+describe('robustness (review of increment 1)', () => {
+  it('keeps the rows of the tree and the chat across a refresh', async () => {
+    const { vm } = setup({ conversationId: 'conv-areq-ledger' });
+    const tree = await screen.findByTestId('home-tree');
+    const chat = screen.getByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    const row = tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]');
+    const turn = chat.querySelector('[data-turn="1"]');
+    expect(row && turn).toBeTruthy();
+    await vm.refresh();
+    expect(tree.querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')).toBe(row);
+    expect(chat.querySelector('[data-turn="1"]')).toBe(turn);
+  });
+
+  it('a failed send removes its pending turn and gives the text back', async () => {
+    setup({
+      conversationId: 'conv-areq-ledger',
+      api: { postTurn: () => Promise.reject(new Error('POST failed: 500')) },
+    });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.querySelectorAll('[data-turn]').length).toBeGreaterThan(1));
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Lost?' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'POST failed: 500');
+    expect(chat.textContent).not.toContain('Lost?');
+    expect(screen.queryByTestId('home-awaiting-reply')).toBeNull();
+    await waitFor(() =>
+      expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe('Lost?'),
+    );
+  });
+
+  it('a destination that is not wired yet keeps the typed text', async () => {
+    const { navigate } = setup();
+    fireEvent.click(await screen.findByTestId('options-button'));
+    fireEvent.change(await screen.findByTestId('launch-send-to'), {
+      target: { value: 'web-chat' },
+    });
+    fireEvent.click(screen.getByTestId('launch-options-apply'));
+    fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Hello web' } });
+    fireEvent.click(screen.getByTestId('submit-button'));
+    expect((await screen.findByRole('status')).textContent).toContain('not wired yet');
+    await waitFor(() =>
+      expect((screen.getByTestId('instructions-input') as HTMLTextAreaElement).value).toBe(
+        'Hello web',
+      ),
+    );
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('says an unknown conversation is not found', async () => {
+    setup({ conversationId: 'conv-missing' });
+    expect(await screen.findByTestId('home-conversation-missing')).toBeTruthy();
+    expect(screen.queryByTestId('home-conversation-settle')).toBeNull();
+  });
+
+  it('switches to another conversation', async () => {
+    const { setConversationId } = setup({ conversationId: 'conv-areq-ledger' });
+    const chat = await screen.findByTestId('home-chat');
+    await waitFor(() => expect(chat.textContent).toContain('level-triggered'));
+    setConversationId('conv-release-0617');
+    await waitFor(() => expect(chat.textContent).toContain('Keychain'));
+    expect(chat.textContent).not.toContain('level-triggered');
   });
 });

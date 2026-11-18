@@ -8,20 +8,22 @@
  * from its services alone (WTA-AREQ3).
  */
 
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { createStore, reconcile } from 'solid-js/store';
 
 import type { LaunchOptions } from '../../components/task-feed/draft/LaunchOptionsModal';
 
 import { DASHBOARD_PATH, DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
-import { buildHomeTree } from './home-tree';
+import { buildHomeTree, type HomeTree } from './home-tree';
 import type { HomeServices } from './services';
+import { HomeNotFoundError } from './types';
 import type {
-  ConversationTurn,
+  Conversation,
+  ConversationSummary,
   Initiative,
-  ManagerConversation,
-  ManagerConversationDetail,
   SendTo,
   TreeSession,
+  Turn,
 } from './types';
 
 export const SEND_TO_CHOICES: { value: SendTo; label: string }[] = [
@@ -41,13 +43,23 @@ export function createHomePageVM(
 ) {
   const { api } = services;
 
-  const [conversations, setConversations] = createSignal<ManagerConversation[]>();
+  const [conversations, setConversations] = createSignal<ConversationSummary[]>();
   const [initiatives, setInitiatives] = createSignal<Initiative[]>();
   const [sessions, setSessions] = createSignal<TreeSession[]>();
-  const [detail, setDetail] = createSignal<ManagerConversationDetail>();
-  const [pending, setPending] = createSignal<ConversationTurn[]>([]);
-  const [error, setError] = createSignal<string>();
+  const [detail, setDetail] = createSignal<Conversation>();
+  /**
+   * Turns sent and not yet listed by the server, with the server's `seq` once
+   * it answered. A pending turn's own `seq` is negative, so it never collides.
+   */
+  const [pending, setPending] = createSignal<{ turn: Turn; serverSeq?: number }[]>([]);
+  const [missing, setMissing] = createSignal(false);
   const [notice, setNotice] = createSignal<string>();
+  // One error per source, so a later read of one does not clear another's.
+  const [treeError, setTreeError] = createSignal<string>();
+  const [conversationError, setConversationError] = createSignal<string>();
+  const [actionError, setActionError] = createSignal<string>();
+  /** The input's text, given back when a message could not be sent. */
+  const [draft, setDraft] = createSignal({ text: '' });
 
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
   const [historyOpen, setHistoryOpen] = createSignal(false);
@@ -58,45 +70,73 @@ export function createHomePageVM(
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [sending, setSending] = createSignal(false);
 
+  // A read applies only if no later read of the same kind started meanwhile:
+  // a slow poll must not undo a settle that finished after it began.
+  let treeSeq = 0;
+  let conversationSeq = 0;
+
   const refreshTree = async () => {
+    const seq = ++treeSeq;
     const [c, i, s] = await Promise.allSettled([
       api.listConversations(),
       api.listInitiatives(),
       api.listSessions(),
     ]);
+    if (seq !== treeSeq) return;
     if (c.status === 'fulfilled') setConversations(c.value);
     if (i.status === 'fulfilled') setInitiatives(i.value);
     if (s.status === 'fulfilled') setSessions(s.value);
     const failed = [c, i, s].find(r => r.status === 'rejected') as
       | PromiseRejectedResult
       | undefined;
-    setError(failed ? message(failed.reason) : undefined);
+    setTreeError(failed ? message(failed.reason) : undefined);
   };
 
   const refreshConversation = async () => {
     const id = params.conversationId();
+    const seq = ++conversationSeq;
     if (!id) {
       setDetail(undefined);
       return;
     }
     try {
       const d = await api.getConversation(id);
-      if (params.conversationId() !== id) return;
+      if (seq !== conversationSeq || params.conversationId() !== id) return;
       setDetail(d);
-      // A pending turn is shown until the server lists it.
-      setPending(p => p.filter(t => !d.turns.some(x => x.role === t.role && x.text === t.text)));
+      setMissing(false);
+      setConversationError(undefined);
+      // A pending turn is shown until the server lists the turn it became.
+      setPending(p => p.filter(x => !x.serverSeq || !d.turns.some(t => t.seq === x.serverSeq)));
+      // Opening a conversation reads its turns (the tree's unread marker).
+      if (d.unread) {
+        api.markRead(id, d.turns.at(-1)?.seq).then(
+          () => void refreshTree(),
+          () => undefined,
+        );
+      }
     } catch (e) {
-      setError(message(e));
+      if (seq !== conversationSeq) return;
+      if (e instanceof HomeNotFoundError) {
+        setMissing(true);
+        setConversationError(undefined);
+      } else setConversationError(message(e));
     }
   };
+
+  const refresh = () => Promise.all([refreshTree(), refreshConversation()]).then(() => undefined);
+
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  onCleanup(() => timers.forEach(clearTimeout));
 
   // Reads run in the browser only: the page is client-rendered data.
   onMount(() => {
     void refreshTree();
     if (services.pollMs > 0) {
+      let inFlight = false;
       const timer = setInterval(() => {
-        void refreshTree();
-        void refreshConversation();
+        if (inFlight) return;
+        inFlight = true;
+        void refresh().finally(() => (inFlight = false));
       }, services.pollMs);
       onCleanup(() => clearInterval(timer));
     }
@@ -104,62 +144,102 @@ export function createHomePageVM(
   createEffect(
     on(params.conversationId, () => {
       setDetail(undefined);
+      setMissing(false);
       setPending([]);
+      setConversationError(undefined);
+      setActionError(undefined);
       void refreshConversation();
     }),
   );
 
-  const tree = createMemo(() =>
-    buildHomeTree({
-      conversations: conversations() ?? [],
-      initiatives: initiatives() ?? [],
-      sessions: sessions() ?? [],
-    }),
+  // The tree and the chat are stores reconciled by id: a refresh that brings
+  // the same records keeps the same rows, so scroll, selection and focus stay.
+  const [view, setView] = createStore<{ tree: HomeTree; turns: Turn[] }>({
+    tree: buildHomeTree({ conversations: [], initiatives: [], sessions: [] }),
+    turns: [],
+  });
+  createEffect(() =>
+    setView(
+      'tree',
+      reconcile(
+        buildHomeTree({
+          conversations: conversations() ?? [],
+          initiatives: initiatives() ?? [],
+          sessions: sessions() ?? [],
+        }),
+        { key: 'id', merge: true },
+      ),
+    ),
+  );
+  createEffect(() =>
+    setView(
+      'turns',
+      reconcile([...(detail()?.turns ?? []), ...pending().map(p => p.turn)], { key: 'seq' }),
+    ),
   );
 
-  const turns = createMemo(() => [...(detail()?.turns ?? []), ...pending()]);
+  const turns = () => view.turns;
   /** The Manager owes a reply: the last turn is the operator's. */
-  const awaitingReply = () => turns().at(-1)?.role === 'operator';
+  const awaitingReply = () => view.turns.at(-1)?.author === 'operator';
 
   const followUp = () => {
     // The canned or real reply usually lands within a couple of seconds.
-    setTimeout(() => {
-      void refreshConversation();
-      void refreshTree();
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      void refresh();
     }, 1_600);
+    timers.add(timer);
   };
 
+  let pendingSeq = 0;
   const send = async (text: string) => {
     const id = params.conversationId();
     setNotice(undefined);
-    setSending(true);
-    try {
-      if (id) {
-        setPending(p => [
-          ...p,
-          { id: `pending-${p.length}`, role: 'operator', text, at: new Date().toISOString() },
-        ]);
-        await api.sendMessage(id, text);
-        await refreshConversation();
-        followUp();
-        return;
-      }
+    setActionError(undefined);
+    if (!id) {
       const target = sendTo() ?? DEFAULT_SEND_TO;
       if (target === 'web-chat' || target === 'coding-task') {
         setNotice(
           `${sendToLabel(target)} from this page is not wired yet; choose Manager conversation or Auto in the settings.`,
         );
+        setDraft({ text });
         return;
       }
-      const model = sendToModel();
-      const started = await api.startConversation({ message: text, ...(model ? { model } : {}) });
+    }
+    setSending(true);
+    const pendingSeqNo = -++pendingSeq;
+    try {
+      if (id) {
+        setPending(p => [
+          ...p,
+          {
+            turn: {
+              seq: pendingSeqNo,
+              author: 'operator',
+              text,
+              at: new Date().toISOString(),
+              forkSessionId: null,
+            },
+          },
+        ]);
+        const turn = await api.postTurn(id, text);
+        setPending(p =>
+          p.map(x => (x.turn.seq === pendingSeqNo ? { ...x, serverSeq: turn.seq } : x)),
+        );
+        await refreshConversation();
+        followUp();
+        return;
+      }
+      // v1 of the conversations API takes no model: the Manager's is configured.
+      const started = await api.startConversation({ message: text });
       setSendTo(undefined);
       setSendToModel('');
       services.navigate(conversationPath(started.id));
       void refreshTree();
-      followUp();
     } catch (e) {
-      setError(message(e));
+      setPending(p => p.filter(x => x.turn.seq !== pendingSeqNo));
+      setActionError(message(e));
+      setDraft({ text });
     } finally {
       setSending(false);
     }
@@ -168,28 +248,34 @@ export function createHomePageVM(
   const setConversationState = async (settle: boolean) => {
     const id = params.conversationId();
     if (!id) return;
+    setActionError(undefined);
     try {
       await (settle ? api.settleConversation(id) : api.reopenConversation(id));
-      await Promise.all([refreshTree(), refreshConversation()]);
+      await refresh();
     } catch (e) {
-      setError(message(e));
+      setActionError(message(e));
     }
   };
 
   return {
-    tree,
+    tree: () => view.tree,
     loaded: () => conversations() !== undefined,
-    error,
+    error: () => actionError() ?? conversationError() ?? treeError(),
     notice,
     mocked: services.mocked,
     models: () => services.models?.() ?? [],
     changesSidebar: services.changesSidebar,
+    /** Re-reads the tree and the open conversation now. */
+    refresh,
 
     conversationId: params.conversationId,
     conversation: detail,
+    /** The open conversation does not exist (any more). */
+    missing,
     turns,
     awaitingReply,
     sending,
+    draft,
     send: (text: string) => void send(text),
     settle: () => void setConversationState(true),
     reopen: () => void setConversationState(false),

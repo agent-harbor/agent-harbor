@@ -16,7 +16,7 @@ import type {
   CampaignState,
   ConversationState,
   Initiative,
-  ManagerConversation,
+  ConversationSummary,
   TreeSession,
 } from './types';
 
@@ -27,7 +27,7 @@ export interface ConversationNode {
   unread: boolean;
   /** What waits on the operator in it: proposed AREQs and open feedback requests. */
   badge: number;
-  origin: ManagerConversation['origin'];
+  origin: ConversationSummary['origin'];
   lastActivityAt: string;
 }
 
@@ -78,15 +78,15 @@ export const isFinished = (status: string) => FINISHED.has(status);
 const byRecent = (a: ConversationNode, b: ConversationNode) =>
   b.lastActivityAt.localeCompare(a.lastActivityAt);
 
-function toConversationNode(c: ManagerConversation): ConversationNode {
+function toConversationNode(c: ConversationSummary): ConversationNode {
   return {
     id: c.id,
     title: c.title,
     state: c.state,
     unread: c.unread,
-    badge: c.waiting_areqs + c.waiting_feedback,
+    badge: c.waiting.proposedAreqs + (c.waiting.feedbackRequests ?? 0),
     origin: c.origin,
-    lastActivityAt: c.last_activity_at,
+    lastActivityAt: c.lastActivityAt,
   };
 }
 
@@ -95,7 +95,7 @@ function sumInbox(nodes: SessionNode[]): number {
 }
 
 export function buildHomeTree(input: {
-  conversations: ManagerConversation[];
+  conversations: ConversationSummary[];
   initiatives: Initiative[];
   sessions: TreeSession[];
 }): HomeTree {
@@ -106,10 +106,21 @@ export function buildHomeTree(input: {
   // Sessions as a forest: a session hangs under its first listed parent.
   const nodes = new Map<string, SessionNode>();
   for (const s of input.sessions) nodes.set(s.id, { ...s, children: [] });
+  // A session whose parent chain leads back to itself is a root: records can
+  // disagree, and a cycle must not hide its sessions.
+  const inCycle = (node: SessionNode) => {
+    const seen = new Set<string>([node.id]);
+    for (let p = node.parentId; p !== undefined; p = nodes.get(p)?.parentId) {
+      if (seen.has(p)) return p === node.id;
+      if (!nodes.has(p)) return false;
+      seen.add(p);
+    }
+    return false;
+  };
   const roots: SessionNode[] = [];
   for (const node of nodes.values()) {
-    const parent = node.parent_id ? nodes.get(node.parent_id) : undefined;
-    if (parent && parent !== node) parent.children.push(node);
+    const parent = node.parentId ? nodes.get(node.parentId) : undefined;
+    if (parent && !inCycle(node)) parent.children.push(node);
     else roots.push(node);
   }
 
@@ -120,18 +131,18 @@ export function buildHomeTree(input: {
     .filter(i => i.state === 'active')
     .map<InitiativeNode>(i => {
       const campaigns = i.campaigns.map<CampaignNode>(c => {
-        const sessions = c.session_ids
+        const sessions = c.sessionIds
           .map(id => nodes.get(id))
           .filter((n): n is SessionNode => !!n && roots.includes(n));
         for (const s of sessions) claimed.add(s.id);
         return {
           id: c.id,
           title: c.title,
-          planPath: c.plan_path,
+          planPath: c.planPath,
           state: c.state,
-          completed: c.milestones_completed,
-          total: c.milestones_total,
-          ...(c.current_milestone ? { currentMilestone: c.current_milestone } : {}),
+          completed: c.milestonesCompleted,
+          total: c.milestonesTotal,
+          ...(c.currentMilestone ? { currentMilestone: c.currentMilestone } : {}),
           sessions,
         };
       });
@@ -168,7 +179,7 @@ export function sessionToTreeSession(s: Session): TreeSession {
     status: s.status,
     inbox: s.awaiting_input ? 1 : 0,
     ...(s.agent?.type ? { agent: s.agent.type } : {}),
-    ...(parent ? { parent_id: parent } : {}),
+    ...(parent ? { parentId: parent } : {}),
     kind: s.forkedFrom ? 'fork' : 'session',
   };
 }

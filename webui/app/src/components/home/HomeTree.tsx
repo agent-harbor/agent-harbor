@@ -106,8 +106,11 @@ function ConversationRow(props: { node: ConversationNode; selected: boolean; onO
     >
       <span
         class={`h-1.5 w-1.5 shrink-0 rounded-full ${props.node.unread ? 'bg-brand' : 'bg-transparent'}`}
-        aria-label={props.node.unread ? 'Unread' : undefined}
+        aria-hidden="true"
       />
+      <Show when={props.node.unread}>
+        <span class="sr-only">Unread: </span>
+      </Show>
       <span class={`truncate ${props.node.unread ? 'font-semibold' : ''}`}>{props.node.title}</span>
       <Show when={props.node.origin !== 'operator'}>
         <span class="shrink-0 text-[9px] text-muted uppercase">{props.node.origin}</span>
@@ -132,7 +135,7 @@ function SessionRow(props: { node: SessionNode; depth: number; tree: HomeTreePro
           <Toggle
             open={open()}
             onClick={() => props.tree.onToggle(props.node.id)}
-            label="Sub-sessions"
+            label={`Sub-sessions of ${props.node.title}`}
           />
         </Show>
         <span
@@ -193,7 +196,7 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
         <Toggle
           open={open()}
           onClick={() => props.tree.onToggle(props.node.id)}
-          label="Campaigns"
+          label={`Campaigns of ${props.node.title}`}
         />
         <span class="truncate font-semibold" title={props.node.title}>
           {props.node.title}
@@ -217,7 +220,7 @@ function InitiativeRow(props: { node: InitiativeNode; tree: HomeTreeProps }) {
                     <Toggle
                       open={props.tree.isExpanded(key)}
                       onClick={() => props.tree.onToggle(key)}
-                      label="Sessions"
+                      label={`Sessions of ${campaign.title}`}
                     />
                   </Show>
                   <span

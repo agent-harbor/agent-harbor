@@ -13,18 +13,25 @@
 import { describe, expect, it } from 'vitest';
 
 import { buildHomeTree, sessionToTreeSession } from '../home-tree';
-import type { Initiative, ManagerConversation, TreeSession } from '../types';
+import type { ConversationSummary, Initiative, TreeSession } from '../types';
 
-const conv = (over: Partial<ManagerConversation>): ManagerConversation => ({
+const conv = (over: Partial<ConversationSummary>): ConversationSummary => ({
   id: 'c',
   title: 'c',
   origin: 'operator',
+  originReason: null,
+  splitFrom: null,
   state: 'active',
-  created_at: '2026-11-18T00:00:00Z',
-  last_activity_at: '2026-11-18T00:00:00Z',
+  createdAt: '2026-11-18T00:00:00Z',
+  lastActivityAt: '2026-11-18T00:00:00Z',
+  settledAt: null,
+  settleNote: null,
+  hidesAt: null,
   unread: false,
-  waiting_areqs: 0,
-  waiting_feedback: 0,
+  turnCount: 0,
+  lastTurn: null,
+  waiting: { proposedAreqs: 0 },
+  summary: null,
   ...over,
 });
 
@@ -40,24 +47,29 @@ const INITIATIVE: Initiative = {
   id: 'i1',
   title: 'Manager UX',
   state: 'active',
+  branch: null,
   campaigns: [
     {
       id: 'k1',
       title: 'FM plan',
-      plan_path: 'milestones/fm.milestones.org',
+      planPath: 'milestones/fm.milestones.org',
       state: 'running',
-      milestones_completed: 3,
-      milestones_total: 8,
-      session_ids: ['s1'],
+      milestonesCompleted: 3,
+      milestonesTotal: 8,
+      sessionIds: ['s1'],
+      currentMilestone: null,
+      managerSessionId: null,
     },
     {
       id: 'k2',
       title: 'Inbox plan',
-      plan_path: 'milestones/inbox.milestones.org',
+      planPath: 'milestones/inbox.milestones.org',
       state: 'completed',
-      milestones_completed: 5,
-      milestones_total: 5,
-      session_ids: [],
+      milestonesCompleted: 5,
+      milestonesTotal: 5,
+      sessionIds: [],
+      currentMilestone: null,
+      managerSessionId: null,
     },
   ],
 };
@@ -66,9 +78,9 @@ describe('buildHomeTree', () => {
   it('lists active conversations newest first, then settled ones, and never hidden ones', () => {
     const tree = buildHomeTree({
       conversations: [
-        conv({ id: 'old', last_activity_at: '2026-11-17T00:00:00Z' }),
+        conv({ id: 'old', lastActivityAt: '2026-11-17T00:00:00Z' }),
         conv({ id: 'settled', state: 'settled' }),
-        conv({ id: 'new', last_activity_at: '2026-11-18T10:00:00Z', unread: true }),
+        conv({ id: 'new', lastActivityAt: '2026-11-18T10:00:00Z', unread: true }),
         conv({ id: 'gone', state: 'hidden' }),
       ],
       initiatives: [],
@@ -81,7 +93,7 @@ describe('buildHomeTree', () => {
 
   it('badges a conversation by what waits on the operator in it', () => {
     const tree = buildHomeTree({
-      conversations: [conv({ id: 'a', waiting_areqs: 2, waiting_feedback: 1 })],
+      conversations: [conv({ id: 'a', waiting: { proposedAreqs: 2, feedbackRequests: 1 } })],
       initiatives: [],
       sessions: [],
     });
@@ -105,8 +117,8 @@ describe('buildHomeTree', () => {
       initiatives: [INITIATIVE],
       sessions: [
         sess({ id: 's1', title: 'driver' }),
-        sess({ id: 's2', title: 'impl', parent_id: 's1' }),
-        sess({ id: 's3', title: 'observed', parent_id: 's2', kind: 'observed' }),
+        sess({ id: 's2', title: 'impl', parentId: 's1' }),
+        sess({ id: 's3', title: 'observed', parentId: 's2', kind: 'observed' }),
         sess({ id: 'loose', title: 'loose' }),
       ],
     });
@@ -129,11 +141,20 @@ describe('buildHomeTree', () => {
     expect(tree.history.map(s => s.id)).toEqual(['done']);
   });
 
+  it('keeps sessions whose parents form a cycle at the top level', () => {
+    const tree = buildHomeTree({
+      conversations: [],
+      initiatives: [],
+      sessions: [sess({ id: 'a', parentId: 'b' }), sess({ id: 'b', parentId: 'a' })],
+    });
+    expect(tree.otherSessions.map(s => s.id).sort()).toEqual(['a', 'b']);
+  });
+
   it('keeps a sub-session whose parent is not listed at the top level', () => {
     const tree = buildHomeTree({
       conversations: [],
       initiatives: [],
-      sessions: [sess({ id: 'orphan', parent_id: 'not-listed' })],
+      sessions: [sess({ id: 'orphan', parentId: 'not-listed' })],
     });
     expect(tree.otherSessions.map(s => s.id)).toEqual(['orphan']);
   });
@@ -166,7 +187,7 @@ describe('sessionToTreeSession', () => {
       status: 'running',
       inbox: 1,
       agent: 'claude',
-      parent_id: 'p',
+      parentId: 'p',
       kind: 'session',
     });
   });

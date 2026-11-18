@@ -11,34 +11,31 @@
 
 import type { Component } from 'solid-js';
 
-import type {
-  ConversationTurn,
-  Initiative,
-  ManagerConversation,
-  ManagerConversationDetail,
-  TreeSession,
-} from './types';
+import type { Conversation, ConversationSummary, Initiative, TreeSession, Turn } from './types';
 
 export interface StartConversationRequest {
   message: string;
-  /** The Manager's model for this conversation; absent for the configured one. */
-  model?: string;
+  /** Defaults on the server to the message's first line. */
+  title?: string;
 }
 
+/** ux-ledger proposal v1, § Manager conversations; initiatives are provisional. */
 export interface HomeApi {
-  /** `GET /api/v1/manager/conversations`. */
-  listConversations(): Promise<ManagerConversation[]>;
+  /** `GET /api/v1/manager/conversations` (active, and settled not yet hidden). */
+  listConversations(): Promise<ConversationSummary[]>;
   /** `GET /api/v1/manager/conversations/{id}`. */
-  getConversation(id: string): Promise<ManagerConversationDetail>;
+  getConversation(id: string): Promise<Conversation>;
   /** `POST /api/v1/manager/conversations`. */
-  startConversation(req: StartConversationRequest): Promise<ManagerConversation>;
-  /** `POST /api/v1/manager/conversations/{id}/messages`. */
-  sendMessage(id: string, message: string): Promise<ConversationTurn>;
-  /** `POST /api/v1/manager/conversations/{id}/settle`. */
-  settleConversation(id: string): Promise<ManagerConversation>;
+  startConversation(req: StartConversationRequest): Promise<Conversation>;
+  /** `POST /api/v1/manager/conversations/{id}/turns`: the operator's message. */
+  postTurn(id: string, text: string): Promise<Turn>;
+  /** `POST /api/v1/manager/conversations/{id}/read`. */
+  markRead(id: string, seq?: number): Promise<void>;
+  /** `POST /api/v1/manager/conversations/{id}/settle`; a 409 names the AREQs that wait. */
+  settleConversation(id: string, note?: string): Promise<ConversationSummary>;
   /** `POST /api/v1/manager/conversations/{id}/reopen`. */
-  reopenConversation(id: string): Promise<ManagerConversation>;
-  /** `GET /api/v1/initiatives?state=active`. */
+  reopenConversation(id: string): Promise<ConversationSummary>;
+  /** `GET /api/v1/initiatives?state=active` (provisional). */
   listInitiatives(): Promise<Initiative[]>;
   /** `GET /api/v1/sessions`, as tree nodes. */
   listSessions(): Promise<TreeSession[]>;

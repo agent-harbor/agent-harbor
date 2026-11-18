@@ -2,74 +2,92 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The REST shapes the home page reads. Manager conversations are
- * specs/Manager-Agent.md § Manager Conversations (FM-AREQ45..FM-AREQ49,
- * `GET /api/v1/manager/conversations`); initiatives with their campaigns serve
- * WHOME-AREQ2. They follow the proposal in `ux-home-questions.md` (P1) until
- * the server lands them, then move to `@agent-harbor/rest-client`.
+ * The REST shapes the home page reads. Manager conversations follow ux-ledger's
+ * proposal v1 (specs/REST-Service/API.md § "AREQ Ledger and Manager
+ * Conversations" on branch `ux-ledger`; specs/Manager-Agent.md FM-AREQ45..49),
+ * which is authoritative. Initiatives with per-campaign progress (WHOME-AREQ2)
+ * are not in v1 yet: their shape is ux-home's proposal in the same style, and
+ * follows ux-ledger's once it lands. All move to `@agent-harbor/rest-client`
+ * when the server has them.
  */
 
 export type ConversationOrigin = 'operator' | 'event' | 'schedule' | 'split';
 export type ConversationState = 'active' | 'settled' | 'hidden';
+export type TurnAuthor = 'operator' | 'manager' | 'system';
 
-export interface ManagerConversation {
+/** `ConversationSummary`. */
+export interface ConversationSummary {
   id: string;
   title: string;
   origin: ConversationOrigin;
+  /** Free text from the Manager for an event or schedule origin. */
+  originReason: string | null;
   /** The conversation this one was split from (FM-AREQ45). */
-  split_from?: string;
+  splitFrom: string | null;
   state: ConversationState;
-  created_at: string;
-  last_activity_at: string;
-  settled_at?: string;
-  /** Turns the operator has not seen. */
+  createdAt: string;
+  lastActivityAt: string;
+  settledAt: string | null;
+  settleNote: string | null;
+  /** When a settled conversation leaves the tree. */
+  hidesAt: string | null;
+  /** A Manager or system turn after the operator's last read. */
   unread: boolean;
-  /** Proposed AREQs from this conversation waiting on the operator. */
-  waiting_areqs: number;
-  /** Open feedback requests waiting on the operator. */
-  waiting_feedback: number;
-  /** The fork serving the current turn, while one is live (TDP-AREQ17). */
-  current_session_id?: string;
+  turnCount: number;
+  lastTurn: { seq: number; author: TurnAuthor; preview: string; at: string } | null;
+  /** The badge's source; feedback requests come later. */
+  waiting: { proposedAreqs: number; feedbackRequests?: number };
+  /** Written when it expires (FM-AREQ48), Markdown. */
+  summary: string | null;
 }
 
-export type TurnRole = 'operator' | 'manager' | 'system';
-
-export interface ConversationTurn {
-  id: string;
-  role: TurnRole;
+/** `Turn`. */
+export interface Turn {
+  /** 1-based, dense per conversation. */
+  seq: number;
+  author: TurnAuthor;
   /** Markdown. */
   text: string;
   at: string;
-  /** The event fork that served the turn. */
-  session_id?: string;
+  /** The event fork that served a Manager turn (TDP-AREQ17). */
+  forkSessionId: string | null;
 }
 
-export interface ManagerConversationDetail extends ManagerConversation {
-  turns: ConversationTurn[];
+/** `Conversation`: the summary and all its turns. */
+export interface Conversation extends ConversationSummary {
+  turns: Turn[];
+}
+
+/** `GET /api/v1/manager/conversations`. */
+export interface ConversationList {
+  items: ConversationSummary[];
+  hideSettledAfterSecs: number;
 }
 
 export type CampaignState = 'planned' | 'running' | 'waiting' | 'stalled' | 'completed';
 
+/** Provisional (ux-home's proposal, passed to ux-ledger). */
 export interface Campaign {
   id: string;
   title: string;
   /** The milestones file, repository-relative. */
-  plan_path: string;
+  planPath: string;
   state: CampaignState;
-  milestones_completed: number;
-  milestones_total: number;
-  current_milestone?: string;
+  milestonesCompleted: number;
+  milestonesTotal: number;
+  currentMilestone: string | null;
   /** The campaign's manager session, when it has one. */
-  manager_session_id?: string;
+  managerSessionId: string | null;
   /** Sessions working on the campaign. */
-  session_ids: string[];
+  sessionIds: string[];
 }
 
+/** Provisional (ux-home's proposal, passed to ux-ledger). */
 export interface Initiative {
   id: string;
   title: string;
   state: 'active' | 'paused' | 'done';
-  branch?: string;
+  branch: string | null;
   campaigns: Campaign[];
 }
 
@@ -81,10 +99,27 @@ export interface TreeSession {
   /** Feedback requests and questions waiting on the operator. */
   inbox: number;
   agent?: string;
-  parent_id?: string;
+  parentId?: string;
   /** `observed` for sub-agents a third-party agent started for itself (FM-AREQ20). */
   kind?: 'session' | 'fork' | 'observed';
 }
 
 /** Where a message from the input box goes (WHOME-AREQ4). */
 export type SendTo = 'auto' | 'manager' | 'web-chat' | 'coding-task';
+
+/** A record the server (or the fixture) does not have: a 404 on a record route. */
+export class HomeNotFoundError extends Error {
+  override name = 'HomeNotFoundError';
+}
+
+/** A refused request, with the server's problem detail (`application/problem+json`). */
+export class HomeProblemError extends Error {
+  override name = 'HomeProblemError';
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly problem?: { type?: string; title?: string; detail?: string; [key: string]: unknown },
+  ) {
+    super(message);
+  }
+}

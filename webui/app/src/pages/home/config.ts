@@ -11,7 +11,10 @@
 /**
  * Q17: the conversation page is `/` and the dashboard moves to `/dashboard`
  * (WHOME-AREQ1). Until the page is ready it lives at `/home` and `/` stays the
- * dashboard.
+ * dashboard. Flipping this changes where the page's own links point; the
+ * route files must follow: `routes/(app)/index.tsx` (and `index.csr.tsx`,
+ * `index.ssr.tsx`) render the home page, and `routes/(app)/dashboard.tsx`
+ * renders the dashboard instead of re-exporting `index`.
  */
 export const HOME_IS_ROOT = false;
 

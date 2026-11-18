@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 
 import { createRestHomeApi } from '../rest-api';
 import { createFixtureHomeApi } from '../fixture-api';
+import { HomeProblemError } from '../types';
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -23,19 +24,8 @@ describe('createRestHomeApi', () => {
       fetch: async input => {
         calls.push(String(input));
         return json(200, {
-          items: [
-            {
-              id: 'srv',
-              title: 'From the server',
-              origin: 'operator',
-              state: 'active',
-              created_at: 'x',
-              last_activity_at: 'x',
-              unread: false,
-              waiting_areqs: 0,
-              waiting_feedback: 0,
-            },
-          ],
+          items: [{ id: 'srv', title: 'From the server', state: 'active' }],
+          hideSettledAfterSecs: 259200,
         });
       },
       fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
@@ -71,5 +61,69 @@ describe('createRestHomeApi', () => {
     await api.listConversations();
     const started = await api.startConversation({ message: 'hello' });
     expect((await fallback.getConversation(started.id)).turns[0]!.text).toBe('hello');
+  });
+
+  it('treats a 404 on one conversation as that record missing, not the route', async () => {
+    const api = createRestHomeApi({
+      fetch: async input =>
+        String(input).endsWith('/manager/conversations')
+          ? json(200, { items: [], hideSettledAfterSecs: 1 })
+          : json(404, { error: 'no such conversation' }),
+      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
+    });
+    await api.listConversations();
+    await expect(api.getConversation('gone')).rejects.toThrow(/404/);
+    expect(api.mocked()).toEqual([]);
+  });
+
+  it('decides on the fixture from the list route, also when a write comes first', async () => {
+    const calls: string[] = [];
+    const fallback = createFixtureHomeApi({ replyDelayMs: 0 });
+    const api = createRestHomeApi({
+      fetch: async (input, init) => {
+        calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
+        return json(404, {});
+      },
+      fallback,
+    });
+    const started = await api.startConversation({ message: 'first' });
+    expect(calls).toEqual(['GET /api/v1/manager/conversations']);
+    expect(api.mocked()).toEqual(['conversations']);
+    expect((await fallback.getConversation(started.id)).turns[0]!.text).toBe('first');
+  });
+
+  it('posts an operator turn to /turns and reads the problem of a refused settle', async () => {
+    const calls: string[] = [];
+    const api = createRestHomeApi({
+      fetch: async (input, init) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? 'GET'} ${url} ${init?.body ?? ''}`.trim());
+        if (url.endsWith('/manager/conversations'))
+          return json(200, { items: [], hideSettledAfterSecs: 1 });
+        if (url.endsWith('/turns'))
+          return json(201, {
+            seq: 4,
+            author: 'operator',
+            text: 'hi',
+            at: 'x',
+            forkSessionId: null,
+          });
+        return new Response(
+          JSON.stringify({
+            type: 'conversation-has-waiting',
+            detail: 'proposed AREQs wait',
+            proposedAreqs: ['proposal:x'],
+          }),
+          { status: 409, headers: { 'content-type': 'application/problem+json' } },
+        );
+      },
+      fallback: createFixtureHomeApi({ replyDelayMs: 0 }),
+    });
+    expect((await api.postTurn('conv:1', 'hi')).seq).toBe(4);
+    expect(calls).toContain('POST /api/v1/manager/conversations/conv%3A1/turns {"text":"hi"}');
+    const refused = await api.settleConversation('conv:1').catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(HomeProblemError);
+    expect((refused as HomeProblemError).status).toBe(409);
+    expect((refused as HomeProblemError).problem?.['proposedAreqs']).toEqual(['proposal:x']);
   });
 });
