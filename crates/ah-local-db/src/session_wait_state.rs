@@ -282,6 +282,46 @@ impl SessionWaitStateStore {
         Ok(())
     }
 
+    /// Mark the row of `session_id`, if it has one, `partial` inside the
+    /// caller's transaction, raising its version: its event stream applied
+    /// something out of order or not at all, so the backfill rebuilds it, and
+    /// a writer that read it before (the recording maintainer, a backfill
+    /// replay) cannot write its older origin back. Returns whether a row was
+    /// marked; a session with no row needs no mark (the backfill builds it).
+    pub async fn mark_partial_in_tx(
+        conn: &mut AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<bool> {
+        let now_micros = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros(),
+        )
+        .unwrap_or(i64::MAX);
+        let sql = portable_conn(
+            conn,
+            "UPDATE session_wait_state SET origin = 'partial', \
+             version = CASE WHEN version + 1 > ? THEN version + 1 ELSE ? END \
+             WHERE session_id = ?",
+        );
+        let done = sqlx::query(&sql)
+            .bind(now_micros)
+            .bind(now_micros)
+            .bind(session_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// [`Self::mark_partial_in_tx`] in a transaction of its own.
+    pub async fn mark_partial(pool: &AnyPool, session_id: &str) -> crate::Result<bool> {
+        let mut tx = Self::begin_write(pool).await?;
+        let marked = Self::mark_partial_in_tx(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(marked)
+    }
+
     /// Remove the row of `session_id` inside the caller's transaction.
     pub async fn delete_in_tx(conn: &mut AnyConnection, session_id: &str) -> crate::Result<()> {
         let sql = portable_conn(conn, "DELETE FROM session_wait_state WHERE session_id = ?");

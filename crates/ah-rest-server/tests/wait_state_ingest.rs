@@ -143,12 +143,21 @@ async fn server(dir: &std::path::Path) -> AppState {
 }
 
 /// The row once the recording-summary maintainer has folded every recording
-/// written so far: on a server that keeps recordings it is the one writer of
-/// the rows from them.
+/// written so far (on a server that keeps recordings it is the one writer of
+/// the rows from them) and the backfill has rebuilt every row left for it
+/// (a delivery, a failed mirror: review of milestone M16, findings 1 and 2).
 async fn settled_row(state: &AppState) -> Option<SessionWaitStateRecord> {
     ah_rest_server::recording_summaries::catch_up(state)
         .await
         .expect("fold the recordings");
+    if let Some(source) = ah_rest_server::wait_state::history_source(state) {
+        let mut skipped = std::collections::HashSet::new();
+        while ah_rest_server::wait_state::backfill_pass(state.db.pool(), &source, &mut skipped)
+            .await
+            .expect("a backfill pass")
+            .found_work()
+        {}
+    }
     row(state).await
 }
 
@@ -374,8 +383,10 @@ async fn ahr_only_events_after_a_restart_still_advance_the_row() {
 
 /// H3: a status written to the `sessions` table by a writer outside this
 /// server's store (here directly, as the daemon's start-up interruption and
-/// the recorder's terminal status write it) is brought into the row by
-/// `catch_up_statuses`, through the one projection.
+/// the recorder's terminal status write it) is brought into the row by the
+/// row's readers, through the one projection: reading the session (`GET
+/// /api/v1/sessions/{id}`) catches the row up before it copies it (review
+/// of milestone M16, finding 3: the catch-up must have a production caller).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_status_written_outside_the_store_is_caught_up_into_the_row() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -388,14 +399,28 @@ async fn a_status_written_outside_the_store_is_caught_up_into_the_row() {
         .execute(state.db.pool())
         .await
         .expect("an outside status write");
-    let changed = ah_rest_server::wait_state::catch_up_statuses(state.db.pool(), None)
-        .await
-        .expect("catch up");
-    assert_eq!(changed, 1);
+    let shown = ah_rest_server::handlers::sessions::get_session(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Path(SESSION.to_string()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the session reads back"))
+    .0
+    .session;
     let after = row(&state).await.expect("row");
-    assert_eq!(after.status.as_deref(), Some("interrupted"));
+    assert_eq!(
+        after.status.as_deref(),
+        Some("interrupted"),
+        "the reader caught it up"
+    );
     assert_eq!(after.state.as_deref(), Some("interrupted"));
     assert_eq!(after.state_source.as_deref(), Some("session-status"));
+    assert_eq!(
+        shown.activity.state.as_deref(),
+        Some("interrupted"),
+        "and copied it"
+    );
     assert_eq!(
         ah_rest_server::wait_state::catch_up_statuses(state.db.pool(), None)
             .await
@@ -449,6 +474,13 @@ async fn a_rest_created_session_starts_with_a_live_row() {
 /// The recording upload route writes frames to the server's recording, and
 /// the row follows them once folded. A replayed upload (a daemon that lost
 /// its acknowledgement) writes nothing new, so it never moves the row back.
+/// The replays are dropped by the upload route's own high-water mark before
+/// they reach the file; the row's own guard (a position at or below the
+/// stream's mark is not applied) is exercised by
+/// `wait_state::tests::test_wait_state_seq_guard_ignores_replayed_and_out_of_order_events`
+/// and `the_recording_maintainer_builds_and_advances_the_row_in_its_transaction`,
+/// which hand the row positions it has applied (review of milestone M16,
+/// test gaps).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recording_uploads_advance_the_row_and_replays_do_not_move_it_back() {
     let mut log = TestLog::new("recording-uploads");
@@ -478,4 +510,166 @@ async fn recording_uploads_advance_the_row_and_replays_do_not_move_it_back() {
     );
     assert_eq!(kept.recording_seq, parked.recording_seq);
     assert_eq!(kept.entered_at, parked.entered_at);
+}
+
+/// A published state, as a recorder that publishes one reports it.
+fn published(state: &str, offset: u64) -> SessionEvent {
+    SessionEvent::session_activity_observation(
+        ah_agent_activity::STATE_EVENT,
+        serde_json::json!({"state": state}).to_string(),
+        at(offset),
+    )
+}
+
+/// Review of milestone M16, finding 1 (the reviewer's probe): a delivery is
+/// committed by the journal before it is projected into the recording, so a
+/// question pushed in between reaches the file before the delivery's resume.
+/// In the session's order the resume answered q-1 and q-2 is open; the row
+/// says so once the backfill has rebuilt it from the merged history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review2_probe_late_delivery_projection_reorders_the_stream() {
+    let mut log = TestLog::new("late-delivery");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = server(dir.path()).await;
+    let store = &state.session_store;
+    store.add_session_event(SESSION, question(1)).await.expect("q-1");
+    let (kind, payload) =
+        ah_rest_api_contract::durable_session_event(&resumed(2)).expect("durable form");
+    let journal = store
+        .session_delivery_store(TenantContext::default().org_id().as_str())
+        .expect("a delivery journal");
+    let org = TenantContext::default().org_id().as_str().to_string();
+    let seq = journal
+        .append_projection_event_once(
+            SESSION,
+            "late-projection",
+            0,
+            &ah_local_db::SessionDeliveryEvent { kind, payload },
+        )
+        .await
+        .expect("commit the delivery");
+    let q2 = SessionEvent::agent_question(
+        "q-2",
+        SessionAgentQuestionKind::FreeForm,
+        "And the tag?",
+        &[],
+        at(3),
+    );
+    store.add_session_event(SESSION, q2).await.expect("q-2");
+    store
+        .project_persisted_delivery_event(SESSION, &org, seq, "late-projection", 0, resumed(2))
+        .await
+        .expect("project the delivery late");
+    let row = settled_row(&state).await.expect("row");
+    log.record(format!("row={row:?}"));
+    assert!(row.needs_input, "q-2 is open in the session's order");
+    assert_eq!(row.question.as_deref(), Some("And the tag?"));
+}
+
+/// Review of milestone M16, finding 2 (the reviewer's probe): an event whose
+/// mirror into the recording fails is in SQL only. The row is rebuilt from
+/// the merged history and holds it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review2_probe_failed_ahr_mirror_loses_the_event_for_the_row() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut log = TestLog::new("failed-mirror");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = server(dir.path()).await;
+    let lock = dir.path().join("recordings").join(SESSION).join("events.ahr.lock");
+    assert!(
+        settled_row(&state).await.is_some(),
+        "the registered session's row"
+    );
+    std::fs::create_dir_all(lock.parent().expect("the session directory"))
+        .expect("the session directory");
+    std::fs::write(&lock, b"").expect("the lock file");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let pushed = state.session_store.add_session_event(SESSION, question(1)).await;
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).expect("chmod back");
+    pushed.expect("the push succeeds without its mirror");
+    let row = settled_row(&state).await.expect("row");
+    log.record(format!("row={row:?}"));
+    assert!(
+        row.needs_input,
+        "the question stored in SQL alone reached the row"
+    );
+}
+
+/// H1, the release: on a server that keeps recordings the row is advanced
+/// from the file alone. The recorder publishes `waiting_on_operator` after a
+/// legacy park (written by a writer the maintainer is not told of, as the
+/// daemon's recorder can be), and then user input is pushed through the
+/// store: in the file's order the input comes after the published state, so
+/// it releases nothing (a recorder that publishes state is released only by
+/// its state). Applying the SQL copy too would apply the input before the
+/// maintainer has folded the published state, and release the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_input_after_a_published_wait_does_not_release_it() {
+    let mut log = TestLog::new("published-wait");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = server(dir.path()).await;
+    state
+        .session_store
+        .add_session_event(SESSION, legacy_park(1))
+        .await
+        .expect("park");
+    assert!(settled_row(&state).await.expect("row").needs_input);
+    // The server's writer closed (its notification folded now), then a
+    // writer beside the server's registry: no fold is triggered by it.
+    state.ahr_event_writers.as_ref().expect("recordings").finalize_session(SESSION);
+    assert!(settled_row(&state).await.expect("row").needs_input);
+    let beside = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        dir.path().join("recordings"),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    beside
+        .append_event(SESSION, &published("waiting_on_operator", 2))
+        .expect("publish");
+    beside.finalize_session(SESSION);
+    state
+        .session_store
+        .add_session_event(SESSION, user_input(3))
+        .await
+        .expect("input");
+    let row = settled_row(&state).await.expect("row");
+    log.record(format!("row={row:?}"));
+    assert!(
+        row.needs_input,
+        "the input came after the published wait in the session's one stream"
+    );
+    assert_eq!(row.store_seq, 0, "one stream");
+}
+
+/// The other half of the one-stream rule: a server without a recordings
+/// directory advances the row in the transaction of each `session_events`
+/// append, at once, on the store stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_recordings_advances_the_row_in_the_append() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+        database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: None,
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await.expect("server state");
+    let (state, _abort) = deps.into_state_with_abort_handles();
+    register(&state, SessionStatus::Running).await;
+    state
+        .session_store
+        .add_session_event(SESSION, question(1))
+        .await
+        .expect("question");
+    // No fold, no backfill: the append wrote it.
+    let parked = row(&state).await.expect("row");
+    assert!(parked.needs_input, "{parked:?}");
+    assert!(parked.store_seq > 0);
+    assert_eq!(parked.recording_seq, 0);
+    state
+        .session_store
+        .add_session_event(SESSION, resumed(2))
+        .await
+        .expect("resume");
+    assert!(!row(&state).await.expect("row").needs_input);
 }

@@ -732,11 +732,11 @@ async fn complete_reimport(
             .await
             .map_err(internal)?;
     }
-    // So is the session's persisted wait state: rebuilt from the session's
-    // store events alone, with its recording mark back at the start, so the
-    // new recording's frames apply instead of being refused as replays of
-    // the old one's (`crate::wait_state`). A multi-tenant server keeps no
-    // rows yet.
+    // So is the session's persisted wait state: its row is deleted in this
+    // transaction, so a fold of the old recording cannot write it back, and
+    // the recording-summary maintainer builds it again from the new
+    // recording's start when it folds it (`crate::wait_state`). A
+    // multi-tenant server keeps no rows yet.
     if crate::wait_state::kept_on(&state.config) {
         crate::wait_state::reset_recording_in_tx(tx.as_mut(), session_id)
             .await

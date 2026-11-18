@@ -270,6 +270,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SpendNextApprover,
             InboxResponse,
             InboxDegradedServer,
+            InboxBackfill,
             CreateProposalRequest,
             CreateProposalResponse,
             DecideProposalRequest,

@@ -27,7 +27,11 @@
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 
-import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  inboxSessionLabel,
+  liveExplanation,
+  type InboxIndexing,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 
@@ -61,6 +65,25 @@ export function readStatusText(
     : { kind: 'loading', text };
 }
 
+/**
+ * The line that says the order may be incomplete, or `null` when every
+ * session's wait is known: the server is still building the wait state of
+ * the sessions it had before it kept one, and the sessions not indexed yet
+ * may wait without being listed (specs/REST-Service/API.md § Inbox,
+ * `backfill` and `unknown`; specs/Session-Activity-States.md § The wait
+ * state is kept per session).
+ */
+export function indexingText(indexing: InboxIndexing): string | null {
+  const { backfill, unknown } = indexing;
+  const sessions = (count: number) => (count === 1 ? '1 session' : `${count} sessions`);
+  if (unknown > 0 && backfill) {
+    return `${sessions(unknown)} not yet indexed (${backfill.done}/${backfill.total})`;
+  }
+  if (unknown > 0) return `${sessions(unknown)} not yet indexed`;
+  if (backfill) return `Indexing sessions… ${backfill.done}/${backfill.total}`;
+  return null;
+}
+
 export function InboxNavigation() {
   const inbox = useInbox();
   const [open, setOpen] = createSignal(false);
@@ -92,6 +115,21 @@ export function InboxNavigation() {
         const feedback = () => inbox().items().length - stopped();
         const status = () =>
           readStatusText(inbox().readStatus(), inbox().loaded(), inbox().localNow());
+        const indexing = () => (inbox().loaded() ? indexingText(inbox().completeness()) : null);
+        const indexingLine = (where: 'bar' | 'list') => (
+          <Show when={indexing()}>
+            {text => (
+              <span
+                class={`text-xs text-muted ${where === 'list' ? 'block px-3 py-2' : 'max-w-[16rem] truncate px-1'}`}
+                role="status"
+                data-testid={`inbox-indexing${where === 'list' ? '-list' : ''}`}
+                title="The inbox lists only the sessions whose wait is known; the server builds the others’ in the background."
+              >
+                {text()}
+              </span>
+            )}
+          </Show>
+        );
         const statusLine = (where: 'bar' | 'list') => (
           <Show when={status()}>
             {line => (
@@ -135,6 +173,7 @@ export function InboxNavigation() {
               ‹ Prev
             </button>
             {statusLine('bar')}
+            {indexingLine('bar')}
             <InputRequiredIndicator
               blockedCount={stopped()}
               feedbackCount={feedback()}
@@ -159,6 +198,7 @@ export function InboxNavigation() {
                 data-testid="inbox-list"
               >
                 {statusLine('list')}
+                {indexingLine('list')}
                 <For each={inbox().degraded()}>
                   {missing => (
                     <p
@@ -173,7 +213,11 @@ export function InboxNavigation() {
                 <Show
                   when={inbox().items().length > 0}
                   fallback={
-                    <Show when={inbox().degraded().length === 0 && inbox().loaded()}>
+                    <Show
+                      when={
+                        inbox().degraded().length === 0 && inbox().loaded() && indexing() === null
+                      }
+                    >
                       <p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>
                     </Show>
                   }

@@ -1292,6 +1292,37 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         self.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
     }
 
+    /// The sessions of `session_ids` that [`Self::list_sessions_for_team`]
+    /// lists under the same scope and `filters`, in no particular order: for
+    /// a reader that already knows which sessions it wants (the inbox's
+    /// waiting sessions, read from their persisted wait state), so it does
+    /// not read the whole listing.
+    ///
+    /// The default filters the whole listing; the database-backed store reads
+    /// only the named rows.
+    async fn sessions_by_ids_for_team(
+        &self,
+        session_ids: &[String],
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let mut sessions =
+            self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
+        sessions.retain(|session| wanted.contains(session.id.as_str()));
+        Ok(sessions)
+    }
+
+    /// The event stream that advances this store's sessions' persisted wait
+    /// state ([`crate::wait_state`]): `None` for a store that keeps none (the
+    /// in-memory test stores, a multi-tenant server), and then the server
+    /// reads each session's wait the way it did before the rows existed.
+    fn wait_state_stream(&self) -> Option<crate::wait_state::Stream> {
+        None
+    }
+
     /// Return a newest-first prefix and full count for the REST list endpoint.
     ///
     /// Non-database stores retain their existing full-list behavior. The
@@ -2421,6 +2452,10 @@ struct UncommittedSessionCache {
     session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
     broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
+    /// The pool of the session's persisted wait-state row, when the store
+    /// keeps one: the row is created before the insert commits, so a failed
+    /// insert removes it (review of milestone M16, finding 8).
+    wait_state_pool: Option<sqlx::AnyPool>,
     armed: bool,
 }
 
@@ -2436,6 +2471,7 @@ impl UncommittedSessionCache {
             deleted_sessions: Arc::clone(&store.deleted_sessions),
             session_task_ids: Arc::clone(&store.session_task_ids),
             session_team_ids: Arc::clone(&store.session_team_ids),
+            wait_state_pool: store.wait_state_hook.as_ref().map(|_| store.db.pool().clone()),
             broadcasters: Arc::clone(&store.broadcasters),
             events: Arc::clone(&store.events),
             armed: true,
@@ -2451,6 +2487,20 @@ impl UncommittedSessionCache {
     async fn forget(mut self) {
         self.armed = false;
         self.remove(true).await;
+        self.forget_wait_state().await;
+    }
+
+    /// Remove the wait-state row the insert created before its row
+    /// committed: the session does not exist.
+    async fn forget_wait_state(&self) {
+        if let Some(pool) = &self.wait_state_pool {
+            if let Err(error) = crate::wait_state::delete(pool, &self.session_id).await {
+                warn!(
+                    session_id = %self.session_id,
+                    "removing the wait-state row of a session whose insert failed: {error:#}"
+                );
+            }
+        }
     }
 
     /// Remove the entries; `mark_deleted` only when the row is known never to
@@ -2492,6 +2542,7 @@ impl Drop for UncommittedSessionCache {
             session_team_ids: Arc::clone(&self.session_team_ids),
             broadcasters: Arc::clone(&self.broadcasters),
             events: Arc::clone(&self.events),
+            wait_state_pool: self.wait_state_pool.take(),
             armed: false,
         };
         runtime.spawn(async move {
@@ -2500,7 +2551,10 @@ impl Drop for UncommittedSessionCache {
                 None => Ok(false),
             };
             match committed {
-                Ok(false) => pending.remove(false).await,
+                Ok(false) => {
+                    pending.remove(false).await;
+                    pending.forget_wait_state().await;
+                }
                 Ok(true) => {}
                 Err(error) => warn!(
                     session_id = %pending.session_id,
@@ -2895,6 +2949,19 @@ impl DatabaseSessionStore {
             .as_ref()
             .is_some_and(|writers| writers.policy().writes_to_ahr());
         self.wait_state_hook.clone().filter(|_| !mirrored)
+    }
+
+    /// The hook of the delivery journal's appends. Where the row is advanced
+    /// in SQL ([`Self::sql_wait_state_hook`]), the same hook. Where it is
+    /// advanced from the recording, the journal commits a delivery in SQL
+    /// before it projects it into the recording, possibly much later, so
+    /// the recording's order is not the session's: the hook marks the row
+    /// `partial` in the delivery's transaction, and the backfill rebuilds it
+    /// from the merged history (review of milestone M16, finding 1).
+    fn delivery_wait_state_hook(&self) -> Option<ah_local_db::SharedSessionEventHook> {
+        self.wait_state_hook.as_ref()?;
+        self.sql_wait_state_hook()
+            .or_else(|| Some(crate::wait_state::UntrustedStreamHook::shared()))
     }
 
     /// Whether this store keeps each session's persisted wait state
@@ -4056,6 +4123,12 @@ impl DatabaseSessionStore {
         };
 
         if !write_event_to_ahr(Some(writers), session_id, event, event_idx) {
+            // The event is in SQL but not in the recording the session's
+            // wait state is advanced from: the row is rebuilt from the
+            // merged history (review of milestone M16, finding 2).
+            if self.wait_state_hook.is_some() {
+                crate::wait_state::mark_untrusted(self.db.pool(), session_id, event).await;
+            }
             return;
         }
 
@@ -4669,7 +4742,7 @@ impl SessionStore for DatabaseSessionStore {
                     DbSessionDeliveryStore::new(self.db.pool())
                 }
             }
-            .with_hook(self.sql_wait_state_hook()),
+            .with_hook(self.delivery_wait_state_hook()),
         )
     }
 
@@ -4678,7 +4751,9 @@ impl SessionStore for DatabaseSessionStore {
             self.database_access,
             SessionDatabaseAccess::BackgroundWorker
         )
-        .then(|| DbSessionDeliveryStore::new(self.db.pool()).with_hook(self.sql_wait_state_hook()))
+        .then(|| {
+            DbSessionDeliveryStore::new(self.db.pool()).with_hook(self.delivery_wait_state_hook())
+        })
     }
 
     async fn publish_delivered_inbound_message(
@@ -5442,6 +5517,73 @@ impl SessionStore for DatabaseSessionStore {
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
         Self::apply_session_filters(&mut sessions, filters);
         Ok(sessions)
+    }
+
+    async fn sessions_by_ids_for_team(
+        &self,
+        session_ids: &[String],
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A task filter is answered by the listing's own task query, which
+        // this narrower read does not repeat.
+        if filters.task_id.is_some() {
+            let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+            let mut sessions =
+                self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
+            sessions.retain(|session| wanted.contains(session.id.as_str()));
+            return Ok(sessions);
+        }
+        // The same scope and merge as `list_sessions_for_team`, over the
+        // named rows only.
+        let tenant = Self::tenant_context(org_id)?;
+        let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
+        let session_store = self.db_session_store(&tenant).with_team(active_team);
+        let task_store = self.db_task_store(&tenant);
+        let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let cached_sessions = self
+            .cached_sessions_by_id()
+            .await
+            .into_iter()
+            .filter(|(session_id, _)| wanted.contains(session_id.as_str()))
+            .collect::<HashMap<_, _>>();
+        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
+        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
+        let cache_only_sessions = cached_sessions
+            .into_iter()
+            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
+            .collect::<HashMap<_, _>>();
+        let session_records = session_store.list_by_ids(session_ids).await?;
+        let mut sessions_map = self
+            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id))
+            .await?;
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
+        Self::add_cached_sessions_not_in_db(
+            &mut sessions_map,
+            cache_only_sessions,
+            &cached_team_scopes,
+            None,
+            Some(org_id),
+            team,
+            allow_unscoped,
+        );
+        let mut sessions: Vec<Session> = sessions_map.into_values().collect();
+        Self::apply_session_filters(&mut sessions, filters);
+        Ok(sessions)
+    }
+
+    fn wait_state_stream(&self) -> Option<crate::wait_state::Stream> {
+        self.wait_state_hook.as_ref()?;
+        Some(if self.sql_wait_state_hook().is_some() {
+            crate::wait_state::Stream::Store
+        } else {
+            crate::wait_state::Stream::Recording
+        })
     }
 
     async fn list_session_prefix_for_team(

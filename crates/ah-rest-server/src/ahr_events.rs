@@ -627,29 +627,16 @@ impl AhrEventWriterRegistry {
             return Ok(());
         }
 
-        let _file_lock = match self.lock_session_events(session_id) {
-            Ok(lock) => lock,
-            Err(error) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "Failed to lock AHR events, skipping AHR write"
-                );
-                return Ok(());
-            }
-        };
-
-        let writer = match self.get_or_create_writer(session_id) {
-            Ok(w) => w,
-            Err(e) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "Failed to get AHR events writer, skipping AHR write"
-                );
-                return Ok(());
-            }
-        };
+        // A write that cannot be made is reported, not skipped quietly: the
+        // caller's event is then in SQL only, and the session's persisted
+        // wait state, advanced from this file, must be rebuilt from the
+        // merged history (review of milestone M16, finding 2).
+        let _file_lock = self
+            .lock_session_events(session_id)
+            .with_context(|| format!("Failed to lock the AHR events of session {session_id}"))?;
+        let writer = self.get_or_create_writer(session_id).with_context(|| {
+            format!("Failed to open the AHR events writer of session {session_id}")
+        })?;
 
         let record = session_event_to_record(event, event_idx, session_id);
 
@@ -667,8 +654,12 @@ impl AhrEventWriterRegistry {
         // Flush immediately after each event write. Event AHR files have very few
         // records (tens to hundreds vs millions for PTY output), so the cost of
         // per-event flushing is negligible and ensures no events are lost if the
-        // server crashes or is stopped abruptly.
-        writer_guard.flush_current_block().ok();
+        // server crashes or is stopped abruptly. A flush that fails leaves the
+        // record to reach the file later, after other writers' blocks: out of
+        // the session's order, so it is reported too.
+        writer_guard.flush_current_block().with_context(|| {
+            format!("Failed to flush event {event_idx} to AHR for session {session_id}")
+        })?;
 
         trace!(
             session_id = %session_id,
@@ -2124,7 +2115,7 @@ pub fn visit_block_summary_and_wait_events(
     events_ahr_path: &Path,
     block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
     first_ordinal: u64,
-    mut visit: impl FnMut(u64, SessionEvent, bool),
+    mut visit: impl FnMut(u64, SessionEvent, bool, bool),
 ) -> usize {
     #[cfg(test)]
     session_info_decodes::observe(events_ahr_path);
@@ -2145,8 +2136,14 @@ pub fn visit_block_summary_and_wait_events(
         if !summary && !is_wait_release_record(event_kind_tag, &payload) {
             continue;
         }
+        // A delivery's record carries the journal's reserved fields
+        // ([`delivery_event_payload`]): its place in the file is where the
+        // journal projected it, not where the session's order puts it.
+        let delivered = payload
+            .windows(DELIVERY_OPERATION_ID_FIELD.len())
+            .any(|window| window == DELIVERY_OPERATION_ID_FIELD.as_bytes());
         match serde_json::from_slice::<SessionEvent>(&payload) {
-            Ok(event) => visit(ordinal, event, summary),
+            Ok(event) => visit(ordinal, event, summary, delivered),
             Err(e) => {
                 warn!(
                     error = %e,
@@ -2160,13 +2157,44 @@ pub fn visit_block_summary_and_wait_events(
 }
 
 /// Whether an AHR record is a `tool_use` or `user_input` event, by its tag
-/// and the start of its payload: `SessionEvent` is internally tagged and
-/// serde writes the tag first ([`is_error_event_payload`]).
+/// and its payload's `type`, read without decoding the rest of the record (a
+/// tool record can carry a large output).
+///
+/// A record the server writes from a `SessionEvent` starts with its `type`:
+/// the event is internally tagged and its derived serialization writes the
+/// tag first. A delivery's record does not always: its payload goes through
+/// a `serde_json::Value` to gain the two reserved `_ah_delivery_*` fields
+/// ([`delivery_event_payload`]), and a `Value` object keeps its keys in
+/// insertion order only when `serde_json`'s `preserve_order` feature reaches
+/// this build through some other crate; without it the keys are sorted and
+/// `_ah_delivery_event_index` comes first. Such a record is recognised by that
+/// prefix and its `type` read alone, so the release rule does not depend on a
+/// feature another crate happens to enable (review of milestone M16, finding
+/// 8).
 fn is_wait_release_record(event_kind_tag: u8, payload: &[u8]) -> bool {
     use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE};
-    (event_kind_tag == EVENT_TAG_TOOL_EXECUTION && payload.starts_with(br#"{"type":"tool_use","#))
-        || (event_kind_tag == EVENT_TAG_USER_MESSAGE
-            && payload.starts_with(br#"{"type":"user_input","#))
+    let expected = match event_kind_tag {
+        EVENT_TAG_TOOL_EXECUTION => "tool_use",
+        EVENT_TAG_USER_MESSAGE => "user_input",
+        _ => return false,
+    };
+    let tagged_first = format!(r#"{{"type":"{expected}","#);
+    if payload.starts_with(tagged_first.as_bytes()) {
+        return true;
+    }
+    payload.starts_with(format!(r#"{{"{DELIVERY_EVENT_INDEX_FIELD}""#).as_bytes())
+        && payload_type(payload).as_deref() == Some(expected)
+}
+
+/// The top-level `type` of a JSON object payload, every other field skipped
+/// unread; `None` when the payload is no such object.
+fn payload_type(payload: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct TypeOnly {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_slice::<TypeOnly>(payload).ok().map(|tagged| tagged.kind)
 }
 
 /// What tests observe of the session-info decoders, per recording: how many
@@ -2357,6 +2385,41 @@ pub fn is_safe_session_id_component(session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// M16 review finding 8: a delivered `user_input` record is a release
+    /// record whatever order its payload's keys come in. Without
+    /// `serde_json/preserve_order` the delivery's reserved fields sort before
+    /// `type`; the record must still be recognised, and a record of another
+    /// type with the same prefix must not.
+    #[test]
+    fn a_delivered_release_record_is_recognised_whatever_its_key_order() {
+        use ah_recorder::format::{EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE};
+        let sorted = br#"{"_ah_delivery_event_index":0,"_ah_delivery_operation_id":"op-1","content":"go on","type":"user_input"}"#;
+        assert!(super::is_wait_release_record(
+            EVENT_TAG_USER_MESSAGE,
+            sorted
+        ));
+        let tagged_first =
+            br#"{"type":"user_input","content":"go on","_ah_delivery_event_index":0}"#;
+        assert!(super::is_wait_release_record(
+            EVENT_TAG_USER_MESSAGE,
+            tagged_first
+        ));
+        let error = br#"{"_ah_delivery_event_index":0,"message":"x","type":"error"}"#;
+        assert!(!super::is_wait_release_record(
+            EVENT_TAG_USER_MESSAGE,
+            error
+        ));
+        let tool = br#"{"_ah_delivery_event_index":3,"output":"...","type":"tool_use"}"#;
+        assert!(super::is_wait_release_record(
+            EVENT_TAG_TOOL_EXECUTION,
+            tool
+        ));
+        assert!(!super::is_wait_release_record(
+            EVENT_TAG_TOOL_EXECUTION,
+            sorted
+        ));
+    }
     use std::io::Write;
 
     use super::*;

@@ -246,6 +246,11 @@ impl RestHarness {
         cache_warmth.watch_store(&observed_store);
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
+        // As `dependencies.rs` wires it: a single-user server whose store
+        // keeps the persisted wait state reads it (milestone M16).
+        if crate::wait_state::kept_on(&config) && observed_store.wait_state_stream().is_some() {
+            inbox.read_rows();
+        }
         inbox.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,

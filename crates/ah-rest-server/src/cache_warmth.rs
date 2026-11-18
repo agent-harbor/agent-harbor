@@ -864,6 +864,8 @@ impl CacheWarmthTrackerBuilder {
             reach_margin: self.reach_margin,
             updates,
             commands,
+            queued_hydrations: std::sync::atomic::AtomicU64::new(0),
+            hydrations_in_flight: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(Some(PendingWorker {
                 receiver,
                 plan_changes: self.plan_changes,
@@ -895,6 +897,13 @@ struct Inner {
     reach_margin: ReachMargin,
     updates: broadcast::Sender<SessionCacheWarmthEvent>,
     commands: mpsc::UnboundedSender<Command>,
+    /// How many hydrations [`CacheWarmthTracker::warmth_or_queue_hydration`]
+    /// queued in the background.
+    queued_hydrations: std::sync::atomic::AtomicU64,
+    /// Background hydrations ([`Worker::spawn_hydration`]) whose history is
+    /// still being read or whose install is not applied yet:
+    /// [`CacheWarmthTracker::settled`] waits for them.
+    hydrations_in_flight: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<PendingWorker>>,
 }
 
@@ -919,6 +928,10 @@ enum Command {
         attempt: u32,
         reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
     },
+    /// Hydrate a session the tracker has not seen, in the background
+    /// ([`CacheWarmthTracker::warmth_or_queue_hydration`]), as of `generation`
+    /// live events.
+    Hydrate { session_id: String, generation: u64 },
     /// An account's plan state may have changed (`None`: any).
     PlanChanged {
         org_id: Option<String>,
@@ -1069,6 +1082,51 @@ impl CacheWarmthTracker {
         answer.await.ok().flatten()
     }
 
+    /// The session's estimate now if the tracker has hydrated it; otherwise
+    /// `None` at once, with the session's hydration queued in the background
+    /// (once: a read that finds it queued or under way queues nothing), so a
+    /// later read carries the estimate. For a reader that must not wait for a
+    /// session's history to be read: the inbox
+    /// (`specs/Session-Activity-States.md` § The wait state is kept per
+    /// session, amendment 7; `specs/REST-Service/API.md` § Inbox,
+    /// `cacheWarmth`).
+    pub fn warmth_or_queue_hydration(&self, session_id: &str) -> Option<SessionCacheWarmth> {
+        self.ensure_worker();
+        let generation = {
+            let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let tracked = sessions.entry(session_id.to_string()).or_default();
+            if tracked.hydrated {
+                return self.inner.current(tracked);
+            }
+            if tracked.hydrating {
+                return None;
+            }
+            tracked.hydrating = true;
+            tracked.live_events
+        };
+        self.inner.queued_hydrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.send(Command::Hydrate {
+            session_id: session_id.to_string(),
+            generation,
+        });
+        None
+    }
+
+    /// The session's estimate now if the tracker has hydrated it
+    /// (`Some(estimate)`); `None` for a session it has not hydrated. Reads no
+    /// history and queues nothing.
+    pub fn hydrated_warmth(&self, session_id: &str) -> Option<Option<SessionCacheWarmth>> {
+        let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let tracked = sessions.get_mut(session_id).filter(|tracked| tracked.hydrated)?;
+        Some(self.inner.current(tracked))
+    }
+
+    /// How many hydrations [`Self::warmth_or_queue_hydration`] queued so far:
+    /// each reads the session's history once, in the background.
+    pub fn queued_hydrations(&self) -> u64 {
+        self.inner.queued_hydrations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Attach [`Self::session_warmth`] to each of `sessions` (`cacheWarmth`).
     pub async fn attach<F, Fut>(&self, sessions: &mut [Session], history: F)
     where
@@ -1110,13 +1168,22 @@ impl CacheWarmthTracker {
         wake_ups
     }
 
-    /// Resolve once every change sent before has been applied (tests use it
-    /// instead of sleeping).
+    /// Resolve once every change sent before has been applied, background
+    /// hydrations included (tests use it instead of sleeping): a session a
+    /// live event or the inbox queued for hydration is hydrated once this
+    /// returns.
     pub async fn settled(&self) {
-        self.ensure_worker();
-        let (done, wait) = oneshot::channel();
-        self.send(Command::Barrier(done));
-        let _ = wait.await;
+        loop {
+            self.ensure_worker();
+            let (done, wait) = oneshot::channel();
+            self.send(Command::Barrier(done));
+            let _ = wait.await;
+            if self.inner.hydrations_in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            // A hydration still reads its history; its install follows.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     fn send(&self, command: Command) {
@@ -1490,7 +1557,22 @@ impl Worker {
                 attempt,
                 reply,
             } => {
+                // A background hydration's install (it has no reply): no
+                // longer in flight once applied, a retry it spawns counted
+                // again.
+                let background = reply.is_none();
+                if let (true, Some(inner)) = (background, self.inner.upgrade()) {
+                    inner.hydrations_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.install(session_id, session, history, generation, attempt, reply).await;
+            }
+            Command::Hydrate {
+                session_id,
+                generation,
+            } => {
+                if let Some(inner) = self.inner.upgrade() {
+                    self.spawn_hydration(&inner, session_id, generation, 0);
+                }
             }
             Command::PlanChanged { org_id, account_id } => {
                 self.plan_changed(org_id, account_id).await;
@@ -1563,6 +1645,7 @@ impl Worker {
     ) {
         let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
         let commands = self.commands.clone();
+        inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
             let (session, history) = match source {
                 Some(source) => (

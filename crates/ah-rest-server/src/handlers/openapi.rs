@@ -246,6 +246,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::InboxClaimRequest,
             ah_rest_api_contract::InboxClaim,
             ah_rest_api_contract::InboxDegradedServer,
+            ah_rest_api_contract::InboxBackfill,
             ah_rest_api_contract::CreateProposalRequest,
             ah_rest_api_contract::CreateProposalResponse,
             ah_rest_api_contract::DecideProposalRequest,

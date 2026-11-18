@@ -1291,6 +1291,18 @@ export interface InboxResponse {
    * inbox could not be read (their items are left out, not answered).
    */
   degraded?: { server: string; reason: string }[];
+  /**
+   * How far the server has come building the persisted wait state of the
+   * sessions it had before it kept one: the sessions whose wait is complete
+   * (`done`) of all it knows (`total`). Absent once complete, and on a server
+   * that keeps none (specs/REST-Service/API.md § Inbox).
+   */
+  backfill?: { done: number; total: number };
+  /**
+   * How many sessions' wait is not known yet: they may wait without being
+   * listed. Absent when zero.
+   */
+  unknown?: number;
 }
 
 /**

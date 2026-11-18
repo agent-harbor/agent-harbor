@@ -3646,6 +3646,7 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
+    count_history_load();
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
@@ -3655,6 +3656,23 @@ async fn load_session_events_from(
         ahr_event_count,
         ahr_events_path: loaded_ahr.path,
     }
+}
+
+/// How many times this process read a session's whole history
+/// ([`load_session_events_from`], and the wait-state backfill's replay,
+/// [`crate::wait_state::rebuild_row`]). A test of a read path that must read
+/// no history (the inbox after a restart, milestone M16) compares it before
+/// and after.
+static HISTORY_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`HISTORY_LOADS`] so far.
+pub fn history_loads() -> u64 {
+    HISTORY_LOADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Count one read of a session's whole history ([`HISTORY_LOADS`]).
+pub(crate) fn count_history_load() {
+    HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
@@ -3737,7 +3755,7 @@ fn load_ahr_session_events_from_path(
     }
 }
 
-fn merge_session_event_sources(
+pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
@@ -4925,6 +4943,13 @@ pub async fn list_sessions(
             .existing_session_ids_for_team(&fleet_candidates, &org_id, team, allow_unscoped)
             .await?
     };
+    // A connected server's session shows that server's wait state, not a
+    // row of this one's.
+    let fleet_only_ids = fleet_candidates
+        .iter()
+        .filter(|session_id| !local_fleet_ids.contains(*session_id))
+        .cloned()
+        .collect::<HashSet<_>>();
     let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
         &state,
         &filters,
@@ -4956,6 +4981,19 @@ pub async fn list_sessions(
         )
         .await;
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
+    }
+    // Each session's wait and state, copied from its persisted wait-state row
+    // as the inbox and the session detail copy it, so the three agree
+    // (`specs/Session-Activity-States.md` § The wait state is kept per
+    // session). Only the page being returned.
+    if crate::wait_state::rows_kept(&state) {
+        crate::wait_state::copy_rows_into(
+            &state,
+            filtered_sessions
+                .iter_mut()
+                .filter(|session| !fleet_only_ids.contains(&session.id)),
+        )
+        .await;
     }
 
     // Triage without opening every report: the `outcome:` each settled
@@ -5304,13 +5342,18 @@ fn recording_only_session(
 ///
 /// `listed` are the sessions the caller already has from the store; they are
 /// not repeated, and neither are the sessions the store holds; only sessions
-/// `candidate` accepts are kept. Each is read from its recording summary
+/// `candidate` accepts are kept, and only those `among` names when it is
+/// given (the inbox's waiting sessions, read from their persisted wait
+/// state). Each is read from its recording summary
 /// ([`crate::recording_summaries`]), never from its recording, so a read of
 /// the inbox (each park and release wakes the cache-expiry notifier into
 /// one) decodes nothing.
 ///
 /// See `specs/Inbox-Prioritization.md` § How the server serves it and
 /// `issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org`.
+// The list's scope (organization, team, unscoped access, filters) plus the
+// inbox's two narrowings: grouping them would only rename the call site.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recording_only_inbox_sessions(
     state: &AppState,
     org_id: &str,
@@ -5318,6 +5361,7 @@ pub(crate) async fn recording_only_inbox_sessions(
     allow_unscoped: bool,
     filters: &FilterQuery,
     listed: &[Session],
+    among: Option<&HashSet<&str>>,
     candidate: impl Fn(&SessionStatus) -> bool,
 ) -> anyhow::Result<Vec<Session>> {
     if !allow_unscoped
@@ -5337,6 +5381,7 @@ pub(crate) async fn recording_only_inbox_sessions(
     let unlisted = recorded_ids
         .into_iter()
         .filter(|session_id| !listed.contains(session_id.as_str()))
+        .filter(|session_id| among.is_none_or(|among| among.contains(session_id.as_str())))
         .collect::<Vec<_>>();
     if unlisted.is_empty() {
         return Ok(Vec::new());
@@ -5647,6 +5692,13 @@ pub async fn get_session(
         }
         Err(error) => return Err(error),
     };
+    // Its wait and state, copied from its persisted wait-state row as the
+    // session list and the inbox copy it (`specs/Session-Activity-States.md`
+    // § The wait state is kept per session).
+    if crate::wait_state::rows_kept(&state) {
+        crate::wait_state::copy_rows_into(&state, std::iter::once(&mut internal_session.session))
+            .await;
+    }
     if allow_unscoped_sessions(&state)
         && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
@@ -18148,6 +18200,7 @@ mod tests {
             true,
             &FilterQuery::default(),
             &[],
+            None,
             |_| true,
         )
         .await
