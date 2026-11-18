@@ -60,8 +60,8 @@ use std::collections::BTreeMap;
 
 use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
 use ah_local_db::{
-    BudgetApproval, BudgetApprovalOutcome, SpendApprovalUnit, SpendLedgerStore, SpendRollupKey,
-    SpendTurnScopes, TenantContext,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerStore,
+    SpendRollupKey, SpendTurnScopes, TenantContext,
 };
 use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
 use ah_rest_api_contract::budget_approval::{
@@ -528,12 +528,12 @@ fn display(unit: &str, value: u64) -> String {
     }
 }
 
-/// Step 2 of the module docs: the top-up `request` makes of `pause`'s
-/// ceiling, in the ceiling's unit.
-fn top_up(
+/// Step 2 of the module docs, first half: the unit of the top-up `request`
+/// makes of `pause`'s ceiling, which must be the ceiling's.
+fn top_up_unit(
     request: &ApproveBudgetRequest,
     pause: &BudgetPauseState,
-) -> ServerResult<(SpendApprovalUnit, u64)> {
+) -> ServerResult<SpendApprovalUnit> {
     let unit = match pause.unit.as_str() {
         "usd" => SpendApprovalUnit::Usd,
         "tokens" => SpendApprovalUnit::Tokens,
@@ -553,6 +553,16 @@ fn top_up(
             pause.unit
         )));
     }
+    Ok(unit)
+}
+
+/// Step 2 of the module docs, second half: the top-up `request` makes of a
+/// ceiling of `in_force` (the effective ceiling now) for `pause`.
+fn top_up_delta(
+    request: &ApproveBudgetRequest,
+    pause: &BudgetPauseState,
+    in_force: u64,
+) -> ServerResult<u64> {
     let delta = match request.mode {
         BudgetTopUpMode::Add => request.amount,
         BudgetTopUpMode::Set => {
@@ -563,16 +573,56 @@ fn top_up(
                     display(&pause.unit, pause.spent_value)
                 )));
             }
-            request.amount.saturating_sub(pause.limit_value)
+            request.amount.saturating_sub(in_force)
         }
     };
     if delta == 0 {
         return Err(invalid(format!(
             "the top-up must raise the ceiling of {}",
-            display(&pause.unit, pause.limit_value)
+            display(&pause.unit, in_force)
         )));
     }
-    Ok((unit, delta))
+    Ok(delta)
+}
+
+/// The base of the raised ceiling (step 3 of the specification's "Clear
+/// `PausedByBudget` and resume"): the policy's cap of the tripped window as
+/// the layers resolve it now, with its hard threshold, and the ceiling in
+/// force now (that cap plus the window's approved top-ups). A window the
+/// policy no longer caps in the unit falls back to the ceiling the trip
+/// recorded.
+async fn ceiling_now(
+    state: &AppState,
+    paused: &PausedSession,
+    key: &SpendRollupKey,
+    unit: SpendApprovalUnit,
+) -> ServerResult<(BudgetCeilingBase, u8, u64)> {
+    let branch_role = if key.scope_kind == SpendScopeKind::Role {
+        key.scope_id.clone()
+    } else {
+        crate::spend_dispatch::session_role(&paused.session)
+    };
+    let usd = unit == SpendApprovalUnit::Usd;
+    let policy =
+        crate::spend_dispatch::policy_ceiling(state, &paused.target, &branch_role, key, usd)
+            .await?;
+    let Some((cap, hard_limit_percent)) = policy else {
+        return Ok((
+            BudgetCeilingBase::Recorded(paused.pause.limit_value),
+            paused.hard_limit_percent,
+            paused.pause.limit_value,
+        ));
+    };
+    let (approved_usd, approved_tokens) = SpendLedgerStore::new(state.db.pool())
+        .override_totals(&paused.target.org_id, key)
+        .await
+        .map_err(|error| ServerError::Internal(format!("reading the spend ledger: {error}")))?;
+    let approved = if usd { approved_usd } else { approved_tokens };
+    Ok((
+        BudgetCeilingBase::Policy(cap),
+        hard_limit_percent,
+        cap.saturating_add(approved),
+    ))
 }
 
 /// `POST /api/v1/sessions/{id}/approve-budget`.
@@ -670,7 +720,7 @@ async fn approve(
     request: ApproveBudgetRequest,
 ) -> ServerResult<ApproveBudgetResponse> {
     let pause = &paused.pause;
-    let (unit, delta) = top_up(&request, pause)?;
+    let unit = top_up_unit(&request, pause)?;
     let reason = request
         .reason
         .as_deref()
@@ -689,6 +739,8 @@ async fn approve(
             pause.scope, pause.window, paused.session.id
         ))
     })?;
+    let (ceiling, hard_limit_percent, in_force) = ceiling_now(state, &paused, &key, unit).await?;
+    let delta = top_up_delta(&request, pause, in_force)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let outcome = SpendLedgerStore::new(state.db.pool())
         .approve_budget(&BudgetApproval {
@@ -697,8 +749,8 @@ async fn approve(
             key,
             unit,
             delta,
-            limit: pause.limit_value,
-            hard_limit_percent: paused.hard_limit_percent,
+            ceiling,
+            hard_limit_percent,
             tripped_at_ms: i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
             approved_by_user_id: approver.user_id.clone(),
             approved_by_person_id: approver.person.clone(),
@@ -754,7 +806,7 @@ async fn approve(
                  larger top-up (the suggested one is +{})",
                 display(&pause.unit, spent),
                 display(&pause.unit, new_limit),
-                paused.hard_limit_percent,
+                hard_limit_percent,
                 display(&pause.unit, pause.suggested_top_up)
             )));
         }
@@ -1071,21 +1123,20 @@ mod tests {
     fn a_top_up_must_raise_the_ceiling_in_its_unit() {
         let usd = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);
         let add = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Add, 50_000_000);
-        assert_eq!(
-            top_up(&add, &usd).ok(),
-            Some((SpendApprovalUnit::Usd, 50_000_000))
-        );
-        // $150 absolute over a $10 ceiling is +$140.
+        assert_eq!(top_up_unit(&add, &usd).ok(), Some(SpendApprovalUnit::Usd));
+        assert_eq!(top_up_delta(&add, &usd, 10_000_000).ok(), Some(50_000_000));
+        // $150 absolute over a $10 ceiling is +$140; over the $12 in force
+        // now (a policy edit or an earlier top-up) it is +$138.
         let set = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Set, 150_000_000);
-        assert_eq!(
-            top_up(&set, &usd).ok(),
-            Some((SpendApprovalUnit::Usd, 140_000_000))
-        );
-        // Not above what was spent, or not above the ceiling.
+        assert_eq!(top_up_delta(&set, &usd, 10_000_000).ok(), Some(140_000_000));
+        assert_eq!(top_up_delta(&set, &usd, 12_000_000).ok(), Some(138_000_000));
+        // Not above what was spent, or not above the ceiling in force.
         let below_spent = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Set, 10_040_000);
-        assert!(top_up(&below_spent, &usd).is_err());
+        assert!(top_up_delta(&below_spent, &usd, 10_000_000).is_err());
+        let below_ceiling = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Set, 11_000_000);
+        assert!(top_up_delta(&below_ceiling, &usd, 12_000_000).is_err());
         let tokens = request(BudgetTopUpUnit::Tokens, BudgetTopUpMode::Add, 1_000);
-        assert!(top_up(&tokens, &usd).is_err(), "another unit");
+        assert!(top_up_unit(&tokens, &usd).is_err(), "another unit");
         let window = pause(
             "campaign",
             "per_campaign",
@@ -1094,7 +1145,7 @@ mod tests {
             2,
         );
         assert!(
-            top_up(&add, &window).is_err(),
+            top_up_unit(&add, &window).is_err(),
             "a window cap takes no top-up"
         );
     }

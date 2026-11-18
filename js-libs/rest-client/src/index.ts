@@ -55,7 +55,9 @@ export {
   NetworkError,
   isNonJsonResponseError,
   readContextBreakdownRefusal,
+  readSpendApprovalRefusal,
 } from './errors.js';
+export type { SpendApprovalRefusal } from './errors.js';
 export type { ApiError } from './errors.js';
 
 // Re-export all types
@@ -104,6 +106,11 @@ export type {
   BudgetResumedSession,
   SpendNextApprover,
   SpendApprovalErrorBody,
+  SpendApprovalErrorCode,
+  InboxBudgetApproval,
+  InboxBudgetSpend,
+  BudgetTokenBreakdown,
+  BudgetSpendShare,
   StartingPointBuildMetadata,
   StartingPointBuildStatus,
   StartingPointSelection,
