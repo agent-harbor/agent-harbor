@@ -310,7 +310,13 @@ capabilities, and a menu entry it cannot gate could be a dead link.
 > that creates an Agent Harbor tray icon. The Electron implementation referenced
 > below (`electron-app/src/main/tray*.ts`) is the reference being ported to Tier
 > 1 and is retired once the port is complete; "WebUI ready" below reads as "the
-> full daemon is awake" for Tier 1.
+> full daemon is awake" for Tier 1. Decided 2026-11-18 (operator): the dead
+> Electron tray code and its tests are deleted, and Electron's keyboard shortcuts
+> become in-app and non-global, so one process owns global input. Tier 1 shows
+> only the two daemon states, asleep and awake (no separate amber or red daemon
+> icon). The tray hides after 30 minutes of calm (Regime A,
+> [Auto-Daemonization.md](Auto-Daemonization.md)); activity brings it back.
+> Windows is in scope for Tier 1 and the tray, with parity to macOS and Linux.
 
 The tray/menu-bar icon doubles as a live productivity indicator. At a glance it conveys:
 
@@ -409,7 +415,7 @@ The hover tooltip reflects the current snapshot:
 - Active: `Agent Harbor — 3 active · 1.2k tok/s · 78% of target`
 - No target configured: `Agent Harbor — 3 active · 1.2k tok/s` (the % suffix is omitted)
 
-The right-click menu is unchanged from the WebUI-status menu (Show Window / Start–Stop WebUI / Quit).
+The secondary-click menu is the Tier 1 menu described next (the Electron WebUI-status menu of Show Window / Start–Stop WebUI / Quit is retired with the Electron tray).
 
 Tier 1's menu (`crates/ah-background/src/tray.rs`) lists New Task… and New Chat…, then the
 feedback requests and fleet machines the daemon reports, then "Account limits" (the app on its
@@ -418,9 +424,9 @@ account limits dashboard, through `agent-harbor://account-limits`;
 and "Quit Agent Harbor". The app's application menu has the same "Account limits" entry at the
 top of its View menu.
 
-☐ Proposed (2026-11-09): a primary click on the icon opens the **fleet popup**
-instead of the menu, which moves to the secondary click and gains a first item,
-"Fleet overview…". The popup shows the balance of inference, compute and backlog
+Approved (operator, 2026-11-18, as written, not staged): a primary click on the
+icon opens the **fleet popup** instead of the menu, which moves to the secondary
+click and gains a first item, "Fleet overview…". The popup shows the balance of inference, compute and backlog
 and the fleet at a glance
 ([Fleet-Balance/Fleet-Popup.md](Fleet-Balance/Fleet-Popup.md)).
 
@@ -794,7 +800,7 @@ shown once, and a **diagnostics entry** that stays until the process runs again.
 | B4  | The child is spawned with `detached: true` and `stdio: 'ignore'`, then `unref()`'d. A spawn `error` is only `console.warn`ed. There is no `exit` listener and no restart. Its output goes nowhere.                                                                                                                                                                                                                                                                                                                                                                                                                    | `background-process.ts`                                                                                                                                  |
 | B5  | A second copy finds the instance lock taken, writes `ah-background is already running (instance lock …)` to stderr and exits with code 0. The tray's "Quit Agent Harbor" also ends the process with code 0. A returned error exits with code 1, after Rust prints it to stderr. Release builds use `panic = "abort"`, so a panic ends the process with `SIGABRT` on Unix.                                                                                                                                                                                                                                             | `crates/ah-background/src/lib.rs` `run_until_quit`, `TrayAction::Quit`; `Cargo.toml` `[profile.release]`                                                 |
 | B6  | Each packaged launch also runs `ah-background install --binary <path>`. This writes the login registration: a LaunchAgent `com.agent-harbor.background` (`RunAtLoad`, `KeepAlive` false), a `systemd --user` unit `agent-harbor-background.service` (`Restart=on-failure`, `RestartSec=5s`) or the `HKCU\…\Run` value "Agent Harbor Background Process". A failure is only logged.                                                                                                                                                                                                                                    | `background-process.ts`; `crates/ah-core/src/resident/autostart.rs`                                                                                      |
-| B7  | The app has no setting that turns the Background Process off. The onboarding toggle "Start Agent Harbor automatically when this computer starts" is `daemon.autostart`, the daemon's registration, a separate one.                                                                                                                                                                                                                                                                                                                                                                                                    | `electron-app/src/main/onboarding-wizard/fleet-steps.ts`; `crates/ah-core/src/resident/mod.rs`                                                           |
+| B7  | One toggle, "Start at startup" (`daemon.autostart`), covers both the daemon and the Background Process (Tier 1, the tray): off removes both login registrations, on writes both (operator, 2026-11-18; amended from "a separate one"). There is no other setting that turns the Background Process off.                                                                                                                                                                                                                                                                                                               | `electron-app/src/main/onboarding-wizard/fleet-steps.ts`; `crates/ah-core/src/resident/mod.rs`                                                           |
 | B8  | `showNotification` checks `Notification.isSupported()`, returns `{ success, error }`, never throws, and logs `[notifications] Notification shown: <title>` when the OS shows one. The GUI's notifications come from the app's own bundle, so they still work when the Background Process bundle is missing.                                                                                                                                                                                                                                                                                                           | `electron-app/src/main/notifications.ts`                                                                                                                 |
 | B9  | The app has no diagnostics surface yet. The Help menu has Documentation, Run Setup Wizard and Report Issue. The [Health Page](#health-page-proposed) is proposed (GUI plan M9, `planned`, depends on GA8).                                                                                                                                                                                                                                                                                                                                                                                                            | `electron-app/src/main/menu.ts`; `milestones/Agent-Harbor-GUI.plan.org`                                                                                  |
 | B10 | The electron-builder builds (DMG, `.pkg`, AppImage, `.deb`, `.rpm`, Windows installers) flip the hardened Electron fuses in `afterPack.cjs`, which turn off the Node inspector. Playwright's `_electron.launch` needs the inspector, so it cannot drive those builds. The Nix-built macOS app is assembled without electron-builder and does not flip the fuses. The existing Electron E2E fixture runs the unpackaged `dist-electron/index.js`, where `app.isPackaged` is false.                                                                                                                                     | `electron-app/build-resources/fuses.config.cjs`, `afterPack.cjs`; `scripts/assemble-macos-app.py`; `electron-app/tests/fixtures/electron-app.fixture.ts` |
@@ -1057,12 +1063,10 @@ removed. BPP-M3 builds this interim surface (the decision below, Option A).
   can then still point at the missing path, and launchd or systemd fail at
   login without saying so. Telling the user so is out of scope here. An
   `install` failure is still only logged (B6).
-- **Turning it off.** There is no setting for that (B7). The onboarding
-  autostart toggle is the daemon's and has no effect here. If a setting that
-  turns the Background Process off is added, the GUI makes no attempt while it
-  is off, records nothing and clears any problem: turning it off would be a
-  supported configuration, not a fault. No spec defines such a setting today;
-  Auto-Daemonization.md §_Toggling afterwards_ covers only the daemon's modes.
+- **Turning it off.** The one "Start at startup" toggle (B7, operator,
+  2026-11-18) covers the daemon and the Background Process. While it is off the
+  GUI makes no attempt to start the Background Process, records nothing and
+  clears any problem: turning it off is a supported configuration, not a fault.
   The tray's "Quit Agent Harbor" exits with code 0 and is not a fault either.
 
 ### Tests
