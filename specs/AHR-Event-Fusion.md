@@ -596,7 +596,14 @@ path or AH orchestration events. Guest replay applies the same row selection and
 pinning, so a newer foreign session cannot take over an already selected
 database. A local recorder projects the same ownership-proven native event into
 its full-fidelity AHR fusion payload and the bounded REST/WebUI representation.
-Guest replay uses the bounded session-event upload representation before the
+That representation keeps up to 16 KiB characters of each agent message or
+thinking block, and of each tool output
+(`NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS`, `NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS`).
+The server reads an agent's reply from it: the Manager's decision is the
+last JSON object of its fork's reply
+([Manager-Agent.md](Manager-Agent.md) § The evaluation scheduler). The agent
+message bound was 200 characters until 2026-11-18, which cut every Manager
+decision. Guest replay uses the bounded session-event upload representation before the
 host stores it in AHR. In both cases, the REST server MUST NOT run a second
 native-file discovery pass.
 

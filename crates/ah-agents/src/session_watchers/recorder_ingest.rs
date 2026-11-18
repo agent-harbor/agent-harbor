@@ -140,6 +140,15 @@ const ANTIGRAVITY_LOG_FILE_LIMIT: usize = 64;
 /// event projection. The AHR fusion path keeps the complete native payload.
 pub const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 
+/// Maximum number of characters of one agent message (or thinking block)
+/// retained in the REST/WebUI event projection
+/// (`specs/AHR-Event-Fusion.md`, the bounded REST representation). The
+/// server reads an agent's reply from these events (the Manager's decision,
+/// `specs/Manager-Agent.md` § The evaluation scheduler), so the bound must
+/// hold a whole reply: the tool-output bound. It was 200, which cut every
+/// Manager decision. The AHR fusion path keeps the complete message.
+pub const NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS: usize = 16 * 1024;
+
 /// Maximum unresolved native tool calls retained while projecting REST/WebUI
 /// events. Native session files are agent-controlled input, so an endless run
 /// of tool calls without results must not grow recorder memory without bound.
@@ -4638,7 +4647,10 @@ fn native_session_file_event_to_api_event_with_tool_name(
             };
             Some(SessionEvent::log(
                 SessionLogLevel::Info,
-                format!("{prefix} {}", truncate_native_session_text(content, 200)),
+                format!(
+                    "{prefix} {}",
+                    truncate_native_session_text(content, NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS)
+                ),
                 None,
                 ts,
             ))
@@ -4874,6 +4886,19 @@ async fn run_watch_loop(
     // declares (rule 3), and the sessions already reported as not followed.
     let mut attributor = SessionAttributor::new(native_session_process_map(&agent), plan.agent_pid);
     let mut not_followed: HashSet<PathBuf> = HashSet::new();
+    // Each native file a discovery rule rejected, logged once with the rule:
+    // a launch whose transcript is never followed is otherwise silent about
+    // why, as every rule below drops a candidate without a word.
+    let mut rejected: HashSet<(PathBuf, &'static str)> = HashSet::new();
+    let mut reject = |session_file: &Path, rule: &'static str| {
+        if rejected.insert((session_file.to_path_buf(), rule)) {
+            debug!(
+                session_file = %session_file.display(),
+                rule,
+                "recorder session watcher: not a candidate for this launch"
+            );
+        }
+    };
     // Roots absent at launch are pinned here when they first appear.
     let mut root_identities = plan.root_identities.clone();
     let mut leases_refreshed_at = tokio::time::Instant::now();
@@ -5165,6 +5190,7 @@ async fn run_watch_loop(
             // only files absent from the pre-spawn baseline.
             let baseline_shared_store = plan.baseline.shared_stores.get(&session_file);
             if plan.baseline.files.contains(&session_file) && baseline_shared_store.is_none() {
+                reject(&session_file, "it existed before the launch");
                 continue;
             }
             let Some(source_proof) = native_session_file_source_proof(
@@ -5173,12 +5199,17 @@ async fn run_watch_loop(
                 &plan.expected_cwd,
                 plan.launch_started_at,
             ) else {
+                reject(
+                    &session_file,
+                    "no source proof: its cwd or its start is not this launch's",
+                );
                 continue;
             };
             let session_id = source_proof.session_id().to_owned();
             if baseline_shared_store.is_none()
                 && plan.baseline.holds_object(source_proof.identity, source_proof.created)
             {
+                reject(&session_file, "the pre-launch baseline holds its object");
                 continue;
             }
             if let Some(baseline) = baseline_shared_store {
@@ -5189,6 +5220,7 @@ async fn run_watch_loop(
                         .as_ref()
                         .is_none_or(|session_ids| session_ids.contains(&session_id))
                 {
+                    reject(&session_file, "a shared store's baseline holds it");
                     continue;
                 }
             }
@@ -8182,7 +8214,7 @@ mod tests {
         let event = SessionFileEvent::new(
             "utf8-agent-message".to_owned(),
             SessionEntryType::AgentMessage {
-                content: "é".repeat(201),
+                content: "é".repeat(NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS + 1),
                 is_thinking: false,
             },
             0,
@@ -8204,8 +8236,12 @@ mod tests {
         })?;
         log.append(format!("rendered_chars={}", rendered.chars().count()))?;
         anyhow::ensure!(
-            rendered == format!("[session-file:agent] {}...", "é".repeat(200)),
-            "agent projection did not preserve the 200-character bound; {}",
+            rendered
+                == format!(
+                    "[session-file:agent] {}...",
+                    "é".repeat(NATIVE_SESSION_AGENT_MESSAGE_MAX_CHARS)
+                ),
+            "agent projection did not preserve the agent-message bound; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

@@ -4799,7 +4799,7 @@ test-stage-homebrew-cask:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
-# Validate that the bundled oq is built from Cargo.lock's oq-core pin.
+# Validate that the bundled oq is built from Cargo.lock's org-query pin.
 test-build-oq-from-cargo-lock:
     @python3 "{{root-dir}}/tests/build_oq_from_cargo_lock_test.py"
 
@@ -8170,7 +8170,7 @@ verify-portable-ah binary_path="result-ah-portable":
 #   just verify-portable-ah-fs-snapshots-daemon
 #   # Tests the binary in an Ubuntu container without Nix
 
-# The bundled oq (static musl, the oq-core pin of Cargo.lock) for the portable
+# The bundled oq (static musl, the org-query pin of Cargo.lock) for the portable
 # tarballs; `ah` finds it beside itself and names it in AH_OQ_BIN.
 build-portable-oq:
     {{nix}} build .#oq-portable -o result-oq-portable
@@ -8645,7 +8645,7 @@ build-ai-agents-darwin:
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
 # Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,ah-mcp-connector,llm-api-proxy,oq}
-# (oq at Cargo.lock's oq-core pin, scripts/build-oq-from-cargo-lock.py;
+# (oq at Cargo.lock's org-query pin, scripts/build-oq-from-cargo-lock.py;
 # ah-mcp-connector, the built-in SaaS connector server, beside ah: decision S)
 build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
@@ -8668,7 +8668,7 @@ build-cli-linux-arm64:
 #   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
-#   - oq.exe                           (Org query/schema CLI at Cargo.lock's oq-core
+#   - oq.exe                           (Org query/schema CLI at Cargo.lock's org-query
 #                                       pin; scripts/build-oq-from-cargo-lock.py)
 #   - ah-mcp-connector.exe             (built-in SaaS connector server; the Connector
 #                                       Tool Gateway starts it only from beside ah.exe)
