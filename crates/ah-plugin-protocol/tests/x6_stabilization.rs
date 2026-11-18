@@ -4,7 +4,7 @@
 //! X6 — Stabilize v1 Contracts. The three verification tests, plus the check
 //! that each recorded minor is additive over the one before it: 1.1 (the
 //! `slot/upsert` method) over the 1.0 freeze, and 1.2 (the 2026-11-11
-//! additions' `span`, PMON-M2) over 1.1 and 1.0:
+//! additions' `span` and plugin options, PMON-M2) over 1.1 and 1.0:
 //!
 //! - the v1 protocol/extension-point/service contracts are versioned, frozen,
 //!   and carry a documented back-compat guarantee;
@@ -40,8 +40,10 @@ fn test_v1_contracts_frozen_and_documented() {
     assert_eq!(PROTOCOL_MAJOR, 1, "protocol frozen at major 1");
     // Minor 1: the `slot/upsert` method and the manifest's slot `location`,
     // an additive minor re-frozen deliberately (`tests/slot_upsert.rs`).
-    // Minor 2: the optional `span` placement hint (`tests/panel_span.rs`),
-    // re-frozen additive over the recorded 1.1 and 1.0 contracts (below).
+    // Minor 2: the optional `span` placement hint (`tests/panel_span.rs`) and
+    // plugin options (the manifest's `options` and `plugin/options`,
+    // `tests/plugin_options.rs`), re-frozen additive over the recorded 1.1 and
+    // 1.0 contracts (below).
     assert_eq!(PROTOCOL_MINOR, 2, "protocol frozen at minor 2");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
@@ -157,12 +159,12 @@ fn goldens_of(
         .collect()
 }
 
-/// The chain 1.0 → 1.1 (`slot/upsert`, the slot `location`) → 1.2 (`span`,
-/// PMON-M2) is additive at every step: the kit's checker classifies 1.1 against
-/// the recorded 1.0, and the current contract against the recorded 1.1 and the
-/// recorded 1.0; every golden either recorded minor froze is still in the tree,
-/// byte for byte; and the 1.2 goldens are the `span` ones, accepted by a 1.2, a
-/// 1.1 and a 1.0 host.
+/// The chain 1.0 → 1.1 (`slot/upsert`, the slot `location`) → 1.2 (`span` and
+/// plugin options, PMON-M2) is additive at every step: the kit's checker
+/// classifies 1.1 against the recorded 1.0, and the current contract against
+/// the recorded 1.1 and the recorded 1.0; every golden either recorded minor
+/// froze is still in the tree, byte for byte; and the 1.2 goldens are the
+/// `span` and options ones, accepted by a 1.2, a 1.1 and a 1.0 host.
 #[test]
 fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
     let (frozen_1_0, schema_1_0) = recorded_minor(0);
@@ -217,7 +219,9 @@ fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
         );
     }
 
-    // The 1.2 goldens are exactly the `span` ones, and each carries span "row".
+    // The 1.2 goldens are exactly the `span` and options ones: each `span` one
+    // carries span "row", the `hello` one declares options in its manifest and
+    // the `plugin/options` one carries values.
     let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
         .into_iter()
         .filter(|(name, _)| !frozen_1_1.goldens.contains_key(name))
@@ -225,21 +229,36 @@ fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
     let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         new_names,
-        ["panel_web_frame_span", "panels_register_span"],
+        [
+            "hello_options",
+            "panel_web_frame_span",
+            "panels_register_span",
+            "plugin_options"
+        ],
         "the 1.2 goldens"
     );
     for (name, packet) in &new_goldens {
-        let span = if name == "panel_web_frame_span" {
-            &packet["params"]["span"]
-        } else {
-            &packet["params"]["panel"]["span"]
-        };
-        assert_eq!(span, "row", "golden `{name}` carries span \"row\"");
+        match name.as_str() {
+            "panel_web_frame_span" => assert_eq!(packet["params"]["span"], "row"),
+            "panels_register_span" => assert_eq!(packet["params"]["panel"]["span"], "row"),
+            "hello_options" => {
+                let options = packet["params"]["plugins"][0]["options"]
+                    .as_array()
+                    .expect("the manifest declares options");
+                assert!(!options.is_empty(), "golden `{name}` declares options");
+            }
+            "plugin_options" => {
+                assert_eq!(packet["method"], "plugin/options");
+                assert!(packet["params"]["options"].is_object());
+            }
+            other => panic!("unexpected 1.2 golden `{other}`"),
+        }
     }
 
     // A 1.2 host accepts them, and so do a 1.1 and a 1.0 host: to those `span`
-    // is an unknown field, preserved and ignored (one grid cell), never a
-    // rejection.
+    // and the manifest's `options` are unknown fields, preserved and ignored
+    // (one grid cell, no options), and `plugin/options` an unknown method,
+    // never a rejection.
     let plugin = MockPlugin::from_packets(new_goldens);
     let at_1_2 = run_conformance(&plugin, &MockHost::at_v1());
     assert!(at_1_2.passed(), "a 1.2 host: {:?}", at_1_2.failures);
@@ -263,6 +282,22 @@ fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
         "params": { "contributionId": "p:panel", "span": "row" }
     });
     assert!(host.accepts(&no_html).is_err(), "html stays required");
+
+    // A 1.2 host enforces the new message's own shape, while an option of a
+    // type this minor does not know is not a schema error (install-time
+    // validation, not the wire schema, refuses it).
+    let no_tenant = json!({
+        "method": "plugin/options",
+        "params": { "plugin": "p", "options": {} }
+    });
+    assert!(host.accepts(&no_tenant).is_err(), "tenant is required");
+    let future_type = json!({
+        "method": "hello",
+        "params": { "protocol": "1.2", "plugins": [
+            { "id": "p", "version": "1", "options": [{ "key": "k", "type": "color" }] }
+        ] }
+    });
+    assert!(host.accepts(&future_type).is_ok(), "an unknown option type");
 }
 
 // ===========================================================================

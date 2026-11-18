@@ -595,14 +595,34 @@ Build contract:
   before the Linux package/portable/musl builds and before the Docker build; the
   macOS/Windows Electron builds run the CSR build before compiling `ah`.
 - `git add`-ing the bundle dirties the tree, and the release-channel Nix
-  outputs refuse a dirty tree ([Local-State-Channels.md § Build
-  channels](Local-State-Channels.md#build-channels)). A release job step that
-  evaluates them therefore runs before the embed in that job. The Linux
-  packages job builds the Electron x64 app, whose bundled CLI is the
-  `*-portable-release` Nix outputs, before `just build-webui-csr-embed`. With
-  no git-tracked bundle the flake builds the CSR bundle itself and embeds that
-  (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
-  job, which has no embed step.
+  outputs refuse a dirty tree, already at evaluation ([Local-State-Channels.md
+  § Build channels](Local-State-Channels.md#build-channels)). A release job
+  step that builds or evaluates them therefore runs before the embed in that
+  job. The Electron Linux x64 app, whose bundled CLI is the
+  `*-portable-release` Nix outputs, is built once per release run, by the
+  dedicated Electron x64 job, which has no embed step: with no git-tracked
+  bundle the flake builds the CSR bundle itself and embeds that
+  (`webuiClientDir` in `nix/packages.nix`).
+- The Linux packages job does not build the Electron app. It reuses the app
+  the Electron x64 job built, and so starts only when that job has finished.
+  Besides its AppImage, `.deb` and `.rpm`, the Electron x64 job uploads the
+  `electron-linux-x64-app` artifact: the unpacked app (`linux-unpacked`) that
+  electron-builder made those packages from, as one tar archive so that file
+  modes and links survive, and a manifest of the commit, the app version, the
+  archive's SHA-256, two digests of the app tree (with and without file modes)
+  and the `*-portable-release` and `ah-background-portable-release`
+  derivations whose outputs the app carries. Before its embed, the Linux
+  packages job refuses the artifact unless the archive matches the manifest,
+  the commit and the version are its own, and its own evaluation of those
+  derivations names the same ones. It then unpacks the app where the unified
+  `agent-harbor` packages read it. After building them, it refuses a unified
+  package whose Electron tree does not have the manifest's digest. The unified
+  packages, the Electron x64 job's packages and the packages
+  `verify-electron-linux` checks therefore carry one app, built once. Built in
+  both jobs, the app took up to 10 of the Linux packages job's 18 hours
+  (release dry run 44049785248, 2026-11-17) while the Electron x64 job built
+  the same derivations; with only the pull credential of the binary cache
+  (below), an artifact is the way to share it.
 - The amd64 Docker image is built in the Linux packages job, after that job's
   embed and after its Nix-bundler `agent-harbor` packages, and reaches the
   Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,

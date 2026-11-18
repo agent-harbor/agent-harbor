@@ -299,13 +299,16 @@ def wait_for_talker(url, indent=""):
 def wait_until_idle(args, talker, threshold):
     """Wait until guard.IdleThreshold says a run may start; returns the three
     snapshots it decided on. Raises HostsBusy after --idle-wait seconds. A
-    cloud talker has no host or health to read: guard.cloud_talker() stands
-    for both."""
+    cloud or browser talker (guard.REMOTE_TALKERS) has no host or health to
+    read: guard.cloud_talker() stands for both. With `args.max_load` (a
+    bench's --max-load, m1-mini mode) a run also waits until the conductor
+    host's 1-minute load is at most that."""
     started = time.time()
     last_print = None
+    remote = talker if talker in guard.REMOTE_TALKERS else None
     while True:
         host = guard.host_load()
-        if talker in guard.CLOUD_TALKERS:
+        if remote:
             server = health = guard.cloud_talker(talker)
         else:
             server = guard.server_load(args.talker_ssh)
@@ -313,8 +316,11 @@ def wait_until_idle(args, talker, threshold):
         stop = threshold.stop_reasons(host)
         if stop:
             raise HostsBusy("; ".join(stop))
-        reasons = threshold.ready_reasons(host, server, health,
-                                          cloud=talker if talker in guard.CLOUD_TALKERS else None)
+        reasons = threshold.ready_reasons(host, server, health, cloud=remote)
+        max_load = getattr(args, "max_load", None)
+        load = (host.get("loadavg") or [None])[0]
+        if max_load is not None and isinstance(load, (int, float)) and load > max_load:
+            reasons.append(f"conductor host load now {load:.2f} > --max-load {max_load:g}")
         if not reasons:
             return host, server, health
         waited = time.time() - started

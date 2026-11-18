@@ -161,7 +161,10 @@ jobs:
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
-    needs: release-ref-check
+    # The Electron x64 app of the unified agent-harbor packages is the one
+    # build-electron-linux-x64 built (BPP-M2m; see the "Check and unpack the
+    # Electron x64 app" step below), so this job starts when that job ends.
+    needs: [release-ref-check, build-electron-linux-x64]
     # The GPU servers' bare-metal runners, not any x64 runner: the central-GARM
     # guests that also match [self-hosted, linux, x64] start with an empty Nix
     # store of their own (metacraft-pm issues/2026-10-17-central-garm-linux-
@@ -172,8 +175,9 @@ jobs:
     # 22 minutes on gpu-server-001.
     runs-on: [self-hosted, linux, x64, bare-metal, gpu]
     # After a version bump nothing is cached and the job builds every package
-    # format plus the Electron app: the 0.6.2 dry run (37703648951) ran out of
-    # its 240 minutes on the last Nix-bundled .deb, every earlier step green.
+    # format (and, until BPP-M2m, the Electron app): the 0.6.2 dry run
+    # (37703648951) ran out of its 240 minutes on the last Nix-bundled .deb,
+    # every earlier step green.
     # 600, not 360: on a loaded runner this job hit 360 minutes twice while
     # still making progress -- in v0.6.10 two minutes into its last check,
     # with every package built. A timeout costs a full release cycle; the
@@ -181,16 +185,22 @@ jobs:
     # 1080, not 600: v0.6.12 attempt 1 (run 38876245798) hit 600 minutes on
     # high-mem-server while still building -- `ah-musl-static` alone took
     # 4h22m there, against 22 minutes on a 24-core workstation.
+    # Three dry runs in a row (43771904139, 43882771512, 44049785248) still hit
+    # 1080 minutes, after spending 6 h 48 m to 10 h 05 m building the Electron
+    # x64 app that build-electron-linux-x64 built at the same time; BPP-M2m
+    # removed that duplicate instead of raising the limit
+    # (issues/2026-11-16-the-release-dry-runs-linux-packages-and-windows-x64-jobs-ran-past-their-18-hour-limit.org).
     timeout-minutes: 1080
 
     # The release channel, only after release-ref-check passed (see there).
     env:
       AH_BUILD_CHANNEL: release
     steps:
-      # The `platform` workspace (required by `yarn install --immutable`, which the
-      # Electron build below runs) lives in an internal org submodule the default
-      # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token (repository
-      # access: all) so checkout can fetch the submodules.
+      # The `platform` workspace (required by the `yarn install` of the WebUI
+      # embed below, and by every Nix evaluation of the CLI) lives in an
+      # internal org submodule the default GITHUB_TOKEN cannot clone. Mint a CI
+      # Token Provider app token (repository access: all) so checkout can fetch
+      # the submodules.
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v1
@@ -222,29 +232,36 @@ jobs:
           df -h / /nix 2>/dev/null || df -h . || true
 
       # The unified agent-harbor package bundles the Electron GUI (browser-use /
-      # computer-use / desktop capabilities), so the Electron app must be built
-      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
-      # build-lightweight-packages.sh only *references* electron-app/release; it
-      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      # computer-use / desktop capabilities): build-lightweight-packages.sh
+      # maps electron-app/release/<version>/linux-unpacked into it. This job
+      # does not build that app (BPP-M2m): build-electron-linux-x64 built it,
+      # from the same commit, and hands over the very tree its own AppImage,
+      # deb and rpm were packed from as the `electron-linux-x64-app` artifact
+      # (a tar archive, which keeps file modes, and a manifest). Building it
+      # here too took 6 h 48 m to 10 h 05 m of this job's 1080 minutes in the
+      # dry runs that timed out, compiling the same derivations as that job
+      # (specs/Packaging.md § "WebUI embedding and verification").
       #
-      # It must also run BEFORE the WebUI embed below (BPP-M2h). The recipe
-      # stages the release-channel portable CLI (`just
-      # stage-electron-linux-portable-cli-x64`, `*-portable-release`), and those
-      # Nix outputs refuse a dirty tree. The embed `git add --force`s its
-      # build output, which dirties the tree for the rest of the job: in dry run
-      # 41732659870 this step, then placed after the embed, was refused. On the
-      # clean tree the staged `ah` still embeds the WebUI: without a git-tracked
-      # webui/app/dist/client/ the flake builds the bundle itself
-      # (nix/packages.nix webuiClientDir), as in the dedicated
-      # build-electron-linux-x64 job. Pinned by
-      # tests/electron_linux_release_channels.py.
-      #
-      # The electron build (electron-build-webui) needs node_modules populated, so
-      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
-      - name: Install JS dependencies for the Electron build
-        run: yarn install
-      - name: Build Electron Linux app (x64) for the unified agent-harbor package
-        run: just build-electron-linux-x64
+      # The check must run BEFORE the WebUI embed below (BPP-M2h): it
+      # re-evaluates the release-channel CLI derivations the app carries
+      # (`*-portable-release`, `ah-background-portable-release`), and those
+      # Nix outputs refuse a dirty tree already at evaluation. The embed `git
+      # add --force`s its build output, which dirties the tree for the rest of
+      # the job: in dry run 41732659870 a release evaluation placed after the
+      # embed was refused. Pinned by tests/electron_linux_release_channels.py
+      # (`unified_packages_reuse_electron_linux_x64_app`).
+      - name: Download the Electron x64 app built by build-electron-linux-x64
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64-app
+          path: ${{ runner.temp }}/electron-linux-x64-app
+
+      # Refuses an archive that differs from its manifest, a commit other than
+      # HEAD, a version other than electron-app/package.json's, or derivations
+      # other than this job's own evaluation; then unpacks the app where the
+      # unified packages read it.
+      - name: Check and unpack the Electron x64 app
+        run: just unpack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-app"
 
       # Build + git-add the WebUI CSR bundle before every other package build.
       # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
@@ -254,8 +271,9 @@ jobs:
       # Nix builds use that directory when it exists and is git-tracked
       # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
       # a missing/partial CSR build fails here rather than shipping silently.
-      # Only the Electron x64 build above precedes it, because the
-      # release-channel outputs it stages refuse the tree this step dirties.
+      # Only the Electron app check above precedes it, because the
+      # release-channel derivations it evaluates refuse the tree this step
+      # dirties. `build-webui-csr-embed.sh` runs its own `yarn install`.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
@@ -315,6 +333,13 @@ jobs:
 
       - name: Build lightweight agent-harbor Arch package
         run: just bundle-archlinux
+
+      # The four unified packages above (.deb, .rpm, .apk, Arch) must carry the
+      # app build-electron-linux-x64 built: each one's
+      # usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/ tree must
+      # have the manifest's content digest (BPP-M2m).
+      - name: Check the unified packages carry the Electron x64 app
+        run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
       # =======================================================================
       # Nix bundler packages (M18) - Fully self-contained (~77MB)
@@ -729,11 +754,13 @@ jobs:
     # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
     # gpu-server-001-agent-harbor-002 passed in 1h12m.
     runs-on: [self-hosted, linux, x64, bare-metal, gpu]
-    # Same reasoning as build-linux: this job compiles the CLI twice (the glibc
-    # build, then the static-musl `.#ah-portable` it bundles instead), and after
-    # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
-    # the first and 73 min on the second, and hit the old 120-minute limit
-    # four minutes into electron-builder.
+    # Same reasoning as build-linux: this job compiles the static-musl
+    # portable CLI it bundles, and after a version bump it is in no cache.
+    # Until BPP-M2m it also compiled a glibc CLI first, which the portable
+    # staging overwrote unused (1 h 25 m in dry run 44049785248). The 0.6.2
+    # dry run spent 35 min on the first and 73 min on the second, and hit the
+    # old 120-minute limit four minutes into electron-builder. build-linux now
+    # waits for this job (BPP-M2m), so its time is on that job's path too.
     # 480, not 240: it hit 240 minutes on slow runners in v0.6.10 and
     # v0.6.11 while still building (see build-linux's limit).
     # 720, not 480: v0.6.12 attempt 1 hit 480 minutes in the same musl build
@@ -779,6 +806,13 @@ jobs:
       - name: Install dependencies
         run: yarn install
 
+      # The release CLI derivations the app will carry, for build-linux to
+      # check against its own evaluation (BPP-M2m). Recorded before the build:
+      # the release outputs refuse a dirty tree at evaluation, and the build
+      # rewrites a tracked file (`yarn generate-build-info`).
+      - name: Record the release CLI derivations of the Electron x64 app
+        run: just record-electron-linux-x64-derivations "${RUNNER_TEMP}/electron-linux-x64-derivations.tsv"
+
       - name: Build Electron Linux x64 packages
         run: just build-electron-linux-x64
 
@@ -790,6 +824,24 @@ jobs:
         with:
           name: electron-linux-x64
           path: dist/*
+          retention-days: 7
+
+      # build-linux puts this app in the unified agent-harbor packages instead
+      # of building it again (BPP-M2m; specs/Packaging.md § "WebUI embedding
+      # and verification"): the linux-unpacked tree electron-builder packed
+      # the AppImage, deb and rpm above from, as one tar archive (the artifact
+      # store keeps no file modes) and a manifest of the commit, the version,
+      # the digests and the derivations recorded above. Its own artifact: the
+      # publish jobs download artifacts by exact name and never take it.
+      - name: Pack the Electron x64 app for build-linux
+        run: just pack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-derivations.tsv" "${RUNNER_TEMP}/electron-linux-x64-app"
+
+      - name: Upload the Electron x64 app for build-linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-x64-app
+          path: ${{ runner.temp }}/electron-linux-x64-app/
+          if-no-files-found: error
           retention-days: 7
 
   build-electron-linux-arm64:
