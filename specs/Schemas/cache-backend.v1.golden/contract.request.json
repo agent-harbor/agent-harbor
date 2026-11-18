@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "operation": "contract",
+  "params": {
+    "artifact": "cac1-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "excluded": [
+      "lib"
+    ]
+  }
+}

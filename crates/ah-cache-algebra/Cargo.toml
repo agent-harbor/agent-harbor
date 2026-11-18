@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-cache-algebra"
+description = "The cache algebra backend contract (trait and wire form), the whole-workspace default and composable reference backends, artifact records and the conformance suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-cache-conformance"
+path = "src/bin/ah-cache-conformance.rs"
+
+[[bin]]
+name = "ah-cache-reference-backend"
+path = "src/bin/ah-cache-reference-backend.rs"
+
+[dependencies]
+ah-domain-types = { workspace = true }
+ah-process-output = { workspace = true }
+clap = { workspace = true }
+jsonschema = { version = "0.29", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.6"
