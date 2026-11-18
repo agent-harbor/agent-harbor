@@ -1454,11 +1454,18 @@ session the operator asks for on it explicitly is refused with the same
 message. An executor inside the window is placed on as usual; a task needing a
 capability it lacks is placed elsewhere or refused, naming the capability.
 
-☐ Proposed (agent-upgrades / pin-canary-spec, not the operator): the
-operator's own fleet moves in rings (Live-Upgrades.md § Canary Rollout), so a
+Decided (operator, 2026-11-18, adopting the recommendation): the operator's own fleet moves in rings (Live-Upgrades.md § Canary Rollout), so a
 hub routinely serves executors one pin older or newer than itself; the window
 of HCC-AREQ1 is what makes that safe, and this requirement is how the
 operator sees it.
+
+A user's own fleet that updates automatically moves in rings too (operator,
+2026-11-18: "I guess we can indeed allow our users to apply similar canary
+updates when they have configured their agent harbor fleets for automatic
+updates"). Its hub's update policy, rings and automatic promotion are in
+[Live-Upgrades.md LU-AREQ17](Live-Upgrades.md#lu-areq17-a-users-fleet-with-automatic-updates-can-roll-out-in-rings)
+and § Canary Rollout, "User fleets"; this requirement is what its
+administrator sees of the hosts a rollout has not reached yet.
 
 - _Rationale:_ an executor the hub cannot use looks, today, like one that
   is down, and the operator looks for the wrong cause.
