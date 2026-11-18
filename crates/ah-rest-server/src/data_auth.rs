@@ -1187,6 +1187,59 @@ pub(crate) fn person_ui_credential(
     }
 }
 
+/// The connector proposal decision routes, `POST /api/v1/proposals/{id}/approve`
+/// and `…/reject` (`specs/Department-SaaS-Connectors.md` § Approval Proposals),
+/// where a single-user server also accepts the person's GUI token
+/// ([`proposal_decision_gui_token`], operator decision Q).
+pub fn is_proposal_decision_route(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/proposals/") else {
+        return false;
+    };
+    match rest.split_once('/') {
+        Some((id, verdict)) => !id.is_empty() && matches!(verdict, "approve" | "reject"),
+        None => false,
+    }
+}
+
+/// The person's GUI token on a connector proposal decision (operator decision
+/// Q; `specs/Department-SaaS-Connectors.md` § Approval Proposals, "The WebUI
+/// decides as the local owner"): `Authorization: AhUiToken <token>` with a
+/// live GUI token. A bearer header is never sent ambiently by a browser, so a
+/// cross-site page cannot ride it and no CSRF proof is needed on top.
+///
+/// `None` on a multi-tenant server, where the local credentials mean nothing,
+/// and for anything else: an invalid or expired token, another scheme, or the
+/// WebUI's `ah_ui_session` cookie, which is **not** accepted for decisions
+/// while a sandboxed agent can read it from the browser's cookie store
+/// (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`;
+/// see [`presents_only_webui_session_cookie`]). Such a caller is
+/// unauthenticated, and the proposal handler then needs the approver
+/// credential.
+pub fn proposal_decision_gui_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<UiCredentialId> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return None;
+    }
+    match presented_credential(headers) {
+        Presented::UiToken(token) => state.ui_auth.authenticate_credential(token),
+        _ => None,
+    }
+}
+
+/// Whether the request's only UI credential is the WebUI's `ah_ui_session`
+/// cookie (no `Authorization` header), valid or not. The proposal handler uses
+/// it to say why such a decision is refused: the cookie is not accepted for
+/// decisions pending the operator's ruling on the sandbox-readable browser
+/// cookie store.
+pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
+    matches!(presented_credential(headers), Presented::None) && ui_session_cookie(headers).is_some()
+}
+
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
@@ -1231,6 +1284,19 @@ pub async fn data_endpoint_auth_middleware(
         // what needs the person.
         if is_approval_request_route(&path) {
             if let Some(credential) = person_ui_credential(&state, req.headers(), req.method()) {
+                let principal = DataPrincipal::HumanUi { credential };
+                insert_single_user_context(&mut req, &principal);
+                req.extensions_mut().insert(principal);
+            }
+        }
+        // Operator decision Q: a connector proposal decision carrying the
+        // person's GUI token is the local owner's, so on a single-user server
+        // with REST authentication it is admitted as tenant zero, as above.
+        // The proposal handler checks the token again and records that it
+        // decided; a request without one goes on unmarked and the handler
+        // refuses it unless it carries the approver credential.
+        if is_proposal_decision_route(req.method(), &path) {
+            if let Some(credential) = proposal_decision_gui_token(&state, req.headers()) {
                 let principal = DataPrincipal::HumanUi { credential };
                 insert_single_user_context(&mut req, &principal);
                 req.extensions_mut().insert(principal);

@@ -2674,7 +2674,9 @@ roles, each `levels[]` entry with its `people`, the `covering` subset whose spen
 envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
 `unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
-`note`), `escalations[]`, and `execution`:
+`note`, and `credential`: which local-owner proof decided, `approver_token` or
+`gui_token`, absent for a signed-in principal and on decisions recorded before
+it existed), `escalations[]`, and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -2706,6 +2708,26 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   reads the credential: it is created with the directory by its owner before any
   session can launch (the daemon at startup), never by a request, and a request
   against a directory that does not exist fails without creating it.
+- **The GUI token (operator decision Q).** On a single-user server the
+  person's GUI token of SDS5 is a second proof of the local owner
+  ([Department-SaaS-Connectors.md → Approval Proposals](../Department-SaaS-Connectors.md#approval-proposals),
+  "The WebUI decides as the local owner"): a decision from a caller with no
+  signed-in principal is also accepted with a valid
+  `Authorization: AhUiToken <token>`, and records `credential: gui_token`. A
+  bearer header is not ambient, so it needs no CSRF proof. An invalid or
+  expired token is no credential: without the approver credential the
+  decision is `403`. The Electron GUI adds its token to these two `POST`s only.
+  A multi-tenant server answers `404` whatever is presented. _(Approved
+  2026-11-15 by operator, relayed by fm-mgr; this wording agent-proposed,
+  approval pending.)_
+- **Not the WebUI's session cookie, pending the operator's ruling.** Decision
+  Q also accepted the `ah_ui_session` cookie, on the condition that no sandbox
+  can reach it, and the browser's cookie store is readable from a Linux sandbox
+  ([issue](../../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
+  So a decision whose only UI credential is the cookie is `403`, with or
+  without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, and
+  changes nothing; the problem's `detail` says the cookie is not accepted for
+  decisions. This stands until the operator rules on that finding.
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
