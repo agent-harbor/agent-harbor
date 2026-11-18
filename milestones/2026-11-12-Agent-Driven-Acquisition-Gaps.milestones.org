@@ -1795,10 +1795,12 @@ grant, not of this milestone.
   without errors (one =unused_mut= warning in =approval_surfaces.rs= fixed).
   The run was cut by the session's own 50-minute timeout during the cold
   build, before any test ran; stopped again when =/home= fell to 17 GB free.
-  Not yet run: everything listed above. Not done here:
-  =issues/2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package.org=
-  (its fix adds fields to =DaemonPidFile=, ~30 struct literals across
-  ah-cli, and an ah-cli build: outside AQ10's scope).
+  Not yet run: everything listed above. Not done here: the issue "a client
+  cannot tell that a non-dumpable daemon runs its own package" (its fix adds
+  fields to =DaemonPidFile=, ~30 struct literals across ah-cli, and an ah-cli
+  build: outside AQ10's scope). Since fixed on branch
+  =nodump-daemon-identity= (the PID file's =executable=, =runtime_root=,
+  =activation_store= and =path_env=), and the issue file removed.
 - 2026-11-17 (third session, home-pc): the second session's "compiles"
   did not hold for =tests/approval_person_passkey.rs=: it used a
   =CapabilityLimits::per_use_minor= field that does not exist and missed
@@ -1935,9 +1937,12 @@ grant, not of this milestone.
       =PROCESS_CREATE_THREAD=, on the browser and the daemon, or an
       AppContainer or separate user.
     - The surface channel is Unix-only today.
-- Left open, outside AQ10:
-  =issues/2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package.org=.
-  A non-dumpable daemon's =/proc/<pid>/exe= and =environ= are refused to the
+- Left open, outside AQ10, and since fixed on branch
+  =nodump-daemon-identity=: the issue "a client cannot tell that a
+  non-dumpable daemon runs its own package". A non-dumpable daemon's =/proc/<pid>/exe= and =environ= are refused to the
   client, so =runs_this_package= may answer "not the same package" and
-  restart a daemon it should keep. The fix is daemon-published identity in
-  the PID file or the control-socket handshake.
+  restart a daemon it should keep. The fix publishes the daemon's executable
+  identity, runtime root, activation store and =PATH= in its PID file, which
+  =runs_this_package=, the activation keep rule and the hand-over successor
+  read when =/proc= refuses; =ah daemon footprint= reports a refused fd count
+  as an error instead of 0.

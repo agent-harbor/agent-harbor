@@ -3640,13 +3640,8 @@ mod tests {
                     host: advertised.host_str().expect("host").to_string(),
                     port: advertised.port().expect("port"),
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                commit: None,
-                log_file: None,
                 database: ah_local_db::Database::default_daemon_path().ok(),
-                build: None,
+                ..Default::default()
             },
         )
         .expect("PID file");

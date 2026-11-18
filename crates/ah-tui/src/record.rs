@@ -20267,14 +20267,8 @@ mod daemon_session_client_migration_tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -20584,14 +20578,8 @@ mod daemon_session_client_migration_tests {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 started_at: Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
                 task_manager_sock: Some(task_manager_sock.clone()),
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });

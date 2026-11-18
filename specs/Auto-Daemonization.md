@@ -417,9 +417,46 @@ JSON contents extend the structure already used for `webui.pid`
   "rest": { "host": "127.0.0.1", "port": 3001 },
   "control_sock": "/run/user/1000/agentharbor/daemon.sock",
   "task_manager_sock": "/run/user/1000/ah/task-manager.sock",
-  "acp_sock": "/run/user/1000/agentharbor/acp.sock"
+  "acp_sock": "/run/user/1000/agentharbor/acp.sock",
+  "executable": { "device": 2049, "inode": 1234567 },
+  "runtime_root": "/nix/store/…-agent-harbor",
+  "activation_store": "/home/user/.local/state/agent-harbor/activation",
+  "path_env": "/home/user/.nix-profile/bin:/usr/bin"
 }
 ```
+
+`executable` is the device and inode of the file the daemon runs
+(`/proc/self/exe` on Linux, `current_exe()` on other Unix systems; absent on
+Windows). `runtime_root`, `activation_store` and `path_env` are its
+`AH_RUNTIME_ROOT`, `AH_ACTIVATION_STORE` and `PATH` at startup, each absent
+when it has none (`path_env` also when it is not UTF-8). Clients read these
+from `/proc/<pid>/{exe,environ}`: to tell whether the daemon runs its own
+package (§ _One package, whichever side of the wrapper_ in
+[Live-Upgrades.md](Live-Upgrades.md)), whether it already runs the installed
+version (§ activation keep rule in [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)),
+and which `PATH` a hand-over successor inherits (OD-18 in Live-Upgrades.md).
+The kernel refuses those entries for a non-dumpable daemon (APR-AREQ6), even
+to the same user, and the PID file's values stand in for a refused entry, and
+only for one: a readable `/proc` entry always decides. A file written before
+the fields existed has none of them, and a reader tells it apart from a daemon
+without a runtime root by whether `executable` is present.
+
+Trusting these values trusts the PID file. It lives in the user's own runtime
+directory, so only that user can write it, and whoever can forge it can
+already run that user's binaries as that user; the client still keeps a daemon
+only while one holds the instance lock. A refusal is the kernel's answer for
+another user's process too, so the fallback applies only to a process whose
+real uid (`/proc/<pid>/status`, readable for any process) is the client's: a
+stale PID file whose pid another user's process reused does not speak for it.
+
+On macOS (and other Unix systems) the fields are written but not read: there is
+no `/proc` to be refused and no non-dumpable state (`PR_SET_DUMPABLE` is Linux
+only), and the comparisons that read `/proc` are Linux-only by design — the
+same-package rule does not apply there, the keep rule decides by the identity
+executable alone, and the hand-over successor's `PATH` comes from the Home
+Manager activation (Live-Upgrades.md OD-18). Reading the published values there
+would extend those rules on the PID file's word alone, which no refusal calls
+for.
 
 Atomic write, stale-detection, and cleanup-on-shutdown follow
 `webui.rs:211–238` and `acp.rs:1190–1197` (`SocketCleanup` Drop impl).

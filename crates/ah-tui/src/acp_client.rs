@@ -4412,14 +4412,8 @@ mod tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -4838,14 +4832,8 @@ mod tests {
             version: "test".into(),
             started_at: "now".into(),
             control_sock: PathBuf::from("/run/ah/control.sock"),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: served.map(PathBuf::from),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         let mut run =
             |owner: &DirectSocketOwner,

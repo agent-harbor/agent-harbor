@@ -2567,8 +2567,9 @@ systemd unit's minimal `PATH`) is still replaced by the first strict launch.
 LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-identity)):
 
 - on Linux the successor inherits the predecessor daemon's `PATH` (read
-  from `/proc/<pid>/environ`), so a hand-over never changes the fingerprint
-  by itself. macOS has no `/proc`: there the Home Manager module's
+  from `/proc/<pid>/environ`, or, when the kernel refuses that for a
+  non-dumpable predecessor, from the `path_env` its PID file publishes), so a
+  hand-over never changes the fingerprint by itself. macOS has no `/proc`: there the Home Manager module's
   activation runs the hand-over command, and only that command, with the
   user's ordinary `PATH`. That is the Nix profile directories, then
   `/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, then Homebrew's
@@ -2594,6 +2595,13 @@ is a daemon for which all of these hold:
   `AH_RUNTIME_ROOT` in its `/proc/<pid>/environ` names the same directory
   as the one in the client's spawn environment (compared by canonical
   parent and final name);
+- where the kernel refuses `/proc/<pid>/exe` or `/proc/<pid>/environ`
+  (`EACCES`: a non-dumpable daemon, APR-AREQ6), the `executable` and
+  `runtime_root` the daemon published in its PID file
+  ([Auto-Daemonization.md](Auto-Daemonization.md) § _PID file_) stand in for
+  the refused entry, for a process whose real uid is the client's. A PID file
+  without `executable` predates them, and such a daemon is not kept by this
+  rule;
 - the two identities agree apart from the `bin:` part. That is the release
   version, and the host tools unless the client's policy lets them drift.
 
