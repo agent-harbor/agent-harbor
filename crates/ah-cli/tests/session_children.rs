@@ -512,3 +512,110 @@ async fn test_children_and_tree_emit_json_an_agent_can_consume() {
         String::from_utf8_lossy(&unknown.stdout)
     );
 }
+
+impl ChildrenFixture {
+    /// Bind `name` to `session_id` in `host`'s scope, as the store claims a
+    /// handle (`session_handles`, `specs/Session-Handles.md` SH-AREQ1).
+    async fn seed_handle(&self, session_id: &str, host: &str, name: &str) {
+        sqlx::query(
+            "INSERT INTO session_handles \
+             (org_id, session_id, scope_kind, qualifier, name, origin, bound_at) \
+             VALUES (?, ?, 'host', ?, ?, 'requested', ?)",
+        )
+        .bind(org())
+        .bind(session_id)
+        .bind(host)
+        .bind(name)
+        .bind("2026-10-01T00:00:00Z")
+        .execute(self.db.pool())
+        .await
+        .expect("seed a handle");
+    }
+}
+
+/// `ah session show` takes a handle (`specs/Session-Handles.md` SH-AREQ7):
+/// the server's resolver names the session, and the child count is the
+/// children of that session's id, which the handle itself is not. An
+/// ambiguous short handle fails listing each candidate with its handle, and
+/// `ah session list --manager` / `--handle` list only the matching sessions.
+///
+/// The fleet's measurement: the CLI probed the handle as an id prefix under a
+/// 3 s bound and then fetched every session to count children, so on a hub
+/// with 4,000 sessions `show <handle>` never answered.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @spec specs/CLI/session.md
+/// @spec specs/Session-Handles.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_session_show_takes_a_handle_and_counts_its_children() {
+    let mut fixture = ChildrenFixture::new("show-by-handle").await;
+    let run = "6f1e5b0e-3333-4000-8000-00000000cccc";
+    let other = "6f1e5b0e-3333-4000-8000-00000000dddd";
+    fixture.seed_session(run, "running", &[]).await;
+    fixture.seed_session(other, "running", &[]).await;
+    fixture.seed_session(&format!("{run}.security"), "completed", &[run]).await;
+    fixture.seed_session(&format!("{run}.idioms"), "completed", &[run]).await;
+    fixture.seed_handle(run, "build-03", "promote-isonim@promotions").await;
+    fixture.seed_handle(other, "build-04", "promote-isonim@promotions").await;
+
+    for reference in [
+        "build-03:promote-isonim@promotions",
+        "@promote-isonim@promotions",
+    ] {
+        let output = fixture.ah(&["--json", "session", "show", reference]);
+        if reference.starts_with('@') {
+            // Held on two hosts: ambiguous, and the error names both.
+            assert!(!output.status.success(), "{reference} must be ambiguous");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("is ambiguous"), "{stderr}");
+            assert!(
+                stderr.contains(&format!("{run}  build-03:promote-isonim@promotions")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("{other}  build-04:promote-isonim@promotions")),
+                "{stderr}"
+            );
+            continue;
+        }
+        assert!(
+            output.status.success(),
+            "`ah session show {reference}` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let shown: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("session show json");
+        assert_eq!(shown["id"], run, "{shown}");
+        assert_eq!(shown["childCount"].as_u64(), Some(2), "{shown}");
+        let mut children: Vec<String> = shown["childSessionIds"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        children.sort();
+        assert_eq!(
+            children,
+            [format!("{run}.idioms"), format!("{run}.security")]
+        );
+    }
+
+    let listed = fixture.stdout(&["--json", "session", "list", "--manager", "promotions"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("session list json");
+    let mut ids: Vec<&str> = listed["items"]
+        .as_array()
+        .map(|items| items.iter().filter_map(|item| item["id"].as_str()).collect())
+        .unwrap_or_default();
+    ids.sort_unstable();
+    assert_eq!(ids, [run, other], "{listed}");
+
+    let listed = fixture.stdout(&[
+        "--json",
+        "session",
+        "list",
+        "--handle",
+        "build-04:promote-isonim@promotions",
+    ]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("session list json");
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["items"][0]["id"], other, "{listed}");
+}

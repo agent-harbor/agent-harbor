@@ -293,6 +293,9 @@ members = [
   "crates/ah-remote-session-daemon",
   "crates/ah-repo",
   "crates/ah-repo-providers",
+  # Reprobuild project materializer: maps Reprobuild projects, repo-sets,
+  # repo fragments and lock records onto the project materializer protocol
+  "crates/ah-reprobuild-materializer",
   # ReproOS agent integration protocol, provider side: canonical records,
   # identities, grants and the integration-host client.
   "crates/ah-reproos-protocol",
@@ -640,6 +643,7 @@ ah-remote-session = { path = "./crates/ah-remote-session" }
 ah-remote-session-daemon = { path = "./crates/ah-remote-session-daemon" }
 ah-repo = { path = "./crates/ah-repo" }
 ah-repo-providers = { path = "./crates/ah-repo-providers" }
+ah-reprobuild-materializer = { path = "./crates/ah-reprobuild-materializer" }
 ah-rest-api-contract = { path = "./crates/ah-rest-api-contract" }
 ah-rest-client = { path = "./crates/ah-rest-client" }
 ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }
@@ -1205,3 +1209,19 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# The release configuration without the release build's link-time cost, for
+# tests that must judge what a RELEASE build of a crate contains (WA3's
+# `test_preparation_abort_points_absent_from_release_builds` scans a program
+# linking `ah-session-view` for the test-only abort points). It inherits every
+# setting that decides what is compiled in — `debug-assertions = false` (the
+# `cfg(debug_assertions)` the abort points are gated on), `opt-level = 3`,
+# `panic = "abort"`, no overflow checks — and changes only how the code is
+# optimized across units: no LTO and the default parallel code generation,
+# which do not change any `cfg` or feature, and cut a cold build of the
+# preparer's ~830 crates to what a setup script can afford. Its artifacts live
+# in `<target>/release-check/`, apart from real release builds.
+[profile.release-check]
+inherits = "release"
+lto = false
+codegen-units = 16

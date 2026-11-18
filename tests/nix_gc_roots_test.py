@@ -298,14 +298,17 @@ def electron_stager_survives_collection(sandbox):
         # the contract this case checks at runtime.
         print("  skipped: the Linux portable stager only runs on Linux; the source scan still covers it")
         return
-    binaries = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy")
+    # `oq` and `ah-mcp-connector` have no build channel, so the stager selects
+    # `oq-portable` and `ah-mcp-connector-portable` in either channel, which is
+    # also the name this fixture gives them.
+    binaries = ("ah", "ah-fs-snapshots-daemon", "ah-mcp-connector", "llm-api-proxy", "oq")
     for binary in binaries:
         sandbox.fixture(f"{binary}-portable", f"bin/{binary}")
     sandbox.run(["bash", "scripts/stage-electron-linux-portable-cli.sh"])
     destination = sandbox.tree / "target/x86_64-unknown-linux-gnu/release"
     for binary in binaries:
         assert (destination / binary).is_file(), f"{binary} was not staged"
-    assert len(sandbox.built_paths()) == 3, sandbox.built_paths()
+    assert len(sandbox.built_paths()) == len(binaries), sandbox.built_paths()
     leftovers = (list((sandbox.tree / "target").glob("ah-nix-gc-roots.*"))
                  + list(sandbox.tmp.glob("ah-nix-gc-roots.*")))
     assert not leftovers, f"roots directory left behind: {leftovers}"

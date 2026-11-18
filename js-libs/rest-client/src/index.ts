@@ -55,7 +55,9 @@ export {
   NetworkError,
   isNonJsonResponseError,
   readContextBreakdownRefusal,
+  readSpendApprovalRefusal,
 } from './errors.js';
+export type { SpendApprovalRefusal } from './errors.js';
 export type { ApiError } from './errors.js';
 
 // Re-export all types
@@ -99,6 +101,16 @@ export type {
   // Session types
   SessionStatus,
   BudgetPauseState,
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  BudgetResumedSession,
+  SpendNextApprover,
+  SpendApprovalErrorBody,
+  SpendApprovalErrorCode,
+  InboxBudgetApproval,
+  InboxBudgetSpend,
+  BudgetTokenBreakdown,
+  BudgetSpendShare,
   StartingPointBuildMetadata,
   StartingPointBuildStatus,
   StartingPointSelection,
@@ -449,6 +461,17 @@ export type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  AcquisitionKind,
+  Vendor,
+  ExecutorExpectation,
+  RecommendedLine,
+  AcquisitionRecommendation,
+  OrderLine,
+  EnrollmentMatch,
+  OrderVerification,
+  PreparedOrder,
+  CreateComputeOrder,
+  ComputeOrder,
   LoginEnrollmentFactorState,
   LoginEnrollmentFactorStatus,
   LoginEnrollmentStatusResponse,
@@ -814,6 +837,8 @@ export type {
   AccountLimitCollector,
   AccountLimitRefusedRequest,
   AccountLimits,
+  PlanWorthRow,
+  PlanWorthList,
   AccountSubscriptionView,
   AccountCredentialSummary,
   AccountRefreshing,

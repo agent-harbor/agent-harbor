@@ -31,7 +31,17 @@ import {
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
-import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
+import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  InboxItem,
+  SessionPriority,
+} from '@agent-harbor/rest-client';
+import { readSpendApprovalRefusal } from '@agent-harbor/rest-client';
+import {
+  approvalTarget,
+  budgetItemFor,
+} from '@agent-harbor/webui-shared/viewmodel/budget-approval-vm';
 import {
   InboxNavigator,
   type InboxDegradedServer,
@@ -76,7 +86,39 @@ export interface InboxContextValue {
   setPriority: (sessionId: string, priority: SessionPriority) => Promise<SessionPriority>;
   /** Re-read the order now. */
   refresh: () => void;
+  /**
+   * The `budget_approval_required` item holding `sessionId`'s budget pause:
+   * its own, or the campaign's item it is a sibling in.
+   */
+  budgetItemFor: (sessionId: string) => InboxItem | null;
+  /**
+   * Approve a budget top-up for `sessionId`'s pause and resume every session
+   * paused on it (specs/Spend-Circuit-Breakers.md § "Authority Check and
+   * Audit Trail"), then re-read the order and the session list. A refusal
+   * rejects with the client's error (`readSpendApprovalRefusal` reads it).
+   */
+  approveBudget: (
+    sessionId: string,
+    request: ApproveBudgetRequest,
+  ) => Promise<ApproveBudgetResponse>;
+  /**
+   * How the last read of the order went: one in flight (since when, by
+   * {@link InboxContextValue.localNow}'s clock), the last one failed (why), or
+   * the order is current. A slow or failed read must not look like an empty
+   * inbox (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
+   */
+  readStatus: () => InboxReadStatus;
+  /** Whether any read has succeeded since the app opened. */
+  loaded: () => boolean;
+  /** This browser's now, ticking once a second (a pending read's age reads it). */
+  localNow: () => number;
 }
+
+/** {@link InboxContextValue.readStatus}. */
+export type InboxReadStatus =
+  | { state: 'current' }
+  | { state: 'loading'; sinceMs: number }
+  | { state: 'failed'; message: string };
 
 export const InboxContext = createContext<InboxContextValue>();
 
@@ -159,6 +201,8 @@ export function InboxProvider(props: { children: JSX.Element }) {
   const [version, setVersion] = createSignal(0);
   const [tick, setTick] = createSignal(readNow());
   const [navigated, setNavigated] = createSignal<string | null>(null);
+  const [readStatus, setReadStatus] = createSignal<InboxReadStatus>({ state: 'current' });
+  const [loaded, setLoaded] = createSignal(false);
   // A place saved by the page that loaded this one (Prev / Next between two
   // task pages): the item it opened is on screen.
   const saved = isServer ? null : takePlace();
@@ -185,12 +229,15 @@ export function InboxProvider(props: { children: JSX.Element }) {
       again = true;
       return;
     }
+    setReadStatus({ state: 'loading', sinceMs: readNow() });
     pending = (async () => {
       try {
         // The page's scope, as the session list reads it.
         const response = await apiClient.getInbox(currentRequestScope());
         if (disposed) return;
         navigator.update(response);
+        setLoaded(true);
+        setReadStatus({ state: 'current' });
         changed();
         if (nextChangeTimer) clearTimeout(nextChangeTimer);
         if (response.nextChangeAt) {
@@ -199,9 +246,15 @@ export function InboxProvider(props: { children: JSX.Element }) {
           // spin; at most a day, the timer's range.
           nextChangeTimer = setTimeout(refresh, Math.min(Math.max(wait, 1000), 86_400_000));
         }
-      } catch {
-        // An inbox that cannot be read leaves the last order in place; the
-        // next session-list change tries again.
+      } catch (error) {
+        // An inbox that cannot be read leaves the last order in place, and
+        // says so, with a retry: the next session-list change tries again too.
+        if (!disposed) {
+          setReadStatus({
+            state: 'failed',
+            message: error instanceof Error && error.message ? error.message : String(error),
+          });
+        }
       } finally {
         pending = null;
         if (again) {
@@ -336,6 +389,49 @@ export function InboxProvider(props: { children: JSX.Element }) {
       return session.priority ?? priority;
     },
     refresh,
+    budgetItemFor: sessionId => read(() => budgetItemFor(navigator.items(), sessionId) ?? null),
+    approveBudget: async (sessionId, request) => {
+      const item = budgetItemFor(navigator.items(), sessionId);
+      const target = approvalTarget(item, sessionId);
+      const done = () => {
+        sessions?.requestSessionsRefresh();
+        refresh();
+      };
+      try {
+        // A campaign's pause of several sessions is approved on the campaign
+        // (`POST /tasks/{taskId}/approve-budget`), which resumes them all.
+        const response =
+          target.kind === 'task'
+            ? await apiClient.approveTaskBudget(target.taskId, request, currentRequestScope())
+            : await apiClient.approveSessionBudget(
+                target.sessionId,
+                request,
+                currentRequestScope(),
+              );
+        done();
+        return response;
+      } catch (error) {
+        // The campaign's sessions stand on more than one ceiling: this
+        // session's pause is still approvable on its own, which resumes the
+        // sessions paused on the same ceiling.
+        if (
+          target.kind === 'task' &&
+          readSpendApprovalRefusal(error).code === 'spend_approval_ambiguous'
+        ) {
+          const response = await apiClient.approveSessionBudget(
+            sessionId,
+            request,
+            currentRequestScope(),
+          );
+          done();
+          return response;
+        }
+        throw error;
+      }
+    },
+    readStatus,
+    loaded,
+    localNow: () => tick(),
   };
 
   // The item on screen holds its place with the Manager while the tab is

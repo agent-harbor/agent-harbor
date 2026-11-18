@@ -87,13 +87,15 @@ impl GrokSessionWatcher {
 
         let events = match entry_type {
             "system" => Vec::new(),
-            "user" => {
-                if let Some(entry) = self.convert_user_entry(&value) {
-                    vec![entry]
-                } else {
-                    Vec::new()
-                }
-            }
+            "user" => match user_record_kind(&value) {
+                UserRecordKind::Prompt => self.convert_user_entry(&value).into_iter().collect(),
+                UserRecordKind::NoEvent(_) => Vec::new(),
+                UserRecordKind::UnknownSynthetic(reason) => vec![SessionEntryType::Unknown {
+                    description: format!(
+                        "Grok synthetic user record of an unknown reason: {reason}"
+                    ),
+                }],
+            },
             "reasoning" => {
                 if let Some(entry) = self.convert_reasoning_entry(&value) {
                     vec![entry]
@@ -139,7 +141,10 @@ impl GrokSessionWatcher {
             "reasoning" if text_of("summary").is_empty() => {
                 Some(IgnoredRecordReason::UnreadableReasoning)
             }
-            "user" if text_of("content").is_empty() => Some(IgnoredRecordReason::EmptyContent),
+            "user" => match user_record_kind(record) {
+                UserRecordKind::NoEvent(reason) => Some(reason),
+                UserRecordKind::Prompt | UserRecordKind::UnknownSynthetic(_) => None,
+            },
             _ => None,
         }
     }
@@ -454,6 +459,71 @@ fn session_header_event(session_path: &Path) -> Option<SessionFileEvent> {
     ))
 }
 
+/// What a `user` record of `chat_history.jsonl` is
+/// ([`user_record_kind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UserRecordKind {
+    /// Something the user said: converts to a `UserMessage`.
+    Prompt,
+    /// A record the reader knows and does not convert, for the reason.
+    NoEvent(IgnoredRecordReason),
+    /// A record Grok wrote itself (`synthetic_reason`) for a reason the
+    /// reader does not know: handed on as `Unknown`, so the drift shows.
+    UnknownSynthetic(String),
+}
+
+/// The opening tag of the block Grok 1.0.77 renders the user's environment
+/// and rules into (`<user_info>…</user_info>`, then `<rules>` and
+/// `<user_rule>` blocks), sent as a `user` record of its own before the
+/// first prompt and again after a compaction. The prompt itself follows in
+/// a separate record (`<user_query>…</user_query>`).
+const GROK_USER_INFO_TAG: &str = "<user_info>";
+
+/// The opening tag of the user's prompt in Grok 1.0.77 (`<user_query>`).
+/// A `<user_info>` record that also holds one is the user's input with its
+/// context in front (as Cursor writes it), so it converts: dropping it would
+/// lose the prompt.
+const GROK_USER_QUERY_TAG: &str = "<user_query>";
+
+/// Tell a `user` record that holds the user's input from one Grok wrote for
+/// the model (`docs/research/Grok-Session-File-Format.md` § "Synthetic user
+/// records"):
+///
+/// - no text: `empty-content`;
+/// - `synthetic_reason` `system_reminder` (a `<system-reminder>` block,
+///   such as the skill or memory listing written right after the system
+///   prompt) and `task_completed` (a background task's completion notice):
+///   `injected-context`; `project_instructions` (the project's instruction
+///   files): `instructions`;
+/// - a record whose text opens with `<user_info>` and holds no
+///   `<user_query>`: the user's environment and rules, `injected-context`,
+///   whatever its `synthetic_reason` (a `compaction_meta` record can be one
+///   too);
+/// - `synthetic_reason` `compaction_meta` otherwise: the summary that stands
+///   in for the compacted history, which converts as written, since the
+///   messages it replaces are gone from the file;
+/// - any other `synthetic_reason`: unknown.
+fn user_record_kind(record: &Value) -> UserRecordKind {
+    let text = extract_text_blocks(record.get("content").unwrap_or(&Value::Null));
+    if text.trim().is_empty() {
+        return UserRecordKind::NoEvent(IgnoredRecordReason::EmptyContent);
+    }
+    if text.trim_start().starts_with(GROK_USER_INFO_TAG) && !text.contains(GROK_USER_QUERY_TAG) {
+        return UserRecordKind::NoEvent(IgnoredRecordReason::InjectedContext);
+    }
+    match record.get("synthetic_reason") {
+        None | Some(Value::Null) => UserRecordKind::Prompt,
+        Some(reason) => match reason.as_str().unwrap_or_default() {
+            "system_reminder" | "task_completed" => {
+                UserRecordKind::NoEvent(IgnoredRecordReason::InjectedContext)
+            }
+            "project_instructions" => UserRecordKind::NoEvent(IgnoredRecordReason::Instructions),
+            "compaction_meta" => UserRecordKind::Prompt,
+            other => UserRecordKind::UnknownSynthetic(other.to_string()),
+        },
+    }
+}
+
 /// Extract joined text from Grok content blocks (`[{type, text}, ...]`).
 fn extract_text_blocks(content: &Value) -> String {
     match content {
@@ -685,6 +755,120 @@ mod tests {
         assert_eq!(reason(r#"{"type":"user","content":"hi"}"#), None);
         assert_eq!(reason(BACKEND_WEB_SEARCH), None);
         assert_eq!(reason(r#"{"type":"future_record"}"#), None);
+    }
+
+    /// FSA2m, m1-mini (Grok 1.0.77, invented content in the structural
+    /// shapes the audit found): the `user` records Grok writes itself for
+    /// the model are not the user's prompts. A `synthetic_reason` of
+    /// `system_reminder` or `task_completed` is injected context,
+    /// `project_instructions` instructions, and a `<user_info>` block (the
+    /// user's environment and rules) injected context; a `compaction_meta`
+    /// summary still converts, and the user's own `<user_query>` record is a
+    /// prompt. An unknown `synthetic_reason` is `Unknown`. Before the fix
+    /// every one of them converted to a `UserMessage`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fsa2m_synthetic_user_records_are_not_prompts() {
+        let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
+        let user = |text: &str, synthetic: Option<&str>| {
+            let mut record = serde_json::json!({
+                "type": "user", "content": [{"type": "text", "text": text}]});
+            if let Some(reason) = synthetic {
+                record["synthetic_reason"] = Value::from(reason);
+            }
+            record.to_string()
+        };
+        let cases = [
+            (
+                user(
+                    "<system-reminder>\ninvented skills\n</system-reminder>",
+                    Some("system_reminder"),
+                ),
+                Some("injected-context"),
+            ),
+            (
+                user(
+                    "<system-reminder>invented task done</system-reminder>",
+                    Some("task_completed"),
+                ),
+                Some("injected-context"),
+            ),
+            (
+                user(
+                    "<system-reminder>invented AGENTS.md</system-reminder>",
+                    Some("project_instructions"),
+                ),
+                Some("instructions"),
+            ),
+            (
+                user(
+                    "<user_info>\nOS: invented\n</user_info>\n<rules>\n<user_rule>x</user_rule>\n</rules>",
+                    None,
+                ),
+                Some("injected-context"),
+            ),
+            (
+                user(
+                    "<user_info>\nOS: invented\n</user_info>",
+                    Some("compaction_meta"),
+                ),
+                Some("injected-context"),
+            ),
+        ];
+        for (line, expected) in &cases {
+            let reason =
+                GrokSessionWatcher::no_event_reason(&serde_json::from_str(line).expect("JSON"))
+                    .map(IgnoredRecordReason::as_str);
+            assert_eq!(reason, *expected, "{line}");
+            let events = watcher.parse_entry(0, line).expect("parses");
+            assert!(events.is_empty(), "{line}: {events:?}");
+        }
+
+        for (line, expected) in [
+            (
+                user(
+                    "invented summary of the earlier turns",
+                    Some("compaction_meta"),
+                ),
+                "invented summary of the earlier turns",
+            ),
+            (
+                user("<user_query>\ninvented prompt\n</user_query>", None),
+                "<user_query>\ninvented prompt\n</user_query>",
+            ),
+            // The environment block and the prompt in one record: the
+            // prompt must not be lost with the context in front of it.
+            (
+                user(
+                    "<user_info>\nOS: invented\n</user_info>\n<user_query>\ninvented prompt\n</user_query>",
+                    None,
+                ),
+                "<user_info>\nOS: invented\n</user_info>\n<user_query>\ninvented prompt\n</user_query>",
+            ),
+        ] {
+            assert_eq!(
+                GrokSessionWatcher::no_event_reason(&serde_json::from_str(&line).expect("JSON")),
+                None,
+                "{line}"
+            );
+            let events = watcher.parse_entry(0, &line).expect("parses");
+            assert!(
+                matches!(&events[..], [event] if matches!(&event.entry_type,
+                    SessionEntryType::UserMessage { content } if content == expected)),
+                "{line}: {events:?}"
+            );
+        }
+
+        let future = user("invented", Some("a_future_reason"));
+        assert_eq!(
+            GrokSessionWatcher::no_event_reason(&serde_json::from_str(&future).expect("JSON")),
+            None
+        );
+        let events = watcher.parse_entry(0, &future).expect("parses");
+        assert!(
+            matches!(&events[..], [event] if matches!(event.entry_type, SessionEntryType::Unknown { .. })),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]

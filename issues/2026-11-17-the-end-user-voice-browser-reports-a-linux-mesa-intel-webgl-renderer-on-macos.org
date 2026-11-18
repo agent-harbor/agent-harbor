@@ -1,0 +1,55 @@
+#+TITLE: The end-user voice browser reports a Linux Mesa Intel WebGL renderer on macOS, so the page sees a different and implausible GPU from the one the same Chrome reports without automation
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: VMP-M7 O1 preparation on m1-mini (macOS, arm64, Google Chrome 157.0.8103.79); code read at agent-harbor =origin/agents= @ ffef43080d, unchanged at b357ec2cae
+  :area: electron-app/src/main/real-chromium.ts (=STEALTH_INIT_SCRIPT=), electron-app/src/main/browser-automation/voice/voice-browser.ts (=launchVoiceBrowser=, end-user posture)
+  :END:
+
+* Observed
+
+  Found by reading the code, not measured on a page.
+
+  - =STEALTH_INIT_SCRIPT= replaces =UNMASKED_VENDOR_WEBGL= and
+    =UNMASKED_RENDERER_WEBGL= with fixed values on every platform:
+    "Google Inc. (Intel)" and
+    "ANGLE (Intel, Mesa Intel(R) UHD Graphics (CML GT2), OpenGL 4.6 (Core Profile))".
+    That is a Linux Mesa driver string.
+  - The end-user posture adds this script to every voice run
+    (=addEndUserInitScripts=), including runs of the installed Google Chrome
+    on macOS. That Chrome's user agent says Macintosh, and on Apple silicon it
+    renders through ANGLE's Metal backend on an Apple GPU, not Mesa or OpenGL.
+  - The script also fixes =navigator.languages= to =["en-US","en"]=,
+    whatever the browser's own language settings are.
+  - In VMP-M7 O1 (2026-11-17) the operator signed in to Gemini in the same
+    installed Chrome with the voice path's switches, but launched directly,
+    with no Playwright and so no init script; the probe that followed ran
+    through =launchVoiceBrowser=, with it. Google therefore saw one GPU at
+    sign-in and a different one, implausible for the platform, on the
+    probe, and would on every voice run on that session.
+
+* Expected
+
+  specs/Voice-Backend-System.md, the end-user posture: the stealth init script
+  gives "a plausible WebGL renderer". The operator's browser policy (decided
+  2026-11-16 by Zahary Karadjov) says the voice browser is indistinguishable
+  from a regular end-user browser.
+
+  On a host whose Chrome has a real GPU, as the installed Chrome on macOS
+  does, the plausible renderer is the real one. The override exists for
+  SwiftShader and llvmpipe, the software renderers of headless or GPU-less
+  hosts (the =real-chromium.ts= comment). Proposed, for a human to decide:
+  - apply the override only when the real renderer is a software one;
+  - otherwise leave WebGL alone;
+  - and leave =navigator.languages= alone unless it really holds a
+    duplicate.
+
+* Evidence
+
+  - =git show origin/agents:electron-app/src/main/real-chromium.ts=:
+    =STEALTH_INIT_SCRIPT= (the spoofVendor and spoofRenderer constants) and
+    =addEndUserInitScripts=.
+  - =voice-browser.ts= =launchVoiceBrowser=: =addEndUserInitScripts(context, …)= on
+    the end-user branch.

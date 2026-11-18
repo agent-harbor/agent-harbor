@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-reprobuild-materializer"
+description = "Reprobuild project materializer: maps Reprobuild projects, repo-sets, repo fragments and lock records onto the project materializer protocol through Reprobuild commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-reprobuild-materializer"
+path = "src/bin/ah-reprobuild-materializer.rs"
+
+[dependencies]
+ah-git-materializer = { workspace = true }
+ah-process-output = { workspace = true }
+ah-project-materializer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# The Reprobuild workspace fixture the adapter's tests share with the server's
+# workspace feed test (`test_helpers::reprobuild`).
+ah-repo = { workspace = true }
+# Locates `ah-materializer-conformance`, the suite's runner built by
+# `ah-project-materializer` (another package's binary).
+ah-test-paths = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

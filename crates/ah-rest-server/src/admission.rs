@@ -172,6 +172,25 @@ impl AdmittedContract {
         })
     }
 
+    /// Whether this contract was narrowed from a parent contract: admitted
+    /// for a sub-session an SDK program or the task graph spawned
+    /// (`sub-session`) or for a durable operation's session (`operation`), or
+    /// recording the contract it was narrowed from. Such a launch is a
+    /// sub-session by construction, which works where its spawner placed it
+    /// (`specs/Workspace-Repositories.md` § "Server-side preparation under
+    /// the admitted contract").
+    ///
+    /// Only a positive record counts: a caller kind this server cannot read
+    /// is not taken for a sub-session, so an unreadable row never exempts a
+    /// session from the preparation its contract calls for.
+    pub fn is_narrowed_from_parent(&self) -> bool {
+        self.stored.parent_contract_id.is_some()
+            || matches!(
+                LaunchCallerKind::parse(&self.stored.caller_kind),
+                Some(LaunchCallerKind::SubSession | LaunchCallerKind::Operation)
+            )
+    }
+
     /// The wire record.
     pub fn record(&self) -> ExecutionContractRecord {
         ExecutionContractRecord {
@@ -418,6 +437,11 @@ fn workspace_ref(found: &CatalogWorkspace) -> WorkspaceRef {
                 revision,
             },
         ),
+        materializer: found
+            .enrollment
+            .source
+            .as_ref()
+            .and_then(|source| source.materializer.clone()),
     }
 }
 

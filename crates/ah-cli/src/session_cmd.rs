@@ -338,6 +338,15 @@ pub struct SessionListArgs {
     /// one page.
     #[arg(long = "upgrade-pending", conflicts_with = "status")]
     pub upgrade_pending: bool,
+    /// Only the sessions shown with this handle: a full handle
+    /// `<qualifier>:<name>`, or a name (`@<name>` or bare) in any scope
+    /// (`specs/Session-Handles.md`).
+    #[arg(long, value_name = "HANDLE")]
+    pub handle: Option<String>,
+    /// Only the sessions whose handle's name ends in `@<MANAGER>`: the
+    /// manager that launched them on a home fleet.
+    #[arg(long, value_name = "MANAGER")]
+    pub manager: Option<String>,
 }
 
 #[derive(Args, Clone)]
@@ -411,6 +420,22 @@ pub struct SessionResumeArgs {
     /// With --agent or --native, the first turn the resumed agent takes.
     #[arg(long)]
     pub message: Option<String>,
+    /// Raise the tripped spend ceiling of a session paused by budget and
+    /// resume it (and every session paused on the same ceiling): `+$50`,
+    /// `+$12.50` or `+50usd` add to a USD ceiling, `$150` or `150usd` set it
+    /// (above what was spent), `+2M-tokens`, `+500k-tokens` or `+20000t` add
+    /// to a token ceiling. Needs `spend.approve` authority within your
+    /// `[org.spend]` monthly envelope (`specs/Spend-Circuit-Breakers.md`).
+    #[arg(
+        long = "approve-budget",
+        value_name = "DELTA",
+        allow_hyphen_values = true,
+        conflicts_with = "resume_from"
+    )]
+    pub approve_budget: Option<String>,
+    /// The approval's note, kept in the `spend_budget_overrides` audit row.
+    #[arg(long, value_name = "NOTE", requires = "approve_budget")]
+    pub reason: Option<String>,
     /// Resume the session's archived recording (imported or recorded) in this
     /// agent, on this machine or the executor --executor names: download its
     /// AHR from the server, install a native session in the agent's own store,
@@ -1178,6 +1203,7 @@ pub async fn handle_session_command(
             let filters = session_list_filters(&args);
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let mut response = target.rest_client().list_sessions(Some(&filters)).await?;
+            ensure_identity_filters_applied(&response, &filters)?;
             keep_listed_sessions(&mut response, &args);
             if json {
                 print_json(&response)
@@ -1211,19 +1237,25 @@ pub async fn handle_session_command(
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target.rest_client().get_session_view(&args.session_id).await?;
+            // The session's own id: the argument may be a handle the server
+            // resolved (`specs/Session-Handles.md` SH-AREQ7), which no
+            // child's `parentSessionIds` names.
+            let session_id = response.session.id.clone();
             // Milestone M2's second deliverable: a reader who did not know to
             // ask still learns the session fanned out. Never fatal — a session
             // that resolves must still render when the child listing does not,
             // and the count then reads `unknown` rather than `0`.
-            let children = match fetch_all_sessions(&target).await {
-                Ok(sessions) => {
-                    resolve_session_children(&sessions, &args.session_id, false, None).ok()
+            let children = match fetch_direct_child_ids(&target, &session_id).await {
+                Ok(Some(ids)) => Some(ids),
+                Ok(None) => {
+                    tracing::warn!(
+                        "the server did not filter its session list by parent, so {session_id}'s \
+                         children were not counted"
+                    );
+                    None
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        "could not list sessions to count {}'s children: {error:#}",
-                        args.session_id
-                    );
+                    tracing::warn!("could not list {session_id}'s children: {error:#}");
                     None
                 }
             };
@@ -1255,14 +1287,9 @@ pub async fn handle_session_command(
                         }
                     }
                     match &children {
-                        Some(rows) => {
-                            object.insert("childCount".to_string(), serde_json::json!(rows.len()));
-                            object.insert(
-                                "childSessionIds".to_string(),
-                                serde_json::json!(
-                                    rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>()
-                                ),
-                            );
+                        Some(ids) => {
+                            object.insert("childCount".to_string(), serde_json::json!(ids.len()));
+                            object.insert("childSessionIds".to_string(), serde_json::json!(ids));
                         }
                         // Absent rather than zero: see
                         // `format_session_child_count`.
@@ -1487,6 +1514,27 @@ pub async fn handle_session_command(
                 .clone()
                 .context("ah session resume needs the SESSION_ID of a session on the server")?;
             let target = args.rest.client_or_observe_local_daemon(config).await?;
+            // Boxed, like the other large arms, so the approval's future does
+            // not add to the size of this dispatcher's.
+            if let Some(delta) = args.approve_budget.as_deref() {
+                return Box::pin(approve_budget_and_resume(
+                    &target,
+                    &args.rest,
+                    &session_id,
+                    delta,
+                    args.reason.clone(),
+                    args.message.as_deref(),
+                    json,
+                ))
+                .await;
+            }
+            // A budget pause is released by an approval alone; say how
+            // before the server refuses the plain resume.
+            if let Ok(session) = Box::pin(target.rest_client().get_session(&session_id)).await {
+                if session.status == ah_rest_api_contract::SessionStatus::PausedByBudget {
+                    bail!("{}", paused_by_budget_resume_refusal(&session_id));
+                }
+            }
             let response =
                 target.post_empty(&format!("/api/v1/sessions/{session_id}/resume")).await?;
             // If a message was supplied, deliver it into the (now resumed)
@@ -2130,10 +2178,14 @@ fn report_store_ids() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Resolve one REST-backed slot: probe the argument as given, and only on a
-/// 404 list candidates — the target's sessions, plus the local report store
-/// when the target is this machine's daemon (a remote server's sessions are
-/// not described by this machine's reports).
+/// Resolve one REST-backed slot through the target's resolver
+/// (`GET /api/v1/sessions/resolve`, `specs/Session-Handles.md` SH-AREQ7),
+/// which reads ids, handles and id prefixes in the server's own store. Only
+/// when it names nothing, and only when the target is this machine's daemon,
+/// are client-side candidates listed: the daemon's sessions (its connected
+/// servers' among them) and the local report store, which the resolver does
+/// not search. A remote server's resolver has already searched everything
+/// that server holds, and its sessions are not described by local reports.
 async fn resolve_rest_slot(
     id: &str,
     rest: &RestTargetArgs,
@@ -2141,17 +2193,18 @@ async fn resolve_rest_slot(
     spawn: bool,
 ) -> Result<String> {
     use crate::session_id_resolve::{
-        expand_unless_resolvable, list_rest_target, probe_rest_target,
+        CandidateListing, expand_through_server, list_rest_target, resolve_rest_target,
     };
     let Some(target) = slot_rest_target(rest, config, spawn).await else {
         return Ok(id.to_string());
     };
     let local = !rest.has_configured_base_url(config);
-    let resolved = expand_unless_resolvable(id, probe_rest_target(&target, id), async {
-        let mut candidates = list_rest_target(&target).await;
-        if local {
-            candidates.ids.extend(report_store_ids());
+    let resolved = expand_through_server(id, resolve_rest_target(&target, id), async {
+        if !local {
+            return CandidateListing::answered(Vec::new());
         }
+        let mut candidates = list_rest_target(&target).await;
+        candidates.ids.extend(report_store_ids());
         candidates
     })
     .await?;
@@ -2161,10 +2214,10 @@ async fn resolve_rest_slot(
 /// Expand every session-id prefix in `cmd` to the full id, in place
 /// (`specs/CLI/session.md` § "Session id prefixes").
 ///
-/// An argument that names a session as given is never rewritten, and one that
-/// cannot be checked (no target, network failure, timeout) is kept, so the
-/// command behaves exactly as it did before prefixes existed. A full id is left
-/// alone without any lookup.
+/// A REST-backed argument is read by the target's resolver; one it cannot
+/// check (no target, network failure, an error answer) is kept, so the
+/// command meets the server on its own path. A full id is left alone without
+/// any lookup.
 async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config) -> Result<()> {
     use crate::session_id_resolve::{
         OriginalLookup, is_full_session_id, list_rest_target, match_session_id, probe_report_store,
@@ -5096,6 +5149,94 @@ async fn post_session_control(
     print_session_control(json, operation, &args.session_id, response)
 }
 
+/// Why `ah session resume <id>` without `--approve-budget` does not resume a
+/// session paused by budget, and what does.
+fn paused_by_budget_resume_refusal(session_id: &str) -> String {
+    format!(
+        "session {session_id} is paused by budget: a hard spend ceiling tripped, and a plain \
+         resume would start a turn the spend gate refuses again. Raise the ceiling and resume it \
+         with `ah session resume {session_id} --approve-budget <delta>`, for example +$50, \
+         +$12.50, $150 (a new ceiling) or +2M-tokens; it needs spend.approve authority within \
+         your [org.spend] monthly envelope"
+    )
+}
+
+/// `ah session resume <id> --approve-budget <delta> [--reason <note>]`
+/// (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session resume <id>
+/// --approve-budget <delta>`"): parse the delta, ask the server to raise the
+/// tripped ceiling (`POST /api/v1/sessions/{id}/approve-budget`) and report
+/// what it resumed. When the target is this machine's daemon the local
+/// approver credential is presented, as `ah proposals approve` does, so an
+/// unauthenticated local owner can approve and a sandboxed agent cannot.
+async fn approve_budget_and_resume(
+    target: &RestTarget,
+    rest: &RestTargetArgs,
+    session_id: &str,
+    delta: &str,
+    reason: Option<String>,
+    message: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let request = ah_rest_api_contract::ApproveBudgetRequest::from_delta(delta, reason)?;
+    let token = crate::proposals_cmd::approver_token_for(target, rest)?;
+    let approved = target
+        .rest_client()
+        .approve_session_budget(session_id, &request, token.as_deref())
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "approving the budget of {session_id} failed: {}",
+                crate::rest_cli::describe_rest_client_error(&error)
+            )
+        })?;
+    if let Some(message) = message {
+        target
+            .rest_client()
+            .prompt_session(
+                session_id,
+                &SessionPromptRequest {
+                    prompt: message.to_string(),
+                    from: None,
+                    operation_id: None,
+                },
+            )
+            .await?;
+    }
+    if json {
+        return print_json(&approved);
+    }
+    write_stdout_line(budget_approval_text(&approved))
+}
+
+/// The text form of an approval: what was raised, to what, by whom, and
+/// each resumed session.
+fn budget_approval_text(approved: &ah_rest_api_contract::ApproveBudgetResponse) -> String {
+    let amount = |value: u64| match approved.unit.as_str() {
+        "usd" => format!("${:.2}", value as f64 / 1_000_000.0),
+        unit => format!("{value} {unit}"),
+    };
+    let mut text = format!(
+        "approved +{} on the {} {} ceiling, now {} ({} spent), by {} (override {})",
+        amount(approved.delta),
+        approved.scope,
+        approved.window,
+        amount(approved.new_limit),
+        amount(approved.spent),
+        approved.approved_by,
+        approved.override_id,
+    );
+    for session in &approved.resumed {
+        text.push_str(&format!(
+            "\nresumed {} ({})",
+            session.session_id, session.status
+        ));
+        if let Some(detail) = &session.detail {
+            text.push_str(&format!(": {detail}"));
+        }
+    }
+    text
+}
+
 /// Print a session control command's outcome: the server's answer under
 /// `--json`, `<operation> <id>` otherwise. One function for the local and the
 /// daemon-brokered path, so both print the same.
@@ -5356,20 +5497,60 @@ pub(crate) async fn list_all_session_ids(target: &RestTarget) -> Result<Vec<Stri
         .collect())
 }
 
+/// How many sessions one page of [`fetch_direct_child_ids`] asks for: well
+/// under the server's page limit, and more than a run's children.
+const CHILD_PAGE_SIZE: u32 = 500;
+
+/// The ids of `session_id`'s direct children, in id order, from the server's
+/// parent filter (`GET /api/v1/sessions?parentSessionId=`,
+/// `specs/REST-Service/API.md` § List Sessions): pages of
+/// [`CHILD_PAGE_SIZE`] until the total is read, never the whole table.
+///
+/// `Ok(None)` when the server listed a session that is not a child: a server
+/// older than the filter ignores it and answers the unfiltered list, whose
+/// count would be wrong.
+async fn fetch_direct_child_ids(
+    target: &RestTarget,
+    session_id: &str,
+) -> Result<Option<Vec<String>>> {
+    let mut ids = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let filters = FilterQuery {
+            parent_session_id: Some(session_id.to_string()),
+            page: Some(page),
+            per_page: Some(CHILD_PAGE_SIZE),
+            ..FilterQuery::default()
+        };
+        let response = target.rest_client().list_sessions(Some(&filters)).await?;
+        if response
+            .items
+            .iter()
+            .any(|session| !session.parent_session_ids.iter().any(|id| id == session_id))
+        {
+            return Ok(None);
+        }
+        let listed = response.items.len();
+        ids.extend(response.items.into_iter().map(|session| session.id));
+        let total = response.total.map_or(ids.len(), |total| total as usize);
+        if listed == 0 || ids.len() >= total {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(Some(ids))
+}
+
 /// Every session the target can see, in one unbounded request.
 ///
 /// `perPage: 0` is the REST surface's own spelling of "the full list"
 /// (`FilterQuery::per_page`), and it is what `ah session list --all` sends.
 async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
     let filters = FilterQuery {
-        status: None,
-        agent: None,
-        project_id: None,
-        org_id: None,
-        task_id: None,
-        page: None,
         per_page: Some(0),
-        offset: None,
+        ..FilterQuery::default()
     };
     Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
 }
@@ -5655,8 +5836,47 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         task_id: args.task_id.clone(),
         page,
         per_page,
-        offset: None,
+        handle: args.handle.clone(),
+        manager: args.manager.clone(),
+        ..FilterQuery::default()
     }
+}
+
+/// Refuse a list that the server answered without applying `--handle` or
+/// `--manager`: a server older than those filters ignores them and sends
+/// the unfiltered page, which must not be printed as the filtered one.
+/// Every item carries the handle the server shows it with, so a row that
+/// does not match proves the filter was ignored.
+fn ensure_identity_filters_applied(
+    response: &ah_rest_api_contract::SessionListResponse,
+    filters: &FilterQuery,
+) -> Result<()> {
+    if filters.handle.is_none() && filters.manager.is_none() {
+        return Ok(());
+    }
+    let only_identity = FilterQuery {
+        handle: filters.handle.clone(),
+        manager: filters.manager.clone(),
+        ..FilterQuery::default()
+    };
+    if let Some(stray) = response.items.iter().find(|session| {
+        !ah_rest_server::session_list_filters::passes_identity_filters(session, &only_identity)
+    }) {
+        let flags: Vec<&str> = [
+            filters.handle.as_ref().map(|_| "--handle"),
+            filters.manager.as_ref().map(|_| "--manager"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        anyhow::bail!(
+            "the server did not apply {}: it listed session {} that does not match \
+             (a server older than these filters ignores them)",
+            flags.join(" and "),
+            stray.id
+        );
+    }
+    Ok(())
 }
 
 /// Keep the rows selected by the filters `ah session list` applies itself:
@@ -5702,6 +5922,8 @@ fn empty_session_list_note(
         ("--project-id", &args.project_id),
         ("--tenant-id", &args.org_id),
         ("--task", &args.task_id),
+        ("--handle", &args.handle),
+        ("--manager", &args.manager),
     ]
     .into_iter()
     .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
@@ -6842,6 +7064,8 @@ pub(crate) mod tests {
             all: false,
             runner_behind: false,
             upgrade_pending: false,
+            handle: None,
+            manager: None,
         }
     }
 
@@ -7617,7 +7841,9 @@ pub(crate) mod tests {
              --runner-behind."
         );
 
-        let parsed = <crate::Cli as clap::Parser>::try_parse_from([
+        // Parsed on `ah`'s own stack: building the whole command tree in a
+        // debug build does not fit the test thread's.
+        let parsed = crate::try_parse_on_ah_main_stack([
             "ah",
             "session",
             "list",
@@ -8477,5 +8703,479 @@ pub(crate) mod tests {
         let unknown = format_session_child_count("run", None);
         assert!(unknown.contains("unknown"), "{unknown}");
         assert!(!unknown.contains('0'), "{unknown}");
+    }
+}
+
+/// `ah session resume <id> --approve-budget <delta>` against a real REST
+/// server (Spend Circuit-Breakers M5, Verification
+/// `test_ah_session_resume_approve_budget_enforces_org_envelope_and_resumes`).
+///
+/// No mocks. The server is the production `ah-rest-server` over its SQLite
+/// database (read-only dependencies: no executor, so no agent process runs
+/// and nothing has to be woken); the CLI runs its own command handler
+/// against it with per-user API keys; the spend ledger is the server's own
+/// database; the turn that "succeeds next" is the production turn gate
+/// (`ah_spend_gate::SpendGate::admit`) over that ledger, as the proxy holds
+/// it for the session. The trip reaches the server as the event the
+/// session's recorder writes from the proxy's breaker signal, through the
+/// session store, which is the seam the server tests use.
+#[cfg(test)]
+mod approve_budget_tests {
+    use super::*;
+    use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
+    use ah_domain_types::{AgentChoice, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+        RuntimeType, SessionBudgetCircuitBreakerTrippedEvent, SessionEvent, SessionStatus,
+    };
+    use clap::FromArgMatches;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const OWNER_KEY: &str = "owner-key-m5b";
+    const LEAD_KEY: &str = "lead-key-m5b";
+    const MARIA_KEY: &str = "maria-key-m5b";
+    const LEAD_ACCOUNT: &str = "44444444-4444-4444-8444-444444444444";
+    const MARIA_ACCOUNT: &str = "55555555-5555-4555-8555-555555555555";
+    /// The campaign's `per_campaign_usd` cap: $10.00.
+    const CAP: u64 = 10_000_000;
+    /// What the campaign spent when it tripped: $10.04.
+    const SPENT: u64 = 10_040_000;
+
+    /// A team lead with a $30 envelope and a product owner with $500, both
+    /// holding `spend.approve`, the lead first in the chain.
+    fn org() -> serde_json::Value {
+        serde_json::json!({ "org": {
+            "roles": [
+                { "id": "team-lead", "grants": ["spend.approve", "task.create"] },
+                { "id": "product-owner", "grants": ["spend.approve", "task.create"] }
+            ],
+            "people": [
+                { "id": "lee", "roles": ["team-lead"], "ah-user-ids": [LEAD_ACCOUNT] },
+                { "id": "maria", "roles": ["product-owner"], "ah-user-ids": [MARIA_ACCOUNT] }
+            ],
+            "escalation": { "spend.approve": ["team-lead", "product-owner"] },
+            "spend": {
+                "team-lead": { "monthly-usd": 30 },
+                "product-owner": { "monthly-usd": 500 }
+            }
+        } })
+    }
+
+    fn task_request(workspace: &std::path::Path) -> CreateTaskRequest {
+        CreateTaskRequest {
+            execution_profile: None,
+            budget: None,
+            org_id: None,
+            project_id: None,
+            prompt: "a campaign that trips its spend ceiling".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+            requires: Vec::new(),
+            origin: None,
+            sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
+        }
+    }
+
+    /// `ah session resume <argv…>` against `base_url`, through the command
+    /// handler `ah` dispatches to.
+    async fn ah_session_resume(base_url: &str, argv: &[&str]) -> Result<()> {
+        let mut full = vec!["resume"];
+        full.extend_from_slice(argv);
+        let matches = SessionResumeArgs::augment_args(clap::Command::new("resume"))
+            .try_get_matches_from(full)?;
+        let mut args = SessionResumeArgs::from_arg_matches(&matches)?;
+        args.rest.api_base_url = Some(base_url.to_string());
+        let config: Config = serde_json::from_value(serde_json::json!({}))?;
+        handle_session_command(SessionCommands::Resume(args), &config, false, None, None).await
+    }
+
+    async fn status(
+        store: &Arc<dyn ah_rest_server::models::SessionStore>,
+        session_id: &str,
+    ) -> SessionStatus {
+        store
+            .get_session(session_id)
+            .await
+            .expect("the session reads")
+            .expect("the session exists")
+            .session
+            .status
+    }
+
+    async fn wait_for(
+        store: &Arc<dyn ah_rest_server::models::SessionStore>,
+        session_id: &str,
+        wanted: SessionStatus,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let now = status(store, session_id).await;
+            if now == wanted {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session {session_id} is {now}, not {wanted}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The audit rows: `(person, user, delta microdollars, scope kind,
+    /// scope id, window, window id, reason)`.
+    async fn audit_rows(
+        db: &ah_local_db::Database,
+    ) -> Vec<(
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    )> {
+        sqlx::query_as(
+            "SELECT approved_by_person_id, approved_by_user_id, delta_microdollars, scope_kind, \
+             scope_id, window_kind, window_id, reason FROM spend_budget_overrides",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("the audit rows read")
+    }
+
+    /// Run on `ah`'s own main-thread stack and a runtime whose workers have
+    /// the entrypoint's stack, as `ah` itself runs: the in-process server's
+    /// request handling and the CLI handler together overflow the default
+    /// test-thread stack in a debug build (`ah_core::async_entrypoint`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ah_session_resume_approve_budget_enforces_org_envelope_and_resumes()
+    -> anyhow::Result<()> {
+        crate::on_ah_main_stack(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(approve_budget_enforces_org_envelope_and_resumes()))
+        })
+    }
+
+    async fn approve_budget_enforces_org_envelope_and_resumes() -> anyhow::Result<()> {
+        use ah_llm_cost::{SpendEnforcerPolicy, SpendLimit, TurnAdmission, TurnRequest};
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("rest.sqlite");
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            database_path: db_path.to_string_lossy().to_string(),
+            recordings_dir: Some(temp.path().join("recordings")),
+            api_key: Some(OWNER_KEY.to_string()),
+            api_keys: Some(HashMap::from([
+                (LEAD_KEY.to_string(), LEAD_ACCOUNT.to_string()),
+                (MARIA_KEY.to_string(), MARIA_ACCOUNT.to_string()),
+            ])),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await?;
+        let (state, _abort_handles) = deps.into_state_with_abort_handles();
+        let store = Arc::clone(&state.session_store);
+        let server = ah_rest_server::Server::with_state(config, state).await?;
+        let bound = server.bind().await?;
+        let base_url = format!("http://{}", bound.local_addr());
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        let db =
+            ah_local_db::Database::open_sqlite_path(&db_path, &ah_local_db::PoolConfig::default())
+                .await?;
+        let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        ah_local_db::ConfigFragmentsStore::for_database(&db)
+            .upsert_fragment(
+                &org_id,
+                &ah_local_db::NewConfigFragment {
+                    scope: ah_local_db::FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "m5b-org".to_string(),
+                    document: org(),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await?;
+
+        // A campaign whose session runs.
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let owner = ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_api_key(OWNER_KEY),
+        )?;
+        let created: CreateTaskResponse = owner.create_task(&task_request(&workspace)).await?;
+        let task_id = created.task_id.clone();
+        let session_id = created
+            .session_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))?;
+        // The read-only server runs no executor: the session is moved to
+        // `running` as an executor's launch writes it.
+        let mut running = store
+            .get_session(&session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session {session_id} exists"))?;
+        running.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &running).await?;
+        wait_for(&store, &session_id, SessionStatus::Running).await;
+
+        // The campaign spends $10.04 against its $10.00 cap, as the proxy
+        // settles the turn, and the turn gate the proxy holds for the
+        // session refuses its next turn.
+        let scopes = ah_local_db::SpendTurnScopes {
+            org_id: org_id.clone(),
+            team_id: None,
+            campaign_id: Some(task_id.clone()),
+            session_id: session_id.clone(),
+            role: "implementation".to_string(),
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        ah_local_db::SpendLedgerStore::new(db.pool())
+            .record_turn(&ah_local_db::SpendTurn {
+                scopes: scopes.clone(),
+                request_id: "turn-1".to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+                credential_account: None,
+                usage: ah_domain_types::spend::SpendTurnUsage {
+                    uncached_input: 1_000,
+                    output: 1_000,
+                    ..Default::default()
+                },
+                cost_microdollars: Some(SPENT),
+                recorded_at_ms: now_ms,
+            })
+            .await?;
+        let gate = ah_spend_gate::SpendGate::new(
+            db.pool().clone(),
+            Arc::new(ah_llm_cost::PriceTable::builtin()?),
+            SpendEnforcerPolicy::default(),
+            vec![SpendLimit {
+                scope_kind: SpendScopeKind::Campaign,
+                scope_id: task_id.clone(),
+                window: SpendWindowKind::PerCampaign,
+                usd_microdollars: Some(CAP),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            scopes,
+        );
+        let next_turn = TurnRequest {
+            model: "claude-sonnet-4-5",
+            prompt_tokens: 1_000,
+            on: None,
+            subscription: None,
+        };
+        let admitted =
+            |admission: &TurnAdmission| matches!(admission, TurnAdmission::Admitted { .. });
+        let refused = gate.admit(&next_turn, chrono::Utc::now().timestamp_millis()).await?;
+        assert!(
+            !admitted(&refused),
+            "over the cap the next turn is refused: {refused:?}"
+        );
+
+        // The recorder writes the trip; the server pauses the session.
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::BudgetCircuitBreakerTripped(
+                    SessionBudgetCircuitBreakerTrippedEvent::new(
+                        "campaign",
+                        "per_campaign",
+                        "usd",
+                        CAP,
+                        SPENT,
+                        100,
+                        u64::try_from(now_ms)?,
+                    ),
+                ),
+            )
+            .await?;
+        wait_for(&store, &session_id, SessionStatus::PausedByBudget).await;
+
+        // Negative control: a plain resume refuses and names the flag, in the
+        // CLI and on the server.
+        let plain = ah_session_resume(&base_url, &[&session_id, "--api-key", MARIA_KEY]).await;
+        let message = format!(
+            "{:#}",
+            plain.expect_err("a plain resume of a budget pause refuses")
+        );
+        assert!(message.contains("--approve-budget"), "{message}");
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!("{base_url}/api/v1/sessions/{session_id}/resume"))
+            .header("Authorization", format!("ApiKey {OWNER_KEY}"))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = response.json().await?;
+        assert_eq!(body["error"], "session_paused_by_budget", "{body}");
+        assert!(
+            body["detail"].as_str().unwrap_or_default().contains("--approve-budget"),
+            "{body}"
+        );
+        assert_eq!(
+            status(&store, &session_id).await,
+            SessionStatus::PausedByBudget
+        );
+
+        // The $30-envelope team lead cannot approve +$50: 403, nothing
+        // written, still paused, still refused, the product owner named.
+        let lead = ah_session_resume(
+            &base_url,
+            &[
+                &session_id,
+                "--approve-budget",
+                "+$50",
+                "--api-key",
+                LEAD_KEY,
+            ],
+        )
+        .await;
+        let message = format!("{:#}", lead.expect_err("the $30 envelope refuses +$50"));
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("spend_envelope_exceeded"), "{message}");
+        assert!(
+            message.contains("product-owner"),
+            "the next role is named: {message}"
+        );
+        assert!(
+            audit_rows(&db).await.is_empty(),
+            "a refused approval writes no audit row"
+        );
+        assert_eq!(
+            status(&store, &session_id).await,
+            SessionStatus::PausedByBudget
+        );
+        let still = gate.admit(&next_turn, chrono::Utc::now().timestamp_millis()).await?;
+        assert!(!admitted(&still), "{still:?}");
+
+        // The $500-envelope product owner approves +$50 with a note.
+        ah_session_resume(
+            &base_url,
+            &[
+                &session_id,
+                "--approve-budget",
+                "+$50",
+                "--reason",
+                "one more review round",
+                "--api-key",
+                MARIA_KEY,
+            ],
+        )
+        .await?;
+        let rows = audit_rows(&db).await;
+        assert_eq!(
+            rows,
+            vec![(
+                Some("maria".to_string()),
+                Some(MARIA_ACCOUNT.to_string()),
+                Some(50_000_000),
+                "campaign".to_string(),
+                task_id.clone(),
+                "per_campaign".to_string(),
+                task_id.clone(),
+                Some("one more review round".to_string()),
+            )],
+        );
+        assert_eq!(
+            ah_local_db::SpendLedgerStore::new(db.pool())
+                .approved_usd_microdollars_since(
+                    &org_id,
+                    "maria",
+                    SpendWindowKind::Monthly.window_start_ms(now_ms),
+                )
+                .await?,
+            50_000_000,
+            "the approval is counted in maria's envelope"
+        );
+        wait_for(&store, &session_id, SessionStatus::Running).await;
+        let events = store.get_session_events(&session_id).await?;
+        let approved = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::BudgetOverrideApproved(approved) => Some(approved.clone()),
+                _ => None,
+            })
+            .expect("the approval is in the timeline");
+        assert_eq!(
+            (approved.delta, approved.new_limit),
+            (50_000_000, CAP + 50_000_000)
+        );
+        assert_eq!(approved.approved_by, b"maria".to_vec());
+        assert!(
+            events.iter().any(|event| matches!(event, SessionEvent::SessionResumed(_))),
+            "the session is resumed in its timeline"
+        );
+        // The ceiling the gate weighs is now $60: the next turn is admitted.
+        let next = gate.admit(&next_turn, chrono::Utc::now().timestamp_millis()).await?;
+        assert!(
+            admitted(&next),
+            "after the approval the next turn runs: {next:?}"
+        );
+
+        serving.abort();
+        let _ = serving.await;
+        Ok(())
     }
 }

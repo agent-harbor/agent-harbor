@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod account_picker;
 pub mod approvals;
 pub mod bindings;
+pub mod budget_approval;
 pub mod channels;
 pub mod compute_orders;
 pub mod connector_catalog;
@@ -59,6 +60,10 @@ pub use ah_domain_types::{
 };
 pub use approvals::*;
 pub use bindings::*;
+pub use budget_approval::{
+    ApproveBudgetRequest, ApproveBudgetResponse, BudgetDeltaError, BudgetResumedSession,
+    BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover,
+};
 pub use channels::*;
 pub use compute_orders::*;
 pub use connector_catalog::*;
@@ -255,7 +260,17 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSessionSummary,
             InboxItem,
             InboxBudgetApproval,
+            InboxBudgetSpend,
+            BudgetTokenBreakdown,
+            BudgetSpendShare,
             BudgetPauseState,
+            ApproveBudgetRequest,
+            ApproveBudgetResponse,
+            BudgetResumedSession,
+            BudgetTopUpMode,
+            BudgetTopUpUnit,
+            SpendApprovalErrorBody,
+            SpendNextApprover,
             InboxResponse,
             InboxDegradedServer,
             CreateProposalRequest,
@@ -533,6 +548,20 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CapabilityGrantList,
             CapabilityGrantQuery,
             RevokeCapabilityGrant,
+            // Prepared compute orders (FBAL-AREQ9): what `POST /api/v1/compute-orders`
+            // takes and both compute-order routes return; the order's own types
+            // are reached through `ApprovalDocument.order`.
+            AcquisitionKind,
+            Vendor,
+            ExecutorExpectation,
+            RecommendedLine,
+            AcquisitionRecommendation,
+            OrderLine,
+            EnrollmentMatch,
+            OrderVerification,
+            PreparedOrder,
+            CreateComputeOrder,
+            ComputeOrder,
             // First messages from agent mailboxes (EML-AREQ2)
             SendFirstEmailRequest,
             FirstEmailState,

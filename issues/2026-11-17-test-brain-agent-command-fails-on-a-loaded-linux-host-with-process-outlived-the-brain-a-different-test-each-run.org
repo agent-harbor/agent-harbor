@@ -1,0 +1,47 @@
+#+TITLE: test_brain_agent_command.py fails on a loaded Linux host with "process N outlived the brain", a different test each run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ 6616b03c7f (with the uncommitted Q-local latency change, which does not touch the brain or its tests) on home-pc (Linux), dev shell's Python 3.13 and pytest 9.0.2, 1-minute load 100-168
+  :area: PoC/voice-mode/latency/tests/test_brain_agent_command.py (=assert_nothing_left=)
+  :END:
+
+* Observed
+
+  Two runs of =python3 -B -m pytest -c tests/pytest.ini= in
+  =PoC/voice-mode/latency= on home-pc, under a 1-minute load of about 100
+  to 168 from other work on the host:
+
+  - the whole =tests/= directory: =test_two_brains_get_their_own_access_points_and_telemetry=
+    and =test_run_sh_stops_the_access_point_and_the_brain_when_it_is_stopped[2-130]=
+    failed;
+  - =tests/test_brain_agent_command.py= alone, minutes later:
+    =test_the_access_point_gives_its_adapter_the_brains_telemetry=,
+    =test_run_sh_stops_the_access_point_and_the_brain_when_it_is_stopped[15-143]=
+    and =test_the_access_point_ends_when_the_brain_is_killed= failed (3
+    failed, 8 passed).
+
+  Each failure is =Failed: process N outlived the brain=, from
+  =assert_nothing_left=, which gives every process of the route one shared
+  15 s deadline, then SIGKILLs the survivor and fails. None of the reported
+  PIDs was alive after the run. Which test fails changes from run to run,
+  so the cause is not established: a deadline too short for a heavily
+  loaded host, or a process that is gone but not yet reaped (=os.kill(pid,
+  0)= succeeds on a zombie) are both possible.
+
+* Expected
+
+  A test that checks its processes end passes on any host where they do
+  end, however slowly the host runs them; a failure means a process of the
+  route really outlived the brain. The test file's own contract
+  (=assert_nothing_left=: "Every process of the route is gone") is what a
+  failure should report.
+
+* Next steps
+
+  - Rerun on an idle Linux host to tell load from a real leak.
+  - If the check counts zombies, check the process state (=/proc/N/stat=)
+    rather than =os.kill(pid, 0)= alone; if the deadline is the cause, base
+    it on the process's exit rather than wall time.

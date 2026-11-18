@@ -50,6 +50,10 @@
   ah-binary-unwrapped,
   ah-command-trace-shim-binary,
   sandbox-tools-portable,
+  # `oq` at the revision Cargo.lock pins for `oq-core` (nix/packages.nix),
+  # shipped beside `ah` in the CLI payload. It links no Agent Harbor crate,
+  # so the dev and release apps ship the same build.
+  oq,
   # The app's build channel. The default is the dev app,
   # `packages.aarch64-darwin.agent-harbor-macos-app`; nix/packages.nix
   # passes the release-channel `ah-binary` (`ah-release`) and
@@ -263,12 +267,19 @@ let
         mkdir -p tools/lib cli
         cp ${../scripts/bundle-macos-dylib-closure.sh} tools/bundle-macos-dylib-closure.sh
         cp ${../scripts/lib/macos-binary-utils.sh} tools/lib/macos-binary-utils.sh
-        for bin in ah ah-command-relay llm-api-proxy ah-fs-snapshots-daemon; do
+        # `ah-mcp-connector` (built by `ah-binary-unwrapped`) is the built-in
+        # SaaS connector server, which the Connector Tool Gateway starts only
+        # from beside `ah` (decision S, specs/Department-SaaS-Connectors.md).
+        for bin in ah ah-command-relay ah-mcp-connector llm-api-proxy ah-fs-snapshots-daemon; do
           install -m 0755 "${cliBinaries}/bin/$bin" "cli/$bin"
         done
         # `ah agent start` looks for the command-trace shim beside the capture
         # proxy (crates/ah-cli; see `ah-binary` in nix/packages.nix).
         install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.dylib cli/
+        # `oq` beside `ah`: `ah` names it in AH_OQ_BIN for the processes it
+        # starts (crates/ah-cli/src/bundled_oq.rs), so the TypeScript plan
+        # readers find it although Contents/Resources/cli is not on PATH.
+        install -m 0755 ${oq}/bin/oq cli/oq
         bash tools/bundle-macos-dylib-closure.sh cli
         mkdir -p "$out"
         cp -R cli "$out/cli"

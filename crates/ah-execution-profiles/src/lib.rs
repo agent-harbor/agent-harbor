@@ -50,6 +50,7 @@ pub mod merge;
 pub mod narrow;
 pub mod normalize;
 pub mod planner;
+pub mod preparation;
 pub mod preview;
 pub mod revision;
 pub mod rules;

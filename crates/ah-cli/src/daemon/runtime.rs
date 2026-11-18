@@ -389,7 +389,7 @@ pub(crate) fn browser_session_minter_for(
     })
 }
 
-/// Best-effort removal of a stale on-disk socket file before rebinding it.
+/// Removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
 /// this is load-bearing. On Windows the listener is a named pipe, which the
@@ -399,13 +399,78 @@ pub(crate) fn browser_session_minter_for(
 /// `remove_file` would be an operation against the NPFS device namespace. Skip
 /// those explicitly; a plain path that happens to hold a stray regular file
 /// left by an older build is still cleaned up.
-fn remove_stale_socket_file(path: &std::path::Path) {
+///
+/// With `refuse_live`, a path that another process still serves is refused
+/// rather than unlinked, naming that process (`specs/Auto-Daemonization.md`
+/// § Sockets and ports). A daemon with a state root of its own
+/// ([`daemon_has_own_state_root`]) passes it: the instance lock keeps
+/// two daemons of one PID file apart, but a daemon of another `AH_HOME` that
+/// names the user's socket would otherwise unlink the live one and take every
+/// client that connects afterwards from the user's daemon (issue
+/// `2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub`).
+/// The user's own daemon does not: its default paths are its own, and it
+/// still reclaims them from a stray daemon an older build left there. Nor
+/// does a hot-upgrade successor, which rebinds the sockets its drained
+/// predecessor hands over.
+async fn remove_stale_socket_file(path: &std::path::Path, refuse_live: bool) -> Result<()> {
     if ah_ipc::is_named_pipe_path(path) {
-        return;
+        return Ok(());
+    }
+    if refuse_live {
+        if let SocketOccupant::Live { pid } = socket_occupant(path).await {
+            let by = pid.map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
+            bail!(
+                "{by} is serving the socket {}: refusing to unlink it and take it over. \
+                 Stop that process, or give this daemon sockets of its own (AH_SOCKET_DIR, \
+                 or the socket flags of `ah daemon serve`)",
+                path.display()
+            );
+        }
     }
     if path.exists() {
         let _ = fs::remove_file(path);
     }
+    Ok(())
+}
+
+/// Whether something serves the Unix-domain socket at a path now.
+#[derive(Debug, PartialEq, Eq)]
+enum SocketOccupant {
+    /// Nothing does: the path is missing, not a socket, or its listener is
+    /// gone (the connection is refused). Only then is it safe to unlink.
+    Stale,
+    /// A listener accepted a connection (its pid, when the kernel says), or
+    /// could not be told apart from one: a connection still pending after
+    /// [`SOCKET_PROBE_TIMEOUT`] (a full accept queue) or refused for another
+    /// reason (such as permissions).
+    Live { pid: Option<i32> },
+}
+
+/// How long [`socket_occupant`] waits for a connection: a listener with a
+/// full accept queue keeps a blocking connect waiting indefinitely on Linux.
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
+async fn socket_occupant(path: &std::path::Path) -> SocketOccupant {
+    match tokio::time::timeout(SOCKET_PROBE_TIMEOUT, tokio::net::UnixStream::connect(path)).await {
+        Ok(Ok(stream)) => SocketOccupant::Live {
+            pid: ah_ipc::PeerProcess::of_unix_stream(&stream).pid(),
+        },
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) || error.raw_os_error() == Some(libc::ENOTSOCK) =>
+        {
+            SocketOccupant::Stale
+        }
+        Ok(Err(_)) | Err(_) => SocketOccupant::Live { pid: None },
+    }
+}
+
+#[cfg(not(unix))]
+async fn socket_occupant(_path: &std::path::Path) -> SocketOccupant {
+    SocketOccupant::Stale
 }
 
 /// Resolve a local recorder session-socket path for the daemon's
@@ -475,7 +540,8 @@ pub(crate) fn resolve_daemon_remote_server(
     match explicit_remote_server {
         Some(value) => {
             if let Some(cfg) = cfg {
-                let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+                let ctx =
+                    crate::server_access::ServerAccessContext::from_config_result(cfg).read_only();
                 if let Ok(access) = crate::server_access::resolve_server_access(&value, &ctx) {
                     return (Some(access.url.clone()), Some(access));
                 }
@@ -486,10 +552,11 @@ pub(crate) fn resolve_daemon_remote_server(
             let Some(cfg) = cfg else {
                 return (None, None);
             };
-            let Ok(url) = crate::login::resolve_server(None, cfg) else {
+            let Ok(url) = crate::login::resolve_server_read_only(None, cfg) else {
                 return (None, None);
             };
-            let ctx = crate::server_access::ServerAccessContext::from_config_result(cfg);
+            let ctx =
+                crate::server_access::ServerAccessContext::from_config_result(cfg).read_only();
             match crate::server_access::resolve_server_access(&url, &ctx) {
                 Ok(access) if access.renewal.is_some() => (Some(access.url.clone()), Some(access)),
                 _ => (None, None),
@@ -854,6 +921,20 @@ fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolat
     !isolated && acp_sock == Some(default_acp_sock)
 }
 
+/// Whether this daemon was given a state root of its own: a non-empty
+/// `AH_HOME` or `AH_SOCKET_DIR`. Such a daemon's sockets default into that
+/// root, so a live socket at the path it is about to bind is someone else's,
+/// and it refuses to take it over ([`remove_stale_socket_file`]). A dev-mode
+/// worktree is not one here: on Unix its task-manager socket is still the
+/// per-user path (`specs/Local-State-Channels.md` § State roots names an
+/// `ah-dev/<checkout>` one, not implemented yet), so refusing would keep every
+/// dev-shell daemon from starting beside the user's.
+fn daemon_has_own_state_root() -> bool {
+    ["AH_HOME", "AH_SOCKET_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Whether this daemon's environment gives it state of its own, apart from the
 /// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree
 /// of a `dev` build (a `release` build never takes the worktree suffix).
@@ -938,6 +1019,29 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
+/// Install the session writer helper of this build's `ah` (`AH_BIN`, else
+/// this executable) for this process
+/// (`ah_agents::session_writer_helper::install_for_process`). A daemon whose
+/// executable cannot be located keeps the writers in-process and says so.
+fn install_session_writer_helper() {
+    let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
+        Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
+        None => std::env::current_exe(),
+    };
+    match program {
+        Ok(program) => {
+            ah_agents::session_writer_helper::install_for_process(
+                ah_agents::session_writer_helper::SessionWriterHelper::with_program(program),
+            );
+        }
+        Err(error) => warn!(
+            error = %error,
+            "could not locate this ah executable; the goose and opencode session writers run \
+             in the daemon process"
+        ),
+    }
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -949,6 +1053,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // SDS3: the goose and opencode session writers parse SQLite databases
+    // Agent Harbor did not create. The daemon will hold the history key, which
+    // must never share a process with such a parse (the SDS2 isolation rule),
+    // so every writer set built in this process runs that work in a helper
+    // process of this build's `ah` (`ah session-file writer-helper`).
+    install_session_writer_helper();
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);
@@ -1260,12 +1370,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but
     // doing it here keeps the PID file write and socket bind consistent.
-    remove_stale_socket_file(&control_sock_path);
+    let refuse_live = !is_upgrade_successor && daemon_has_own_state_root();
+    remove_stale_socket_file(&control_sock_path, refuse_live).await?;
     if let Some(acp) = acp_sock_path.as_ref() {
-        remove_stale_socket_file(acp);
+        remove_stale_socket_file(acp, refuse_live).await?;
     }
     if let Some(tm) = task_manager_sock_path.as_ref() {
-        remove_stale_socket_file(tm);
+        remove_stale_socket_file(tm, refuse_live).await?;
     }
 
     startup.step("reading the REST API keys");
@@ -1610,7 +1721,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let (manager_agent, inbox_claims, manager_account) = configured_manager();
+        let manager = configured_manager();
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1635,9 +1746,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
-            manager_agent: Some(manager_agent),
-            manager_account,
-            inbox_claims,
+            manager_agent: Some(manager.agent),
+            manager_account: manager.account,
+            manager_acp_command: manager.acp_command,
+            inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
@@ -3152,12 +3264,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // and streamed to, every enabled `[servers.<name>]` entry over the
         // pool's one connection per server, and served to it over the
         // reverse stream. Needs the REST state (for attach and diff) and
-        // this machine's device id (the sessions' origin).
-        let reverse_stream = holds_reverse_stream(
-            acp_sock_path.as_deref(),
-            &ah_acp_bridge::default_uds_path(),
-            daemon_is_isolated(),
-        );
+        // this machine's device id (the sessions' origin). A test that stands
+        // up several machines on one host marks each machine's daemon primary
+        // explicitly (a `test-support` build only; production ignores it).
+        let reverse_stream = ah_server::direct_upstream::test_daemon_is_primary()
+            || holds_reverse_stream(
+                acp_sock_path.as_deref(),
+                &ah_acp_bridge::default_uds_path(),
+                daemon_is_isolated(),
+            );
         if !reverse_stream {
             info!(
                 "this daemon is not the machine's primary daemon; it does not hold the reverse stream to connected servers"
@@ -4227,6 +4342,62 @@ mod tests {
     use super::*;
 
     fn assert_send<T: Send>(_: T) {}
+
+    /// A daemon must not unlink a socket another process still serves: the
+    /// newcomer would take every client that connects afterwards from the
+    /// daemon that is serving them (a daemon started under another `AH_HOME`
+    /// took a host's per-user task-manager socket this way). Fails if a live
+    /// socket is unlinked, or if a refusal leaves the serving listener
+    /// unreachable. A socket whose listener is gone is still cleaned up, and a
+    /// hot-upgrade successor (`refuse_live` false) still takes its
+    /// predecessor's path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_starting_daemon_refuses_to_unlink_a_socket_another_process_serves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("task-manager.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+
+        let refusal = remove_stale_socket_file(&path, true)
+            .await
+            .expect_err("a socket another process serves is refused");
+        let refusal = format!("{refusal:#}");
+        assert!(
+            refusal.contains(&path.display().to_string()),
+            "names the socket: {refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("pid {}", std::process::id())),
+            "names the process serving it: {refusal}"
+        );
+        assert!(path.exists(), "the live socket is left in place");
+        std::os::unix::net::UnixStream::connect(&path)
+            .expect("the serving listener is still reachable after the refusal");
+
+        // The user's own daemon and a hot-upgrade successor take the path.
+        remove_stale_socket_file(&path, false).await.expect("taken over");
+        assert!(!path.exists(), "unlinked when not refusing");
+        drop(listener);
+
+        // A path whose listener is gone is stale, whoever asks.
+        let stale = std::os::unix::net::UnixListener::bind(&path).expect("bind again");
+        drop(stale);
+        assert!(path.exists(), "dropping a listener leaves its path behind");
+        assert_eq!(socket_occupant(&path).await, SocketOccupant::Stale);
+        remove_stale_socket_file(&path, true)
+            .await
+            .expect("a stale socket is not refused");
+        assert!(!path.exists(), "the stale socket is unlinked");
+
+        // Nothing there, or a regular file where the socket goes.
+        remove_stale_socket_file(&path, true).await.expect("a missing path is fine");
+        std::fs::write(&path, b"").expect("write a file");
+        assert_eq!(socket_occupant(&path).await, SocketOccupant::Stale);
+        remove_stale_socket_file(&path, true)
+            .await
+            .expect("a non-socket is not refused");
+        assert!(!path.exists(), "the stray file is removed");
+    }
 
     #[test]
     fn only_the_primary_daemon_holds_the_machine_reverse_stream() {

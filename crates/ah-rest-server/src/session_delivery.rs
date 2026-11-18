@@ -2478,6 +2478,11 @@ async fn deliver_to_session_as_inner(
         })?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
+    // A budget pause is released by an approval alone: a message would
+    // resume the session into a turn its spend gate refuses again.
+    if current_status == SessionStatus::PausedByBudget {
+        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+    }
     if current_status != liveness_status {
         tracing::debug!(
             %session_id,
@@ -2625,6 +2630,11 @@ pub async fn resume_session_continuation(
     session_id: &str,
     liveness_status: SessionStatus,
 ) -> ServerResult<bool> {
+    // A budget pause is resumed by an approval, which raises the ceiling
+    // first; a plain resume would start a turn the spend gate refuses.
+    if liveness_status == SessionStatus::PausedByBudget {
+        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+    }
     if matches!(
         liveness_status.liveness(),
         ah_rest_api_contract::SessionLiveness::Live
@@ -2639,6 +2649,9 @@ pub async fn resume_session_continuation(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    if current.session.status == SessionStatus::PausedByBudget {
+        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+    }
     let org_id = current
         .session
         .org_id
@@ -2845,6 +2858,11 @@ pub async fn deliver_manager_decision(
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
+    // As for any delivery: only a budget approval resumes a budget pause,
+    // and the Manager never decides one.
+    if current_status == SessionStatus::PausedByBudget {
+        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+    }
     if current_status != liveness_status {
         tracing::debug!(
             %session_id,

@@ -31,6 +31,8 @@
 
 import { ApiClientError } from './errors.js';
 import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
   InboxResponse,
   ResolvePathRequest,
   ResolvePathResponse,
@@ -198,6 +200,8 @@ import type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  ComputeOrder,
+  CreateComputeOrder,
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
@@ -333,6 +337,7 @@ import type {
   AccountLimitHistory,
   AccountLimitHistoryQuery,
   AccountLimits,
+  PlanWorthList,
   AccountLimitsEvent,
   AccountLimitsList,
   AccountLimitsQuery,
@@ -1083,6 +1088,15 @@ export interface ApiClientOptions {
 // API Client
 // =============================================================================
 
+/** `?org_id=…&project_id=…` for a request scoped like the session list, or ''. */
+function scopeQuery(params?: { tenantId?: string; projectId?: string }): string {
+  const searchParams = new URLSearchParams();
+  if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+  if (params?.projectId) searchParams.set('project_id', params.projectId);
+  const query = searchParams.toString();
+  return query ? `?${query}` : '';
+}
+
 /**
  * REST API client for Agent Harbor.
  *
@@ -1529,6 +1543,58 @@ export class ApiClient {
   }
 
   /**
+   * Approves a budget top-up for a session paused by a spend circuit-breaker
+   * and resumes it, with every session paused on the same ceiling
+   * (`POST /api/v1/sessions/{id}/approve-budget`;
+   * specs/Spend-Circuit-Breakers.md § "Authority Check and Audit Trail").
+   *
+   * A refusal throws an `ApiClientError` whose body
+   * `readSpendApprovalRefusal` reads: `spend_approval_forbidden` or
+   * `spend_envelope_exceeded` (403, naming the next approver),
+   * `not_paused_by_budget` or `spend_pause_already_approved` (409), or
+   * `spend_top_up_invalid` (422).
+   *
+   * @param id - The paused session's id
+   * @param request - The top-up, in the tripped ceiling's unit
+   * @param params - The session list's scope (`org_id`, `project_id`)
+   */
+  async approveSessionBudget(
+    id: string,
+    request: ApproveBudgetRequest,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<ApproveBudgetResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/approve-budget${scopeQuery(params)}`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Approves a budget top-up for the one ceiling a task's (campaign's) paused
+   * sessions stand on, and resumes them
+   * (`POST /api/v1/tasks/{taskId}/approve-budget`). Refused like
+   * {@link approveSessionBudget}, and with `spend_approval_ambiguous` (409)
+   * when the task's sessions are paused on more than one ceiling.
+   *
+   * @param taskId - The campaign (task) id
+   * @param request - The top-up, in the tripped ceiling's unit
+   * @param params - The session list's scope (`org_id`, `project_id`)
+   */
+  async approveTaskBudget(
+    taskId: string,
+    request: ApproveBudgetRequest,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<ApproveBudgetResponse> {
+    return this.request(
+      `/tasks/${encodeURIComponent(taskId)}/approve-budget${scopeQuery(params)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+    );
+  }
+
+  /**
    * Gets session logs.
    *
    * @param id - Session ID
@@ -1830,6 +1896,11 @@ export class ApiClient {
     if (query.sessionId) params.set('sessionId', query.sessionId);
     if (query.repo) params.set('repo', query.repo);
     return this.request(`/account-picker?${params.toString()}`);
+  }
+
+  /** The plan-worth listing (`GET /api/v1/account-limits/plan-worth`, AL-AREQ12). */
+  async getPlanWorth(): Promise<PlanWorthList> {
+    return this.request('/account-limits/plan-worth');
   }
 
   /**
@@ -6252,6 +6323,43 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
     });
+  }
+
+  // ===========================================================================
+  // Prepared compute orders (specs/Fleet-Balance/Compute-Remedies.md § 7,
+  // FBAL-AREQ9)
+  // ===========================================================================
+
+  /**
+   * Prepares the order of an acquisition review's recommendation and raises it
+   * as an approval request (FBAL-AREQ9).
+   *
+   * Backed by `POST /api/v1/compute-orders`. The request needs `spend.approve`,
+   * and a lease, colocation or contract also needs `legal.approve`. A person
+   * holding every required category decides it, unless the session holds a
+   * grant for each: `pay` (within its caps and payees) for `spend.approve`, and
+   * `sign` for `legal.approve`; then it completes on those grants after their
+   * cancel window (`request.coveredBy`, `request.alsoCoveredBy`). With `pay`
+   * alone a lease still waits for a person. The delivery or hosting details
+   * come from the organization's acquisition document, never from the body;
+   * without that document the server answers `409`.
+   */
+  async createComputeOrder(body: CreateComputeOrder): Promise<ComputeOrder> {
+    return this.request('/compute-orders', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Reads a compute order: its approval request and whether the machines it
+   * bought have enrolled (`order.verification`).
+   *
+   * Backed by `GET /api/v1/compute-orders/{id}`, where `id` is the approval
+   * request's id; `404` when that request carries no order.
+   */
+  async getComputeOrder(id: string): Promise<ComputeOrder> {
+    return this.request(`/compute-orders/${encodeURIComponent(id)}`);
   }
 
   /**

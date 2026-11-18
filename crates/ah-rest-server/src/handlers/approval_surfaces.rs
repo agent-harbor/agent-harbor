@@ -196,6 +196,22 @@ fn class_name(class: FieldClass) -> &'static str {
 /// full control of the page, payment fields included. On a single-user daemon
 /// it also needs the person credential (APR-AREQ6): the person's UI credential,
 /// confirmed by the operating system for this request, asked for here.
+#[utoipa::path(
+    get,
+    path = "/api/v1/approval-requests/{id}/surface",
+    params(("id" = String, Path, description = "The approval request id"),
+        ("onAhHost" = Option<bool>, Query, description = "The viewer opens the request on the Agent Harbor host itself"),
+        ("hasLocalDisplay" = Option<bool>, Query, description = "The viewer's environment has a usable interactive display")),
+    responses(
+        (status = 200, description = "The handle a person opens to complete the step on the prepared page: a local window or the request-scoped remote view", body = ah_rest_api_contract::LoginSurfaceResponse),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential, or no person credential (APR-AREQ6)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, or one that carries no surface", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The request is no longer pending, so its surface is closed", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 // One parameter per axum extractor.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_approval_surface(
@@ -267,6 +283,19 @@ pub async fn get_approval_surface(
 /// is still pending is provisioned again. A person's, like the handle: it
 /// needs the person credential the handle earned (APR-AREQ6), and never asks
 /// for one.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/surface/heartbeat",
+    params(("id" = String, Path, description = "The approval request id")),
+    responses(
+        (status = 204, description = "Noted; a surface reaped or dead while the request is pending is provisioned again"),
+        (status = 400, description = "Malformed id", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "An agent's credential, or no person credential (APR-AREQ6)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, or one that carries no surface", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn post_approval_surface_heartbeat(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -335,6 +364,22 @@ pub async fn post_approval_surface_heartbeat(
 /// such fields (unless the vault fill ran). `fill_payment` fills the payment
 /// fields from the request's vault payment method when a payment grant covered
 /// the request, and returns which roles it filled, never a value.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/surface/actions",
+    params(("id" = String, Path, description = "The approval request id")),
+    request_body = ah_rest_api_contract::SurfaceAction,
+    responses(
+        (status = 200, description = "The action ran; `fields` lists the page's fields, `fill_payment` the roles it filled (never a value)", body = ah_rest_api_contract::SurfaceActionResult),
+        (status = 400, description = "Malformed id or action, a page the action cannot run on, or a payment request without a payment method or site", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 403, description = "Refused by the guard and audited: typing into a payment, identity or address field, a submit of such fields, the confirmation page, or a payment fill no grant covered", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, one of another agent's task, or one that carries no surface", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The surface is closed, or a payment fill is already claimed", body = ah_rest_api_contract::ProblemDetails),
+        (status = 503, description = "The surface's browser or the vault cannot be reached", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn post_surface_action(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,
@@ -615,6 +660,20 @@ async fn fill_payment(
 /// address itself (the caller's claim is not asked), approves the request as
 /// the verification and resumes the parked session. A page that is not there
 /// yet is a `409` and the request stays pending.
+#[utoipa::path(
+    post,
+    path = "/api/v1/approval-requests/{id}/surface/verify",
+    params(("id" = String, Path, description = "The approval request id")),
+    responses(
+        (status = 200, description = "The surface reached the confirmation page: the request is approved as the verification and the parked session resumes", body = ApprovalRequest),
+        (status = 400, description = "Malformed id, or a request a person's confirmation completes", body = ah_rest_api_contract::ProblemDetails),
+        (status = 401, description = "No valid credential (multi-tenant mode)", body = ah_rest_api_contract::ProblemDetails),
+        (status = 404, description = "No such approval request, one of another agent's task, or one that carries no surface", body = ah_rest_api_contract::ProblemDetails),
+        (status = 409, description = "The request is no longer pending, or the page is not at the confirmation page yet", body = ah_rest_api_contract::ProblemDetails),
+        (status = 503, description = "The surface's browser cannot be reached", body = ah_rest_api_contract::ProblemDetails)
+    ),
+    tag = "approval-requests"
+)]
 pub async fn verify_surface_completion(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,

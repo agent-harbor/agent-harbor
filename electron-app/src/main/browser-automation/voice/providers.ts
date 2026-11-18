@@ -7,10 +7,11 @@
  * Grok). The selectors live with each adapter's other selectors
  * (adapters/<service>/selectors.ts); this module turns them into
  * {@link VoiceModeControls}. Each says in `verification` whether it was
- * observed on a signed-in UI: Grok's were (2026-11-03); ChatGPT's and
+ * observed on a signed-in UI: Grok's were (2026-11-03); ChatGPT's were seen
+ * and driven on 2026-11-17 but stay unverified as a whole (no transcript);
  * Gemini's were not, because the operator's managed profile was not signed in
- * to them in the voice browser, so a run against either starts with the live
- * probe (provider-probe.ts).
+ * to it in the voice browser. A run against an unverified service starts with
+ * the live probe (provider-probe.ts).
  */
 
 import type { Selector } from '../adapters/selector.js';
@@ -40,14 +41,21 @@ const PROVIDERS: Record<Exclude<VoiceServiceId, 'local-test'>, VoiceModeControls
     url: 'https://chatgpt.com/',
     start: chatGptVoiceModeSelectors.start,
     stop: chatGptVoiceModeSelectors.stop,
-    composer: candidates(chatGptSelectors.input),
+    composer: [...chatGptVoiceModeSelectors.composer, ...candidates(chatGptSelectors.input)],
     userTranscript: anyOf(chatGptSelectors.userMessage),
     assistantTranscript: anyOf(chatGptSelectors.assistantMessage),
     verification: {
       status: 'unverified',
       source:
         'adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; ' +
-        'not observed: the managed profile was not signed in, 2026-11-03)',
+        'not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 ' +
+        '(m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). ' +
+        'On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop ' +
+        'controls were observed and drove 9 voice turns, and the side channel was verified: a ' +
+        'question typed into the voice-mode "Type" box during voice mode was answered aloud with ' +
+        'voice mode still on. Still unverified as a whole: the page shows no transcript during ' +
+        'voice mode, so neither side of the conversation can be read from it',
+      observedAt: '2026-11-17',
     },
   },
   gemini: {
@@ -62,7 +70,8 @@ const PROVIDERS: Record<Exclude<VoiceServiceId, 'local-test'>, VoiceModeControls
       status: 'unverified',
       source:
         'adapters/gemini/selectors.ts geminiVoiceModeSelectors (public help documentation; ' +
-        'not observed: the managed profile was not signed in, 2026-11-03)',
+        'not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 ' +
+        "(m1-mini) still signed out once Google's consent was answered)",
     },
   },
   grok: {
@@ -78,8 +87,10 @@ const PROVIDERS: Record<Exclude<VoiceServiceId, 'local-test'>, VoiceModeControls
       status: 'verified',
       source:
         'adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com ' +
-        '(VMP-M7 probe, voice turns and side-channel check)',
-      observedAt: '2026-11-03',
+        '(VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed ' +
+        'and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns ' +
+        'and the side-channel check, installed Chrome, end-user posture)',
+      observedAt: '2026-11-17',
     },
   },
 };

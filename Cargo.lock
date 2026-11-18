@@ -1482,6 +1482,7 @@ dependencies = [
  "ah-server",
  "ah-session-supervision",
  "ah-snapshot-service",
+ "ah-spend-gate",
  "ah-ssh-bridge",
  "ah-starting-point",
  "ah-static-inject",
@@ -1571,6 +1572,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rookie",
  "rowan 0.15.18",
+ "roxmltree",
  "rusqlite",
  "rustls 0.23.40",
  "rustls-native-certs 0.8.4",
@@ -2424,6 +2426,7 @@ dependencies = [
  "chrono",
  "config-core",
  "dirs 5.0.1",
+ "dunce",
  "fs2",
  "hex",
  "libc",
@@ -2643,9 +2646,11 @@ name = "ah-git-materializer"
 version = "0.6.17"
 dependencies = [
  "ah-config-types",
+ "ah-execution-profiles",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
+ "ah-rest-api-contract",
  "ah-test-paths",
  "ci-skip-tracker",
  "nix 0.30.1",
@@ -3836,6 +3841,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+]
+
+[[package]]
+name = "ah-reprobuild-materializer"
+version = "0.6.17"
+dependencies = [
+ "ah-git-materializer",
+ "ah-process-output",
+ "ah-project-materializer",
+ "ah-repo",
+ "ah-test-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

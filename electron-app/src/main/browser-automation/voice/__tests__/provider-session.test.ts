@@ -23,8 +23,13 @@
  * "No, thank you", "Enter voice mode", "Exit voice mode", the voice-mode text
  * box and `[data-message-role]` messages) and answers a typed message with a
  * text message and a short Web Audio tone, so each branch of the side-channel
- * check (voice kept or ended by typing, no composer, a text-only answer) is
- * chosen by the test, which the real provider never allows. The login check
+ * check (voice kept or ended by typing, no composer, a text-only answer, no
+ * transcript on the page as on chatgpt.com, a transcript without the typed
+ * message) is
+ * chosen by the test, which the real provider never allows. On request it
+ * carries chatgpt.com's voice-mode text box instead (observed 2026-11-17: a
+ * contenteditable `[role="textbox"][aria-label="Type"]`, with a hidden twin
+ * ahead of the shown one), and a hidden twin of the stop control. The login check
  * is a function returning a fixed status where the property tested is the
  * backend's refusal to start voice mode (or the probe's refusal to click) on
  * anything but `authenticated`; the adapters' own `verifyLogin` has its tests
@@ -42,12 +47,19 @@
  * the counter would see one.
  *
  * The managed session store is real SQLite cookie databases (the sqlite3
- * command) in profile trees under a temporary directory.
+ * command) in profile trees under a temporary directory. One stand-in: the
+ * test of how the store copy finds sqlite3 plants a failing shell script
+ * named `sqlite3` in its working directory, because the property it checks
+ * (the copy runs the sqlite3 that findExecutable resolved, not one the
+ * spawn's own PATH search picks) shows only when the two searches would
+ * start different programs.
  */
 
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'child_process';
+import { findExecutable } from '../executable-path.js';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -60,7 +72,7 @@ import {
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import type { BrowserContext } from 'playwright';
 import {
   ManagedProfileNotAuthenticated,
@@ -355,7 +367,10 @@ const SIDE_PAGE = `<!doctype html><html><body>
 <script>
   var q = new URLSearchParams(location.search);
   document.getElementById('no').onclick = function () { document.getElementById('overlay').remove(); };
+  // transcript=none: no message is shown (chatgpt.com's voice mode, 2026-11-17);
+  // user=drop: the assistant's are shown, the typed one is not.
   function add(role, t) {
+    if (q.get('transcript') === 'none' || (role === 'user' && q.get('user') === 'drop')) return;
     var d = document.createElement('div'); d.setAttribute('data-message-role', role); d.textContent = t;
     document.getElementById('msgs').appendChild(d);
   }
@@ -368,14 +383,34 @@ const SIDE_PAGE = `<!doctype html><html><body>
       window.__stream = s;
       var stop = document.createElement('button');
       stop.setAttribute('aria-label', 'Exit voice mode'); stop.textContent = 'x';
-      var ta = document.createElement('textarea'); ta.setAttribute('aria-label', 'How can Grok help?');
-      stop.onclick = function () { stop.remove(); ta.remove(); };
+      // box=chatgpt: chatgpt.com's voice-mode box; twin=hidden: a hidden copy
+      // of the box and of the stop control ahead of the shown ones.
+      function box() {
+        if (q.get('box') !== 'chatgpt') {
+          var t = document.createElement('textarea'); t.setAttribute('aria-label', 'How can Grok help?'); return t;
+        }
+        var d = document.createElement('div'); d.setAttribute('role', 'textbox');
+        d.setAttribute('aria-label', 'Type'); d.contentEditable = 'true'; d.style.minHeight = '20px'; return d;
+      }
+      function valueOf(b) { return b.tagName === 'TEXTAREA' ? b.value : b.textContent; }
+      function clear(b) { if (b.tagName === 'TEXTAREA') b.value = ''; else b.textContent = ''; }
+      var ta = box();
+      var twins = [];
+      if (q.get('twin') === 'hidden') {
+        var tb = box(); tb.style.display = 'none';
+        var ts = document.createElement('button'); ts.setAttribute('aria-label', 'Exit voice mode');
+        ts.textContent = 'x'; ts.style.display = 'none';
+        twins = [ts, tb];
+        document.body.appendChild(ts); document.body.appendChild(tb);
+      }
+      function endVoice() { stop.remove(); ta.remove(); twins.forEach(function (t) { t.remove(); }); }
+      stop.onclick = endVoice;
       document.body.appendChild(stop);
       if (q.get('composer') !== 'none') document.body.appendChild(ta);
       ta.addEventListener('keydown', function (e) {
         if (e.key !== 'Enter') return;
-        e.preventDefault(); var t = ta.value; ta.value = ''; add('user', t);
-        if (q.get('typing') === 'ends-voice') { stop.remove(); }
+        e.preventDefault(); var t = valueOf(ta); clear(ta); add('user', t);
+        if (q.get('typing') === 'ends-voice') { stop.remove(); twins.forEach(function (t) { t.remove(); }); }
         setTimeout(function () { add('assistant', 'Four.'); if (q.get('speak') !== 'no') tone(); }, 200);
       });
     });
@@ -407,8 +442,17 @@ test.describe('provider voice session steps', () => {
       [wav, 'What is two plus two?'],
       [replyWav, 'Four.'],
     ]) {
-      execFileSync('say', ['-v', 'Samantha', '-o', `${p}.aiff`, t]);
-      execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', `${p}.aiff`, p]);
+      execFileSync('/usr/bin/say', ['-v', 'Samantha', '-o', `${p}.aiff`, t]);
+      execFileSync('/usr/bin/afconvert', [
+        '-f',
+        'WAVE',
+        '-d',
+        'LEI16@16000',
+        '-c',
+        '1',
+        `${p}.aiff`,
+        p,
+      ]);
     }
   });
   test.afterAll(() => {
@@ -425,8 +469,9 @@ test.describe('provider voice session steps', () => {
     const frame = browser.page.mainFrame();
     const session = await PageVoiceSession.start(frame, SIDE_CONTROLS, { startTimeoutMs: 5000 });
     await expect(browser.page.locator('#overlay')).toHaveCount(0);
-    // Voice mode is on once the page has opened the microphone and shows its stop control.
-    await browser.page.locator(SIDE_CONTROLS.stop[0]).waitFor();
+    // Voice mode is on once the page has opened the microphone and shows its
+    // stop control (the shown one: a hidden twin may come first).
+    await browser.page.locator(SIDE_CONTROLS.stop[0]).filter({ visible: true }).waitFor();
     return { browser, frame, session };
   }
 
@@ -497,13 +542,101 @@ test.describe('provider voice session steps', () => {
         in_conversation: true,
         answered_audibly: true,
         answered_in_text: true,
+        transcript_shown: true,
+        transcript_unknown_reason: null,
         assistant_after: 'Four.',
         problems: [],
       });
       expect(r.sent_at).not.toBeNull();
+      // The page's boxes are evidence: attributes and geometry, never content.
+      expect(r.text_boxes).toContainEqual(
+        expect.objectContaining({
+          tag: 'textarea',
+          ariaLabel: 'How can Grok help?',
+          visible: true,
+        }),
+      );
+      expect(JSON.stringify(r.text_boxes)).not.toContain('two plus two');
       await session.stop();
     } finally {
       await browser.close();
+    }
+  });
+
+  test("chatgpt.com's voice-mode box is found and typed into behind a hidden twin", async () => {
+    test.setTimeout(60_000);
+    // The ChatGPT composer candidates as providers.ts has them; the page's
+    // other controls are the stand-in's.
+    const controls: VoiceModeControls = {
+      ...SIDE_CONTROLS,
+      composer: voiceModeControlsFor('chatgpt').composer,
+    };
+    const { browser, frame, session } = await startedSession('?box=chatgpt&twin=hidden');
+    try {
+      const r = await typeDuringVoice(frame, controls, 'what is two plus two', { waitMs: 8000 });
+      expect(r).toMatchObject({
+        composer: '[role="textbox"][aria-label="Type"]',
+        voice_active_before: true,
+        voice_active_after: true,
+        in_conversation: true,
+        answered_audibly: true,
+        answered_in_text: true,
+        assistant_after: 'Four.',
+        problems: [],
+      });
+      // Both boxes are recorded, the hidden one first, as chatgpt.com showed them.
+      const typeBoxes = (r.text_boxes ?? []).filter(b => b.ariaLabel === 'Type');
+      expect(typeBoxes.map(b => b.visible)).toEqual([false, true]);
+      expect(typeBoxes[1]).toMatchObject({ role: 'textbox', tag: 'div', contentEditable: true });
+      expect(typeBoxes[1].rect.width).toBeGreaterThan(0);
+      // Ending voice clicks the shown stop control, not its hidden twin.
+      await session.stop();
+      await expect(browser.page.locator(SIDE_CONTROLS.stop[0])).toHaveCount(0);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test('no transcript on the page is unknown, not false; a transcript without the message is false', async () => {
+    test.setTimeout(60_000);
+    for (const [query, expected] of [
+      [
+        // chatgpt.com's voice mode on 2026-11-17: answered aloud, no message shown.
+        '?transcript=none',
+        {
+          voice_active_after: true,
+          answered_audibly: true,
+          in_conversation: null,
+          answered_in_text: null,
+          transcript_shown: false,
+          assistant_after: null,
+        },
+      ],
+      [
+        '?user=drop',
+        {
+          answered_audibly: true,
+          in_conversation: false,
+          answered_in_text: true,
+          transcript_shown: true,
+          transcript_unknown_reason: null,
+        },
+      ],
+    ] as const) {
+      const { browser, frame, session } = await startedSession(query);
+      try {
+        const r = await typeDuringVoice(frame, SIDE_CONTROLS, 'what is two plus two', {
+          waitMs: 3000,
+        });
+        expect(r, query).toMatchObject(expected);
+        if (query === '?transcript=none')
+          expect(r.transcript_unknown_reason).toMatch(
+            /no transcript message .*\[data-message-role="user"\].* cannot be read/,
+          );
+        await session.stop();
+      } finally {
+        await browser.close();
+      }
     }
   });
 
@@ -517,7 +650,13 @@ test.describe('provider voice session steps', () => {
       ['?speak=no', { voice_active_after: true, answered_audibly: false, answered_in_text: true }],
       [
         '?composer=none',
-        { composer: null, sent_at: null, in_conversation: false, voice_active_after: true },
+        {
+          composer: null,
+          sent_at: null,
+          in_conversation: false,
+          transcript_shown: null,
+          voice_active_after: true,
+        },
       ],
     ] as const) {
       const { browser, frame } = await startedSession(query);
@@ -560,11 +699,36 @@ test.describe('provider voice session steps', () => {
       await browser.close();
     }
   });
+});
+
+// The controls are plain data: these run on every platform, unlike the
+// session steps above, whose fixtures need macOS's `say`.
+test.describe('the observed provider voice-mode controls', () => {
+  test('the ChatGPT controls carry the voice-mode controls observed on 2026-11-17', () => {
+    const chatgpt = voiceModeControlsFor('chatgpt');
+    // Observed 2026-11-17; the help-article candidates stay as fallbacks.
+    expect(chatgpt.start[0]).toBe('button[aria-label="Start Voice"]');
+    expect(chatgpt.start).toContain('button[data-testid="composer-speech-button"]');
+    expect(chatgpt.stop[0]).toBe('button[aria-label="End Voice"]');
+    expect(chatgpt.stop).toContain('button[aria-label="End voice mode"]');
+    expect(chatgpt.composer?.[0]).toBe('[role="textbox"][aria-label="Type"]');
+    // The composer outside voice mode stays a fallback.
+    expect(chatgpt.composer).toContain('[role="textbox"][aria-label*="Chat with ChatGPT"]');
+    // "Dictate" is speech-to-text, not voice mode: no candidate may match it.
+    expect(chatgpt.start.some(s => /dictat/i.test(s))).toBe(false);
+    // Seen, but still unverified as a whole: no transcript (see providers.ts).
+    expect(chatgpt.verification).toMatchObject({ status: 'unverified', observedAt: '2026-11-17' });
+  });
 
   test('the Grok controls carry the observed voice-mode composer and overlays', () => {
     const grok = voiceModeControlsFor('grok');
-    expect(grok.start[0]).toBe('button[aria-label^="Enter voice mode"]');
-    expect(grok.composer?.[0]).toBe('textarea[aria-label="How can Grok help?"]');
+    // Observed 2026-11-15; the 2026-11-03 controls stay as fallbacks.
+    expect(grok.start[0]).toBe('button[data-composer-action="voice"]');
+    expect(grok.start).toContain('button[aria-label^="Enter voice mode"]');
+    expect(grok.composer?.[0]).toBe('textarea[aria-label^="Ask, create images"]');
+    expect(grok.composer).toContain('textarea[aria-label="How can Grok help?"]');
+    // Driven again on 2026-11-17 (the m1-mini rerun and side channel).
+    expect(grok.verification).toMatchObject({ status: 'verified', observedAt: '2026-11-17' });
     expect(grok.dismiss).toEqual([
       'button:has-text("Reject All")',
       'button:has-text("No, thank you")',
@@ -578,7 +742,10 @@ test.describe('provider voice session steps', () => {
 function cookieDb(path: string, rows: number): void {
   mkdirSync(dirname(path), { recursive: true });
   const inserts = Array.from({ length: rows }, (_, i) => `INSERT INTO cookies VALUES ('h${i}');`);
-  execFileSync('sqlite3', [path, `CREATE TABLE cookies (host_key TEXT);${inserts.join('')}`]);
+  execFileSync(findExecutable('sqlite3') ?? 'sqlite3', [
+    path,
+    `CREATE TABLE cookies (host_key TEXT);${inserts.join('')}`,
+  ]);
 }
 
 test.describe('the session store a provider voice run copies', () => {
@@ -648,6 +815,60 @@ test.describe('the session store a provider voice run copies', () => {
     }
     expect(tree(profiles)).toEqual(before);
   });
+
+  test('counts cookie rows with the sqlite3 findExecutable resolves, by its path', () => {
+    test.skip(process.platform === 'win32', 'POSIX PATH search and a shell-script stand-in');
+    // countCookieRows (../managed-profile.ts) resolves sqlite3 with
+    // findExecutable and starts it by that path, so the spawn never searches
+    // PATH itself: on macOS libuv's search costs one posix_spawn per PATH
+    // entry on the calling thread, which in the dev shell on a loaded m4
+    // outlasted the count's 5 s timeout (../executable-path.ts). That cost
+    // cannot be produced reliably here, so the test uses the one input on
+    // which the two searches choose differently: an empty PATH entry, which
+    // the spawn's own search (libuv's on macOS, execvp(3) in the child on
+    // Linux; https://github.com/libuv/libuv/blob/v1.x/src/unix/process.c)
+    // reads as the working directory and findExecutable skips. The stand-in
+    // `sqlite3` in the working directory records that it ran and fails, so it
+    // runs only if the count spawns `sqlite3` by name.
+    const real = findExecutable('sqlite3');
+    expect(real, 'sqlite3 in PATH').not.toBeNull();
+    const dir = join(base, 'sqlite3-lookup');
+    const cwd = join(dir, 'cwd');
+    mkdirSync(cwd, { recursive: true });
+    const ran = join(dir, 'stand-in-ran');
+    // Only shell builtins: the PATH below has nothing but sqlite3's directory.
+    writeFileSync(join(cwd, 'sqlite3'), `#!/bin/sh\n: > '${ran}'\nexit 1\n`);
+    chmodSync(join(cwd, 'sqlite3'), 0o755);
+    // Cookies only in Default/: the store rule picks `default` only when both
+    // counts were read (null, null would pick `root`).
+    const profiles = join(dir, 'profiles');
+    const root = makeProfile(profiles, 'default', ['https://grok.com']);
+    const chromium = join(root, 'browsers', 'chromium');
+    cookieDb(join(chromium, 'Cookies'), 0);
+    cookieDb(join(chromium, 'Default', 'Cookies'), 2);
+    const profile = resolveManagedProfile('grok', 'default', {
+      AGENT_BROWSER_PROFILES_DIR: profiles,
+      HOME: dir,
+    });
+
+    const savedPath = process.env.PATH;
+    const savedCwd = process.cwd();
+    let copy: ReturnType<typeof copyManagedSessionStore>;
+    try {
+      process.env.PATH = ['', dirname(real!)].join(delimiter);
+      process.chdir(cwd);
+      copy = copyManagedSessionStore(profile);
+    } finally {
+      process.chdir(savedCwd);
+      process.env.PATH = savedPath;
+    }
+    try {
+      expect(existsSync(ran), 'the working directory sqlite3 ran').toBe(false);
+      expect(copy.store).toBe('default');
+    } finally {
+      rmSync(copy.userDataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 /** The runtime the adapters are given in these tests (any Chromium in their supported range). */
@@ -706,8 +927,17 @@ test.describe('the voice path answers no login, terms, consent or challenge cont
   test.beforeAll(() => {
     gdir = mkdtempSync(join(tmpdir(), 'ah-voice-gates-'));
     wav = join(gdir, 'q.wav');
-    execFileSync('say', ['-v', 'Samantha', '-o', `${wav}.aiff`, 'Hello.']);
-    execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', `${wav}.aiff`, wav]);
+    execFileSync('/usr/bin/say', ['-v', 'Samantha', '-o', `${wav}.aiff`, 'Hello.']);
+    execFileSync('/usr/bin/afconvert', [
+      '-f',
+      'WAVE',
+      '-d',
+      'LEI16@16000',
+      '-c',
+      '1',
+      `${wav}.aiff`,
+      wav,
+    ]);
   });
   test.afterAll(() => {
     if (gdir) rmSync(gdir, { recursive: true, force: true });

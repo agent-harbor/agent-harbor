@@ -175,6 +175,7 @@ pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
     PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
     TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -250,8 +251,9 @@ pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerEntry,
+    SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes,
+    SpendWindowRollup, SpendWindowShare,
 };
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
@@ -787,6 +789,7 @@ pub use models::{
     RequestKind,
     RuntimeRecord,
     RuntimeStore,
+    SessionHandleFilter,
     SessionListFilter,
     SessionListPage,
     SessionRecord,
@@ -859,13 +862,21 @@ pub use chat_history::{
     ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
     ChatStructuredSearchHit, EncryptedSessionRow,
 };
+/// The tenant and member of the chat history's sync state, and its hosted
+/// owner policy (FSA12, `specs/Encrypted-Chat-History-Database.md`
+/// "Tenant-scoped history"; `specs/Hosted-Tenant-Isolation.md`).
+pub use chat_history::{
+    HOSTED_HISTORY_OWNER_POLICY, HistoryScope, SINGLE_USER_OWNER, SYNC_STATE_TABLES,
+    hosted_history_owner_predicate,
+};
 
 /// Where the chat history master key lives and how it is loaded (OS store
 /// first, no fallback key; `specs/Encrypted-Chat-History-Database.md`
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
 };
 
 #[cfg(test)]

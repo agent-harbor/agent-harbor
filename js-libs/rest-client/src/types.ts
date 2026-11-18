@@ -735,6 +735,113 @@ export interface BudgetPauseState {
   suggestedTopUp: number;
 }
 
+/** The budget approval a `budget_approval_required` inbox item waits on. */
+export interface InboxBudgetApproval {
+  pause: BudgetPauseState;
+  campaignId?: string;
+  /** Every session paused on the cap, earliest first. */
+  pausedSessions: string[];
+  /** Seconds left at `generatedAt` before the prompt cache expires. */
+  cacheExpiresInSecs?: number;
+  /** What consumed the tripped window, from the spend ledger. */
+  spend?: InboxBudgetSpend;
+}
+
+/**
+ * The spend recorded in a tripped window: its tokens by category, and the
+ * sessions and models that spent most of it (most first, at most five; by
+ * cost for a `usd` cap, by tokens otherwise).
+ */
+export interface InboxBudgetSpend {
+  tokens: BudgetTokenBreakdown;
+  /** The priced turns' API-equivalent cost, microdollars. */
+  costMicrodollars: number;
+  /** Turns recorded with no price. */
+  unpricedTurns: number;
+  topSessions: BudgetSpendShare[];
+  topModels: BudgetSpendShare[];
+}
+
+/** A window's tokens by category (`cacheWrite` sums every cache lifetime). */
+export interface BudgetTokenBreakdown {
+  uncachedInput: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+/** One session's or one model's part of a window's spend. */
+export interface BudgetSpendShare {
+  /** The session id, or the model id. */
+  id: string;
+  tokens: number;
+  costMicrodollars: number;
+}
+
+/**
+ * The body of `POST /api/v1/sessions/{id}/approve-budget` and
+ * `POST /api/v1/tasks/{taskId}/approve-budget`
+ * (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+ * `amount` is microdollars for `usd`, tokens for `tokens`; `add` raises the
+ * tripped ceiling by it, `set` makes it the new ceiling.
+ */
+export interface ApproveBudgetRequest {
+  unit: 'usd' | 'tokens';
+  mode: 'add' | 'set';
+  amount: number;
+  reason?: string;
+}
+
+/** One session an approval resumed. */
+export interface BudgetResumedSession {
+  sessionId: string;
+  status: SessionStatus;
+  woken: boolean;
+  detail?: string;
+}
+
+/** The answer of a recorded budget approval. */
+export interface ApproveBudgetResponse {
+  overrideId: string;
+  scope: string;
+  window: string;
+  unit: string;
+  delta: number;
+  newLimit: number;
+  spent: number;
+  approvedBy: string;
+  resumed: BudgetResumedSession[];
+}
+
+/** The refusal codes of a budget approval (`SpendApprovalErrorBody.error`). */
+export type SpendApprovalErrorCode =
+  | 'spend_approval_forbidden'
+  | 'spend_envelope_exceeded'
+  | 'not_paused_by_budget'
+  | 'spend_approval_ambiguous'
+  | 'spend_pause_already_approved'
+  | 'session_paused_by_budget'
+  | 'spend_top_up_invalid'
+  | (string & {});
+
+/** The next role of the `spend.approve` escalation chain. */
+export interface SpendNextApprover {
+  role: string;
+  people: string[];
+}
+
+/**
+ * The body of a refused approval: `spend_approval_forbidden` or
+ * `spend_envelope_exceeded` (403), `not_paused_by_budget`,
+ * `spend_approval_ambiguous`, `spend_pause_already_approved` or
+ * `session_paused_by_budget` (409), `spend_top_up_invalid` (422).
+ */
+export interface SpendApprovalErrorBody {
+  error: SpendApprovalErrorCode;
+  detail: string;
+  nextApprover?: SpendNextApprover;
+}
+
 /**
  * Starting-point selection mode exposed by REST sessions.
  */
@@ -1210,14 +1317,7 @@ export interface InboxItem {
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
   /** The budget approval of a `budget_approval_required` item. */
-  budget?: {
-    pause: BudgetPauseState;
-    campaignId?: string;
-    /** Every session paused on the cap, earliest first. */
-    pausedSessions: string[];
-    /** Seconds left at `generatedAt` before the prompt cache expires. */
-    cacheExpiresInSecs?: number;
-  };
+  budget?: InboxBudgetApproval;
   /**
    * The connected server the item lives on, on a daemon that merges its
    * fleet's inboxes; absent for the daemon's own items. With `id`, it
@@ -3185,6 +3285,8 @@ export interface WorkspaceSourceRef {
   repository?: string;
   /** Workspace file relative to that repository */
   path?: string;
+  /** The project materializer the workspace names (default: the built-in plain Git one) */
+  materializer?: string;
 }
 
 /** A workspace's enrollment record (`WorkspaceEnrollment` in the REST contract). */
@@ -8743,6 +8845,32 @@ export interface AccountSubscriptionView {
   surfaces?: string[];
 }
 
+/**
+ * One priced plan of an account, for one model class (`GET
+ * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
+ * a bare `max` priced as Claude Max by default; every surface shows it.
+ */
+export interface PlanWorthRow {
+  account_id: string;
+  plan: string;
+  assumed_tier: boolean;
+  model_class: string;
+  window: string;
+  plan_price_usd_month: number;
+  k_usd: number;
+  k_interval_90_usd: [number, number];
+  state: 'prior' | 'blended' | 'measured';
+  observations: number;
+  worth_month_usd: number;
+  worth_per_dollar: number | null;
+}
+
+/** The plan-worth listing with the time it was computed. */
+export interface PlanWorthList {
+  now_ms: number;
+  rows: PlanWorthRow[];
+}
+
 export interface AccountLimits {
   /** `<agent>:<name>`. */
   account_id: string;
@@ -9943,6 +10071,11 @@ export interface ApprovalPendingGrant {
   capability: string;
   /** When the step runs unless cancelled (ISO 8601). */
   runsAt: string;
+  /**
+   * The grants that cover the further categories the request requires (the
+   * `sign` grant of a lease); omitted when there are none.
+   */
+  alsoGrantIds?: string[];
 }
 
 /**
@@ -9980,6 +10113,11 @@ export interface ApprovalRequest {
   expiresAt?: string;
   decision?: ApprovalDecisionRecord;
   coveredBy?: string;
+  /**
+   * The grants that covered the further categories the request required (the
+   * `sign` grant of a lease), when no person had to; omitted when there are none.
+   */
+  alsoCoveredBy?: string[];
   pendingGrant?: ApprovalPendingGrant;
   audit: ApprovalAuditEntry[];
   links: { self: string; decision: string; withdraw: string };
@@ -9998,6 +10136,124 @@ export interface ApprovalDecisionRequest {
   editedText?: string;
   /** Required for a rejection. */
   reason?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Prepared compute orders (specs/Fleet-Balance/Compute-Remedies.md § 7,
+// FBAL-AREQ9). These mirror `crates/ah-rest-api-contract/src/compute_orders.rs`.
+// An order is raised as an approval request needing `spend.approve`, and
+// `legal.approve` too for a contract, a lease or a colocation.
+// ---------------------------------------------------------------------------
+
+/** How a recommendation adds compute. Every kind but `buy` is a contract. */
+export type AcquisitionKind = 'buy' | 'colocate' | 'lease';
+
+/** Who the order is placed with. */
+export interface Vendor {
+  name: string;
+  /** The vendor's site (a host name, e.g. `shop.vendor.example.test`). */
+  site: string;
+}
+
+/** What an executor bought by an order line reports when it enrolls. */
+export interface ExecutorExpectation {
+  os?: string;
+  arch?: string;
+  minCpuCores?: number;
+  minMemoryGib?: number;
+}
+
+/** One line an acquisition review recommends. */
+export interface RecommendedLine {
+  description: string;
+  quantity: number;
+  /** Unit price in minor units of the recommendation's currency. */
+  unitPriceMinor: number;
+  /** Where the price was read. */
+  priceSource: string;
+  /** When the price was read (`YYYY-MM-DD`). */
+  priceAsOf: string;
+  /** The machine the line adds, when it adds one. */
+  expect?: ExecutorExpectation;
+}
+
+/** An acquisition review's recommendation to buy, colocate or lease compute. */
+export interface AcquisitionRecommendation {
+  reviewId: string;
+  kind: AcquisitionKind;
+  vendor: Vendor;
+  /** ISO 4217 code in capitals. */
+  currency: string;
+  lines: RecommendedLine[];
+  /** A purchase that also signs a contract (needs `legal.approve`). */
+  contract?: boolean;
+  /** The checkout page prepared up to the payment. */
+  checkoutUrl?: string;
+  /** The vault payment method id the payment is filled from. */
+  paymentMethod?: string;
+  /** The order-confirmation page; spend-only orders with a checkout page only. */
+  confirmationUrl?: string;
+}
+
+/** One line of a prepared order. */
+export interface OrderLine {
+  description: string;
+  quantity: number;
+  unitPriceMinor: number;
+  lineTotalMinor: number;
+  priceSource: string;
+  priceAsOf: string;
+  expect?: ExecutorExpectation;
+}
+
+/** An executor that enrolled for a line of an order. */
+export interface EnrollmentMatch {
+  executorId: string;
+  /** The zero-based index of the order line it counts for. */
+  line: number;
+  at: string;
+}
+
+/** Whether the machines an order bought have enrolled. */
+export interface OrderVerification {
+  matches?: EnrollmentMatch[];
+  /** Set once every machine line has all its executors. */
+  verifiedAt?: string;
+}
+
+/** The order an approval request carries. */
+export interface PreparedOrder {
+  reviewId: string;
+  kind: AcquisitionKind;
+  vendor: Vendor;
+  currency: string;
+  lines: OrderLine[];
+  totalMinor: number;
+  /** Delivery details from the organization's acquisition document. */
+  delivery?: ApprovalDetail[];
+  /** Hosting details from the organization's acquisition document. */
+  hosting?: ApprovalDetail[];
+  /** The acquisition document's file name. */
+  document: string;
+  expiresAt: string;
+  /** The categories a person needs (`spend.approve`, and `legal.approve`). */
+  requires: string[];
+  verification?: OrderVerification;
+}
+
+/** Body of `POST /api/v1/compute-orders`. */
+export interface CreateComputeOrder {
+  recommendation: AcquisitionRecommendation;
+  /** When the order lapses (ISO 8601, in the future). */
+  expiresAt: string;
+  sessionId?: string;
+  taskId?: string;
+}
+
+/** A compute order as `POST /api/v1/compute-orders` and `GET /api/v1/compute-orders/{id}` serve it. */
+export interface ComputeOrder {
+  request: ApprovalRequest;
+  order: PreparedOrder;
 }
 
 // =============================================================================

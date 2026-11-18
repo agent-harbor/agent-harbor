@@ -225,10 +225,11 @@ impl TestDaemonEnvironment {
                     .is_some_and(|process| process.status() != ProcessStatus::Zombie)
             });
         if let Some(pid_file_root) = live_pid_file_root {
-            // Current auto-daemons use `ah server start` and carry their
-            // private PID/control endpoints in the environment. Older test
-            // fixtures and payloads use the explicit `daemon serve
-            // --daemon-child --pid-file ... --control-sock ...` argv shape.
+            // Current auto-daemons (`ah daemon serve --daemon-child`, or
+            // `ah server start` for the startup service) carry their private
+            // PID/control endpoints in the environment. Older test fixtures
+            // and payloads name them on the command line: `daemon serve
+            // --daemon-child --pid-file ... --control-sock ...`.
             // Both are ownership-safe here: every candidate has already
             // matched the exact executable, and the modern shape additionally
             // matched both endpoint assignments above.

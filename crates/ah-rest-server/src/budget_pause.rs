@@ -23,15 +23,18 @@
 //! ([`start_budget_pause_coordinator`]), which, one trip at a time:
 //!
 //! 1. moves the session to [`SessionStatus::PausedByBudget`] (the row's status
-//!    and a status event), unless it is already paused, has ended, or a later
-//!    approval or resume already released the trip;
+//!    and a status event, in one conditional write that never overwrites a
+//!    status another writer set meanwhile), unless it is already paused, has
+//!    ended, a later approval or resume already released the trip, or the
+//!    trip was decided against a ceiling an approval has raised since;
 //! 2. routes the escalation: the `spend.approve` escalation chain of the
 //!    session's organization context
 //!    (`OrgContext::escalation_people(RequestCategory::SpendApprove)`),
 //!    filtered to the people whose `[org.spend]` monthly envelope has, after
 //!    this month's approvals (`spend_budget_overrides`), room for the
 //!    suggested top-up. The first of them bound to an account (the primary
-//!    approver) gets one notification through the `NotificationRouter`.
+//!    approver) gets one notification through the `NotificationRouter`,
+//!    once per pause whoever it went to.
 //!
 //! The pause's metadata ([`BudgetPauseState`]) is the trip event's payload,
 //! so the session's event log is where it is persisted. The Smart Inbox reads
@@ -44,12 +47,11 @@ use std::collections::HashMap;
 
 use ah_domain_types::spend::SpendWindowKind;
 use ah_notification_routing::{
-    ContentFormat, ListNotificationsFilters, NewNotification, NotificationKind,
-    NotificationKindMatcher, NotificationPayload, NotificationRecipient, NotificationSource, Trust,
-    Urgency,
+    ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
+    NotificationSource, Trust, Urgency,
 };
 use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
-use ah_rest_api_contract::{BudgetPauseState, Session, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{BudgetPauseState, Session, SessionStatus};
 use serde_json::json;
 
 use crate::inbox::{BudgetTrip, WaitFold};
@@ -112,6 +114,102 @@ pub(crate) async fn session_campaign(state: &AppState, session: &Session) -> Opt
     }
 }
 
+/// How many sessions and models the budget card lists.
+const TOP_SPENDERS: usize = 5;
+
+/// What consumed the window `pause` of `session` tripped, from the spend
+/// ledger, for its Smart Inbox item (`InboxBudgetApproval::spend`). `None`
+/// when the window names no ledger row, has no turns, or cannot be read
+/// (logged): the item is still shown, without the breakdown.
+pub(crate) async fn window_spend(
+    state: &AppState,
+    session: &Session,
+    pause: &BudgetPauseState,
+) -> Option<ah_rest_api_contract::InboxBudgetSpend> {
+    let target = match crate::spend_dispatch::session_target(state, session).await {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(session_id = %session.id, "the spend window of a budget pause could not be resolved: {error}");
+            return None;
+        }
+    };
+    let key = crate::budget_approval::window_key(pause, &target, &session.id)?;
+    match ah_local_db::SpendLedgerStore::new(state.db.pool())
+        .window_shares(&target.org_id, &key)
+        .await
+    {
+        Ok(shares) if shares.is_empty() => None,
+        Ok(shares) => Some(summarize_spend(&shares, pause.unit == "usd")),
+        Err(error) => {
+            tracing::warn!(session_id = %session.id, %error, "the spend of a budget pause's window could not be read");
+            None
+        }
+    }
+}
+
+/// The card's breakdown of a window's `shares`: the tokens by category, and
+/// the top [`TOP_SPENDERS`] sessions and models, by cost when `by_cost` (a
+/// USD cap) and by tokens otherwise, ties by id.
+pub(crate) fn summarize_spend(
+    shares: &[ah_local_db::SpendWindowShare],
+    by_cost: bool,
+) -> ah_rest_api_contract::InboxBudgetSpend {
+    use ah_rest_api_contract::{BudgetSpendShare, BudgetTokenBreakdown, InboxBudgetSpend};
+    let mut spend = InboxBudgetSpend::default();
+    let mut sessions: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut models: HashMap<&str, (u64, u64)> = HashMap::new();
+    for share in shares {
+        let usage = &share.usage;
+        let tokens = usage.total().unwrap_or(u64::MAX);
+        spend.tokens = BudgetTokenBreakdown {
+            uncached_input: spend.tokens.uncached_input.saturating_add(usage.uncached_input),
+            cache_read: spend.tokens.cache_read.saturating_add(usage.cache_read),
+            cache_write: spend.tokens.cache_write.saturating_add(
+                usage
+                    .cache_write_5m
+                    .saturating_add(usage.cache_write_1h)
+                    .saturating_add(usage.cache_write_default),
+            ),
+            output: spend.tokens.output.saturating_add(usage.output),
+        };
+        spend.cost_microdollars = spend.cost_microdollars.saturating_add(share.cost_microdollars);
+        spend.unpriced_turns = spend.unpriced_turns.saturating_add(share.unpriced_turns);
+        for (map, id) in [
+            (&mut sessions, share.session_id.as_str()),
+            (&mut models, share.model.as_str()),
+        ] {
+            let entry = map.entry(id).or_default();
+            entry.0 = entry.0.saturating_add(tokens);
+            entry.1 = entry.1.saturating_add(share.cost_microdollars);
+        }
+    }
+    let top = |map: HashMap<&str, (u64, u64)>| {
+        let mut list: Vec<BudgetSpendShare> = map
+            .into_iter()
+            .map(|(id, (tokens, cost_microdollars))| BudgetSpendShare {
+                id: id.to_string(),
+                tokens,
+                cost_microdollars,
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            let key = |share: &BudgetSpendShare| {
+                if by_cost {
+                    (share.cost_microdollars, share.tokens)
+                } else {
+                    (share.tokens, share.cost_microdollars)
+                }
+            };
+            key(b).cmp(&key(a)).then_with(|| a.id.cmp(&b.id))
+        });
+        list.truncate(TOP_SPENDERS);
+        list
+    };
+    spend.top_sessions = top(sessions);
+    spend.top_models = top(models);
+    spend
+}
+
 /// Start the coordinator (module docs). It runs for the server's lifetime.
 pub fn start_budget_pause_coordinator(state: &AppState) -> tokio::task::JoinHandle<()> {
     // Subscribe before spawning, so no trip published once this returns is
@@ -153,7 +251,7 @@ pub enum TripOutcome {
 
 /// Pause the session of `trip` and route its escalation (module docs).
 pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<TripOutcome> {
-    let Some(mut internal) = state.session_store.get_session(&trip.session_id).await? else {
+    let Some(internal) = state.session_store.get_session(&trip.session_id).await? else {
         return Ok(TripOutcome::Ignored);
     };
     if internal.session.status.is_terminal() {
@@ -175,20 +273,41 @@ pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<
         return Ok(TripOutcome::Ignored);
     };
 
-    if internal.session.status != SessionStatus::PausedByBudget {
-        internal.session.status = SessionStatus::PausedByBudget;
-        state.session_store.update_session(&trip.session_id, &internal).await?;
-        state
-            .session_store
-            .add_session_event(
-                &trip.session_id,
-                SessionEvent::status(SessionStatus::PausedByBudget, now_ms()),
-            )
-            .await?;
+    // A trip decided against a ceiling that an approval has raised since is
+    // stale (a refusal racing the approval): the session stays as it is.
+    if crate::budget_approval::trip_predates_approval(state, &internal.session, &pause).await? {
+        return Ok(TripOutcome::Ignored);
+    }
+
+    // One conditional write: a status another writer set meanwhile (a stop,
+    // a terminal status) is never overwritten by the pause.
+    if !state
+        .session_store
+        .transition_session_status(
+            &trip.session_id,
+            &pausable_statuses(),
+            SessionStatus::PausedByBudget,
+        )
+        .await?
+    {
+        let now = state.session_store.get_session(&trip.session_id).await?;
+        if now.as_ref().map(|now| &now.session.status) != Some(&SessionStatus::PausedByBudget) {
+            return Ok(TripOutcome::Ignored);
+        }
     }
 
     let escalated_to = escalate(state, &internal.session, &pause).await?;
     Ok(TripOutcome::Paused { escalated_to })
+}
+
+/// The statuses a trip moves to `paused_by_budget`: every status that has not
+/// ended and is not already that pause.
+fn pausable_statuses() -> Vec<SessionStatus> {
+    SessionStatus::all()
+        .iter()
+        .filter(|status| !status.is_terminal() && **status != SessionStatus::PausedByBudget)
+        .cloned()
+        .collect()
 }
 
 /// Page the primary approver of `pause`, once per pause of its cap. Returns
@@ -205,21 +324,49 @@ async fn escalate(
     let org_id = tenant.org_id().as_str().to_string();
     let workspace = std::path::Path::new(&session.workspace.mount_path);
     let workspace = (!session.workspace.mount_path.is_empty()).then_some(workspace);
+    let campaign = session_campaign(state, session).await;
+    let key = pause_key(pause, &session.id, campaign.as_deref());
+    // Each of the cases that page nobody is logged with the pause it is
+    // about (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
+    // Notification Routing" item 2).
     let org = match crate::config::resolve_session_org_context(&state.db, &org_id, workspace).await
     {
         Ok(Some(org)) => org,
         // A solo workspace has no chain: the local operator holds every
         // grant, and the Smart Inbox item is their prompt.
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            tracing::info!(
+                session_id = %session.id,
+                pause_key = %key,
+                scope = %pause.scope,
+                window = %pause.window,
+                unit = %pause.unit,
+                "the workspace has no [org], so its operator holds spend.approve and nobody is \
+                 paged; the Smart Inbox item is the prompt"
+            );
+            return Ok(None);
+        }
         Err(error) => {
             tracing::warn!(
                 session_id = %session.id,
+                pause_key = %key,
                 "the organization context of a budget-paused session could not be resolved, so \
                  nobody is paged: {error:#}"
             );
             return Ok(None);
         }
     };
+
+    let episode = episode_key(pause, &key);
+    // One page per pause, whoever it went to: an approver whose envelope
+    // filled between two siblings' trips must not make the pause page the
+    // next person in the chain as well. The idempotency key is unique per
+    // tenant, so it is looked up across every recipient.
+    if let Some(store) = state.notification_routes.as_ref() {
+        if store.find_by_idempotency_key(&org_id, &episode).await?.is_some() {
+            return Ok(None);
+        }
+    }
 
     let month_start = SpendWindowKind::Monthly.window_start_ms(now_ms_i64());
     let ledger = ah_local_db::SpendLedgerStore::new(state.db.pool());
@@ -231,9 +378,14 @@ async fn escalate(
     let Some((person, user_id)) = primary_approver(&org, pause, &used) else {
         tracing::warn!(
             session_id = %session.id,
+            pause_key = %key,
             scope = %pause.scope,
-            "nobody in the spend.approve escalation chain has room in their monthly envelope for \
-             the suggested top-up; the Smart Inbox item is the only prompt"
+            window = %pause.window,
+            unit = %pause.unit,
+            suggested_top_up = pause.suggested_top_up,
+            "nobody in the spend.approve escalation chain covers the suggested top-up (no room \
+             in their monthly envelope, or no account to page), so nobody is paged; the Smart \
+             Inbox item is the only prompt"
         );
         return Ok(None);
     };
@@ -241,32 +393,16 @@ async fn escalate(
     let Some(router) = crate::notification_routes::in_process_router(state, &org_id) else {
         tracing::info!(
             session_id = %session.id,
-            "no notification store is wired: the budget pause is in the Smart Inbox but not pushed"
+            pause_key = %key,
+            scope = %pause.scope,
+            window = %pause.window,
+            unit = %pause.unit,
+            "no notification store is wired, so nobody is paged: the budget pause is in the \
+             Smart Inbox but not pushed"
         );
         return Ok(None);
     };
-    let campaign = session_campaign(state, session).await;
-    let key = pause_key(pause, &session.id, campaign.as_deref());
-    let episode = episode_key(pause, &key);
     let recipient = NotificationRecipient::User(user_id);
-
-    // One page per pause: the coordinator handles one trip at a time, so a
-    // read of the recipient's pages before the publish is enough.
-    if let Some(store) = state.notification_routes.as_ref() {
-        let filters = ListNotificationsFilters {
-            kind: Some(NotificationKindMatcher::AnyOf(vec![
-                BUDGET_APPROVAL_NOTIFICATION_KIND,
-            ])),
-            ..ListNotificationsFilters::default()
-        };
-        let pages = store.list_notifications(&org_id, &recipient, &filters).await?;
-        if pages
-            .iter()
-            .any(|page| page.idempotency_key.as_deref() == Some(episode.as_str()))
-        {
-            return Ok(None);
-        }
-    }
 
     let urgency = if session.priority == ah_domain_types::SessionPriority::Urgent {
         Urgency::Critical
@@ -383,10 +519,6 @@ fn display_amount(unit: &str, value: u64) -> String {
 
 fn now_ms_i64() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-fn now_ms() -> u64 {
-    u64::try_from(now_ms_i64()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -508,5 +640,46 @@ mod tests {
             primary_approver(&org, &huge, &HashMap::new()).map(|(person, _)| person),
             Some("zahary".to_string())
         );
+    }
+
+    #[test]
+    fn the_card_ranks_spenders_by_the_tripped_unit() {
+        use ah_domain_types::spend::SpendTurnUsage;
+        let share =
+            |session: &str, model: &str, uncached: u64, cost: u64| ah_local_db::SpendWindowShare {
+                session_id: session.to_string(),
+                model: model.to_string(),
+                usage: SpendTurnUsage {
+                    uncached_input: uncached,
+                    cache_write_5m: 1,
+                    cache_write_default: 2,
+                    ..SpendTurnUsage::default()
+                },
+                cost_microdollars: cost,
+                unpriced_turns: 0,
+            };
+        // `a` spends the most tokens, `b` the most money; `a` ran on two
+        // models.
+        let shares = [
+            share("a", "m1", 900, 10),
+            share("a", "m2", 100, 10),
+            share("b", "m1", 10, 500),
+        ];
+        let by_cost = summarize_spend(&shares, true);
+        let ids = |list: &[ah_rest_api_contract::BudgetSpendShare]| {
+            list.iter().map(|share| share.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&by_cost.top_sessions), ["b", "a"]);
+        assert_eq!(ids(&by_cost.top_models), ["m1", "m2"]);
+        assert_eq!(by_cost.tokens.uncached_input, 1_010);
+        assert_eq!(by_cost.tokens.cache_write, 9, "the lifetimes are summed");
+        assert_eq!(by_cost.cost_microdollars, 520);
+        let by_tokens = summarize_spend(&shares, false);
+        assert_eq!(ids(&by_tokens.top_sessions), ["a", "b"]);
+        assert_eq!(by_tokens.top_sessions[0].tokens, 1_006);
+        // At most five of each.
+        let many: Vec<_> =
+            (0..8).map(|i| share(&format!("s{i}"), &format!("m{i}"), i, i)).collect();
+        assert_eq!(summarize_spend(&many, true).top_sessions.len(), 5);
     }
 }

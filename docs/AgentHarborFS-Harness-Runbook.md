@@ -8,6 +8,17 @@ locally or when reproducing CI runs that cover the provider matrix.
 ## 1. Prerequisites
 
 - Enter the repo root and allow the Nix shell to activate (`direnv allow`).
+- Select this checkout's test snapshots daemon in the shell you run the
+  harness from: `export AH_DEV_MODE=1`. The dev shell does not set it, because
+  the per-worktree daemon `just start-ah-fs-snapshots-daemon` starts is a test
+  daemon (it serves only the ZFS test pool) and every `ah` started there that
+  is not a test must reach the production daemon. Test entry points select it
+  themselves (`just test-*`, `cargo nextest run`, the `scripts/test-*`
+  harnesses); a command you type by hand, like the `ah-fs-snapshots-daemonctl`
+  calls below, needs it in its environment
+  (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
+  Unset it (`unset AH_DEV_MODE`) when you are done, or use a separate shell:
+  any other `ah` started from that shell would reach the test daemon too.
 - Ensure the AgentHarborFS daemon and interpose shim build cleanly:
 
   ```bash

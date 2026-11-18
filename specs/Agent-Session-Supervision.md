@@ -406,7 +406,14 @@ so no adapter invents its own:
    because §3 allows a secret to be stored only as a reference. Recovery of
    the session reads the entry through the reference. The entry is deleted
    automatically when the session is cleaned up, so no key outlives its
-   session. When the entry is gone or cannot be read, recovery reports the
+   session. A launch with a one-off key is refused, before anything starts,
+   when the vault is locked; the error asks the owner to unlock it. Retaining
+   a one-off key for recovery needs its own permit, separate from the checks
+   that govern the launch, which an organisation can switch off. When the
+   permit is off, the launch proceeds without retention and prints a warning
+   that the session cannot recover unattended; its recovery then reports the
+   missing-credential cause below. When the
+   entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The
    obligation stays open, and the owner can supply the key again.
@@ -1007,9 +1014,7 @@ writes a successful result for the call:
   call in the agent's own interrupted form when a source (the agent's
   specification, its source code, or the installed release's bundle)
   establishes that form; otherwise it drops the call and reports the loss.
-  This rule is part of the operator's provisional decision of 2026-11-15:
-  the operator asked for the implementers' recommendation and accepted it
-  provisionally, pending measured declarations for these agents.
+  The operator confirmed this rule on 2026-11-17.
 
 | Agent       | Declared                  | Writer  | What the writer writes, and its source                                                                                                                                                                    |
 | ----------- | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

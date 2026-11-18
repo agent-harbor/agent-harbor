@@ -31,6 +31,12 @@ import threading
 import time
 from pathlib import Path
 
+# Select this checkout's test snapshots daemon (and the worktree-isolated state
+# paths) for every `ah` this test starts: a test selects it itself, the dev
+# shell does not (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development
+# Mode").
+os.environ["AH_DEV_MODE"] = "1"
+
 # Add scripts directory to path so we can import test_utils
 script_dir = Path(__file__).parent
 sys.path.insert(0, str(script_dir))

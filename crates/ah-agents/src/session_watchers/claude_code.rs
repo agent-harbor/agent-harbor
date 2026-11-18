@@ -102,6 +102,7 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "bridge-session",
     "continued-in",
     "cost-state",
+    "custom-title",
     "file-history-delta",
     "file-history-snapshot",
     "fork-context-ref",
@@ -112,6 +113,7 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "permission-mode",
     "pr-link",
     "queue-operation",
+    "tools-used",
 ];
 
 /// Whether `record_type` is a top-level `type` Claude Code writes
@@ -149,6 +151,13 @@ const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
     ("fork-context-ref", IgnoredRecordReason::SessionMetadata),
     ("continued-in", IgnoredRecordReason::SessionMetadata),
     ("last-prompt", IgnoredRecordReason::SessionMetadata),
+    // The title the user gave the session (`customTitle`, `/rename`),
+    // "last wins" beside `ai-title` in the loader table (2.1.272), and the
+    // names of the tools the session has used (`tools`, a list of tool
+    // names; "last wins", 2.1.280+), carried into a branch of the session.
+    // Session state, not turns.
+    ("custom-title", IgnoredRecordReason::SessionMetadata),
+    ("tools-used", IgnoredRecordReason::SessionMetadata),
     // The artifact panel's bookkeeping (Claude Code 2.1.220): `frame-link`
     // links the session to an artifact it made ("accumulate" in the bundle's
     // table; `artifactCount`, and `frameUrl`, `path`, `title` once the
@@ -250,6 +259,14 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
     // diagnostic issues" line. Written by the IDE, not a turn; the raw line
     // keeps it.
     ("diagnostics", IgnoredRecordReason::InjectedContext),
+    // A note rendered for the model next to a Bash result (`toolUseID`; no
+    // text of its own) on who the command's output is for (2.1.272, gated
+    // by `CLAUDE_CODE_BASH_OUTPUT_AUDIENCE_NOTE`). The result is its call's
+    // own record.
+    (
+        "bash_output_audience_note",
+        IgnoredRecordReason::InjectedContext,
+    ),
     ("date", IgnoredRecordReason::RuntimeState),
     ("date_change", IgnoredRecordReason::RuntimeState),
     ("environment", IgnoredRecordReason::RuntimeState),
@@ -271,6 +288,12 @@ const CLAUDE_IGNORED_ATTACHMENTS: &[(&str, IgnoredRecordReason)] = &[
     // `planFilePath`, `planExists`, `isSubAgent`) or has left it.
     ("plan_mode", IgnoredRecordReason::RuntimeState),
     ("plan_mode_exit", IgnoredRecordReason::RuntimeState),
+    // The scheduled (cron) tasks a session carries over to its continuation
+    // (`tasks[]`: `id`, `cron`, `prompt`, `createdAt`, `recurring`; `ended`,
+    // `otherArmed`, `wakeup`), 2.1.300+. Scheduler state: a task's prompt
+    // reaches the conversation as its own record when it fires
+    // (`system/scheduled_task_fire`).
+    ("session_cron_carry", IgnoredRecordReason::RuntimeState),
 ];
 
 /// The description of the `Unknown` event a record Claude Code wrote again
@@ -2492,6 +2515,68 @@ mod tests {
             ClaudeCodeSessionWatcher::ignored_reason(&serde_json::from_str(future).expect("JSON")),
             None
         );
+    }
+
+    const M1_MINI_SESSION_STATE: &str =
+        include_str!("../../tests/fixtures/claude-code/fsa2m-m1-mini-session-state-records.jsonl");
+
+    /// FSA2m, the m1-mini audit of 2026-11-16 (Claude Code 1.0.0 as
+    /// recorded, 2.1.272–2.1.312): four records named no reason and were
+    /// counted `unknown`. Each is now decided: the session's own title
+    /// (`custom-title`) and the tools it used (`tools-used`) are session
+    /// state, the scheduled tasks it carries over (`session_cron_carry`) are
+    /// runtime state, and the note beside a Bash result
+    /// (`bash_output_audience_note`) is context for the model. The prompt,
+    /// the call, its result and the reply convert as before. Synthetic
+    /// fixture; before the fix all four reasons were `<none>`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn fsa2m_m1_mini_session_state_records_name_their_reason() {
+        let mut decided: Vec<(String, &str)> = Vec::new();
+        let mut converted = Vec::new();
+        for (record, events) in parse_lines(M1_MINI_SESSION_STATE) {
+            let label = match record.pointer("/attachment/type").and_then(|kind| kind.as_str()) {
+                Some(kind) => format!("attachment/{kind}"),
+                None => record["type"].as_str().unwrap_or_default().to_string(),
+            };
+            let unknown_only = !events.is_empty()
+                && events
+                    .iter()
+                    .all(|event| matches!(event.entry_type, SessionEntryType::Unknown { .. }));
+            if !unknown_only {
+                assert_eq!(
+                    ClaudeCodeSessionWatcher::ignored_reason(&record),
+                    None,
+                    "a converted record names no reason: {label}"
+                );
+                converted.push(label);
+                continue;
+            }
+            assert!(
+                events.iter().all(|event| event.raw_json.is_some()),
+                "an ignored record keeps its raw line: {label}"
+            );
+            let reason = ClaudeCodeSessionWatcher::ignored_reason(&record)
+                .map_or("<none>", IgnoredRecordReason::as_str);
+            decided.push((label, reason));
+        }
+        assert_eq!(converted, vec!["user", "assistant", "user", "assistant"]);
+        let decided: Vec<(&str, &str)> =
+            decided.iter().map(|(label, reason)| (label.as_str(), *reason)).collect();
+        assert_eq!(
+            decided,
+            vec![
+                ("attachment/bash_output_audience_note", "injected-context"),
+                ("attachment/session_cron_carry", "runtime-state"),
+                ("custom-title", "session-metadata"),
+                ("tools-used", "session-metadata"),
+            ]
+        );
+        // A transcript of only these session-state records is a Claude Code
+        // transcript with nothing to convert, not a file of another format.
+        for record_type in ["custom-title", "tools-used"] {
+            assert!(is_claude_record_type(record_type), "{record_type}");
+        }
     }
 }
 

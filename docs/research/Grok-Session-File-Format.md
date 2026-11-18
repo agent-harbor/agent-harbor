@@ -73,6 +73,25 @@ reports as a failure (`read:transcript-missing`). Session discovery lists
 only `chat_history.jsonl`, so a directory with only a summary is never
 listed, searched or converted.
 
+### Transcripts without a prompt (Grok 1.0.77)
+
+Grok 1.0.77 writes `chat_history.jsonl` when a session starts, not with its
+first message: the `system` record, and usually a synthetic `user` record
+with the skill and memory listing (`synthetic_reason: "system_reminder"`,
+see below) right after it. A session left before its first prompt keeps a
+transcript of only these records, and its `summary.json` counts
+`num_messages` 0 and `num_chat_messages` 1 (the system record). On m1-mini
+(FSA2m audit of 2026-11-16, 254 transcripts) 125 transcripts held only the
+`system` record and 121 only it and the reminder. Every record of such a
+transcript is one the reader knows and converts to no event, so it is an
+empty session (Native-Session-Migration.md R2), as a summary-only directory
+is; before FSA2m's fix the import refused it as a conversion without
+conversation events. A session directory of 1.0.77 also holds
+`events.jsonl`, `prompt_context.json`, `system_prompt.txt` and
+`title_refresh_idx`, and sometimes `announcement_state.json`, `plan.json`,
+`plan_mode.json`, `resources_state.json` and the
+`<file>.<uuid>.tmp` of an atomic rewrite in progress; none is read.
+
 ### `session_search.sqlite`
 
 `~/.grok/sessions/session_search.sqlite` is Grok's own index for searching
@@ -106,6 +125,32 @@ counts it under as `ignored` (`GrokSessionWatcher::no_event_reason`):
 `system` is `instructions`, a `reasoning` record with no summary text (only
 `encrypted_content`) is `unreadable-reasoning`, and a `user` record without
 text is `empty-content`. Any other type is handed on as `Unknown`.
+
+### Synthetic user records
+
+Grok 1.0.77 writes context for the model as `user` records too. Those it
+writes itself carry `synthetic_reason`; the user's own records do not, and
+1.0.77 wraps the prompt in `<user_query>…</user_query>` and may add
+`prompt_index`. The reader tells them apart (`user_record_kind` in
+`crates/ah-agents/src/session_watchers/grok.rs`):
+
+| `user` record                                                                                                                             | Reader                       |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `synthetic_reason: "system_reminder"` (`<system-reminder>` block)                                                                         | no event, `injected-context` |
+| `synthetic_reason: "task_completed"` (a background task's notice)                                                                         | no event, `injected-context` |
+| `synthetic_reason: "project_instructions"` (instruction files)                                                                            | no event, `instructions`     |
+| text opening with `<user_info>` (environment, `<rules>`, `<user_rule>`) and holding no `<user_query>`, with or without `synthetic_reason` | no event, `injected-context` |
+| `synthetic_reason: "compaction_meta"` otherwise (the summary that replaces the compacted history)                                         | `UserMessage`, as written    |
+| no `synthetic_reason`                                                                                                                     | `UserMessage`                |
+| any other `synthetic_reason`                                                                                                              | `Unknown`                    |
+
+The `<user_info>` block is written before the first prompt and again after a
+compaction. A `<user_info>` record that also holds a `<user_query>` (the
+prompt with its context in front, as Cursor writes it) converts, so the
+prompt is never dropped with the context. Before FSA2m every one of these converted to a `UserMessage`, so
+a reminder or the environment block counted as a prompt in the index text.
+The shapes are from the m1-mini survey of 2026-11-16 (key names, value
+kinds, the `synthetic_reason` values and the leading tag names only).
 
 ### Backend tool call structure
 
