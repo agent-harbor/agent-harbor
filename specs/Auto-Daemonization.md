@@ -239,6 +239,12 @@ daemon shows the sessions of every server (SR-AREQ3).
 
 ### AD-AREQ6: The server's record of a session identifies it without its working directory
 
+> [!NOTE]
+> **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
+> 2026-11-18, proposed).** Whether a trusted hub may receive the prompt, working directory
+> and branch for user-session callers is open as Q1 of Hub-User-Login.md § 7;
+> this requirement stands until the operator answers it.
+
 ✓ Met (issue `2026-10-31-the-hubs-record-of-a-direct-session-does-not-identify-it`;
 `direct_launch_is_identified_on_the_hub_by_host_agent_and_description`).
 

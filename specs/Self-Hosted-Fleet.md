@@ -74,6 +74,14 @@ Verified against `agents` @ `2a4b8d9a1` (2026-10-13):
 
 ### 3.1 `ah login` against an OSS server
 
+> [!NOTE]
+> **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
+> 2026-11-18, proposed).** A device key will authorize enrolment only (HUL-AREQ1): the
+> exchange below will return a device session good for self-enroll and for
+> asking the user for a login, and every other call will need a user login
+> granted through the device-authorization grant (HUL-AREQ3), with
+> `api_key` entries read through during the transition of HUL-AREQ5.
+
 `ah login --server <NAME|URL>` resolves a `[servers.<name>]` catalog entry.
 When the server is an OSS single-user server and the entry has
 `auth_mode = "api_key"` (`api_key_file` or `api_key`), login exchanges the API
@@ -115,6 +123,12 @@ enroll declaratively. A headless host that keeps a long-lived API key instead
 enrolls through the standard per-user daemon (§3.2.1).
 
 #### 3.2.1 Headless enrollment through the per-user daemon
+
+> [!NOTE]
+> **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
+> 2026-11-18, proposed).** Under HUL-AREQ1 the declared key keeps the host enrolled but no
+> longer signs the user in; the operator grants each host a user login once
+> (HUL-AREQ3), and the daemon's upstream connection uses it (HUL-AREQ2).
 
 Product-owner rule: the standard installation creates a single service, the
 per-user daemon (`agent-harbor-daemon`, which runs

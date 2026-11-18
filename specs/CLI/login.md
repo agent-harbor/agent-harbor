@@ -153,6 +153,13 @@ SUBCOMMANDS
 
 #### OSS single-user servers (API-key login)
 
+> [!NOTE]
+> **Pending ([Hub-User-Login.md](../Hub-User-Login.md), operator decision of
+> 2026-11-18, proposed).** Against an OSS hub, `ah login` will run the device-authorization
+> grant and use the API key only as the device credential that asks for it
+> (HUL-AREQ1, HUL-AREQ3); `ah login approve` and `ah login sessions` are
+> added (HUL-AREQ4).
+
 The OSS edition of `ah server` (SQLite, API-key authentication) does not serve
 the hosted platform's browser/device OAuth endpoints. When `--server` resolves to
 a `[servers.<name>]` catalog entry whose `auth_mode = "api_key"` (with an

@@ -3405,6 +3405,11 @@ Agent Harbor distinguishes between two separate remote concepts:
 
 #### Connected Server Catalog (`[servers.<name>]`)
 
+> [!NOTE]
+> **Pending ([Hub-User-Login.md](Hub-User-Login.md), operator decision of
+> 2026-11-18, proposed).** `auth_mode = "login"` with `device_key_file` (enrolment only),
+> `api_key` entries read through as it during a transition (HUL-AREQ5).
+
 Configured in user or system scope (`config.toml`):
 
 ```toml

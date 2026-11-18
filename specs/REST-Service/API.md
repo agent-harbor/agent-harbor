@@ -7926,6 +7926,12 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
 
 ### Authentication Examples
 
+> [!NOTE]
+> **Pending ([Hub-User-Login.md](../Hub-User-Login.md), operator decision of
+> 2026-11-18, proposed).** Device credentials authorize only the enrolment endpoints
+> listed in HUL § 4.1; every other endpoint needs a user login session
+> (HUL-AREQ1, HUL-AREQ2), refused otherwise with `403 user_login_required`.
+
 - API Key: `Authorization: ApiKey <token>`
 - OIDC/JWT: `Authorization: Bearer <jwt>`
 
