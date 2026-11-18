@@ -1194,6 +1194,58 @@ The hub's own slowness (370% CPU, #673) is fixed where it lives, in the pin
 that carries that fix; this section exists so that a slow hub can no longer
 stop a launch.
 
+### The standby host: macbook-2009
+
+_Decided 2026-11-18 (HA-Q3, HA-Q5): both fallbacks, the proxy and the
+recordings hub, run on macbook-2009._ The host is a Core 2 Duo P7350 (2
+threads, no AES-NI), 4 GiB of RAM (about 3.1 GiB free), one 5400 RPM disk at
+about 55 MB/s, and its dossier forbids write-heavy SQLite/WAL and large heap
+services. The design therefore keeps both services small and mostly idle, and
+the acceptance is a measurement (HA-M4), not a hope.
+
+- **The hub starts empty and stays bounded.** It does not copy the primary's
+  20 GB database. It holds the recordings of sessions from the day it is
+  named secondary (SR-AREQ5), and a retention window
+  (`standby.retention-days`, default 14) after which a recording it holds is
+  deleted, because the primary holds the history. The window is sized so the
+  database stays under 4 GB, and the hub refuses new uploads with a clear
+  error, rather than fill the disk, at 80 percent of its volume.
+- **Writes are batched, not per frame.** The standby hub takes the frames the
+  daemon uploads and commits them in groups, one commit every 2 seconds at
+  most, with the database in WAL mode and `synchronous=NORMAL`; a crash can
+  lose the last group, which the daemon re-sends because it resumes from the
+  last acknowledged offset (AD-AREQ3), so no recording is lost. The target is
+  fewer than 5 MB written per minute for 10 recording sessions.
+- **No search, no fan-out, no analytics.** The standby hub runs with the
+  features that read broadly off: no federated search index, no session
+  analytics, no WebUI static assets beyond the health route. It exists to
+  hold recordings and to answer `GET .../registration` and token introspection.
+- **Memory is capped.** The hub's unit has `MemoryMax=1200M` and the proxy's
+  `MemoryMax=800M`, leaving the host room for its exporters; the host's 8 GB
+  swap and zram stay a last resort, and use of swap during the load run is a
+  failed measurement.
+- **The proxy writes almost nothing.** Capture logging is off (or on a
+  bounded tmpfs of 64 MB). What it keeps on disk is what it must: the
+  refresh state of the logins it holds, the affinity records and the
+  capture-session records, a few small writes a minute.
+- **TLS without AES-NI.** The proxy terminates TLS for each session and
+  MITM-forwards it; on this CPU the cipher is ChaCha20-Poly1305, not AES-GCM.
+  Its CPU cost is part of HA-M4's measurement.
+- **Tokens with two hubs.** A device token is vouched for by the hub that
+  issued it. The fallback proxy introspects at the secondary hub, so
+  provisioning issues each device a token at both hubs
+  (`ah servers proxy register` per hub); the primary's registration and the
+  secondary's are independent authorities, as HA-Q2's recommended option
+  states. HA-M1 reads how the proxy's verifier is configured and changes it
+  to take its hub from its own configuration.
+- **The dossier is amended** in `metacraft-labs/infra`
+  (`docs/dossiers/macbook-2009.md` § 2): the two services join the live
+  services, the hard placement constraint now names them as the exception with
+  these budgets, and every other write-heavy service remains forbidden there.
+
+If HA-M4's numbers miss, the finding goes to the operator with the numbers;
+the placement is not loosened and no budget is relaxed to pass.
+
 ### Verification
 
 See HA-M1 and HA-M2 of

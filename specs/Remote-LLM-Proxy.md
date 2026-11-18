@@ -285,8 +285,8 @@ and the episode's start, end and how it ended stay visible for a month.
 ### High availability: RLP-AREQ8 to RLP-AREQ12
 
 ☐ Proposed on 2026-11-13; **not approved**: it needs the operator's approval
-and the answers to [HA-Q1 to HA-Q5](#open-questions) before any of it is
-built. The operator's request of 2026-11-13, verbatim: "Launch a campaign to
+and the answers to [HA-Q1 and HA-Q2](#open-questions) before any of it is
+built (HA-Q3 to HA-Q5 were decided on 2026-11-18). The operator's request of 2026-11-13, verbatim: "Launch a campaign to
 bring a better HA setup for my personal fleet - 2 proxies, a client that is
 aware of the selected account and automatically switches to a second proxy if
 the primary is down (the second proxy could be macbook-2009). The sticky
@@ -838,8 +838,9 @@ in the file named.
 
 ## Open Questions
 
-**HA-Q1 to HA-Q5 are open** (2026-11-13, for RLP-AREQ8 to RLP-AREQ12 and
-SR-AREQ5; each with the recommended option, to be put to the operator):
+**HA-Q1 and HA-Q2 are open** (2026-11-13, for RLP-AREQ8 to RLP-AREQ12; each
+with the recommended option, still to be put to the operator). **HA-Q3 to
+HA-Q5 were decided on 2026-11-18** and are recorded below.
 
 - **HA-Q1: how does a second proxy get a rotating login?** (a) _Recommended:_
   its own credential in the same account, from a second login (the two-level
@@ -857,22 +858,25 @@ SR-AREQ5; each with the recommended option, to be put to the operator):
   vault: it carries only the logins that are not rotating (Q59), which the
   proxies already hold, so it adds a replication design for no login.
 - **HA-Q3: where does a fallback hub run, and what does it hold?**
-  _Recommended:_ it receives recordings only, as the secondary hub of SR-AREQ5,
-  and runs on a host with disk and memory for it, **not** macbook-2009: its
-  dossier (infra `docs/dossiers/macbook-2009.md` §2, line 30) says "never
-  place write-heavy SQLite/WAL or large heap services here" and restricts
-  the host to "pure-RAM, zero-disk-write network probes, witnesses, and
-  cold-standby failover proxies" (Core 2 Duo P7350, 4 GiB, one 5400 RPM
-  disk at about 55 MB/s); the hub's database is about 20 GB.
-- **HA-Q4: automatic failover and calm failback?** _Recommended:_ automatic
-  failover; new sessions return to the primary after a 60-second hold,
-  running sessions stay on the fallback until it fails.
-- **HA-Q5: does macbook-2009 carry the fallback proxy?** _Recommended:_ yes,
-  as the cold-standby failover proxy its dossier names, under a disk-write
-  budget: capture logging off or on a bounded tmpfs, and only the small
-  state a proxy must keep (refresh tokens of the logins it holds, affinity
-  records, capture-session records), at most a few writes a minute. HA-M4
-  measures the budget and the load before the placement is accepted.
+  _Decided 2026-11-18 (operator, relayed by main-manager):_ on macbook-2009,
+  with the fallback proxy, "knowing the dossier limits it to cold-standby
+  proxies" (Core 2 Duo P7350 with no AES-NI, 4 GiB, one 5400 RPM disk at
+  about 55 MB/s, against a primary hub database of about 20 GB). It receives
+  recordings only (SR-AREQ5). Because the placement goes against the host's
+  dossier rule ("never place write-heavy SQLite/WAL or large heap services
+  here"), the design is bounded to fit it:
+  [Remote-LLM-Proxy-Launch.md § The standby host](Remote-LLM-Proxy-Launch.md#the-standby-host-macbook-2009),
+  and infra's dossier is amended to list both services (milestone HA-M4).
+- **HA-Q4: automatic failover and calm failback?** _Decided 2026-11-18:_
+  automatic failover; failback is calm, meaning the primary must be healthy
+  for a while before traffic moves back. The hold is 60 seconds for new
+  launches, and running sessions stay on the fallback until it fails
+  (RLP-AREQ12).
+- **HA-Q5: does macbook-2009 carry the fallback proxy?** _Decided
+  2026-11-18:_ yes, together with the fallback hub. Under the budget of
+  [the standby host](Remote-LLM-Proxy-Launch.md#the-standby-host-macbook-2009);
+  HA-M4 measures it, and a miss is reported to the operator rather than
+  worked around.
 
 The seven questions of the vault account registry (Q67-Q79) were
 resolved on 2026-10-26, each with its recommended option

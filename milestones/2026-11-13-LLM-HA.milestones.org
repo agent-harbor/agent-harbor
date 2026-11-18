@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: HA-M0: the operator approves RLP-AREQ8 to RLP-AREQ12 and SR-AREQ5 and answers HA-Q1 to HA-Q5 (Remote-LLM-Proxy.md § Open Questions); then the provider concurrent-login check. No implementation is dispatched before that approval.
+  :next_steps: HA-M0: the operator approves RLP-AREQ8 to RLP-AREQ12 and SR-AREQ5 and answers HA-Q1 and HA-Q2 (HA-Q3 to HA-Q5 were decided on 2026-11-18; Remote-LLM-Proxy.md § Open Questions); then the provider concurrent-login check. No implementation is dispatched before that approval.
   :last_updated: 2026-11-13
   :current_milestone: HA-M0
-  :executive_summary: Proposed: a second proxy (macbook-2009 as a cold standby) that the client fails over to while sessions run, carrying its account so the fallback adopts the stickiness binding; a launch and a running proxy that do not need a live hub; a second custodian for rotating logins that never shares a refresh-token family; a secondary hub that also receives recordings.
+  :executive_summary: Proposed: a second proxy and a recordings hub on macbook-2009 as the standby host that the client fails over to while sessions run, carrying its account so the fallback adopts the stickiness binding; a launch and a running proxy that do not need a live hub; a second custodian for rotating logins that never shares a refresh-token family; a secondary hub that also receives recordings.
   :END:
 
 * Introduction
@@ -17,7 +17,7 @@
   The requirements are RLP-AREQ8 to RLP-AREQ12 in Remote-LLM-Proxy.md and
   SR-AREQ5 in Session-Routing.md, from the operator's request of 2026-11-13
   (quoted in Remote-LLM-Proxy.md). They are *proposed*: this plan is not
-  dispatched until the operator approves them and answers HA-Q1 to HA-Q5.
+  dispatched until the operator approves them and answers HA-Q1 and HA-Q2 (HA-Q3 to HA-Q5 were decided on 2026-11-18).
 
   What the code already gives (checked 2026-11-13): the proxy selects the
   account and keeps the affinity record from its own store; the hub is on its
@@ -48,8 +48,8 @@
   | HA-M1 | one fresh sub-agent | nixos-ci-bare-* | os.linux | none |
   | HA-M2 | one fresh sub-agent | nixos-ci-bare-* | os.linux | none |
   | HA-M3 | one fresh sub-agent (infra and dotfiles) | nixos-ci-bare-* | os.linux, nix | enrolling the standby vault device; deploy |
-  | HA-M4 | one fresh sub-agent | macbook-2009 (the real host) | os.linux | starting the standby there |
-  | HA-M5 | one fresh sub-agent | nixos-ci-bare-* | os.linux | hosting choice and deploy |
+  | HA-M4 | one fresh sub-agent | macbook-2009 (the real host) | os.linux | starting both standby services there; merging the dossier amendment |
+  | HA-M5 | one fresh sub-agent | nixos-ci-bare-* | os.linux | deploy |
   | HA-M6 | one fresh sub-agent and a separate reviewer | nixos-ci-bare-* | os.linux | the live drill, if wanted |
   | HA-M7 | one fresh sub-agent | nixos-ci-bare-* | os.linux, nix | deploy; alert delivery (observability-mgr) |
 
@@ -74,7 +74,7 @@
 *** Deliverables
     - [X] Requirements and designs written in the specs that own them (Remote-LLM-Proxy.md, -Launch.md, -Account-Selection.md, -Held-Login-Custody.md, -Trust.md, Session-Routing.md).
     - [X] This plan.
-    - [ ] The operator's approval, naming who approved, and the answers to HA-Q1 to HA-Q5 recorded in the specs, replacing § Open Questions.
+    - [ ] The operator's approval, naming who approved, and the answers to HA-Q1 and HA-Q2 recorded in the specs, replacing § Open Questions (HA-Q3 to HA-Q5 are recorded, operator decision of 2026-11-18).
     - [ ] A recorded check, per provider (Claude Code, Codex, Grok, Amp), that a second login of one account does not revoke the first and that both refresh for 48 hours without a reuse error. A provider that fails is listed in Held-Login-Custody.md § A second custodian as served by the primary only.
     - [ ] A fixture provider that revokes a token family on refresh-token reuse, for the tests of HA-M3 and HA-M6.
 
@@ -229,31 +229,46 @@
       description: A nix evaluation check on the standby machine configuration: no fleet-hub unit, the secrets are agenix references, and no address is a literal.
       status: pending
 
-** HA-M4: macbook-2009 as the cold standby: load and disk budget
+** HA-M4: macbook-2009 as the standby host: proxy and recordings hub, within a budget
    :PROPERTIES:
    :status: planned
-   :depends_on: HA-M2 HA-M3
-   :complexity: medium
+   :depends_on: HA-M2 HA-M3 HA-M5
+   :complexity: large
    :requires: os.linux
    :END:
 
-   Serves RLP-AREQ8; HA-Q5. The host's dossier (infra docs/dossiers/macbook-2009.md §2) restricts it to zero-disk-write probes and cold-standby failover proxies, and no capacity evidence exists today.
+   Serves RLP-AREQ8, SR-AREQ5; HA-Q3 to HA-Q5, decided by the operator on 2026-11-18: both fallbacks run on macbook-2009 although its dossier (infra docs/dossiers/macbook-2009.md §2) restricts it to cold-standby proxies. The design is Remote-LLM-Proxy-Launch.md § The standby host. A miss against the budget is reported to the operator with the numbers; it is not worked around and no budget is relaxed.
 
    | Role | Executor | Notes |
    |------+----------+-------|
-   | Measurement | fresh sub-agent on the real macbook-2009 | needs the standby started there: the operator's decision |
-   | Sizing input | the primary's metrics | peak concurrent open sessions over 30 days |
+   | Dossier amendment | fresh sub-agent, PR to metacraft-labs/infra | its own process; adds both services, names them the exception with the budgets |
+   | Standby configuration | same sub-agent, infra machines/server/macbook-2009 | declarative; fleet-hub.nix modelled on macbook-2012's, with the standby profile |
+   | Measurement | fresh sub-agent on the real macbook-2009 | starting the services there is the operator's decision |
+   | Sizing input | the primary's metrics | peak concurrent open sessions and recording rate over 30 days |
 
 *** Deliverables
-    - [ ] The standby's configuration with capture logging off or on a bounded tmpfs, and the writes the proxy must keep enumerated.
-    - [ ] A load run through the standby at the primary's measured peak (at least 20 concurrent streaming sessions), with CPU, memory, added latency and bytes written per minute recorded.
-    - [ ] The accept or reject of macbook-2009 as the placement, written into the spec.
+    - [ ] The standby hub profile: empty start, `standby.retention-days` (default 14), batched commits (at most one per 2 seconds, WAL, synchronous NORMAL), refuse uploads at 80 percent of the volume, search and analytics off.
+    - [ ] The standby proxy profile: capture logging off or on a 64 MB tmpfs; the writes it must keep enumerated.
+    - [ ] systemd limits in the host configuration: MemoryMax 1200M for the hub and 800M for the proxy.
+    - [ ] The dossier amended in metacraft-labs/infra through its own PR, the stale line naming high-mem-server's hub corrected in the same change.
+    - [ ] A load run at the primary's measured peak (at least 20 concurrent streaming sessions through the proxy, and 10 recording sessions to the hub at once) on the real host, with CPU, memory, swap, added latency and bytes written per minute recorded.
+    - [ ] The result written into the spec: accepted, or the numbers that missed, reported to the operator.
 
 *** Verification
     - test_name: ha_m4_macbook_2009_carries_the_measured_peak_within_budget
-      description: At the primary's measured peak, added latency p95 is under 150 ms, CPU under 80 percent, and sustained writes under 1 MB per minute. The numbers are recorded; a miss rejects the placement.
+      description: At the primary's measured peak, with both services running, proxy added latency p95 is under 150 ms, CPU under 80 percent, no swap used, and sustained writes under 5 MB per minute. The numbers are recorded; a miss is reported, not tuned away.
       status: pending
-      negative_control: With capture logging on, the write budget is exceeded, which shows the measurement can fail.
+      negative_control: With proxy capture logging on, the write budget is exceeded, which shows the measurement can fail.
+    - test_name: ha_m4_standby_hub_keeps_every_recording_across_a_crash
+      description: The standby hub is SIGKILLed mid-upload; after restart the daemon resumes from the last acknowledged offset and the recording equals the local one, though the last commit group was lost.
+      status: pending
+    - test_name: ha_m4_standby_hub_stays_bounded
+      description: With retention at 1 day and a simulated 3 days of recordings, recordings older than the window are gone and the database stays under its size bound; at 80 percent volume use new uploads are refused with the documented error and the primary is unaffected.
+      status: pending
+      negative_control: With retention disabled the database passes the bound.
+    - test_name: ha_m4_standby_host_configuration_is_declarative
+      description: A nix evaluation check on the macbook-2009 configuration: both units exist with the memory limits, secrets are agenix references, and no address is a literal.
+      status: pending
 
 ** HA-M5: A secondary hub for recordings
    :PROPERTIES:
@@ -264,12 +279,12 @@
    :external_prereqs: SR-M2 in milestones/2026-11-04-Session-Routing.milestones.org
    :END:
 
-   Serves SR-AREQ5. Not macbook-2009 (HA-Q3); the host is the operator's choice.
+   Serves SR-AREQ5. The secondary hub runs on macbook-2009 (HA-Q3, decided 2026-11-18); the daemon side here is host-independent, and the host's budget is HA-M4's.
 
    | Role | Executor | Notes |
    |------+----------+-------|
    | Implementation with SR-M2 | fresh sub-agent, own worktree | crates ah-server (direct_upstream.rs, uploader.rs), ah-cli |
-   | Hosting and deploy | operator | a host with disk and memory for a hub |
+   | Deploy to macbook-2009 | operator | with HA-M4 |
 
 *** Deliverables
     - [ ] A secondary hub setting; the daemon uploads a routed session to its secondary independently (AD-AREQ5); the local copy kept until both acknowledge.

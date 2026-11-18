@@ -101,8 +101,10 @@ session moved.
 
 ### SR-AREQ5: A secondary hub also receives a session's recording
 
-☐ Proposed 2026-11-13; waits for the operator's approval (HA-Q3 in
-[Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#open-questions)). Operator request,
+☐ Proposed 2026-11-13; waits for the operator's approval; its placement was decided on 2026-11-18
+(HA-Q3 in [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#open-questions)): the
+secondary hub runs on macbook-2009 under the bounded design of
+[Remote-LLM-Proxy-Launch.md § The standby host](Remote-LLM-Proxy-Launch.md#the-standby-host-macbook-2009). Operator request,
 2026-11-13: "Since our federated hub design allows for sessions to be
 synchronized with eventual consistency (right?), we can potentially also
 introduce a fallback hub logic for the session recording aspects as well."
