@@ -264,6 +264,69 @@ describe('TaskDetailsShell', () => {
       }
     });
 
+    it('widens the sidebar to the full width when a drag goes on past its widest', () => {
+      const { onExpandedChange, expanded } = renderResizable();
+      const left = screen.getByTestId('task-details-left-resize-handle');
+      const panel = screen.getByTestId('task-details-task-list-panel');
+      // 1440 px, the files at 384: the left sidebar stops at 1440 - 384 - 360 = 696.
+      fireEvent.pointerDown(left, { button: 0, clientX: 288, pointerId: 1 });
+      for (let x = 328; x <= 728; x += 40)
+        fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
+      expect(panel.style.width).toBe('696px');
+      expect(onExpandedChange).not.toHaveBeenCalled();
+      // The pointer goes on, in small steps, beyond the overshoot.
+      for (let x = 768; x <= 808; x += 40)
+        fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
+      expect(onExpandedChange).toHaveBeenLastCalledWith('left');
+      expect(expanded()).toBe('left');
+      fireEvent.pointerUp(window, { pointerId: 1 });
+      expect(panel.style.width).toBe('100%');
+      expect(panel.style.transition).toContain('150ms ease-out');
+    });
+
+    it('drags from the widths as drawn in a shell too narrow for both sidebars', () => {
+      // A 1000 px shell: the files are drawn at 1000 - 288 - 360 = 352, not 384.
+      const observers: Array<() => void> = [];
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(callback: () => void) {
+            observers.push(callback);
+          }
+          observe() {}
+          disconnect() {}
+        },
+      );
+      try {
+        const { onExpandedChange, expanded } = renderResizable();
+        Object.defineProperty(screen.getByTestId('task-details-shell'), 'clientWidth', {
+          configurable: true,
+          value: 1000,
+        });
+        for (const notify of observers) notify();
+        const left = screen.getByTestId('task-details-left-resize-handle');
+        const panel = screen.getByTestId('task-details-task-list-panel');
+        expect(panel.style.width).toBe('288px');
+        expect(left.getAttribute('aria-valuemax')).toBe('288');
+        // Dragging right never narrows the sidebar, nor widens it to the full
+        // width before the overshoot.
+        fireEvent.pointerDown(left, { button: 0, clientX: 288, pointerId: 1 });
+        for (let x = 308; x <= 358; x += 10) {
+          fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
+          expect(panel.style.width).toBe('288px');
+        }
+        expect(onExpandedChange).not.toHaveBeenCalled();
+        fireEvent.pointerMove(window, { clientX: 378, pointerId: 1 });
+        expect(expanded()).toBe('left');
+        // The rest of the drag leaves the widening's animation on.
+        fireEvent.pointerMove(window, { clientX: 398, pointerId: 1 });
+        expect(panel.style.transition).toContain('150ms ease-out');
+        fireEvent.pointerUp(window, { pointerId: 1 });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it('ends a drag when the pointer is cancelled', () => {
       renderResizable();
       const left = screen.getByTestId('task-details-left-resize-handle');

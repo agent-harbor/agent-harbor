@@ -1,0 +1,57 @@
+#+TITLE: A cow-overlay branch of a directory that is not its own dataset clones the whole parent dataset
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: nixos-ci-bare-002, =ah branch create --cwd ~/ah/dev --fs-snapshots zfs --working-copy cow-overlay=, branches branch-e11a238e (2026-11-12) and branch-9d5db895 (2026-11-18)
+  :area: ah branch creation, ZFS provider (workspace dataset selection), specs/FS-Snapshots/
+  :severity: high (one long-lived branch pinned 1.12 TB and filled the host's pool; the fleet guide's branch workflow assumes a branch costs only what it changes)
+  :END:
+
+* Observed
+
+  =~/ah/dev= on nixos-ci-bare-002 is a directory inside the =zfs_root/root/home= dataset, not a
+  dataset of its own. =ah branch create= on it with the ZFS provider snapshots and clones the
+  whole parent dataset, all of =/home=:
+
+  - the branch clone is =zfs_root/root/home-ah_branch_branch-<id>=, a clone of
+    =zfs_root/root/home@ah_snapshot_branch-<id>=;
+  - the origin snapshot of the branch created on 2026-11-12 reached 1.12 TB used, because
+    every byte the home dataset changed or freed afterwards (builds, caches, other sessions'
+    workspaces) stays referenced by the snapshot; the 2026-11-18 branch's snapshot grew from
+    229 GB to 280 GB in 30 minutes;
+  - freeing files on =/home= (for example the 169 GB of idle test executables main-manager
+    pruned) frees nothing while a snapshot references them.
+
+  The pool then reached 0 bytes free; sessions failed with ENOSPC, and =ah branch rm= failed
+  with "database or disk is full".
+
+* Expected
+
+  A branch costs only what the branch changes (fleet guide, "Workspaces from Agent Harbor
+  branches"; =specs/FS-Snapshots/FS-Snapshots-Overview.md= "Build-Cache Warmth in Isolated
+  Branches"). Either the workspace root is its own dataset, so a branch snapshots only
+  that, or branch creation refuses (or warns with the pinned size) when the working directory
+  is not a dataset root, and the retention rule of the snapshot cap (300 GB) is enforced at
+  creation, not only reported by =measure-snapshots=.
+
+* Evidence
+
+  - =zfs list -t all | grep ah_=: the clone (223 GB) and snapshot (1.12 TB) of branch-e11a238e,
+    and the clone (51 GB) and snapshot (229 to 280 GB) of branch-9d5db895, all on =zfs_root/root/home=.
+  - =df -h /home / /nix= at 0 B available on 2026-11-18 about 17:12.
+  - The companion issue =2026-11-18-a-driver-branch-is-reclaimed-in-the-registry-while-its-zfs-clone-and-snapshot-survive.org=
+    (the daemon marked both branches' intents terminated while the datasets existed).
+
+* Suggested direction
+
+  Make the base workspace directories datasets (the fleet's =~/ah= and =~/m= layouts), or make
+  =ah branch create= resolve the dataset root of the workspace and refuse a non-root
+  directory under the ZFS provider unless told to clone the whole parent. Until then, long-lived
+  drivers should not hold a branch of a directory inside =/home= on a host with little free space.
+
+* Related
+
+  - =docs/old-school-tmux-home-fleet-development.md= (dotfiles) "Workspaces from Agent Harbor branches".
+  - Reported by agent-upgrades' manager; recorded by =supervision-mgr=.

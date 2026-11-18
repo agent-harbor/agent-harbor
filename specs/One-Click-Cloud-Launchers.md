@@ -190,13 +190,37 @@ third combination: **the single-owner hub's own database, on PostgreSQL.**
   and also overrides `AH_HUB_POSTGRES_URL` through `environment` (a remote PostgreSQL, a password
   in a file-backed URL) is on their own for that connection; the mode and its checks are the same.
 
-_Not settled by the 2026-11-15 decision, `approval: pending` (see the milestone's Spec Changes):_
-two stores of the SQLite hub are not yet portable to PostgreSQL. The notification-routing store
-(`/api/v1/notification-routes`, `ah-notification-routing`) opens its own SQLite pool and answers
-`503` in this mode, and the per-host daemon state that is addressed by file path (the
-agent-notification queue writer, the recorder's own database, the account-limits snapshot import)
-still uses `daemon.sqlite` on the volume. Whether these move to PostgreSQL, or stay a documented
-limit of the profile, is for the operator to decide.
+**Where each store lives in this mode** (operator decisions 2026-11-17, relayed by
+fm-mgr; `approval: approved 2026-11-17` in the milestone's Spec Changes):
+
+- **The notification-routing store and the notification inbox are in the hub's
+  PostgreSQL.** They are hub state: what the hub routes, what it told its owner and
+  what the owner answered. The routing configuration behind
+  `/api/v1/notification-routes` (the `notification_routes` table; the resolver reads
+  it too) and the inbox tables behind `/api/v1/notifications` (`notifications` and
+  `notification_deliveries`) are tables of the single-owner PostgreSQL database,
+  split out of the agent-notification queue's SQLite file. The route and inbox
+  endpoints answer as they do on SQLite instead of `503`, every query keeps the
+  mandatory `org_id` predicate, and the SQLite copies of these three tables are
+  never read or written (they remain in the per-host file only because its
+  genesis migration creates them, empty). The crate that owns the tables
+  (`ah-notification-routing`) creates and validates them itself on every start
+  (`pg-migrations/`, under a PostgreSQL advisory lock, refusing a table that lost
+  a column), so the hosted multi-tenant schema and its tenant-isolation
+  classification are unchanged. A hub that cannot create them stops the start; it
+  never falls back to SQLite. Nothing flows from the per-host queue into the hub
+  inbox: the router writes the inbox itself when a notification is published, and
+  the agent-session sink writes the queue as one of that notification's
+  deliveries.
+- **Per-host daemon state stays on local SQLite, by design.** The
+  agent-notification queue writer (`agent_session_events` and its reader cursors),
+  the recorder's own database and the account-limits snapshot import address a
+  file path on the machine that runs the daemon: they describe that machine (its
+  agent sessions, its recordings, the accounts logged in on it), not the hub's
+  shared configuration, so they are per-machine state by design and an intended
+  property of the profile, not a gap in it. The file is the daemon database
+  path (`--db-path` / `AH_DAEMON_DB_PATH`); the server refuses to build in this
+  mode without it.
 
 The NixOS module `services.agent-harbor.fleet-hub` selects the profile and the layout with
 `dataVolume.enable`, `dataVolume.device` (declares the `ext4`, `nosuid,nodev` mount),

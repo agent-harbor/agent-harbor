@@ -7,16 +7,22 @@
  * (WTA-AREQ3/4), and its View. Navigation is recorded; no network.
  */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
 import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
-import { createStandInWorkspaceSidebarServices, type StandInSidebarOptions } from '../stand-in';
+import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import {
+  createStandInCardServices,
+  createStandInWorkspaceSidebarServices,
+  type StandInSidebarOptions,
+} from '../stand-in';
 import { WorkspaceSidebar } from '../WorkspaceSidebar';
 import {
+  CARD_MIN_WIDTH,
   createWorkspaceSidebarVM,
   type SidebarSelection,
   type WorkspaceSidebarVM,
@@ -358,5 +364,114 @@ describe('the left sidebar', () => {
     );
     expect((await screen.findByTestId('sidebar-error')).textContent).toContain('500');
     await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+});
+
+describe('the widened sidebar (the operator, 2026-11-18)', () => {
+  it('shows rows while narrow, and the dashboard cards from the card width up', async () => {
+    const { vm, sidebar, loaded } = setup();
+    await loaded();
+    vm.setWidth(320);
+    expect(sidebar.hasAttribute('data-cards')).toBe(false);
+    expect(sidebar.querySelector('[data-testid="task-card"]')).toBeNull();
+    expect(sidebar.querySelector('[data-node="session"][data-id="sess-typeahead"]')).toBeTruthy();
+
+    vm.setWidth(CARD_MIN_WIDTH);
+    expect(sidebar.hasAttribute('data-cards')).toBe(true);
+    // The other sessions are the dashboard's session cards...
+    const card = await waitFor(() => {
+      const el = sidebar.querySelector<HTMLElement>(
+        '[data-card="session"][data-id="sess-typeahead"] [data-testid="task-card"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(card.querySelector('[data-testid="session-card-status-line"]')).toBeTruthy();
+    expect(card.querySelector('[data-testid="session-activity-rows"]')).toBeTruthy();
+    // ...and conversations and initiatives sit in the same card frame.
+    for (const kind of ['conversation', 'initiative']) {
+      const frame = sidebar.querySelector<HTMLElement>(
+        `[data-testid="sidebar-card"][data-card="${kind}"]`,
+      );
+      expect(frame, kind).toBeTruthy();
+      for (const cls of SESSION_CARD_FRAME.split(' '))
+        expect(frame!.classList, kind).toContain(cls);
+    }
+  });
+
+  it('lays the cards out in 2, 3 and 4 columns by container queries', async () => {
+    const { sidebar, loaded } = setup();
+    await loaded();
+    const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
+    for (const cls of [
+      '@min-[600px]:grid-cols-2',
+      '@min-[900px]:grid-cols-3',
+      '@min-[1200px]:grid-cols-4',
+    ])
+      expect(grid.classList).toContain(cls);
+  });
+
+  it('shows cards at the full width whatever was measured', async () => {
+    const navigate = vi.fn();
+    const services = createStandInWorkspaceSidebarServices({ navigate });
+    render(() => (
+      <WorkspaceSidebar
+        vm={createWorkspaceSidebarVM(services, {
+          selection: () => null,
+          fullWidth: () => true,
+          toggleFullWidth: () => undefined,
+        })}
+      />
+    ));
+    await waitFor(() => expect(screen.getAllByTestId('task-card').length).toBeGreaterThan(0));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('keeps its own full width when the page gives none, without navigating', async () => {
+    const navigate = vi.fn();
+    const services = createStandInWorkspaceSidebarServices({ navigate });
+    let vm!: WorkspaceSidebarVM;
+    render(() => {
+      vm = createWorkspaceSidebarVM(services, { selection: () => null });
+      return <WorkspaceSidebar vm={vm} />;
+    });
+    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    expect(vm.fullWidth()).toBe(true);
+    expect(screen.getByTestId('left-sidebar-fullscreen').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
+    expect(vm.fullWidth()).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("a card opens its session; its Stop and Share reach the sidebar's services", async () => {
+    const cards = createStandInCardServices();
+    const { vm, sidebar, loaded, navigate } = setup({ kind: 'new' }, { cards });
+    await loaded();
+    vm.setWidth(1280);
+    const card = await waitFor(() => {
+      const el = sidebar.querySelector<HTMLElement>(
+        '[data-card="session"][data-id="sess-typeahead"] [data-testid="task-card"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    fireEvent.click(card.querySelector('[data-testid="task-title-link"]')!);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith('/tasks/sess-typeahead');
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Stop session' }));
+    await waitFor(() =>
+      expect(cards.actions).toContainEqual({ kind: 'stop', id: 'sess-typeahead' }),
+    );
+    // The stand-in's event stream answers with the new status, as the server's does.
+    await waitFor(() => expect(within(card).getByText('Stopped')).toBeTruthy());
+
+    fireEvent.click(within(card).getByTestId('task-share-button'));
+    fireEvent.click(await screen.findByTestId('share-create-button'));
+    await waitFor(() =>
+      expect((screen.getByTestId('share-url-output') as HTMLTextAreaElement).value).toContain(
+        'ahfs-typeahead',
+      ),
+    );
   });
 });

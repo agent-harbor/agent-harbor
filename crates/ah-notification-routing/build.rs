@@ -15,8 +15,17 @@
 //! digest of the tree.
 
 fn main() {
-    ah_db_migrations::build_script::run(&[ah_db_migrations::build_script::EmbeddedRoot {
-        const_name: "NOTIFICATION_EMBEDDED_SET",
-        root: "migrations",
-    }]);
+    ah_db_migrations::build_script::run(&[
+        ah_db_migrations::build_script::EmbeddedRoot {
+            const_name: "NOTIFICATION_EMBEDDED_SET",
+            root: "migrations",
+        },
+        // The PostgreSQL routing schema of the single-owner mode
+        // (`postgres_routes`), a root of its own so the SQLite runner's set is
+        // untouched.
+        ah_db_migrations::build_script::EmbeddedRoot {
+            const_name: "NOTIFICATION_POSTGRES_EMBEDDED_SET",
+            root: "pg-migrations",
+        },
+    ]);
 }
