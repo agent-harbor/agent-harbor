@@ -490,9 +490,19 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   );
 }
 
+/** A row's clickable tag: above the row's stretched title button. */
+const TAG_BUTTON =
+  'relative z-10 cursor-pointer rounded hover:text-brand focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50';
+
 /** A history entry the tree does not hold: a chat, or a coding session the history index found. */
 function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: WorkspaceSidebarVM }) {
   const chat = () => props.item.sessionKind === 'chat';
+  // The label shows the account email, else the browser profile, so the filter follows suit.
+  const account = () => props.item.accountEmail || props.item.profileName || null;
+  const addAccountFilter = () => {
+    if (props.item.accountEmail) props.vm.addFilter('account', props.item.accountEmail);
+    else if (props.item.profileName) props.vm.addFilter('profile', props.item.profileName);
+  };
   return (
     <Row
       node="history"
@@ -513,7 +523,22 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
       }
       trailing={
         <>
-          <AgentTag agent={props.item.provider} />
+          <Show when={props.item.provider}>
+            {provider => (
+              <button
+                type="button"
+                class={`flex-none border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium tracking-wide text-muted uppercase ${TAG_BUTTON}`}
+                title={`Filter by provider:${provider().toLowerCase()}`}
+                data-testid={`chat-history-sidebar-provider-${props.item.id}`}
+                onClick={event => {
+                  event.stopPropagation();
+                  props.vm.addFilter('provider', provider());
+                }}
+              >
+                {provider()}
+              </button>
+            )}
+          </Show>
           <Present when={formatLastActivity(props.item.updatedAt)}>
             {label => (
               <time
@@ -525,6 +550,36 @@ function HistoryEntryRow(props: { item: ChatHistorySessionItemDto; vm: Workspace
               </time>
             )}
           </Present>
+        </>
+      }
+      second={
+        <>
+          <Show when={account()}>
+            {label => (
+              <div class="mt-0.5 ml-4 flex min-w-0">
+                <button
+                  type="button"
+                  class={`truncate text-left font-mono text-[10px] text-muted ${TAG_BUTTON}`}
+                  title={
+                    props.item.accountEmail
+                      ? `Filter by account:${props.item.accountEmail}`
+                      : `Filter by profile:${props.item.profileName ?? ''}`
+                  }
+                  data-testid={`chat-history-sidebar-account-${props.item.id}`}
+                  onClick={event => {
+                    event.stopPropagation();
+                    addAccountFilter();
+                  }}
+                >
+                  {label()}
+                </button>
+              </div>
+            )}
+          </Show>
+          {/* A keyword search's match, as the server quotes it. */}
+          <Show when={props.item.snippet}>
+            <div class="mt-0.5 ml-4 line-clamp-2 text-[10px] text-muted">{props.item.snippet}</div>
+          </Show>
         </>
       }
       onOpen={() => props.vm.openSession(props.item.id)}

@@ -27,7 +27,11 @@ import {
   type ChatHistorySessionsResponseDto,
 } from '../../pages/task-details/history-types';
 import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
-import type { ProgressTarget, WorkspaceSidebarServices } from './workspace-sidebar-services';
+import type {
+  ProgressTarget,
+  SidebarUrlQuery,
+  WorkspaceSidebarServices,
+} from './workspace-sidebar-services';
 import {
   campaignPlan,
   initiativePlan,
@@ -148,8 +152,29 @@ async function liveMilestones(target: ProgressTarget): Promise<ProgressPlan> {
   }
 }
 
+/**
+ * The page URL's `?q=` from the router's search parameters, for
+ * `WorkspaceSidebarServices.urlQuery`.
+ */
+export function routerUrlQuery(
+  searchParams: () => Record<string, string | string[] | undefined>,
+  setSearchParams: (
+    params: Record<string, string | undefined>,
+    options?: { replace?: boolean },
+  ) => void,
+): SidebarUrlQuery {
+  return {
+    read: () => {
+      const q = searchParams()['q'];
+      return typeof q === 'string' ? q : '';
+    },
+    write: query => setSearchParams({ q: query === '' ? undefined : query }, { replace: true }),
+  };
+}
+
 export function createLiveWorkspaceSidebarServices(
   navigate: (path: string) => void,
+  urlQuery?: SidebarUrlQuery,
 ): WorkspaceSidebarServices {
   const api = sharedHomeApi();
   return {
@@ -159,5 +184,6 @@ export function createLiveWorkspaceSidebarServices(
     navigate,
     pollMs: HOME_POLL_MS,
     mocked: api.mocked,
+    ...(urlQuery ? { urlQuery } : {}),
   };
 }

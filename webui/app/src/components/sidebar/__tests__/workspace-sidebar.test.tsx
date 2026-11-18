@@ -273,6 +273,69 @@ describe('the left sidebar', () => {
     expect(row('chat-inbox-triage')).toBeNull();
   });
 
+  it('mirrors the search in ?q=: opens with it, writes it once typing pauses, follows outside changes', async () => {
+    const [q, setQ] = createSignal('flaky');
+    const write = vi.fn((value: string) => setQ(value));
+    const { vm, row, loaded, navigate } = setup({ kind: 'new' }, { urlQuery: { read: q, write } });
+    await loaded();
+    // A bookmarked filtered view opens filtered, with History open.
+    expect(vm.query()).toBe('flaky');
+    expect(vm.historyOpen()).toBe(true);
+    await waitFor(() =>
+      expect(vm.historyRows().map(r => (r.kind === 'session' ? r.node.id : r.item.id))).toEqual([
+        'sess-flaky-ci',
+      ]),
+    );
+    expect(write).not.toHaveBeenCalled();
+
+    vm.setQuery('keychain');
+    await waitFor(() => expect(write).toHaveBeenLastCalledWith('keychain'));
+    await waitFor(() => expect(row('chat-keychain')).toBeTruthy());
+
+    // Back/forward: the address changes, the box and the list follow, nothing is written back.
+    write.mockClear();
+    setQ('inbox');
+    expect(vm.query()).toBe('inbox');
+    await waitFor(() => expect(row('chat-inbox-triage')).toBeTruthy());
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(write).not.toHaveBeenCalled();
+
+    // A row opened from the filtered view keeps the query.
+    vm.openSession('sess-done');
+    expect(navigate).toHaveBeenLastCalledWith('/tasks/sess-done?q=inbox');
+  });
+
+  it("adds a history entry's provider and account tags to the search", async () => {
+    const items = [
+      {
+        id: 'chat-bo',
+        sessionKind: 'chat' as const,
+        provider: 'ChatGPT',
+        externalId: 'chat-bo',
+        title: 'Notes with Bo',
+        createdAt: '2026-11-16T09:12:00Z',
+        updatedAt: '2026-11-16T09:12:00Z',
+        turnCount: 3,
+        encryptedAtRest: true,
+        accountEmail: 'bo@example.test',
+      },
+    ];
+    const { vm, loaded, navigate } = setup(
+      { kind: 'new' },
+      { readHistory: async () => ({ ok: true, items }) },
+    );
+    await loaded();
+    fireEvent.click(screen.getByTestId('sidebar-history-toggle'));
+    fireEvent.click(await screen.findByTestId('chat-history-sidebar-provider-chat-bo'));
+    expect(vm.query()).toBe('provider:chatgpt');
+    fireEvent.click(screen.getByTestId('chat-history-sidebar-account-chat-bo'));
+    expect(vm.query()).toBe('provider:chatgpt account:bo@example.test');
+    // A second click adds nothing, and a tag does not open the row.
+    fireEvent.click(screen.getByTestId('chat-history-sidebar-account-chat-bo'));
+    expect(vm.query()).toBe('provider:chatgpt account:bo@example.test');
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it('says in History when the daemon wants a sign-in', async () => {
     const { loaded } = setup(
       { kind: 'new' },

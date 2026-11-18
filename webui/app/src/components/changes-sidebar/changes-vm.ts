@@ -195,16 +195,23 @@ export function tabHasContent(
 
 /**
  * RS-AREQ13: open on what needs the operator, else on the first tab with
- * content. (The "Needs you" strip sits above the tabs, so it is not a tab.)
+ * content, else on `fallback` (AREQs by default; the task page's Code, whose
+ * own diff view has content the scope's record may lack). (The "Needs you"
+ * strip sits above the tabs, so it is not a tab.)
  */
 export function chooseInitialTab(input: {
   needsApproval: number;
   groups: readonly ScopeGroup[];
   milestones?: readonly MilestoneReview[];
+  fallback?: SidebarTabId;
 }): SidebarTabId {
   if (input.needsApproval > 0) return 'areqs';
   const order: SidebarTabId[] = ['areqs', 'spec', 'tests', 'implementation', 'code'];
-  return order.find(tab => tabHasContent(input.groups, tab, input.milestones)) ?? 'areqs';
+  return (
+    order.find(tab => tabHasContent(input.groups, tab, input.milestones)) ??
+    input.fallback ??
+    'areqs'
+  );
 }
 
 /** The spec files of a scope with a one-line summary each (the Spec Changes tab). */

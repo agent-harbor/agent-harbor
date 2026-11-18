@@ -12,9 +12,9 @@
  * History group, where the chats it finds are listed.
  *
  * Covered: keyboard completion of keys and values, the panel and the text
- * staying in sync both ways, the sign-in and step-up notices in the History
- * group, and the removed All/Coding/Chat toggle. (The sidebar no longer mirrors
- * its query in `?q=` nor has tag buttons on its rows.)
+ * staying in sync both ways, tag clicks adding a filter, the `?q=` URL
+ * round-trip, the sign-in and step-up notices in the History group, and the
+ * removed All/Coding/Chat toggle.
  *
  * Why the REST endpoints are stubbed with `page.route`: these tests are about
  * what the sidebar does with the query text (completion, rewriting, the URL,
@@ -186,15 +186,17 @@ async function expectLastSessionsQuery(
     .toBe(want);
 }
 
-/** Opens the task page with the left sidebar's History group open. */
-async function openTask(page: Page): Promise<void> {
-  await page.goto(`/tasks/${TASK_ID}`, { waitUntil: 'domcontentloaded' });
+/** Opens the task page (with `?q=query` when given) and the left sidebar's History group. */
+async function openTask(page: Page, query?: string): Promise<void> {
+  const search = query === undefined ? '' : `?${new URLSearchParams({ q: query }).toString()}`;
+  await page.goto(`/tasks/${TASK_ID}${search}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
     timeout: 45_000,
   });
   await expect(page.getByTestId('task-details')).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('history-search')).toBeVisible();
-  await page.locator('[data-testid="sidebar-history-toggle"]:visible').click();
+  // A query in the URL opens History by itself.
+  if (!query) await page.locator('[data-testid="sidebar-history-toggle"]:visible').click();
 }
 
 /** A row of the History group (a chat the history search found). */
@@ -538,5 +540,64 @@ test.describe('History sidebar filters (HSF3)', () => {
       'aria-pressed',
       'true',
     );
+  });
+
+  test('history_tag_click_adds_filter', async ({ page }) => {
+    const requests = await installRoutes(page);
+    await openTask(page);
+    await page.getByTestId(`chat-history-sidebar-provider-${CHAT_ITEM.id}`).click();
+    await expect(searchInput(page)).toHaveValue('provider:chatgpt');
+    await page.getByTestId(`chat-history-sidebar-account-${CHAT_ITEM.id}`).click();
+    await expect(searchInput(page)).toHaveValue('provider:chatgpt account:bo@example.test');
+    // The list narrows to that account: the request carries it, and the
+    // account's chat is still listed.
+    await expectLastSessionsQuery(requests, {
+      provider: 'chatgpt',
+      account: 'bo@example.test',
+    });
+    await expect(historyRow(page, CHAT_ITEM.id)).toBeVisible();
+    // A second click adds nothing.
+    await page.getByTestId(`chat-history-sidebar-account-${CHAT_ITEM.id}`).click();
+    await expect(searchInput(page)).toHaveValue('provider:chatgpt account:bo@example.test');
+  });
+
+  // Typing on while `?q=` writes happen keeps every keystroke, and the URL
+  // ends on the final text.
+  test('history_query_url_follows_continued_typing', async ({ page }) => {
+    await installRoutes(page);
+    await openTask(page);
+    let expected = '';
+    for (let i = 0; i < 8; i++) {
+      const word = `${i === 0 ? '' : ' '}w${i}`;
+      expected += word;
+      await typeAtEnd(page, word);
+      // Around the debounce, so writes are in flight while typing goes on.
+      await page.waitForTimeout(150 + 20 * i);
+    }
+    await expect(searchInput(page)).toHaveValue(expected);
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get('q'), { timeout: 10_000 })
+      .toBe(expected);
+    await expect(searchInput(page)).toHaveValue(expected);
+  });
+
+  test('history_query_url_round_trip', async ({ page }) => {
+    const requests = await installRoutes(page);
+    await openTask(page);
+    await typeAtEnd(page, 'provider:claude notes');
+    await expect(page).toHaveURL(/[?&]q=provider%3Aclaude(\+|%20)notes/, { timeout: 10_000 });
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
+      timeout: 45_000,
+    });
+    await expect(searchInput(page)).toHaveValue('provider:claude notes');
+    await expectLastSessionsQuery(requests, { provider: 'claude', q: 'notes' });
+
+    // A bookmarked filtered view opens as such.
+    await openTask(page, 'kind:chat');
+    await expect(searchInput(page)).toHaveValue('kind:chat');
+    await expectLastSessionsQuery(requests, { kind: 'chat' });
+    await expect(historyRow(page, CHAT_ITEM.id)).toBeVisible();
   });
 });

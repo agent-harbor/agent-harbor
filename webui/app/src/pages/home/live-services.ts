@@ -8,6 +8,7 @@
  */
 
 import { createRoot, createSignal } from 'solid-js';
+import { useSearchParams } from '@solidjs/router';
 
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
@@ -16,6 +17,7 @@ import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import {
   createLiveWorkspaceSidebarServices,
+  routerUrlQuery,
   sharedHomeApi,
 } from '../../components/sidebar/live-services';
 import { modelNames } from '../dashboard/dashboard-page-vm';
@@ -62,6 +64,8 @@ export function createLiveHomeServices(
   const { api, models } = sharedServices();
   // The same app menu the task page's top bar builds from the platform's capabilities.
   const { capabilities, webSession } = usePlatform();
+  // The sidebar's history search is mirrored in `?q=`, as on the task page.
+  const [searchParams, setSearchParams] = useSearchParams();
   const changes = createHomeChangesApi(
     input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
     {
@@ -74,7 +78,13 @@ export function createLiveHomeServices(
     // The banner names every read that is a fixture or a mock, the sidebar's too.
     mocked: () => [...api.mocked(), ...changes.mocked()],
     navigate,
-    sidebar: createLiveWorkspaceSidebarServices(path => navigate(path)),
+    sidebar: createLiveWorkspaceSidebarServices(
+      path => navigate(path),
+      routerUrlQuery(
+        () => searchParams as Record<string, string | string[] | undefined>,
+        (next, options) => setSearchParams(next, options),
+      ),
+    ),
     pollMs: HOME_POLL_MS,
     models,
     changes,

@@ -12,7 +12,15 @@
  * the open conversation on the home page, the current session on the task page.
  */
 
-import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  untrack,
+  type Accessor,
+} from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 
 import {
@@ -23,7 +31,10 @@ import {
   historyQueryToRestParams,
   parseHistoryQuery,
 } from '@agent-harbor/webui-shared/lib/history-query';
-import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared/lib/history-query-edit';
+import {
+  addHistoryQueryFilterValue,
+  historyQueryAdmitsLocalCodingSession,
+} from '@agent-harbor/webui-shared/lib/history-query-edit';
 
 import { sortByLastActivity } from '../../lib/chat-history-time';
 import type { StepUpRequirement } from '../../lib/data-access';
@@ -105,8 +116,9 @@ export function createWorkspaceSidebarVM(
   const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
   const [historyOpen, setHistoryOpen] = createSignal(false);
   const [allInitiatives, setAllInitiatives] = createSignal(false);
-  const [query, setQuery] = createSignal('');
-  const [settledQuery, setSettledQuery] = createSignal('');
+  const urlQuery = services.urlQuery;
+  const [query, setQuery] = createSignal(urlQuery?.read() ?? '');
+  const [settledQuery, setSettledQuery] = createSignal(query());
   const [facets, setFacets] = createSignal<HistoryFacets>(emptyHistoryFacets());
   const [historyGeneration, setHistoryGeneration] = createSignal(0);
   const [stepUpDismissed, setStepUpDismissed] = createSignal(false);
@@ -146,7 +158,9 @@ export function createWorkspaceSidebarVM(
     if (services.pollMs <= 0) return;
     let inFlight = false;
     const timer = setInterval(() => {
-      if (inFlight) return;
+      // A tab in the background is not read every few seconds; it reads again
+      // on the first tick after it is shown.
+      if (inFlight || (typeof document !== 'undefined' && document.hidden)) return;
       inFlight = true;
       void refresh().finally(() => (inFlight = false));
     }, services.pollMs);
@@ -181,6 +195,37 @@ export function createWorkspaceSidebarVM(
     }),
   );
   const parsedQuery = createMemo(() => parseHistoryQuery(settledQuery()));
+
+  // The settled query is mirrored in `?q=` (only by the page on screen: a warm
+  // task page must not rewrite the shown page's URL). Back/forward or an edited
+  // address changes `?q=` from outside; our own write comes back as the settled
+  // value itself and is ignored.
+  if (urlQuery) {
+    createEffect(() => {
+      const value = settledQuery();
+      // Untracked: an outside change of `?q=` must not write the old query back.
+      if (!active() || value === untrack(() => urlQuery.read())) return;
+      urlQuery.write(value);
+    });
+    createEffect(
+      on(
+        () => urlQuery.read(),
+        value => {
+          if (value === settledQuery()) return;
+          setQuery(value);
+          setSettledQuery(value);
+        },
+        { defer: true },
+      ),
+    );
+  }
+  /** A sidebar route that keeps the current history query. */
+  const withQuery = (path: string) => {
+    const value = settledQuery();
+    return urlQuery && value !== ''
+      ? `${path}?${new URLSearchParams({ q: value }).toString()}`
+      : path;
+  };
 
   // Facets feed the search box's completion; they carry no content.
   createEffect(() => {
@@ -338,12 +383,19 @@ export function createWorkspaceSidebarVM(
     fullWidth: options.fullWidth ?? ownFullWidth,
     toggleFullWidth: options.toggleFullWidth ?? (() => setOwnFullWidth(v => !v)),
 
-    newConversation: () => services.navigate(HOME_PATH),
-    openConversation: (id: string) => services.navigate(conversationPath(id)),
+    newConversation: () => services.navigate(withQuery(HOME_PATH)),
+    openConversation: (id: string) => services.navigate(withQuery(conversationPath(id))),
     openSession: (id: string) => {
       setProgress(null);
-      services.navigate(`/tasks/${encodeURIComponent(id)}`);
+      services.navigate(withQuery(`/tasks/${encodeURIComponent(id)}`));
     },
+    /**
+     * A row's tag adds its filter to the search (the spec: "Clicking a provider
+     * or account tag on a sidebar item adds that filter"); a filter already
+     * there is not added again.
+     */
+    addFilter: (key: 'provider' | 'account' | 'profile', value: string) =>
+      setQuery(q => addHistoryQueryFilterValue(q, key, value)),
   };
 }
 

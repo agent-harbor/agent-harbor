@@ -10,7 +10,13 @@
  */
 
 import { createAuthAwareFetch } from '../../lib/auth-redirect';
-import { ChangesApiError, createHttpChangesApi, type ChangesApi } from './changes-api';
+import {
+  ChangesApiError,
+  createHttpChangesApi,
+  emptyReviewRecord,
+  type ChangesApi,
+  type ReviewRecord,
+} from './changes-api';
 
 export function createLiveChangesApi(): ChangesApi {
   // Browser only: the sidebar fetches on mount, never during SSR.
@@ -22,7 +28,10 @@ export function createLiveChangesApi(): ChangesApi {
 /**
  * A branch session's changes from `GET /api/v1/sessions/{id}/changes`, or, where
  * that answers 404, the task's ungrouped record from
- * `GET /api/v1/tasks/{id}/review-record` (RS-AREQ7) as one group.
+ * `GET /api/v1/tasks/{id}/review-record` (RS-AREQ7) as one group. Where that
+ * route is missing too (the server does not have it yet) or fails, the
+ * session has no recorded changes: an empty record, so the sidebar shows its
+ * categories empty and the page's own Code view, not an error on every poll.
  */
 export function withReviewRecordFallback(api: ChangesApi): ChangesApi {
   return {
@@ -31,10 +40,13 @@ export function withReviewRecordFallback(api: ChangesApi): ChangesApi {
       try {
         return await api.sessionChanges(sessionId);
       } catch (error) {
-        if (!(error instanceof ChangesApiError) || error.status !== 404 || !api.reviewRecord) {
-          throw error;
+        if (!(error instanceof ChangesApiError) || error.status !== 404) throw error;
+        let record: ReviewRecord;
+        try {
+          record = api.reviewRecord ? await api.reviewRecord(sessionId) : emptyReviewRecord();
+        } catch {
+          record = emptyReviewRecord();
         }
-        const record = await api.reviewRecord(sessionId);
         return {
           repo: '',
           branch: '',

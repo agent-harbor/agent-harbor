@@ -15,7 +15,11 @@ import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-compl
 import { createFixtureHomeApi } from '../../pages/home/fixture-api';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
-import type { WorkspaceSidebarServices, WorkspaceTreeApi } from './workspace-sidebar-services';
+import type {
+  SidebarUrlQuery,
+  WorkspaceSidebarServices,
+  WorkspaceTreeApi,
+} from './workspace-sidebar-services';
 import { campaignPlan, initiativePlan, planFromCounts } from './workspace-tree';
 
 /** The history entries the stand-in's search finds: chats and an indexed coding session. */
@@ -101,6 +105,8 @@ export interface StandInSidebarOptions {
   ) => Promise<ListReadResult<ChatHistorySessionItemDto>>;
   pollMs?: number;
   mocked?: () => string[];
+  /** The page URL's `?q=` (a test's signal); absent: none. */
+  urlQuery?: SidebarUrlQuery;
 }
 
 export function createStandInWorkspaceSidebarServices(
@@ -151,5 +157,6 @@ export function createStandInWorkspaceSidebarServices(
     navigate: options.navigate ?? (() => undefined),
     pollMs: options.pollMs ?? 0,
     ...(options.mocked ? { mocked: options.mocked } : {}),
+    ...(options.urlQuery ? { urlQuery: options.urlQuery } : {}),
   };
 }

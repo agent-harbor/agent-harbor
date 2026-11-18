@@ -21,7 +21,10 @@ import {
   writeCenterViewPreference,
 } from '../../viewmodel/center-view-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
-import { createLiveWorkspaceSidebarServices } from '../../components/sidebar/live-services';
+import {
+  createLiveWorkspaceSidebarServices,
+  routerUrlQuery,
+} from '../../components/sidebar/live-services';
 import type { TaskDetailsServices } from './services';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import {
@@ -75,7 +78,14 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     events: subscribeToSession,
     history: { detail: fetchChatHistorySessionDetail },
     // The left sidebar, built as the home page builds it.
-    sidebar: createLiveWorkspaceSidebarServices(path => navigate(path)),
+    // Its history search is mirrored in `?q=`.
+    sidebar: createLiveWorkspaceSidebarServices(
+      path => navigate(path),
+      routerUrlQuery(
+        () => searchParams as Record<string, string | string[] | undefined>,
+        (next, options) => setSearchParams(next, options),
+      ),
+    ),
     terminalLinkDirectory,
     preferences: {
       readCenterView: () => readCenterViewPreference(),

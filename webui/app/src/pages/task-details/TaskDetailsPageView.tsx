@@ -472,6 +472,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <ChangesSidebar
             class="min-h-0 flex-1"
             api={changesApi}
+            active={() => props.vm.active()}
             scope={{ kind: 'branch', sessionId: focusedSessionId() ?? taskId() ?? '' }}
             {...(reviewTab ? { initialTab: reviewTab } : {})}
             onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}

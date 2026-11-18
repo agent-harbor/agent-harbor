@@ -78,6 +78,12 @@ export interface ChangesSidebarProps {
   scope: ChangesScope;
   /** Poll period in ms; `0` disables polling (tests). Default `CHANGES_POLL_MS`. */
   pollMs?: number;
+  /**
+   * Whether the page holding the sidebar is on screen (a warm task page is
+   * not): the poll skips its ticks while it is not, and while the browser tab
+   * is hidden. Absent: always.
+   */
+  active?: () => boolean;
   /** Opens the Manager conversation an AREQ came from. */
   onOpenConversation?: (conversationId: string) => void;
   /** Opens a session (a "Needs you" item, a session working on an AREQ). */
@@ -169,6 +175,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
             needsApproval: splitAreqs(list.items).needsApproval.length,
             groups: scopeGroups(data, grouping()),
             milestones: reviews,
+            fallback: props.renderCode ? 'code' : 'areqs',
           }),
         );
       }
@@ -201,7 +208,11 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     void refresh();
     const period = props.pollMs ?? CHANGES_POLL_MS;
     if (period > 0) {
-      const timer = setInterval(() => void refresh(), period);
+      const timer = setInterval(() => {
+        if (props.active && !props.active()) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void refresh();
+      }, period);
       onCleanup(() => clearInterval(timer));
     }
   });

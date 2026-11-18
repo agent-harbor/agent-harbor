@@ -58,4 +58,19 @@ export interface WorkspaceSidebarServices {
   pollMs: number;
   /** The tree's reads a fixture serves because the server lacks their route. */
   mocked?: () => string[];
+  /**
+   * The search box's query mirrored in the page URL as `?q=`, so a filtered
+   * history survives a reload, can be bookmarked and follows back/forward
+   * (specs/Encrypted-Chat-History-Database.md, "Filter language and advanced
+   * search in the history sidebar"). Absent: the query lives in the sidebar alone.
+   */
+  urlQuery?: SidebarUrlQuery;
+}
+
+/** The page URL's `?q=`. */
+export interface SidebarUrlQuery {
+  /** The `q` parameter now (`''` when absent); reactive. */
+  read(): string;
+  /** Replaces `q` in the current history entry (`''` removes it). */
+  write(query: string): void;
 }
