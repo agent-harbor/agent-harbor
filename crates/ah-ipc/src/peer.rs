@@ -997,6 +997,24 @@ mod tests {
             "a process in a nested PID namespace must not attest as unsandboxed: {:?}",
             peer.sandbox_attestation()
         );
+        // Read the opener before closing: the child `send`s it and only then
+        // reads until this end hangs up, so waiting for the child first would
+        // deadlock and closing first is a race the child loses by exiting 14
+        // (`send` on a hung-up peer). On a runner finishing 22142 tests it
+        // lost exactly that race -- left 14, right 0, with the attestation
+        // above already proving it had connected (run 44300242055, job
+        // 134807678854). Reading the byte it promised makes the order a fact
+        // rather than a hope.
+        let mut server = server;
+        let mut opener = [0u8; 1];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::io::AsyncReadExt::read_exact(&mut server, &mut opener),
+        )
+        .await
+        .expect("the nested peer's opener must arrive")
+        .expect("read the nested peer's opener");
+        assert_eq!(&opener, b"x", "the nested peer wrote its opener");
         drop(server);
         assert_eq!(
             nested.wait().expect("wait"),
