@@ -166,6 +166,7 @@ pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
 pub mod service_activator;
+pub mod service_credential_status;
 pub mod services;
 pub mod session_credentials;
 pub mod session_deletion;

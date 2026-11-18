@@ -13,11 +13,17 @@
  *
  * # Read-only
  *
- * The cards decide nothing. How a WebUI may approve or reject a proposal is
- * open operator decision Q, so there are no Approve or Reject actions here.
- * The spec's "remaining role spend envelope" has no data source (decision
- * R), so the card shows only what the proposal records: each route level's
- * people and which of them cover the amount.
+ * The cards decide nothing. The Approve and Reject actions (operator decision
+ * Q) are not built yet.
+ *
+ * # The role spend envelope
+ *
+ * Operator decision R: the envelope is a per-request ceiling with no
+ * cumulative ledger (`specs/Organizational-Context.md`), so there is no
+ * remaining balance. The card shows what the `Proposal` contract carries:
+ * for a proposal with an amount, whether each route level's role envelope
+ * covers it (`routing.levels[].role_covers`); the contract carries no
+ * envelope figure, so none is shown.
  */
 
 import type {
@@ -89,9 +95,27 @@ export interface RouteLevelRow {
   role: string;
   people: string[];
   covering: string[];
+  /** Whether the role's own per-request `[spend]` envelope covers the amount. */
+  roleCovers: boolean;
   /** Whether approvers were notified at this level. */
   notified: boolean;
 }
+
+/** One route level's role spend envelope, as the card states it. */
+export interface RoleEnvelopeRow {
+  role: string;
+  covers: boolean;
+  /** "finance_lead's per-request envelope covers $150.00", or "does not cover". */
+  label: string;
+}
+
+/**
+ * What the card says about the role spend envelope: none applies (no amount,
+ * or a workspace with no org configuration), or each level's coverage.
+ */
+export type SpendEnvelopeSummary =
+  | { kind: 'not-applicable'; reason: string }
+  | { kind: 'per-request'; amountUsd: number; levels: RoleEnvelopeRow[] };
 
 /** The state of the effect, reduced to what the card distinguishes. */
 export type ExecutionTone = 'idle' | 'running' | 'done' | 'failed' | 'unknown';
@@ -116,6 +140,8 @@ export interface ProposalCard {
   hiddenArgumentCount: number;
   routeOutcome: string;
   routeLevels: RouteLevelRow[];
+  /** The role spend envelope (operator decision R). */
+  spendEnvelope: SpendEnvelopeSummary;
   decision?: { by: string; at: string; note?: string | undefined } | undefined;
   escalations: Array<{ from: string; to?: string | undefined; at: string }>;
   execution: {
@@ -157,6 +183,49 @@ export function executionTone(state: string): ExecutionTone {
   }
 }
 
+/** The routing level of a category with no chain: its people are the grant's holders. */
+const GRANT_HOLDERS_LEVEL = '(grant holders)';
+
+function formatUsd(amount: number): string {
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount);
+}
+
+/**
+ * The role spend envelope of a proposal: the per-request ceiling each route
+ * level's role carries, as far as the contract records it (whether it covers
+ * the amount). The grant-holders level has no role, so no role envelope.
+ */
+export function spendEnvelope(proposal: ConnectorProposal): SpendEnvelopeSummary {
+  const amount = proposal.amount_usd;
+  if (amount === undefined) {
+    return {
+      kind: 'not-applicable',
+      reason: 'No amount: no spend envelope applies to this call',
+    };
+  }
+  if (proposal.routing.outcome === 'unrestricted') {
+    return {
+      kind: 'not-applicable',
+      reason: 'No spend envelopes are configured (a workspace without an org); the owner approves',
+    };
+  }
+  const shown = formatUsd(amount);
+  return {
+    kind: 'per-request',
+    amountUsd: amount,
+    levels: proposal.routing.levels
+      .filter(level => level.role !== GRANT_HOLDERS_LEVEL)
+      .map(level => {
+        const covers = level.role_covers === true;
+        return {
+          role: level.role,
+          covers,
+          label: `${level.role}'s per-request envelope ${covers ? 'covers' : 'does not cover'} ${shown}`,
+        };
+      }),
+  };
+}
+
 /** Build the card of one proposal. */
 export function proposalCard(proposal: ConnectorProposal): ProposalCard {
   // The arguments are shown as they will run. The amount row is marked only
@@ -186,8 +255,10 @@ export function proposalCard(proposal: ConnectorProposal): ProposalCard {
       role: level.role,
       people: level.people,
       covering: level.covering,
+      roleCovers: level.role_covers === true,
       notified: routing.notify_level === index,
     })),
+    spendEnvelope: spendEnvelope(proposal),
     decision: proposal.decision
       ? {
           by: proposal.decision.person ?? proposal.decision.subject,

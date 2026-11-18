@@ -1094,6 +1094,12 @@ impl Server {
                 "/extensions",
                 get(handlers::workspace_templates::list_extensions),
             )
+            // Department SaaS Connectors M6, operator decision R: each declared
+            // credential's state in the device vault, never a secret.
+            .route(
+                "/extensions/:name/credential-status",
+                get(handlers::connector_credentials::extension_credential_status),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",

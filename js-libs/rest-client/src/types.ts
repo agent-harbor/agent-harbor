@@ -9789,6 +9789,52 @@ export interface ConnectorCatalogResponse {
 }
 
 // =============================================================================
+// Extension credential status
+// (`GET /api/v1/extensions/{name}/credential-status`, operator decision R).
+// It never carries a secret or token.
+// =============================================================================
+
+/** Whether the server could read its device vault. */
+export type CredentialVaultState = 'readable' | 'absent' | 'locked' | 'unreadable';
+
+/** Where a declared credential stands in the vault. */
+export type DeclaredCredentialState = 'sealed' | 'missing' | 'ambiguous' | 'unknown';
+
+/** The secret-free facts of a sealed OAuth bundle. */
+export interface CredentialOAuthStatus {
+  /** Access-token expiry, Unix seconds; absent when the bundle records none */
+  expiresAt?: number;
+  /** Whether `expiresAt` is at or before the server's clock */
+  expired: boolean;
+  /** Whether a refresh token is sealed (whether, never which) */
+  refreshTokenStored: boolean;
+}
+
+/** One `[[credentials]]` entry of the manifest and its vault state. */
+export interface DeclaredCredentialStatus {
+  name: string;
+  /** `api_key`, `oauth_subscription` or `bearer_token` */
+  kind: string;
+  state: DeclaredCredentialState;
+  /** The matched entry's vault service; present only when `sealed` */
+  service?: string;
+  /** Present when the matched entry is an OAuth bundle */
+  oauth?: CredentialOAuthStatus;
+  /** For a sealed connector credential: the hosts the broker would release it to */
+  intersectedHosts?: string[];
+}
+
+/** `GET /api/v1/extensions/{name}/credential-status`. */
+export interface ExtensionCredentialStatusResponse {
+  name: string;
+  vault: CredentialVaultState;
+  /** Why the vault is `locked` or `unreadable` */
+  vaultProblem?: string;
+  /** Each declared credential, in manifest order */
+  credentials: DeclaredCredentialStatus[];
+}
+
+// =============================================================================
 // Write-gated connector tool proposals (`GET /api/v1/proposals[/{id}]`).
 // The server's `Proposal` is snake_case on the wire.
 // =============================================================================

@@ -9964,6 +9964,43 @@
           }
         }
       },
+      "CredentialOAuthStatus": {
+        "type": "object",
+        "description": "The secret-free facts of a sealed OAuth bundle.",
+        "required": [
+          "expired",
+          "refreshTokenStored"
+        ],
+        "properties": {
+          "expired": {
+            "type": "boolean",
+            "description": "Whether `expires_at` is at or before the server's clock."
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the sealed access token expires, Unix seconds; absent when the\nbundle records no expiry.",
+            "minimum": 0
+          },
+          "refreshTokenStored": {
+            "type": "boolean",
+            "description": "Whether a refresh token is sealed beside the access token (whether,\nnever which)."
+          }
+        }
+      },
+      "CredentialVaultState": {
+        "type": "string",
+        "description": "Whether the daemon could read its device vault for a credential status.",
+        "enum": [
+          "readable",
+          "absent",
+          "locked",
+          "unreadable"
+        ]
+      },
       "DecideProposalRequest": {
         "type": "object",
         "description": "An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).",
@@ -9974,6 +10011,67 @@
               "null"
             ],
             "description": "The approver's note. Required to reject."
+          }
+        }
+      },
+      "DeclaredCredentialState": {
+        "type": "string",
+        "description": "Where a declared credential stands in the vault.",
+        "enum": [
+          "sealed",
+          "missing",
+          "ambiguous",
+          "unknown"
+        ]
+      },
+      "DeclaredCredentialStatus": {
+        "type": "object",
+        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "required": [
+          "name",
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "intersectedHosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "For a sealed credential of a `saas-connector`: the hosts the egress\nbroker would release it to (the sealed list intersected with the\nmanifest's `allowed_egress_hosts`). Empty: released nowhere."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The declared kind: `api_key`, `oauth_subscription` or `bearer_token`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The declared credential name (the vault entry's sealed name)."
+          },
+          "oauth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CredentialOAuthStatus",
+                "description": "Present when the matched entry is an OAuth bundle."
+              }
+            ]
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault service of the matched entry; present only when `sealed`."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeclaredCredentialState",
+            "description": "Its state in the vault."
           }
         }
       },
@@ -12116,6 +12214,39 @@
           }
         ],
         "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+      },
+      "ExtensionCredentialStatusResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions/{name}/credential-status`.",
+        "required": [
+          "name",
+          "vault",
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredCredentialStatus"
+            },
+            "description": "Each declared credential, in manifest order."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name."
+          },
+          "vault": {
+            "$ref": "#/components/schemas/CredentialVaultState",
+            "description": "Whether the vault could be read."
+          },
+          "vaultProblem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the vault is `locked` or `unreadable`; never a secret."
+          }
+        }
       },
       "ExtraCredentialInfo": {
         "type": "object",

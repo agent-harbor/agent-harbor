@@ -5559,6 +5559,19 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The facts the credential status reads (operator decision R): the
+        // same vault, read through a cache, unless the configuration names a
+        // reader.
+        if config.service_credential_facts.is_none() {
+            config.service_credential_facts =
+                config.credential_registry.as_ref().and_then(|registry| {
+                    let dir = registry.storage_dir().ok()?;
+                    Some(Arc::new(
+                        crate::service_credential_status::VaultServiceCredentialFacts::from_environment(dir),
+                    )
+                        as crate::service_credential_status::SharedServiceCredentialFacts)
+                });
+        }
         let state = AppState {
             db,
             background_db,
