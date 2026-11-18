@@ -48,9 +48,10 @@ struct ScriptedLauncher {
     failing: Mutex<HashSet<usize>>,
     /// Launch numbers whose session never ends its turn.
     silent: Mutex<HashSet<usize>>,
-    /// Launch numbers whose session replies and then completes without
-    /// parking, as a single-turn native launch (`--non-interactive`) does:
-    /// it exits before the recorder's quiet-period turn end is emitted.
+    /// Launch numbers whose session completes without parking and without
+    /// text, as a native `--resume S` feed does: it exits before the
+    /// recorder's quiet-period turn end is emitted, and its recorder skips
+    /// S's transcript, which existed before the launch.
     completing: Mutex<HashSet<usize>>,
 }
 
@@ -83,10 +84,9 @@ impl ManagerSessionHost for ScriptedLauncher {
             return Ok(Vec::new());
         }
         if self.completing.lock().unwrap().contains(&Self::number(session)) {
-            return Ok(vec![
-                SessionEvent::log(SessionLogLevel::Info, "Noted.".to_string(), None, 1),
-                SessionEvent::status(SessionStatus::Completed, 2),
-            ]);
+            // No text either: a `--resume S` feed's recorder skips S's
+            // transcript, which existed before the launch.
+            return Ok(vec![SessionEvent::status(SessionStatus::Completed, 1)]);
         }
         Ok(vec![
             SessionEvent::log(SessionLogLevel::Info, "Noted.".to_string(), None, 1),
@@ -234,12 +234,13 @@ async fn the_first_spawn_starts_feeds_and_forks_one_conversation() {
     );
 }
 
-/// A single-turn native launch exits before the recorder parks its turn
-/// end, so its session completes with no ended-turn wait. Its completion is
-/// its turn's end: a feed whose session completed, and that the proxy
-/// answered, feeds the baseline, and the spawn goes on to fork it. Seen in
-/// the full-loop end-to-end run, where the baseline's start failed with "ended
-/// (Completed) without replying" although the proxy had answered it.
+/// A native feed exits before the recorder parks its turn end, and a
+/// `--resume S` feed records no text, so its session completes with neither
+/// an ended-turn wait nor a reply. A completed feed the proxy's ledger
+/// records as answered feeds the baseline, and the spawn goes on to fork
+/// it. Seen in the full-loop end-to-end run, where the baseline's start
+/// failed with "ended (Completed) without replying" although the proxy had
+/// answered it.
 #[tokio::test]
 async fn a_feed_session_that_completes_without_parking_is_answered() {
     let f = fixture();

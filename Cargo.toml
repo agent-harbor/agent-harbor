@@ -241,6 +241,8 @@ members = [
   "crates/ah-mux",
   "crates/ah-mux-ah",
   "crates/ah-mux-core",
+  # Named starting-point definitions: schema, catalog, resolution (NSP1)
+  "crates/ah-named-starting-points",
   # TPWI M23: the non-replaceable native root of trust (external measurement,
   # transparency-log inclusion, the old-verifier-gates-the-upgrade rule, and the
   # `local_device_secret` M9's two-factor derivation requires).
@@ -630,6 +632,7 @@ ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }
 ah-mux-core = { path = "./crates/ah-mux-core" }
+ah-named-starting-points = { path = "./crates/ah-named-starting-points" }
 ah-native-root = { path = "./crates/ah-native-root" }
 ah-notification-routing = { path = "./crates/ah-notification-routing" }
 ah-org-context = { path = "./crates/ah-org-context" }

@@ -142,6 +142,9 @@ ah-logging = { workspace = true }
 # decision (from `ah-manager-agent::decision`) through the unified
 # `Session::deliver` seam with `deliverer = Manager`.
 ah-manager-agent = { workspace = true }
+# Named starting points: the catalog the `/workspaces/{id}/starting-points`
+# routes read and resolve (`specs/Named-Starting-Points.md`).
+ah-named-starting-points = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
