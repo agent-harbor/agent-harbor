@@ -11,7 +11,7 @@
  * `oq query` projection supplies the heading tree, drawers, list items,
  * description-record fields, tables and paragraphs, and `oq validate` against
  * `ah-lib/specs/milestones-file.schema.toml` — the schema `ah lint` evaluates
- * through `oq-core` — decides whether the document is admitted at all (a
+ * through `org-query` — decides whether the document is admitted at all (a
  * `#+TITLE`, an executable milestone section, and by default the `* Document`
  * and `* Introduction` prose sections). What stays here is Agent Harbor's
  * domain reading of that structure: milestone IDs, statuses, wiki-root

@@ -50,7 +50,7 @@
   ah-binary-unwrapped,
   ah-command-trace-shim-binary,
   sandbox-tools-portable,
-  # `oq` at the revision Cargo.lock pins for `oq-core` (nix/packages.nix),
+  # `oq` at the revision Cargo.lock pins for `org-query` (nix/packages.nix),
   # shipped beside `ah` in the CLI payload. It links no Agent Harbor crate,
   # so the dev and release apps ship the same build.
   oq,
