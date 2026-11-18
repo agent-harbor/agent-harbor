@@ -244,7 +244,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       commits: 117be4b6fe2 3f8fcf48b90 986c1988661
       approval: approved 2026-11-15 by operator (relayed by fm-mgr)
     - spec: ah-lib/specs/Milestones-Files.md
-      sections: Review Record; per-entry specification approval gate
+      sections: Review Record; What the gates enforce; Closing a Milestone: `ah milestone complete`
       summary: Completion requires every Spec Changes entry of the target milestone to be approved or editorial under the default required policy (advisory reports pending entries); approval dates are strict ASCII YYYY-MM-DD calendar dates, and the obsolete M0/FM0 checkbox gate is retired.
       commits: 0d90ad801ef
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
@@ -334,12 +334,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       commits: 93a7818fac5 e3cd5fe392b
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Packaging.md
-      sections: Package Components (the oq paragraph); Portable Tarballs; macOS App Bundle Structure; Nix-Built macOS App (Contents/Resources/cli/ row); Windows installer layout and activation store; Windows implementation files
+      sections: Package Components (the oq paragraph); Portable Tarballs; macOS App Bundle Structure; Nix-Built macOS App (Contents/Resources/cli/ row); Installer Payload (Windows Packaging: the installer layout and the activation store); Key Source Files (Windows Packaging: the implementation files)
       summary: How the bundled oq is built, as 93a7818fac5 wrote it and not covered by the operator decisions above: Nix builds it in nix/packages.nix (oq; oq-portable, static musl, for the native Linux packages, portable tarballs and the Electron Linux payload) and the cargo-built Electron payloads through scripts/build-oq-from-cargo-lock.py, which reads the pin from Cargo.lock and installs the oq binary of org-query-cli. The layouts list bin/oq, cli/oq and cli/oq.exe, and the Windows implementation table lists the build script.
       commits: 93a7818fac5 e3cd5fe392b
       approval: pending
     - spec: specs/Packaging.md
-      sections: Package Components (the oq paragraph); Nix-Built macOS App (Contents/Resources/cli/ row); Windows implementation files
+      sections: Package Components (the oq paragraph); Nix-Built macOS App (Contents/Resources/cli/ row); Key Source Files (Windows Packaging: the implementation files)
       summary: Names oq's Cargo packages as the operator decided: org-query, the library ah links, and org-query-cli, whose binary stays oq; every package builds oq from the revision Cargo.lock pins for org-query (before: oq-core).
       commits: e3cd5fe392b
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
