@@ -103,3 +103,31 @@
   BPP-M2h/M2l (Docker amd64 runs after Linux packages) or the Windows half
   of BPP-M2i. The options for the operator are in the BPP-M2i report of
   2026-11-18.
+
+* The Linux half: BPP-M2m (2026-11-18)
+
+  The operator chose option A on 2026-11-18: "Build Linux packages" no
+  longer builds the Electron x64 app. Electron itself was never compiled
+  (electron-builder downloads the prebuilt 33.4.11); the 6 h 48 m to
+  10 h 05 m of that first step went into the Rust CLI, whose release
+  derivations "Build Electron Linux (x64)" built at the same time on the
+  other GPU server (in 44049785248 both logs build the same
+  =ah-musl-static=, =llm-api-proxy-musl-static=,
+  =ah-fs-snapshots-daemon-musl-static= and =agent-harbor-background=
+  derivations). [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2m]] makes =build-linux= need the
+  Electron x64 job and take its app as the =electron-linux-x64-app=
+  artifact, checked against its own commit, version and derivations
+  before its WebUI embed, with the unified packages checked against it
+  afterwards; and (deliverable 7) the Electron x64 job no longer runs the
+  glibc =cargo build= whose outputs its portable staging overwrote
+  (1 h 25 m in that job and 2 h 30 m in build-linux in 44049785248).
+  The approved text is in =specs/Packaging.md= § "WebUI embedding and
+  verification".
+
+  This issue stays open until a release dry run on =agents= shows "Build
+  Linux packages" completing within its limit (BPP-M2m Verification). Its
+  own work after the Electron step has not finished in any run since
+  2026-11-08, so the dry run is the test; if it still times out, the
+  remaining time is host contention or build-linux's own builds (the
+  separate caching proposal). The Windows x64 half is not addressed by
+  BPP-M2m.

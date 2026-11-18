@@ -1,4 +1,4 @@
-<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL microdata preorder backorder -->
+<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL microdata preorder backorder minimised -->
 
 ## `ah browser` — Profile-Bound Browser Scripting CLI
 
@@ -54,10 +54,18 @@ so the cost of a browser path in the person's time is known.
 
 #### BRW-AREQ3: Look like one consistent person; captchas go to a granted solver or to the person; each site has a mode `[status:approved]`
 
-Decided by the operator on 2026-11-12. Agent Harbor removes automation tells and
-keeps each profile's fingerprint, locale, time zone and pacing stable and
-plausible for the person or company it belongs to; it does not spoof or rotate
-fingerprints beyond what Electron provides (Non-Goals below). A captcha is
+Decided by the operator on 2026-11-12, amended on 2026-11-18 by Zahary
+Karadjov to state the browser policy he decided on 2026-11-16: our browsers
+are indistinguishable from a regular end-user browser, so upstream providers
+have no basis on which to block our functionality. Agent Harbor therefore
+removes every automation tell a site can observe, including the ones that
+reveal Electron or Playwright as the host, and keeps each profile's
+fingerprint, locale, time zone and pacing stable and plausible for the
+person or company it belongs to. It presents one consistent person per
+profile: it does not rotate fingerprints between sessions, and it does not
+invent a fingerprint that differs from the real browser engine it runs. A
+site that still tells our browser apart from a regular end-user browser is
+a defect to fix, not an accepted limitation. A captcha is
 solved by a **captcha-solver provider** only when the session holds the
 captcha capability
 ([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)):
@@ -75,11 +83,13 @@ whose terms forbid agents should be set `operator-only`.
 - No video recording. Use `ah desktop` or the per-service automations when recording is required.
 - No OCR or screenshot diffing. Screenshots are produced verbatim.
 - No cross-executor dispatch. v1 runs on the local machine only; `--executor`/`--os` flags are reserved for future expansion to keep the surface aligned with `ah desktop`.
-- No headless browser fingerprint hardening beyond what Electron already provides. Sites that detect Electron-as-host on top of the existing protections are out of scope; users should fall back to the per-site automations in this folder.
+- No headless browsing. A browser that a site can see is always a full,
+  headed browser engine (its window may be minimised or offscreen); BRW-AREQ3
+  requires it to be indistinguishable from a regular end-user browser.
 
 ### Why Electron, not standalone Playwright
 
-This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
+This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. Where a site can still detect the Electron host or the Playwright driver, BRW-AREQ3 makes that a defect: the host must hide it. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
 
 Concretely, the CLI spawns the same Electron binary that powers `ah ask`. The Electron host registers a small set of JSON-RPC methods (extending the existing `automation-rpc.ts` surface) that:
 
