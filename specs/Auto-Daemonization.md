@@ -358,8 +358,9 @@ server does not affect the others.
 
 What is decided is the rule: serve a server of another build, and never spin
 on one. The window, the `incompatible` state and the back-off bounds are
-HCC-AREQ1 and HCC-AREQ4's, ☐ Proposed (agent-upgrades / pin-canary-spec, not
-the operator) until the operator approves them.
+HCC-AREQ1 and HCC-AREQ4's, decided by the operator on 2026-11-18 (the
+window's length in the operator's own words, the rest adopting the
+recommendation).
 
 - _Rationale:_ the operator's decision; a client in the wild meets servers it
   was not built with.
@@ -2302,8 +2303,8 @@ Required updates (out of scope here, listed for traceability):
   daemon shutdown (a control-socket `Shutdown` RPC) and respawns
   itself. Within a major version, forward compatibility is
   required.
-- **Version skew with upstream servers** (☐ Proposed, agent-upgrades /
-  pin-canary-spec, not the operator): the daemon and an upstream server of
+- **Version skew with upstream servers** (decided by the operator,
+  2026-11-18): the daemon and an upstream server of
   another build follow AD-AREQ8 and
   [REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility);
   the local CLI-and-daemon rule above is unchanged.

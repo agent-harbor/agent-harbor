@@ -1231,8 +1231,7 @@ double-apply the mutation. SSE clients must reconnect with a `since` cursor or
 `Last-Event-Id` equivalent. Session event streams replay from `events.ahr` plus
 runner backlog.
 
-A reconnect is not immediate on every failure. ☐ Proposed (agent-upgrades /
-pin-canary-spec, not the operator), from the operator's decision of
+A reconnect is not immediate on every failure. Decided (operator, 2026-11-18, adopting the recommendation), from the operator's decision of
 2026-11-18 that "ah in general should note have high CPU usage": the first
 reconnect after a drain close or a generation change is immediate. After
 that, every failed attempt (refused, closed before the first event, timed out,
