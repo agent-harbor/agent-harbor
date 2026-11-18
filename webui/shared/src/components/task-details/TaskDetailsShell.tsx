@@ -29,8 +29,9 @@ export interface TaskDetailsShellProps {
   taskListAlwaysVisible?: boolean;
   /**
    * Show the files sidebar at every width. By default it shows from the `xl`
-   * breakpoint up (in the resizable mode, at any width while it is widened to
-   * the full width), so that a phone keeps the centre column.
+   * breakpoint up (in the resizable mode from `md` up, narrowed to fit, and at
+   * any width while it is widened to the full width), so that a phone keeps
+   * the centre column.
    */
   filesAlwaysVisible?: boolean;
   /**
@@ -95,6 +96,37 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 
 const MIN_SIDEBAR = 220;
 const MIN_CENTER = 360;
+
+/**
+ * The widths the two sidebars get in a shell `width` px wide: what the viewer
+ * dragged them to, narrowed (the right one first, then the left, never below
+ * {@link MIN_SIDEBAR}) so that the centre keeps {@link MIN_CENTER} px. A
+ * sidebar the viewer turned on therefore always shows, whatever the window's
+ * breakpoint (the operator, 2026-11-18: "The button for toggling the right
+ * sidebar also still doesn't work" — below the `xl` breakpoint it used to be
+ * hidden by CSS whatever the toggle said).
+ */
+export function fitSidebarWidths(input: {
+  width: number;
+  left: number;
+  right: number;
+  leftVisible: boolean;
+  rightVisible: boolean;
+}): { left: number; right: number } {
+  let left = input.leftVisible ? input.left : 0;
+  let right = input.rightVisible ? input.right : 0;
+  let excess = left + right + MIN_CENTER - input.width;
+  if (excess > 0 && input.rightVisible) {
+    const give = Math.min(excess, Math.max(0, right - MIN_SIDEBAR));
+    right -= give;
+    excess -= give;
+  }
+  if (excess > 0 && input.leftVisible) {
+    const give = Math.min(excess, Math.max(0, left - MIN_SIDEBAR));
+    left -= give;
+  }
+  return { left, right };
+}
 
 /** How far an arrow key moves a handle. */
 export const RESIZE_KEY_STEP = 24;
@@ -201,7 +233,25 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   const [left, setLeft] = createSignal(288);
   const [right, setRight] = createSignal(384);
   const [dragging, setDragging] = createSignal(false);
-  const width = () => root?.clientWidth ?? 1440;
+  // The shell's own width, followed as the window (or the Storybook canvas) resizes.
+  const [rootWidth, setRootWidth] = createSignal(1440);
+  const width = () => rootWidth();
+  onMount(() => {
+    if (!root) return;
+    setRootWidth(root.clientWidth || 1440);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
+    observer.observe(root);
+    onCleanup(() => observer.disconnect());
+  });
+  const fitted = () =>
+    fitSidebarWidths({
+      width: width(),
+      left: left(),
+      right: right(),
+      leftVisible: props.layout.isTaskListVisible,
+      rightVisible: props.layout.isFilesVisible,
+    });
   const clamp = (w: number, other: number) =>
     Math.max(MIN_SIDEBAR, Math.min(w, width() - other - MIN_CENTER));
   const otherWidth = (side: 'left' | 'right') =>
@@ -240,14 +290,16 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     const full = props.expanded === side;
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
-      width: full ? '100%' : hidden ? '0px' : `${side === 'left' ? left() : right()}px`,
+      width: full ? '100%' : hidden ? '0px' : `${fitted()[side]}px`,
       transition: dragging() ? 'none' : 'width 160ms ease-out',
     };
   };
   const centerHidden = () => props.expanded === 'left' || props.expanded === 'right';
-  // As the fixed shell: on a narrow window the task list (below lg) and the files
-  // sidebar (below xl) give way to the centre, unless the page keeps them at
-  // every width or the sidebar is widened to the full width.
+  // Only on a phone-sized window (below md) do the sidebars give way to the
+  // centre, unless the page keeps them at every width or the sidebar is widened
+  // to the full width. Above that a sidebar shows whenever its toggle is on,
+  // narrowed to fit (`fitSidebarWidths`): a breakpoint that hid it anyway made
+  // the toggle look dead on a 1280 px window.
   const leftNarrowHidden = () => !props.taskListAlwaysVisible && props.expanded !== 'left';
   const rightNarrowHidden = () => !props.filesAlwaysVisible && props.expanded !== 'right';
   return (
@@ -259,7 +311,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     >
       <Show when={props.layout.isTaskListVisible}>
         <aside
-          class={`@container ${leftNarrowHidden() ? 'hidden lg:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay`}
+          class={`@container ${leftNarrowHidden() ? 'hidden md:flex' : 'flex'} flex-none flex-col overflow-hidden border-r border-bdr-subtle bg-surface-overlay`}
           style={sideStyle('left')}
           data-testid="task-details-task-list-panel"
         >
@@ -274,7 +326,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             onDrag={dx => drag('left', dx)}
             onDragEnd={() => setDragging(false)}
             onToggleFull={() => toggleFull('left')}
-            class={leftNarrowHidden() ? 'hidden lg:block' : undefined}
+            class={leftNarrowHidden() ? 'hidden md:block' : undefined}
           />
         </Show>
       </Show>
@@ -297,11 +349,11 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
             onDrag={dx => drag('right', dx)}
             onDragEnd={() => setDragging(false)}
             onToggleFull={() => toggleFull('right')}
-            class={rightNarrowHidden() ? 'hidden xl:block' : undefined}
+            class={rightNarrowHidden() ? 'hidden md:block' : undefined}
           />
         </Show>
         <aside
-          class={`@container ${rightNarrowHidden() ? 'hidden xl:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-page`}
+          class={`@container ${rightNarrowHidden() ? 'hidden md:flex' : 'flex'} min-w-0 flex-none flex-col overflow-hidden bg-surface-page`}
           style={sideStyle('right')}
           data-testid="task-details-files-panel"
         >

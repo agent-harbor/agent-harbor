@@ -54,7 +54,11 @@ import { FeedbackBadge } from '../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
 import { SemanticSearchPanel } from '../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
-import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
+import {
+  ActiveAgentsPill,
+  SessionBreadcrumbs,
+} from '../../components/task-details/SessionBreadcrumbs';
+import { ProgressDot, progressDotTone } from '../../components/task-details/ProgressDot';
 import { ShareControl } from '../../components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
@@ -471,6 +475,43 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     () => task()?.priority,
   );
 
+  // The Manager's popup, opened from the live-agents pill's chevron.
+  const renderManagerPopup = () => {
+    const mgr = managerFollowup.managerAgent();
+    if (!mgr) return null;
+    return (
+      <>
+        <ManagerPopupHeader managerAgent={mgr} onClose={() => managerFollowup.closePopup()} />
+        <div class="p-2">
+          <InstructionsCard
+            onSubmit={text => {
+              void managerFollowup.submitManagerInstruction(text);
+            }}
+            onStop={() => console.log('[TaskDetails] Stop Manager')}
+            showModelSelector={true}
+            selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+            onModelsChange={s => console.log('Manager models:', s)}
+            contextUsagePercent={28}
+            placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+            registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
+            submissionState={
+              managerFollowup.submissionState() === 'submitting'
+                ? 'submitting'
+                : managerFollowup.submissionState() === 'confirmed'
+                  ? 'confirmed'
+                  : 'idle'
+            }
+          />
+          <Show when={managerFollowup.submissionState() === 'error'}>
+            <div class="mt-1 px-1 text-[10px] text-red-400">
+              Failed to send: {managerFollowup.lastError()}
+            </div>
+          </Show>
+        </div>
+      </>
+    );
+  };
+
   return (
     <Show
       when={task() || activeChatSession()}
@@ -596,50 +637,32 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         </Present>
                       </>
                     }
-                    activeAgents={managerFollowup.activeAgents()}
-                    focusedAgentId={managerFollowup.focusedAgentId()}
-                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
-                    onFocusAgent={managerFollowup.setFocusedAgentId}
-                    onToggleManagerPopup={managerFollowup.togglePopup}
-                    onCloseManagerPopup={managerFollowup.closePopup}
-                    renderManagerPopup={() => {
-                      const mgr = managerFollowup.managerAgent();
-                      if (!mgr) return null;
-                      return (
-                        <>
-                          <ManagerPopupHeader
-                            managerAgent={mgr}
-                            onClose={() => managerFollowup.closePopup()}
-                          />
-                          <div class="p-2">
-                            <InstructionsCard
-                              onSubmit={text => {
-                                void managerFollowup.submitManagerInstruction(text);
-                              }}
-                              onStop={() => console.log('[TaskDetails] Stop Manager')}
-                              showModelSelector={true}
-                              selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-                              onModelsChange={s => console.log('Manager models:', s)}
-                              contextUsagePercent={28}
-                              placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
-                              registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
-                              submissionState={
-                                managerFollowup.submissionState() === 'submitting'
-                                  ? 'submitting'
-                                  : managerFollowup.submissionState() === 'confirmed'
-                                    ? 'confirmed'
-                                    : 'idle'
+                    leading={
+                      <Present when={breadcrumbProgress()}>
+                        {progress => (
+                          <button
+                            type="button"
+                            onClick={() => setShowTaskProgress(true)}
+                            class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                            title={`${progress().completed} of ${progress().total} milestones${
+                              progress().current ? ` · now ${progress().current}` : ''
+                            } — milestones and sessions`}
+                            aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                            data-testid="breadcrumb-progress"
+                          >
+                            <ProgressDot
+                              tone={progressDotTone(focusedSessionStatus())}
+                              fraction={
+                                progress().total > 0 ? progress().completed / progress().total : 0
                               }
+                              size={12}
+                              title={`${progress().completed} of ${progress().total} milestones`}
+                              testId="breadcrumb-progress-dot"
                             />
-                            <Show when={managerFollowup.submissionState() === 'error'}>
-                              <div class="mt-1 px-1 text-[10px] text-red-400">
-                                Failed to send: {managerFollowup.lastError()}
-                              </div>
-                            </Show>
-                          </div>
-                        </>
-                      );
-                    }}
+                          </button>
+                        )}
+                      </Present>
+                    }
                   />
                 </div>
                 {/* Share, Open in IDE and the priority: small icons at the end of
@@ -687,30 +710,20 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     )}
                   </Present>
                 </div>
-                <Present when={breadcrumbProgress()}>
-                  {progress => (
-                    <button
-                      type="button"
-                      onClick={() => setShowTaskProgress(true)}
-                      class="group ml-0.5 inline-flex h-6 flex-none items-center gap-1.5 rounded px-1.5 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                      title={`${progress().completed} of ${progress().total} milestones${
-                        progress().current ? ` · now ${progress().current}` : ''
-                      } — milestones and sessions`}
-                      aria-label={`Milestones: ${progress().completed} of ${progress().total} done. Open the milestones and sessions`}
-                      data-testid="breadcrumb-progress"
-                    >
-                      <span class="hidden h-1 w-12 overflow-hidden rounded-full bg-surface-hover group-hover:bg-bdr-interactive sm:block">
-                        <span
-                          class="block h-full rounded-full bg-brand/60"
-                          style={{ width: `${progress().percent}%` }}
-                        />
-                      </span>
-                      <span class="font-mono text-[10px] text-muted group-hover:text-primary">
-                        {progress().completed}/{progress().total}
-                      </span>
-                    </button>
-                  )}
-                </Present>
+                {/* The live agents after the crumb icons (operator, 2026-11-18). */}
+                <Show when={managerFollowup.activeAgents().length > 0}>
+                  <ActiveAgentsPill
+                    agents={managerFollowup.activeAgents()}
+                    {...(managerFollowup.focusedAgentId()
+                      ? { focusedAgentId: managerFollowup.focusedAgentId()! }
+                      : {})}
+                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
+                    onFocusAgent={managerFollowup.setFocusedAgentId}
+                    onToggleManagerPopup={managerFollowup.togglePopup}
+                    onCloseManagerPopup={managerFollowup.closePopup}
+                    renderManagerPopup={renderManagerPopup}
+                  />
+                </Show>
               </div>
             </>
           }

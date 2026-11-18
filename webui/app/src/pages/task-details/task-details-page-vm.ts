@@ -440,14 +440,23 @@ export function createTaskDetailsPageVM(
   // only the answer for a session the store has never seen.
   const sidebars: SidebarStateStore = options.viewer?.sidebars ?? createSidebarStateStore();
   const sidebarSessionKey = (): string => focusedSessionId() ?? browserTaskId() ?? '';
+  // Before the page knows its session (the id resolves after mount) a toggle is
+  // still the viewer's: it is kept here and carried over once there is a key.
+  const [unkeyedFilesVisible, setUnkeyedFilesVisible] = createSignal<boolean | undefined>();
   const isFilesVisible = (): boolean => {
     const stored = sidebars.entries()[sidebarSessionKey()];
-    return stored ? stored.filesVisible : (options.filesVisible ?? true);
+    return stored ? stored.filesVisible : (unkeyedFilesVisible() ?? options.filesVisible ?? true);
   };
   const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
     const key = sidebarSessionKey();
     const value = typeof next === 'function' ? next(isFilesVisible()) : next;
-    sidebars.update(key, { filesVisible: value });
+    if (key) sidebars.update(key, { filesVisible: value });
+    else setUnkeyedFilesVisible(value);
+  };
+  /** The task list (the left sidebar) at the full width, where it reflows into cards. */
+  const toggleTaskListFullWidth = () => {
+    if (expandedSidebar() !== 'left') setTaskListVisible(true);
+    setExpandedSidebar(side => (side === 'left' ? null : 'left'));
   };
   // The sidebar widened to the full width (the shell's resizable mode, as on the
   // home page): the Files view's diff then reflows to the page's width.
@@ -2499,6 +2508,7 @@ export function createTaskDetailsPageVM(
     expandedSidebar,
     setExpandedSidebar,
     toggleFilesFullWidth,
+    toggleTaskListFullWidth,
     filesListPinned: options.filesListPinned ?? false,
     setFootprintOverride,
     setHistoryReadGeneration,
