@@ -202,9 +202,11 @@ name = "agent-browser-profiles-utils"
 version = "0.6.17"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
+ "serde",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -929,6 +931,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
@@ -1350,6 +1353,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
  "ah-process-output",
@@ -1423,6 +1427,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
@@ -2530,6 +2535,19 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-foreign-helper"
+version = "0.6.17"
+dependencies = [
+ "ah-foreign-sqlite",
+ "ah-process-output",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -4002,6 +4020,7 @@ dependencies = [
  "ah-executor-control-proto",
  "ah-extensions",
  "ah-followerd",
+ "ah-foreign-helper",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -4410,6 +4429,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
@@ -6934,6 +6954,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-process-output",
  "cbc",

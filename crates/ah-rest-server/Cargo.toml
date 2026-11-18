@@ -112,6 +112,9 @@ ah-executor-control-proto = { workspace = true }
 # EX5 Extensions management REST surface — the shared list/info/add/remove/install
 # service + the layered-defaults policy floor (one definition with the CLI).
 ah-extensions = { workspace = true }
+# SDS3: the daemon process never parses a foreign database; it declares
+# that and installs the helper that does (`ah_foreign_helper`).
+ah-foreign-helper = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 # The privileged daemon's client: a dormant resume re-adopts a surviving but
 # unmounted ZFS clone through `clone_zfs_owned` so the daemon re-mounts it

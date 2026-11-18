@@ -114,7 +114,15 @@ pub enum DetectError {
     Json(#[from] serde_json::Error),
     #[error("browser config error: {0}")]
     Config(String),
+    /// The foreign-database helper reported this error, or could not run
+    /// the read (`ah_foreign_helper`).
+    #[error("{0}")]
+    ForeignHelper(String),
 }
+
+/// The `ah foreign-helper` operation that reports whether a Chromium cookie
+/// store holds `v11`-encrypted values ([`chromium_store_uses_v11`]).
+pub const CHROMIUM_STORE_USES_V11_OPERATION: &str = "chromium-store-uses-v11";
 
 /// Run a browser's `--version` probe, bounded by
 /// [`ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT`].
@@ -171,3 +179,53 @@ pub use macos::{
     DefaultBrowserProbe, MacosDetectionContext, StaticDefaultBrowserProbe,
     survey_with_context as survey_with_macos_context,
 };
+
+/// Whether the Chromium cookie store at `cookie_db_path` holds a
+/// `v11`-encrypted value among its first 32 encrypted ones. In a process that
+/// installed a foreign-database helper the read runs there
+/// ([`CHROMIUM_STORE_USES_V11_OPERATION`]).
+///
+/// # Errors
+///
+/// When the store cannot be opened or read, or the helper fails.
+pub fn chromium_store_uses_v11(cookie_db_path: &std::path::Path) -> Result<bool, DetectError> {
+    ah_foreign_helper::run_or_inline(
+        CHROMIUM_STORE_USES_V11_OPERATION,
+        cookie_db_path.to_path_buf(),
+        |path| chromium_store_uses_v11_in_process(&path),
+    )
+}
+
+impl From<ah_foreign_helper::HelperError> for DetectError {
+    fn from(error: ah_foreign_helper::HelperError) -> Self {
+        DetectError::ForeignHelper(error.to_string())
+    }
+}
+
+/// [`chromium_store_uses_v11`] in this process: what the helper runs.
+///
+/// # Errors
+///
+/// When the store cannot be opened or read.
+pub fn chromium_store_uses_v11_in_process(
+    cookie_db_path: &std::path::Path,
+) -> Result<bool, DetectError> {
+    // A browser's store is a foreign file: open it with the untrusted-database
+    // hardening, creating and writing no file in the profile.
+    let conn = ah_foreign_sqlite::open_foreign_sqlite(
+        cookie_db_path,
+        ah_foreign_sqlite::ForeignOpenOptions::new().without_side_files(),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT encrypted_value FROM cookies WHERE length(encrypted_value) > 0 LIMIT 32",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut saw_v11 = false;
+    while let Some(row) = rows.next()? {
+        let encrypted: Vec<u8> = row.get(0)?;
+        if encrypted.starts_with(b"v11") {
+            saw_v11 = true;
+        }
+    }
+    Ok(saw_v11)
+}

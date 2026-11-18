@@ -1576,21 +1576,51 @@ encryption that hides its structure. That means encrypting the database pages.
     `opencode_import_document`) run in the agent launch process
     (`ah agent start`, which the daemon starts through `ah agent record`),
     not in the daemon, so they did not move.
-  - **Still in the daemon** (open; recorded in
-    `issues/2026-11-17-the-daemon-still-opens-foreign-sqlite-databases.org`):
-    the `/ask` service's profile cookie check (`verify_profile_cookies`), its
-    login acquisition (the Chromium store classification of
-    `ah-browser-detect`, the importer's store validation and its `rookie`
-    read of a validated copy) and its agent discovery (Cursor's
-    `state.vscdb`); the `/onboard` browser-profile detection and cookie
-    migration (`browser-credentials-migration`, including the read-write
-    open of the managed profile's cookie store); the in-VM native-session
-    uploader of a fleet session the daemon's own enrollment pool runs as the
-    daemon's user (the goose, opencode and agy watchers); and
-    `ah-semantic-index`'s `.ah/semantic-index.db`, which Agent Harbor
-    creates but which lives in a workspace an agent can write, opened with a
-    plain read-write open. Until they move, the daemon must not key
-    `history.sqlite`.
+  - **Every other foreign parse** runs in a generic helper
+    (`ah_foreign_helper` (its own crate, so the platform workspace that resolves `ah-foreign-sqlite` is unaffected), 2026-11-18). A function that parses a
+    foreign database wraps that work in `run_or_inline` with an operation
+    name and a serializable request; in a process that installed a helper
+    it runs in `ah foreign-helper <operation>` (hidden), elsewhere in
+    process as before. The contract is the writer helper's: one JSON
+    document each way (request at most 64 MiB, answer at most 512 MiB), 120
+    seconds per operation, the child killed when the caller gives up, the
+    first 4 KiB of its standard error kept for the failure. In process the
+    operation's own error comes back unchanged; from the helper it arrives
+    as its message. The operations: Cursor's `cursorAuth` read and write
+    (`state.vscdb`); the Chromium and Firefox cookie stores' reads, metadata
+    reads and the Chromium write (`browser-credentials-migration`), which
+    the `/ask` login acquisition, the `/onboard` profile detection and cookie
+    migration, the vault bridge and the chat-history staleness check all go
+    through; the Chromium `v11` probe of `ah-browser-detect`; the profile
+    cookie check (`verify_profile_cookies`); the login importer's store
+    validation and its `rookie` read of a validated copy; and the workspace
+    semantic index (`.ah/semantic-index.db`, which lives in a workspace an
+    agent can write), read through `ah_semantic_index::query_index` by
+    `/semantic-search`, its status and the manager prompt.
+  - **The in-VM native-session watchers** (goose, opencode, agy) already
+    read through a child of `ah` when the session has a drop target; in a
+    process that requires isolation they read through that child even
+    without one, as the daemon's user.
+  - **Fail closed.** The daemon and the standalone `ah-rest-server` call
+    `ah_foreign_helper::require_isolation` (re-exported from `ah_foreign_sqlite::isolation`) before installing their
+    helpers (this build's `ah`: `AH_BIN`, else the running executable, or
+    for `ah-rest-server` the `ah` beside it). From then on a routed operation
+    with no helper fails instead of running in process, and the hardened
+    open itself (`open_foreign_sqlite`, `open_foreign_sqlite_read_write`,
+    `PrivateSnapshot::validated_copy`) refuses in that process before the
+    open counts as a foreign parse (`ForeignSqliteError::IsolatedProcess`).
+    A path the routing missed is therefore an error, never a parse beside
+    the history key.
+  - **Not moved, because they do not run in the daemon:** the docset
+    import of `ah-semantic-index` (`docset_ingester`, run by `ah search`) and the resumed-session
+    sources (`ah agent start`). Safari's binary cookie reader is not SQLite
+    and is outside the SDS2 condition.
+  - **Tests.** `crates/ah-cli/tests/sds3_foreign_helper.rs` stands in for
+    the daemon (isolation declared, this build's `ah` installed as the
+    helper), drives each routed operation on invented fixtures and checks
+    that the process opened no foreign database;
+    `crates/ah-foreign-helper/tests/helper_fail_closed.rs` checks both
+    refusals in an isolated process with no helper.
 
 #### SDS2 spike results (SQLCipher compatibility)
 

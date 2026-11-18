@@ -152,6 +152,7 @@ members = [
   "crates/ah-followerd",
   # SDS2: hardened read-only opens of SQLite databases Agent Harbor did not
   # create (browser cookie stores, third-party agent session stores).
+  "crates/ah-foreign-helper",
   "crates/ah-foreign-sqlite",
   "crates/ah-fs-snapshots",
   "crates/ah-fs-snapshots-daemon",
@@ -585,6 +586,7 @@ ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
+ah-foreign-helper = { path = "./crates/ah-foreign-helper" }
 ah-foreign-sqlite = { path = "./crates/ah-foreign-sqlite" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }

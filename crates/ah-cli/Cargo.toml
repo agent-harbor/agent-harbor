@@ -491,6 +491,7 @@ ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 # SDS2: the cookie importer opens browser stores with the untrusted-database
 # hardening and hands `rookie` only a validated private copy.
+ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
