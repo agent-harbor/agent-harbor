@@ -2750,8 +2750,12 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     daemon: such builds put an `AH_HOME`-scoped daemon's task-manager socket
     at the per-user path, so the isolated daemon's database can omit a
     session whose client still talks to it. Since then an `AH_HOME` without
-    `AH_SOCKET_DIR` scopes that socket too
-    ([Auto-Daemonization.md](Auto-Daemonization.md) § Sockets and ports).
+    `AH_SOCKET_DIR` scopes that socket too, and since 2026-11-18 so does a
+    dev-mode worktree (`ah-dev/<checkout>/`,
+    [Auto-Daemonization.md](Auto-Daemonization.md) § Sockets and ports).
+    A successor takes the task-manager socket its predecessor's PID file
+    names, so a dev daemon of an older build that holds the per-user socket
+    keeps it across a hot upgrade; only a restart moves it.
   - A stale row (a session whose recorder died) keeps its daemon running
     and reported on every rollout. No release build starts that daemon
     again, so an operator stops it.
