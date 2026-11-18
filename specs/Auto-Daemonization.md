@@ -327,6 +327,48 @@ VM or devcontainer session starts also keeps `ah server start
   `ah … daemon serve --daemon-child …`, and its `daemon.log` has no line
   saying `ah daemon serve` is deprecated.
 
+### AD-AREQ8: An upstream server of another build is served within the window, refused outside it, and never spun on
+
+☐ Not met. Decided by the operator on 2026-11-18, after pin 21's recorder
+wrappers on m4 spun reconnecting to pin 22's hub (6 to 7 cores):
+
+> ah in general should note have high CPU usage. [...] we need to be smart
+> about hub/client compatibility anyway because we cannot guarantees that
+> agent harbor users in the wild will use the latest agent harbor version
+
+The daemon, and every process of this machine that reaches an upstream server
+through it or beside it (session recorders and followers, the in-tree LLM
+proxy relay), follows the hub/client compatibility rules of
+[REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility):
+
+- It reads each upstream server's version and capabilities when its link to
+  that server opens and when the server's `AH-Api-Revision` header changes
+  (HCC-AREQ2), and uses a feature only on a server that lists it.
+- Against a server inside the window it degrades the features that server
+  lacks; against one outside the window it marks the link `incompatible`,
+  logs one WARN naming both versions, keeps serving local work (AD-AREQ4) and
+  keeps the session's events for the server as for an unreachable one
+  (AD-AREQ3) (HCC-AREQ4).
+- Every reconnect and every repeated upload backs off by HCC-AREQ4's policy;
+  none retries at once after a refusal, a decode failure, a timeout or a
+  `5xx`.
+
+Each upstream server is judged on its own (AD-AREQ5): one incompatible
+server does not affect the others.
+
+What is decided is the rule: serve a server of another build, and never spin
+on one. The window, the `incompatible` state and the back-off bounds are
+HCC-AREQ1 and HCC-AREQ4's, decided by the operator on 2026-11-18 (the
+window's length in the operator's own words, the rest adopting the
+recommendation).
+
+- _Rationale:_ the operator's decision; a client in the wild meets servers it
+  was not built with.
+- _Observed:_ against a fake server that refuses with `426`, one that answers
+  `5xx`, and one that closes every stream at once, the daemon's link reads
+  `incompatible` or `reconnecting` in `ah hubs status`, local sessions keep
+  working, and the daemon's CPU stays under HCC-AREQ4's bound.
+
 ## Architecture
 
 ### Components
@@ -2298,6 +2340,11 @@ Required updates (out of scope here, listed for traceability):
   daemon shutdown (a control-socket `Shutdown` RPC) and respawns
   itself. Within a major version, forward compatibility is
   required.
+- **Version skew with upstream servers** (decided by the operator,
+  2026-11-18): the daemon and an upstream server of
+  another build follow AD-AREQ8 and
+  [REST-Service/API.md § Hub/client version compatibility](REST-Service/API.md#hubclient-version-compatibility);
+  the local CLI-and-daemon rule above is unchanged.
 
 ## Testing
 
