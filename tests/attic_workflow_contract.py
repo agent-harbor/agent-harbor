@@ -10,6 +10,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -97,7 +98,7 @@ MASK_BLOCK = """  # Emit the documented workflow command before dispatch. Keepin
 
 NIX_BUILD_BLOCK = """  local out_paths
   local build_status
-  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths); then
+  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths "${parallelism[@]}"); then
     :
   else
     build_status=$?
@@ -444,6 +445,28 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
         block = step_block(nix_ci, publisher_name, "nix-ci.yml")
         publisher_blocks.append(block)
         env = mapping_from_section(block, "env", f"nix-ci.yml/{publisher_name}")
+        # `AH_NIX_BUILD_HOST_SHARE` is a build-parallelism bound, not a
+        # credential: it tells `scripts/nix-pkg-build.sh` to plan for 1/N of
+        # the host (see the CAREFUL note there -- `Build package |
+        # x86_64-linux` was killed at exit 137 in eight consecutive draws).
+        # The number is meant to be tuned, so only its shape is pinned: a
+        # whole number, on the package publisher, for the Linux leg alone.
+        # The credential env itself must still match exactly.
+        bound = env.pop("AH_NIX_BUILD_HOST_SHARE", None)
+        if bound is not None:
+            require(
+                publisher_name == "Build, push to Attic, and collect metadata",
+                f"nix-ci.yml/{publisher_name}: only the package publisher may bound its build",
+            )
+            require(
+                re.fullmatch(
+                    r"\$\{\{ matrix\.system == 'x86_64-linux' && '[1-9][0-9]*' \|\| '' \}\}",
+                    bound,
+                )
+                is not None,
+                f"nix-ci.yml/{publisher_name}: the build bound must stay a whole "
+                f"number on the Linux leg alone, got {bound!r}",
+            )
         require(
             env == NIX_CI_PUBLISH_ENV,
             f"nix-ci.yml/{publisher_name}: wrong Attic publisher env {env}",
@@ -899,7 +922,7 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         (
             NIX_BUILD_BLOCK,
             "  local out_paths\n"
-            '  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)\n',
+            '  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths "${parallelism[@]}")\n',
             "remove explicit Nix build failure propagation",
         ),
         (
@@ -971,6 +994,13 @@ def run_helper(
         "GITHUB_ACTIONS",
         "BASH_ENV",
         "AH_PLATFORM_DIR",
+        # The build-parallelism bound is opt-in, and every case below that
+        # asserts an exact `nix build` argv assumes nothing opted in. A value
+        # inherited from the caller's shell would add `--max-jobs`/`--cores`
+        # to all of them.
+        "AH_NIX_BUILD_HOST_SHARE",
+        "AH_NIX_BUILD_MAX_JOBS",
+        "AH_NIX_BUILD_CORES",
         "TEST_NIX_BUILD_EXIT",
         "TEST_NIX_SINGLE_OUTPUT",
         "TEST_CURL_MODE",
@@ -1595,6 +1625,80 @@ exec "{REAL_MV}" "$@"
             "no-push helper echoed ATTIC_TOKEN",
         )
         cases += 1
+
+        # The build-parallelism bound. `scripts/nix-pkg-build.sh` carries the
+        # argument for it: `Build package | x86_64-linux` was killed with exit
+        # 137 in eight consecutive draws of the promotion branch, six crate
+        # derivations compiling at once on runners that have no memory
+        # reservation. What is asserted here is the contract the workflow
+        # depends on -- that the two explicit variables reach `nix build`
+        # verbatim, that `AH_NIX_BUILD_HOST_SHARE` derives them, and that a
+        # value that is not a positive number is refused before anything is
+        # built rather than silently ignored. That nothing is passed when none
+        # of them is set is asserted by every other case in this file.
+        for label, env_updates, expected in (
+            (
+                "explicit jobs and cores",
+                {"AH_NIX_BUILD_MAX_JOBS": "2", "AH_NIX_BUILD_CORES": "3"},
+                "--max-jobs 2 --cores 3",
+            ),
+            (
+                # A share larger than the CPU count floors at one of each, so
+                # this case is the same on every host.
+                "a share smaller than one CPU",
+                {"AH_NIX_BUILD_HOST_SHARE": "1000000"},
+                "--max-jobs 1 --cores 1",
+            ),
+        ):
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin,
+                nix_log,
+                "build",
+                "--no-push",
+                ".#agent-harbor",
+                env_updates=env_updates,
+            )
+            require(result.returncode == 0, f"{label}: helper failed: {result.stderr}")
+            require(
+                event_log.read_text(encoding="utf-8").splitlines()
+                == [
+                    "nix:build -L .#agent-harbor --no-link --print-out-paths "
+                    + expected
+                ],
+                f"{label}: the bound must reach `nix build` as {expected}",
+            )
+            cases += 1
+
+        for bad in ("0", "-1", "two", "4.5", ""):
+            reset_fake_logs()
+            result = run_helper(
+                fake_bin,
+                nix_log,
+                "build",
+                "--no-push",
+                ".#agent-harbor",
+                env_updates={"AH_NIX_BUILD_HOST_SHARE": bad},
+            )
+            if bad == "":
+                # Empty means "not set", the same as absent: the build runs
+                # unbounded rather than failing on an unset variable.
+                require(
+                    result.returncode == 0
+                    and event_log.read_text(encoding="utf-8").splitlines()
+                    == ["nix:build -L .#agent-harbor --no-link --print-out-paths"],
+                    "an empty share must bound nothing",
+                )
+            else:
+                require(
+                    result.returncode != 0,
+                    f"AH_NIX_BUILD_HOST_SHARE={bad!r} was accepted",
+                )
+                require(
+                    nix_log.read_text(encoding="utf-8") == "",
+                    f"AH_NIX_BUILD_HOST_SHARE={bad!r} reached a build before it was refused",
+                )
+            cases += 1
 
         for missing_name in ("ATTIC_TOKEN", "ATTIC_CACHE"):
             env = dict(publisher_env)
@@ -2692,7 +2796,7 @@ emit_body "$body"
 
         unguarded_nix_build = (
             "  local out_paths\n"
-            '  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)\n'
+            '  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths "${parallelism[@]}")\n'
         )
         require(
             NIX_BUILD_BLOCK in helper_text, "mutation fixture missed Nix build guard"

@@ -327,6 +327,79 @@ EOF
     return 1
   fi
 
+  # Bound how much of the host this build may use, when the caller asks for a
+  # bound. Nothing is bounded unless one of the three variables below is set,
+  # so a developer's build and every other caller are unchanged.
+  #
+  #   AH_NIX_BUILD_HOST_SHARE  assume this job may use 1/N of the host's CPUs
+  #                            and derive the two settings below from it
+  #   AH_NIX_BUILD_MAX_JOBS    `nix build --max-jobs`: concurrent derivations
+  #   AH_NIX_BUILD_CORES       `nix build --cores`: NIX_BUILD_CORES per
+  #                            derivation, which is what cargo's `-j` reads
+  #
+  # CAREFUL: this exists because `Build package | x86_64-linux` failed eight
+  # consecutive draws of this branch and never once on its own code. The last
+  # one is the clearest: run 44164801831, job 134327858184 on the ephemeral
+  # runner garm-yx9xw5bb6ugc, killed at 29 minutes with exit 137 while SIX of
+  # this repository's crate derivations compiled at once --
+  # agentharborfs-daemon, agentharborfs-fuse, agentharborfs-interpose-shim,
+  # agent-harbor-daemon, agent-harbor-background and ah-command-trace-shim --
+  # each running its own cargo build with `cores` rustc processes inside it.
+  # Six draws before it were the same shape on gpu-server-001, which
+  # co-schedules four runners; the seventh died on nixos-ci-bare-002's storage
+  # pool guard instead, so "move it off that host" is already disproven as a
+  # fix.
+  #
+  # The host cannot be relied on to stop it: infra's
+  # `services/garm-incus-runners.nix` records that the incus backend "emits
+  # neither memory_mb nor vcpus to the provider", so a Linux GARM runner has
+  # no memory reservation at all and sees the whole machine. `max-jobs = auto`
+  # then plans for a machine the job does not have to itself, and the kernel
+  # resolves the disagreement.
+  #
+  # `jobs x cores` is the invariant that matters -- it is the count of
+  # compilers that can run at once -- so the derivation is: a share of the
+  # CPUs, at most two derivations wide, the cores split between them. The
+  # macOS leg is deliberately not bounded (the workflow sets nothing for it):
+  # it is the one that passes, in 160 minutes on a host with 14 runners, and
+  # there is no evidence to spend on it.
+  local -a parallelism=()
+  local host_share="${AH_NIX_BUILD_HOST_SHARE:-}"
+  local max_jobs="${AH_NIX_BUILD_MAX_JOBS:-}"
+  local build_cores="${AH_NIX_BUILD_CORES:-}"
+  if [[ -n "$host_share" ]]; then
+    if [[ ! "$host_share" =~ ^[1-9][0-9]*$ ]]; then
+      error "AH_NIX_BUILD_HOST_SHARE must be a positive whole number, got \"$host_share\""
+      return 1
+    fi
+    local cpus share
+    cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    share=$((cpus / host_share))
+    if ((share < 1)); then
+      share=1
+    fi
+    if [[ -z "$max_jobs" ]]; then
+      if ((share < 2)); then
+        max_jobs="$share"
+      else
+        max_jobs=2
+      fi
+    fi
+    if [[ -z "$build_cores" ]]; then
+      build_cores=$((share / max_jobs))
+      if ((build_cores < 1)); then
+        build_cores=1
+      fi
+    fi
+    info "Bounding the build to ${max_jobs} derivation(s) x ${build_cores} core(s) of ${cpus} (1/${host_share} of this host)"
+  fi
+  if [[ -n "$max_jobs" ]]; then
+    parallelism+=(--max-jobs "$max_jobs")
+  fi
+  if [[ -n "$build_cores" ]]; then
+    parallelism+=(--cores "$build_cores")
+  fi
+
   # Build the package (substitutes from cache if available)
   info "Building $flake_output..."
   # cmd_metadata captures this function in a command substitution, a context
@@ -334,7 +407,7 @@ EOF
   # failure cannot fall through to Attic publication.
   local out_paths
   local build_status
-  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths); then
+  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths "${parallelism[@]}"); then
     :
   else
     build_status=$?

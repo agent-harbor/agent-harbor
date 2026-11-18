@@ -316,6 +316,15 @@ jobs:
 
       # Force Nix to use the authenticated checkout. The locked platform
       # archive is private and cannot be fetched by credential-free Nix.
+      #
+      # AH_NIX_BUILD_HOST_SHARE is set for the Linux leg only, and
+      # `scripts/nix-pkg-build.sh` carries the whole argument: this leg was
+      # killed in eight consecutive draws of the promotion branch, the last
+      # one (run 44164801831, job 134327858184) at exit 137 with six crate
+      # derivations compiling at once on a runner that has no memory
+      # reservation. 4 is the number of runners a CI host here co-schedules,
+      # so the build plans for a quarter of the machine instead of all of it.
+      # The macOS leg sets nothing: it is the one that passes.
       - name: Build, push to Attic, and collect metadata
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
@@ -323,6 +332,7 @@ jobs:
           ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
+          AH_NIX_BUILD_HOST_SHARE: ${{ matrix.system == 'x86_64-linux' && '4' || '' }}
         run: |
           mkdir -p /tmp/build-metadata
           # Build install-script payload package.
