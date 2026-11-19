@@ -670,6 +670,44 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
   });
 
+  it('names each row "Question" ("Notice" for information), who asks and the title, as the opened form does', async () => {
+    const base = defaultTaskDetailsFixture();
+    const notice = {
+      ...base.feedback![0]!,
+      id: 'fb-notice',
+      type: 'information',
+      question: 'The staging database was reset.',
+    } as NonNullable<typeof base.feedback>[number];
+    renderPage({ ...base, feedback: [...base.feedback!, notice] });
+    const rows = await screen.findByTestId('feedback-requests');
+    expect(rows.getAttribute('aria-label')).toBe('Questions');
+    expect(rows.textContent).not.toMatch(/feedback/i);
+    const kind = (id: string) => screen.getByTestId(`feedback-request-kind-${id}`).textContent;
+    expect(kind('fb-rotation-window')).toBe('Question');
+    expect(kind('fb-token-store')).toBe('Question');
+    expect(kind('fb-notice')).toBe('Notice');
+    const asker = screen.getByTestId('feedback-request-asker-fb-rotation-window').textContent!;
+    expect(asker.length).toBeGreaterThan(0);
+    const row = screen.getByTestId('feedback-request-fb-rotation-window');
+    // The kind, then who asks, then the title.
+    expect(row.textContent!.indexOf('Question')).toBeLessThan(row.textContent!.indexOf(asker));
+    expect(row.textContent!.indexOf(asker)).toBeLessThan(
+      row.textContent!.indexOf('How long may a rotated refresh token'),
+    );
+    fireEvent.click(row);
+    const header = within(
+      screen.getByTestId('feedback-request-form-fb-rotation-window'),
+    ).getByTestId('feedback-response-kind');
+    expect(header.textContent).toBe(`Question · ${asker}`);
+    fireEvent.click(row);
+    fireEvent.click(screen.getByTestId('feedback-request-fb-notice'));
+    expect(
+      within(screen.getByTestId('feedback-request-form-fb-notice')).getByTestId(
+        'feedback-response-kind',
+      ).textContent,
+    ).toBe(`Notice · ${asker}`);
+  });
+
   it('keeps the form open and says why when the answer is not recorded', async () => {
     renderPage({ ...defaultTaskDetailsFixture(), feedbackRespondFails: 'the hub is unreachable' });
     fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-window'));

@@ -2050,6 +2050,22 @@ export function createTaskDetailsPageVM(
     const taskSessionLabel = session ? formatAgentLabel(taskSessionAgent(session)) : undefined;
     return taskSessionLabel ?? formatSessionAgentLabel(task()?.agent);
   });
+  /**
+   * Who asks a feedback request, as its row and form name it (TDP-AREQ22,
+   * amended 2026-11-19, later): the asking session's agent, else its role,
+   * else the focused session's agent.
+   */
+  const feedbackRequestAsker = (item: FeedbackResponseItem): string => {
+    const sessions = sessionOptions();
+    const index = sessions.findIndex(session => session.id === item.sessionId);
+    const session = index >= 0 ? sessions[index] : undefined;
+    if (session) {
+      return (
+        formatAgentLabel(taskSessionAgent(session)) ?? taskSessionRoleTitle(session.role, index)
+      );
+    }
+    return focusedAgentLabel() ?? 'The agent';
+  };
 
   // Ctrl+M ("Message manager"): opens the popup and focuses its textarea.
   // Scoped to this route — installed onMount, removed onCleanup.
@@ -2432,6 +2448,7 @@ export function createTaskDetailsPageVM(
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,

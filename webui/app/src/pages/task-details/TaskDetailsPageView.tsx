@@ -37,6 +37,7 @@ import { StartingPointCard } from '../../components/task-details/cards/StartingP
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -420,6 +421,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
+    feedbackRequestAsker,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -1283,7 +1285,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     class="relative z-20 flex-none border-b border-bdr-subtle px-3 py-1.5"
                     role="group"
                     data-testid="feedback-requests"
-                    aria-label="Feedback requests"
+                    aria-label="Questions"
                   >
                     <div class="space-y-1">
                       <For each={focusedFeedbackRequests()}>
@@ -1300,8 +1302,20 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 data-testid={`feedback-request-${item.id}`}
                                 onClick={() => setOpenFeedbackId(open() ? null : item.id)}
                               >
-                                <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
-                                  {item.type === 'question' ? 'question' : 'feedback'}
+                                {/* From the user's side a request is a question from the
+                                    agent (TDP-AREQ22, amended 2026-11-19, later):
+                                    "Question" ("Notice"), who asks, the title. */}
+                                <span
+                                  class="flex-none rounded bg-amber-500/20 px-1 text-[10px] text-amber-300"
+                                  data-testid={`feedback-request-kind-${item.id}`}
+                                >
+                                  {feedbackRequestKindLabel(item.type)}
+                                </span>
+                                <span
+                                  class="max-w-[30%] flex-none truncate text-secondary"
+                                  data-testid={`feedback-request-asker-${item.id}`}
+                                >
+                                  {feedbackRequestAsker(item)}
                                 </span>
                                 <span class="min-w-0 flex-1 truncate text-heading">
                                   {item.question}
@@ -1367,6 +1381,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                               taskId={item().taskId}
                               feedbackType={item().type}
                               question={item().question}
+                              asker={feedbackRequestAsker(item())}
                               {...(item().options != null ? { options: item().options! } : {})}
                               {...(item().attachments != null
                                 ? { attachments: item().attachments! }

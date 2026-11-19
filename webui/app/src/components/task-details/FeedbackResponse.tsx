@@ -30,6 +30,7 @@ import {
   requestMockupDisclaimer,
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
+import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import {
   ImageLightbox,
   type LightboxImage,
@@ -68,6 +69,8 @@ interface FeedbackResponseProps {
   taskId?: string;
   feedbackType: 'confirmation' | 'options' | 'question' | 'information' | 'custom_form';
   question: string;
+  /** Who asks (the session or agent name), shown after the kind in the form's header. */
+  asker?: string;
   options?: FeedbackOption[];
   attachments?: FeedbackAttachment[];
   context?: unknown;
@@ -665,7 +668,15 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
   return (
     <div class="bg-gray-900 border border-amber-500/30 rounded-lg p-4">
-      <p class="text-gray-200 font-semibold mt-0">{props.question}</p>
+      {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
+          2026-11-19, later): the user's side of a feedback request. */}
+      <p class="m-0 text-xs text-gray-400" data-testid="feedback-response-kind">
+        <span class="font-semibold text-amber-300">
+          {feedbackRequestKindLabel(props.feedbackType)}
+        </span>
+        <Show when={props.asker}>{asker => <span> · {asker()}</span>}</Show>
+      </p>
+      <p class="text-gray-200 font-semibold mt-1">{props.question}</p>
       <Show
         when={!disclaimerRefusal()}
         fallback={
