@@ -36,7 +36,8 @@ unassisted or third-party activity on a Git forge:
    executor or recorded by a local/hosted Agent Harbor session owned by that user.
 3. **Merge State Comes From Git; Forge Webhooks Optionally Confirm It** (operator direction
    2026-11-19): a request counts as merged when an Agent Harbor session's checkout shows its
-   head on the repository's default branch (§1 item 5, "Merges observed in Git"), with no
+   head on the request's target branch, or on the repository's default branch when the target
+   is unknown (§1 item 5, "Merges observed in Git"; operator decision 2026-11-19), with no
    GitHub App or webhook involved. That observation only marks a request **already recorded by
    an Agent Harbor session**, at a head a session of the same user produced or saw. When a user
    optionally connects the Agent Harbor GitHub App or GitLab integration, webhook events
@@ -82,7 +83,7 @@ unassisted or third-party activity on a Git forge:
 |  4. ah-command-trace + session_git + ah-workspace-delta observe git commits,      |
 |     diff stats (+additions / -deletions), tracked LOC/tests, and gh/gitlab-cli PR refs    |
 |  5. At finalization session_git checks the owner's open requests against each    |
-|     repository's fetched default branch (merges observed in Git)                  |
+|     one's fetched target branch, else default branch (merges observed in Git)     |
 |  6. Recorder writes SessionGitCommit, SessionPullRequest (+ MergeObserved) &      |
 |     DeepResearchBrief frames into events.ahr and streams via AhRecordingToken     |
 +-----------------------------------------+-----------------------------------------+
@@ -180,8 +181,8 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
 
    - `SessionPullRequestMergeObserved`, emitted at session finalization after the session's
      commit attribution, for each request of the session's owner that the session's checkout
-     shows merged (item 5, "Merges observed in Git"). It only marks a request the owner's ledger
-     already has (§2 item 2); it never makes the ledger admit one:
+     shows merged into its target branch (item 5, "Merges observed in Git"). It only marks a
+     request the owner's ledger already has (§2 item 2); it never makes the ledger admit one:
      - `session_id`: the finalizing session
      - `repo_fingerprint`: the request's 64-hex-char repository digest
      - `forge_kind`: `github` | `gitlab` | `gitea` | `other`
@@ -192,6 +193,28 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `timestamp`: Unix seconds at which the merge was observed
 
      It carries no repository, branch or remote name and no patch id.
+
+   - `SessionPullRequestBaseBranch`, emitted right after the `SessionPullRequestAttributed` of a
+     forge CLI command that names the request's base (target) branch (item 5, "Command trace";
+     operator decision 2026-11-19), and only then. It is a separate event, not a field of the
+     request event, for the reason `SessionGitCommitPatchId` is: the request event shipped in a
+     fleet pin and runners send events to the daemon as SSZ, so its layout is frozen
+     ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7). A build that predates it drops it, and its
+     request's merge is then decided by the default branch, as before:
+     - `session_id`, `repo_fingerprint`, `forge_kind`, `pr_number`: those of the request event it
+       follows
+     - `base_branch`: the branch name exactly as the command line gave it, when it is a **plain
+       ref name** (`ah_rest_api_contract::is_plain_ref_name`): at most 255 bytes; no leading
+       `-`; no `..`, `@{`, space, control character or any of `~ ^ : ? * [ \`; not `@`; no
+       trailing `.`; and every `/`-separated component non-empty, not starting with `.` and not
+       ending in `.lock` ([`git check-ref-format`](https://git-scm.com/docs/git-check-ref-format)
+       for a branch, plus the leading `-` and the length bound). A command whose base is not one
+       records no base (its request event is still recorded), and a reader ignores such an event,
+       so the name can never reach `git` as an option or as revision syntax. The name is private
+       data (§ "Privacy & Redaction Rules", item 4)
+     - `timestamp`: the request event's
+
+     The latest base recorded for a request, by any session of its owner, is the request's base.
 
    - `SessionRepoInventorySample`:
      - `session_id`: UUID / session identifier
@@ -214,8 +237,9 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
 
    The four variants are appended after every earlier `SessionEvent` variant, so their SSZ
    union indices are new and every earlier one is unchanged (`specs/Session-Events.md`); so are
-   `SessionGitCommitPatchId`, `SessionGitCommitMessageDigest` and
-   `SessionPullRequestMergeObserved`, each appended last when it was added.
+   `SessionGitCommitPatchId`, `SessionGitCommitMessageDigest`,
+   `SessionPullRequestMergeObserved` and `SessionPullRequestBaseBranch`, each appended last when
+   it was added.
 
 5. **Which commits and requests are the session's** (`crates/ah-badge-attribution`):
    - **Range at finalization** (`session_git`): at launch the inspection records, per workspace
@@ -238,6 +262,18 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      `-R/--repo` names, else the checkout's. Read-only commands (`gh pr view`, `list`, …) and
      failed commands attribute nothing. Only the command line and the command's own output are
      read; no forge API is called.
+     **Base branch.** Such a command that names the request's base (target) branch also records
+     it (`SessionPullRequestBaseBranch`, item 4): `gh pr create` and `gh pr edit` with
+     `-B`/`--base` ([gh pr create](https://cli.github.com/manual/gh_pr_create),
+     [gh pr edit](https://cli.github.com/manual/gh_pr_edit)), `glab mr create` (or `new`) with
+     `-b`/`--target-branch` and `glab mr update` with `--target-branch`
+     ([glab mr create](https://gitlab.com/gitlab-org/cli/-/blob/main/docs/source/mr/create.md),
+     [glab mr update](https://gitlab.com/gitlab-org/cli/-/blob/main/docs/source/mr/update.md)),
+     in each spelling the CLIs' flag parser accepts (`--base x`, `--base=x`, `-B x`, `-Bx`), the
+     last one winning. Every such command records it, never deduplicated, so a base changed back
+     to an earlier value is the latest again. A command that names no base records none: the
+     base the forge then chose (the repository's default branch, or a CLI's per-branch setting)
+     is unknown.
    - **Line counts** follow `git diff-tree -r -M --numstat --root`: binary files are excluded,
      renames are detected so a moved file counts only its edits, a root commit counts its tree as
      added, and a merge commit counts zero lines (its merged-in lines belong to the merged
@@ -250,19 +286,33 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      session's owner (§2 "Who the user is") that are still open: those the owner's sessions
      opened (an `opened` observation; a request only `updated` is not one the ledger holds) and
      that no session merged or observed merged, folded from the owner's stored session events as
-     the ledger folds them, each with its latest non-empty head `H` (none without one). The
-     finalizing session's own requests are among them. For each workspace repository whose end
-     was captured and each such request:
-     - **Default branch.** The request's repository is the remote of the checkout whose canonical
-       URL (item 3) gives the request's `repo_fingerprint` (`origin` first, then the others by
-       name; a fork's request on its upstream is decided by the `upstream` remote). The commit
-       `D` that decides is the one that remote's `refs/remotes/<remote>/HEAD` names: the default
-       branch as the checkout last fetched it. Only remote-tracking refs are read, never a local
-       branch, and nothing is fetched, so a request merged only locally, or merged on the forge
-       but not yet fetched, is not observed; a checkout without that remote `HEAD` observes
-       nothing for the request. A request is observed at most once per finalization, by the
-       first repository that shows it merged. (Which ref decides is one function; whether the
-       request's target branch should decide instead is an open operator question.)
+     the ledger folds them, each with its latest non-empty head `H` (none without one) and its
+     latest recorded base branch (none when no command named one). The finalizing session's own
+     requests are among them. For each workspace repository whose end was captured and each such
+     request:
+     - **Target branch** (operator decision 2026-11-19: the request's target branch, recorded
+       from the command that named it, with the default branch as the fallback when it is
+       unknown). The request's repository is the remote of the checkout whose canonical URL
+       (item 3) gives the request's `repo_fingerprint` (`origin` first, then the others by name;
+       a fork's request on its upstream is decided by the `upstream` remote). The commit `D` that
+       decides is:
+       1. when the request has a recorded base branch `T` (item 4, `SessionPullRequestBaseBranch`),
+          the one `refs/remotes/<remote>/<T>` names, for the first such remote that has that ref:
+          the target branch as the checkout last fetched it;
+       2. otherwise the one `refs/remotes/<remote>/HEAD` names, for the first such remote that has
+          it: the default branch as the checkout last fetched it.
+
+       A recorded base whose remote-tracking ref the checkout does not have (a branch it never
+       fetched, or one deleted after the merge) counts as **unknown**, so the default branch
+       decides, as it does for a request whose base no command named. So does a base or remote
+       name that is not a plain ref name (item 4): neither is ever passed to `git`, which
+       receives only the full ref name `refs/remotes/<remote>/<branch>`. Only remote-tracking
+       refs are read, never a local branch, and nothing is fetched, so a request merged only
+       locally, or merged on the forge but not yet fetched, is not observed; a checkout without
+       either ref observes nothing for the request. A request is observed at most once per
+       finalization, by the first repository that shows it merged. Which ref decides is one
+       function (`ah_badge_attribution::merge::deciding_commit`).
+
      - **Checks**, with `B` the merge base of `H` and `D`, the first that holds giving the
        `evidence`: (1) `ancestor`: `H` is an ancestor of `D` (a merge commit or a fast-forward);
        (2) `patch_ids`: `B..H` has at least one non-merge commit with a patch, and every such
@@ -706,6 +756,10 @@ hold a look-alike of another's badge address, and the handle is always one URL p
    the commit message digest (§1; operator decision 2026-11-12). A common message such as
    `wip` or `Fix typo` is recovered by hashing it, so a message digest is never in any public
    output, response header, error body or `ETag` input either.
+   A request's base branch name (`SessionPullRequestBaseBranch`, §1) is private data too: it is
+   kept in the owner's session events, read only by the finalization's merge check, and never
+   in any public output, response header, error body or `ETag` input, nor in the merge
+   observation or the ledger.
 
 ---
 

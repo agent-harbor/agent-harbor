@@ -6029,8 +6029,9 @@ mod tests {
     /// The durable kinds the owner's request events are read by
     /// ([`ah_local_db::BADGE_REQUEST_EVENT_KINDS`], and the partial index
     /// whose predicate spells them) are the kinds the store writes for the
-    /// two request events: a renamed variant would otherwise make the
-    /// finalization's merge check silently see no request.
+    /// three request events: a renamed variant would otherwise make the
+    /// finalization's merge check silently see no request (or no request's
+    /// base branch).
     #[test]
     fn badge_request_event_kinds_are_the_stored_kinds() {
         let attributed = SessionEvent::SessionPullRequestAttributed(
@@ -6056,7 +6057,17 @@ mod tests {
                 timestamp: 1,
             },
         );
-        let kinds: Vec<String> = [attributed, observed]
+        let base = SessionEvent::SessionPullRequestBaseBranch(
+            ah_rest_api_contract::SessionPullRequestBaseBranchEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                base_branch: b"release".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let kinds: Vec<String> = [attributed, observed, base]
             .iter()
             .map(|event| durable_session_event_kind(event).unwrap().0)
             .collect();

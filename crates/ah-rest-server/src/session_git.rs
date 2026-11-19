@@ -2015,8 +2015,9 @@ impl Inspection {
     /// every repository whose end was captured, a
     /// `SessionPullRequestMergeObserved` event for each of `candidates` (the
     /// session owner's open requests) whose repository is one of its remotes
-    /// and whose default branch, as the checkout last fetched it, contains
-    /// the request. A request is observed at most once, by the first
+    /// and whose target branch (its recorded base branch, else the default
+    /// branch; [`ah_badge_attribution::deciding_commit`]), as the checkout
+    /// last fetched it, contains the request. A request is observed at most once, by the first
     /// repository that shows it merged.
     ///
     /// Best effort per repository, like [`Self::badge_attribution`]: one that
@@ -2411,8 +2412,9 @@ async fn finalize_end(
 /// The session owner's requests that no session has seen merged yet, as
 /// merge candidates for the finalizing session's checkout
 /// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git"): the
-/// requests the owner's sessions opened, folded from their stored request
-/// events as the ledger folds them ([`ah_analytics::open_pull_requests`];
+/// requests the owner's sessions opened, each with its latest head and
+/// latest recorded base branch, folded from their stored request events as
+/// the ledger folds them ([`ah_analytics::open_pull_requests`];
 /// the store reads those events alone,
 /// [`crate::models::SessionStore::badge_owner_request_events`]). Best
 /// effort: a store that cannot read them yields none, and the session's
@@ -2446,6 +2448,7 @@ where
                 repo_fingerprint: request.repo_fingerprint,
                 number: request.pr_number,
                 head_sha: request.head_sha,
+                base_branch: request.base_branch,
             })
         })
         .collect()

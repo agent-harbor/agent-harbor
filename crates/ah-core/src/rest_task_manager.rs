@@ -869,6 +869,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
         | ah_rest_api_contract::SessionEvent::SessionGitCommitMessageDigest(_)
         | ah_rest_api_contract::SessionEvent::SessionPullRequestMergeObserved(_)
+        | ah_rest_api_contract::SessionEvent::SessionPullRequestBaseBranch(_)
         | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
             SessionEvent::Log {
                 level: LogLevel::Debug,
