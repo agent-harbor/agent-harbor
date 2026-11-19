@@ -330,22 +330,25 @@ mirrors the WebUI's status bar
   should still show shortcuts for all commands"). Each shortcut widget shows
   the full key sequence that runs it, and is a click target doing what the
   keys do, as in the WebUI.
-- **The leader, once per group.** Agent Harbor's commands in the session TUI
-  need the leader ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
+- **Post-leader keys, and the leader once at the right end.** Agent
+  Harbor's commands in the session TUI need the leader
+  ([ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder));
   only `keys:inbox-next` and `keys:inbox-prev` do not (LRK-AREQ7). The
-  operator asked what the strategy for showing them should be ("all agent
-  harbor TUI commands need a leader, so i wonder what our strategy should be
-  about showing the shortcuts"). The row writes the leader once, as the
-  prefix of a run of leader commands, the way the tools widget already reads
-  `Ctrl+6: t Shell  e Editor`. Each command then shows only its own key:
-  `🔔 3 • Alt+] Next in inbox • Ctrl+6: n New conversation  ? All shortcuts`
-  on the left and `Ctrl+6: t Shell  e Editor • F4 Switch to Claude TUI` on
-  the right. Keys that need no leader (the inbox keys, the switch key) are
-  written whole, outside the run. While any leader run is shown, the leader
-  caption (`<leader> to execute AH commands`) is not: the prefix says the
-  same. It comes back, as today, when the runs have dropped. The keys
-  themselves are the user's bindings (`keys:*`), never hard-coded. Default;
-  the operator may revise.
+  operator: "the strategy could be displaying the post-leader key before
+  each shortcut and stating at the rightmost items "Press Ctrl+6 before any
+  AH shortcut" (or something shorter that you can propose)".
+  - Each leader command shows only its post-leader key before its label
+    (`n New conversation`, `? All shortcuts`, `t Shell`).
+  - Keys that need no leader are written whole (`Alt+] Next in inbox`,
+    `F4 Switch to Claude TUI`).
+  - The rightmost item is the leader caption, shortened to
+    `<leader> then key` (for example `Ctrl+6 then key`; compact
+    `<leader> …`). It replaces `<leader> to execute AH commands`. It is shown
+    while any leader command is shown, and it drops after all of them. The
+    wording is the default; the operator may revise.
+  - Example:
+    `🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts     opus-4 • $3.12 • $4.20/h • 45% ctx     t Shell • e Editor • F4 Switch to Claude TUI • Ctrl+6 then key`
+  - The keys are the user's bindings (`keys:*`), never hard-coded.
 - The default templates become:
 
   | View                      | Default template                                                                                                                                |
