@@ -314,6 +314,12 @@ pub fn session_event_to_notification(
             evt.pr_number,
             evt.state.as_str()
         )),
+        ApiSessionEvent::SessionPullRequestMergeObserved(evt) => agent_chunk(&format!(
+            "[pull request merge observed] {} #{} ({})",
+            evt.forge_kind.as_str(),
+            evt.pr_number,
+            evt.evidence.as_str()
+        )),
         ApiSessionEvent::SessionRepoInventorySample(evt) => agent_chunk(&format!(
             "[repository inventory] {} code lines, {} doc lines, {}",
             evt.tracked_code_loc,
@@ -1532,6 +1538,14 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "forge_kind": evt.forge_kind,
             "pr_number": evt.pr_number,
             "state": evt.state,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionPullRequestMergeObserved(evt) => json!({
+            "type": "session_pull_request_merge_observed",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "forge_kind": evt.forge_kind,
+            "pr_number": evt.pr_number,
+            "evidence": evt.evidence,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::SessionRepoInventorySample(evt) => json!({

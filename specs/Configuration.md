@@ -1752,6 +1752,62 @@ self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
   `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
+Decided (operator, 2026-11-18; defaults decided 2026-11-19). How long a Manager
+event fork lives ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)).
+The operator named them `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`; those are their flag spellings, and in a file they
+are keys of `[manager]`:
+
+```toml
+[manager]
+event-forking-ttl = "0s"        # see Manager-Agent.md FM-AREQ25
+max-tokens-in-fork = 60000      # see Manager-Agent.md FM-AREQ25
+busy-fork-policy = "new-fork"   # "new-fork" | "queue"; see Manager-Agent.md FM-AREQ25
+```
+
+- `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`); default `0s`.
+- `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count; default `60000`.
+- `manager.busy-fork-policy`: **Flag** `--manager-busy-fork-policy`, **ENV**
+  `AH_MANAGER_BUSY_FORK_POLICY`. `"new-fork"` or `"queue"`; default
+  `"new-fork"` until the A/B comparison FM-AREQ25 describes decides it.
+- What the three keys mean, including that `0s` reproduces exactly one fresh fork
+  per event and that conversation stickiness is independent of them, is
+  specified only in [Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)
+  and [Event forks and their lifetime](Manager-Agent.md#event-forks-and-their-lifetime).
+- **Precedence**: the standard chain; the server and the daemon read both from
+  the host's layers. **Validation**: a negative or malformed duration, or a zero
+  or malformed token count, is logged naming its layer and the default applies;
+  it never keeps the server from starting; so is an unknown
+  `busy-fork-policy`.
+
+Decided (operator, 2026-11-18; defaults decided 2026-11-19): Manager conversations
+([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)):
+
+```toml
+[manager]
+conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
+conversation-summarize-on-expiry = false   # summary before a settled conversation is hidden (FM-AREQ48)
+conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
+```
+
+What these keys mean is specified in
+[Manager-Agent.md → FM-AREQ46..FM-AREQ48](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide);
+the operator asked for the hide delay and the summary knob and accepted
+`conversation-kickoff-turns` (2026-11-19).
+
+- `manager.conversation-hide-settled-after`: **Flag**
+  `--manager-conversation-hide-settled-after`, **ENV**
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; default `3d`.
+- `manager.conversation-summarize-on-expiry`: **Flag**
+  `--manager-conversation-summarize-on-expiry`, **ENV**
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean; default `false`.
+- `manager.conversation-kickoff-turns`: **Flag**
+  `--manager-conversation-kickoff-turns`, **ENV**
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
+- **Precedence and validation** as for `event-forking-ttl`.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1804,6 +1860,71 @@ leader_suffix = ""      # optional word required after the name; default empty
   It is a resident mode: onboarding, the tray item and Settings switch it with
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
+
+### `[router]` Section
+
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
+timeout and the Manager fallback).
+The conversation-kind router that sends a new
+conversation to the Manager or to web chat
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
+
+```toml
+[router]
+model = ""          # empty: the cheapest model of the default agent's provider
+timeout = "2s"      # past this, the message goes to a Manager conversation
+```
+
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
+- **Precedence**: the standard chain; the server reads both. A malformed value is
+  logged naming its layer and the default applies.
+
+### `[areq-ledger]` Section
+
+Decided (operator, 2026-11-18 for the ledger; 2026-11-19 for these keys and the
+approval policy). The AREQ ledger
+([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
+`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`) is computed from current state; these
+keys tune when it is recomputed, when an AREQ counts as stuck, and which AREQs
+an agent may write already approved:
+
+```toml
+[areq-ledger]
+stuck-after = "3d"          # an approved AREQ with no stage change for this long is flagged stuck
+refresh-interval = "5m"     # the periodic recomputation that makes the ledger converge without events
+approval = "judgement"      # "manual" | "judgement" | "automatic"; see Manager-Agent.md FM-AREQ50
+
+[[areq-ledger.approval-override]]
+repo = "infra"              # a workspace repository's name; omitted: every repository
+path = "specs/Security/**"  # a glob over spec paths in that repository; omitted: every spec file
+approval = "manual"
+```
+
+- `areq-ledger.stuck-after`: **ENV** `AH_AREQ_LEDGER_STUCK_AFTER`. A duration
+  above zero (FM-AREQ42).
+- `areq-ledger.refresh-interval`: **ENV** `AH_AREQ_LEDGER_REFRESH_INTERVAL`. A
+  duration above zero. Events (a push, a record written) recompute sooner; this
+  interval bounds how long a missed event can delay a change (FM-AREQ40).
+- `areq-ledger.approval`: **ENV** `AH_AREQ_LEDGER_APPROVAL`. `"manual"`,
+  `"judgement"` (default) or `"automatic"`; what each does, and how a policy
+  approval is attributed and reviewed, is specified only in
+  [Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved).
+- `[[areq-ledger.approval-override]]`: a list of tables with `repo`
+  (optional), `path` (optional glob) and `approval` (required). The most
+  specific match for an AREQ's repository and spec path wins (a table with
+  both beats one with `repo` only, which beats the top-level key); among equally
+  specific tables, the later one.
+- **Precedence**: the standard chain for `stuck-after` and
+  `refresh-interval`; the server reads them from the host's layers. A zero or
+  malformed value is logged naming its layer and the default applies.
+- **Who may set the approval policy.** `approval` and every
+  `approval-override` are honoured only from the trusted scopes (system,
+  managed, user, and the workspace root's own configuration), never from a
+  repository's layer, so an agent working in a repository cannot raise its own
+  approval level (FM-AREQ50). An untrusted value is ignored and reported by
+  `ah config --explain-security`; a malformed one is logged and `judgement`
+  applies.
 
 ### `[inbox]` Section
 

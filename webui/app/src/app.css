@@ -79,6 +79,21 @@
   --scrollbar-thumb: #2d3a54;
   --scrollbar-thumb-hover: #475c85;
   --scrollbar-thumb-active: #8ff5ff;
+
+  /* The sidebar's prose cards (requirements, spec changes, implementation
+     details), in `ch` of their 12 px text so that they follow its size:
+     - --card-min: the narrowest a card gets; a further column opens as soon
+       as one of at least this width fits, so a card in two or more columns
+       is from --card-min to about twice it (40 to 80 characters, around the
+       45 to 75 of Bringhurst's The Elements of Typographic Style; WCAG 1.4.8
+       asks for at most 80);
+     - --card-split: below this sidebar width the cards are one column that
+       fills it. Container queries cannot read custom properties: the
+       `.prose-card-grid` query below repeats it in px (66ch of 12 px text,
+       6.67 px a character, is 440 px); the two must agree.
+     Not for code or diffs. */
+  --card-min: 40ch;
+  --card-split: 66ch;
 }
 
 /* =============================================================================
@@ -614,5 +629,35 @@ h3 {
     border: 1px solid var(--border-popup);
     background-color: var(--surface-popup);
     box-shadow: var(--shadow-popup);
+  }
+}
+
+/* =============================================================================
+ * Prose cards
+ * =============================================================================
+ * The sidebar's prose cards (requirements, spec changes, implementation
+ * details) fill the sidebar: one column below --card-split, then as many
+ * columns of at least --card-min as fit, each growing (1fr) until the next
+ * one fits, so no room is left at the right or inside a card. The grid's
+ * font size is the cards' text size so that `ch` is the cards' character
+ * width; every card sets its own text sizes.
+ */
+@layer components {
+  .prose-card-grid {
+    display: grid;
+    gap: 0.5rem;
+    font-size: 0.75rem;
+    /* auto-fit, not auto-fill: a tab with fewer cards than columns stretches
+       them instead of leaving empty columns at the right (the operator,
+       2026-11-19, on empty space beside the cards). */
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--card-min)), 1fr));
+  }
+  /* --card-split (66ch of the cards' 12 px text), literally: the two must agree.
+     It only matters when it exceeds two --card-min columns (about 81ch);
+     with today's values the split happens there. */
+  @container (width < 440px) {
+    .prose-card-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 }

@@ -35,7 +35,7 @@ After completing the above setup, test the full release pipeline:
 When a `v*` tag is pushed to the repository, the release workflow
 (`.github/workflows/release.yml`) automatically:
 
-1. **Build Linux packages** (.deb, .rpm, AppImage) for x86_64
+1. **Build Linux packages** (.deb, .rpm, .apk, Arch, portable tarballs) for x86_64, and the Electron Linux app (AppImage, .deb, .rpm)
 2. **Build Docker images** for amd64 and arm64
 3. **Build macOS DMG** (signed and notarized)
 4. **Verify all packages** in containers
@@ -193,7 +193,6 @@ package and the amd64 Docker image.
 
 - Review container logs in job output
 - Package may be missing dependencies
-- AppImage may need FUSE/namespace permissions
 
 ## Post-Release Verification
 
@@ -204,7 +203,8 @@ package and the amd64 Docker image.
 - [ ] All expected artifacts attached:
   - [ ] `agent-harbor_1.0.0_amd64.deb`
   - [ ] `agent-harbor-1.0.0.x86_64.rpm`
-  - [ ] `agent-harbor-1.0.0-x86_64.AppImage`
+  - [ ] `Agent.Harbor-1.0.0.AppImage` (Electron, x64)
+  - [ ] No Nix-bundler `agent-harbor` .deb/.rpm and no Nix-bundler AppImage (none is built since BPP-M2n); `agent-harbor-fs-nix_*` is the only `-nix` asset
   - [ ] `AgentHarbor-1.0.0.dmg`
   - [ ] `ah-macos-arm64.tar.gz`
   - [ ] `ah-macos-x86_64.tar.gz` (if universal build)

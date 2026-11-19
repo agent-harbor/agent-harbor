@@ -39,6 +39,36 @@ these files are the prompts.
 | `reviewer`           | Review one lens of the work, fix what it confirms, report the rest                          | [`reviewer/`](reviewer/)                                                                                                                         |
 | `supervisor`         | Read the reviews and decide continue / review again / complete                              | [`supervisor/`](supervisor/)                                                                                                                     |
 
+<a id="who-maintains-the-spec-files"></a>
+
+## Who maintains the spec files
+
+The operator, 2026-11-19 (verbatim): "So, specialized reviewers, the
+distillation agents, the managers, etc - they deal with the spec files
+maintenance".
+
+- **Spec-file maintenance belongs to the spec-maintaining roles**: the managers
+  (`manager`), the distillation agents (`agents/manager/Distill-Operator-Message.md`)
+  and the specialized spec reviewers (`reviewer`, when its lens is the spec
+  files). Spec-file maintenance is writing and rewording AREQs and other
+  requirements, recording their approval, provenance, approvers and authority,
+  applying overrides, and keeping the spec files consistent with one another
+  ([`specs/Manager-Agent.md` → FM-AREQ50](../../specs/Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)).
+- **Every other role reads the approved spec files and does not maintain
+  them.** An `implementation`, `planning`, `research`, `auditor` or
+  `supervisor` session that finds a gap or a contradiction in a spec file
+  proposes a change through those roles (it tells its manager, or asks the
+  Manager in a conversation), and carries on with the approved text as it
+  stands. Its prompt says nothing about approval policy, provenance or
+  authority.
+- **Milestones files are not spec files here.** The operator, 2026-11-19:
+  "Implementers write milestones files updates, so be careful not to put the
+  wrong rules in your writing". Implementation agents, and every other role
+  that does today, keep updating `*.milestones.org` files as they work: status,
+  progress, verification results, findings, outstanding tasks, Spec Changes
+  records and review records ([`specs/Milestones-Files.md`](../specs/Milestones-Files.md)).
+  Nothing above restricts that.
+
 Shared fragments every role includes are in [`fragments/`](fragments/): what a session
 can do (`session-capabilities*.md`) and how a sub-session reports
 (`sub-session-reporting.md`).

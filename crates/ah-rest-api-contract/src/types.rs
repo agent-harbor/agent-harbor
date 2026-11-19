@@ -7284,6 +7284,13 @@ impl BadgeForgeKind {
             Self::Other => "other",
         }
     }
+
+    /// The forge whose label ([`Self::as_str`]) is `label`, if any.
+    pub fn parse(label: &str) -> Option<Self> {
+        [Self::Github, Self::Gitlab, Self::Gitea, Self::Other]
+            .into_iter()
+            .find(|kind| kind.as_str() == label)
+    }
 }
 
 /// What a session did to a pull/merge request.
@@ -7320,6 +7327,49 @@ impl BadgePullRequestState {
             Self::Opened => "opened",
             Self::Updated => "updated",
             Self::Merged => "merged",
+        }
+    }
+}
+
+/// Which Git check showed that a pull/merge request was merged into its
+/// repository's default branch (`specs/Public-Telemetry-Badges.md` §
+/// "Merges observed in Git").
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum BadgeMergeEvidence {
+    /// The request's head is an ancestor of the default branch: a merge
+    /// commit or a fast-forward.
+    Ancestor,
+    /// Every commit of the request with a patch has a commit of the same
+    /// patch id on the default branch: a rebase merge.
+    PatchIds,
+    /// The patch id of the request's whole change is that of one commit on
+    /// the default branch: a squash merge.
+    CombinedPatchId,
+}
+
+impl BadgeMergeEvidence {
+    /// The stable lowercase label (the JSON spelling).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ancestor => "ancestor",
+            Self::PatchIds => "patch_ids",
+            Self::CombinedPatchId => "combined_patch_id",
         }
     }
 }
@@ -7575,6 +7625,55 @@ pub struct SessionPullRequestAttributedEvent {
     )]
     pub observed_at: Vec<u8>,
     /// Unix timestamp (seconds).
+    pub timestamp: u64,
+}
+
+/// Badge attribution: a session's checkout showed that a pull/merge request
+/// its owner's sessions opened was merged into the repository's default
+/// branch (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git").
+///
+/// Emitted at session finalization, after the session's commit attribution,
+/// for each still-open request of the session owner in a workspace
+/// repository whose default branch contains it. It only marks a request the
+/// owner's ledger already has as merged; it never makes the ledger admit
+/// one. It carries no repository, branch or remote name and no patch id.
+//
+// A variant of its own rather than a new `BadgePullRequestState`: the state
+// enum is a field of a shipped variant, whose layout is frozen
+// (specs/Live-Upgrades.md LU-AREQ7), and the event says something different —
+// the session saw the merge, it did not perform it.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPullRequestMergeObservedEvent {
+    /// The session whose finalization observed the merge. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// 64 lowercase hex chars: the request's repository fingerprint (see
+    /// [`SessionGitCommitAttributedEvent`]).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The forge the request lives on.
+    pub forge_kind: BadgeForgeKind,
+    /// The request's number on its forge.
+    pub pr_number: u64,
+    /// The request head the check was made for: the latest head the owner's
+    /// sessions observed on the request.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub head_sha: Vec<u8>,
+    /// Which check showed the merge.
+    pub evidence: BadgeMergeEvidence,
+    /// When the merge was observed, Unix seconds.
     pub timestamp: u64,
 }
 
@@ -7890,6 +7989,12 @@ pub enum SessionEvent {
     /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
     /// Trail"). Appended last so every earlier SSZ union index is unchanged.
     BudgetOverrideApproved(SessionBudgetOverrideApprovedEvent),
+    /// Badge attribution: the session's checkout showed that a request its
+    /// owner's sessions opened was merged into the repository's default
+    /// branch (`specs/Public-Telemetry-Badges.md` § "Merges observed in
+    /// Git"). Appended last so every earlier SSZ union index is unchanged; a
+    /// reader that does not know it drops it.
+    SessionPullRequestMergeObserved(SessionPullRequestMergeObservedEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8109,6 +8214,7 @@ impl SessionEvent {
             SessionEvent::AgentSessionReport(event) => event.timestamp / 1000,
             SessionEvent::LlmUsageTiming(event) => event.timestamp,
             SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
+            SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
         }
     }
 

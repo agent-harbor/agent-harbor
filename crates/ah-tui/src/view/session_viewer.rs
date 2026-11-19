@@ -860,24 +860,27 @@ fn render_status_bar(
         return;
     }
 
-    // The live recorder's leader-mode row replaces the whole status row with
-    // the followers and, at its right end, the version item
-    // (`specs/Session-Viewer-Status-Bar.md` § Leader mode, § The version item).
-    if let Some(live) = view_model.live_status.as_ref() {
-        if let Some(followers) = live.leader_followers.as_deref() {
-            let item = render_leader_followers(
-                frame,
-                area,
-                followers,
-                live.version_item.as_deref(),
-                theme,
-                gutter,
-            );
-            if let Some(rect) = item {
-                hit_registry.register(rect, SessionViewerMouseAction::OpenVersionPopup);
-            }
-            return;
+    // The leader-mode row (the live recorder's, or the `.ahr` replay
+    // viewer's) replaces the whole status row with the followers and, at its
+    // right end, the version item (`specs/Session-Viewer-Status-Bar.md`
+    // § Leader mode, § The version item).
+    let leader_mode = match (&view_model.live_status, &view_model.replay_leader) {
+        (Some(live), _) => live
+            .leader_followers
+            .as_deref()
+            .map(|followers| (followers, live.version_item.as_deref())),
+        (None, Some(replay)) => replay
+            .leader_followers
+            .as_deref()
+            .map(|followers| (followers, replay.version_item.as_deref())),
+        (None, None) => None,
+    };
+    if let Some((followers, version)) = leader_mode {
+        let item = render_leader_followers(frame, area, followers, version, theme, gutter);
+        if let Some(rect) = item {
+            hit_registry.register(rect, SessionViewerMouseAction::OpenVersionPopup);
         }
+        return;
     }
 
     // The live recorder's relay notice, while its relay is degraded, takes
@@ -924,9 +927,11 @@ fn render_status_bar(
 ///   enters leader mode (LRK-AREQ5). It has no switch affordance
 ///   (SVSB-AREQ4): the leader followed by `keys:toggle-agent-activity-ui` and
 ///   the command palette reach the switch;
-/// - the native post-record viewer: the switch affordance.
+/// - the native post-record viewer: the switch affordance;
+/// - the `.ahr` replay viewer, laid out from the post-record template: the
+///   leader caption, whose click enters leader mode (LRK-AREQ9).
 ///
-/// Both supply the halts, the changes segment when the session takes
+/// Each supplies the halts, the changes segment when the session takes
 /// snapshots (SVSB-AREQ1), the cost and spending-rate segments while a usage
 /// source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
 /// contributed widgets the template names (SVSB-AREQ9). The runway and
@@ -999,6 +1004,14 @@ fn native_status_row(
                     })
                     .flatten(),
             );
+            if let Some(replay) = &view_model.replay_leader {
+                let captions: Vec<&str> = replay.captions.iter().map(String::as_str).collect();
+                available.push(StatusWidget::leader(
+                    &captions,
+                    theme,
+                    SessionViewerMouseAction::EnterLeader,
+                ));
+            }
         }
     }
     available.extend(contributed_status_widgets(
@@ -1011,9 +1024,9 @@ fn native_status_row(
         .with_drop_order(view_model.status_template().layout().drop_order().as_deref())
 }
 
-/// The live recorder's leader-mode status row
-/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode, § The version item),
-/// between the row's gutters:
+/// The leader-mode status row of the live recorder and of the `.ahr` replay
+/// viewer (`specs/Session-Viewer-Status-Bar.md` § Leader mode, § The version
+/// item), between the row's gutters:
 ///
 /// 1. the version item is laid out first, its last column the one before the
 ///    right gutter: `Agent Harbor <version>` when that fits between the

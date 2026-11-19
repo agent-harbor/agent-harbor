@@ -1,0 +1,44 @@
+#+TITLE: The Alpine package installs only systemd units, which Alpine (OpenRC) does not run
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs an operator decision: Q3 of the install-script draft; no plan deliverable yet)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =packaging/nfpm/agent-harbor.yaml= (=contents:=, =apk:=), =packaging/nfpm/scripts/postinstall.sh=
+  :END:
+
+* Observed
+
+  =packaging/nfpm/agent-harbor.yaml= is one config for the deb, rpm, Arch
+  and apk packages. Its only service files are the systemd pair
+  (=/usr/lib/systemd/system/ah-fs-snapshots-daemon.service= and =.socket=),
+  and its =apk:= section is ={}=. Nothing under =packaging/= or =scripts/=
+  mentions OpenRC (=grep -rni openrc packaging scripts= is empty).
+
+  Alpine's init system is OpenRC. On an Alpine host the units are inert
+  files, and =postinstall.sh= enables nothing (it checks for
+  =/run/systemd/system=, which Alpine does not have). So the snapshot
+  daemon has no supervised service on Alpine, and its socket is never
+  created unless the user starts the daemon by hand. This is inferred from
+  the package config; it was not run on an Alpine host.
+
+* Expected
+
+  Not specified. [[file:../specs/Packaging.md][Packaging.md]] § "Linux
+  Package Repositories" describes only the systemd pair, and lists Alpine
+  among the implemented repositories without saying which services it
+  gets. Proposed, as the draft's open question Q3 asks the operator:
+  - ship an OpenRC service in the =.apk=; or
+  - document Alpine as CLI-only, with the snapshot daemon started by hand.
+
+* Plan
+
+  No deliverable in =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=.
+  The draft (§6, Q3) leaves it out of the plan's scope unless the operator
+  says otherwise. Recorded here so the decision has a home.
+
+* Related
+
+  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
+    (the same =apk:= section).

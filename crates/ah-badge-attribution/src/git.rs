@@ -100,10 +100,10 @@ fn command(repo: &Path) -> Command {
 }
 
 /// The outcome of one Git command: its stdout, and whether it succeeded.
-struct Output {
-    stdout: String,
-    status: std::process::ExitStatus,
-    stderr: String,
+pub(crate) struct Output {
+    pub(crate) stdout: String,
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stderr: String,
 }
 
 /// Run one Git command to completion, writing `stdin` (when given) to it.
@@ -112,7 +112,7 @@ struct Output {
 /// command's output: `diff-tree --stdin` and `log --stdin` print as they
 /// read, so writing a long input before reading could fill the stdout pipe
 /// and deadlock both sides.
-fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitError> {
+pub(crate) fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitError> {
     let name = args.first().copied().unwrap_or_default().to_string();
     let mut command = command(repo);
     command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -170,7 +170,11 @@ fn join<T>(handle: std::thread::ScopedJoinHandle<'_, std::io::Result<T>>) -> std
 }
 
 /// Run a command that must succeed.
-fn checked(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, GitError> {
+pub(crate) fn checked(
+    repo: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<String, GitError> {
     let output = run(repo, args, stdin)?;
     if !output.status.success() {
         return Err(GitError::Failed {
@@ -211,6 +215,25 @@ pub fn toplevel(path: &Path) -> Option<std::path::PathBuf> {
 /// not through `url.<base>.insteadOf` rewriting, which is user configuration
 /// this module does not load.
 pub fn repository_identity(repo: &Path) -> Option<RepoIdentity> {
+    if let Some(remote) = remote_urls(repo).iter().find_map(|(_, url)| canonicalize_remote(url)) {
+        return Some(RepoIdentity::Remote(remote));
+    }
+    let roots = checked(repo, &["rev-list", "--max-parents=0", "HEAD"], None).ok()?;
+    roots
+        .lines()
+        .map(str::trim)
+        .filter(|id| is_object_id(id))
+        .min()
+        .map(|root| RepoIdentity::RootCommit(root.to_string()))
+}
+
+/// The repository's remotes as its own config names them
+/// (`remote.<name>.url`, no `insteadOf` rewriting): `(name, url)`, `origin`
+/// first, then the others by name. The order is stable so the same
+/// repository always yields the same fingerprint ([`repository_identity`])
+/// and the same deciding remote (`crate::merge`). A repository whose config
+/// cannot be read has none.
+pub(crate) fn remote_urls(repo: &Path) -> Vec<(String, String)> {
     let remotes = checked(
         repo,
         &["config", "--get-regexp", r"^remote\..*\.url$"],
@@ -225,19 +248,8 @@ pub fn repository_identity(repo: &Path) -> Option<RepoIdentity> {
             Some((name.to_string(), url.to_string()))
         })
         .collect();
-    // `origin` first, then the others by name: the choice must be stable so
-    // the same repository always yields the same fingerprint.
     urls.sort_by(|(a, _), (b, _)| (a != "origin", a).cmp(&(b != "origin", b)));
-    if let Some(remote) = urls.iter().find_map(|(_, url)| canonicalize_remote(url)) {
-        return Some(RepoIdentity::Remote(remote));
-    }
-    let roots = checked(repo, &["rev-list", "--max-parents=0", "HEAD"], None).ok()?;
-    roots
-        .lines()
-        .map(str::trim)
-        .filter(|id| is_object_id(id))
-        .min()
-        .map(|root| RepoIdentity::RootCommit(root.to_string()))
+    urls
 }
 
 /// The commits every ref of the repository points at (peeling annotated
@@ -555,7 +567,7 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
 /// came from a lossily converted patch for such commits; fixed in
 /// 59b30bd00ea.)
 /// Patches stream through and are never held whole.
-fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitError> {
+pub(crate) fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitError> {
     let io = |command: &str| {
         let command = command.to_string();
         move |source| GitError::Io { command, source }
@@ -712,6 +724,117 @@ fn relay_patches(
     // Flushing and dropping the pipe is `patch-id`'s end of input.
     sink.flush()?;
     Ok(with_patch)
+}
+
+/// The blinded patch id ([`patch_id_digest`]) of the whole change from
+/// commit `from` to commit `to`: `git patch-id --stable` over `git diff-tree
+/// -p -r -M from to`, the same plumbing and options [`patch_ids`] reads a
+/// commit's own patch with, so a commit whose patch is exactly that change
+/// (a squash of `from..to` onto `from`, or onto a parent that changed none
+/// of the same lines) has the same id. `None` when the two trees are equal.
+///
+/// The diff streams from one process into the other unchanged (Git's own
+/// pipe between them, no text conversion), so a patch of non-UTF-8 text has
+/// the id Git gives it, as for a commit's.
+pub(crate) fn diff_patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>, GitError> {
+    if !is_object_id(from) || !is_object_id(to) {
+        return Err(GitError::Parse {
+            command: "diff-tree".into(),
+            detail: "not an object id".into(),
+        });
+    }
+    let io = |command: &str| {
+        let command = command.to_string();
+        move |source| GitError::Io { command, source }
+    };
+    let mut diff_command = command(repo);
+    diff_command
+        .args([
+            "diff-tree",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "-r",
+            "-M",
+            "-p",
+            from,
+            to,
+            "--",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut diff = ah_process_output::spawn(&mut diff_command).map_err(io("diff-tree"))?;
+    let Some(patch) = diff.stdout.take() else {
+        let _ = diff.kill();
+        let _ = diff.wait();
+        return Err(io("diff-tree")(std::io::Error::other(
+            "diff-tree has no stdout",
+        )));
+    };
+    let mut id_command = command(repo);
+    id_command
+        .args(["patch-id", "--stable"])
+        .stdin(Stdio::from(patch))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let ids = match ah_process_output::spawn(&mut id_command) {
+        Ok(child) => child,
+        Err(source) => {
+            let _ = diff.kill();
+            let _ = diff.wait();
+            return Err(io("patch-id")(source));
+        }
+    };
+    let diff_err = diff.stderr.take();
+    // diff-tree's stderr is read on its own thread so it can never fill
+    // while this thread waits for patch-id.
+    let (diff_stderr, printed) = std::thread::scope(|scope| {
+        let errors = std::thread::Builder::new()
+            .name("ah-badge-git-stderr".to_string())
+            .spawn_scoped(scope, move || {
+                let mut stderr = Vec::new();
+                if let Some(mut pipe) = diff_err {
+                    pipe.read_to_end(&mut stderr)?;
+                }
+                Ok(stderr)
+            });
+        let printed = ids.reliable_wait_with_output();
+        (errors.and_then(join), printed)
+    });
+    let diff_status = diff.wait().map_err(io("diff-tree"))?;
+    let printed = printed.map_err(io("patch-id"))?;
+    if !diff_status.success() {
+        return Err(GitError::Failed {
+            command: "diff-tree".into(),
+            status: diff_status.to_string(),
+            stderr: diff_stderr
+                .map(|stderr| String::from_utf8_lossy(&stderr).trim().to_string())
+                .unwrap_or_default(),
+        });
+    }
+    if !printed.status.success() {
+        return Err(GitError::Failed {
+            command: "patch-id".into(),
+            status: printed.status.to_string(),
+            stderr: String::from_utf8_lossy(&printed.stderr).trim().to_string(),
+        });
+    }
+    diff_stderr.map_err(io("diff-tree"))?;
+    // One `<patch id> <commit id>` line, the commit id all zeros since a
+    // tree diff names no commit; nothing for an empty diff.
+    let stdout = String::from_utf8_lossy(&printed.stdout);
+    let Some(line) = stdout.lines().find(|line| !line.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let id = line.split_whitespace().next().unwrap_or_default();
+    if !is_object_id(id) {
+        return Err(GitError::Parse {
+            command: "patch-id".into(),
+            detail: "unexpected output line".into(),
+        });
+    }
+    Ok(Some(patch_id_digest(id)))
 }
 
 /// Parse `git rev-list --format=%H %ct` output: each commit's id and

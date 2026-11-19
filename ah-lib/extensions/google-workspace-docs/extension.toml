@@ -19,7 +19,7 @@
 # as forbidden, which is not what is decided.
 #
 # Not declared yet: the Drive `changes.watch` notification or intake-folder
-# poll (decisions L and N), a `service` key on [[credentials]] (decision H).
+# poll (decisions L and N).
 # There is no `broker_only` field: every connector credential is brokered
 # (decision G).
 name = "google-workspace-docs"
@@ -40,6 +40,7 @@ args = ["google-workspace", "--mode", "read-only"]
 
 [[credentials]]
 name = "google-workspace-oauth"
+service = "google-workspace"
 kind = "oauth_subscription"
 scopes = [
   "https://www.googleapis.com/auth/drive.readonly",
