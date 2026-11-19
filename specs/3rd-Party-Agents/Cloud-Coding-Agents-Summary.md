@@ -9,17 +9,17 @@ All five major coding agent services offer **cloud-based asynchronous task execu
 
 - **Jules** has the best CLI support for cloud tasks
 - **GitHub Copilot** uses native GitHub integration (issue assignment)
-- **Cursor, Claude Code, and Codex** require browser automation for cloud task submission
+- **Claude Code** is driven through `claude --cloud` and the `/v1/code/sessions` API ([Claude-Code-Web.md](Claude-Code-Web.md)); **Cursor and Codex** require browser automation for cloud task submission
 
 ## Comparison Matrix
 
-| Service            | Cloud Async | CLI for Cloud Tasks     | Browser Automation | GitHub Integration | Notes                        |
-| ------------------ | ----------- | ----------------------- | ------------------ | ------------------ | ---------------------------- |
-| **Jules**          | ✅ Yes      | ✅ Yes (`jules remote`) | ❌ No              | ✅ OAuth           | **Best CLI support**         |
-| **GitHub Copilot** | ✅ Yes      | ⚠️ Delegate only        | ✅ Yes (API)       | ✅ Native (issues) | **Best GitHub integration**  |
-| **Cursor**         | ✅ Yes      | ⚠️ Handoff (`&`)        | ✅ Yes             | ✅ OAuth           | Cloud handoff via `&` prefix |
-| **Claude Code**    | ✅ Yes      | ❌ No                   | ✅ Yes             | ✅ OAuth           | Web-only cloud tasks         |
-| **Codex**          | ✅ Yes      | ❌ No                   | ✅ Yes             | ✅ OAuth + PR tags | Web UI + PR comments         |
+| Service            | Cloud Async | CLI for Cloud Tasks     | Browser Automation | GitHub Integration | Notes                           |
+| ------------------ | ----------- | ----------------------- | ------------------ | ------------------ | ------------------------------- |
+| **Jules**          | ✅ Yes      | ✅ Yes (`jules remote`) | ❌ No              | ✅ OAuth           | **Best CLI support**            |
+| **GitHub Copilot** | ✅ Yes      | ⚠️ Delegate only        | ✅ Yes (API)       | ✅ Native (issues) | **Best GitHub integration**     |
+| **Cursor**         | ✅ Yes      | ⚠️ Handoff (`&`)        | ✅ Yes             | ✅ OAuth           | Cloud handoff via `&` prefix    |
+| **Claude Code**    | ✅ Yes      | ❌ No                   | ✅ Yes             | ✅ OAuth           | CLI start; HTTP list and events |
+| **Codex**          | ✅ Yes      | ❌ No                   | ✅ Yes             | ✅ OAuth + PR tags | Web UI + PR comments            |
 
 **Legend:**
 
@@ -120,36 +120,13 @@ cursor-agent "& implement auth middleware"
 
 ---
 
-### 4. Claude Code - Browser Automation Required
+### 4. Claude Code - CLI and HTTP API
 
 **Cloud Interface**: <https://claude.ai/code>
-**Cloud Method**: Web UI only
-**Documentation**: [Claude-Code-Web.md](Claude-Code-Web.md)
+**Cloud Method**: `claude --cloud` (needs a pty and a full login), HTTP API under `/v1/code/sessions` for list, state, events and follow-ups
+**Documentation**: [Claude-Code-Web.md](Claude-Code-Web.md) (verified surface, `ah cloud` requirements)
 
-**Why Browser Automation Needed:**
-
-- No CLI support for cloud task submission
-- Cloud tasks only via web interface
-- Async background mode with Ctrl+B
-- "Teleport" feature to sync with local CLI (but doesn't help with submission)
-
-**Example:**
-
-```
-# Web interface only
-1. Navigate to claude.ai/code
-2. Select repository
-3. Type task in chat
-4. Press Ctrl+B for background mode
-```
-
-**Agent Harbor Strategy**: ⚠️ **Use browser automation**
-
-- Playwright to navigate claude.ai/code
-- Select repository via dropdown
-- Type task in chat interface
-- Trigger background mode (Ctrl+B)
-- Poll for completion notifications
+**Agent Harbor Strategy**: ✅ **`ah cloud`** registry over the CLI and API; the browser covers only the first login and the GitHub connection of an account.
 
 ---
 
@@ -211,7 +188,7 @@ Comment: @codex add unit tests for auth
 
 ### Phase 2: Browser Automation (More Complex)
 
-**Implement:** 3. ⚠️ **Cursor via Browser** (Playwright) 4. ⚠️ **Claude Code via Browser** (Playwright) 5. ⚠️ **Codex via Browser** (Playwright)
+**Implement:** 3. ⚠️ **Cursor via Browser** (Playwright) 4. ⚠️ **Codex via Browser** (Playwright)
 
 **Timeline**: 4-8 days per service
 **Reliability**: Medium (UI changes can break selectors)
@@ -240,7 +217,7 @@ Comment: @codex add unit tests for auth
    - No browser automation needed
    - Recommended for GitHub-heavy workflows
 
-3. **Cursor, Claude Code, and Codex require browser automation**
+3. **Cursor and Codex require browser automation**
    - No programmatic APIs for cloud tasks
    - Web UIs as primary interface
    - Higher implementation complexity
