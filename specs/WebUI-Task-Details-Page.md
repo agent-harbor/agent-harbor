@@ -1261,6 +1261,15 @@ implemented once, in the shared feed scroll component that every page uses.
   during a smooth scroll to the bottom, and of content arriving after a scroll
   up.
 
+- ☐ Amended (operator, 2026-11-19): "I don't think we need both the
+  "Auto-follow paused" indicator and the "Jump to latest" button. The button
+  is enough to signify that auto-follow is not enabled and jumping to latest
+  should restore the auto-follow behavior. This button is too transparent
+  right now". While follow mode is off, the only sign is the **Jump to latest**
+  button at the bottom centre, with the count of unseen events. A click
+  scrolls to the bottom and restores follow mode. The button is opaque, on the
+  popup surface, so text behind it never shows through.
+
 ## Re-evaluation against the story design (2026-11-05)
 
 The operator prefers the Storybook page designs and asked that the page View
