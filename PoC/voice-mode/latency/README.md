@@ -834,6 +834,49 @@ account-B for all 6 sessions, with no account refusal; the export's
 validity line says the ACP server "selected each session's account", as in
 the cloud export above.
 
+**ChatGPT: measured on 2026-11-19 on m1-mini, 6 of 6 accepted.** ChatGPT in
+the browser (chatgpt.com in the installed Chrome, end-user posture, a copy
+of the managed profile `default`), the brain pinned to account-B, `ah`
+0.6.17 built from agents `f54f288fe2`, under m1-mini's everyday load;
+early-facts, stamp `20261119-m1-chatgpt-brain-b`, `--attempts 1` under the
+operator's cap of 6 conversations. All 6 runs were accepted, with no
+rejected attempt. The stamp supersedes `20261119-m1-chatgpt-brain`, whose
+one conversation ended at the login check (`unknown`): the managed
+profile's ChatGPT session, imported on 2026-11-15, had expired on the
+server side, and the operator re-imported it before this run (Q15 (a),
+decided 2026-11-19 by Zahary Karadjov). The export,
+[results/2026-11-19-m1-mini-chatgpt-brain-b.md](results/2026-11-19-m1-mini-chatgpt-brain-b.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-chatgpt-brain-b.json --host-mode m1-mini \
+    --browser chatgpt --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 3.93–8.52 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 5.58 (2.44–6.44)              | 10.23 (6.97–14.76)           | 1.50 (1.49–2.34)    |
+| repos    | 3    | 3.62 (3.05–4.59)              | 27.90 (17.32–29.73)          | 1.48 (0.86–6.72)    |
+
+As on Grok, the note waits for the provider's own reply and then for the
+page. In 2 of the 3 repos runs ChatGPT's own first reply ran to 18–20 s
+before the note could be typed. Typing the note into voice mode's "Type"
+box takes 2.6–2.7 s for the branch note (116 characters as typed) and
+6.8–8.1 s for the repos note (325–395 characters as typed), which is
+finding the box and typing at 15 ms a character; after Enter, ChatGPT spoke
+within 1.1–2.6 s. ChatGPT's voice mode shows no transcript, so the spoken
+words cannot be read from the page (the export's `transcript` is null and
+the WAVs were not kept); what the bench verified, per run, is that the note
+was typed as given into the live voice conversation after the reply and its
+grace, with no audio while it was typed, and that the page then spoke a
+reply (3.96–4.90 s long for the branch note, 15.76–18.78 s for the repos
+note). The access point's log names account-B for all 6 sessions, with no
+account refusal.
+
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
 into model, tool, hook and other time from timestamps (`../brain/README.md`,
