@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (IS-M3 deliverable "Re-run and upgrade per A11; …")
+  :status: resolved (2026-11-19) by c13f31cda0a (IS-M3); live with the next release, see Resolution
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
   :area: =install/lib/common.sh= (=check_existing_installation=), =install/install.sh= (=main=), =install/install-native.sh= (=main=)
@@ -57,3 +57,24 @@
   - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3.
   - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
     (what happens after the package manager upgrades; a different defect).
+
+* Resolution
+
+  c13f31cda0a ("feat(install): upgrade on re-run, refuse non-x86_64 and
+  --version on Linux", IS-M3) checks each requested variant. An installed
+  variant asks "Agent Harbor <version> is installed. Upgrade? [y/N]". An answer
+  of n changes nothing and exits 0. =--yes= upgrades, using =apt-get install=,
+  =dnf upgrade= (=yum upgrade= without dnf), =apk add --upgrade=, or one
+  =pacman -Syu --needed= command. With no terminal and no =--yes= the
+  installer exits 0 without a change. A variant that is not installed
+  proceeds as a new install.
+
+  Test: =tests/install-script-rerun-test= (=just test-install-script-rerun=).
+  It drives the real =/dev/tty= prompt through =tests/lib/install-script-tty.py=.
+  It failed 32 of 68 checks on the old tree and passes 68 of 68 at
+  ded2ad7cd54 (2026-11-19). The prompt wording is open question Q12 of the
+  pending spec text.
+
+  Not live yet. https://install.agent-harbor.com still serves the v0.6.17
+  bundle. The live script is deployed by =release.yml=
+  =generate-install-script=, so the fix reaches users with the next release.

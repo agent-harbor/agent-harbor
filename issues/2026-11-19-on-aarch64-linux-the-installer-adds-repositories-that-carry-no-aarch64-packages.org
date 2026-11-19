@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (IS-M3 deliverable "Detection per §0 A5/A6/A14, …")
+  :status: resolved (2026-11-19) by c13f31cda0a (IS-M3); live with the next release, see Resolution
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents); the repositories probed anonymously with curl -sI, 2026-11-19
   :area: =install/install-native.sh= (=install_native=), =install/lib/common.sh= (=detect_platform=)
@@ -52,3 +52,19 @@
 
   - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3.
   - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=.
+
+* Resolution
+
+  c13f31cda0a (IS-M3) refuses every non-x86_64 Linux host before any
+  repository is added, and prints the routes that remain. NixOS still gets
+  the module configuration. This contradicts =specs/Packaging.md='s platform
+  table, which lists Linux aarch64 as Active. That is open question Q10 of
+  the pending spec text: amend the table, or publish aarch64 packages.
+
+  Test: =tests/install-script-distro-detection-test=
+  (=just test-install-script-distro-detection=). It failed 119 of 390 checks
+  on the old tree and passes 390 of 390 at ded2ad7cd54 (2026-11-19).
+
+  Not live yet. https://install.agent-harbor.com still serves the v0.6.17
+  bundle. The live script is deployed by =release.yml=
+  =generate-install-script=, so the fix reaches users with the next release.
