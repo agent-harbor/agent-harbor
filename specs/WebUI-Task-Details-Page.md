@@ -1165,6 +1165,10 @@ recorded · S`, with no symbol in front ("N changes recorded also doesn't
   - _Observed by:_ a Playwright test that the group's bounding box is the same
     in the three views at 1280 px, and a component test of the drop order.
 
+> **Feed presentation (2026-11-19).** Which events the GUI feed hides,
+> coalesces and merges, and its verbosity knob, are specified once for the
+> GUI and the TUI in [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md).
+
 ### TDP-AREQ25: The feed follows new content only while it is at the bottom
 
 ☐ Proposed (operator, 2026-11-19; reported in Storybook, where scrolling up in

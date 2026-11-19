@@ -13,6 +13,10 @@ The TUI leverages the same **Ratatui** ecosystem as the main dashboard:
 
 See [`TUI-PRD.md`](TUI-PRD.md) for the main dashboard design, [`ah-agent-record.md`](ah-agent-record.md) for the SessionViewer UI, and [`TUI-Color-Theme.md`](TUI-Color-Theme.md) for the shared color theme and semantic definitions. The choice of UI (SessionViewer vs Agent Activity TUI vs json-normalized) does **not** change how recording works: `ah agent record` always captures stdout/stderr plus shim streams; UIs simply notify the recorder about snapshots and forward shim data.
 
+> **Presentation (2026-11-19).** The Agent Activity view hides, coalesces and
+> merges events, and offers a verbosity knob, by the rules it shares with the
+> WebUI's GUI view: [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md).
+
 ## Implementation Notes
 
 The Agent Activity TUI has two runtime implementations:
