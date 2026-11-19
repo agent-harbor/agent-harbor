@@ -20,7 +20,7 @@
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                                                                                                             |
 | Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                                                                                                       |
 | Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                                                                                                                                                             |
-| Tenant-scoped history, per-member chats (tenant zero = the daemon's key) | ⚠     | FSA12 ([Planned Changes](#-tenant-scoped-history-fsa12)): sync state scoped to the tenant and member in both dialects, its hosted posture, `open_store_for_tenant` (SDS3-independent part); the content store and multi-tenant routes after SDS3                                                                                     |
+| Tenant-scoped history, per-member chats (tenant zero = the daemon's key) | ⚠     | FSA12 ([Planned Changes](#-tenant-scoped-history-fsa12)): sync state scoped to the tenant and member in both dialects, its hosted posture, `open_store_for_tenant`; the PostgreSQL content store (`conversations`, `history_sync_cursors`), with the FSA5 session index on it, and the multi-tenant routes (2026-11-19)              |
 
 ## Known Defects
 
@@ -2582,10 +2582,12 @@ something this needs, the section says so.
     and the CHECK stays strict (manager decision 2026-11-17). The store maps
     the single-user scope to it on PostgreSQL (`for_scope`). No `''` row
     exists to migrate: the PostgreSQL relations carried the CHECK from the
-    migration that created them. Until SDS3's PostgreSQL content store exists, the
-    chat-history store does not open over PostgreSQL at all (its content
-    schema is SQLite's), so the single-owner hub's chat-history routes fail
-    to open the store, as a multi-tenant server's answer `501`.
+    migration that created them. Until SDS3's PostgreSQL content store
+    existed, the chat-history store did not open over PostgreSQL at all (its
+    content schema is SQLite's), so the single-owner hub's chat-history
+    routes failed to open the store. Since 2026-11-19 they are served by the
+    content store below, under the owner principal; the hub's coding
+    sessions are its tenant's rows (`''`), and it has no team filter.
   - Together these follow the class R pattern with owner policies that the
     organization vault uses.
 - Every query names both the tenant and the owner. On PostgreSQL the
@@ -2611,53 +2613,184 @@ something this needs, the section says so.
 - On a single-user server every route behaves as today, as tenant zero's
   one member.
 - On a multi-tenant server, every route of `/api/v1/chat-history/*` and the
-  read routes of `/api/v1/history/*` keep answering `501` until the
-  PostgreSQL content store below exists. Then they serve the caller's own
-  chats and the coding sessions of the caller's tenant and team, under
-  FSA11's rules
+  read routes of `/api/v1/history/*` serve the caller's own chats and the
+  coding sessions of the caller's tenant and team from the PostgreSQL
+  content store below, under FSA11's rules
   ([Sensitive-Data-Sources.md § "Read budgets on a multi-tenant server"](./Sensitive-Data-Sources.md#read-budgets-on-a-multi-tenant-server)):
   each (organization, user) has its own budget, content is always masked,
   and each read is audited in the organization's chain under the user's
-  pseudonym.
+  pseudonym. (Amended 2026-11-19, FSA12 code phase after SDS3: the `501`
+  these routes answered until the content store existed is gone.)
+  - The request's principal is attributed to its tenant and user before
+    the read begins, as session search attributes it
+    (`DataPrincipal::attributed_to_tenant`), so the member the store is
+    scoped to is the authenticated user and not the deployment's one user.
+  - A multi-tenant server over SQLite (a test configuration; a SQLite
+    database holds tenant zero's one member only) refuses every member
+    with `403`, as `EncryptedChatHistoryStore::for_scope` refuses any other
+    scope there. Only a server over PostgreSQL serves members.
+  - The team filter is the session search's
+    (`existing_session_ids_for_team`): the store asks it which coding
+    sessions the caller may see before it lists, searches or returns one
+    (`CodingSessionGate`). A multi-tenant request without a team context
+    sees no coding session.
 - `POST /api/v1/history/sync` and `GET /api/v1/history/screen-activity/search`
   remain daemon-only. The adapters run with the daemon's vault credentials
   (SDS9), and the screen-activity archive belongs to the workstation
-  (SDS16). A multi-tenant server keeps refusing `sync` with `501`.
+  (SDS16). A multi-tenant server keeps refusing `sync` with `501`; the
+  refusal is now the sync route's own, no longer the store's.
 
 **The PostgreSQL content store (decided 2026-11-17: PostgreSQL full-text
 search).** SDS3 settles the store for SQLite: a SQLCipher `history.sqlite`
 searched with FTS5. Its PostgreSQL counterpart, built after SDS3:
 
-- **The `conversations` relation.** It has the columns of SDS3's
-  `conversations` plus `org_id` and `owner_user_id`.
+- **The `conversations` relation** (migration
+  `20261119000200_history_content_store`; `PgContentStore`,
+  `crates/ah-local-db/src/history/pg_store.rs`). It has the columns of
+  SDS3's `conversations` plus `org_id` and `owner_user_id`. (Amended
+  2026-11-19, code phase:)
+  - SDS3's `seq` is not carried: it is FTS5's external-content rowid, and
+    PostgreSQL keeps the search vector in the row itself. The key is
+    `(org_id, owner_user_id, id)`, led by the tenant and the owner like
+    every key of the sync-state tables.
+  - One more column, `record`: the chat-session record of a row of Agent
+    Harbor's own sources (`llm-chat-history`, `session-history`), the
+    counterpart of the `chat_sessions` row SDS3 keeps in `history.sqlite`
+    beside the conversation. It is the same `AHZ1` zstd frame, of the
+    record's JSON (columns, summary, payload, source capture), and `NULL`
+    for an adapter source's conversation. The chat-session seam
+    (`ChatSessionStore`) reads and writes it, so the relation can replace
+    `chat_sessions` for chats on PostgreSQL.
+  - A CHECK refuses `''` as the owner except on a `session-history` row,
+    and `org_id` must not be empty.
   - The payload is zstd-framed, as in SDS3, with no per-row AEAD
     ([Keys](#keys-fsa12) below says why).
   - Coding sessions are rows of the same relation, as in SDS3 (the
     `session-history` source), with the owner `''`. The owner policy admits
-    them, and the team filter scopes them.
+    them, and the team filter scopes them. They are written in a
+    transaction signed for the organization alone
+    (`Database::begin_tenant_tx`), the one the session index's writers
+    already hold: such a transaction has no member, so the owner policy
+    admits exactly the tenant-wide rows there.
   - The relation replaces `chat_sessions` and `chat_blind_index` on
     PostgreSQL, and so it also replaces the multi-tenant server's FSA5
-    session index.
+    session index (amended 2026-11-19, code phase): an index entry is the
+    tenant's `session-history` row (`PgSessionIndex`), with two more
+    columns, `index_source_seq` (the recording sequence the entry covers,
+    as on SQLite) and `content_hash` (the SHA-256 of the entry's payload,
+    the guard of an append's compare-and-set). A CHECK keeps both on the
+    tenant's `session-history` rows only. The index's operations
+    (`prepare`, replace, append, delete, the entry, its sequence, the
+    backlog, search and excerpt) run on that row, in the caller's signed
+    tenant transaction or one the index signs for the entry's tenant, and
+    keep the FSA5 rendering, merge, ranking and excerpts. A search's
+    candidates are the entries whose folded title or body holds every
+    probe the SQLite indexes look up (each query word, or its 3-grams), as
+    a `LIKE` pattern the trigram index serves, the most recently active
+    first, capped as before; the shared ranker verifies each.
+    `GET /api/v1/search/sessions` and the excerpt route keep FSA11's
+    budgets, masking and audit, which are the routes', not the index's.
+  - This build no longer reads or writes the sealed index of
+    `20261028000100_chat_history_session_index` on PostgreSQL
+    (`chat_sessions`, `chat_blind_index`, and `chat_history_meta`, which
+    held only its key salt). The migration leaves those tables in place,
+    still converged as before, because an earlier release on the same
+    database still writes them ([Database-Migrations.md](../docs/Database-Migrations.md)
+    rule 8); dropping them needs a flatten. The new entries are derived
+    data: the index's catch-up finds every session without an entry on
+    `conversations` in the backlog and builds it from the recording. So the PostgreSQL history needs no
+    master key: `EncryptedChatHistoryStore::open_for_session_index`
+    refuses PostgreSQL, and a server over PostgreSQL never loads the key
+    for the history.
+  - An adapter conversation's id is minted as on SQLite, a MAC of its
+    platform identity, but under a constant key: the relation keeps the
+    platform identity in the clear in its own columns, so a secret key
+    would hide nothing (SQLite keeps it in `history_meta`,
+    `Fts5HistoryStore::adopt_adapter_id_key`).
 - **Search.**
   - Words: a stored `tsvector` over the title (weight A) and the body
     (weight D), under the `simple` configuration with `unaccent`, which
     stands in for FTS5's `unicode61 remove_diacritics 2`. It is indexed
     with GIN and queried with `tsquery`: phrases with `<->`, prefixes with
     `:*`.
-  - Ranking: `ts_rank_cd` with the title weight, times recency, as SDS8's
-    ranking does with `bm25()`.
+    - `unaccent()` is `STABLE` (it looks its dictionary up), and a stored
+      generated column and an expression index need an `IMMUTABLE`
+      function. The migration therefore wraps it:
+      `ah_history_unaccent(text)` calls the extension's `unaccent` with its
+      dictionary named by schema, and `ah_history_fold(text)` is
+      `lower(ah_history_unaccent(text))`. This is the documented way to
+      index `unaccent`
+      (<https://www.postgresql.org/docs/current/unaccent.html>).
+    - The query's words reach SQL in their own case and are folded there by
+      the same functions as the stored text, so both sides fold alike. Case
+      folding of letters outside ASCII follows the database's collation: a
+      database created with the `C` collation folds ASCII letters only
+      (`Ω` and `ω` stay apart there), where FTS5 folds every letter. A
+      deployment that serves non-Latin histories creates its database with
+      a UTF-8 locale.
   - Substrings, the counterpart of FTS5's `trigram` table: a `pg_trgm` GIN
-    index over the title and the body. The content store requires the
-    `pg_trgm` extension (operator decision, 2026-11-17). It is a contrib
-    extension that ships with PostgreSQL, so every PostgreSQL deployment
-    that serves the content store, hosted or on-premise, must provide it.
+    index over the folded title and the folded body
+    (`ah_history_fold`). The content store requires the `pg_trgm` and
+    `unaccent` extensions (operator decision, 2026-11-17, for `pg_trgm`).
+    Both are contrib extensions that ship with PostgreSQL and are trusted
+    since PostgreSQL 13, so every PostgreSQL deployment that serves the
+    content store, hosted or on-premise, must provide them, and the
+    migration login needs `CREATE` on the database to install them.
+  - **Candidates, then masking, then ranking (amended 2026-11-19).** SQL
+    only admits candidates. A conversation is a candidate when every term
+    of the query matches it through its `tsquery` or through its folded
+    `LIKE` pattern (`%word%word%…%`, the term's words in order) over the
+    title or the body, which the trigram index serves. The candidates are
+    read newest first (`activity DESC, id`), at most
+    `MAX_SEARCH_CANDIDATES`, as `admissible_ids` caps SDS3's. Masking and
+    then ranking run in memory over the candidates, with SDS3's own ranker
+    (`rank_with_fts5`: `bm25()` with the title weight and the substring
+    weight, times recency) and SDS3's snippet. This replaces "Ranking:
+    `ts_rank_cd` with the title weight, times recency", because:
+    - masking is per reader and must come before ranking (below). A
+      `ts_rank_cd` in SQL ranks the unmasked text, so a secret the reader
+      may not see would still decide the order, and a hit on it would
+      still count;
+    - one ranker gives both dialects the same order for the same corpus,
+      which the equivalence test asserts, where `ts_rank_cd` and `bm25()`
+      would differ;
+    - the `LIKE` arm keeps the candidates a superset of what FTS5 matches.
+      PostgreSQL's default parser keeps a host name, an e-mail address, a
+      file path or a decimal number as one lexeme (`example.com`), where
+      FTS5's `unicode61` splits it into words, so a `tsquery` alone misses
+      conversations FTS5 finds. The ranker then drops every candidate FTS5
+      would not match.
 - **The query compiler.** `history::query` compiles to the FTS5 grammar
-  today. It gains a `tsquery` target. The two must find the same
-  conversations for the same query, and an equivalence test proves it, as
+  today. It gains a PostgreSQL target (`HistoryQuery::postgres_terms`, one
+  `PostgresTerm` per term): a `tsquery` (the term's words as quoted
+  lexemes joined by `<->`, the last one with `:*` for a prefix) and a
+  `LIKE` pattern (the words in order between `%`), both folded in SQL. The
+  `MIN_PREFIX_CHARS` rule is the parser's, so it is the same for both
+  targets; `MIN_SUBSTRING_CHARS` gates only FTS5's trigram arm, since the
+  `LIKE` arm stays correct for a shorter term, though no index serves it. The two must
+  find the same conversations for the same query (the same hits; the order
+  can differ, because `bm25()` weighs a term by the candidates it ranks),
+  and an equivalence test proves it (`chat_history_tenant_scope_pg`), as
   `test_history_store_fts5_search_matches_previous_blind_index_results`
   proved SDS3 against the blind index.
 - **Masking** stays per reader, after decryption and before display or
   ranking, as SDS3 applies it to its candidates.
+- **The chat-session seam on PostgreSQL** (amended 2026-11-19). The
+  content store serves the seam's reads (sessions by id, listings, the
+  structured listing, search and facets, counts and sizes) from the
+  `record` column, newest first, at most `MAX_SCAN` records a read. A chat
+  is written as the member's row, replaced whole by the next write of the
+  same id. The backfill's sync state machine, bundle import and export and
+  `ChatSessionStore::sync_state` are not served there and answer
+  `InvalidArgument`: the backfill does not run on a multi-tenant server
+  ("Sync state" below), and a move imports the sync state with the rows.
+  So `GET /api/v1/chat-history/status` lists no backfill cursor on
+  PostgreSQL until a move writes them.
+- **`history_sync_cursors`** has the two leading columns and is the
+  member's: its owner is never `''` and its owner policy is the strict
+  one, because no coding session has a sync cursor
+  (Hosted-Tenant-Isolation.md listed it with the `''` predicate; amended
+  there too).
 - What this store does not hide: the history's words are stored in the
   clear in the database, in both the `tsvector` and the body. On a
   commercial server, the protection at rest is the database's own
@@ -2773,9 +2906,10 @@ has many members.
     protect nothing: the same row's words are in the clear in its
     `tsvector`.
   - The shared database's at-rest protection is the platform's storage
-    encryption, and the sealed columns that exist (the FSA5 index entries,
-    the sync envelopes) stay sealed under the server's configured history
-    key, as today.
+    encryption. The FSA5 index entries are no longer sealed there: they are
+    rows of the content store (amended 2026-11-19). The sync envelopes that
+    a move would write stay sealed under the server's configured history
+    key.
   - This narrows FSA12's deliverable "the history keys are per tenant" on
     the commercial platform. The operator accepted it on 2026-11-17:
     per-tenant history keys arrive with the per-tenant database, and the
@@ -2803,13 +2937,20 @@ has many members.
     file is neither read nor changed; and
     `handlers::chat_history::tests::test_sqlite_history_refuses_a_request_of_another_tenant`
     for the route's `403`.)
-  - on a multi-tenant server, every content route still answers `501`.
+  - on a multi-tenant server, every content route still answered `501`
+    until the content store below (replaced 2026-11-19: over SQLite a
+    member is refused `403`, `session_search_server::search_is_scoped_to_the_callers_tenant`).
   - on a single-user server, the existing suites pass unchanged.
 - After SDS3 and the PostgreSQL content store: two tenants on PostgreSQL,
   through the real request login. For each tenant, every route of both
   trees returns only that tenant's rows, and of a member's chats only that
   member's. The other tenant's ids answer as missing ones. The `tsquery`
   and FTS5 equivalence test passes.
+  (`ah-rest-server` test `chat_history_tenant_scope_pg`: the content
+  store's reads of both seams, which every route of both trees serves,
+  through the real request login in signed transactions, with the
+  catalog posture of the two relations; the boot check's drift refusals in
+  `hosted_rls_boot::hosted_server_refuses_drifted_signed_request_tenant_relation`.)
 
 ### ✓ Filter language and advanced search in the history sidebar
 

@@ -7034,15 +7034,28 @@ phase's questions:
   refused, another keeps access) with =hosted_rls_boot= 34/34;
   =single_owner_postgres= (the owner principal is stored, no =''= row);
   =chat_history_sync_state= 3/3.
-- [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
+- [x] Code, after SDS3: the PostgreSQL =conversations= relation with
   full-text search, replacing =chat_sessions= and =chat_blind_index= there;
   =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant
   server, scoped to the caller's tenant, team and own chats; the =501= of
-  =open_store_for_tenant= (formerly =open_store_for_state=) removed.
-- [ ] Tests: two tenants, and two members of one tenant, on PostgreSQL never
+  =open_store_for_tenant= (formerly =open_store_for_state=) removed. —
+  Done 2026-11-19 (Implementation Details,
+  "Code phase, after SDS3"): migration =20261119000200_history_content_store=,
+  =PgContentStore= and =PgSessionIndex=, the =tsquery= target, the hosted
+  posture, the routes, and the FSA5 session index on the relation (round
+  2, 2026-11-19: the sealed =chat_sessions=, =chat_blind_index= and
+  =chat_history_meta= are no longer read or written on PostgreSQL; they
+  stay for earlier releases).
+- [x] Tests: two tenants, and two members of one tenant, on PostgreSQL never
   see each other's chat history or sync state through any route of either
   tree (replacing the =501= proof in =search_is_scoped_to_the_callers_tenant=
-  once the content routes are served); single-user behaviour unchanged.
+  once the content routes are served); single-user behaviour unchanged. —
+  Passing 2026-11-19 (Verification): =chat_history_tenant_scope_pg= (the
+  content store's two seams, which every route serves, through the real
+  request login, and the =tsquery= ≡ FTS5 equivalence), the
+  =hosted_rls_boot= drifts of the two relations, and the replaced block of
+  =search_is_scoped_to_the_callers_tenant= (its server is over SQLite, so a
+  member is refused =403=).
 
 *** Verification
 - test_name: cargo nextest run -p ah-rest-server --test chat_history_sync_state_tenant_pg
@@ -7052,11 +7065,14 @@ phase's questions:
   description: SDS3-independent. The cross-tenant and cross-member negative tests of the seven sync-state relations through the real request login, signed with the platform's context functions; the real hosted boot accepts the converged posture and refuses each relation unforced, without its owner policy, with it PERMISSIVE, scoped to PUBLIC, with a widened predicate, or with a TRUNCATE grant
   status: passing 2026-11-17 on gpu-server-002, uncommitted tree on =ad46d9264b6f=; 3 of 3 passed
 - test_name: cargo nextest run -p ah-cli --test session_search_server
-  description: After SDS3. On a multi-tenant server every chat-history and history read route answers each caller with its tenant's coding sessions (team-scoped) and its own chats only; nothing answers 501 (=search_is_scoped_to_the_callers_tenant=, whose 501 block this replaces; the entry this replaces named =ah-rest-server --test session_search_server=, which does not exist; the suite is =ah-cli='s)
-  status: pending
+  description: After SDS3. On a multi-tenant server no chat-history or history read route answers 501 any more (=search_is_scoped_to_the_callers_tenant=, whose 501 block this replaces). Its server is over SQLite, which holds tenant zero's one member only, so every route refuses a member 403 and leaks nothing, and the adapters' sync is never served; the routes' tenant, team and member scoping over PostgreSQL is =chat_history_tenant_scope_pg='s, below. (Amended 2026-11-19: the entry asked this SQLite-backed suite to prove the PostgreSQL routes' answers; the entry this replaced named =ah-rest-server --test session_search_server=, which does not exist.)
+  status: passing 2026-11-19 on gpu-server-002, uncommitted tree on =fd65a6fc3ec1=; 10 of 10 passed
 - test_name: cargo nextest run -p ah-rest-server --test chat_history_tenant_scope_pg
-  description: After SDS3. Two tenants and two members on PostgreSQL through the real request login; every route of both trees returns only the caller's rows, another tenant's id answers as a missing one, and the tsquery search finds what FTS5 finds for the same corpus
-  status: pending
+  description: After SDS3. Two tenants and two members on PostgreSQL through the real request login; the content store's reads of both seams (which every route of both trees serves) return only the caller's rows and its tenant's (team-filtered) coding sessions, another tenant's id answers as a missing one, the session index keeps each coding session's conversation, a removed member is refused, and the tsquery search finds what FTS5 finds for the same corpus
+  status: passing 2026-11-19 on gpu-server-002, uncommitted tree on =fd65a6fc3ec1=; 2 of 2 passed (with =chat_history_sync_state_tenant_pg= 1 of 1, =draft_store_request_role_pg= hosted session index and search 2 of 2, the =ah-rest-server= lib chat-history, history, session-index and session-search tests 34 of 34, and the =ah-local-db= lib history and chat-history tests 124 of 124)
+- test_name: cargo nextest run -p ah-rest-server --test hosted_rls_boot -E 'test(/hosted_server_refuses_drifted_signed_request_tenant_relation|hosted_server_boots_against_forced_rls_postgres/)'
+  description: After SDS3. The real hosted boot accepts the converged posture of =conversations= and =history_sync_cursors= and refuses each unforced, with its owner policy widened or narrowed, and =history_sync_cursors= with the tenant-wide arm
+  status: passing 2026-11-19 on gpu-server-002, uncommitted tree on =fd65a6fc3ec1=; 3 of 3 passed (with =hosted_chat_history_sync_state_is_isolated_per_tenant_and_member=)
 
 *** Implementation Details
 *Spec phase, 2026-11-16 and 2026-11-17, gpu-server-002 (worktree
@@ -7218,6 +7234,57 @@ below; the database-per-tenant items wait):
     -p cargo-test-catalog= on the three changed test targets, both
     =-D warnings=: clean. =rustfmt --check= on every changed Rust file:
     clean.
+
+*Code phase, after SDS3, 2026-11-19 (worktree =agent-harbor-fsa12cs=,
+branch =fsa12-content-store=; written without a build, which the
+integrating session runs; not committed).*
+- Migration =20261119000200_history_content_store=: PostgreSQL creates
+  =pg_trgm= and =unaccent= (=IF NOT EXISTS=), the =IMMUTABLE= wrappers
+  =ah_history_unaccent= and =ah_history_fold= (naming the extension's
+  schema), =conversations= (SDS3's columns without =seq=, plus =org_id=,
+  =owner_user_id=, =record= and the stored =search_vector=; key
+  =(org_id, owner_user_id, id)=; CHECK =owner_user_id <> '' OR source =
+  'session-history'=; GIN on the vector, =gin_trgm_ops= on the folded title
+  and body) and =history_sync_cursors= (strict owner CHECK). SQLite: a
+  no-op twin. Both pinned in the checksum manifest.
+- =ah-local-db=: =history::pg_store= (=PgContentStore=: =HistoryStore=
+  and =ChatSessionStore=, every statement naming the tenant and the owner,
+  in =begin_tenant_member_tx=, a coding session's row in
+  =begin_tenant_tx=; =CodingSessionGate=); =history::pg_session_index=
+  (=PgSessionIndex=: every =SessionIndexStore= operation on the tenant's
+  =session-history= rows, =index_source_seq= and =content_hash= columns,
+  search candidates by folded =LIKE= probes, the shared FSA5 rendering,
+  merge, ranking and excerpts; no key, no salt); =HistoryBackend::Content=;
+  =HistoryQuery::postgres_terms= (=tsquery= and folded =LIKE= pattern per
+  term); the content relations' owner predicates (=scope.rs=).
+- =ah-migrate=: both relations in =REQUEST_SIGNED_TENANT_TABLES= (S/I/U/D)
+  with the owner policy of =hosted_history_owner_predicate_of=.
+  =ah-rest-server=: both in =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=, the
+  owner policy checked against the relation's predicate; the routes open
+  the content store over PostgreSQL with the attributed principal
+  (=attributed_principal=) and the team filter (=TeamSessionGate=); the
+  =501= of =open_store_for_tenant= removed, =POST /api/v1/history/sync=
+  refuses a multi-tenant server itself; =index_store= over PostgreSQL is
+  =PgSessionIndex= and loads no master key;
+  =EncryptedChatHistoryStore::open_for_session_index= refuses PostgreSQL.
+  This build no longer reads or writes =chat_sessions=, =chat_blind_index=
+  and =chat_history_meta= on PostgreSQL; the migration keeps them, and both
+  relation lists keep the first two converged, because an earlier release
+  still writes them (=docs/Database-Migrations.md= rule 8);
+  adapter ids are minted under a constant key there.
+- Spec amendments: Encrypted-Chat-History-Database.md ("Routes": served on
+  a multi-tenant server, the attribution, SQLite's =403=, the team filter,
+  the sync route's own =501=; "Visibility": the single-owner hub served by
+  the content store; "The PostgreSQL content store": the relation's
+  columns, key and =record=, the coding sessions' transaction, the FSA5
+  index on the relation and the sealed index dropped, adapter ids under a
+  constant key, the wrappers, the extensions, candidates then
+  masking then ranking in place of =ts_rank_cd=, collation and case
+  folding, the query compiler's target, the chat-session seam on
+  PostgreSQL, =history_sync_cursors= strict; "Keys": the FSA5 entries no
+  longer sealed on PostgreSQL; "Tests"), Hosted-Tenant-Isolation.md
+  ("After SDS3": landed, =history_sync_cursors= strict, =chat_sessions= and
+  =chat_blind_index= dropped and removed from the registry).
 
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:

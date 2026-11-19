@@ -22013,6 +22013,8 @@ mod tests {
                 credential: crate::data_auth::UiCredentialId::from_digest([7; 32]),
             })),
             Some(Extension(hub.tenant.clone())),
+            None,
+            None,
             Path("rowless-gone".to_string()),
         )
         .await
