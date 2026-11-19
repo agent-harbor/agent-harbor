@@ -231,10 +231,18 @@ let
   # Stages systemd credentials (readable only by this unit) into the layout the
   # server expects, then execs it. Keys never pass through argv or the unit's
   # environment.
+  #
+  # The server accepts a key file only if this unit's user owns it and its mode
+  # is 0600 or stricter (read_private_key_file in ah-rest-server). A
+  # LoadCredential= file is neither: systemd makes it root-owned, and grants the
+  # unit's user read access through an ACL whose mask shows as mode 0440. So
+  # each key is copied, by this script running as the unit's user, into the
+  # unit's 0700 RuntimeDirectory, where the copy is the user's own and 0600.
   startScript = pkgs.writeShellScript "ah-fleet-hub-start" ''
     set -euo pipefail
     ${lib.optionalString (cfg.apiKeyFile != null) ''
-      export AH_API_KEY_FILE="$CREDENTIALS_DIRECTORY/api-key"
+      install -m 0600 "$CREDENTIALS_DIRECTORY/api-key" "$RUNTIME_DIRECTORY/api-key"
+      export AH_API_KEY_FILE="$RUNTIME_DIRECTORY/api-key"
     ''}
     ${lib.optionalString (cfg.apiKeyFiles != { }) ''
       keys_dir="$RUNTIME_DIRECTORY/api-keys"
