@@ -544,14 +544,18 @@ it as the `community` package `oq` (v3.21, v3.22, v3.23 and edge), the AUR as
 `oq` and `oq-bin`, and Homebrew and nixpkgs as `oq`. Debian (bookworm to sid)
 and Ubuntu (jammy, noble, questing) had no package with a file named `oq`, and
 Fedora (43 and rawhide) and Arch's official repositories no package named `oq`
-(a name lookup, not a file search). Where such a package
-is installed, the package manager refuses to install `agent-harbor` or
-`agent-harbor-cli` (and refuses that package once ours is installed), because
-both own `/usr/bin/oq`; a Nix profile or environment holding both reports a
-`bin/oq` collision. The nFPM packages declare no `conflicts:` for it, as they
-declare none for any package; the package manager's file-ownership check is
-what reports the conflict. `ah` is unaffected either way, because it runs the
-`oq` beside it through `AH_OQ_BIN`.
+(a name lookup, not a file search). Agent Harbor keeps `/usr/bin/oq`
+(operator decision 2026-11-19). The `.apk` and Arch packages of `agent-harbor`
+and `agent-harbor-cli` declare a conflict with the package `oq`, so the
+package manager names the clash: Arch through nFPM's `conflicts:`, and the
+`.apk` as the negated dependency `!oq`, apk's own form of a conflict, because
+nFPM writes no `conflicts:` into an `.apk`. The `.deb` and `.rpm` declare
+none; where a package owning `/usr/bin/oq` is installed, their package
+manager's file-ownership check refuses the second package.
+`tests/nfpm_oq_conflict_test.py` builds the four formats from the real nFPM
+configs and reads the conflict back from each. A Nix profile or environment
+holding both reports a `bin/oq` collision. `ah` is unaffected either way,
+because it runs the `oq` beside it through `AH_OQ_BIN`.
 
 `ah-mcp-connector` is the stdio MCP server that hosts every built-in Department
 SaaS connector ([Department-SaaS-Connectors.md § The connector
