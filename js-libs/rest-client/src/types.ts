@@ -9191,6 +9191,8 @@ export interface AccountVaultCredential {
   in_vault: boolean;
   /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
   conflict?: string | null;
+  /** A member of the account's pool (VAR-AREQ3): active, non-reusable, recorded. Absent from an older server. */
+  pool_member?: boolean;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */
