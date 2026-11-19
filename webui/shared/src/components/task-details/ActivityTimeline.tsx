@@ -45,12 +45,14 @@ import {
   createEffect,
   createMemo,
   onCleanup,
+  on,
   For,
   Show,
   type Accessor,
   type JSX,
 } from 'solid-js';
 
+import { createStickToBottom } from '../../lib/stick-to-bottom.js';
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
 import type {
@@ -184,6 +186,11 @@ export interface ActivityTimelineViewProps {
   onJumpToLatest: () => void;
   /** Callback when scroll position changes */
   onScroll: (scrollTop: number, scrollHeight: number, clientHeight: number) => void;
+  /**
+   * Following the bottom turned on or off (createStickToBottom): off on any
+   * scroll up by the user, on again at the very bottom.
+   */
+  onFollowChange?: (following: boolean) => void;
   /** Optional class name */
   class?: string;
   /** Whether to enable virtual scrolling */
@@ -792,25 +799,29 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     virtualScroll.scrollToIndex(index, 'auto');
   });
 
-  let isProgrammaticAutoScroll = false;
-  let programmaticAutoScrollReset: ReturnType<typeof setTimeout> | null = null;
-
-  const clearProgrammaticAutoScrollReset = () => {
-    if (programmaticAutoScrollReset !== null) {
-      clearTimeout(programmaticAutoScrollReset);
-      programmaticAutoScrollReset = null;
-    }
-  };
-
-  onCleanup(clearProgrammaticAutoScrollReset);
+  // Follow-the-bottom (the operator, 2026-11-19): only the user's scroll up
+  // turns it off, the very bottom turns it on, and the feed's own scrolls and
+  // its growth never touch it (the shared createStickToBottom).
+  const stick = createStickToBottom({ onChange: value => props.onFollowChange?.(value) });
+  createEffect(() => {
+    const container = scrollContainerRef();
+    if (!container) return;
+    onCleanup(stick.attach(container));
+  });
+  // The page asked to follow again (Jump to latest).
+  createEffect(
+    on(
+      () => props.isAutoFollowPaused,
+      (paused, wasPaused) => {
+        if (wasPaused && !paused && !stick.following()) stick.resume('smooth');
+      },
+    ),
+  );
 
   // Handle scroll events
   const handleScroll = (e: Event) => {
     const target = e.target as HTMLDivElement;
     virtualScroll.updateVisibleRange();
-    if (isProgrammaticAutoScroll) {
-      return;
-    }
     props.onScroll(target.scrollTop, target.scrollHeight, target.clientHeight);
   };
 
@@ -861,40 +872,18 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     const virtualizedTotalHeight = shouldVirtualScroll() ? virtualScroll.totalHeight() : 0;
     const addedCardCount = Math.max(0, currentCount - previousAutoScrollCardCount);
     previousAutoScrollCardCount = currentCount;
-    // Only auto-scroll when auto-follow is active and there are cards
-    if (!props.isAutoFollowPaused && currentCount > 0) {
-      const container = scrollContainerRef();
-      if (container) {
-        // Use requestAnimationFrame to ensure the DOM has been updated
-        // with the new card before we scroll to the bottom.
-        // Guard against environments where scrollTo is not available (e.g., jsdom in tests).
-        requestAnimationFrame(() => {
-          isProgrammaticAutoScroll = true;
-          clearProgrammaticAutoScrollReset();
-          const behavior: ScrollBehavior =
-            prefersReducedMotion() || addedCardCount > 1 || virtualizedTotalHeight > 0
-              ? 'auto'
-              : 'smooth';
-          if (typeof container.scrollTo === 'function') {
-            container.scrollTo({
-              top: container.scrollHeight,
-              behavior,
-            });
-          } else {
-            // Fallback: directly set scrollTop when scrollTo is unavailable
-            container.scrollTop = container.scrollHeight;
-          }
-          virtualScroll.updateVisibleRange();
-          programmaticAutoScrollReset = setTimeout(
-            () => {
-              virtualScroll.updateVisibleRange();
-              isProgrammaticAutoScroll = false;
-              programmaticAutoScrollReset = null;
-            },
-            behavior === 'smooth' ? 500 : 1000,
-          );
-        });
-      }
+    // Only while following the bottom, and there are cards.
+    if (stick.following() && !props.isAutoFollowPaused && currentCount > 0) {
+      // After the DOM has the new card, scroll to the bottom: the feed's own
+      // scroll, which never turns following off.
+      requestAnimationFrame(() => {
+        const behavior: ScrollBehavior =
+          prefersReducedMotion() || addedCardCount > 1 || virtualizedTotalHeight > 0
+            ? 'auto'
+            : 'smooth';
+        stick.contentChanged(behavior);
+        virtualScroll.updateVisibleRange();
+      });
     }
   });
 
@@ -1379,12 +1368,17 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     }
   });
 
-  // Handle scroll position updates
+  // Scroll position updates: recorded only; following is the view's
+  // (createStickToBottom), reported through handleFollowChange.
   const handleScroll = (scrollTop: number, scrollHeight: number, clientHeight: number) => {
+    timeline().recordScrollPosition(scrollTop, scrollHeight - clientHeight);
+  };
+  const handleFollowChange = (following: boolean) => {
     const vm = timeline();
-    const maxScroll = scrollHeight - clientHeight;
-    vm.updateScrollPosition(scrollTop, maxScroll);
-    setIsAutoFollowPaused(!vm.isAutoFollowing);
+    if (following) vm.enableAutoFollow();
+    else vm.disableAutoFollow();
+    setIsAutoFollowPaused(!following);
+    if (following) setUnseenEventCount(0);
   };
 
   // Handle jump to latest
@@ -1561,6 +1555,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
           onEventSelect={handleEventSelect}
           onJumpToLatest={handleJumpToLatest}
           onScroll={handleScroll}
+          onFollowChange={handleFollowChange}
           onBranch={handleBranch}
           {...(props.onAnswerQuestion !== undefined
             ? { onAnswerQuestion: props.onAnswerQuestion }

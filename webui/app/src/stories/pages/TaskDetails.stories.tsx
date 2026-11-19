@@ -188,6 +188,16 @@ export const PiePopupClipboardRefuses: Story = {
 };
 
 /**
+ * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
+ * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
+ * the scrollbar) and it stays where you are; scroll back to the very bottom
+ * and it follows again.
+ */
+export const StreamingFeed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+};
+
+/**
  * The Terminal view: the instructions card collapses to its bottom row (the
  * view switch with Watch only, the spend and the context indicators) and the
  * focus goes to the terminal, whose own input box takes the typing (the

@@ -113,6 +113,11 @@ export interface TaskDetailsFixture {
   clipboardRefuses?: boolean;
   /** Answering a feedback request fails with this message (the form says so). */
   feedbackRespondFails?: string;
+  /**
+   * The agent keeps working: a new thinking event every `streamMs` (the
+   * centre's follow-the-bottom, the operator 2026-11-19). Absent: no stream.
+   */
+  streamMs?: number;
   /** The model service: a switch that fails, and the spend of several models. */
   models?: { switchFails?: string; multiModelSpend?: boolean };
 }
@@ -811,10 +816,24 @@ function createMockEventBus(fixture: TaskDetailsFixture): MockEventBus {
       for (const event of [...fixture.events, ...emitted]) deliver(event);
       listeners.add(deliver);
     }, 0);
+    // A streaming stand-in: the agent thinks aloud, one event per tick.
+    let tick = 0;
+    const stream = fixture.streamMs
+      ? setInterval(() => {
+          tick += 1;
+          deliver({
+            type: 'thinking',
+            sessionId: _sessionId,
+            thought: `Step ${tick}: checking the refresh-token rotation against the reuse window, then the revocation list (${tick * 3} of the tests pass).`,
+            ts: new Date(Date.UTC(2026, 0, 26, 10, 30, tick)).toISOString(),
+          } as unknown as SessionEvent);
+        }, fixture.streamMs)
+      : undefined;
     return () => {
       active = false;
       listeners.delete(deliver);
       clearTimeout(timer);
+      if (stream) clearInterval(stream);
     };
   };
   return {
