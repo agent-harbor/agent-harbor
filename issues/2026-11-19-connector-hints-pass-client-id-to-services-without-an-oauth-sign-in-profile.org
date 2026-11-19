@@ -1,0 +1,60 @@
+#+TITLE: Connector credential hints pass --client-id to x, linkedin and wordpress-com, which have no OAuth sign-in profile, so the flag is silently ignored
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 11a45cd115 (`saas-connectors`), while reviewing Department SaaS Connectors decision H
+  :area: ah-lib/extensions/cms-social-publisher/README.md; crates/ah-workspace-template/src/lib.rs (=credential_add_command=); crates/ah-cli/src/credentials/service_credentials.rs (=is_oauth_sign_in=, =profile_for=); crates/ah-cli/src/credentials/service_oauth.rs (the profile table)
+  :END:
+
+* Observed
+
+  The =cms-social-publisher= README tells the operator to run, for three of
+  its four credentials:
+
+  #+begin_example
+  ah credentials add --service wordpress-com --credential wordpress-com-oauth --kind oauth_subscription --client-id <ID> --egress-host public-api.wordpress.com
+  ah credentials add --service x --credential x-oauth --kind oauth_subscription --client-id <ID> --egress-host api.x.com
+  ah credentials add --service linkedin --credential linkedin-oauth --kind oauth_subscription --client-id <ID> --egress-host api.linkedin.com
+  #+end_example
+
+  Since decision H (11a45cd115) the =ah workspace init --with= hint printed by
+  =credential_add_command= adds the same =--client-id <ID>= for every
+  =oauth_subscription= credential, including these three.
+
+  =ah credentials add= starts an OAuth sign-in only when
+  =is_oauth_sign_in= holds, which requires =profile_for(service)= to name a
+  profile. The profile table in =service_oauth.rs= has seven services
+  (quickbooks, xero, hubspot, salesforce, google-workspace, google-analytics,
+  docusign) and none for =x=, =linkedin= or =wordpress-com=. For those three
+  the command therefore takes the pasted-secret path: it asks for the token,
+  and =--client-id= is accepted and ignored without a message.
+
+* Expected
+
+  specs/CLI/credentials.md (=add=, =--client-id=) presents =--client-id= as
+  the client for an OAuth connector's sign-in, and specs/Workspace-Templates.md
+  (§ =--with <connector>=, as amended for decision H) says the hint adds
+  =--client-id <ID>= because the OAuth connector service's sign-in requires
+  it. A documented or hinted command should do what it says: either these
+  three services sign in with the client id, or the docs and hint do not ask
+  for one and say that a token obtained elsewhere is pasted.
+
+* Options (a human decision; not taken here)
+
+  - Add OAuth sign-in profiles for X, LinkedIn and WordPress.com (authorize
+    and token endpoints, scopes, PKCE support), so =--client-id= starts a
+    sign-in as for the seven existing services.
+  - Or print =--client-id= only for services that have a profile (in the
+    template hint and the READMEs) and document the pasted-token path for
+    the others; and make =ah credentials add= refuse or warn on
+    =--client-id= for a service with no profile instead of ignoring it.
+
+* Related
+
+  - The M5 Outstanding Tasks of milestones/2026-10-22-Department-SaaS-Connectors.milestones.org
+    (Bluesky; provider constants needing registered applications).
+  - The template hint also leaves out =--egress-host=, which the READMEs
+    print; a pasted token sealed without it falls back to the manifest's
+    hosts, so this is a usability gap, not a safety one.

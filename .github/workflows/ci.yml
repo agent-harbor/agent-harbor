@@ -173,6 +173,9 @@ jobs:
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
 
+      - name: Verify the portable Linux tarball carries the polkit policy, oq, ah-mcp-connector and llm-api-proxy
+        run: just test-portable-linux-tarball-contents
+
       - name: Verify the Windows WebUI release check
         run: just test-assert-webui-ps1
 
@@ -207,6 +210,15 @@ jobs:
 
       - name: Verify the install script's native route
         run: just test-install-script-native-routes
+
+      - name: Verify the install script has no Nix route
+        run: just test-install-script-nix-route
+
+      - name: Verify the install script's distro harness
+        run: just test-install-script-distro-harness
+
+      - name: Verify the install script is published without store paths
+        run: just test-install-script-release-contract
 
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract

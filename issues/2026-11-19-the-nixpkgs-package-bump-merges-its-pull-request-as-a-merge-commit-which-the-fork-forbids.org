@@ -1,0 +1,57 @@
+#+TITLE: The nixpkgs package bump merges its pull request as a merge commit, which the fork forbids
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 9760b249d29 (bg-packaging, based on origin/agents); agent-harbor/nixpkgs branches as of 2026-11-19 (=git ls-remote=)
+  :area: =scripts/publish-nixpkgs-package-bump.sh= (step 5), =.github/workflows/nixpkgs-package-bump.yml=, =tests/bump-nixpkgs-package-test= (pins =--merge=), =specs/Packaging.md= § "Public Release Channels", "The nixpkgs bump"
+  :END:
+
+* Observed
+
+  - =specs/Packaging.md= ("The nixpkgs bump"): the job "opens a pull request
+    into =agent-harbor=, waits for the pull request's checks, and merges it as
+    a merge commit."
+  - =scripts/publish-nixpkgs-package-bump.sh= does exactly that: "5. Checks,
+    then merge. A merge commit, as the landing rules say", then
+    =gh pr merge "$pr" -R "$repo" --merge --delete-branch=. It then checks
+    only that =agent-harbor= serves the new =version=.
+  - =tests/bump-nixpkgs-package-test= pins it: =expect 'merged as a merge
+    commit' ... "^pr merge 1 .*--merge"=.
+  - Nothing dispatches the fork's =sync-channels.yml= (workflow "Sync
+    channels") or waits for the five channel branches
+    (=nixos-25.05-agent-harbor=, =nixos-26.05-agent-harbor=,
+    =nixos-unstable-agent-harbor=, =nixpkgs-26.05-darwin-agent-harbor=,
+    =nixpkgs-unstable-agent-harbor=), which are what NixOS hosts follow (the
+    installer prints =github:agent-harbor/nixpkgs/nixos-<VERSION_ID>-agent-harbor=).
+
+* Expected
+
+  The fork's landing rule, approved by the operator on 2026-11-19 (Zahary
+  Karadjov): a change to the =agent-harbor= branch is a single linear commit.
+  A rebase merge is allowed for that branch only. After it, =sync-channels=
+  is dispatched and the bump waits until the five channel branches carry it.
+  Merge commits are what broke every channel sync from 2026-11-14 to
+  2026-11-19.
+
+  So the bump should merge with =--rebase= (its pull request is one commit),
+  dispatch =sync-channels.yml= in =agent-harbor/nixpkgs=, and fail unless each
+  channel branch serves the new =version= within a bound. =specs/Packaging.md=
+  "The nixpkgs bump" needs the same text; that amendment follows the
+  operator's rule, but the exact wording is for the operator to approve.
+  The shared "merge commit only" landing rule
+  (=metacraft-dev-guidelines= Branching Policy) covers our own PR-gated
+  mainlines, not this fork branch.
+
+* Impact
+
+  The next release's bump lands a merge commit on =agent-harbor=, which breaks
+  the channel sync again, and the release reports the bump as done while no
+  channel a NixOS host follows has moved. Inferred from the script and the
+  operator's account of 2026-11-14 to 2026-11-19; not reproduced here.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2 (the fork is now the only Nix route).
+  - =2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org=: its fork change lands with this bump.

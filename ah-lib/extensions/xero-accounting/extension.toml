@@ -9,7 +9,7 @@
 # from `xero.connections.list`).
 #
 # Not declared yet: [[trigger_adapters]] for the `x-xero-signature` webhook
-# (decision L), a `service` key on [[credentials]] (decision H). There is no
+# (decision L). There is no
 # `broker_only` field: every connector credential is brokered (decision G). A
 # launch refuses this connector until credential brokering lands (operator
 # decision C).
@@ -31,6 +31,7 @@ args = ["xero", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "xero-oauth"
+service = "xero"
 kind = "oauth_subscription"
 scopes = [
   "accounting.transactions.read",

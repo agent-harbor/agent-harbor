@@ -1,0 +1,58 @@
+#+TITLE: The installer treats derivative distributions such as Linux Mint as unsupported
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1); live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f); the served script, read anonymously 2026-11-19
+  :area: =install/lib/common.sh= (=detect_os=, =linux_family_of_word=)
+  :END:
+
+* Observed
+
+  The installer matched only the raw os-release =ID= of each supported
+  distribution. The served script's case list is
+  =debian | ubuntu | fedora | rhel | centos | rocky | almalinux | amzn | alpine | arch | manjaro | opensuse | darwin=,
+  and it never reads =ID_LIKE=. Linux Mint (=linuxmint=), Pop!_OS (=pop=),
+  Kali (=kali=), Raspberry Pi OS (=raspbian=), Oracle Linux (=ol=) and
+  EndeavourOS (=endeavouros=) therefore got "Unsupported distribution",
+  although each has a package manager the repositories serve.
+  =scripts/install.sh=, which was not served, did detect them.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Native Installation Flow"
+  step 1 detects the installer's route by package manager family
+  (Debian/Ubuntu: =apt=, and so on). Its draft replacement (§0 A5 of the
+  install-script draft, pending approval) reads =ID=, then each word of
+  =ID_LIKE=, then the package manager on PATH, then the legacy release
+  files. The operator's decision of 2026-11-19 includes "derivative-distro
+  detection" in what IS-M1 keeps.
+
+* Resolution
+
+  c04e819ff2f adds =linux_family_of_word= and rewrites =detect_os= to the
+  A5 order. A family is placed by =ID=, by each word of =ID_LIKE=, by the
+  first package manager on PATH, and, with no os-release, by
+  =/etc/debian_version=, =/etc/redhat-release= or =/etc/alpine-release=.
+
+  Test: =tests/install-script-native-routes-test= (=just
+  test-install-script-native-routes=, run by ci.yml). It runs both entry
+  points (=install/install.sh= under bash, and the bundle on stdin under
+  dash) on faked hosts. It failed 128 of 205 checks on the old tree, and
+  passes 224 of 224 at HEAD d9b57eca664 (run 2026-11-19). It installs (dry run) on linuxmint, pop, kali, raspbian,
+  rocky, ol, amzn, almalinux, manjaro and endeavouros. It also runs
+  =detect_os= with no package manager on PATH, so that the PATH fallback
+  cannot hide a derivative that =ID= and =ID_LIKE= fail to place.
+
+  Not live yet: https://install.agent-harbor.com still serves the v0.6.17
+  bundle (read 2026-11-19), which has the defect. =release.yml=
+  =generate-install-script= deploys the live script, so the fix reaches users
+  with the next release.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=:
+    IS-M3 lists this ("accepts only raw IDs"); IS-M1 fixed it.
+  - =2026-11-19-on-aarch64-linux-the-installer-adds-repositories-that-carry-no-aarch64-packages.org=
+    (the architecture half of detection; open).

@@ -1769,8 +1769,8 @@ pub fn render_agent_session(
         // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
         // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The
         // shortcut widgets are the view's (SVSB-AREQ14; the live recorder's
-        // are its native view's), and the runway, shared and tools widgets
-        // are not built yet. The switch affordance and the ACP label are mutually
+        // are its native view's), and the shared and tools widgets are not
+        // built yet. The switch affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
         //      (Session-Viewer-UI-Extensions M2), a clickable
@@ -1851,6 +1851,9 @@ pub fn render_agent_session(
             }),
             cost.as_ref().map(|segment| {
                 StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            vm.runway_segment().map(|segment| {
+                StatusWidget::runway(&segment, theme, AgentSessionMouseAction::OpenAccountPopup)
             }),
             vm.context_percent_opt().map(|percent| {
                 StatusWidget::context(

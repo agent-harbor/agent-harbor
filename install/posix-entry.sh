@@ -5,8 +5,8 @@
 #
 # The POSIX sh entry of the bundled install script.
 # scripts/bundle-install-script.sh replaces the `# @INSTALLER_BODY@` line
-# below with the bash installer (install/lib/common.sh, install-nix.sh,
-# install-native.sh and install.sh). The result is the file served at
+# below with the bash installer (install/lib/common.sh, install-native.sh
+# and install.sh). The result is the file served at
 # https://install.agent-harbor.com; this file alone is not runnable.
 #
 # Usage: curl -fsSL https://install.agent-harbor.com | sh

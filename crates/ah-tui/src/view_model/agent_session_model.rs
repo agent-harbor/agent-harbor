@@ -311,6 +311,9 @@ pub enum AgentSessionMouseAction {
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10), which
     /// the switchable session draws over either view.
     OpenCostPopup,
+    /// Click on the runway segment: open the account popup (SVSB-AREQ7),
+    /// which the switchable session draws over either view.
+    OpenAccountPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
@@ -733,6 +736,12 @@ impl AgentSessionViewModel {
     /// (SVSB-AREQ6, SVSB-AREQ10); `None` hides both.
     pub fn cost_segment(&self) -> Option<crate::view_model::context_breakdown::CostSegment> {
         self.usage.cost_segment()
+    }
+
+    /// The runway segment while the hub serves the session's account a runway
+    /// or a reset (SVSB-AREQ7); `None` hides it.
+    pub fn runway_segment(&self) -> Option<crate::view_model::account_popup::RunwaySegment> {
+        self.usage.runway_segment()
     }
 
     /// The usage source behind [`Self::context_breakdown`], with the state of
@@ -1601,12 +1610,11 @@ impl AgentSessionViewModel {
                 self.show_shortcut_help = true;
                 Some(AgentSessionMsg::RedrawRequested)
             }
-            // The cost popup, the contributed widgets' actions, the inbox,
+            // The cost and account popups, the contributed widgets' actions, the inbox,
             // New conversation and the leader belong to the switchable
             // session, which takes the click before the model sees it.
-            OpenCostPopup | ContributedWidget(_) | InboxNext | NewConversation | EnterLeader => {
-                None
-            }
+            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext
+            | NewConversation | EnterLeader => None,
         }
     }
 

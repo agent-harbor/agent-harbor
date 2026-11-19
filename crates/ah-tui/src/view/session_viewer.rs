@@ -933,9 +933,10 @@ fn render_status_bar(
 /// - the model, the halts, the changes segment when the session takes
 ///   snapshots (SVSB-AREQ1), the cost and spending-rate segments while a
 ///   usage source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
-///   contributed widgets the template names (SVSB-AREQ9). The runway, shared
-///   and tools widgets are not built yet, so a template naming them shows
-///   nothing in their place.
+///   contributed widgets the template names (SVSB-AREQ9), and the runway
+///   while the hub serves the session's account one (SVSB-AREQ7). The
+///   shared and tools widgets are not built yet, so a template naming them
+///   shows nothing in their place.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
@@ -958,6 +959,9 @@ fn native_status_row(
         }),
         view_model.footer_cost().map(|segment| {
             StatusWidget::cost_rate(segment, theme, SessionViewerMouseAction::OpenCostPopup)
+        }),
+        view_model.footer_runway().map(|segment| {
+            StatusWidget::runway(segment, theme, SessionViewerMouseAction::OpenAccountPopup)
         }),
         view_model.footer_context_percent().map(|percent| {
             StatusWidget::context(

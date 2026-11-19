@@ -45,6 +45,8 @@ use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationH
 use crate::models::SessionStore;
 use agent_client_protocol as acp;
 use ah_domain_types::AcpLaunchCommand;
+use ah_domain_types::session_supervision::{ProcessTermination, TerminalObservation};
+use ah_recovery_capability::{SupervisedExecutionEnd, judge_execution_end};
 use ah_rest_api_contract::{
     SessionEvent, SessionFileEditEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
 };
@@ -76,6 +78,129 @@ pub struct AcpAgentSpawnConfig {
 
     /// Protocol version to use (typically 1)
     pub protocol_version: u32,
+
+    /// The session's supervision, when it has a managed obligation. `None`
+    /// for an unsupervised session, whose end is classified for its status
+    /// only.
+    pub supervision: Option<AcpSupervision>,
+}
+
+/// What the bridge needs to judge the end of a supervised session's
+/// execution (Agent Session Supervision §8): the capability revision its
+/// obligation recorded, resolved against the production registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpSupervision {
+    pub capability_revision: String,
+}
+
+/// How the bridge classified the end of one ACP agent execution.
+///
+/// The two axes are kept apart (Agent Session Supervision §2.1, SS-6): the
+/// `wire_status` is the session status the bridge publishes, as it always
+/// has, while a supervised session's obligation may close only on an
+/// observation its capability revision accepts (`supervised`). An ACP
+/// `stopReason` ends one prompt turn (`TurnEnded`), and a process exit,
+/// whatever its status, is an observation of the execution: neither is ever
+/// completion, so neither closes the obligation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpExecutionEnd {
+    /// The status published for the session.
+    pub wire_status: SessionStatus,
+    /// The exit code reported through [`AcpAgentHandle::wait_for_exit`]
+    /// (`-1` when none was observed).
+    pub exit_code: i32,
+    /// What the bridge observed, in order: the turn end, then the process's
+    /// termination when it was reaped.
+    pub observations: Vec<TerminalObservation>,
+    /// One judgement per observation, for a supervised session; empty for an
+    /// unsupervised one.
+    pub supervised: Vec<SupervisedExecutionEnd>,
+}
+
+impl AcpExecutionEnd {
+    /// Whether any observation may close a supervised session's obligation.
+    /// Always `false` for an unsupervised session, which has none.
+    pub fn obligation_may_close(&self) -> bool {
+        self.supervised.iter().any(SupervisedExecutionEnd::obligation_may_close)
+    }
+}
+
+/// Classify the end of an ACP agent execution.
+///
+/// `stop_reason` is the `stopReason` of the response to the task's
+/// `session/prompt`, if one arrived; `termination` how the process ended,
+/// when the bridge reaped it; `exit_code` the code the bridge reports for it
+/// (`-1` when none was observed).
+///
+/// The wire status is unchanged from the bridge's long-standing rule: a
+/// prompt turn that ended, or exit code 0, publishes `completed`; anything
+/// else `failed`. For a supervised session each observation is judged against
+/// the obligation's capability revision ([`judge_execution_end`]).
+pub fn classify_acp_execution_end(
+    stop_reason: Option<&str>,
+    termination: Option<ProcessTermination>,
+    exit_code: i32,
+    supervision: Option<&AcpSupervision>,
+) -> AcpExecutionEnd {
+    let wire_status = if stop_reason.is_some() || exit_code == 0 {
+        SessionStatus::Completed
+    } else {
+        SessionStatus::Failed
+    };
+    let mut observations = Vec::new();
+    if let Some(stop_reason) = stop_reason {
+        observations.push(TerminalObservation::TurnEnded {
+            signal: format!("acp:session/prompt stopReason={stop_reason}"),
+        });
+    }
+    if let Some(termination) = termination {
+        observations.push(TerminalObservation::ProcessExited { termination });
+    }
+    let supervised = supervision
+        .map(|supervision| {
+            let registry = ah_recovery_capability::registry();
+            observations
+                .iter()
+                .cloned()
+                .map(|observation| {
+                    judge_execution_end(registry, &supervision.capability_revision, observation)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AcpExecutionEnd {
+        wire_status,
+        exit_code,
+        observations,
+        supervised,
+    }
+}
+
+/// Publishes an execution's [`AcpExecutionEnd`] once. Dropped without a
+/// publication (the IO task ended before the session started), it publishes
+/// the classification of an execution with no turn end and no observed exit.
+struct ExecutionEndPublisher {
+    tx: tokio::sync::watch::Sender<Option<Arc<AcpExecutionEnd>>>,
+    supervision: Option<AcpSupervision>,
+}
+
+impl ExecutionEndPublisher {
+    fn publish(&self, end: AcpExecutionEnd) {
+        self.tx.send_replace(Some(Arc::new(end)));
+    }
+}
+
+impl Drop for ExecutionEndPublisher {
+    fn drop(&mut self) {
+        if self.tx.borrow().is_none() {
+            self.publish(classify_acp_execution_end(
+                None,
+                None,
+                -1,
+                self.supervision.as_ref(),
+            ));
+        }
+    }
 }
 
 impl Default for AcpAgentSpawnConfig {
@@ -89,6 +214,7 @@ impl Default for AcpAgentSpawnConfig {
             session_id: String::new(),
             prompt: String::new(),
             protocol_version: 1,
+            supervision: None,
         }
     }
 }
@@ -115,6 +241,9 @@ pub struct AcpAgentHandle {
 
     /// The underlying child process (kept for kill on drop)
     child: Arc<Mutex<Option<Child>>>,
+
+    /// The classification of the execution's end, once it ended.
+    execution_end: tokio::sync::watch::Receiver<Option<Arc<AcpExecutionEnd>>>,
 }
 
 impl AcpAgentHandle {
@@ -140,6 +269,19 @@ impl AcpAgentHandle {
 
         // Wait for exit
         exit_rx.await.context("Agent process did not exit cleanly")
+    }
+
+    /// Wait until the execution ends by itself (the turn ends, the agent
+    /// closes its output, or the process exits) and return how the bridge
+    /// classified that end. Unlike [`Self::wait_for_exit`], this does not ask
+    /// the IO task to shut down.
+    pub async fn execution_end(&self) -> Result<AcpExecutionEnd> {
+        let mut rx = self.execution_end.clone();
+        let end = rx
+            .wait_for(Option::is_some)
+            .await
+            .context("the ACP IO task ended without classifying the execution's end")?;
+        Ok(end.as_deref().cloned().expect("waited for a published end"))
     }
 
     /// Kill the agent process
@@ -272,6 +414,11 @@ impl AcpBridge {
         let (request_tx, request_rx) = mpsc::channel::<Value>(64);
         let (exit_tx, exit_rx) = oneshot::channel::<i32>();
         let (shutdown_tx, _) = broadcast::channel::<()>(1);
+        let (execution_end_tx, execution_end_rx) = tokio::sync::watch::channel(None);
+        let execution_end = ExecutionEndPublisher {
+            tx: execution_end_tx,
+            supervision: config.supervision.clone(),
+        };
 
         // Wrap child in Arc<Mutex> for sharing
         let child = Arc::new(Mutex::new(Some(child)));
@@ -284,6 +431,7 @@ impl AcpBridge {
             shutdown_tx: Mutex::new(Some(shutdown_tx.clone())),
             io_task: Mutex::new(None),
             child: Arc::clone(&child),
+            execution_end: execution_end_rx,
         });
 
         // Start the IO task
@@ -295,6 +443,7 @@ impl AcpBridge {
             exit_tx,
             shutdown_tx.subscribe(),
             Arc::clone(&child),
+            execution_end,
         );
 
         // Store the handle
@@ -319,6 +468,7 @@ impl AcpBridge {
         exit_tx: oneshot::Sender<i32>,
         mut shutdown_rx: broadcast::Receiver<()>,
         child: Arc<Mutex<Option<Child>>>,
+        execution_end: ExecutionEndPublisher,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let session_store = Arc::clone(&self.session_store);
         let client = Arc::clone(&self.client);
@@ -326,6 +476,8 @@ impl AcpBridge {
         let working_dir = config.working_dir.clone();
 
         async move {
+            // Publishes the execution's end however this task ends.
+            let execution_end = execution_end;
             // The session's ACP terminals; dropped (and their commands killed)
             // when this IO task ends.
             let terminals = BridgeTerminals::new();
@@ -559,6 +711,9 @@ impl AcpBridge {
             let mut next_id: i64 = 100;
             let mut pending_requests: std::collections::HashMap<i64, String> =
                 std::collections::HashMap::new();
+            // The `stopReason` of the response to our `session/prompt`, once
+            // it arrives: the end of the task's prompt turn.
+            let mut stop_reason: Option<String> = None;
 
             for msg in pending_messages {
                 match Self::handle_agent_message(
@@ -570,6 +725,7 @@ impl AcpBridge {
                     &mut stdin_writer,
                     &mut next_id,
                     &mut pending_requests,
+                    &mut stop_reason,
                 )
                 .await
                 {
@@ -629,12 +785,11 @@ impl AcpBridge {
             // send notifications (session/update) as it processes the prompt,
             // and eventually respond when done. We handle all of this in the main IO loop.
 
-            // Track whether the ACP session completed normally (received stopReason).
-            // This is needed because mock-agent may not exit on its own after sending
-            // the stop reason — the process gets killed after a timeout, resulting in
-            // exit_code=-1. Without this flag, such sessions would be marked as Failed
-            // even though the ACP protocol completed successfully.
-            let mut session_completed_normally = false;
+            // Whether the prompt turn ended (`stop_reason` above) is tracked
+            // because mock-agent may not exit on its own after sending the stop
+            // reason — the process gets killed after a timeout, resulting in
+            // exit_code=-1. Without it, such sessions would be marked as Failed
+            // even though the ACP prompt turn completed.
 
             // Main IO loop
             loop {
@@ -660,13 +815,13 @@ impl AcpBridge {
                                     &mut stdin_writer,
                                     &mut next_id,
                                     &mut pending_requests,
+                                    &mut stop_reason,
                                 ).await {
                                     Ok(true) => {
                                         // Continue processing
                                     }
                                     Ok(false) => {
-                                        // Session completed (e.g., received stopReason)
-                                        session_completed_normally = true;
+                                        // The prompt turn ended (received stopReason)
                                         info!(session_id = %session_id, "Session completed normally");
                                         break;
                                     }
@@ -694,49 +849,67 @@ impl AcpBridge {
                 }
             }
 
-            // Clean up and get exit code
-            let exit_code = {
+            // Clean up and get exit code. The termination is kept only when
+            // the process was reaped here: a process the bridge had to kill,
+            // or could not wait for, was not observed to end by itself.
+            let (exit_code, termination) = {
                 let mut child_guard = child.lock().await;
                 if let Some(ref mut c) = *child_guard {
                     // Try to wait for exit, or kill if needed
                     match tokio::time::timeout(std::time::Duration::from_secs(5), c.wait()).await {
-                        Ok(Ok(status)) => status.code().unwrap_or(-1),
+                        Ok(Ok(status)) => (
+                            status.code().unwrap_or(-1),
+                            ProcessTermination::from_exit_status(status),
+                        ),
                         Ok(Err(e)) => {
                             warn!(session_id = %session_id, error = %e, "Error waiting for agent");
-                            -1
+                            (-1, None)
                         }
                         Err(_) => {
                             warn!(session_id = %session_id, "Timeout waiting for agent, killing");
                             let _ = c.kill().await;
-                            -1
+                            (-1, None)
                         }
                     }
                 } else {
-                    0
+                    (0, None)
                 }
             };
 
             // Unregister session
             client.unregister_session(&session_id).await;
 
-            // Emit completion event.
-            // Use Completed status when the ACP protocol finished normally (stopReason
-            // received), even if the agent process had to be killed (exit_code=-1).
-            let final_status = if session_completed_normally || exit_code == 0 {
-                SessionStatus::Completed
-            } else {
-                SessionStatus::Failed
-            };
+            // Emit the session's status. A prompt turn that ended (stopReason
+            // received) publishes Completed even if the agent process had to
+            // be killed (exit_code=-1); a supervised session's obligation is
+            // judged apart from it and stays open on both (§8).
+            let end = classify_acp_execution_end(
+                stop_reason.as_deref(),
+                termination,
+                exit_code,
+                execution_end.supervision.as_ref(),
+            );
+            for judged in &end.supervised {
+                info!(
+                    session_id = %session_id,
+                    observation = %judged.observation,
+                    capability_revision = %judged.capability_revision,
+                    obligation_may_close = judged.obligation_may_close(),
+                    cause = ?judged.evidence.as_ref().and_then(|e| e.recovery_cause()),
+                    "supervised ACP execution end judged"
+                );
+            }
 
             let _ = session_store
                 .add_session_event(
                     &session_id,
                     SessionEvent::status(
-                        final_status,
+                        end.wire_status.clone(),
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
                 )
                 .await;
+            execution_end.publish(end);
 
             let _ = exit_tx.send(exit_code);
             info!(session_id = %session_id, exit_code, "Agent process exited");
@@ -756,6 +929,7 @@ impl AcpBridge {
         stdin_writer: &mut FramedWrite<tokio::process::ChildStdin, LinesCodec>,
         next_id: &mut i64,
         pending_requests: &mut std::collections::HashMap<i64, String>,
+        stop_reason_out: &mut Option<String>,
     ) -> Result<bool> {
         let msg: Value = serde_json::from_str(line).context("Failed to parse JSON-RPC message")?;
 
@@ -782,6 +956,12 @@ impl AcpBridge {
                                     session_id = %session_id,
                                     stop_reason = %stop_reason,
                                     "Agent completed with stopReason"
+                                );
+                                *stop_reason_out = Some(
+                                    stop_reason
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| stop_reason.to_string()),
                                 );
                                 // Signal session completion
                                 return Ok(false);
@@ -1682,6 +1862,7 @@ mod tests {
             FramedWrite::new(sink.stdin.take().expect("sink stdin"), LinesCodec::new());
         let mut next_id = 100;
         let mut pending_requests = std::collections::HashMap::from([(3, "session/prompt".into())]);
+        let mut stop_reason = None;
 
         let agent_request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1698,6 +1879,7 @@ mod tests {
             &mut stdin_writer,
             &mut next_id,
             &mut pending_requests,
+            &mut stop_reason,
         )
         .await
         .expect("handle agent request");
@@ -1721,12 +1903,18 @@ mod tests {
             &mut stdin_writer,
             &mut next_id,
             &mut pending_requests,
+            &mut stop_reason,
         )
         .await
         .expect("handle prompt response");
         assert!(
             !keep_going,
             "the session/prompt response must end the session"
+        );
+        assert_eq!(
+            stop_reason.as_deref(),
+            Some("end_turn"),
+            "the prompt turn's stopReason is recorded"
         );
     }
 

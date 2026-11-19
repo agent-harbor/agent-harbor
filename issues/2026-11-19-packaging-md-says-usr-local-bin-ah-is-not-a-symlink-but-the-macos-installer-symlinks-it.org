@@ -1,0 +1,44 @@
+#+TITLE: Packaging.md says /usr/local/bin/ah is "not a symlink to the app bundle", but the macOS installer symlinks the app's ah-launcher
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs an operator decision: Q2 of the install-script draft; no plan deliverable)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =specs/Packaging.md= § "Native Installation Flow (Option 2)" → "macOS (DMG/App Bundle)", step 9; =install/install-native.sh= (=install_macos=)
+  :END:
+
+* Observed
+
+  =specs/Packaging.md=, macOS step 9 "Create CLI launcher":
+
+  #+begin_example
+  sudo install -m 0755 ah-launcher /usr/local/bin/ah
+  #+end_example
+
+  "The launcher resolves the user activation store. It is not a symlink to
+  the app bundle."
+
+  =install_macos= in =install/install-native.sh= does the opposite:
+  =ln -sf "$cli_bin" "${symlink_dir}/ah"=, where =cli_bin= is
+  =/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher=. Its
+  preview says the same:
+  =ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-launcher' /usr/local/bin/ah=.
+
+* Expected
+
+  The spec and the installer should agree. Which one is intended is not
+  decided. The spec's sentence belongs to the installed-version activation
+  model (§ "Installed Version Activation Model").
+
+* Plan
+
+  No deliverable. The draft's open question Q2 asks the operator which is
+  intended, and proposes to record it and not change it in the install-script
+  plan: it belongs to the installed-version activation work.
+
+* Related
+
+  - =2026-11-14-the-macos-app-bundle-launcher-exports-no-activation-store-so-its-sessions-pin-no-installed-payload.org=
+    (the same launcher, from the activation side).
+  - =2026-11-19-packaging-md-specifies-the-macos-install-flow-twice-and-the-second-copy-installs-nix.org=.
