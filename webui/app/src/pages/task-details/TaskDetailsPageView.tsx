@@ -432,6 +432,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     upgradeState,
     workspaceName,
     workspacePath,
+    branchName,
+    branchCopy,
+    copyBranchName,
+    canCopyBranch,
     agentName,
     breadcrumbProgress,
     progressMilestones,
@@ -572,6 +576,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // Choosing the Terminal view moves the focus into the terminal, whose own
   // input box takes the operator's typing (the operator, 2026-11-19).
   let terminalHost: HTMLDivElement | undefined;
+  // The top bar pie's box: the progress popup's anchor.
+  let progressAnchor: HTMLDivElement | undefined;
   createEffect(
     on(
       centerView,
@@ -936,26 +942,51 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               <div class="flex min-w-0 flex-1 items-center gap-1">
                 <Present when={breadcrumbProgress()}>
                   {progress => (
-                    <button
-                      type="button"
-                      onClick={() => setShowTaskProgress(true)}
-                      class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                      title={`${progress().completed} of ${progress().total} milestones${
-                        progress().current ? ` · now ${progress().current}` : ''
-                      } — milestones and sessions`}
-                      aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
-                      data-testid="breadcrumb-progress"
-                    >
-                      <ProgressDot
-                        tone={progressDotTone(focusedSessionStatus())}
-                        fraction={
-                          progress().total > 0 ? progress().completed / progress().total : 0
-                        }
-                        size={10}
-                        title={`${progress().completed} of ${progress().total} milestones`}
-                        testId="breadcrumb-progress-dot"
+                    <div class="relative flex-none" ref={progressAnchor}>
+                      <button
+                        type="button"
+                        onClick={() => setShowTaskProgress(!showTaskProgress())}
+                        aria-expanded={showTaskProgress()}
+                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                        title={`${progress().completed} of ${progress().total} milestones${
+                          progress().current ? ` · now ${progress().current}` : ''
+                        } — milestones and sessions`}
+                        aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                        data-testid="breadcrumb-progress"
+                      >
+                        <ProgressDot
+                          tone={progressDotTone(focusedSessionStatus())}
+                          fraction={
+                            progress().total > 0 ? progress().completed / progress().total : 0
+                          }
+                          size={10}
+                          title={`${progress().completed} of ${progress().total} milestones`}
+                          testId="breadcrumb-progress-dot"
+                        />
+                      </button>
+                      {/* The milestones and the sessions, a popup under the pie
+                        like the bar's other popups (the operator, 2026-11-19);
+                        its top row is the branch with a copy button. */}
+                      <TaskProgressViewer
+                        anchored
+                        anchor={progressAnchor}
+                        isOpen={showTaskProgress()}
+                        onClose={() => setShowTaskProgress(false)}
+                        branch={branchName()}
+                        {...(canCopyBranch() ? { onCopyBranch: () => void copyBranchName() } : {})}
+                        branchCopy={branchCopy()}
+                        milestones={progressMilestones()}
+                        {...(milestoneProgress().files[0]?.currentMilestone
+                          ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
+                          : {})}
+                        sessions={sessionInfos()}
+                        currentSessionId={focusedSessionId() ?? ''}
+                        onNavigate={id => {
+                          setShowTaskProgress(false);
+                          navigate(`/tasks/${encodeURIComponent(id)}`);
+                        }}
                       />
-                    </button>
+                    </div>
                   )}
                 </Present>
                 <Present when={focusedSessionId()}>
@@ -1512,24 +1543,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             }
           />
         </Show>
-
-        {/* The breadcrumb's progress opens the milestones and the sessions (the
-            April design's TaskProgressViewer). */}
-        <TaskProgressViewer
-          isOpen={showTaskProgress()}
-          onClose={() => setShowTaskProgress(false)}
-          taskName={promptDisplayTitle(task()?.prompt, 'Task', 80)}
-          milestones={progressMilestones()}
-          {...(milestoneProgress().files[0]?.currentMilestone
-            ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
-            : {})}
-          sessions={sessionInfos()}
-          currentSessionId={focusedSessionId() ?? ''}
-          onNavigate={id => {
-            setShowTaskProgress(false);
-            navigate(`/tasks/${encodeURIComponent(id)}`);
-          }}
-        />
 
         {/* Session-Analytics M4: AgentHarborFS Snapshot Browser recorded-changes
             management surface, opened by the "changes recorded" chip. Reclaim

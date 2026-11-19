@@ -108,6 +108,8 @@ export interface TaskDetailsFixture {
    * (`respondToFeedback`) marks it answered. Absent: none.
    */
   feedback?: FeedbackResponseItem[];
+  /** The clipboard refuses every copy (the pie popup's "Copy failed"). */
+  clipboardRefuses?: boolean;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -812,6 +814,21 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
   };
 }
 
+/** A stand-in clipboard: keeps the copied texts, or refuses each copy. */
+export function createStandInClipboard(refuses = false): {
+  writeText: (text: string) => Promise<void>;
+  copied: string[];
+} {
+  const copied: string[] = [];
+  return {
+    copied,
+    writeText: async text => {
+      if (refuses) throw new Error('The stand-in clipboard refuses');
+      copied.push(text);
+    },
+  };
+}
+
 /** Fake services for `createTaskDetailsPageVM`. `navigated` records the page's navigations. */
 export function createMockTaskDetailsServices(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
@@ -832,6 +849,8 @@ export function createMockTaskDetailsServices(
     }),
     // The composer's microphone: a clip as long as the recording lasted.
     voice: createStandInVoiceRecorder(),
+    // The clipboard: records what was copied (`copied`), or refuses.
+    clipboard: createStandInClipboard(fixture.clipboardRefuses ?? false),
     // The sessions terminal links may name; the fixture lists this task's own.
     terminalLinkDirectory: createSessionLinkDirectoryStore({
       listSessions: async () => [fixture.session],

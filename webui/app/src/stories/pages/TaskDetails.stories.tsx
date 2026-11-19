@@ -95,6 +95,21 @@ const manyAgentsFixture = () => agentsFixture(4);
 export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
 
 /**
+ * The top bar pie's popup open under the pie: the [Milestones | Sessions]
+ * switch and the branch with its copy button (the stand-in clipboard records
+ * the copy; "Copied" shows for a moment).
+ */
+export const PiePopup: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+};
+
+/** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
+export const PiePopupClipboardRefuses: Story = {
+  render: () =>
+    page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+};
+
+/**
  * The Terminal view: the instructions card collapses to its bottom row (the
  * view switch with Watch only, the spend and the context indicators) and the
  * focus goes to the terminal, whose own input box takes the typing (the

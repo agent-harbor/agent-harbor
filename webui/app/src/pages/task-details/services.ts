@@ -62,6 +62,12 @@ export interface RouterService {
   ): void;
 }
 
+/** The clipboard, as the page writes it. */
+export interface ClipboardService {
+  /** Resolves once copied; rejects when the clipboard refuses (no permission). */
+  writeText(text: string): Promise<void>;
+}
+
 export interface TaskDetailsServices {
   api: TaskDetailsApi;
   events: SessionEvents;
@@ -96,6 +102,12 @@ export interface TaskDetailsServices {
    * Absent: no microphone button.
    */
   voice?: VoiceRecorder;
+  /**
+   * Writes text to the clipboard (the pie popup's copy-branch button).
+   * Production: the browser's clipboard; Storybook: a stand-in that records
+   * the copies and can refuse. Absent: no copy button.
+   */
+  clipboard?: ClipboardService;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

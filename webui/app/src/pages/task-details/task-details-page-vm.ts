@@ -327,6 +327,8 @@ export interface TaskDetailsPageOptions {
   filesListPinned?: boolean;
   /** The right sidebar's category to open on instead of what needs the operator (a story's). */
   reviewTab?: SidebarTabId;
+  /** The top bar pie's popup (the milestones and the sessions) opens with the page (a story's). */
+  progressOpen?: boolean;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -1087,7 +1089,7 @@ export function createTaskDetailsPageVM(
       })),
     }));
   });
-  const [showTaskProgress, setShowTaskProgress] = createSignal(false);
+  const [showTaskProgress, setShowTaskProgress] = createSignal(options.progressOpen ?? false);
 
   // Fetch pending feedback from the REST API
   const [feedbackData, { refetch: refetchFeedback }] = createResource(
@@ -1231,6 +1233,28 @@ export function createTaskDetailsPageVM(
   );
   /** The session's branch, which the status bar shows (selectable, to copy). */
   const branchName = createMemo(() => task()?.vcs?.branch ?? null);
+  // The pie popup's copy-branch button (the operator, 2026-11-19), over the
+  // injected clipboard; its outcome shows for a moment.
+  const [branchCopy, setBranchCopy] = createSignal<'idle' | 'copied' | 'failed'>('idle');
+  let branchCopyTimer: ReturnType<typeof setTimeout> | undefined;
+  const copyBranchName = async () => {
+    const branch = branchName();
+    if (!branch || !services.clipboard) return;
+    let outcome: 'copied' | 'failed';
+    try {
+      await services.clipboard.writeText(branch);
+      outcome = 'copied';
+    } catch {
+      outcome = 'failed';
+    }
+    setBranchCopy(outcome);
+    if (branchCopyTimer) clearTimeout(branchCopyTimer);
+    branchCopyTimer = setTimeout(() => setBranchCopy('idle'), 1500);
+  };
+  onCleanup(() => {
+    if (branchCopyTimer) clearTimeout(branchCopyTimer);
+  });
+  const canCopyBranch = () => !!services.clipboard;
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
@@ -2341,6 +2365,9 @@ export function createTaskDetailsPageVM(
     workspaceName,
     workspacePath,
     branchName,
+    branchCopy,
+    copyBranchName,
+    canCopyBranch,
     agentName,
     breadcrumbProgress,
     progressMilestones,

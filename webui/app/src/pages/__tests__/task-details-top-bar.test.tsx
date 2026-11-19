@@ -135,6 +135,48 @@ describe('the task details top bar', () => {
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
   });
 
+  it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
+    let copied: string[] = [];
+    renderPage(defaultTaskDetailsFixture(), services => {
+      copied = (services.clipboard as unknown as { copied: string[] }).copied;
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    fireEvent.click(progress);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    // A popup in the pie's box, no full-screen backdrop.
+    expect(viewer.hasAttribute('data-anchored')).toBe(true);
+    expect(viewer.className).toContain('absolute');
+    expect(viewer.className).not.toContain('inset-0');
+    expect(progress.parentElement!.contains(viewer)).toBe(true);
+    expect(progress.getAttribute('aria-expanded')).toBe('true');
+    // The top row: the switch and the branch, not the task's title.
+    expect(within(viewer).getByTestId('task-progress-branch-name').textContent).toBe(
+      'feature/oauth2',
+    );
+    expect(viewer.textContent).not.toContain('Implement OAuth2');
+    const copy = within(viewer).getByTestId('task-progress-branch-copy');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));
+    expect(copied).toEqual(['feature/oauth2']);
+    // Escape closes it; so does a click outside.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    fireEvent.click(progress);
+    await screen.findByTestId('task-progress-viewer');
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+  });
+
+  it("says when the clipboard refuses the pie popup's copy", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), clipboardRefuses: true });
+    const header = await screen.findByTestId('task-details-header');
+    fireEvent.click(await within(header).findByTestId('breadcrumb-progress'));
+    const copy = await screen.findByTestId('task-progress-branch-copy');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.textContent).toBe('Copy failed'));
+  });
+
   it('puts the live agents right of the title, before the divider and the icons', async () => {
     const base = defaultTaskDetailsFixture();
     const session = (id: string, role: string) => ({

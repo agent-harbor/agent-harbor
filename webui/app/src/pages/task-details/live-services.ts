@@ -89,6 +89,14 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     ),
     terminalLinkDirectory,
     voice: createBrowserVoiceRecorder(),
+    clipboard: {
+      writeText: async text => {
+        if (typeof navigator === 'undefined' || !navigator.clipboard) {
+          throw new Error('clipboard unavailable');
+        }
+        await navigator.clipboard.writeText(text);
+      },
+    },
     preferences: {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),
