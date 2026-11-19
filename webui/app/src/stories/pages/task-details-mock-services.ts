@@ -110,6 +110,8 @@ export interface TaskDetailsFixture {
   feedback?: FeedbackResponseItem[];
   /** The clipboard refuses every copy (the pie popup's "Copy failed"). */
   clipboardRefuses?: boolean;
+  /** Answering a feedback request fails with this message (the form says so). */
+  feedbackRespondFails?: string;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -676,6 +678,7 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       } as SessionEvent);
     },
     respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => {
+      if (fixture.feedbackRespondFails) throw new Error(fixture.feedbackRespondFails);
       answered.set(feedbackId, body.response);
       return { id: feedbackId, taskId, status: 'answered', response: body.response };
     },

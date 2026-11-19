@@ -15,6 +15,7 @@
  *  - the Terminal view downloads the terminal's text, built in the browser.
  */
 
+import { richFeedbackRequests } from '../../stories/fixtures/feedback';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
@@ -441,11 +442,14 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
 });
 
 describe("the task page's feedback requests (operator, 2026-11-19)", () => {
-  it('lists the open requests as rows above the instructions card; a click opens the form, an answer removes the row', async () => {
+  it('lists the open requests as rows at the top of the centre; a click opens the form over the feed, an answer removes the row', async () => {
     renderPage();
     const rows = await screen.findByTestId('feedback-requests');
-    const host = screen.getByTestId('instructions-card-host');
-    expect(rows.compareDocumentPosition(host) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const center = screen.getByTestId('task-details-activity-panel');
+    // The very top of the centre column, before the feed.
+    const feed = await screen.findByTestId('center-view-activity-host');
+    expect(center.contains(rows)).toBe(true);
+    expect(rows.compareDocumentPosition(feed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const question = within(rows).getByTestId('feedback-request-fb-rotation-window');
     expect(within(rows).getByTestId('feedback-request-fb-token-store')).toBeTruthy();
     expect(question.textContent).toContain('How long may a rotated refresh token');
@@ -453,6 +457,10 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     fireEvent.click(question);
     expect(question.getAttribute('aria-expanded')).toBe('true');
     const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    // An overlay that drops down from the rows: the feed below does not move.
+    expect(form.className).toContain('absolute');
+    expect(form.className).toContain('top-full');
+    expect(rows.className).toContain('relative');
     fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
       target: { value: 'Ten seconds.' },
     });
@@ -461,6 +469,50 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
       expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
     );
     expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+  });
+
+  it('keeps the form open and says why when the answer is not recorded', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), feedbackRespondFails: 'the hub is unreachable' });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-window'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    const alert = await within(form).findByTestId('feedback-request-error');
+    expect(alert.textContent).toContain('the hub is unreachable');
+    expect(screen.getByTestId('feedback-request-fb-rotation-window')).toBeTruthy();
+  });
+
+  it("opens a request's mockups full screen: arrows move between them, Escape closes", async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-signin-mockup'));
+    const form = screen.getByTestId('feedback-request-form-fb-signin-mockup');
+    const buttons = within(form).getAllByTestId('feedback-attachment-fullscreen');
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[1]!);
+    const box = await screen.findByTestId('image-lightbox');
+    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('2 / 2');
+    fireEvent.keyDown(document, { key: 'ArrowRight' });
+    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('1 / 2');
+    expect(within(box).getByTestId('image-lightbox-image').getAttribute('alt')).toBe(
+      'Mockup A: passkey first',
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('image-lightbox')).toBeNull();
+    // The request's form stays open behind it.
+    expect(screen.getByTestId('feedback-request-form-fb-signin-mockup')).toBeTruthy();
+  });
+
+  it("renders an agent's own HTML form in a sandboxed iframe", async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-policy'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-policy');
+    const frame = form.querySelector('iframe')!;
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(decodeURIComponent(frame.getAttribute('src')!)).toContain('<table>');
   });
 
   it('shows no rows without open requests', async () => {

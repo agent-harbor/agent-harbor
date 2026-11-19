@@ -329,6 +329,8 @@ export interface TaskDetailsPageOptions {
   reviewTab?: SidebarTabId;
   /** The top bar pie's popup (the milestones and the sessions) opens with the page (a story's). */
   progressOpen?: boolean;
+  /** The feedback request whose form opens with the page (a story's). */
+  openFeedbackId?: string;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -386,7 +388,9 @@ export function createTaskDetailsPageVM(
    * (the operator, 2026-11-19: the changes sidebar's "Needs you" strip gives
    * way to rows in the centre column); null: none.
    */
-  const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(null);
+  const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(
+    options.openFeedbackId ?? null,
+  );
   /** The composer's attachments: picked files and recorded voice clips. */
   const composer = createComposerAttachments(services.voice);
   /**
@@ -1642,14 +1646,26 @@ export function createTaskDetailsPageVM(
     return services.api.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
   };
 
-  const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
+  // Why the last answer to a feedback request was not recorded (shown in its
+  // form, which stays open so the answer can be sent again).
+  const [feedbackError, setFeedbackError] = createSignal<{ id: string; message: string } | null>(
+    null,
+  );
+  /** Sends an answer; true once the server recorded it. */
+  const handleFeedbackRespond = async (feedbackId: string, response: unknown): Promise<boolean> => {
     const id = taskScopedId();
-    if (!id) return;
+    if (!id) return false;
     try {
       await services.api.respondToFeedback(id, feedbackId, { response });
+      setFeedbackError(null);
       refetchFeedback();
+      return true;
     } catch (error) {
-      console.error('Failed to respond to feedback:', error);
+      setFeedbackError({
+        id: feedbackId,
+        message: describeApiError(error, 'The answer was not recorded'),
+      });
+      return false;
     }
   };
 
@@ -2261,6 +2277,7 @@ export function createTaskDetailsPageVM(
     handleBranchSelection,
     handleConversationExport,
     handleFeedbackRespond,
+    feedbackError,
     handleFileClick,
     handleHealthChipActivate,
     handleLoadFullFile,

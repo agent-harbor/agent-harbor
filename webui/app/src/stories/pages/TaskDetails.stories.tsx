@@ -20,6 +20,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
+import { richFeedbackRequests } from '../fixtures/feedback';
 import { AppFrame } from '../../components/layout/AppFrame';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
@@ -101,6 +102,41 @@ export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) 
  */
 export const PiePopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+};
+
+/** The session's feedback requests with the agent's rich content, collapsed at the top of the centre. */
+function richFeedbackFixture(fails?: string): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
+    ...(fails ? { feedbackRespondFails: fails } : {}),
+  };
+}
+
+/**
+ * Feedback requests with rich content, collapsed to rows at the very top of
+ * the centre column; the agent's own HTML form (a mockup, a table and
+ * choices, in the sandboxed iframe) is open over the feed.
+ */
+export const FeedbackCustomForm: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-rotation-policy' }),
+};
+
+/** A choice between two mockups; "Full screen" opens them in the lightbox (arrows, Escape). */
+export const FeedbackMockups: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-signin-mockup' }),
+};
+
+/** A question about two screenshots. */
+export const FeedbackScreenshots: Story = {
+  render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-dashboard-shots' }),
+};
+
+/** Answering fails at the server: the form stays open and says why. */
+export const FeedbackAnswerFails: Story = {
+  render: () =>
+    page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
 };
 
 /** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */

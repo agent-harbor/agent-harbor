@@ -345,6 +345,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleBranchSelection,
     handleConversationExport,
     handleFeedbackRespond,
+    feedbackError,
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
@@ -1163,6 +1164,90 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </div>
                   )}
                 </Present>
+                {/* The focused session's open feedback requests, collapsed to one
+                    row each at the very top of the centre column (the operator,
+                    2026-11-19); a click opens the request's form (the inbox's
+                    FeedbackResponse) as an overlay that drops down over the
+                    feed, so opening one does not move the centre's content. */}
+                <Show when={focusedFeedbackRequests().length > 0}>
+                  <div
+                    class="relative z-30 flex-none border-b border-bdr px-3 py-1.5"
+                    role="group"
+                    data-testid="feedback-requests"
+                    aria-label="Feedback requests"
+                  >
+                    <div class="space-y-1">
+                      <For each={focusedFeedbackRequests()}>
+                        {item => {
+                          const open = () => openFeedbackId() === item.id;
+                          return (
+                            <button
+                              type="button"
+                              class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
+                              aria-expanded={open()}
+                              data-testid={`feedback-request-${item.id}`}
+                              onClick={() => setOpenFeedbackId(open() ? null : item.id)}
+                            >
+                              <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
+                                {item.type === 'question' ? 'question' : 'feedback'}
+                              </span>
+                              <span class="min-w-0 flex-1 truncate text-heading">
+                                {item.question}
+                              </span>
+                              <span class="flex-none text-muted" aria-hidden="true">
+                                {open() ? '▴' : '▾'}
+                              </span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                    <Present
+                      when={focusedFeedbackRequests().find(item => item.id === openFeedbackId())}
+                    >
+                      {item => (
+                        <div
+                          class="absolute inset-x-3 top-full mt-1 max-h-[70vh] overflow-y-auto rounded-lg shadow-2xl shadow-black/50"
+                          data-testid={`feedback-request-form-${item().id}`}
+                        >
+                          <Show when={feedbackError()?.id === item().id}>
+                            <p
+                              class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
+                              role="alert"
+                              data-testid="feedback-request-error"
+                            >
+                              The answer was not sent: {feedbackError()?.message}
+                            </p>
+                          </Show>
+                          <Show when={item().id} keyed>
+                            <FeedbackResponse
+                              feedbackId={item().id}
+                              taskId={item().taskId}
+                              feedbackType={item().type}
+                              question={item().question}
+                              {...(item().options != null ? { options: item().options! } : {})}
+                              {...(item().attachments != null
+                                ? { attachments: item().attachments! }
+                                : {})}
+                              {...(item().context != null ? { context: item().context } : {})}
+                              {...(item().expiresAt != null
+                                ? { expiresAt: item().expiresAt! }
+                                : {})}
+                              {...(item().links?.content != null
+                                ? { contentUrl: item().links!.content! }
+                                : {})}
+                              onRespond={async (feedbackId, response) => {
+                                if (await handleFeedbackRespond(feedbackId, response)) {
+                                  setOpenFeedbackId(null);
+                                }
+                              }}
+                            />
+                          </Show>
+                        </div>
+                      )}
+                    </Present>
+                  </div>
+                </Show>
                 <Show
                   when={
                     clientMounted() &&
@@ -1318,68 +1403,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       revision={suggestions.suggestions}
                       onResolved={() => suggestions.sync()}
                     />
-                  </div>
-                </Show>
-                {/* The focused session's open feedback requests, one clickable row
-                    each just above the instructions card; a click opens its form
-                    (the inbox's FeedbackResponse) under the row (the operator,
-                    2026-11-19, in place of the changes sidebar's "Needs you"). */}
-                <Show when={focusedFeedbackRequests().length > 0}>
-                  <div
-                    class="max-h-[50vh] space-y-1 overflow-y-auto border-t border-bdr px-3 py-2"
-                    role="group"
-                    data-testid="feedback-requests"
-                    aria-label="Feedback requests"
-                  >
-                    <For each={focusedFeedbackRequests()}>
-                      {item => {
-                        const open = () => openFeedbackId() === item.id;
-                        return (
-                          <div>
-                            <button
-                              type="button"
-                              class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
-                              aria-expanded={open()}
-                              data-testid={`feedback-request-${item.id}`}
-                              onClick={() => setOpenFeedbackId(open() ? null : item.id)}
-                            >
-                              <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
-                                {item.type === 'question' ? 'question' : 'feedback'}
-                              </span>
-                              <span class="min-w-0 flex-1 truncate text-heading">
-                                {item.question}
-                              </span>
-                              <span class="flex-none text-muted" aria-hidden="true">
-                                {open() ? '▴' : '▾'}
-                              </span>
-                            </button>
-                            <Show when={open()}>
-                              <div class="mt-1" data-testid={`feedback-request-form-${item.id}`}>
-                                <FeedbackResponse
-                                  feedbackId={item.id}
-                                  taskId={item.taskId}
-                                  feedbackType={item.type}
-                                  question={item.question}
-                                  {...(item.options != null ? { options: item.options } : {})}
-                                  {...(item.attachments != null
-                                    ? { attachments: item.attachments }
-                                    : {})}
-                                  {...(item.context != null ? { context: item.context } : {})}
-                                  {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
-                                  {...(item.links?.content != null
-                                    ? { contentUrl: item.links.content }
-                                    : {})}
-                                  onRespond={async (feedbackId, response) => {
-                                    await handleFeedbackRespond(feedbackId, response);
-                                    setOpenFeedbackId(null);
-                                  }}
-                                />
-                              </div>
-                            </Show>
-                          </div>
-                        );
-                      }}
-                    </For>
                   </div>
                 </Show>
                 {/*
