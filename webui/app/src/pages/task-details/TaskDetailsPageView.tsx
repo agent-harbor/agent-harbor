@@ -13,7 +13,17 @@ import { formatAttachmentSize } from './composer-attachments';
 import { Present } from '../../lib/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
-import { Show, For, createEffect, getOwner, on, runWithOwner, untrack, type JSX } from 'solid-js';
+import {
+  Show,
+  For,
+  createEffect,
+  getOwner,
+  on,
+  onCleanup,
+  runWithOwner,
+  untrack,
+  type JSX,
+} from 'solid-js';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
@@ -728,6 +738,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // dialog; the spend the cost popup, with the spend per model and the
   // sub-agents'; the pie the context popup (its figure is its tooltip). The
   // halts chip goes first when the card narrows, then the whole group.
+  // The model chip: the model dialog is anchored to it. The chip's JSX may be
+  // built more than once (props read twice), so the anchor is the one on screen.
+  const modelChips = new Set<HTMLButtonElement>();
+  const modelChip = () =>
+    [...modelChips].find(chip => chip.isConnected && chip.getClientRects().length > 0);
   const modelSegment = () => {
     const name = () => modelSwitch.currentModel()?.name ?? agentName();
     return (
@@ -749,6 +764,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
           data-testid="usage-model"
+          ref={chip => {
+            modelChips.add(chip);
+            onCleanup(() => modelChips.delete(chip));
+          }}
           onClick={() => void modelSwitch.openDialog()}
         >
           <span class="truncate">{name()}</span>
@@ -1628,7 +1647,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           />
         </Show>
 
-        <ModelSwitchDialog vm={modelSwitch} />
+        <ModelSwitchDialog vm={modelSwitch} anchor={modelChip} />
 
         {/* Session-Analytics M4: AgentHarborFS Snapshot Browser recorded-changes
             management surface, opened by the "changes recorded" chip. Reclaim

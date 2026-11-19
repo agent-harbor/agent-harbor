@@ -9,6 +9,12 @@
  * resumed and that some tool history may not carry over exactly
  * (specs/Agent-Session-Supervision.md, the restart-backed transition and its
  * fidelity preflight). A view of `ModelSwitchVM`.
+ *
+ * Anchored to the model chip that opens it, like every popup of the card
+ * (TDP-AREQ24: "Every popup and the dialog are anchored to their chip"): it
+ * opens above the chip (the card sits at the bottom of the page), or below
+ * it when there is more room there. Without a laid-out chip (the group
+ * dropped on a squeezed card) it is centred.
  */
 
 import { For, Show, onCleanup, onMount, type JSX } from 'solid-js';
@@ -16,8 +22,39 @@ import { Portal } from 'solid-js/web';
 
 import type { ModelSwitchVM } from '../../pages/task-details/session-models';
 
-export function ModelSwitchDialog(props: { vm: ModelSwitchVM }): JSX.Element {
+/** The gap between the chip and the dialog, and the least margin to the window's edge (px). */
+const GAP = 6;
+const MARGIN = 8;
+/** The dialog's width (px): `max-w-md`. */
+const WIDTH = 448;
+
+export function ModelSwitchDialog(props: {
+  vm: ModelSwitchVM;
+  /** The chip it opens from; the dialog is anchored to it. */
+  anchor?: () => HTMLElement | undefined;
+}): JSX.Element {
   const vm = props.vm;
+  /** Where the dialog goes: above or below the chip, its left edge kept on screen. */
+  const placement = (): JSX.CSSProperties | undefined => {
+    const rect = props.anchor?.()?.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return undefined;
+    const width = Math.min(WIDTH, window.innerWidth - 2 * MARGIN);
+    const left = Math.max(
+      MARGIN,
+      Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - MARGIN),
+    );
+    const above = rect.top >= window.innerHeight - rect.bottom;
+    return {
+      position: 'fixed',
+      left: `${left}px`,
+      width: `${width}px`,
+      ...(above
+        ? { bottom: `${window.innerHeight - rect.top + GAP}px` }
+        : { top: `${rect.bottom + GAP}px` }),
+      'max-height': `${(above ? rect.top : window.innerHeight - rect.bottom) - GAP - MARGIN}px`,
+      'overflow-y': 'auto',
+    };
+  };
   onMount(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !vm.open()) return;
@@ -35,12 +72,13 @@ export function ModelSwitchDialog(props: { vm: ModelSwitchVM }): JSX.Element {
     <Show when={vm.open()}>
       <Portal>
         <div
-          class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+          class={`fixed inset-0 z-[60] ${placement() ? '' : 'flex items-center justify-center p-4'}`}
           onClick={event => {
             if (event.target === event.currentTarget) vm.close();
           }}
         >
           <div
+            style={placement()}
             class="popup-surface w-full max-w-md p-4 text-xs"
             role="dialog"
             aria-modal="true"
