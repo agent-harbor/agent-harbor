@@ -196,7 +196,7 @@ function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number 
                 aria-label="2 of 5 milestones. Open the milestones and sessions"
                 onClick={() => setLast('Milestones and sessions')}
               >
-                <ProgressDot tone="running" fraction={0.4} size={12} />
+                <ProgressDot tone="running" fraction={0.4} size={10} />
               </button>
               <PriorityLight
                 compact

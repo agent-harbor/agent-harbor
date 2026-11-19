@@ -24,20 +24,20 @@ describe('ProgressDot as a ring', () => {
     expect(dot.getAttribute('role')).toBe('img');
     expect(dot.getAttribute('aria-label')).toBe('Running · 25% done');
     expect(dot.getAttribute('title')).toBe('Running · 25% done');
-    expect(dot.style.width).toBe('12px');
+    expect(dot.style.width).toBe('10px');
     for (const circle of circles(dot)) {
       expect(circle.getAttribute('fill')).toBe('none');
       expect(circle.getAttribute('stroke')).toBe('currentColor');
-      expect(circle.getAttribute('stroke-width')).toBe('2');
+      expect(circle.getAttribute('stroke-width')).toBe('1.5');
     }
     const track = dot.querySelector('[data-testid="progress-dot-track"]')!;
     expect(track.getAttribute('stroke-opacity')).toBe('0.25');
     const arc = dot.querySelector('[data-testid="progress-dot-wedge"]')!;
-    // Radius 5 (12 px less the 2 px stroke, halved): a quarter of 10π.
-    expect(arc.getAttribute('stroke-dasharray')).toBe(ringDashArray(0.25, 5));
-    expect(arc.getAttribute('stroke-dasharray')).toBe('7.854 31.416');
+    // Radius 4.25 (10 px less the 1.5 px stroke, halved): a quarter of 8.5π.
+    expect(arc.getAttribute('stroke-dasharray')).toBe(ringDashArray(0.25, 4.25));
+    expect(arc.getAttribute('stroke-dasharray')).toBe('6.676 26.704');
     // From twelve o'clock, clockwise.
-    expect(arc.getAttribute('transform')).toBe('rotate(-90 6 6)');
+    expect(arc.getAttribute('transform')).toBe('rotate(-90 5 5)');
   });
 
   it('is a plain ring without progress, and a bare track at 0', () => {

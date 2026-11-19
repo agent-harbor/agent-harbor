@@ -954,7 +954,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         fraction={
                           progress().total > 0 ? progress().completed / progress().total : 0
                         }
-                        size={12}
+                        size={10}
                         title={`${progress().completed} of ${progress().total} milestones`}
                         testId="breadcrumb-progress-dot"
                       />
