@@ -93,6 +93,8 @@ export interface WorkspaceSidebarOptions {
   fullWidth?: Accessor<boolean>;
   /** The sidebar's page is on screen: only then does it read (a warm task page does not). */
   active?: Accessor<boolean>;
+  /** Rows whose sub-tree starts collapsed (their sub-session count's key; a story's). */
+  initialCollapsed?: readonly string[];
 }
 
 /** One entry of the History group. */
@@ -145,7 +147,9 @@ export function createWorkspaceSidebarVM(
   const [error, setError] = createSignal<string>();
 
   // The rows whose sub-tree is collapsed (every row starts expanded).
-  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(
+    new Set(options.initialCollapsed ?? []),
+  );
   const [historyOpen, setHistoryOpen] = createSignal(false);
   const [allInitiatives, setAllInitiatives] = createSignal(false);
   const urlQuery = services.urlQuery;
