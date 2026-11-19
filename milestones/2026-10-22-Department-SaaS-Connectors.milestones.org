@@ -1089,7 +1089,7 @@
 
 ** M7c: SaaS Connector Egress Broker
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: large
    :END:
@@ -1101,44 +1101,53 @@
    per-session broker outside the sandbox, under the same uid, reached through
    `HTTPS_PROXY` and a per-session CA, reusing `llm-api-proxy`'s mitm CA and
    CONNECT code with `ConnectorRelay::substitute` and its destination lock.
-   The test files below were written for that option and stand. Still
-   blocked on decision H (the service a placeholder names), which is open:
-   the broker cannot load a binding without it.
+   The test files below were written for that option and stand. The broker
+   itself is built (2026-11-19), with its bindings supplied by its caller;
+   loading them from the vault is still blocked on decision H (the service a
+   placeholder names), which is open.
 
 *** Deliverables
-    - [ ] (Decision F: the per-session launcher broker, outside the sandbox, same uid.) A broker that accepts the connector's HTTPS traffic (HTTP CONNECT from a client given `HTTPS_PROXY`), presents a leaf certificate for the requested host signed by a per-session CA, extracts the `ObservedEgress` (SNI, every `Host`/`:authority`, absolute-form target), and for each request calls `ConnectorRelay::substitute` before opening any upstream connection; a refusal is answered locally (HTTP 403 with the refusal's code, no secret, no issuer body) and nothing is sent upstream (Department-SaaS-Connectors.md § Destination lock, rules 1-3).
-    - [ ] Forward a released request to the real host over TLS verified against the system roots (never the per-session CA), on port 443 only, and apply the redirect rule (§ Destination lock rule 4) to every `Location` the upstream returns before the client may follow it with the credential.
-    - [ ] A CONNECT to a host no bound connector allows is refused, not tunnelled (an unlisted host gets neither a credential nor a route through the broker).
+    - [x] (Decision F: the per-session launcher broker, outside the sandbox, same uid.) A broker that accepts the connector's HTTPS traffic (HTTP CONNECT from a client given `HTTPS_PROXY`), presents a leaf certificate for the requested host signed by a per-session CA, extracts the `ObservedEgress` (SNI, every `Host`/`:authority`, absolute-form target), and for each request calls `ConnectorRelay::substitute` before opening any upstream connection; a refusal is answered locally (HTTP 403 with the refusal's code, no secret, no issuer body) and nothing is sent upstream (Department-SaaS-Connectors.md § Destination lock, rules 1-3).
+    - [x] Forward a released request to the real host over TLS verified against the system roots (never the per-session CA), on port 443 only, and apply the redirect rule (§ Destination lock rule 4) to every `Location` the upstream returns before the client may follow it with the credential.
+    - [x] A CONNECT to a host no bound connector allows is refused, not tunnelled (an unlisted host gets neither a credential nor a route through the broker).
     - [ ] (Blocked on decision H, still open: the vault service a placeholder names.) Load bindings from the unlocked vault with `broker_bridge::load_connector_relay` (sealed hosts intersected with the manifest's), refresh and re-seal through `VaultTokenService` (§ Destination lock rule 5 and "Refresh"), serialising every `substitute` on one owner so a rotated refresh token is used once. Move `broker_bridge` out of `ah-cli` into a library the broker links if the launcher broker runs as its own executable rather than inside the `ah agent start` process.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering (status line and "Delivered by M2, and what is not" item 2) and the Architecture diagram's "Unseals DEK from ah-vault" box to describe the launcher broker of decision F; pending Spec Changes entry.
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering (status line and "Delivered by M2, and what is not" item 2) and the Architecture diagram's "Unseals DEK from ah-vault" box to describe the launcher broker of decision F; pending Spec Changes entry.
 
 *** Verification
     - test_name: e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls
-      file: crates/ah-cli/tests/connector_egress_broker.rs
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
       description: A real broker in front of two loopback HTTPS mock SaaS servers (api.stripe.test-style names resolved locally, certificates from a test root the broker trusts): a client given only HTTPS_PROXY, the per-session CA and the placeholder reaches the allowlisted host, which receives the real secret in Authorization; the same request to the second, non-allowlisted host is refused by the broker and that server records no connection; the broker's lend count is 1
-      status: pending
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
       vacuity_guard: The allowlisted mock asserts it received exactly the sealed secret, so a broker that forwarded the placeholder unchanged fails
       falsifying_mutation: Skipping substitute() for CONNECT tunnels (plain tunnelling) delivers the placeholder upstream and fails the first assertion
     - test_name: a_placeholder_outside_header_values_is_refused_by_the_running_broker
-      file: crates/ah-cli/tests/connector_egress_broker.rs
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
       description: The placeholder in the request target, a header name or the body, a SNI/Host mismatch and a trailing-dot Host are each refused with the destination lock's code, and the mock SaaS server records no request
-      status: pending
+      status: passing 2026-11-19
     - test_name: the_broker_does_not_carry_the_credential_through_an_off_host_redirect
-      file: crates/ah-cli/tests/connector_egress_broker.rs
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
       description: The allowlisted mock answers 302 to a sibling allowlisted host and to an unrelated host; the client is not given a followable redirect carrying the credential, and the second host records no request with the secret
-      status: pending
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Passing every upstream redirect to the client unchecked hands it the 302 to the sibling allowlisted host, which a client re-sending its Authorization header follows with the placeholder and the broker would substitute
     - test_name: the_broker_refreshes_an_expired_oauth_token_and_reseals_it
-      file: crates/ah-cli/tests/connector_egress_broker.rs
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
       description: An OAuth bundle sealed in a real temporary vault with an expired access token: the first request makes one refresh call to the loopback mock issuer, the API mock receives the new access token, the rotated refresh token is re-sealed in the vault, and neither token appears in anything returned to the client
-      status: pending
+      status: pending (needs the vault binding load, blocked on decision H; see Implementation Details)
     - test_name: the_broker_verifies_the_upstream_certificate
-      file: crates/ah-cli/tests/connector_egress_broker.rs
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
       description: An allowlisted host presenting a certificate the system roots do not trust (and one signed by the per-session CA) is refused before any request is sent; the secret is never written to that connection
-      status: pending
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Adding the per-session CA to the upstream roots lets the host whose certificate it signed answer 200
     - test_name: a_connect_to_a_host_no_connector_allows_is_refused
-      file: crates/ah-cli/tests/connector_egress_broker.rs
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
       description: CONNECT to a host outside every binding's allowlist is refused rather than tunnelled, and the target records no connection
-      status: pending
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Tunnelling an unrouted CONNECT (ConnectPolicy::TunnelUnrouted, as the local capture listener does) instead of refusing it loses the 403
+    - test_name: a_tunnel_carries_requests_to_its_connect_host_only
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
+      description: Raw requests inside a tunnel opened by CONNECT to the API host, each aimed at a sibling host the same binding allows: SNI and Host both naming the sibling (with and without the placeholder), two Host headers, an absolute-form target naming the sibling, and a Host on another port are refused with the destination lock's id, and neither host records a request; on a kept-alive tunnel a chunked first request is admitted and reaches the API host re-framed with Content-Length and no Transfer-Encoding, and a second request re-targeting the tunnel is refused
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Judging tunnel requests against every allowed host instead of the CONNECT host lets the SNI=Host=sibling request through to the sibling with the secret
 
 *** Modules to Study & Entry Points
     - `crates/ah-credential-broker/src/relay.rs`: `ConnectorRelay::{register_static, register_oauth, substitute}`, `EgressRequest`, `SubstitutedRequest`, `OAuthTokenService`.
@@ -1147,6 +1156,13 @@
     - `crates/llm-api-proxy/src/mitm.rs`: the per-session CA (`generate_ca`, `write_ca_cert_to_dir`), CONNECT handling and `ConnectPolicy::DenyUnrouted` — reuse, do not copy.
     - `crates/llm-api-proxy/src/credential_broker.rs`: the TPWI out-of-uid LLM broker; it validates only the four LLM hosts (`validate_destination`) and loads one secret from `--secret-file`, not from the vault.
 
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Architecture (the broker box); Credential Vault Acquisition and Egress Brokering (status); Delivered by M2, and what is not (intro, item 2); Implementation; Key Integration Tests
+      summary: The broker box is the per-session egress broker of decision F (launcher, outside the sandbox, same uid, llm-api-proxy connector_broker; HTTPS_PROXY and session CA; bindings from the vault marked as waiting on decision H and M7d; withholds off-host redirects). The status line marks the broker built as a component its caller hands bindings to, and keeps the vault binding load (H) and the launch (M7d, H) open. Item 2 describes the built broker in order (tunnel gate: CONNECT host:443 to an allowed host only, 403 otherwise and nothing dialled; one SAN leaf from the per-session CA, HTTP/1.1 only; the destination lock applied against the CONNECT host to every request, placeholder or not; substitute before any upstream connection, refusals answered 403 with ids only; forwarding to https://host on 443 verified against the platform root store, never the per-session CA; rule 4 applied to every redirect status, off-host ones replaced by 502 without Location; one relay-owner thread) and states what is not built (vault binding load, refresh and re-seal against the vault and the placeholder's service: decision H; launch wiring: M7d). The Delivered intro no longer says the items have no owning milestone.
+      commits: a26feab44d
+      approval: pending
+
 *** Implementation Details
     Substitution is header-values-only by design (§ Destination lock rule 3),
     so a brokered connector must put the placeholder verbatim in a header
@@ -1154,6 +1170,69 @@
     header). A connector that base64-encodes its key (HTTP Basic) hides the
     placeholder from the broker and gets a 401; M4-M6 connector handlers must
     use the bearer form, which each of their providers accepts.
+
+    The broker (2026-11-19) is `llm_api_proxy::connector_broker`
+    (`ConnectorEgressBroker::bind(config, relay, token_service)`, then
+    `run()`), in `llm-api-proxy` because that is where the code it reuses
+    lives: `mitm::generate_ca`, `mitm::single_ca_server_config` (factored
+    out of `MitmInterceptor::from_config_with_ca`, which now calls it),
+    `mitm::decide_connect_with` (the `CONNECT` decision generalised from a
+    route table to a predicate, under `ConnectPolicy::DenyUnrouted`), the
+    HTTP/1.1 head and body readers, `write_ca_cert_to_dir` and the
+    hop-by-hop header filters. The caller passes the bindings as a
+    `ConnectorRelay` and an `OAuthTokenService + Send`; both move onto one
+    `connector-relay` thread, which serialises every `substitute` (a rotated
+    refresh token is used once) and may block (`VaultTokenService` runs a
+    runtime per refresh). M7d will pass what
+    `broker_bridge::load_connector_relay` returns, once H says which service
+    a placeholder names, then hand the connector `proxy_url()` and the file
+    `write_ca_cert(dir)` writes. A broker with no binding refuses to start.
+    `ConnectorRelay::allowed_hosts` (new) is the tunnel gate's host set. The
+    tunnel's own lock judges every request against the `CONNECT` host with
+    `validate_connector_destination`, so a request without a placeholder (which
+    `substitute` passes through) cannot re-target the tunnel either.
+    Upstream: reqwest with no proxy, no redirects, HTTP/1.1, the platform
+    store loaded through `rustls-native-certs` (`BrokerUpstream::system_roots`);
+    `BrokerUpstream::with_roots_pem` and `route(host, addr)` are the test seams
+    (justified in the test header), and a root set holding the per-session CA
+    is refused at bind. The upstream body is buffered (16 MiB cap) so a
+    redirect is judged before anything reaches the client. One defect fixed
+    in `relay.rs` on the way: an HTTP/1.1 field name cannot contain `:`, so
+    the header-name check, which looked for `ah_broker_ref:`, never fired on a
+    parsed request; it now matches the prefix without its colon (fixture
+    added to `a_placeholder_is_substituted_in_header_values_and_nowhere_else`).
+
+    The tests live in `crates/llm-api-proxy/tests/connector_egress_broker.rs`
+    (the Verification entries' `file:` moved there from `ah-cli`): the broker
+    is an `llm-api-proxy` component and nothing of `ah-cli` is exercised.
+    `the_broker_refreshes_an_expired_oauth_token_and_reseals_it` stays pending:
+    its premise is a binding loaded from a real vault, and the only loader,
+    `load_connector_relay`, takes the placeholder's service to be the vault
+    service the credential is sealed under, which is the question decision H
+    leaves open. The relay's refresh and re-seal through `VaultTokenService`
+    are already covered against a real vault and a loopback issuer by M2's
+    `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`; what
+    this test adds is the running broker, and it is written once H fixes the
+    binding.
+
+    Review (2026-11-19) added `a_tunnel_carries_requests_to_its_connect_host_only`
+    (the tunnel lock against a hand-written client: SNI/Host both on a
+    sibling, duplicate Host, absolute-form target, non-443 Host, re-targeting
+    on a kept-alive tunnel, and re-framing of a chunked request) and a
+    same-host-other-port case to the redirect test. Two properties are left
+    for M7d, which decides how the sandbox reaches the broker: (1) the
+    listener admits any process that can reach its loopback port, and the
+    placeholder `ah_broker_ref:<svc>:<cred>` is not a secret, so on a host
+    shared with other uids or other sessions a local process could have the
+    broker attach the session's credential to a request to an allowed host
+    (it can never read the secret, and the destination lock still holds).
+    M7d should bind the listener so only the session reaches it (a socket
+    inside the sandbox's network namespace, or a per-session
+    `Proxy-Authorization` secret checked before `200`); the spec does not yet
+    say which. (2) Pipelined HTTP/1.1 requests are not supported: the shared
+    `mitm` readers drop bytes read past one request, so a pipelining client
+    stalls (nothing unvalidated is ever forwarded; every request parsed is
+    judged by the tunnel lock).
 
 ** M7d: Brokered Launch Materialization (lifts operator decision C)
    :PROPERTIES:
@@ -1172,7 +1251,7 @@
 *** Deliverables
     - [ ] (Blocked on decision H, still open; decision G: every saas-connector credential is brokered.) On both launch paths (`crates/ah-cli/src/agent/extras_launch.rs` `materialize_and_apply_for_session` / `inject_credentials`, and the server's `crates/ah-rest-server/src/extras_consume.rs` handing off to `ah agent start`), materialize each brokered connector credential as `ah_broker_ref:<svc>:<cred>` in its declared `inject_as` target (env, file or session keychain) instead of the sealed secret; neither the access token nor the refresh token enters the agent's environment, the connector server's environment, an injected file or the keychain (§ Vault Sealing & OAuth2 Flows item 3).
     - [ ] (Decision F: the launcher broker; binding a credential waits on decision H, as M7c's binding load does.) Start the M7c broker for the session before the sandbox is built, bind exactly the session's brokered credentials, and give the connector's MCP server (the gateway's child) `HTTPS_PROXY` and the per-session CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`); a launch whose broker cannot start, or whose credential cannot be bound (no vault entry, empty intersection of sealed and manifest hosts), is refused before anything is materialized. Stop the broker when the session ends.
-    - [ ] (Decision G: every connector credential is always brokered.) Delete `broker_only` from the manifest schema, its parser and the built-in manifests that declare it (`xero-accounting`, `quickbooks-accounting`, `mercury-brex-treasury`, `cms-social-publisher`, `docusign-pandadoc-legal`). A `third_party_no_store` session with a credentialed connector stays refused (decision F3) until the out-of-uid broker serves connector hosts (M8).
+    - [x] (Decision G: every connector credential is always brokered.) Delete `broker_only` from the manifest schema, its parser and the built-in manifests that declare it (`xero-accounting`, `quickbooks-accounting`, `mercury-brex-treasury`, `cms-social-publisher`, `docusign-pandadoc-legal`). A `third_party_no_store` session with a credentialed connector stays refused (decision F3) until the out-of-uid broker serves connector hosts (M8).
     - [ ] Lift operator decision C: `gateway_launch::refuse_cleartext_write_gated_credentials` refuses only a write-gated connector credential that would still reach the sandbox in cleartext (under decision G none can, so decision C lifts once the broker ships); update M3's decision C tests accordingly (`a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`) and their Verification entries.
     - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("What the gateway binds today", "Write-gated connectors with credentials are refused until M7"), § `--with` Selection item 4, "Delivered by M2, and what is not" item 1, `specs/CLI/proposals.md` (the decision C sentence) and `specs/Extensions.md` § Credential Integration (connector credentials are always brokered, never materialized in cleartext, and `broker_only` is removed); pending Spec Changes entries.
 
@@ -1201,8 +1280,19 @@
       status: pending
     - test_name: a_third_party_no_store_session_follows_the_decided_broker_rule
       file: crates/ah-cli/src/agent/extras_launch.rs
-      description: Under AH_THIRD_PARTY_GRANT a launch with a credentialed connector is refused until the out-of-uid broker serves connector hosts (decision F3; M8), and never materializes a cleartext secret
-      status: pending
+      description: Under AH_THIRD_PARTY_GRANT a launch with a credentialed connector is refused until the out-of-uid broker serves connector hosts (decision F3; M8), and never materializes a cleartext secret. The connector is read-only (decision C does not apply); the refusal names it and M8, nothing is materialized and the injection step never runs; under the same grant a connector without a credential launches, and without the grant the credentialed one launches and reaches injection
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Removing the refusal from the launch (the call in materialize_and_apply_for_session) lets the credentialed connector materialize and reach credential injection
+    - test_name: a_third_party_task_with_a_credentialed_connector_is_refused_at_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: The REST path under a third-party grant. The server's pre-provisioning resolution (refuse_unlaunchable_connector_set) refuses a read-only credentialed connector as task set and as role set, naming it and M8, and allows it with the grant absent; consumption (a relaunch, every role set) refuses it with nothing materialized; a connector without a credential is allowed and materialized under the grant
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Removing the refusal from extras_consume's refuse_connector_set_on_server_launch lets the pre-provisioning check allow the credentialed connector
+    - test_name: a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session
+      file: crates/ah-cli/tests/connector_shield_remote_executor.rs
+      description: The ah binary with --sandbox-type vm and devcontainer under AH_THIRD_PARTY_GRANT refuses a read-only credentialed connector before argument validation, naming it and M8; the same connector without the grant and a connector without a credential under it pass the check
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Removing the refusal from start.rs (refuse_third_party_connector_credentials_remotely) lets the launch reach argument validation
 
 *** Modules to Study & Entry Points
     - `crates/ah-cli/src/agent/extras_launch.rs`: `materialize_and_apply_for_session` (the decision B/C refusals and gateway wrapping), `inject_credentials`, `resolve_credential_placeholders`, `open_service_secret_by_name` (finds a credential's service by scanning names: the manifest carries no service).
@@ -1210,7 +1300,55 @@
     - `crates/ah-extensions/src/gateway_launch.rs`: `refuse_cleartext_write_gated_credentials`, `wrap_connector_servers`.
     - `crates/ah-config-types/src/session_trust.rs`: `third_party_grant_presence_from_env` (extras_launch takes no trust-class parameter today).
 
+*** Spec Changes
+    - spec: specs/Extensions.md
+      sections: Credential Integration
+      summary: Decision G. A saas-connector Extension's credentials are always brokered: the declared inject_as target receives ah_broker_ref:<svc>:<cred>, never the sealed secret, and the session's egress broker substitutes it only towards the connector's allowed hosts. There is no broker_only field ([connector_policy] refuses it as an unknown key). The brokered launch path is not built yet (M7d, waiting on decision H); until then a connector credential is materialized as for any Extension and a credentialed write-gated connector is refused at launch. A third_party_no_store session enabling any credentialed connector is refused on every launch path (decision F3) until the out-of-uid broker serves connector hosts.
+      commits: cf84b5216c
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Vault Sealing & OAuth2 Flows (item 3); Delivered by M2, and what is not (item 1); `--with` Selection (item 4); Key Integration Tests
+      summary: Item 3 no longer brokers only third_party_no_store sessions or connectors setting broker_only: every saas-connector credential is brokered (decision G) and the field does not exist; a third_party_no_store session enabling a connector that declares any credential (read-only or write-gated) is refused until the out-of-uid broker serves connector hosts (decision F3, M8), and that refusal is marked implemented on the local launch, the remote-executor launch (before the executor boots) and the REST server's task launch (before provisioning and at consumption), all through one function, before anything is materialized, naming the connectors and M8. Item 1 drops "honouring broker_only", names M7d and decision H as the owner and the blocker, and says why the F3 and decision C refusals exist. --with item 4 states the refusal. Key Integration Tests lists the three F3 tests.
+      commits: cf84b5216c
+      approval: pending
+
+    - spec: specs/Configuration.md
+      sections: Outbound Secret Shielding (after "Connector shield patterns are not a key here")
+      summary: A third_party_no_store session whose connectors declare credentials is refused on every launch path, whatever the [secret-shielding] settings, until the out-of-uid broker serves connector hosts (decision F3).
+      commits: cf84b5216c
+      approval: pending
+
 *** Implementation Details
+    Deliverable 3 (decision G), 2026-11-19: `broker_only` was never added to
+    the schema, the parser or a built-in manifest; the eleven built-in
+    connector manifests only named it in comments as "not declared yet", and
+    those comments now say there is no such field. `ConnectorPolicy` is
+    `deny_unknown_fields`, and `connector_policy_rejects_unknown_fields_at_every_level`
+    (`crates/ah-extensions/src/schema.rs`) now asserts a manifest declaring
+    `broker_only` is refused naming the field.
+
+    Its last sentence (decision F3) did not hold until the same day: no launch
+    path refused a `third_party_no_store` session with a credentialed
+    connector, so a read-only one launched there with its cleartext secret
+    (decision C's refusal covers only write-gated connectors). It is now one
+    function, `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
+    (unit test `a_credentialed_connector_is_refused_in_a_third_party_session`),
+    which refuses every connector (an Extension with `[connector_policy]`)
+    declaring a `[[credentials]]` entry when the grant marker is present,
+    naming all of them and M8. It runs, with the launching process's
+    `third_party_grant_presence_from_env()`, first among the refusals of
+    `extras_launch::materialize_and_apply_for_session`; in `start.rs` beside
+    the M7f remote-executor refusal (before argument validation) and again
+    before the remote bundle is built; and on the REST server in
+    `extras_consume::refuse_connector_set_on_server_launch`, which both the
+    executor's pre-provisioning check (renamed
+    `refuse_unlaunchable_connector_set`, since it now refuses more than shield
+    patterns; it takes the grant as a parameter) and consumption
+    (`translate_and_materialize`) call. They were
+    `refuse_unshielded_connector_shield_patterns` and
+    `refuse_shield_patterns_on_server_launch`; M7f's notes now give both
+    names.
+
     The gateway and the connector's MCP server run inside the agent sandbox
     (the agent's MCP client spawns the gateway, which spawns the server), so
     the broker must run outside it and the placeholder is the only
@@ -1447,8 +1585,9 @@
     the set itself and passes the launcher only `--mcp-config`;
     `dispatch_remote_rest_task` and `record_delegated_vm_session` run at
     provisioning and forward none), so `TaskExecutor::start_task_inner`
-    calls `refuse_unshielded_connector_shield_patterns` right after
-    `task_launch_context`, before provisioning and routing; it resolves the
+    calls `refuse_unlaunchable_connector_set` (named
+    `refuse_unshielded_connector_shield_patterns` until decision F3 widened
+    it, 2026-11-19) right after `task_launch_context`, before provisioning and routing; it resolves the
     task set and every role set as `consume_task_extras_with_builtins` does
     and fails the session with the refusal as an event. A set that does not
     resolve is left to consumption, which reports it as before; an Extension
@@ -1456,7 +1595,8 @@
     (a remote REST or delegated-VM route never consumes, so loading the set
     in one call would let one unloadable name hide a connector);
     `translate_and_materialize` refuses the same set again
-    (`refuse_shield_patterns_on_server_launch`), covering a relaunch.
+    (`refuse_connector_set_on_server_launch`, formerly
+    `refuse_shield_patterns_on_server_launch`), covering a relaunch.
     `extras_config_scope` and `extras_store_with_builtins` were factored out
     of `consume_task_extras` for the two callers. Remote executors: the
     bundle (`remote_extras_bundle_env`) is unpacked by
@@ -1527,7 +1667,7 @@
     - `crates/ah-cli/src/agent_launchers.rs`: `SHIELD_DEPARTMENT_PATTERNS_ENV`, `secret_shielding_launch_args`.
     - `crates/ah-cli/src/extras/gateway.rs`: `--session-trust-class`, the tokenized-argument refusal.
     - `crates/ah-extensions/src/gateway_launch.rs`: `wrap_connector_servers` emits the strict class under a grant; `refuse_shield_patterns_without_a_shielding_proxy`, the shared unshielded-launch refusal.
-    - `crates/ah-rest-server/src/extras_consume.rs`: `refuse_unshielded_connector_shield_patterns`, `SERVER_LAUNCH_UNSHIELDED_WHY`, the consumption-time refusal.
+    - `crates/ah-rest-server/src/extras_consume.rs`: `refuse_unlaunchable_connector_set`, `SERVER_LAUNCH_UNSHIELDED_WHY`, the consumption-time refusal (`refuse_connector_set_on_server_launch`).
     - `crates/ah-rest-server/src/executor.rs`: the pre-provisioning refusal in `start_task_inner`.
     - `crates/ah-cli/src/agent/start.rs`: `refuse_remote_executor_shield_patterns` (also run by `remote_extras_bundle_env`).
     - `crates/ah-cli/tests/connector_shield_remote_executor.rs` (new).
@@ -2312,7 +2452,9 @@
     - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
     - [x] (Decision R: a read-only credential status API plus the role's per-request envelope.) A read-only `GET` per Extension reporting each declared credential's state (sealed or not, OAuth expiry, intersected hosts, never a secret or token); the cards' vault credential health badges (`Connected` / `Token Expired` / `Needs Setup`) computed from it; and the proposal cards' role spend envelope (the per-request envelope the `Proposal` contract carries). Amend REST-Service/API.md and § WebUI Surface ("remaining role spend envelope" becomes "role spend envelope"); pending Spec Changes entries.
     - [ ] (Blocked on decision H, still open; F was decided 2026-11-15.) The **Configure Credentials** wizard (`webui/app/src/components/portal/CredentialsManager.tsx`).
-    - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server; the next M6 work, now unblocked. The read-only proposal cards of 95d8c0ac96 are only a first step and do not satisfy this item.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
+    - [ ] (Decision Q: the WebUI's own credentials decide on a single-user server. Split 2026-11-18: the GUI-token half is built; the cookie half is blocked on the operator's ruling, below.) **Approve & Execute** / **Reject with Feedback** on the proposal cards: on a single-user server a decision is also accepted with the GUI token (`AhUiToken`) or the `ah_ui_session` cookie, CSRF-protected on the `POST`; an unauthenticated caller without the approver credential is still refused. Keep a test proving neither credential is reachable from a sandbox. Amend § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals; pending Spec Changes entries.
+      - [x] The GUI-token decision path: on a single-user server `POST /api/v1/proposals/{id}/approve|reject` accepts the GUI token (`AhUiToken`) as the local owner and records `credential: gui_token`; an unauthenticated caller without the approver credential is still refused; the Electron GUI adds its token to these two `POST`s only; the cards' **Approve & Execute** / **Reject with Feedback** actions; and `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`, proving a sandboxed agent can mint no UI credential and that the GUI token is in no file (b60d848d9c).
+      - [ ] Cookie-based decisions: blocked on the operator's ruling about the sandbox-readable browser cookie store (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`; Outstanding Tasks). Until then a decision carrying only the `ah_ui_session` cookie is refused (`403`, the reason names the cookie), with or without the CSRF headers, so in a plain browser the actions show that refusal.
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
@@ -2344,6 +2486,21 @@
       sections: WebUI Surface (item 2 wording; the decision-R paragraph replacing its "Not built" entry); Implementation; Key Integration Tests
       summary: Decision R (a) and (x), approved 2026-11-15; this wording is agent-proposed. "The remaining role spend envelope" becomes "the role spend envelope". The badge rules, first that applies: no declared credential, no badge; a vault the server cannot read or a failed request, no badge and the reason; a credential missing, ambiguous or sealed with no intersected host, `Needs Setup`; an expired OAuth access token, `Token Expired` (a stored refresh token does not change it, because until M7c/M7d a launch injects the sealed access token and nothing refreshes it); otherwise `Connected`. A `404` is shown as a server that reports no credential status. The envelope shown is what the `Proposal` carries: for a proposal with an amount, whether each route level's role envelope covers it (`role_covers`); none applies without an amount or on an `unrestricted` route; no dollar figure, because the contract carries none.
       commits: 9ad63aa6d1
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Approval Proposals ("The WebUI decides as the local owner" and "The WebUI's session cookie does not decide, pending the operator's ruling", new paragraphs after "Who may decide"); WebUI Surface (the decision-Q paragraph replacing the "Not built" entry for the actions; "shown as cards")
+      summary: Decision Q (a), approved 2026-11-15; this wording is agent-proposed. On a single-user server a decision from a caller with no signed-in principal on the default tenant is also accepted, as the local owner (unrestricted, as with the approver credential), with a valid GUI token (`AhUiToken`); a bearer header is not ambient, so no CSRF proof is needed. A forged or expired token is no credential, and without the approver credential the decision is `403`; a multi-tenant server answers `404`. The decision records `credential` (`approver_token` or `gui_token`; absent for a signed-in principal). It states why the token is not an agent's (minted only over the control socket for an unsandboxed peer, in no file, kept as a digest in memory) and names the sandbox test. A second new paragraph, "The WebUI's session cookie does not decide, pending the operator's ruling": Q's cookie half is held back because the browser's cookie store is readable from a Linux sandbox (issue of 2026-11-18), so a decision whose only UI credential is the `ah_ui_session` cookie is `403` with or without the SDS5 CSRF headers, changes nothing, and its reason names the cookie; the remedy awaits the operator. § WebUI Surface: the actions decide with the GUI token the Electron app adds; in a plain browser they show the cookie refusal; a pending card offers both actions, a decided one neither; Approve & Execute is confirmed first (tool and amount) with an optional note; Reject with Feedback needs non-blank feedback, sent as the `note` the server requires; both are disabled while a decision is in flight; the card re-renders from the answered proposal (status, decision with its credential, execution and receipt) and the queue reloads; a refusal (`400`, `403`, `409`, `422`) is shown beside the actions with the server's reason and the card stays pending.
+      commits: b60d848d9c
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Proposals (the `Proposal`'s `decision.credential`; "The GUI token (operator decision Q)" and "Not the WebUI's session cookie, pending the operator's ruling", new bullets)
+      summary: Decision Q (a), approved 2026-11-15; this wording is agent-proposed. `POST /api/v1/proposals/{id}/approve` and `…/reject` also accept, on a single-user server, a valid GUI token (no CSRF proof: a bearer header is not ambient); a forged or expired token is no credential (`403` without the approver credential); a multi-tenant server answers `404`. `decision.credential` names the proof (`approver_token`, `gui_token`). The Electron GUI adds its token to these two `POST`s only. A second bullet: the `ah_ui_session` cookie is not accepted for decisions (`403`, with or without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, the `detail` naming the cookie) because the browser's cookie store is readable from a Linux sandbox; this stands until the operator rules.
+      commits: b60d848d9c
+      approval: pending
+    - spec: specs/Sensitive-Data-Sources.md
+      sections: Daemon authentication as implemented (SDS5), the `AhUiToken` row
+      summary: Cross-reference only: the GUI token also decides connector proposals on a single-user server (operator decision Q), and the `ah_ui_session` cookie does not, because the browser's cookie store is readable from a Linux sandbox (issue of 2026-11-18), pending the operator's ruling. Needs the SDS owner's acknowledgement as well.
+      commits: b60d848d9c
       approval: pending
 
 *** Verification
@@ -2423,7 +2580,7 @@
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
       file: webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
-      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; each connector card shows the badge computed from its credential status (Connected, Token Expired, Needs Setup with the missing credential named; no badge for no credentials, a locked vault and a 404); held proposals render read-only with their parameters, authority badge, amount, role spend envelope, session, route, decision and receipt, filtered by status; no Approve/Reject control, CLI fallback or Configure Credentials wizard is rendered; a 404 is shown as no proposals served and a catalog failure as an alert. Approve/Reject (decision Q) remains unbuilt.
+      description: The Marketplace route's Department Connectors tab (reached by its tab, with arrow-key tab navigation) groups the catalog into Finance & Billing, Marketing & CRM, Legal & Knowledge (with ops) and Other Departments, each card with its access mode, egress hosts and read-only, write-gated and forbidden tools, and the legal-suite preset with its members; each connector card shows the badge computed from its credential status (Connected, Token Expired, Needs Setup with the missing credential named; no badge for no credentials, a locked vault and a 404); held proposals render with their parameters, authority badge, amount, role spend envelope, session, route, decision and receipt, filtered by status; a pending card offers Approve & Execute and Reject with Feedback and a decided one neither (decision Q): approving asks for confirmation naming the tool and amount, sends the optional note and reloads the queue; Reject stays disabled until the feedback is non-blank and sends it as the note; the card re-renders from the answered proposal (rejected, decided by owner with the desktop app, the feedback, no actions); a refused decision (the server's refusal of the WebUI's cookie, as a plain browser gets it) shows the server's reason as an alert and the card stays pending; no CLI fallback or Configure Credentials wizard is rendered; a 404 is shown as no proposals served and a catalog failure as an alert.
       status: passing 2026-11-18
       allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins answering fixtures, as in marketplace.install.test.tsx; the endpoints are tested over a real server in connector_catalog.rs and connector_proposals.rs
     - test_name: department-connectors-vm and connector-proposal-card-vm
@@ -2495,12 +2652,31 @@
       status: passing 2026-11-18
       falsifying_mutation: Checking Token Expired before Needs Setup fails the expired-and-missing case; `role_covers !== false` fails the level without role_covers (confirmed 2026-11-18)
     - test_name: e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox
-      description: Decision Q's condition, kept as a test: inside a real agent sandbox, neither the GUI token (AhUiToken) nor the ah_ui_session cookie store is readable, so a sandboxed process cannot decide a proposal with the WebUI credentials that a single-user server now accepts
-      status: pending
-      falsifying_mutation: Leaving the GUI token's file outside the hidden Agent Harbor state lets the sandboxed process read it and fails the test
-    - test_name: the_webui_credentials_decide_a_proposal_on_a_single_user_server_with_csrf
-      description: On a single-user server a proposal is approved or rejected with the GUI token or the ah_ui_session cookie (the POST refused without the CSRF token), and an unauthenticated caller without the approver credential is still refused
-      status: pending
+      file: crates/ah-cli/tests/daemon_rest.rs
+      description: Decision Q's condition, kept as a test. Against a real in-process daemon (control socket and PID file under target/, which the sandbox does not hide), a peer run inside a real `ah sandbox` reaches the control socket and is refused the GUI token, the WebUI login code (what the session cookie is exchanged for) and the connection-bound GUI token, with no secret on the wire and the reason "sandboxed"; the daemon's process is not visible in its /proc. The same peer unsandboxed is granted a GUI token and sees the process (the control), and a minted GUI token is in no file of the daemon's state or database. Not covered: the browser's own copy of a signed-in WebUI's cookie, which the Linux sandbox does not hide (Outstanding Tasks; issue of 2026-11-18), and that is why the server refuses the cookie for decisions. There is no GUI token file: the token is never written.
+      status: passing 2026-11-18
+      falsifying_mutation: Making `authorize_ui_credential_peer` (crates/ah-server/src/rpc/server.rs) accept every peer grants the sandboxed peer a GUI token and fails the test (confirmed 2026-11-18)
+    - test_name: the_gui_token_decides_a_proposal_and_the_webui_cookie_is_refused, a_single_user_server_with_rest_authentication_admits_the_gui_tokens_decision, a_multi_tenant_server_refuses_a_decision_with_the_webui_credentials
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: Over the real server on loopback HTTP: a live WebUI session cookie with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui` is refused (403, the reason naming `ah_ui_session`) for approve and reject on every held proposal, which all stay pending with nothing run; no credential, a forged GUI token, the cookie alone, with only one of the two headers, on a same-site or cross-site fetch, with a foreign requested-with value, the WebUI headers without a cookie and a forged cookie are each refused too; the GUI token rejects (feedback recorded, `credential` `gui_token` on the decision and in the artifact) and approves (runs once); the approver header still approves (`approver_token`); a decided proposal answers 409. With REST authentication configured, the cookie (which the hub admits beyond the data endpoints) is refused and the GUI token's decision is admitted. A multi-tenant server answers 404 to a valid GUI token
+      status: passing 2026-11-18
+      falsifying_mutation: Making `proposal_decision_gui_token` accept the WebUI's cookie under the SDS5 CSRF rule lets the cookie with both headers decide and fails the cookie refusal and the REST-authentication test (confirmed by the reviewer 2026-11-18, on its own run); removing `ensure_supported` from `decide` answers the multi-tenant decision 403 instead of 404; letting `approver_for` treat a missing proof as the GUI token decides with no credential (fails this test and an_unauthenticated_caller_without_the_approver_credential_cannot_decide); removing the middleware's proposal-decision admission refuses the GUI token with 401 under REST authentication (each confirmed separately 2026-11-18 by the implementer, on the code before the cookie was withdrawn)
+    - test_name: deciding a proposal (operator decision Q), and the decision cases of the route test
+      file: webui/app/src/viewmodel/__tests__/connector-proposal-card-vm.test.ts, webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx
+      description: The view-model offers the actions only on a pending card, names the decision's credential, refuses blank feedback without a request, rejects with the trimmed feedback, approves with an optional trimmed note and rebuilds the card from the answer, maps 403/409/422/network failures to messages with the server's reason (reloading after 409), and words the approval confirmation; the route approves after confirmation and reloads, rejects only with feedback, shows the answered card and shows a refusal as an alert
+      status: passing 2026-11-18
+      allowed_mocks: `~/lib/api` is replaced by vi.fn stand-ins, as in the other route tests; the decisions are tested over a real server in connector_proposals.rs
+      falsifying_mutation: Sending the feedback form as an approval, dropping the blank-feedback guard from Reject, and wiring the live approve to reject each fail a route test (confirmed separately 2026-11-18)
+    - test_name: connector_catalog_client (decides a proposal by escaped id)
+      file: js-libs/rest-client/tests/connector_catalog.test.ts
+      description: `approveConnectorProposal` / `rejectConnectorProposal` POST to the escaped decision paths with the note, and a 403 throws with its status
+      status: passing 2026-11-18
+      allowed_mocks: fetch is a recording fake (client request construction only)
+    - test_name: signs the connector proposal decisions, and no other proposal request
+      file: electron-app/src/main/__tests__/daemon-ui-token.test.ts
+      description: The Electron GUI adds its token to `POST /api/v1/proposals/{id}/approve|reject` from its own window only, and not to a GET, the list, a malformed path or another origin
+      status: passing 2026-11-18
+      falsifying_mutation: Dropping `isProposalDecision` from `isDataEndpointRequest` fails it (confirmed 2026-11-18)
 
 *** Implementation Details
     Connect `docusign-pandadoc-legal` clause analysis to
@@ -2643,6 +2819,71 @@
       `service_credentials::` 12/12, the rest-client test 3/3, the four WebUI files 37/37 and `tsc -b` clean,
       `openapi.json` matches a fresh dump.
 
+    Built (2026-11-18, decision Q, GUI-token half; b60d848d9c):
+    - Spec first: § Approval Proposals gains "The WebUI decides as the
+      local owner" (the GUI token) and "The WebUI's session cookie does
+      not decide, pending the operator's ruling", REST-Service/API.md
+      § Proposals the two matching bullets and `decision.credential`,
+      § WebUI Surface the two actions, and the SDS5 `AhUiToken` row of
+      Sensitive-Data-Sources.md a cross-reference (Spec Changes above, all
+      pending).
+    - Server: `data_auth::proposal_decision_gui_token` recognizes a live
+      GUI token, and nothing on a multi-tenant server.
+      `data_endpoint_auth_middleware` admits such a decision as tenant zero
+      (`is_proposal_decision_route`), as it does APR-AREQ6's approval
+      requests, so REST authentication does not refuse it.
+      `handlers::proposals::decide` checks the token again
+      (`owner_credential`), decides as the local owner, and records
+      `credential` (`approver_token`, `gui_token`) on the decision
+      (`ProposalDecision::credential`, `ProposalDecisionInfo`, the
+      artifact's `## Decision`). A caller whose only UI credential is the
+      `ah_ui_session` cookie (`data_auth::presents_only_webui_session_cookie`)
+      gets a `403` naming the cookie; others get the `403` naming the
+      approver credential and the GUI token. `public-repo/api/openapi.json`
+      regenerated.
+    - Clients: `approveConnectorProposal` / `rejectConnectorProposal` in
+      the TypeScript client; the Electron GUI adds its token to the two
+      decision `POST`s only (`daemon-ui-token.ts`, `isProposalDecision`).
+    - WebUI: `connector-proposal-card-vm.ts` gains `decidable`,
+      `credentialLabel`, `feedbackError`, `approveConfirmation`,
+      `refusalMessage` and `decideProposal` (never rejects; a `409` or
+      `404` asks for a reload); `ConnectorProposalCard.tsx` renders the
+      actions (confirm step with an optional note; feedback form whose
+      Reject stays disabled until non-blank), shows the answered card and
+      a refusal as an alert (in a plain browser, the cookie refusal);
+      `DepartmentConnectors.tsx` wires the live client and reloads the
+      queue. Fixtures `REJECTED_BY_WEBUI` and `APPROVED_BY_WEBUI`; a
+      `DecisionRefused` story.
+    - The sandbox test (`crates/ah-cli/tests/daemon_rest.rs`) runs a peer
+      (this test binary re-executed, `webui_credential_mint_peer`) inside a
+      real `ah sandbox` against a real in-process daemon whose control
+      socket and PID file are under `target/` (a `/tmp` socket would be
+      hidden by the sandbox's private `/tmp` and the refusal would prove
+      nothing); the same peer outside the sandbox is the control. Its body
+      runs on the entrypoint stack: in a debug build the daemon's startup
+      overflows a 2 MiB tokio worker
+      (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`),
+      which also aborts the existing SDS5 test
+      `webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none`
+      in the same binary on a clean tree too (`issues/2026-11-18-the-sds5-webui-credentials-daemon-rest-test-overflows-a-tokio-worker-stack.org`; not changed here).
+    - Found: a browser's cookie store under the launcher's home is
+      readable inside `ah sandbox` (Outstanding Tasks; issue of
+      2026-11-18), so the cookie half of Q's premise does not hold and the
+      cookie half is held back (the deliverable's unticked sub-item).
+    - Verified 2026-11-18 on 20134e95ca plus the tree, by the reviewer:
+      `just test-rust-package-focused` ah-rest-server
+      (`connector_proposals` and the `data_auth` unit tests) 36/36,
+      ah-extensions `proposal::` 20/20, ah-rest-api-contract (proposals,
+      OpenAPI against the regenerated `openapi.json`) 9/9, ah-cli
+      `daemon_rest`
+      (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`
+      and its peer, run in a real sandbox, not skipped) 2/2; the
+      rest-client test 4/4 and its `tsc` clean, the four WebUI test files
+      48/48 and `tsc -b` clean, the Electron unit test 13/13; clippy on
+      ah-rest-server and ah-extensions (with tests) clean. Mutation: the
+      GUI-token check made to accept the cookie under the SDS5 CSRF rule
+      fails the cookie refusal and the REST-authentication test.
+
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
@@ -2665,7 +2906,7 @@
     - js-libs/rest-client/src/types.ts, js-libs/rest-client/src/client.ts - `Connector*` types and the catalog and proposal reads
     - webui/app/src/routes/(app)/marketplace.tsx - The Extras / Department Connectors tabs
     - webui/app/src/components/marketplace/DepartmentConnectors.tsx - The tab: department groups, connector and preset cards, the proposal queue
-    - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The read-only proposal card
+    - webui/app/src/components/marketplace/ConnectorProposalCard.tsx - The proposal card and its Approve & Execute / Reject with Feedback actions
     - webui/app/src/viewmodel/department-connectors-vm.ts, webui/app/src/viewmodel/connector-proposal-card-vm.ts - The view-models
     - webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx - The route test
     - crates/ah-rest-server/src/handlers/connector_credentials.rs - `GET /api/v1/extensions/{name}/credential-status`, `credential_status`
@@ -2674,6 +2915,10 @@
     - crates/ah-rest-server/tests/connector_credentials.rs - The credential status over a real server and vault
     - webui/app/src/viewmodel/connector-credential-health-vm.ts - The vault credential health badges
     - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard (blocked on decision H)
+    - crates/ah-rest-server/src/data_auth.rs - `proposal_decision_gui_token`, `presents_only_webui_session_cookie`, `is_proposal_decision_route` (decision Q)
+    - crates/ah-rest-server/src/handlers/proposals.rs - `owner_credential`, `approver_for`, the decision's `credential`
+    - crates/ah-cli/tests/daemon_rest.rs - `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`, `webui_credential_mint_peer`
+    - electron-app/src/main/daemon-ui-token.ts - The GUI token on the proposal decision `POST`s
 
 *** Outstanding Tasks
     Operator decisions, relayed to the operator by fm-mgr on 2026-11-14
@@ -2681,6 +2926,7 @@
     pending the capability-model proposal.
     - [ ] Decision O, pending the capability-model proposal (proposal written 2026-11-16: `specs/Department-SaaS-Connectors.md` § Capabilities and Grant Bundles for Connector Tool Calls, approval pending; the shared model's Spec Changes entries are M5's, the decision-O part is this milestone's entry). On 2026-11-15 the operator chose none of the options below but a new direction (relayed by fm-mgr; not to be implemented yet): a granular capability model with role-like grants that bundle several capabilities, capabilities replacing the single `approval_category` per tool. A spec proposal (`approval: pending`) is being written; until it is approved everything that depends on O stays blocked. The question as relayed: Decision O (blocks the `approval_category` of the Google Docs suggestion tools and the DocuSign/PandaDoc send tools): a write-gated tool whose approval category depends on its arguments. The catalog (§ Catalog, 3. Legal, Ops & Knowledge) has `google-workspace-docs` propose tracked changes "(`legal.approve` for legal folders)", and gives `docusign-pandadoc-legal` the column "`legal.approve` / `publication.approve`"; but a `write_gated_tools` rule is `{ tool, approval_category, amount_field?, artifact_dir }` with exactly one category per tool (§ Manifest Validation Rules), and the gateway and the server route on that one category. Options: (a) split by tool name: one tool per category (`gdocs.suggestions.create` and `gdocs.legal_suggestions.create`), with the connector refusing a legal-folder target through the non-legal tool, so the category the agent picks cannot be the weaker one for a legal document; (b) extend the schema with argument-conditioned categories (a rule list matching a restricted field path against an option such as `legal_folder_ids`), evaluated identically by the gateway and by the server from its own Extension store; (c) one category per tool, the stricter one: every Google Docs suggestion and every DocuSign/PandaDoc send routes to `legal.approve`, and the catalog's conditional wording is amended. Recommended: (c) for M6, because it needs no schema change and cannot route a legal document to the weaker approver; (a) or (b) can follow if routing every suggestion to legal is too broad. Any option amends § Catalog with a pending Spec Changes entry.
     - [X] Decision Q, approved 2026-11-15 by operator (relayed by fm-mgr): option (a). On single-user servers the WebUI credentials (GUI token, `ah_ui_session` cookie, CSRF-protected) are accepted for proposal decisions; the operator confirms neither credential is reachable from a sandbox, and a test must keep proving it. Read-only cards are not the outcome: the read-only proposal cards of 95d8c0ac96 are a first step, and the decision actions (Approve & Execute, Reject with Feedback) and the test that no sandbox can reach either credential (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`) are the next M6 work, unblocked by Q; the M6 decision deliverable stays open until they are built. The question as relayed: Decision Q (blocks the WebUI **Approve & Execute** / **Reject with Feedback** actions): no WebUI can decide a proposal today. Proposals are served only by a single-user server (§ Approval Proposals "Scope": "a multi-tenant server answers `404`"), and there an unauthenticated caller decides only by sending the local approver credential in the `X-AH-Proposal-Approver` header (§ Approval Proposals "Who may decide"; REST-Service/API.md § Proposals), the `approver.token` file that every sandbox hides and that a browser does not hold; single-user mode has no signed-in principal for the WebUI to be (decision J). Options: (a) on a single-user server also accept the WebUI's own human credentials for a decision, as the SDS5 data endpoints already do (the GUI token `AhUiToken` and the `ah_ui_session` cookie, REST-Service/API.md), with CSRF protection on the `POST`, and keep refusing an unauthenticated caller without the approver credential; (b) cards show the proposal read-only with the `ah proposals approve <id>` / `reject` command to run, and the WebUI decides nothing; (c) wait until multi-tenant servers serve proposals with signed-in principals (a larger change of § Approval Proposals "Scope"). Recommended: (a) if the operator confirms that neither the GUI token nor the session cookie is reachable from a sandbox (the property the approver credential has today); otherwise (b). (a) amends § Approval Proposals "Who may decide" and REST-Service/API.md § Proposals.
+    - [ ] Found while building decision Q (2026-11-18), needs a human decision: the premise "neither credential is reachable from a sandbox" holds for the GUI token and for minting a WebUI session (`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`), but not for the copy of a signed-in WebUI's `ah_ui_session` cookie that the person's browser keeps: inside a real `ah sandbox` on Linux, Firefox's `cookies.sqlite` and Chromium's and Chrome's `Cookies` under the launcher's home are readable while `~/.ssh` is hidden (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`). The same cookie already reads every session's history on the SDS5 data endpoints, so the gap predates Q. Options: (a) add the browser profile directories to the sandbox's `sensitive-data` set, as SDS9 did for the client stores; (b) bind the WebUI session so a copied cookie cannot be replayed; (c) withdraw the cookie from Q (the GUI token and the approver credential still decide). The same cookie also answers approval requests (APR-AREQ6), session capability grants and the person's notification answers (`person_ui_credential`). Interim until the operator rules (2026-11-18): the decisions accept the GUI token and the approver credential only, and a decision carrying only the cookie is refused (`403`) with a reason naming it.
     - [X] Decision R, approved 2026-11-15 by operator (relayed by fm-mgr): options (a) and (x). A read-only credential status `GET` per Extension (sealed, OAuth expiry, hosts, never a secret) plus the role's per-request envelope; the spec is reworded to "role spend envelope". The question as relayed: Decision R (blocks the connector cards' vault health badges and the cards' "remaining role spend envelope"): the WebUI has no data for two things § WebUI Surface asks it to show. (1) No REST endpoint reports service-credential status: REST-Service/API.md has `GET /api/v1/extensions` and `.../extensions/{name}` but nothing returns whether a connector's `[[credentials]]` are sealed, expired or missing, so `Connected` / `Token Expired` / `Needs Setup` cannot be computed by the WebUI; the Implementation Details above already assume a "service-credential status API". (2) The `Proposal` contract (REST-Service/API.md § Proposals) carries `routing.levels[].covering` and `role_covers` but no remaining balance, and Organizational-Context.md states that the envelope "remains the per-request ceiling" and that "no cumulative ledger is added" (cumulative monthly spend tracking is listed as follow-up work), so a remaining envelope does not exist anywhere. Options for (1): (a) a read-only `GET` per Extension that reports each declared credential's state (sealed or not, OAuth expiry, intersected hosts) and never a secret or token; (b) show no badge until such an endpoint exists. Options for (2): (x) show the role's per-request envelope (what the contract already carries) and amend § WebUI Surface to say "the role spend envelope"; (y) implement the cumulative spend ledger first (a new Organizational-Context feature). Recommended: (a) and (x): (a) is a new read endpoint that releases no secret, and (x) matches the envelope model Organizational-Context.md specifies.
     - [X] Decision L (with N), approved 2026-11-15 by operator (relayed by fm-mgr): GW8 intake and the polling adapter, so M6's webhooks and polls wait on GW8 (`:external_prereqs:`). The question as relayed: Decision L (affects M6 if it wires triggers): the catalog gives `docusign-pandadoc-legal` an `X-DocuSign-Signature-1` / PandaDoc HMAC webhook (and `google-workspace-docs` and `notion-knowledge` cursor polls), although this milestone's deliverables list no trigger adapter. Whether M6 wires them waits on decisions L and N (M4's Outstanding Tasks).
     Found while building the handlers (2026-11-15); each needs a human decision or a spec, so none was built:

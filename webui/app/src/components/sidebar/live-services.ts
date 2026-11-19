@@ -10,6 +10,7 @@
  * router's navigation.
  */
 
+import { useInbox } from '../../contexts/InboxContext';
 import { isSignInRequired } from '../../lib/chat-history-access';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
@@ -180,6 +181,9 @@ export function createLiveWorkspaceSidebarServices(
   urlQuery?: SidebarUrlQuery,
 ): WorkspaceSidebarServices {
   const api = sharedHomeApi();
+  // The inbox's order (GET /api/v1/inbox) orders the Active branches. Read in
+  // the route component, where the app's InboxContext is.
+  const inbox = useInbox();
   return {
     tree: api,
     history: { list: historyList, facets: fetchChatHistoryFacets },
@@ -195,6 +199,9 @@ export function createLiveWorkspaceSidebarServices(
     },
     navigate,
     pollMs: HOME_POLL_MS,
+    ...(inbox
+      ? { inboxPriority: (id: string) => inbox.itemFor(id)?.effectivePriority ?? undefined }
+      : {}),
     mocked: api.mocked,
     ...(urlQuery ? { urlQuery } : {}),
   };

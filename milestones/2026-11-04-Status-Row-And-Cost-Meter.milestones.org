@@ -656,7 +656,7 @@
 
 ** M7: Account runway and the operator-initiated switch (AL-AREQ13, SVSB-AREQ7, Operator-initiated switch)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2 M5
    :END:
 
@@ -665,16 +665,23 @@
    The account popup is a status-row popup (Session-Viewer-Status-Bar.md SVSB-AREQ11): its frame, placement, closing, focus, scrolling and resize are the shared popup's, which M15a builds, and M7 supplies its title and rows only. When M15a has landed first, M7 builds the popup on it; when M7 lands first, M15a moves the popup onto it with the context and cost popups.
 
 *** Deliverables
-    - [ ] Fleet-wide 30-minute burn rate per account and window; runway segment (or reset) in the status row.
+    - [ ] Fleet-wide 30-minute burn rate per account and window, served by the hub as =runway= on each account of =GET /api/v1/account-limits= (=ah_account_limits::runways_with=, from every device's merged observations); the runway segment (or reset) in the status row is pending (part 2).
     - [ ] Account popup with windows and alternates (AL-AREQ13), its rows only; the Switch Account button is M7b. It opens from the runway segment, the command palette and the leader follower =a= (=keys:show-account-popup=, ah-agent-record.md LRK-AREQ2), which M7 adds to =LIVE_RECORDER_COMMANDS= and to the leader-mode row after =$ Cost=.
-    - [ ] POST /api/v1/sessions/{id}/account-switch with =target_account= or the new =strategy= (REST-Service/API.md § Switch Session Account; ASTR-AREQ1: =balanced= when neither is given and =auto= is accepted as its alias, both together or a strategy the proxy host does not serve is 400, the response names the strategy of an automatic choice), forwarded by the daemon through the hub to the proxy holding the credential, which performs it, recorded as SessionAccountSwitched (reason operator); the 409 reasons =pinned=, =no_alternate= and =target_not_permitted= as specified.
+    - [X] POST /api/v1/sessions/{id}/account-switch with =target_account= or the new =strategy= (REST-Service/API.md § Switch Session Account; ASTR-AREQ1: =balanced= when neither is given and =auto= is accepted as its alias, both together or a strategy the proxy host does not serve is 400, the response names the strategy of an automatic choice), forwarded by the daemon through the hub to the proxy holding the credential, which performs it, recorded as SessionAccountSwitched (reason operator); the 409 reasons =pinned=, =no_alternate= and =target_not_permitted= as specified.
 
 *** Verification
     - test_name: integration test against a real daemon and remote proxy with two enrolled test accounts (upstream replayed)
       description: A switch with =target_account= moves the session's next request to the other account, one with no target (strategy =balanced=) moves it to the scored selection's account, and one with strategy =auto= does the same and answers =balanced=, and the runway follows it; the response carries =previous_account=, =account= and, for the automatic choice, =strategy=. A body naming both a target and a strategy, and an unknown strategy (the 400 lists =balanced=, =highest-limit= and =round-robin=), move nothing.
-      status: pending
+      status: passed
       vacuity_guard: Asserts the credential the upstream replay server saw on the next request, for each of the two switches, and that the two enrolled accounts differ.
       negative_control: A pinned (--account) session refuses the switch with 409 =pinned= and the next request keeps its credential; a target the policy does not permit is 409 =target_not_permitted=.
+      evidence: =e2e_remote_proxy_account_switch_moves_the_next_request_to_the_chosen_account=, =e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted= and =e2e_remote_proxy_account_switch_by_strategy_orders_by_headroom_and_recency= in =crates/ah-cli/tests/remote_llm_proxy_e2e.rs= (the real hub, remote proxy and a replayed upstream; the runway is read from the hub's account limits). The burn-rate rule is =e2e_al_areq13_the_list_carries_the_fleets_runway= and the runway unit tests; the hub's statuses are =crates/ah-rest-server/tests/account_switch_hub.rs=; the strategies are =crates/llm-api-proxy/tests/remote_account_selection_strategies.rs=.
+
+    - test_name: status row runway segment and account popup, in the session viewer's pseudo-terminal (part 2)
+      description: The row's runway segment and the account popup render the runway the hub serves, and the popup's Switch Account sends the switch; the leader follower =a= opens the popup.
+      status: pending
+      vacuity_guard: Part 2 is not built.
+      negative_control: Part 2 is not built.
 
 ** M8: macOS terminal check
    :PROPERTIES:
@@ -1106,7 +1113,7 @@
 
 ** M12a: WebUI parity, cost, spending rate and N% ctx (WPAR-AREQ1, WPAR-AREQ2)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3 M5
    :END:
 
@@ -1264,18 +1271,18 @@
 
 ** M12e: Per-user preferences storage in multi-tenant mode
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :END:
 
-   Fixes issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= is stored per user in multi-tenant mode since deliverable 1. The operator queued it on home-pc after M12a (executor table).
+   Stores multi-tenant user preferences per user, not per organization. Per-user storage is the requirement of REST-Service/API.md § User Preferences, approved by the operator on 2026-11-14. It runs in parallel with M12a and depends on no part of M12: M12a's =show_real_cost= is stored per user in multi-tenant mode since deliverable 1. The operator queued it on home-pc after M12a (executor table).
 
-   Deploy note: the per-user store reads =<root>/<org>/users/<user>.json=. Every organization-level file of the earlier layout (=<root>/<org>/preferences.json=) therefore stops showing for every user of a multi-tenant deployment (users start from empty preferences, so for example a saved =theme= reverts to the default) until the operator answers the issue's migration question and deliverable 2 lands. No file is lost: the store leaves them untouched.
+   Deploy note: the per-user store reads =<root>/<org>/users/<user>.json=. After the hub deploy a user with no document of their own starts from empty preferences (for example a saved =theme= is the default), and the organization-level files of the earlier layout (=<root>/<org>/preferences.json=) are not read; the store leaves them untouched.
 
 *** Deliverables
     - [X] In multi-tenant mode =/api/v1/user/preferences= reads and writes a document keyed by the organization and the authenticated user (the JWT =sub= or the user id of a hosted browser session; a caller with no user identity is the deployment owner), so one user's =PUT= is never seen by another user of the organization, and organizations stay isolated as before. The document is =<root>/<org>/users/<component>.json=; the user id is encoded into one path component (=x-= plus the lowercase hex of its UTF-8 bytes, or =h-= plus the SHA-256 of an id longer than 100 bytes; an empty id is refused with 400), which cannot leave the preferences root and cannot collide with another user's, also on a case-insensitive filesystem. Single-user mode is unchanged. The ApiKey scheme is refused in multi-tenant mode and an SDK token is refused on this route, so no credential accepted there lacks a user identity; the deployment owner's document is covered by a unit test of the path.
-    - [ ] The migration of existing organization-level files (=<root>/<org>/preferences.json=) as the operator answers the issue's open question (whether a user without a document starts from the organization's file or from an empty one). Today the store neither copies nor deletes them: the files are left untouched and unread.
-    - [ ] The issue file is deleted in the commit that implements deliverable 2, once the operator has answered its open question; it is narrowed to that question meanwhile. REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour already.
+    - [X] No migration of the organization-level files (=<root>/<org>/preferences.json=): the operator decided on 2026-11-17 that a user with no document of their own starts from empty preferences. The store neither copies, reads nor deletes those files (REST-Service/API.md § User Preferences).
+    - [X] The issue file about the organization-level files is deleted. REST-Service/API.md § User Preferences and WebUI-PRD.md § Where the figures come from state the per-user store as current behaviour.
 
 *** Verification
     - test_name: just test-rust-package-focused ah-rest-server user_preferences_per_user

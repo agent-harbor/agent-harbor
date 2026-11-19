@@ -1,0 +1,121 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Agent Harbor OSS fleet hub on GCP (specs/One-Click-Cloud-Launchers.md,
+# "Provider-Specific 1-Click Launchers", section 2). A Deployment Manager /
+# Infrastructure Manager config:
+#
+#   gcloud deployment-manager deployments create agent-harbor-hub --config deployment.yaml
+#
+# Edit the values marked EDIT (zone, SSH key and source range, TLS). Deployment
+# Manager configs have no parameters; the same inputs are Terraform variables in
+# ../terraform/gcp/. Every value that reaches the first-boot document is
+# restricted to characters that cannot inject lines into it (see
+# render_launcher_cloud_config in crates/ah-cloud-bootstrap).
+resources:
+  - name: ah-hub-address
+    type: compute.v1.address
+    properties:
+      region: us-central1 # EDIT: the region of the zone below
+      addressType: EXTERNAL
+
+  # The state of the hub. Deployment Manager has no per-resource retain
+  # setting: deleting the deployment deletes this disk unless the delete is
+  # run with --delete-policy=ABANDON, so delete with that flag (the Terraform
+  # module refuses to destroy the disk at all). The instance attaches it with
+  # autoDelete: false, so deleting only the instance never removes it.
+  - name: ah-hub-data
+    type: compute.v1.disk
+    properties:
+      zone: us-central1-a # EDIT
+      type: zones/us-central1-a/diskTypes/pd-ssd
+      sizeGb: 100
+      labels:
+        agent-harbor: hub-data
+
+  - name: ah-hub-ssh
+    type: compute.v1.firewall
+    properties:
+      network: global/networks/default
+      direction: INGRESS
+      sourceRanges: ['203.0.113.0/24'] # EDIT: your address range
+      targetTags: [agent-harbor-hub]
+      allowed:
+        - { IPProtocol: tcp, ports: ['22'] }
+
+  - name: ah-hub-web
+    type: compute.v1.firewall
+    properties:
+      network: global/networks/default
+      direction: INGRESS
+      sourceRanges: ['0.0.0.0/0']
+      targetTags: [agent-harbor-hub]
+      allowed:
+        - { IPProtocol: tcp, ports: ['80', '443'] } # ACME HTTP-01 / HTTPS
+        - { IPProtocol: udp, ports: ['9443'] } # QUIC fleet gateway
+
+  - name: ah-hub
+    type: compute.v1.instance
+    properties:
+      zone: us-central1-a # EDIT: same zone as ah-hub-data
+      machineType: zones/us-central1-a/machineTypes/e2-standard-2
+      tags:
+        items: [agent-harbor-hub]
+      shieldedInstanceConfig:
+        enableSecureBoot: true
+        enableVtpm: true
+        enableIntegrityMonitoring: true
+      disks:
+        - deviceName: boot
+          type: PERSISTENT
+          boot: true
+          autoDelete: true
+          initializeParams:
+            sourceImage: projects/agent-harbor-images/global/images/family/agent-harbor-oss-hub
+            diskType: zones/us-central1-a/diskTypes/pd-ssd
+            diskSizeGb: 30
+        - deviceName: ah-data
+          type: PERSISTENT
+          boot: false
+          autoDelete: false
+          source: $(ref.ah-hub-data.selfLink)
+      networkInterfaces:
+        - network: global/networks/default
+          accessConfigs:
+            - name: external-nat
+              type: ONE_TO_ONE_NAT
+              natIP: $(ref.ah-hub-address.address)
+      metadata:
+        items:
+          - key: block-project-ssh-keys
+            value: 'TRUE'
+          # The first-boot BootstrapPayload (Cloud-VM-Bootstrap-Wire.md). Kept
+          # in step with render_launcher_cloud_config() in
+          # crates/ah-cloud-bootstrap; the validation test compares the two.
+          - key: user-data
+            value: |
+              #cloud-config
+              write_files:
+                - path: /var/lib/ah/bootstrap.json
+                  permissions: "0600"
+                  owner: root:root
+                  content: '{"schema_version":1,"vm_id":"ah-hub","tenant_id":"self-hosted","project_id":"default","creator":{"ssh_authorized_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY operator@example","ssh_from_cidrs":["203.0.113.0/24"],"ssh_user":"admin","purpose":"operator break-glass administration of a self-hosted hub"},"enrollment":{"server_url":"https://127.0.0.1","fleet_url":"https://127.0.0.1:9443","server_spiffe_id":"spiffe://agent-harbor.local/ah/serve","server_tls_pin_sha256":"","method":"iid_gcp"}}'   # EDIT: ssh key, CIDR
+                - path: /etc/ah/hub-tls.env
+                  permissions: "0600"
+                  owner: root:root
+                  content: |
+                    AH_TLS_SANS=$(ref.ah-hub-address.address)
+                - path: /etc/ah/hub-launcher.env
+                  permissions: "0644"
+                  owner: root:root
+                  content: |
+                    AH_TLS_MODE=auto
+                    AH_PUBLIC_DOMAIN=
+                    AH_ACME_EMAIL=
+                    AH_TLS_CUSTOM_CERT_FILE=
+                    AH_TLS_CUSTOM_KEY_FILE=
+              fs_setup:
+                - label: ah-data
+                  filesystem: ext4
+                  device: /dev/disk/by-id/google-ah-data
+                  partition: none

@@ -13,13 +13,22 @@
  * window does not save, nor does moving to the card's own buttons: Approve and
  * Reject are one click each, and while editing they drop the unsaved edit.
  * Selecting a range of the title or text offers a comment sent to the Manager
- * in the conversation the AREQ came from (only with `onComment`).
+ * in the conversation the AREQ came from (only with `onComment`). The footer's
+ * Comment button (the operator's, in place of the "conversation" link) does
+ * the same for whatever text is selected, `Regarding "<quote>": <comment>`,
+ * and with nothing selected comments on the whole AREQ.
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import type { Areq, ChangesApi } from './changes-api';
-import { ageInStage, reflowParagraphs, reflowText, stageLabel } from './changes-vm';
+import {
+  ageInStage,
+  areqCommentText,
+  reflowParagraphs,
+  reflowText,
+  stageLabel,
+} from './changes-vm';
 import { SelectionComment, type SelectedRange } from './SelectionComment';
 
 export type AreqField = 'title' | 'text';
@@ -32,7 +41,13 @@ export interface AreqCardProps {
   onChanged?: () => Promise<void>;
   /** Sends a range comment to the Manager; without it no comment is offered. */
   onComment?: (areq: Areq, selection: SelectedRange<AreqField>, comment: string) => Promise<void>;
-  onOpenConversation?: ((conversationId: string) => void) | undefined;
+  /**
+   * Sends the Comment button's text to the Manager, in the conversation the
+   * AREQ came from; without it the card has no Comment button.
+   */
+  onSendComment?: (areq: Areq, text: string) => Promise<void>;
+  /** The Comment button's initial state (Storybook, tests). */
+  initialCommentDraft?: { quote: string | null; comment?: string };
   onOpenSession?: ((sessionId: string) => void) | undefined;
   /** Story and test states. */
   initialExpanded?: boolean;
@@ -67,6 +82,36 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
   );
   const [busy, setBusy] = createSignal(false);
   const [failure, setFailure] = createSignal<string | undefined>();
+  // The Comment button's composer: the quote it took (null: the whole AREQ).
+  const [draft, setDraft] = createSignal<{ quote: string | null } | undefined>(
+    props.initialCommentDraft ? { quote: props.initialCommentDraft.quote } : undefined,
+  );
+  const [draftText, setDraftText] = createSignal(props.initialCommentDraft?.comment ?? '');
+  const [draftState, setDraftState] = createSignal<'idle' | 'sending' | 'sent'>('idle');
+  const [draftError, setDraftError] = createSignal<string | undefined>();
+  const openComment = () => {
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    const quote = selection && !selection.isCollapsed ? selection.toString().trim() : '';
+    setDraft({ quote: quote || null });
+    setDraftText('');
+    setDraftState('idle');
+    setDraftError(undefined);
+  };
+  const sendComment = async () => {
+    const send = props.onSendComment;
+    const d = draft();
+    if (!send || !d || draftText().trim() === '') return;
+    setDraftState('sending');
+    setDraftError(undefined);
+    try {
+      await send(a(), areqCommentText({ areq: a(), quote: d.quote, comment: draftText() }));
+      setDraftState('sent');
+      setTimeout(() => setDraft(undefined), 1200);
+    } catch (e) {
+      setDraftState('idle');
+      setDraftError(e instanceof Error ? e.message : String(e));
+    }
+  };
   const paragraphs = () => reflowParagraphs(a().text);
   const excerpt = () => paragraphs().join(' ');
   /** Whether three lines may clamp it (a heuristic: the card's width is not known here). */
@@ -381,17 +426,18 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             Reject
           </button>
         </Show>
-        <Show when={a().conversationId}>
-          {conversation => (
-            <button
-              type="button"
-              class="text-[11px] text-brand hover:underline"
-              data-testid={`areq-conversation-${key()}`}
-              onClick={() => props.onOpenConversation?.(conversation())}
-            >
-              conversation
-            </button>
-          )}
+        <Show when={props.onSendComment}>
+          <button
+            type="button"
+            class="text-[11px] text-brand hover:underline"
+            data-testid={`areq-comment-${key()}`}
+            title={`Comment to the Manager ${a().conversationId ? 'in the conversation it came from' : 'in a new conversation'}: on the selected text, or on the whole AREQ`}
+            // Keep the selection: a mouse-down on a button would clear it first.
+            onMouseDown={e => e.preventDefault()}
+            onClick={openComment}
+          >
+            Comment
+          </button>
         </Show>
         <Show when={expanded() || long()}>
           <button
@@ -405,6 +451,68 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
           </button>
         </Show>
       </footer>
+
+      <Show when={draft()}>
+        {d => (
+          <div
+            class="mt-1 rounded border border-cyan-500/40 bg-surface-card p-1.5 text-xs"
+            data-testid={`areq-comment-composer-${key()}`}
+          >
+            <p class="mb-1 line-clamp-2 text-[11px] text-muted">
+              {d().quote ? `Regarding "${d().quote}"` : `Regarding the whole AREQ`}
+            </p>
+            <Show
+              when={draftState() !== 'sent'}
+              fallback={
+                <p class="py-1 text-green-400" data-testid={`areq-comment-sent-${key()}`}>
+                  Sent to the Manager.
+                </p>
+              }
+            >
+              <textarea
+                ref={el => setTimeout(() => el.focus(), 0)}
+                class="w-full resize-y rounded border border-bdr bg-surface-page p-1.5 text-xs text-heading focus:border-cyan-500/60 focus:outline-none"
+                rows={2}
+                placeholder="Your comment for the Manager…"
+                aria-label="Comment for the Manager"
+                value={draftText()}
+                data-testid={`areq-comment-input-${key()}`}
+                onInput={e => setDraftText(e.currentTarget.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setDraft(undefined);
+                  } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    void sendComment();
+                  }
+                }}
+              />
+              <Show when={draftError()}>
+                {message => <p class="mt-1 text-red-400">{message()}</p>}
+              </Show>
+              <div class="mt-1 flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  class="rounded border border-bdr px-2 py-0.5 text-secondary hover:text-heading"
+                  onClick={() => setDraft(undefined)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class={BTN_PRIMARY}
+                  disabled={draftState() === 'sending' || draftText().trim() === ''}
+                  data-testid={`areq-comment-send-${key()}`}
+                  onClick={() => void sendComment()}
+                >
+                  {draftState() === 'sending' ? 'Sending…' : 'Send'}
+                </button>
+              </div>
+            </Show>
+          </div>
+        )}
+      </Show>
     </article>
   );
 }

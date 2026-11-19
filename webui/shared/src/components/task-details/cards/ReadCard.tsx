@@ -47,6 +47,8 @@ export interface ReadFileEntry {
  * Props for the ReadCard component.
  */
 export interface ReadCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** List of files that were read */
   files: ReadFileEntry[];
   /** Timestamp string for display */
@@ -239,6 +241,7 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
       type="read"
       title={title()}
       senderName={props.senderName}

@@ -29,7 +29,7 @@ use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
-use ah_local_db::history::ChatSessionStore;
+use ah_local_db::history::{ChatSessionStore, HistoryBackend, open_history_backend};
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
     DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope, SINGLE_USER_OWNER, SessionKind,
@@ -260,9 +260,21 @@ pub(crate) async fn open_session_store_for_tenant(
     tenant: Option<&Extension<TenantContext>>,
     principal: Option<&DataPrincipal>,
 ) -> ServerResult<Box<dyn ChatSessionStore>> {
-    Ok(Box::new(
-        open_store_for_tenant(state, tenant, principal).await?,
-    ))
+    Ok(open_backend_for_tenant(state, tenant, principal).await?.into_sessions())
+}
+
+/// The store that serves the request's history (SDS3 cutover step 3,
+/// `ah_local_db::history::open_history_backend`): `history.sqlite` beside a
+/// SQLite `daemon.sqlite`, migrated on its first open, with the store of
+/// [`open_store_for_tenant`] as its sync state; that store itself over
+/// PostgreSQL.
+pub(crate) async fn open_backend_for_tenant(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+) -> ServerResult<HistoryBackend> {
+    let store = open_store_for_tenant(state, tenant, principal).await?;
+    open_history_backend(store).await.map_err(map_chat_history_err)
 }
 
 /// Bring the coding sessions of the history up to date: index the recorded
@@ -391,7 +403,7 @@ pub async fn get_status(
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
 ) -> ServerResult<Json<ChatHistoryStatusResponse>> {
-    let store = open_store_for_tenant(
+    let store = open_session_store_for_tenant(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
@@ -399,15 +411,10 @@ pub async fn get_status(
     .await?;
     let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
 
-    let all_sessions = ChatSessionStore::list_sessions(
-        &store,
-        SessionKindFilter::All,
-        ChatOriginFilter::All,
-        None,
-        1000,
-    )
-    .await
-    .map_err(map_chat_history_err)?;
+    let all_sessions = store
+        .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 1000)
+        .await
+        .map_err(map_chat_history_err)?;
 
     let mut chat_sessions = 0usize;
     let mut coding_sessions = 0usize;
@@ -420,7 +427,11 @@ pub async fn get_status(
 
     let mut cursors = Vec::new();
     for provider in ["chatgpt", "claude", "gemini", "grok"] {
-        if let Ok(Some(cursor)) = store.get_backfill_cursor(provider, "default").await {
+        let cursor = match store.sync_state() {
+            Ok(sync) => sync.get_backfill_cursor(provider, "default").await,
+            Err(error) => Err(error),
+        };
+        if let Ok(Some(cursor)) = cursor {
             cursors.push(cursor);
         }
     }
@@ -555,7 +566,7 @@ pub async fn list_or_search_sessions(
             },
         )
         .await?;
-    let store = open_store_for_tenant(
+    let store = open_session_store_for_tenant(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
@@ -564,7 +575,7 @@ pub async fn list_or_search_sessions(
     if request.may_include_coding() {
         let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     }
-    let mut response = sessions_response(&store, &request, &store).await?;
+    let mut response = sessions_response(store.as_ref(), &request).await?;
     // A deleted session is in no channel; its entry is removed by the
     // deletion, and one a failed removal left behind is not served.
     let listed = response.items.len();

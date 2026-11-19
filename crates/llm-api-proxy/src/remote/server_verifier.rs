@@ -539,6 +539,70 @@ impl crate::context_breakdown::hub::ContextAskSource for ServerClient {
     }
 }
 
+/// The operator's account switches (`specs/Remote-LLM-Proxy-Account-
+/// Selection.md` § Operator-initiated switch): the proxy long-polls `GET
+/// /api/v1/llm-proxy/switch-requests` with its service token and answers each
+/// switch on `POST /api/v1/llm-proxy/switch-requests/{id}`; the server takes
+/// both only with the `llm-usage:write` scope, and answers `404`/`405` when
+/// it predates the route.
+impl super::switch_asks::SwitchAskSource for ServerClient {
+    fn poll(
+        &self,
+        wait_secs: u64,
+    ) -> BoxFuture<'_, anyhow::Result<super::switch_asks::PollOutcome>> {
+        use super::switch_asks::PollOutcome;
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let mut url = self.url(ah_rest_api_contract::LLM_PROXY_SWITCH_REQUESTS_PATH);
+            url.query_pairs_mut().append_pair("wait", &wait_secs.to_string());
+            let response = self
+                .http
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                // The server holds the request for `wait_secs`: the client's own
+                // timeout must outlast it.
+                .timeout(Duration::from_secs(wait_secs.saturating_add(15)))
+                .send()
+                .await
+                .context("poll the Agent Harbor server for account switches")?;
+            let status = response.status();
+            match status.as_u16() {
+                200 => {
+                    let asks = response
+                        .json::<ah_rest_api_contract::LlmProxySwitchRequests>()
+                        .await
+                        .context("the account switches are malformed")?;
+                    Ok(PollOutcome::Requests(asks.requests))
+                }
+                401 | 403 => Ok(PollOutcome::Refused(status.as_u16())),
+                404 | 405 => Ok(PollOutcome::Unsupported(status.as_u16())),
+                other => {
+                    anyhow::bail!("the server answered HTTP {other} to an account switch poll")
+                }
+            }
+        })
+    }
+
+    fn answer<'a>(
+        &'a self,
+        id: &'a str,
+        answer: &'a ah_rest_api_contract::LlmProxySwitchAnswer,
+    ) -> BoxFuture<'a, anyhow::Result<u16>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(&ah_rest_api_contract::llm_proxy_switch_answer_path(id)))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(answer)
+                .send()
+                .await
+                .context("post an account switch answer to the Agent Harbor server")?;
+            Ok(response.status().as_u16())
+        })
+    }
+}
+
 /// Parse an introspection answer. A JSON object whose `active` is `false`
 /// is the server's answer that the token is not active whatever its other
 /// fields hold: a `reason` this proxy does not know (a newer server) is

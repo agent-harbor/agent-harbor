@@ -1,0 +1,293 @@
+{
+ "sessionId": "fixture-webui-feed-coverage",
+ "captured": true,
+ "exchanges": [
+  {
+   "id": "x18e94f76dbe1b8ff-861864-1",
+   "seq": 1,
+   "eventCursor": 4,
+   "startedAtMs": 1795053299891,
+   "respondedAtMs": 1795053300315,
+   "endedAtMs": 1795053300704,
+   "durationMs": 813,
+   "timingPrecision": "ms",
+   "transport": "http",
+   "method": "POST",
+   "host": "127.0.0.1:38283",
+   "path": "/v1/messages",
+   "status": 200,
+   "state": "complete",
+   "inference": true,
+   "api": "anthropic-messages",
+   "model": "claude-sonnet-4-5",
+   "stream": true,
+   "usage": {
+    "inputTokens": 100,
+    "outputTokens": 150
+   },
+   "route": "127.0.0.1:38283/v1/messages",
+   "threadId": "t-81cadeaf77ca12fb",
+   "messageCount": 1,
+   "toolCalls": [
+    {
+     "id": "cov-read-lib",
+     "name": "Read"
+    }
+   ],
+   "toolResults": 0,
+   "stopReason": "tool_use",
+   "preview": "I'll start with a short plan, then look at the library before adding the helper.",
+   "requestBytes": 85941,
+   "responseBytes": 8231,
+   "redactions": 3,
+   "bodies": "captured",
+   "origin": "session"
+  },
+  {
+   "id": "x18e94f76dbe1b8ff-861864-2",
+   "seq": 2,
+   "eventCursor": 8,
+   "startedAtMs": 1795053300728,
+   "respondedAtMs": 1795053300938,
+   "endedAtMs": 1795053301119,
+   "durationMs": 391,
+   "timingPrecision": "ms",
+   "transport": "http",
+   "method": "POST",
+   "host": "127.0.0.1:38283",
+   "path": "/v1/messages",
+   "status": 200,
+   "state": "complete",
+   "inference": true,
+   "api": "anthropic-messages",
+   "model": "claude-sonnet-4-5",
+   "stream": true,
+   "usage": {
+    "inputTokens": 100,
+    "outputTokens": 150
+   },
+   "route": "127.0.0.1:38283/v1/messages",
+   "threadId": "t-81cadeaf77ca12fb",
+   "messageCount": 3,
+   "toolCalls": [
+    {
+     "id": "cov-grep-pub",
+     "name": "Bash"
+    },
+    {
+     "id": "cov-ls-src",
+     "name": "Bash"
+    }
+   ],
+   "toolResults": 1,
+   "stopReason": "tool_use",
+   "preview": "lib.rs declares config and utils. Let me check which public functions already exist and what the src layout is.",
+   "requestBytes": 86929,
+   "responseBytes": 3885,
+   "redactions": 3,
+   "bodies": "captured",
+   "origin": "session"
+  },
+  {
+   "id": "x18e94f76dbe1b8ff-861864-3",
+   "seq": 3,
+   "eventCursor": 12,
+   "startedAtMs": 1795053301150,
+   "respondedAtMs": 1795053301304,
+   "endedAtMs": 1795053301420,
+   "durationMs": 270,
+   "timingPrecision": "ms",
+   "transport": "http",
+   "method": "POST",
+   "host": "127.0.0.1:38283",
+   "path": "/v1/messages",
+   "status": 200,
+   "state": "complete",
+   "inference": true,
+   "api": "anthropic-messages",
+   "model": "claude-sonnet-4-5",
+   "stream": true,
+   "usage": {
+    "inputTokens": 100,
+    "outputTokens": 150
+   },
+   "route": "127.0.0.1:38283/v1/messages",
+   "threadId": "t-81cadeaf77ca12fb",
+   "messageCount": 5,
+   "toolCalls": [
+    {
+     "id": "cov-write-slug",
+     "name": "Write"
+    },
+    {
+     "id": "cov-edit-lib",
+     "name": "Edit"
+    }
+   ],
+   "toolResults": 3,
+   "stopReason": "tool_use",
+   "preview": "No slug helper yet. I'll add src/slug.rs.",
+   "requestBytes": 87815,
+   "responseBytes": 3354,
+   "redactions": 3,
+   "bodies": "captured",
+   "origin": "session"
+  },
+  {
+   "id": "x18e94f76dbe1b8ff-861864-4",
+   "seq": 4,
+   "eventCursor": 16,
+   "startedAtMs": 1795053301442,
+   "respondedAtMs": 1795053301643,
+   "endedAtMs": 1795053301812,
+   "durationMs": 370,
+   "timingPrecision": "ms",
+   "transport": "http",
+   "method": "POST",
+   "host": "127.0.0.1:38283",
+   "path": "/v1/messages",
+   "status": 200,
+   "state": "complete",
+   "inference": true,
+   "api": "anthropic-messages",
+   "model": "claude-sonnet-4-5",
+   "stream": true,
+   "usage": {
+    "inputTokens": 100,
+    "outputTokens": 150
+   },
+   "route": "127.0.0.1:38283/v1/messages",
+   "threadId": "t-81cadeaf77ca12fb",
+   "messageCount": 7,
+   "toolCalls": [
+    {
+     "id": "cov-bash-pipeline",
+     "name": "Bash"
+    },
+    {
+     "id": "cov-bash-fail",
+     "name": "Bash"
+    }
+   ],
+   "toolResults": 5,
+   "stopReason": "tool_use",
+   "preview": "Registered the module. Let me count the public functions across the sources with a quick pipeline.",
+   "requestBytes": 89569,
+   "responseBytes": 3741,
+   "redactions": 3,
+   "bodies": "captured",
+   "origin": "session"
+  },
+  {
+   "id": "x18e94f76dbe1b8ff-861864-5",
+   "seq": 5,
+   "eventCursor": 20,
+   "startedAtMs": 1795053301842,
+   "respondedAtMs": 1795053302039,
+   "endedAtMs": 1795053302197,
+   "durationMs": 355,
+   "timingPrecision": "ms",
+   "transport": "http",
+   "method": "POST",
+   "host": "127.0.0.1:38283",
+   "path": "/v1/messages",
+   "status": 200,
+   "state": "complete",
+   "inference": true,
+   "api": "anthropic-messages",
+   "model": "claude-sonnet-4-5",
+   "stream": true,
+   "usage": {
+    "inputTokens": 100,
+    "outputTokens": 150
+   },
+   "route": "127.0.0.1:38283/v1/messages",
+   "threadId": "t-81cadeaf77ca12fb",
+   "messageCount": 9,
+   "toolCalls": [
+    {
+     "id": "cov-bash-rm",
+     "name": "Bash"
+    }
+   ],
+   "toolResults": 7,
+   "stopReason": "tool_use",
+   "preview": "There is no CHANGELOG.md. project.toml duplicates Cargo.toml and nothing reads it, so I'll remove it.",
+   "requestBytes": 90939,
+   "responseBytes": 3345,
+   "redactions": 3,
+   "bodies": "captured",
+   "origin": "session"
+  },
+  {
+   "id": "x18e94f76dbe1b8ff-861864-6",
+   "seq": 6,
+   "eventCursor": 24,
+   "startedAtMs": 1795053302216,
+   "respondedAtMs": 1795053302589,
+   "endedAtMs": 1795053302912,
+   "durationMs": 696,
+   "timingPrecision": "ms",
+   "transport": "http",
+   "method": "POST",
+   "host": "127.0.0.1:38283",
+   "path": "/v1/messages",
+   "status": 200,
+   "state": "complete",
+   "inference": true,
+   "api": "anthropic-messages",
+   "model": "claude-sonnet-4-5",
+   "stream": true,
+   "usage": {
+    "inputTokens": 100,
+    "outputTokens": 150
+   },
+   "route": "127.0.0.1:38283/v1/messages",
+   "threadId": "t-81cadeaf77ca12fb",
+   "messageCount": 11,
+   "toolResults": 8,
+   "stopReason": "end_turn",
+   "preview": "Done: - Added src/slug.rs with slugify() and a unit test - Registered it in src/lib.rs and re-exported slugify - Removed the stale project.toml (Cargo.toml is the manifest) Where should the changelog …",
+   "requestBytes": 91461,
+   "responseBytes": 6537,
+   "redactions": 3,
+   "bodies": "captured",
+   "origin": "session"
+  }
+ ],
+ "threads": [
+  {
+   "id": "t-81cadeaf77ca12fb",
+   "label": "main",
+   "kind": "main",
+   "lane": 0,
+   "firstSeq": 1,
+   "lastSeq": 6,
+   "exchangeCount": 6,
+   "forkExact": false
+  }
+ ],
+ "links": {},
+ "availability": {
+  "state": "bodies",
+  "reason": "captured",
+  "detail": "Request and response bodies were captured for 6 exchanges.",
+  "sources": [
+   {
+    "kind": "session-events",
+    "state": "read",
+    "records": 6
+   },
+   {
+    "kind": "proxy-capture",
+    "state": "not-applicable",
+    "records": 0
+   },
+   {
+    "kind": "relay-tunnels",
+    "state": "not-applicable",
+    "records": 0
+   }
+  ]
+ }
+}

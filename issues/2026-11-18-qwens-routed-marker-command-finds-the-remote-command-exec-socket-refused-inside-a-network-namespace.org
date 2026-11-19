@@ -1,0 +1,71 @@
+#+TITLE: qwen's routed marker command finds the remote command-exec socket refused when the matrix runs inside a network namespace
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor 432ed4e1f3c plus the SRS-AREQ1 Linux-gate change (later committed on =agents=), =nixos-ci-bare-001=, qwen-code 0.23.4 from the dev shell, =cargo nextest run -p ah-cli --test remote_agent_matrix= through =scripts/run-test-suite.sh=
+  :area: =crates/ah-cli/tests/remote_agent_matrix.rs= (=remote_agent_matrix_qwen_real_agent_over_ssh=); the remote command-exec route (=AH_REMOTE_COMMAND_EXEC_SOCKET=, =crates/ah-tui/src/record.rs= selection hook, =crates/ah-remote-session-daemon/src/command_exec.rs=)
+  :related: [[file:2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org][2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting]]
+  :END:
+
+* Observed
+
+  The Linux evidence for SRS-AREQ1 (the 2026-11-03 issue, "Linux gate")
+  ran the matrix inside an external sandbox: a user, mount and network
+  namespace with only loopback, the developer's agent directories and
+  =/run/user/<uid>= covered by empty tmpfs mounts, and an empty
+  =/etc/ssh/ssh_config= (the 2026-11-03 issue describes it; the gate
+  opened for qwen by a host-local, uncommitted edit). There
+  =remote_agent_matrix_qwen_real_agent_over_ssh= failed three runs out of
+  three, each the same way. qwen's marker command (a self-exec the
+  command-trace shim rewrites to =ah agent record --passthrough=, routed
+  to the remote session daemon's command-exec service) failed with:
+
+  #+begin_example
+  Error: Failed to connect to remote command-exec socket /tmp/ah-remote-session-u41pIa/command-exec.sock
+
+  Caused by:
+      Connection refused (os error 111)
+  #+end_example
+
+  The tool result was therefore =failed=, and the scripted backend
+  refused to advance (=Tool result for call id m12-edit-and-command
+  indicates failure/error, but scenario agentToolUse 'runCmd' expected
+  status ok=), so qwen exited 1. =runtime_command_exec_refused= in the
+  cell's log was =false=: the refusal is in the agent's tool output, not
+  in the ACP runtime log that =remote_command_exec_socket_refused= reads.
+
+  In the same sandbox the claude, goose, codex and cursor marker and
+  consent cells, whose commands take the same route, passed, and so did
+  =e2e_qwen_question_round_trip=. qwen's connects met the SRS-AREQ1 bar
+  there: once its usage statistics were off, every connect in the shims'
+  logs was a DashScope =redirect=.
+
+  Outside the namespace, on the same host and tree (2026-11-18 20:28 and
+  20:35 local time, gate again opened by an uncommitted local edit), the
+  same cell passed twice out of two (63 s each, agent exit status 0;
+  native log: 8 =redirect=, 7 loopback =no-rules=, nothing refused).
+
+  So the failure depends on the sandbox, and only qwen's route meets it.
+  Not established: which part of the sandbox (the network namespace, the
+  hidden =/run/user/<uid>=, or the nested user namespace), and what qwen's
+  route does differently (qwen runs its shell commands through its own
+  =run_shell_command= tool, and its launch sets =QWEN_CODE_NO_RELAUNCH=).
+
+* Expected
+
+  =specs/SSH-Remote-Sessions.md= §4.5: the agent's launched command is
+  forwarded to the remote daemon's command-exec service while the session
+  is live. Whether the run is inside a network namespace that keeps
+  loopback should not change that, since every socket on the route is
+  local. Until this is understood, qwen's ACP launch stays out of
+  =real_agent_launch_is_hermetic= on Linux: the gate asks for its cells to
+  pass in the external sandbox, and the marker cell does not.
+
+* Evidence
+
+  - Sandbox: matrix log =target/test-logs/ah-cli/remote-agent-matrix-qwen-5ae89354-….log=
+    on =nixos-ci-bare-001= (=~/ah-nsm-linux=), and two more runs
+    (=…-85ac3c52-…=, =…-2c76f865-…=) with the same error.
+  - Outside: =~/ah-nsm-linux/logs/rv4-qwen1.log= and =rv4-qwen2.log=.

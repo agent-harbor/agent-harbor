@@ -24,17 +24,21 @@
 use std::collections::BTreeMap;
 
 use ah_local_db::chat_history::{
-    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError, ChatOrigin,
-    ChatOriginFilter, ChatRole, ChatSearchQuery, ChatSessionAccount, ChatSourceCapture,
-    ChatSurface, ChatTurn, CodingSessionIndexInput, EncryptedChatHistoryStore, HistoryScope,
-    SessionKindFilter, UpsertChatSessionRequest,
+    AccountSighting, BundleExportFilter, BundleHeader, BundleTrust, ChatAeadCipher, ChatCitation,
+    ChatConversationPayload, ChatHistoryError, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatModelFacetCache, ChatOrigin, ChatOriginFilter, ChatOriginKind, ChatRole, ChatSearchQuery,
+    ChatSessionAccount, ChatSourceCapture, ChatSurface, ChatTurn, CodingSessionIndexInput,
+    CompleteListing, EncryptedChatHistoryStore, EnvelopeInput, EnvelopePage, HistoryScope,
+    ParsedBundle, SessionKind, SessionKindFilter, SyncFailureKind, SyncQueueOptions,
+    SyncReadFailure, SyncReadWrite, UpsertChatSessionRequest, export_bundle_from,
+    import_bundle_into,
 };
 use ah_local_db::history::conversation::{LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE};
 use ah_local_db::history::migration::migrate_history;
 use ah_local_db::history::query::HistoryQuery;
 use ah_local_db::history::{
     ChatSessionStore, EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore,
-    Unfiltered, history_database_key,
+    OpenRepairReport, Unfiltered, history_database_key,
 };
 use ah_local_db::{Database, PoolConfig};
 use ah_vault_crypto::SymmetricKey;
@@ -56,11 +60,37 @@ impl Stores {
         [&self.legacy, &self.sds3]
     }
 
+    /// The SDS8 store's records pool (its `daemon.sqlite`).
+    fn legacy_pool(&self) -> &sqlx::AnyPool {
+        self._legacy_db.pool()
+    }
+
     /// Each store's sync-state pool: the SDS8 store's own `daemon.sqlite`,
     /// and the one attached to `history.sqlite`.
     fn state_pools(&self) -> [&sqlx::AnyPool; 2] {
         [self._legacy_db.pool(), self._state_db.pool()]
     }
+}
+
+/// Open (or reopen) the SDS3 store under `dir` with the sync state of
+/// `state_db`, as the daemon will: the SDS8 store over `daemon.sqlite`
+/// carries the sync state, `history.sqlite` the records.
+async fn open_sds3(dir: &std::path::Path, state_db: &Database) -> Fts5HistoryStore {
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        state_db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open the sync state");
+    Fts5HistoryStore::open(
+        &dir.join("state/history.sqlite"),
+        history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open history.sqlite")
+    .with_sync_state(sync)
+    .await
+    .expect("attach the sync state")
 }
 
 async fn open_stores() -> Stores {
@@ -83,18 +113,7 @@ async fn open_stores() -> Stores {
     )
     .await
     .expect("open the sync-state daemon.sqlite");
-    EncryptedChatHistoryStore::ensure_schema(state_db.pool())
-        .await
-        .expect("sync-state schema");
-    let sds3 = Fts5HistoryStore::open(
-        &dir.path().join("state/history.sqlite"),
-        history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
-    )
-    .await
-    .expect("open history.sqlite")
-    .with_sync_state(state_db.pool().clone())
-    .await
-    .expect("attach the sync state");
+    let sds3 = open_sds3(dir.path(), &state_db).await;
     Stores {
         _dir: dir,
         _legacy_db: legacy_db,
@@ -953,11 +972,687 @@ async fn migration_carries_the_chat_session_records() {
     .await
     .expect("open the backup store");
     let state_db = Database::open_sqlite_path(&daemon, &PoolConfig::default()).await.expect("open");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        state_db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open the sync state");
     let migrated = Fts5HistoryStore::open(&history, key)
         .await
         .expect("open history.sqlite")
-        .with_sync_state(state_db.pool().clone())
+        .with_sync_state(sync)
         .await
         .expect("attach the sync state");
     assert_same_reads(&backup, &migrated, &ids).await;
+}
+
+// ===========================================================================
+// SDS3 cutover step 2, second part: the structured reads, the backfill's
+// sync state machine, the open-time steps and their repair, and bundles.
+// ===========================================================================
+
+/// Reopen both stores over the same files, as a restart does: each runs its
+/// open-time steps again.
+async fn reopen(stores: &Stores) -> (EncryptedChatHistoryStore, Fts5HistoryStore) {
+    let legacy = EncryptedChatHistoryStore::open_with_master_key(
+        stores._legacy_db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("reopen the SDS8 store");
+    let sds3 = open_sds3(stores._dir.path(), &stores._state_db).await;
+    (legacy, sds3)
+}
+
+/// The sync state of a `daemon.sqlite`: accounts with their labels, sync rows
+/// with their links and states, aliases.
+type SyncSnapshot = (
+    Vec<(String, String, Option<String>)>,
+    Vec<(String, String, String, Option<String>, String)>,
+    Vec<(String, String)>,
+);
+
+async fn sync_snapshot(pool: &sqlx::AnyPool) -> SyncSnapshot {
+    let accounts = sqlx::query(
+        "SELECT provider, account_key, email FROM chat_accounts ORDER BY provider, account_key",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("accounts")
+    .iter()
+    .map(|r| (r.get("provider"), r.get("account_key"), r.get("email")))
+    .collect();
+    let syncs = sqlx::query(
+        "SELECT provider, account_key, provider_conversation_id, session_id, body_state \
+         FROM chat_sync_conversations ORDER BY provider, account_key, provider_conversation_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("sync rows")
+    .iter()
+    .map(|r| {
+        (
+            r.get("provider"),
+            r.get("account_key"),
+            r.get("provider_conversation_id"),
+            r.get("session_id"),
+            r.get("body_state"),
+        )
+    })
+    .collect();
+    let aliases = sqlx::query(
+        "SELECT old_session_id, session_id FROM chat_session_aliases ORDER BY old_session_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("aliases")
+    .iter()
+    .map(|r| (r.get("old_session_id"), r.get("session_id")))
+    .collect();
+    (accounts, syncs, aliases)
+}
+
+/// The conversation-model reads of the own sources, from both stores.
+async fn assert_same_own_sources(
+    stores: &Stores,
+    legacy: &EncryptedChatHistoryStore,
+    sds3: &Fts5HistoryStore,
+) {
+    let legacy = EncryptedHistoryStore::new(legacy.clone());
+    let sds3: &dyn HistoryStore = sds3;
+    let filter = HistoryFilter::of_sources(&[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE]);
+    assert_eq!(
+        legacy.sources(&filter).await.expect("sources"),
+        sds3.sources(&filter).await.expect("sources")
+    );
+    assert_eq!(
+        legacy.conversations(&filter, 100).await.expect("list"),
+        sds3.conversations(&filter, 100).await.expect("list")
+    );
+    let _ = stores;
+}
+
+fn structured_filters() -> Vec<ChatHistoryFilter> {
+    let after = chrono::DateTime::parse_from_rfc3339("2026-10-06T00:00:00Z")
+        .expect("time")
+        .with_timezone(&chrono::Utc);
+    vec![
+        ChatHistoryFilter::default(),
+        ChatHistoryFilter {
+            kinds: vec![SessionKind::Chat],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            kinds: vec![SessionKind::Coding],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            providers: vec!["ChatGPT".to_string(), "gemini".to_string()],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            not_providers: vec!["local".to_string()],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            accounts: vec!["FIXTURE.ADA@example.invalid".to_string()],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            profiles: vec!["work".to_string(), "laptop".to_string()],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            origins: vec![ChatOriginKind::AgentAsk],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            model_prefixes: vec!["fixture".to_string()],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            has: vec![ChatHistoryHasFeature::Citations],
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            updated_after: Some(after),
+            ..ChatHistoryFilter::default()
+        },
+        ChatHistoryFilter {
+            updated_before: Some(after),
+            kinds: vec![SessionKind::Chat],
+            ..ChatHistoryFilter::default()
+        },
+    ]
+}
+
+/// The WebUI sidebar's reads (`GET /api/v1/chat-history/sessions` with
+/// structured filters, its search, `GET /api/v1/chat-history/facets`) and
+/// what `ah chat-history status` reads of the records answer the same from
+/// both stores.
+#[tokio::test]
+async fn structured_reads_facets_and_status_counts_match() {
+    let stores = open_stores().await;
+    populate(&stores).await;
+    let [left, right] = stores.both();
+    for filter in structured_filters() {
+        for limit in [1usize, 2, 50] {
+            assert_eq!(
+                left.list_sessions_structured(&filter, limit).await.expect("list"),
+                right.list_sessions_structured(&filter, limit).await.expect("list"),
+                "structured list {filter:?} {limit}"
+            );
+        }
+        for text in [
+            "lifetimes",
+            "rust borrowck",
+            "life",
+            "sourdough",
+            "tokio",
+            "the",
+            "   ",
+        ] {
+            let pairs = |hits: Vec<ah_local_db::chat_history::ChatStructuredSearchHit>| {
+                hits.into_iter().map(|h| (h.hit, h.session)).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                pairs(left.search_sessions_structured(text, &filter, 10).await.expect("search")),
+                pairs(right.search_sessions_structured(text, &filter, 10).await.expect("search")),
+                "structured search {text:?} {filter:?}"
+            );
+        }
+    }
+    let (left_cache, right_cache) = (ChatModelFacetCache::new(), ChatModelFacetCache::new());
+    let facets = left.facets(&left_cache).await.expect("facets");
+    assert!(
+        !facets.models.is_empty() && !facets.accounts.is_empty(),
+        "{facets:?}"
+    );
+    assert_eq!(facets, right.facets(&right_cache).await.expect("facets"));
+    // A write changes the model facet in both, through their caches.
+    let mut more = corpus().remove(9);
+    more.session_id = "webui-2".to_string();
+    more.payload.model = Some("another-model".to_string());
+    left.upsert_session(&more).await.expect("write");
+    right.upsert_session(&more).await.expect("write");
+    let again = left.facets(&left_cache).await.expect("facets");
+    assert_ne!(again.models, facets.models);
+    assert_eq!(again, right.facets(&right_cache).await.expect("facets"));
+    assert_eq!(left_cache.computations(), right_cache.computations());
+
+    assert_eq!(
+        left.chat_session_counts().await.expect("counts"),
+        right.chat_session_counts().await.expect("counts")
+    );
+    assert_eq!(
+        left.coding_session_count().await.expect("count"),
+        right.coding_session_count().await.expect("count")
+    );
+    assert_eq!(
+        left.conflicting_account_conversations().await.expect("conflicts"),
+        right.conflicting_account_conversations().await.expect("conflicts")
+    );
+    // After a backfill saves its snapshot, the summaries agree.
+    assert_eq!(
+        left.save_fts_snapshot("latest").await.expect("save"),
+        right.save_fts_snapshot("latest").await.expect("save")
+    );
+    assert_eq!(
+        left.search_index_summary("latest").await.expect("summary"),
+        right.search_index_summary("latest").await.expect("summary")
+    );
+}
+
+fn envelope(id: &str, updated_at: &str) -> EnvelopeInput {
+    EnvelopeInput {
+        id: id.to_string(),
+        title: Some(format!("Listed {id}")),
+        model: Some("gpt-fixture".to_string()),
+        created_at: Some("2026-10-01T00:00:00.000Z".to_string()),
+        updated_at: Some(updated_at.to_string()),
+        archived: false,
+        account_context: "personal".to_string(),
+        context_rank: 0,
+    }
+}
+
+const ADA: &str = "user-FixtureAdaAccount0000001";
+
+/// The read queue of the fixture ChatGPT account.
+async fn fetch_queue(
+    store: &dyn ChatSessionStore,
+    key: &str,
+    options: &SyncQueueOptions,
+) -> Vec<ah_local_db::chat_history::SyncQueueItem> {
+    store
+        .sync_state()
+        .expect("sync state")
+        .sync_fetch_queue("chatgpt", key, "default", options)
+        .await
+        .expect("queue")
+}
+
+/// The backfill's sync state machine through the seam: a listing page with
+/// a sighting that relabels the account, the read queue, reads that are
+/// written, unchanged and kept-captured, and a complete listing. Both stores
+/// answer the same, leave the same sync state, relabel the same sessions,
+/// and the SDS3 store's own-source conversations follow the new label.
+#[tokio::test]
+async fn the_backfill_sync_machine_runs_alike() {
+    let stores = open_stores().await;
+    populate(&stores).await;
+    let key = format!("id:{ADA}");
+    let listed_at = chrono::Utc::now();
+    let items = vec![
+        envelope("c-0001", "2026-11-01T00:00:00.000Z"),
+        envelope("c-0002", "2026-11-02T00:00:00.000Z"),
+    ];
+    for (n, store) in stores.both().into_iter().enumerate() {
+        let page = EnvelopePage {
+            provider: "chatgpt",
+            account_key: &key,
+            profile_name: "default",
+            sighting: Some(AccountSighting {
+                provider_account_id: ADA,
+                email: Some("fixture.ada.renamed@example.invalid"),
+            }),
+            items: &items,
+            listed_at,
+        };
+        let comparison = store.apply_envelope_page(&page).await.expect("page");
+        assert_eq!(comparison.new_count, 1, "store {n}: c-0002 is new");
+    }
+    let [left, right] = stores.both();
+    let session = right.get_session("chat-gpt-1").await.expect("get").expect("stored");
+    assert_eq!(
+        session.account_email(),
+        Some("fixture.ada.renamed@example.invalid")
+    );
+    assert_same_reads(left, right, &["chat-gpt-1".to_string()]).await;
+    assert_same_own_sources(&stores, &stores.legacy, &stores.sds3).await;
+    let [lp, rp] = stores.state_pools();
+    assert_eq!(sync_snapshot(lp).await, sync_snapshot(rp).await);
+
+    let options = SyncQueueOptions {
+        force: false,
+        retry_unreadable: false,
+        unversioned_refresh: chrono::Duration::days(7),
+        now: chrono::Utc::now(),
+    };
+    let left_queue = fetch_queue(left, &key, &options).await;
+    assert!(!left_queue.is_empty());
+    assert_eq!(left_queue, fetch_queue(right, &key, &options).await);
+
+    // A read of the new conversation, then the same content again
+    // (unversioned: unchanged), then a page-scraped copy over the captured
+    // session (kept).
+    let mut read_req = request(
+        "chat-gpt-2",
+        "chatgpt",
+        "default",
+        Some("c-0002"),
+        backfill(),
+        Some((&key, None)),
+        "Listed c-0002",
+        vec![turn(
+            0,
+            ChatRole::User,
+            "a freshly read conversation body",
+            None,
+        )],
+        20,
+    );
+    read_req.source = Some(ChatSourceCapture {
+        provider: "chatgpt".to_string(),
+        schema: "chatgpt.backend-api.conversation/v1".to_string(),
+        captured_at: "2026-11-02T00:00:00Z".to_string(),
+        body: "{}".to_string(),
+    });
+    let read = |pre: Option<&str>, page_only: bool| SyncReadWrite {
+        provider: "chatgpt".to_string(),
+        account_key: key.clone(),
+        conversation_id: "c-0002".to_string(),
+        pre_read_remote_updated_at: pre.map(str::to_string),
+        read_at: listed_at,
+        page_only: page_only.then_some(SyncReadFailure {
+            status: 0,
+            kind: SyncFailureKind::PageOnly,
+        }),
+    };
+    let mut scraped = read_req.clone();
+    scraped.source = None;
+    for (req, read) in [
+        (&read_req, read(Some("2026-11-02T00:00:00.000Z"), false)),
+        (&read_req, read(None, false)),
+        (&scraped, read(None, true)),
+    ] {
+        assert_eq!(
+            left.store_sync_read(req, &read).await.expect("read"),
+            right.store_sync_read(req, &read).await.expect("read"),
+        );
+        assert_eq!(sync_snapshot(lp).await, sync_snapshot(rp).await);
+    }
+    for store in stores.both() {
+        let listing = CompleteListing {
+            provider: "chatgpt",
+            account_key: &key,
+            account_context: "personal",
+            started_at: listed_at,
+            completed_at: listed_at,
+            count: 2,
+            order_held: true,
+            may_mark_gone: true,
+        };
+        store
+            .sync_state()
+            .expect("sync state")
+            .record_complete_listing(&listing)
+            .await
+            .expect("complete listing");
+    }
+    assert_eq!(sync_snapshot(lp).await, sync_snapshot(rp).await);
+    assert_same_reads(
+        left,
+        right,
+        &["chat-gpt-1".to_string(), "chat-gpt-2".to_string()],
+    )
+    .await;
+    assert_same_own_sources(&stores, &stores.legacy, &stores.sds3).await;
+}
+
+/// The open-time duplicate merge and seeding run alike over both stores'
+/// records: two sessions of one conversation (as an older release left
+/// them) merge into the same winner with the same alias, and sessions whose
+/// sync rows are gone are seeded again.
+#[tokio::test]
+async fn the_open_time_merge_and_seeding_run_alike() {
+    let stores = open_stores().await;
+    populate(&stores).await;
+    let key = format!("id:{ADA}");
+    let mut second = request(
+        "chat-gpt-dup",
+        "chatgpt",
+        "default",
+        Some("c-dup-other"),
+        backfill(),
+        Some((&key, None)),
+        "A duplicate of the lifetimes chat",
+        vec![turn(
+            0,
+            ChatRole::User,
+            "duplicate body about lifetimes",
+            None,
+        )],
+        21,
+    );
+    second.source = None;
+    let [left, right] = stores.both();
+    left.upsert_session(&second).await.expect("write");
+    right.upsert_session(&second).await.expect("write");
+    // An older release could store two sessions of one conversation; make
+    // the second one name the first one's conversation, in each store's
+    // records, and drop the sync rows the seeding restores.
+    for pool in [stores.legacy_pool(), stores.sds3.pool()] {
+        sqlx::query(
+            "UPDATE chat_sessions SET provider_conversation_id = 'c-0001' \
+             WHERE session_id = 'chat-gpt-dup'",
+        )
+        .execute(pool)
+        .await
+        .expect("make a duplicate");
+    }
+    for pool in stores.state_pools() {
+        sqlx::query("DELETE FROM chat_sync_conversations WHERE provider = 'claude'")
+            .execute(pool)
+            .await
+            .expect("drop sync rows");
+    }
+    let (legacy, sds3) = reopen(&stores).await;
+    let left: &dyn ChatSessionStore = &legacy;
+    let right: &dyn ChatSessionStore = &sds3;
+    assert_eq!(left.open_report(), right.open_report());
+    assert_eq!(
+        left.open_report().rows_removed(),
+        1,
+        "{:?}",
+        left.open_report()
+    );
+    assert_eq!(left.open_report().seeded, 1);
+    assert_eq!(sds3.repair_report(), &OpenRepairReport::default());
+    let [lp, rp] = stores.state_pools();
+    let snapshot = sync_snapshot(lp).await;
+    assert_eq!(
+        snapshot.2,
+        vec![("chat-gpt-dup".to_string(), "chat-gpt-1".to_string())]
+    );
+    assert_eq!(snapshot, sync_snapshot(rp).await);
+    assert_same_reads(
+        left,
+        right,
+        &[
+            "chat-gpt-1".to_string(),
+            "chat-gpt-dup".to_string(),
+            "chat-claude-1".to_string(),
+        ],
+    )
+    .await;
+    assert_same_own_sources(&stores, &legacy, &sds3).await;
+}
+
+/// The two-file commit window (SDS3 cutover step 2, item 3): a write
+/// commits `history.sqlite`, then `daemon.sqlite`; a crash between the two
+/// commits is simulated by taking out of the sync state exactly what the
+/// lost commit wrote (the new account row and the session's sync row; a
+/// relabelling's new account label). Reopening repairs it: the account row
+/// is restored with the session's label, the sync row is seeded, and the
+/// sessions take their account's label again, their conversations with
+/// them.
+#[tokio::test]
+async fn a_crash_between_the_two_commits_is_repaired_at_open() {
+    let stores = open_stores().await;
+    populate(&stores).await;
+    let right: &dyn ChatSessionStore = &stores.sds3;
+    let [_, state] = stores.state_pools();
+    // 1. A new account's first session, its sync-state commit lost.
+    let fresh = request(
+        "chat-claude-new",
+        "claude",
+        "default",
+        Some("claude-conv-new"),
+        backfill(),
+        Some((
+            "id:9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d",
+            Some("fixture.new@example.invalid"),
+        )),
+        "A conversation of a new account",
+        vec![turn(
+            0,
+            ChatRole::User,
+            "a fresh account's first conversation",
+            None,
+        )],
+        22,
+    );
+    right.upsert_session(&fresh).await.expect("write");
+    // The SDS8 store, which has no window, gets the same write; the lost
+    // relabelling below leaves it at the account's earlier label, the label
+    // the repair restores.
+    stores.legacy.upsert_session(&fresh).await.expect("write");
+    let after_write = sync_snapshot(state).await;
+    sqlx::query("DELETE FROM chat_sync_conversations WHERE session_id = 'chat-claude-new'")
+        .execute(state)
+        .await
+        .expect("lose the sync row");
+    sqlx::query(
+        "DELETE FROM chat_accounts WHERE account_key = 'id:9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d'",
+    )
+    .execute(state)
+    .await
+    .expect("lose the account row");
+    // 2. A relabelling whose account label never reached the sync state.
+    let key = format!("id:{ADA}");
+    let page = EnvelopePage {
+        provider: "chatgpt",
+        account_key: &key,
+        profile_name: "default",
+        sighting: Some(AccountSighting {
+            provider_account_id: ADA,
+            email: Some("fixture.ada.lost@example.invalid"),
+        }),
+        items: &[],
+        listed_at: chrono::Utc::now(),
+    };
+    right.apply_envelope_page(&page).await.expect("page");
+    sqlx::query(
+        "UPDATE chat_accounts SET email = 'fixture.ada@example.invalid' WHERE account_key = ?",
+    )
+    .bind(&key)
+    .execute(state)
+    .await
+    .expect("lose the label");
+
+    let (_, reopened) = reopen(&stores).await;
+    assert_eq!(
+        reopened.repair_report(),
+        &OpenRepairReport {
+            accounts_restored: 1,
+            labels_restored: 1,
+        }
+    );
+    assert_eq!(
+        reopened.open_report().seeded,
+        1,
+        "the lost sync row is seeded"
+    );
+    let repaired = sync_snapshot(state).await;
+    assert_eq!(
+        repaired.0, after_write.0,
+        "the account rows are as the write left them"
+    );
+    assert!(
+        repaired.1.iter().any(|row| row.3.as_deref() == Some("chat-claude-new")),
+        "the session is linked again"
+    );
+    let reopened: &dyn ChatSessionStore = &reopened;
+    let gpt = reopened.get_session("chat-gpt-1").await.expect("get").expect("stored");
+    assert_eq!(
+        gpt.account_email(),
+        Some("fixture.ada@example.invalid"),
+        "the account's label"
+    );
+    let fresh = reopened.get_session("chat-claude-new").await.expect("get").expect("stored");
+    assert_eq!(fresh.account_email(), Some("fixture.new@example.invalid"));
+    // The repaired store reads as the SDS8 store, which never had the window.
+    assert_same_reads(
+        &stores.legacy,
+        reopened,
+        &["chat-gpt-1".to_string(), "chat-claude-new".to_string()],
+    )
+    .await;
+    let legacy = EncryptedHistoryStore::new(stores.legacy.clone());
+    let sds3: &dyn HistoryStore = &stores.sds3;
+    let filter = HistoryFilter::of_sources(&[LLM_CHAT_HISTORY_SOURCE]);
+    assert_eq!(
+        legacy.transcript("chat-gpt-1", &filter).await.expect("transcript"),
+        sds3.transcript("chat-gpt-1", &filter).await.expect("transcript"),
+        "the conversation took the account's label again"
+    );
+    // A second open finds nothing more to repair.
+    let (_, again) = reopen(&stores).await;
+    assert_eq!(again.repair_report(), &OpenRepairReport::default());
+}
+
+/// A vault identity for the bundle cases: real X25519 and Ed25519 keypairs.
+struct Identity {
+    x25519: ah_vault_crypto::wrap::RecipientKeypair,
+    ed25519: ah_vault_crypto::sign::ProvenanceSigner,
+}
+
+impl Identity {
+    fn new() -> Self {
+        Self {
+            x25519: ah_vault_crypto::wrap::RecipientKeypair::generate(),
+            ed25519: ah_vault_crypto::sign::ProvenanceSigner::generate(),
+        }
+    }
+
+    fn header(&self) -> BundleHeader {
+        BundleHeader {
+            source_device: "device-fixture".to_string(),
+            recipient_device: "device-fixture-b".to_string(),
+            recipient_x25519_public: self.x25519.public().to_bytes(),
+            signer_ed25519_public: self.ed25519.verifying_key().to_bytes(),
+            created_at_ms: 1_790_000_000_000,
+            session_count: 0,
+        }
+    }
+
+    fn trust(&self) -> BundleTrust {
+        BundleTrust {
+            x25519_public: self.x25519.public().to_bytes(),
+            ed25519_public: self.ed25519.verifying_key().to_bytes(),
+        }
+    }
+}
+
+/// Bundles through the seam: both stores export the same entries, and a
+/// bundle imported into each (dry run, real, again, and over a changed
+/// session) gives the same reports and the same stores.
+#[tokio::test]
+async fn bundles_export_and_import_alike() {
+    let stores = open_stores().await;
+    populate(&stores).await;
+    let identity = Identity::new();
+    let [left, right] = stores.both();
+    let filter = BundleExportFilter::default();
+    let mut entries = Vec::new();
+    for store in [left, right] {
+        let bundle = export_bundle_from(store, &filter, identity.header(), |digest| {
+            Ok(identity.ed25519.sign_chat_history_bundle(digest))
+        })
+        .await
+        .expect("export");
+        let verified = ParsedBundle::parse(&bundle.bytes)
+            .expect("parse")
+            .verify(&identity.trust(), |wrapped| {
+                ah_vault_crypto::wrap::unwrap_with_recipient(&identity.x25519, wrapped)
+                    .map_err(|e| e.to_string())
+            })
+            .expect("verify");
+        let read: Vec<_> = (0..verified.len()).map(|i| verified.entry(i).expect("entry")).collect();
+        entries.push((
+            bundle.session_count,
+            bundle.with_source_count,
+            read,
+            bundle.bytes,
+        ));
+    }
+    let (count, with_source, left_entries, bytes) = entries.remove(0);
+    let (right_count, right_source, right_entries, _) = entries.remove(0);
+    assert!(count > 0);
+    assert_eq!(
+        (count, with_source, &left_entries),
+        (right_count, right_source, &right_entries)
+    );
+
+    // Import into two fresh stores.
+    let targets = open_stores().await;
+    let verified = ParsedBundle::parse(&bytes)
+        .expect("parse")
+        .verify(&identity.trust(), |wrapped| {
+            ah_vault_crypto::wrap::unwrap_with_recipient(&identity.x25519, wrapped)
+                .map_err(|e| e.to_string())
+        })
+        .expect("verify");
+    let [tl, tr] = targets.both();
+    for dry_run in [true, false, false] {
+        let left = import_bundle_into(tl, &verified, dry_run).await.expect("import");
+        let right = import_bundle_into(tr, &verified, dry_run).await.expect("import");
+        assert_eq!(left, right, "dry_run={dry_run}");
+    }
+    let ids: Vec<String> = left_entries.iter().map(|e| e.session_id.clone()).collect();
+    assert_same_reads(tl, tr, &ids).await;
+    let [lp, rp] = targets.state_pools();
+    assert_eq!(sync_snapshot(lp).await, sync_snapshot(rp).await);
 }

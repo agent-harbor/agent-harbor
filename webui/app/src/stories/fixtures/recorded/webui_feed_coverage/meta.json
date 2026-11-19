@@ -1,0 +1,56 @@
+{
+ "name": "webui_feed_coverage",
+ "sessionId": "fixture-webui-feed-coverage",
+ "scenario": "tests/scenarios/webui-state/webui_feed_coverage.yaml",
+ "agent": "claude",
+ "agentVersion": "2.1.310 (Claude Code)",
+ "ahVersion": "ah 0.6.17-dev (channel release)",
+ "regenerate": "just record-webui-fixtures webui_feed_coverage",
+ "terminal": {
+  "frames": 2,
+  "bytes": 296
+ },
+ "wireEventTypes": {
+  "llm_request": 6,
+  "llm_usage": 6,
+  "log": 3,
+  "orchestration": 1,
+  "session_activity_observation": 2,
+  "thought": 7,
+  "tool_result": 8,
+  "tool_use": 8,
+  "user_input": 1
+ },
+ "feedEventTypes": {
+  "diff": 3,
+  "file_edit": 3,
+  "file_read": 1,
+  "llm_request": 6,
+  "log": 3,
+  "orchestration": 1,
+  "status": 2,
+  "thinking": 7,
+  "tool_execution": 7,
+  "turn_complete": 1,
+  "user_input": 1
+ },
+ "llmTraffic": {
+  "exchanges": 6,
+  "threads": 1,
+  "bodyStringLimit": 800,
+  "sseDeltaEventsCoalesced": 157
+ },
+ "fileEdits": [
+  "project.toml",
+  "src/lib.rs",
+  "src/slug.rs"
+ ],
+ "sizes": {
+  "pty-sse.json": 589,
+  "terminal.cast": 455,
+  "events.wire.json": 12922,
+  "events.feed.json": 13228,
+  "llm-traffic.list.json": 6979,
+  "llm-traffic.exchanges.json": 228813
+ }
+}

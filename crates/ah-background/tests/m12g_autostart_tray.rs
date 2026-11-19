@@ -5,11 +5,11 @@ use std::{fs, io::Write, path::PathBuf, sync::Mutex};
 
 use ah_background::{
     AutostartAction, AutostartPaths, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
-    TrayAction, TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState,
-    action_for_tray_input, background_spec, install_macos, install_windows,
-    render_constellation_icon, render_macos_launchd_plist, render_tray_icon,
-    render_windows_run_value, uninstall_macos, uninstall_windows, windows_install_command,
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, Tier1Config, Tier1Mode, TrayAction,
+    TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
+    background_spec, install_macos, install_windows, render_constellation_icon,
+    render_macos_launchd_plist, render_tray_icon, render_windows_run_value, uninstall_macos,
+    uninstall_windows, windows_install_command,
 };
 // The linux install/uninstall helpers plus `AutostartPlatform` are only used
 // from the `#[cfg(unix)]` `linux_install_writes_unit_and_enable_symlink_then_uninstalls`
@@ -330,11 +330,13 @@ fn tray_action_mapping_covers_icon_and_menu_inputs() {
     );
     assert_eq!(action_for_tray_input(&left_press), None, "{}", log.hint());
     assert_eq!(action_for_tray_input(&right_click), None, "{}", log.hint());
+    // The retired Show Window item maps to nothing: the Tier 1 menu has no
+    // such entry (specs/Agent-Harbor-GUI.md "Tooltip + context menu").
     assert_eq!(
         action_for_tray_input(&TrayInput::MenuItem {
-            id: TRAY_MENU_SHOW_ID.to_owned()
+            id: "ah-background-show-window".to_owned()
         }),
-        Some(TrayAction::ShowWindow),
+        None,
         "{}",
         log.hint()
     );

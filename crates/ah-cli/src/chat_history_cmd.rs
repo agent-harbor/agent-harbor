@@ -443,7 +443,7 @@ fn days(value: u64, key: &str) -> Result<chrono::Duration> {
 /// Print what the open-time duplicate merge did (spec §6.3 "reported as
 /// counts"), per provider, on stderr. Never prints ids.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn report_open_maintenance(store: &EncryptedChatHistoryStore) {
+pub(crate) fn report_open_maintenance(store: &dyn ChatSessionStore) {
     for (provider, counts) in &store.open_report().merged_duplicates {
         eprintln!(
             "[chat-history] Merged duplicate sessions: provider={provider} groups={} rows_removed={}",
@@ -617,7 +617,7 @@ impl ProfileSweepReport {
 /// `accountKey`). These columns report and do not gate, so a failed write is a warning on stderr and the
 /// sweep's outcome stays as it is.
 #[allow(clippy::disallowed_methods)]
-async fn record_sweep_report(store: &EncryptedChatHistoryStore, report: &ProfileSweepReport) {
+async fn record_sweep_report(store: &dyn ChatSessionStore, report: &ProfileSweepReport) {
     let record = BackfillOutcomeRecord {
         outcome_at: Utc::now(),
         reason: report.reason,
@@ -625,10 +625,14 @@ async fn record_sweep_report(store: &EncryptedChatHistoryStore, report: &Profile
         error: report.error.clone(),
         account_key: report.account_key.clone(),
     };
-    if let Err(err) = store
-        .record_backfill_sweep_report(&report.provider, &report.profile_name, &record)
-        .await
-    {
+    let recorded = match store.sync_state() {
+        Ok(sync) => {
+            sync.record_backfill_sweep_report(&report.provider, &report.profile_name, &record)
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = recorded {
         eprintln!(
             "[chat-history] Warning: provider={} profile={}: the sweep's outcome could not be recorded for `ah chat-history status`: {err:#}",
             report.provider, report.profile_name
@@ -1301,10 +1305,11 @@ pub async fn execute_backfill(
         "backfill-unversioned-refresh-days",
     )?;
 
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
-        .await
-        .context("Failed to open encrypted chat history store")?;
-    report_open_maintenance(&store);
+    let store = open_session_store().await?;
+    report_open_maintenance(store.as_ref());
+    // The sync state the backfill reads and writes beside the sessions
+    // (accounts, listings, sync rows, throttles, sweep outcomes).
+    let sync = store.sync_state()?;
 
     let mut reports: Vec<ProfileSweepReport> = Vec::new();
     let mut total_synced = 0usize;
@@ -1327,7 +1332,7 @@ pub async fn execute_backfill(
                     SweepOutcome::NoCookies,
                 );
                 // A `no-cookies` sweep records its outcome too (§7.1).
-                record_sweep_report(&store, &report).await;
+                record_sweep_report(store.as_ref(), &report).await;
                 reports.push(report);
                 continue;
             }
@@ -1343,8 +1348,8 @@ pub async fn execute_backfill(
             // never overwritten with a guess (see where it is recorded). The
             // profile's `last_account_key` is read with it: its account's
             // window is checked too (spec §4.2 "Throttle state").
-            let previous = match store.get_backfill_sweep_state(&provider, profile_name).await {
-                Ok(state) => store
+            let previous = match sync.get_backfill_sweep_state(&provider, profile_name).await {
+                Ok(state) => sync
                     .backfill_last_account_key(&provider, profile_name)
                     .await
                     .map(|key| (state, key)),
@@ -1365,7 +1370,7 @@ pub async fn execute_backfill(
                             "{reason} (its throttle window cannot be checked; --ignore-throttle sweeps anyway)"
                         ));
                         report.reason = Some(SweepReason::StoreError);
-                        record_sweep_report(&store, &report).await;
+                        record_sweep_report(store.as_ref(), &report).await;
                         reports.push(report);
                         continue;
                     }
@@ -1429,7 +1434,7 @@ pub async fn execute_backfill(
                 unversioned_refresh,
                 progress: !args.json,
             };
-            let sweep = crate::chat_history_sync::run_sweep(&store, &settings).await;
+            let sweep = crate::chat_history_sync::run_sweep(store.as_ref(), &settings).await;
 
             // The account's throttle window was open (§4.2 "Throttle state"):
             // every profile of the account waits for it, and the recorded
@@ -1533,7 +1538,7 @@ pub async fn execute_backfill(
                 // that is not stored lets the next run read the account
                 // again at once, so the sweep is reported `error` below.
                 if let Err(err) =
-                    store.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
+                    sync.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
                 {
                     unrecorded_state = Some(format!("{err:#}"));
                 }
@@ -1542,9 +1547,8 @@ pub async fn execute_backfill(
                     SweepOutcome::Error | SweepOutcome::NotAuthenticated
                 );
                 if let (true, Some(key)) = (account_outcome, &sweep.account_key) {
-                    if let Err(err) = store
-                        .record_account_throttle(&provider, key, &sweep_state, Utc::now())
-                        .await
+                    if let Err(err) =
+                        sync.record_account_throttle(&provider, key, &sweep_state, Utc::now()).await
                     {
                         unrecorded_state.get_or_insert(format!("{err:#}"));
                     }
@@ -1617,7 +1621,7 @@ pub async fn execute_backfill(
             };
             // After the window rules above, by its own statement, also for a
             // sweep without an account id or whose account changed (§7.1).
-            record_sweep_report(&store, &report).await;
+            record_sweep_report(store.as_ref(), &report).await;
             reports.push(report);
         }
     }
@@ -1775,11 +1779,23 @@ async fn execute_list(args: ChatHistoryListArgs, mask: bool) -> Result<()> {
 /// `specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of the
 /// history database (SDS2, SDS3)", "The chat-session records"). Until the
 /// cutover it is `daemon.sqlite`'s store, opened as before.
-async fn open_session_store() -> Result<Box<dyn ChatSessionStore>> {
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
+pub(crate) async fn open_session_store() -> Result<Box<dyn ChatSessionStore>> {
+    open_session_store_raw()
         .await
-        .context("Failed to open encrypted chat history store")?;
-    Ok(Box::new(store))
+        .context("Failed to open encrypted chat history store")
+}
+
+/// [`open_session_store`] with the store's own error, for callers that
+/// report it in their own words.
+pub(crate) async fn open_session_store_raw()
+-> ah_local_db::chat_history::ChatHistoryResult<Box<dyn ChatSessionStore>> {
+    // Opening `history.sqlite` makes this process the history-key holder
+    // (SDS2 isolation), so from here on a foreign database is parsed only in
+    // a helper process, as in the daemon (SDS3, "Foreign opens leave the
+    // daemon").
+    crate::daemon::runtime::install_foreign_database_helpers();
+    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source()).await?;
+    Ok(ah_local_db::history::open_history_backend(store).await?.into_sessions())
 }
 
 #[derive(Serialize)]
@@ -1979,29 +1995,28 @@ fn read_status_metadata(
 async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
     use crate::chat_history_status as status;
 
-    let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
-        .await
-        .context("Failed to open encrypted chat history store")?;
-    let fts_snapshot = store.load_fts_snapshot("latest").await.ok().flatten();
-    let storage = ChatSessionStore::storage_totals(&store).await?;
+    let store = open_session_store().await?;
+    let sync = store.sync_state()?;
+    let fts_snapshot = store.search_index_summary("latest").await.ok().flatten();
+    let storage = store.storage_totals().await?;
     // Per (provider, account, context): what the store knows of every listed
     // conversation (`specs/Chat-History-Sync-State.md` §7).
-    let sync_blocks = store.sync_status().await?;
+    let sync_blocks = sync.sync_status().await?;
     let open_report = store.open_report().clone();
     if !args.json {
-        report_open_maintenance(&store);
+        report_open_maintenance(store.as_ref());
     }
 
-    let profiles = store.list_backfill_profile_statuses().await?;
+    let profiles = sync.list_backfill_profile_statuses().await?;
     let data = status::StatusData {
         now: Utc::now(),
         chat_counts: store.chat_session_counts().await?,
         coding_sessions: store.coding_session_count().await?,
         metadata: read_status_metadata(&profiles),
         profiles,
-        accounts: store.list_chat_accounts().await?,
-        account_sync: store.account_sync_summaries().await?,
-        throttles: store.list_account_throttles().await?,
+        accounts: sync.list_chat_accounts().await?,
+        account_sync: sync.account_sync_summaries().await?,
+        throttles: sync.list_account_throttles().await?,
         conflicts: store.conflicting_account_conversations().await?,
         this_device: gethostname::gethostname().to_string_lossy().trim().to_string(),
         login_session_available: cfg!(target_os = "linux"),
@@ -2055,8 +2070,8 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
                     })
                 })
                 .collect::<Vec<_>>(),
-            "ftsSnapshotDocuments": fts_snapshot.as_ref().map(|f| f.documents.len()).unwrap_or(0),
-            "ftsSnapshotCoveredUpTo": fts_snapshot.as_ref().map(|f| f.covered_up_to_updated_at.clone()),
+            "ftsSnapshotDocuments": fts_snapshot.as_ref().map(|f| f.documents).unwrap_or(0),
+            "ftsSnapshotCoveredUpTo": fts_snapshot.as_ref().map(|f| f.covered_up_to.clone()),
             "storageByProvider": storage,
             "syncState": sync_blocks,
             "mergedDuplicates": open_report.merged_duplicates,
@@ -2080,10 +2095,8 @@ async fn execute_status(args: ChatHistoryStatusArgs) -> Result<()> {
                 &data,
                 &status::DetailData {
                     storage: &storage,
-                    fts_documents: fts_snapshot.as_ref().map(|f| f.documents.len()),
-                    fts_covered_up_to: fts_snapshot
-                        .as_ref()
-                        .map(|f| f.covered_up_to_updated_at.as_str()),
+                    fts_documents: fts_snapshot.as_ref().map(|f| f.documents),
+                    fts_covered_up_to: fts_snapshot.as_ref().map(|f| f.covered_up_to.as_str()),
                     sync_blocks: &sync_blocks,
                     merged_duplicates: &open_report.merged_duplicates,
                 },

@@ -39,6 +39,13 @@ import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 
+/** Whether the browser runs on macOS (its keys read ⌥, not Alt). */
+const onMac = () =>
+  typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
+
+/** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
+export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
+
 const buttonClass =
   'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
 
@@ -188,11 +195,19 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               class={button()}
               disabled={!inbox().canPrev()}
               onClick={() => inbox().prev()}
-              title="Previous visited item ([)"
+              title={`Previous visited item (${keyLabel('[')})`}
               aria-label="Previous inbox item"
+              aria-keyshortcuts="Alt+["
               data-testid="inbox-prev"
             >
-              ‹ Prev
+              {/* In the status bar, the key before Prev and after Next, for
+                  symmetry: "⌥[ ‹ Prev 🔔 Next › ⌥]" (the operator, 2026-11-19). */}
+              <Show when={props.compact} fallback="‹ Prev">
+                <span class="font-bold text-secondary" data-testid="inbox-prev-key">
+                  {keyLabel('[')}
+                </span>{' '}
+                ‹ Prev
+              </Show>
             </button>
             {statusLine('bar')}
             <InputRequiredIndicator
@@ -206,18 +221,24 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               class={button()}
               disabled={!inbox().canNext()}
               onClick={() => inbox().next()}
-              title="Next item waiting for you (])"
+              title={`Next item waiting for you (${keyLabel(']')})`}
               aria-label="Next inbox item"
+              aria-keyshortcuts="Alt+]"
               data-testid="inbox-next"
             >
-              Next ›
+              <Show when={props.compact} fallback="Next ›">
+                Next ›{' '}
+                <span class="font-bold text-secondary" data-testid="inbox-next-key">
+                  {keyLabel(']')}
+                </span>
+              </Show>
             </button>
             <Show when={open()}>
               <div
                 class={
                   above()
-                    ? 'fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
-                    : 'absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
+                    ? 'popup-surface fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto p-1'
+                    : 'popup-surface absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto p-1'
                 }
                 style={listStyle()}
                 role="menu"

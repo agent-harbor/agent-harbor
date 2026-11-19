@@ -281,6 +281,7 @@ fn catalog_of(servers: &[(&str, &str)], api_key: Option<&str>) -> BTreeMap<Strin
                     api_key_file: None,
                     user_id: None,
                     enabled: true,
+                    ca_cert_file: None,
                 },
             )
         })

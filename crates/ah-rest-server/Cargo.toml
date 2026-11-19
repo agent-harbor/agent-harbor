@@ -179,6 +179,10 @@ ah-recorder = { workspace = true }
 ah-recovery-capability = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+# NSP3: named starting-point maintenance publishes WA3 baselines through the
+# session-view store and the snapshots daemon's ZFS provider
+# (`named_starting_point_maintenance`).
+ah-session-view = { workspace = true }
 
 # HTTP client for internal calls
 ah-rest-client = { workspace = true }
@@ -439,6 +443,9 @@ ah-ampa-manifest = { workspace = true }
 ah-approval-surface = { workspace = true, features = ["test-support"] }
 # Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
 ah-authenticator = { path = "../ah-authenticator" }
+# NSP3: the maintenance worker's unit tests build publications, whose backend
+# record is the cache algebra's.
+ah-cache-algebra = { workspace = true }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
@@ -550,6 +557,11 @@ wiremock = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# NSP3: the maintenance e2e test starts a session from the published baseline
+# and runs its first command in the Linux session sandbox.
+sandbox-core = { workspace = true }
 
 # macOS: opt-in only (see the `agentharborfs-import-fuse` feature). The fuser fork's
 # build script links macFUSE unconditionally on macOS, so leaving this

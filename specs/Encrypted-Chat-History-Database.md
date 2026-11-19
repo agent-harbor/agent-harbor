@@ -1574,20 +1574,159 @@ encryption that hides its structure. That means encrypting the database pages.
     refusals, the sync state, aliases, the own-source conversation reads, the
     scope, and a migrated `history.sqlite` against its pre-migration backup.
   - Moved onto the seam (still served by `daemon.sqlite`): `ah chat-history
-list`, `search` and `show`, the storage totals of `ah chat-history
-status`, `GET /api/v1/chat-history/sessions/:id` and the session counts
-    of `GET /api/v1/chat-history/status`. Not moved yet, because the seam
-    does not cover what they use: the structured listing, search and facets
-    behind `GET /api/v1/chat-history/sessions` and the WebUI sidebar
-    (`ChatHistoryFilter` predicates over the table's columns); the backfill
-    and its sync state machine (`apply_envelope_page`, `store_sync_read`,
-    the open-time duplicate merge and seeding, label rewrites), which
-    update `chat_sessions` rows in the same transaction as sync rows; the
-    coding-session index (`replace_session_index_in_batches`,
-    `session_index_*`, which also writes `chat_sessions` per tenant over
-    PostgreSQL); and the bundle export and import. No production writer
-    records `ah ask` consultations yet (`ChatOrigin::AgentAsk` is written
-    only by tests); the seam keeps their origin as the SDS8 store does.
+list`, `search`, `show` and `status` (its record counts, storage totals
+    and search-index summary; its sync-state reads go through
+    `ChatSessionStore::sync_state`), `ah chat-history backfill` (2026-11-18),
+    `ah chat-history export` and `import` (2026-11-18), and every
+    `/api/v1/chat-history/*` route: `sessions` with its structured filters
+    and search, `sessions/:id`, `facets` and `status` (2026-11-18). No
+    production writer records `ah ask` consultations yet
+    (`ChatOrigin::AgentAsk` is written only by tests); the seam keeps their
+    origin as the SDS8 store does.
+  - **The structured reads (2026-11-18).** The `ChatHistoryFilter`
+    predicates, paging, ranking and facet counts are one code over a record
+    table (`structured::RecordTable`) that each store provides. The search
+    chunk's statement now orders its rows by session id, which the SDS8
+    store's primary-key lookup already returned; ranking ties stay
+    deterministic in both. The model-facet cache tells two `history.sqlite`
+    files apart by a digest of the file's own random adapter-id key.
+  - **The sync state machine (2026-11-18).** `ChatSessionStore` carries the
+    operations that touch a record (`apply_envelope_page`, `store_sync_read`,
+    `upsert_imported_session`, and the open-time steps); everything else the
+    backfill and `status` use reads and writes only `daemon.sqlite`'s sync
+    tables and is reached through `sync_state()` (`ChatSyncState`). The SDS8
+    code runs for both stores, with the records named by
+    `sync::RecordConn`: on the sync state's connection (SDS8) or on a
+    `history.sqlite` connection (SDS3). `Fts5HistoryStore::with_sync_state`
+    now takes the SDS8 store over `daemon.sqlite` (its keys seal the listing
+    envelopes the sync rows keep) and runs the open-time duplicate merge and
+    seeding over `history.sqlite`'s records, as opening the SDS8 store does
+    over its own. The seeding asks the sync state which records are linked
+    instead of one cross-table query.
+  - **Label rewrites move the own-source conversations (2026-11-18).** When a
+    sighting reports a new label, the SDS3 store rewrites the sessions'
+    `account_email` and re-derives each of their conversations
+    (`transcript_of`), whose partition, participants and own-message authors
+    name the label; a merged-away session's conversation and tokens are
+    removed, and the winner's conversation re-derived.
+  - **Every write to both files** takes the `daemon.sqlite` write lock first
+    and commits `history.sqlite` first. A crash between the two commits
+    therefore leaves records ahead of the sync state, never a sync row
+    naming a record that is not there. **The open-time repair** restores
+    what such a crash leaves: a keyed session whose account has no row gets
+    one with the session's label (as the lost commit would have created
+    it); the seeding links a session with no sync row; and the sessions of
+    an account whose label differs from the account's label take the
+    account's label again (§4.1.3 of `Chat-History-Sync-State.md`: the
+    account's label is the sessions' label), so a lost relabelling is
+    undone and the next sweep's sighting makes it again. A read's lost sync
+    update (its `fetched` state) is not restored; the next listing finds the
+    row stale and reads it once more. The repair runs only over
+    `history.sqlite`; an SDS8 store has no such window.
+  - **Bundles (2026-11-18).** Export and import are functions over the seam
+    (`export_bundle_from`, `import_bundle_into`); a store supplies the
+    stored session an entry would replace (`import_target`) and its own
+    `content_hash` of a payload (`content_hash_of`), so "unchanged" compares
+    hashes of one store's own kind.
+  - **`status`'s search-index summary.** The SDS8 store reports its saved
+    warm snapshot (documents and the latest `updated_at` it covers, none
+    before the first backfill saved one); the SDS3 store, whose index is on
+    disk and always current, reports its sessions and their latest
+    `updated_at`, and `save_fts_snapshot` writes nothing there and returns
+    the session count. The two agree after a backfill; before the first
+    backfill the SDS3 store reports a summary where the SDS8 store reported
+    none. This is the one observable difference the cutover will bring, and
+    it is in `status` only.
+  - **The coding-session index (decided 2026-11-18, fsa-mgr manager
+    decision, reversible: the two-step backlog).** The index's operations
+    (`prepare`, rebuilds in one transaction and in batches, live appends,
+    deletes, entries, covered sequences, the backlog, search, excerpts) are
+    one interface, `ah_local_db::history::SessionIndexStore`, which the SDS8
+    store and `Fts5HistoryStore` implement; the server reaches the index only
+    through it. In `history.sqlite` an entry is a `chat_sessions` record of
+    kind `coding` with its tenant (`org_id`, FSA5), and its tokens are
+    `chat_session_tokens` rows with the same tenant, in the clear inside the
+    encrypted file, built by the session index's own tokenizer and caps; the
+    rendering, ranking, excerpts and the append's merge are the SDS8
+    functions. Writes run in `history.sqlite` transactions, not in the
+    caller's tenant transaction; a caller that rolls back can therefore leave
+    an entry written or removed, which the backlog finds missing or stale
+    and the next catch-up rebuilds. **The backlog spans two files:** the
+    sessions and recordings are read from `daemon.sqlite` on the caller's
+    connection a keyset page at a time (ordered as the SDS8 statement orders
+    them: `started_at` descending then id, and recordings without a session row by id;
+    pages of the requested limit, at least 32), each page is checked against
+    the entries in `history.sqlite`, and the read stops when the result is
+    full. On PostgreSQL the index is unchanged (the SDS8 store on the
+    caller's connection). Deleting an entry without a history key (no index
+    store) falls back to the SDS8 statement on the caller's connection, as
+    before. `tests/sds3_session_index_seam.rs` runs both stores through the
+    same rebuilds, appends, deletes and two tenants and compares every read,
+    and checks the paged backlog against the SDS8 statement with more
+    sessions and recordings than a page.
+  - **Own sources are derived from the records in `history.sqlite` too.**
+    Keeping a conversation row in `conversations` for every coding entry
+    would re-index the whole entry (up to 16 MiB, through both FTS5
+    tokenizers) on every live append. So `Fts5HistoryStore` serves
+    `llm-chat-history` and `session-history` as the SDS8 store does: listed
+    from the records' classification columns, narrowed by their tokens, and
+    derived with `transcript_of`; `conversations` holds only the adapter
+    sources, and the migration copies only those there (own sources arrive
+    as records). This replaces the earlier note that each write keeps the
+    conversation in step.
+- **The cutover (SDS3 step 3, 2026-11-18).** `history::open_history_backend`
+  is the one place a server, the daemon or the CLI picks the store: over a
+  SQLite file the `history.sqlite` beside it, under the key derived from the
+  history master key, with the SDS8 store over `daemon.sqlite` as its sync
+  state; over PostgreSQL, and over an in-memory SQLite database, the SDS8
+  store itself. The REST routes (`/api/v1/chat-history/*`,
+  `/api/v1/history/*` with the adapters' sync, the session index and
+  `/api/v1/search/sessions`) and `ah chat-history` open through it.
+  - **The migration runs on the first open** (decision (4)): when
+    `daemon.sqlite` still holds a chat-session record, an adapter
+    conversation or a sync cursor, the opener takes
+    `<history.sqlite>.migrate.lock`, backs `daemon.sqlite` up
+    (`*.pre-sds3.bak`, once), copies (idempotent, paged), and drops the
+    legacy history tables and vacuums only after a completed copy. A failed
+    drop is logged and retried at the next open. Rows a process still
+    writes to the legacy tables (an older binary) are copied at the next
+    open; an update of a session already copied is not (skip by id).
+  - **The CLI becomes a history-key holder.** `ah chat-history` installs
+    the foreign-database helper and declares isolation before it opens the
+    store, as the daemon does, so its cookie checks run in `ah foreign-helper`.
+  - **One open per process.** The opener keeps each opened `history.sqlite`
+    for the life of the process, keyed by the file (path, device, inode) and
+    a digest of its key, so a server opens it once rather than on every
+    request, and a file replaced or deleted since, or a store under another
+    master key, is opened again. A cached store keeps no sync state: each
+    open attaches the request's own (its scope included) without running
+    the open-time merge, seeding and repair again, which ran when the
+    process first opened it (a crash between two commits ends the process,
+    so the next process repairs). The legacy check runs on every open, so
+    rows an older binary writes, or a drop that failed, are migrated at the
+    next open whether or not the store is cached.
+  - **What `status` reports of the first open.** The SDS8 store's open
+    still merges and seeds what `daemon.sqlite` holds before the migration
+    takes it over; the report `ah chat-history status` prints adds those
+    merges and seeds to the SDS3 store's own, and counts the conflicting
+    groups in `history.sqlite`, which now holds them.
+  - **The SDS3 store's own-source writes are records.**
+    `Fts5HistoryStore::upsert_transcript` writes an `llm-chat-history` or
+    `session-history` transcript as a chat-session record
+    (`request_of`, as a sync page of those sources is written), so the SDS12
+    coding-session writer (`ah_rest_server::coding_history`) stores what the
+    readers see; like the SDS8 store it now refuses a backfill provider's
+    chat without its account (Chat-History-Sync-State.md §4.4 invariant 1).
+    `has_conversation`, `conversation_count` and `conversation_ids` count
+    records too.
+  - **Seeding reads the sync state once.** The SDS3 store's open-time
+    seeding reads the set of linked sessions in one statement and reads a
+    record's source capture only for the sessions no sync row links, as the
+    SDS8 statement does.
+  - **Tests that inspected `daemon.sqlite`'s `chat_sessions`** read through
+    `crates/ah-cli/tests/common/history_db.rs`: `history.sqlite` under the
+    key derived from the device's master key file, with `daemon.sqlite`
+    attached, and the sealed-column names rewritten to the frames'.
 - **What the live cutover still needs (open, 2026-11-17).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
@@ -1600,10 +1739,9 @@ status`, `GET /api/v1/chat-history/sessions/:id` and the session counts
      them. Decided 2026-11-17: the fields the conversation model has no
      place for move into `history.sqlite`, and the readers move onto a
      store seam step by step before the table is dropped. Step 2 (above,
-     "The chat-session records") built the seam and moved the record
-     readers; the structured listing and facets, the backfill's sync state
-     machine, the coding-session index and the bundles still use the table
-     directly.
+     "The chat-session records") built the seam and moved every reader and
+     writer except the coding-session index, which needs a decision (see
+     "Not moved: the coding-session index").
   2. Keying `history.sqlite` declares the process the history-key holder
      (the SDS2 isolation rule above), so the daemon process must open no
      foreign database: after the first history read a foreign open would
@@ -2690,6 +2828,58 @@ the query, which is the quickest way to browse one account.
 
 The query is reflected in the URL (`?q=` on the history route), so a filtered
 view survives a reload and can be bookmarked.
+
+#### ☐ Amended (operator, 2026-11-19): shortcuts, the `?` key menu, negation, and the changes filter
+
+The operator: "typing ? can be something special bringing a completion menu
+for the key terms; ?key: would be a valid alias for key:, but the completion
+menu would collapse to key without a question mark for aesthetic purposes."
+
+The language gains shortcuts, shared by every box that speaks it: one
+tokenizer, one desugaring of the shortcuts, one generic parser and one
+completion (`webui/shared/src/lib/filter-language.ts`; `history-query.ts` and
+`history-completion.ts` are the history's language over it).
+
+- **Sigils.** A term may start with a sigil that stands for a key, and
+  completes that key's values from its first keystroke: `#` a branch or plan,
+  `@` an agent, person or account, `!` a priority or status. Each box maps
+  them to its own keys; a sigil a box does not map is free text.
+- **Negation.** A `-` before any term negates it (`-#ux-home`,
+  `-status:done`) where the box's key can be excluded. The history route
+  excludes providers only (`not_provider`), so in the history search `-`
+  stays `provider`'s (and `-@grok` is `-provider:grok`); other keys keep the
+  `negation_unsupported` error.
+- **`?`.** Typing `?` at the start of a term opens the menu of the box's keys
+  (`?st` narrows it). Choosing one writes `key:` with no `?`, and value
+  completion continues. `?key:value` typed in full parses exactly as
+  `key:value`. A lone `?` (or `?` with the start of a key) is not a search
+  term and no error.
+- **Canonical form.** A sigil or `?key:` term's canonical form is
+  `key:value`. Accepting a value from completion writes the term canonical
+  (`#ma` → `branch:manager-ux`); a chip's tooltip names its canonical form;
+  the box writes every term out canonically once it loses focus (a lone `?`
+  is dropped). The URL's `?q=` holds the box's text: as typed while typing,
+  canonical once the box loses focus; both parse to the same filters, so a
+  reload is stable.
+- **The advanced panels** edit the same terms (the changes panel's Status and
+  Branch controls write `status:` and `branch:`).
+
+The keys each box maps:
+
+| Box                                                                                         | `#`      | `@`                                 | `!`                                                          | Keys                                                                                  |
+| ------------------------------------------------------------------------------------------- | -------- | ----------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| History search (left sidebar)                                                               | —        | `provider`                          | —                                                            | `kind`, `provider`, `account`, `profile`, `origin`, `model`, `after`, `before`, `has` |
+| Changes filter (right sidebar, `webui/app/src/components/changes-sidebar/changes-query.ts`) | `branch` | `agent` (the session working on it) | `status` (an AREQ's stage, a milestone's or a test's status) | `branch`, `agent`, `status`, `repo`, `milestone`, `path`                              |
+
+The right sidebar's filter box is the same `HistorySearch` box with the
+changes' language: its values come from what the scope shows; it filters on
+the page, case-insensitive substrings, values of one key as alternatives; a
+key an item does not carry leaves the item in (an AREQ has no branch). Its
+advanced panel also groups a branch's changes per milestone or per commit.
+
+_Observed:_ `webui/shared/src/lib/filter-language.test.ts` (each sigil,
+negation, the `?key:` alias, a lone `?`, the round trip through `?q=`, the
+`?` key menu, the sigils' value lists) and the changes sidebar's tests.
 
 #### Tests
 

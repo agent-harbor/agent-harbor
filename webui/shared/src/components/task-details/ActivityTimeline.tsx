@@ -45,12 +45,14 @@ import {
   createEffect,
   createMemo,
   onCleanup,
+  on,
   For,
   Show,
   type Accessor,
   type JSX,
 } from 'solid-js';
 
+import { createStickToBottom } from '../../lib/stick-to-bottom.js';
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
 import type {
@@ -107,6 +109,14 @@ import {
  * Props for the ActivityTimeline component.
  */
 export interface ActivityTimelineProps {
+  /**
+   * The agent's display name (its model, else its agent), the sender of the
+   * agent's rows: the April chat-style feed (specs/WebUI-PRD.md, "Cards use a
+   * chat-style layout with sender avatar and name"), "Opus 4.7 · edited 3
+   * files". Absent: each row is headed by its type label (EDITED, RAN).
+   * The operator's rows are "You".
+   */
+  agentName?: string | undefined;
   /** Session ID to subscribe to for SSE events; explicit undefined clears route ownership. */
   sessionId?: string | undefined;
   /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
@@ -152,6 +162,8 @@ export interface ActivityTimelineProps {
  * Props for the ActivityTimelineView component (pure presentational).
  */
 export interface ActivityTimelineViewProps {
+  /** The sender of the agent's rows (see ActivityTimelineProps). */
+  agentName?: string | undefined;
   /** Session ID represented by this timeline; explicit undefined denotes no focused session. */
   sessionId?: string | undefined;
   /** The timeline ViewModel instance */
@@ -174,6 +186,11 @@ export interface ActivityTimelineViewProps {
   onJumpToLatest: () => void;
   /** Callback when scroll position changes */
   onScroll: (scrollTop: number, scrollHeight: number, clientHeight: number) => void;
+  /**
+   * Following the bottom turned on or off (createStickToBottom): off on any
+   * scroll up by the user, on again at the very bottom.
+   */
+  onFollowChange?: (following: boolean) => void;
   /** Optional class name */
   class?: string;
   /** Whether to enable virtual scrolling */
@@ -346,8 +363,13 @@ function renderCardContent(
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>,
   onOpenFileLink?: OpenFileLinkHandler,
   questionsResolved?: boolean,
+  row: { index?: number; agentName?: string | undefined } = {},
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
+  // The chat-style row: the agent's name heads its rows, and every other row
+  // gets a faint tint, so the feed reads as a transcript (April design).
+  const index = row.index;
+  const sender = row.agentName;
   const content = card.content as Record<string, unknown>;
   const linkSpans = content['linkSpans'] as LinkSpan[] | undefined;
 
@@ -358,7 +380,9 @@ function renderCardContent(
         thought: thoughtText,
         timestamp,
         isDimmed,
+        index,
       };
+      if (sender !== undefined) thoughtProps.senderName = sender;
       if (linkSpans !== undefined) thoughtProps.linkSpans = linkSpans;
       if (onOpenFileLink !== undefined) thoughtProps.onOpenFileLink = onOpenFileLink;
       return <ThoughtCard {...thoughtProps} />;
@@ -384,7 +408,9 @@ function renderCardContent(
         timestamp,
         isDimmed,
         isRunning,
+        index,
       };
+      if (sender !== undefined) ranProps.senderName = sender;
       if (output) ranProps.output = output;
       if (exitCode !== undefined) ranProps.exitCode = exitCode;
       if (pipelineStages !== undefined) ranProps.pipelineStages = pipelineStages;
@@ -407,7 +433,15 @@ function renderCardContent(
         linesAdded: f.additions,
         linesRemoved: f.deletions,
       }));
-      return <EditedCard files={editedFiles} timestamp={timestamp} isDimmed={isDimmed} />;
+      return (
+        <EditedCard
+          files={editedFiles}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+          {...(sender !== undefined ? { senderName: sender } : {})}
+        />
+      );
     }
 
     case 'read': {
@@ -421,13 +455,27 @@ function renderCardContent(
         path: f.path,
         ...(f.lineRange ? { startLine: f.lineRange.start, endLine: f.lineRange.end } : {}),
       }));
-      return <ReadCard files={readFiles} timestamp={timestamp} isDimmed={isDimmed} />;
+      return (
+        <ReadCard
+          files={readFiles}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+          {...(sender !== undefined ? { senderName: sender } : {})}
+        />
+      );
     }
 
     case 'deleted': {
       const files = (content['files'] as Array<{ path: string }>) ?? [];
       return (
-        <DeletedCard files={files.map(f => f.path)} timestamp={timestamp} isDimmed={isDimmed} />
+        <DeletedCard
+          files={files.map(f => f.path)}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+          senderName={sender}
+        />
       );
     }
 
@@ -443,6 +491,7 @@ function renderCardContent(
         content: message,
         inputType,
         timestamp,
+        index,
       };
       if (isDimmed) userProps.isDimmed = isDimmed;
       if (userName !== undefined) userProps.userName = userName;
@@ -453,7 +502,14 @@ function renderCardContent(
 
     case 'completed': {
       const summary = (content['summary'] as string) ?? 'Task completed';
-      return <TaskCompletedCard summary={summary} timestamp={timestamp} isDimmed={isDimmed} />;
+      return (
+        <TaskCompletedCard
+          summary={summary}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+        />
+      );
     }
 
     case 'plan': {
@@ -743,25 +799,29 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     virtualScroll.scrollToIndex(index, 'auto');
   });
 
-  let isProgrammaticAutoScroll = false;
-  let programmaticAutoScrollReset: ReturnType<typeof setTimeout> | null = null;
-
-  const clearProgrammaticAutoScrollReset = () => {
-    if (programmaticAutoScrollReset !== null) {
-      clearTimeout(programmaticAutoScrollReset);
-      programmaticAutoScrollReset = null;
-    }
-  };
-
-  onCleanup(clearProgrammaticAutoScrollReset);
+  // Follow-the-bottom (the operator, 2026-11-19): only the user's scroll up
+  // turns it off, the very bottom turns it on, and the feed's own scrolls and
+  // its growth never touch it (the shared createStickToBottom).
+  const stick = createStickToBottom({ onChange: value => props.onFollowChange?.(value) });
+  createEffect(() => {
+    const container = scrollContainerRef();
+    if (!container) return;
+    onCleanup(stick.attach(container));
+  });
+  // The page asked to follow again (Jump to latest).
+  createEffect(
+    on(
+      () => props.isAutoFollowPaused,
+      (paused, wasPaused) => {
+        if (wasPaused && !paused && !stick.following()) stick.resume('smooth');
+      },
+    ),
+  );
 
   // Handle scroll events
   const handleScroll = (e: Event) => {
     const target = e.target as HTMLDivElement;
     virtualScroll.updateVisibleRange();
-    if (isProgrammaticAutoScroll) {
-      return;
-    }
     props.onScroll(target.scrollTop, target.scrollHeight, target.clientHeight);
   };
 
@@ -812,40 +872,18 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     const virtualizedTotalHeight = shouldVirtualScroll() ? virtualScroll.totalHeight() : 0;
     const addedCardCount = Math.max(0, currentCount - previousAutoScrollCardCount);
     previousAutoScrollCardCount = currentCount;
-    // Only auto-scroll when auto-follow is active and there are cards
-    if (!props.isAutoFollowPaused && currentCount > 0) {
-      const container = scrollContainerRef();
-      if (container) {
-        // Use requestAnimationFrame to ensure the DOM has been updated
-        // with the new card before we scroll to the bottom.
-        // Guard against environments where scrollTo is not available (e.g., jsdom in tests).
-        requestAnimationFrame(() => {
-          isProgrammaticAutoScroll = true;
-          clearProgrammaticAutoScrollReset();
-          const behavior: ScrollBehavior =
-            prefersReducedMotion() || addedCardCount > 1 || virtualizedTotalHeight > 0
-              ? 'auto'
-              : 'smooth';
-          if (typeof container.scrollTo === 'function') {
-            container.scrollTo({
-              top: container.scrollHeight,
-              behavior,
-            });
-          } else {
-            // Fallback: directly set scrollTop when scrollTo is unavailable
-            container.scrollTop = container.scrollHeight;
-          }
-          virtualScroll.updateVisibleRange();
-          programmaticAutoScrollReset = setTimeout(
-            () => {
-              virtualScroll.updateVisibleRange();
-              isProgrammaticAutoScroll = false;
-              programmaticAutoScrollReset = null;
-            },
-            behavior === 'smooth' ? 500 : 1000,
-          );
-        });
-      }
+    // Only while following the bottom, and there are cards.
+    if (stick.following() && !props.isAutoFollowPaused && currentCount > 0) {
+      // After the DOM has the new card, scroll to the bottom: the feed's own
+      // scroll, which never turns following off.
+      requestAnimationFrame(() => {
+        const behavior: ScrollBehavior =
+          prefersReducedMotion() || addedCardCount > 1 || virtualizedTotalHeight > 0
+            ? 'auto'
+            : 'smooth';
+        stick.contentChanged(behavior);
+        virtualScroll.updateVisibleRange();
+      });
     }
   });
 
@@ -877,7 +915,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     <div
       class={`
         relative flex h-full min-w-0 flex-col overflow-hidden
-        bg-surface-page border border-bdr rounded-lg
+        bg-transparent
         ${props.class ?? ''}
       `}
       classList={{
@@ -928,7 +966,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         aria-label="Agent activity timeline"
         tabIndex={0}
         class={`
-          min-w-0 flex-1 space-y-3 overflow-y-auto overflow-x-hidden p-2 sm:space-y-4 sm:p-4
+          min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-2
           focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50 focus-visible:ring-inset
         `}
         classList={{
@@ -1015,6 +1053,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                       props.onOpenFileLink,
                       props.questionsResolved,
+                      { index, agentName: props.agentName },
                     )}
                   </div>
                 );
@@ -1069,6 +1108,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                     props.onOpenFileLink,
                     props.questionsResolved,
+                    { index, agentName: props.agentName },
                   )}
                 </div>
               );
@@ -1131,7 +1171,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               <div class="w-full border-t border-dashed border-cyan-400/50" />
             </div>
             <div class="relative flex justify-center">
-              <span class="bg-surface-page px-3 text-xs text-brand-primary font-medium">
+              <span class="bg-surface-overlay px-3 text-xs text-brand-primary font-medium">
                 Fork Point
               </span>
             </div>
@@ -1328,12 +1368,17 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     }
   });
 
-  // Handle scroll position updates
+  // Scroll position updates: recorded only; following is the view's
+  // (createStickToBottom), reported through handleFollowChange.
   const handleScroll = (scrollTop: number, scrollHeight: number, clientHeight: number) => {
+    timeline().recordScrollPosition(scrollTop, scrollHeight - clientHeight);
+  };
+  const handleFollowChange = (following: boolean) => {
     const vm = timeline();
-    const maxScroll = scrollHeight - clientHeight;
-    vm.updateScrollPosition(scrollTop, maxScroll);
-    setIsAutoFollowPaused(!vm.isAutoFollowing);
+    if (following) vm.enableAutoFollow();
+    else vm.disableAutoFollow();
+    setIsAutoFollowPaused(!following);
+    if (following) setUnseenEventCount(0);
   };
 
   // Handle jump to latest
@@ -1489,6 +1534,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     <div class="flex flex-col h-full">
       <div class="flex-1 min-h-0">
         <ActivityTimelineView
+          agentName={props.agentName}
           sessionId={props.sessionId}
           leading={props.leading}
           timeline={timeline()}
@@ -1509,6 +1555,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
           onEventSelect={handleEventSelect}
           onJumpToLatest={handleJumpToLatest}
           onScroll={handleScroll}
+          onFollowChange={handleFollowChange}
           onBranch={handleBranch}
           {...(props.onAnswerQuestion !== undefined
             ? { onAnswerQuestion: props.onAnswerQuestion }

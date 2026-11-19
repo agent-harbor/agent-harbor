@@ -26,6 +26,8 @@ url = { workspace = true }
 
 [dev-dependencies]
 axum = { version = "0.7", features = ["tokio", "macros"] }
+# Parses the Terraform templates the launcher validation test checks.
+hcl-rs = "0.18"
 hex = { workspace = true }
 hyper = { version = "1.5", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "tokio"] }

@@ -105,6 +105,8 @@ mod task_names {
     pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
+    pub(super) const NAMED_STARTING_POINT_MAINTENANCE: &str =
+        "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
@@ -531,7 +533,14 @@ impl Server {
         // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
         // without a project materializer directory has nothing it could plan
         // and does not start it.
-        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
+        // NSP3: named starting-point maintenance runs a pass after every
+        // sweep, reading the heads the sweep recorded; started below, beside
+        // the tracked-branch maintenance worker, when it is configured.
+        let feed_swept = std::sync::Arc::new(tokio::sync::Notify::new());
+        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
+            &state,
+            Some(std::sync::Arc::clone(&feed_swept)),
+        ) {
             dependency_tasks.push(
                 task_names::WORKSPACE_FEED_COMMIT_SWEEP,
                 sweep.abort_handle(),
@@ -829,6 +838,20 @@ impl Server {
         );
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
             dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
+        }
+        // NSP3 (NSP-AREQ2): keep the named starting points of enrolled
+        // workspaces prepared and current when a member's tracked ref moves
+        // (`specs/Named-Starting-Points.md` § "Preparation"). Off unless
+        // `[named-starting-points]` is configured, as the branch maintenance
+        // above is off until tracked refs are.
+        if let Some(worker) = crate::named_starting_point_maintenance::start(
+            &state,
+            std::sync::Arc::clone(&feed_swept),
+        ) {
+            dependency_tasks.push(
+                task_names::NAMED_STARTING_POINT_MAINTENANCE,
+                worker.abort_handle(),
+            );
         }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
@@ -2154,6 +2177,8 @@ impl Server {
                 "/sessions/:id/context-breakdown",
                 get(handlers::context_breakdown::get_context_breakdown),
             )
+            // M7: the operator's account switch (`account_switch_routes`).
+            .merge(account_switch_routes())
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
                 "/sessions/:id/shares",
@@ -4811,6 +4836,23 @@ fn usage_summary_routes() -> Router<AppState> {
         )
 }
 
+/// The operator-initiated account switch, relative to `/api/v1`
+/// (`specs/REST-Service/API.md` § Switch Session Account;
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-initiated switch):
+/// moves the session's LLM account now, performed by the proxy that holds its
+/// credential. Built in a function of its own, like [`usage_summary_routes`],
+/// so its router temporaries do not enlarge `build_app`'s frame, which debug
+/// builds keep close to a test thread's stack size (chained inline, this route
+/// overflowed the 2 MiB thread of every server test that starts a server from
+/// its body).
+#[inline(never)]
+fn account_switch_routes() -> Router<AppState> {
+    Router::new().route(
+        "/sessions/:id/account-switch",
+        post(handlers::account_switch::post_account_switch),
+    )
+}
+
 /// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
 /// milestone M3): device tokens, device revocation, the proxy service token,
 /// introspection and the CA fingerprint report. Mounted on the open server
@@ -4869,6 +4911,16 @@ fn llm_proxy_routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
                 )),
+        )
+        // M7: how the hub reaches the proxy that holds a session's credential
+        // for the operator's account switch. The proxy polls and answers.
+        .route(
+            "/llm-proxy/switch-requests",
+            get(handlers::account_switch::get_switch_requests),
+        )
+        .route(
+            "/llm-proxy/switch-requests/:id",
+            post(handlers::account_switch::post_switch_answer),
         )
 }
 

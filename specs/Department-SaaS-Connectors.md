@@ -117,12 +117,17 @@ connector bundles:
                                                        │               │ Approved!
                                                        ▼               ▼
                                                ┌───────────────────────────────┐
-                                               │ Out-of-Process Egress Broker  │
-                                               │ (crates/ah-credential-broker) │
-                                               │ • Unseals DEK from ah-vault   │
+                                               │ Per-Session Egress Broker     │
+                                               │ (launcher, outside sandbox,   │
+                                               │  same uid; llm-api-proxy      │
+                                               │  connector_broker)            │
+                                               │ • HTTPS_PROXY + session CA    │
+                                               │ • Bindings from ah-vault      │
+                                               │   (decision H; M7d)           │
                                                │ • Refreshes OAuth2 token      │
                                                │ • Enforces destination host   │
                                                │   allowlist (api.stripe.com)  │
+                                               │ • Withholds off-host redirect │
                                                └───────────────┬───────────────┘
                                                                │ HTTPS
                                                                ▼
@@ -720,13 +725,15 @@ field yet.
 
 ## Credential Vault Acquisition and Egress Brokering
 
-> **Status (M2):** ✓ the sealed OAuth bundle and the PKCE and device flows;
-> ✓ the broker's destination lock, substitution and refresh (as a library);
-> ✓ the shield registry and tokenizer; ☐ launching a session with the
-> placeholder in the sandbox's environment; ☐ the broker process that terminates
-> TLS for a SaaS host and hosts the relay; ✓ (M7f) activating a connector's
-> `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
-> launch. See
+> **Status (M2, M7c, M7f):** ✓ the sealed OAuth bundle and the PKCE and device
+> flows; ✓ the broker's destination lock, substitution and refresh (as a
+> library); ✓ the shield registry and tokenizer; ✓ (M7c) the per-session egress
+> broker that terminates TLS for a SaaS host and hosts the relay, as a component
+> its caller hands the bindings to; ☐ loading the broker's bindings from the
+> vault (waits on operator decision H); ☐ launching a session with the broker
+> running and the placeholder in the sandbox's environment (M7d, also waiting on
+> H); ✓ (M7f) activating a connector's `shield_patterns` in the live LLM proxy
+> path for a local `ah <agent>` launch. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
@@ -799,10 +806,25 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    is chosen; use PKCE.
 
 3. **Out-of-Process Refresh & Destination-Locked Injection:**
-   At session launch, when the session trust class is `third_party_no_store` (or
-   when `broker_only = true` is set on the connector), the agent sandbox receives
-   a synthetic broker placeholder token (`ah_broker_ref:<svc>:<cred>`), never the
-   real secret. The broker's relay (`crates/ah-credential-broker/src/relay.rs`,
+   Every credential a `saas-connector` Extension declares is brokered (operator
+   decision G, 2026-11-15; there is no per-connector `broker_only` switch, and
+   `[connector_policy]` refuses one as an unknown key): at session launch the
+   agent sandbox receives a synthetic broker placeholder token
+   (`ah_broker_ref:<svc>:<cred>`), never the real secret. A
+   `third_party_no_store` session (a third-party grant is in force) that enables
+   a connector declaring any credential, read-only or write-gated, is refused
+   until the out-of-uid broker serves connector hosts (decision F3; M8), because
+   the launcher broker runs under the launcher's uid. ✓ This refusal is
+   implemented (M7d) on every launch path, before anything is translated,
+   materialized or injected, naming the connectors and M8: the local launch
+   (`extras_launch.rs`), a launch on a remote executor (a `vm` or
+   `devcontainer` sandbox type, before the executor boots), and a task the REST
+   server launches (before its workspace is provisioned, and again at
+   consumption for a relaunch and every role set). All three call the one
+   function `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
+   with the launching process's grant marker. A connector without credentials,
+   and every connector in a trusted-local session, launches as before. The
+   broker's relay (`crates/ah-credential-broker/src/relay.rs`,
    with the destination rules in `destination.rs`) substitutes the real
    bearer/API token (refreshing expired OAuth2 access tokens automatically)
    **only** on outbound TLS requests whose SNI and HTTP `Host` header match the
@@ -901,24 +923,75 @@ prompt rules; the broker's destination lock, placeholder substitution, refresh
 and re-sealing (as the library `ah-credential-broker` exposes); the shield
 registry below (as the library `ah-active-proxy` exposes).
 
-**Not delivered, and not claimed.** Each item is outside the M2 deliverables as
-written (they name `destination.rs`, `relay.rs`, `escape.rs` and the registry in
-`crates/ah-active-proxy/`), and none has an owning milestone yet:
+**Not delivered by M2.** Each item is outside the M2 deliverables as written
+(they name `destination.rs`, `relay.rs`, `escape.rs` and the registry in
+`crates/ah-active-proxy/`). Items 1 to 3 are owned by milestone M7 (M7d, M7c
+and M7f); what each has delivered so far is stated in the item:
 
 1. _Launch materialization._ Putting `ah_broker_ref:<svc>:<cred>` into the
-   sandbox's environment and honouring `broker_only` is the EX4 launch path
-   (`extras_launch.rs`) and is unchanged. Today EX4 resolves an
+   sandbox's environment for every connector credential (decision G) is the EX4
+   launch path (`extras_launch.rs`) and is unchanged (M7d, waiting on operator
+   decision H). Today EX4 resolves an
    `ah-extra-credential:<name>` placeholder to the sealed payload's `secret`
    field, which for an OAuth bundle is the **access token**: a launched session
    receives the real access token (it never receives the refresh token, which
    stays in the vault), and nothing refreshes it. Until the brokered path
-   exists the destination lock protects no running session.
-2. _The broker process._ No process terminates TLS for a SaaS host and calls
-   `ConnectorRelay::substitute` with the `ObservedEgress` it extracts. The
-   existing out-of-uid broker (`llm-api-proxy`'s `credential_broker.rs`) serves
-   the four LLM provider hosts through the closed `validate_destination`
-   allowlist only. Items 1 and 2 are one piece of work: a placeholder in the
-   sandbox is useful only once a process substitutes it.
+   exists the destination lock protects no running session, which is why a
+   `third_party_no_store` session with a credentialed connector is refused
+   (decision F3, item 3 above) and decision C refuses a credentialed
+   write-gated connector in every trust class; a read-only credentialed
+   connector in a trusted-local session launches with the cleartext secret as
+   described.
+2. _The broker process._ Built by M7c as a component (operator decision F,
+   2026-11-15: the launcher broker),
+   `llm_api_proxy::connector_broker::ConnectorEgressBroker`. The launcher runs
+   one per session, outside the sandbox and under its own uid; the connector's
+   server reaches it through `HTTPS_PROXY` and trusts its per-session CA (the
+   certificate only, written as `ca.pem`; the key stays in the broker). It reuses
+   the LLM capture listener's CA generation, leaf certificate and `CONNECT`
+   decision (`mitm.rs`) rather than a second copy of them. What a connection
+   meets, in order, and what is not built:
+   - **Tunnel gate.** Only `CONNECT <host>:443` to a host some binding allows
+     is answered `200`. Any other `CONNECT` (an unlisted host, an IP literal,
+     another port) and any non-`CONNECT` request is answered `403` with a
+     refusal id, and nothing is dialled: the broker is not a general relay.
+   - **Interception.** TLS is terminated with one leaf naming every allowed
+     host, signed by the per-session CA; only HTTP/1.1 is negotiated, so the
+     observed request has `Host` headers and no HTTP/2 `:authority`.
+   - **The tunnel's lock.** Every request is judged by the
+     [destination lock](#destination-lock) against the `CONNECT` host itself:
+     SNI, every `Host` and an absolute-form target must name it, whether or not
+     the request carries a placeholder. A request that fails is refused before
+     its body is read.
+   - **Substitution** with `ConnectorRelay::substitute` before any upstream
+     connection exists. A refusal is answered locally: `403` whose body and
+     `ah-connector-broker-refusal` header carry only the refusal id (and the
+     destination lock's id beneath it); no secret, no request value, no issuer
+     body, and nothing is sent upstream.
+   - **Forwarding** to `https://<validated host><path>`, always port 443, over
+     TLS verified against the platform's root store (never the per-session CA,
+     which the broker refuses to start with as an upstream root). The broker
+     follows no redirect. It applies rule 4 to the `Location` of every redirect
+     status: a relative or same-host one is passed to the client (whose next
+     request goes through the same checks), and one that leaves the host,
+     including to a sibling allowlisted host, is replaced by `502` with the
+     rule's refusal id and no `Location`, so the client is never handed a
+     redirect it could follow with the placeholder. An upstream that cannot be
+     reached or whose certificate is not trusted is `502`.
+   - **One owner.** Every substitution of the session runs on one thread that
+     owns the relay and its token service, so a rotated refresh token is used
+     once.
+   - **Not built.** The bindings are supplied by the broker's caller as a
+     `ConnectorRelay`; loading them from the unlocked vault
+     (`broker_bridge::load_connector_relay`, which intersects sealed and
+     manifest hosts), refreshing and re-sealing through the vault, and which
+     vault service a placeholder's `<svc>` names all wait on operator decision
+     H. Starting the broker in `ah agent start` and handing the connector
+     `HTTPS_PROXY` and the CA bundle is M7d, which waits on H too, so no running
+     session is brokered yet: a broker started with no binding is refused, and a
+     launch must not run a credentialed connector behind one. The existing
+     out-of-uid broker (`llm-api-proxy`'s `credential_broker.rs`) still serves
+     the four LLM provider hosts only.
 3. _Live shielding._ Delivered by M7f (operator decision E, 2026-11-15) for
    the local launch path: `llm-api-proxy` links the registry and the launch
    passes the union of its connectors' `shield_patterns` to it, as described in
@@ -1419,6 +1492,45 @@ its selected capability, directly, through a grant bundle or through its
 category, and a `draft` capability can be settled by the session's own
 capability grant; see
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
+
+**The WebUI decides as the local owner.** On a single-user server the
+person's GUI token is a second proof of the local owner, beside the approver
+credential: a decision from a caller with no signed-in principal on the
+default tenant is also accepted when it carries a valid GUI token
+(`Authorization: AhUiToken <token>`, the Electron GUI's credential). A bearer
+header is never sent ambiently by a browser, so a cross-site page cannot ride
+it, and it needs no CSRF proof on top.
+
+The decider is the local owner, unrestricted as with the approver credential,
+and the decision records which proof was presented (`credential`:
+`approver_token` or `gui_token`; absent for a signed-in principal). An invalid
+or expired token is not a credential and changes nothing: without the approver
+credential the decision is `403`, as before. A multi-tenant server still
+answers `404` for every proposal route, whatever credential is presented. The
+GUI token is the person's and not an agent's: it is minted only over the
+daemon's control socket for a peer that attests unsandboxed, it is written to
+no file, and the server keeps only its digest, in memory
+([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
+`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox` keeps
+proving that an agent in a real sandbox cannot mint one.
+
+**The WebUI's session cookie does not decide, pending the operator's ruling.**
+Decision Q also accepted the signed-in WebUI's `ah_ui_session` cookie, on the
+condition that no sandbox can reach it. That condition does not hold: the
+person's browser keeps the cookie in its cookie store, and the Linux sandbox
+does not hide browser profiles, so a sandboxed agent can read a live cookie and
+replay it with whatever headers it likes
+([issue](../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
+So a decision whose only UI credential is the cookie is refused with `403`,
+with or without the CSRF headers of the SDS5 rule, and nothing changes; the
+reason says the cookie is not accepted for decisions. In a plain browser the
+WebUI's actions show that refusal; the Electron app decides with its token.
+The remedy (hide browser profiles from the sandbox, bind the session to the
+browser, or withdraw the cookie from decisions for good) awaits the operator's
+ruling.
+_(Operator decision Q, approved 2026-11-15 by operator, relayed by fm-mgr:
+option (a); the cookie part is held back by the finding above. This wording is
+agent-proposed, approval pending.)_
 
 **Escalation, not approval.** An approval over the caller's envelope is refused
 (`403`), recorded on the proposal (`escalations[]` and an `## Escalation`
@@ -2035,7 +2147,11 @@ the built-ins) and the same expansion
    connector server that cannot be proxied (`http`/`sse`) refuses the launch. The
    egress lock and secret shielding of the connector's policy are delivered by M2
    as libraries and are not yet active in a running session (see "Delivered by M2,
-   and what is not").
+   and what is not"). In a `third_party_no_store` session a connector that
+   declares a credential refuses the launch before anything is materialized
+   (operator decision F3; see
+   [Vault Sealing & OAuth2 Flows](#vault-sealing--oauth2-flows-ah-credentials)
+   item 3).
 
 The four finance connectors (M4), the four marketing and CRM connectors
 (M5) and the three legal and knowledge connectors (M6) are packaged as
@@ -2084,7 +2200,7 @@ the mode a launch uses unless an option value overrides it, marked as a
 default when an option selects it), its allowed egress hosts, and its
 read-only, write-gated (each with its approval category) and forbidden tools.
 Below the groups, the held write-gated calls of `GET /api/v1/proposals`
-(filtered by status, `pending` first) are shown as read-only cards: the exact
+(filtered by status, `pending` first) are shown as cards (decided by the actions below): the exact
 arguments that run on approval (one row per leaf, values as JSON), the
 requesting session, the approval-category badge, the amount, the approval
 route (`routing.levels` with their people, who covers the amount, and the
@@ -2131,10 +2247,40 @@ wording agent-proposed, pending human approval):
   envelopes are configured. The contract carries whether an envelope covers
   the amount, not the envelope's figure, so no dollar ceiling is shown.
 
-Not built, because open operator decisions govern them: the **Configure
-Credentials** wizard (decisions H and F), and any way to decide a proposal from
-the WebUI, including the **Approve & Execute** / **Reject with Feedback**
-actions (decision Q).
+✓ **Approve & Execute** and **Reject with Feedback**, built in M6 by operator
+decision Q (approved 2026-11-15: option (a); this wording agent-proposed,
+pending human approval). A **pending** proposal's card offers both actions,
+which call `POST /api/v1/proposals/{id}/approve` and `…/reject`
+([REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls))
+with the WebUI's own credential: the GUI token the Electron app adds. In a
+plain browser the request carries only the session cookie, which the server
+does not accept for decisions pending the operator's ruling, so the card shows
+that refusal; see [Approval Proposals](#approval-proposals), "The WebUI
+decides as the local owner". A decided card offers neither.
+
+- **Approve & Execute** asks for confirmation first, naming the tool and the
+  amount, because the held call runs as soon as it is approved. An optional
+  note goes with it.
+- **Reject with Feedback** opens a feedback field. The feedback is the
+  rejection's `note`, which the server requires, so the action stays
+  disabled until the field holds non-blank text. It is recorded on the
+  proposal and appended to its artifact, where the requesting agent reads
+  it.
+- While a decision is in flight both actions are disabled. The answer is
+  the updated proposal, and the card re-renders from it: its status, the
+  decision (who, which credential, when, the note) and the execution state
+  with its receipt, a failed or ambiguous execution included. The queue is
+  reloaded, so a proposal that left the current filter leaves the list.
+- A refusal is shown on the card, beside the actions, with the server's
+  reason: `403` (no credential the server accepts, the session cookie
+  included, or an approval over the approver's spend envelope, which the
+  server escalated), `409` (another
+  decision came first: the queue is reloaded), `422` (no integration action
+  is registered for the tool) and `400`. The card stays pending and can be
+  decided again.
+
+Not built, because an open operator decision governs it: the **Configure
+Credentials** wizard (decisions H and F).
 
 ## Cross-References
 
@@ -2157,6 +2303,7 @@ and M6, and the department presets; the triggers are later):
 - The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
 - OAuth sign-in, the sealed bundle and the broker hand-off: [`crates/ah-cli/src/credentials/service_oauth.rs`](../crates/ah-cli/src/credentials/service_oauth.rs), [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
 - Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
+- The per-session egress broker (M7c, decision F; bindings supplied by its caller): [`crates/llm-api-proxy/src/connector_broker.rs`](../crates/llm-api-proxy/src/connector_broker.rs) (`ConnectorEgressBroker`), reusing the CA, leaf certificate and `CONNECT` decision of [`crates/llm-api-proxy/src/mitm.rs`](../crates/llm-api-proxy/src/mitm.rs) (`generate_ca`, `single_ca_server_config`, `decide_connect_with`)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
 - Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the launch's union and refusals in [`crates/ah-cli/src/agent/extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) (`department_shield_for_launch`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
@@ -2177,10 +2324,12 @@ and M6, and the department presets; the triggers are later):
 
 - [`service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs) `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`: PKCE sign-in against a loopback mock issuer, sealing, out-of-process refresh of an expired token with rotation re-sealed, and no refresh token in anything the sandbox is given
 - [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
+- [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls`, `a_placeholder_outside_header_values_is_refused_by_the_running_broker`, `the_broker_does_not_carry_the_credential_through_an_off_host_redirect`, `the_broker_verifies_the_upstream_certificate`, `a_connect_to_a_host_no_connector_allows_is_refused`, `a_tunnel_carries_requests_to_its_connect_host_only`: the real broker in front of loopback HTTPS servers, driven by a client given only the proxy, the per-session CA and the placeholder. The allowlisted host receives the sealed secret and nothing else does; placeholders outside header values, SNI/`Host` disagreement and a trailing-dot `Host` are refused locally with the lock's id; an off-host redirect (sibling, protocol-relative, unrelated, the same host on another port) is withheld while a same-host one passes; inside a tunnel every request, with or without a placeholder and on every request of a kept-alive connection, must name the `CONNECT` host in its SNI, its one `Host` and any absolute-form target, and the upstream receives the broker's own framing (`Content-Length`, never the client's `Transfer-Encoding`); an upstream certificate from an untrusted root or from the per-session CA is refused before any request; a `CONNECT` to an unlisted host, an IP literal or another port is refused without dialling
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
 - [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`, `a_rest_task_without_shield_patterns_is_not_refused_at_launch`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor refuses a REST task whose connector declares patterns before its workspace is touched, failing the session with the refusal in its event record; the server's resolution and its consumption refuse such a connector as task set and as role set, and allow and materialize one declaring none; an Extension of the set that does not load does not hide the connector from the check
+- [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
 - [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`: the `ah` binary refuses a pattern-declaring connector on `--sandbox-type vm` and `devcontainer` before argument validation, and lets one declaring none past the check
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`: in a `third_party_no_store` session a read-only or write-gated call carrying a token reaches neither the connector nor the proposal store; in a trusted-local session it is forwarded or held
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded

@@ -57,8 +57,8 @@ use std::str::FromStr as _;
 use std::sync::Arc;
 
 use ah_domain_types::conversation::{
-    ADAPTER_SOURCES, Conversation, ConversationTranscript, ConversationUnit, HISTORY_MODEL_SOURCES,
-    HistoryPartitionSummary, HistorySearchHit, HistorySourceSummary, HistorySources, SyncCursor,
+    ADAPTER_SOURCES, Conversation, ConversationTranscript, ConversationUnit, HistorySearchHit,
+    HistorySources, SyncCursor,
 };
 use ah_vault_crypto::SymmetricKey;
 use chrono::Utc;
@@ -69,8 +69,25 @@ use super::query::HistoryQuery;
 use super::{
     ContentFilter, HistoryError, HistoryFilter, HistoryResult, HistoryStore, MAX_SCAN,
     MAX_SEARCH_CANDIDATES, MAX_SEARCH_LIMIT, SearchOutcome, SyncPage, adapter_store,
-    filter_transcript, rank_with_fts5, searchable_text, snippet_of, validate_sync_page,
+    classify_index_row, filter_transcript, rank_with_fts5, searchable_text, snippet_of, sources_of,
+    tally_own_rows, transcript_of, validate_sync_page, wants_own_sources,
 };
+
+/// Where a stored conversation lives in `history.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoredId {
+    /// A chat-session record (`llm-chat-history`, `session-history`).
+    Chat(String),
+    /// An adapter source's conversation (`messages`, `email`, `forums`).
+    Adapter(String),
+}
+
+/// The admissible conversations of a read, in order, and whether a search's
+/// words narrowed them.
+struct AdmissibleIds {
+    ordered: Vec<StoredId>,
+    narrowed: bool,
+}
 use crate::chat_history::{ChatHistoryError, ImmediateTx, format_chat_timestamp};
 
 /// The `zstd` frame magic SDS3 payloads share with the SDS8 store
@@ -225,7 +242,8 @@ const SCHEMA: &[&str] = &[
         payload_frame             BLOB NOT NULL,
         source_frame              BLOB,
         source_uncompressed_bytes INTEGER,
-        source_compressed_bytes   INTEGER
+        source_compressed_bytes   INTEGER,
+        org_id                    TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'
     )",
     "CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated
         ON chat_sessions (updated_at DESC)",
@@ -234,12 +252,20 @@ const SCHEMA: &[&str] = &[
     // The tokens the SDS8 blind index keys, in the clear inside the
     // encrypted file, so a chat-history search finds exactly the candidates
     // the blind index finds (`chat_history::for_each_session_token`).
+    // `org_id` is the tenant of a coding-session index entry (FSA5): the
+    // index of a server holds its tenants' recorded sessions. A chat
+    // session's rows are tenant zero's.
     "CREATE TABLE IF NOT EXISTS chat_session_tokens (
         token       TEXT NOT NULL,
         token_kind  INTEGER NOT NULL,
         session_id  TEXT NOT NULL,
+        org_id      TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
         PRIMARY KEY (token, token_kind, session_id)
     ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_chat_session_tokens_org_token
+        ON chat_session_tokens (org_id, token_kind, token, session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_org_kind_updated
+        ON chat_sessions (org_id, session_kind, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_chat_session_tokens_session
         ON chat_session_tokens (session_id)",
 ];
@@ -298,17 +324,19 @@ fn body_of(transcript: &ConversationTranscript) -> String {
     transcript.messages.iter().map(searchable_text).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The `WHERE` clause (and its bound values) that limits a read to the sources
-/// a filter admits and, when it names one, to its partition. The rest of
+/// The `WHERE` clause (and its bound values) that limits a read of
+/// `conversations` to the adapter sources a filter admits and, when it names
+/// one, to its partition. Agent Harbor's own sources are not kept there: they
+/// are derived from the chat-session records, as the SDS8 store derives them. The rest of
 /// [`HistoryFilter`] (participant, platform, time) is judged on the decoded
 /// conversation by [`HistoryFilter::admits`], as the SDS8 store judges it.
 ///
 /// `None` when the filter admits no source: such a read returns nothing.
-fn scope_clause(filter: &HistoryFilter) -> Option<(String, Vec<String>)> {
+fn adapter_scope_clause(filter: &HistoryFilter) -> Option<(String, Vec<String>)> {
     let sources: Vec<String> = filter
         .sources
         .iter()
-        .filter(|source| HISTORY_MODEL_SOURCES.contains(&source.as_str()))
+        .filter(|source| ADAPTER_SOURCES.contains(&source.as_str()))
         .cloned()
         .collect();
     if sources.is_empty() {
@@ -332,14 +360,20 @@ pub struct Fts5HistoryStore {
     max_candidates: usize,
     /// How many conversations a listing decodes at most ([`MAX_SCAN`]).
     max_scan: usize,
-    /// The chat history's sync state (accounts, aliases, sync rows) in
-    /// `daemon.sqlite`, which the chat-session seam reads and writes beside
-    /// the records here (`super::fts_sessions`); `None` until
+    /// The chat history's sync state (accounts, aliases, sync rows,
+    /// listings, throttles) in `daemon.sqlite`, the store of the FSA12
+    /// tenant-scoped tables, which the chat-session seam reads and writes
+    /// beside the records here (`super::fts_sessions`); `None` until
     /// [`Self::with_sync_state`].
-    pub(super) sync_state: Option<AnyPool>,
+    pub(super) sync: Option<crate::chat_history::EncryptedChatHistoryStore>,
     /// The tenant and member the sync-state statements name (FSA12): tenant
     /// zero's one member, the only one a `history.sqlite` holds.
     pub(super) scope: crate::chat_history::HistoryScope,
+    /// What the open-time merge, seeding and repair did
+    /// ([`Self::with_sync_state`]).
+    pub(super) open_report: Arc<crate::chat_history::OpenMaintenanceReport>,
+    /// What the open-time repair of the two-file commit window did.
+    pub(super) repair_report: Arc<super::fts_sessions::OpenRepairReport>,
 }
 
 impl std::fmt::Debug for Fts5HistoryStore {
@@ -402,8 +436,10 @@ impl Fts5HistoryStore {
             pool,
             max_candidates: MAX_SEARCH_CANDIDATES,
             max_scan: MAX_SCAN,
-            sync_state: None,
+            sync: None,
             scope: crate::chat_history::HistoryScope::single_user(),
+            open_report: Arc::default(),
+            repair_report: Arc::default(),
         };
         store.ensure_schema().await?;
         Ok(store)
@@ -441,7 +477,7 @@ impl Fts5HistoryStore {
     /// ([`Self::adopt_adapter_id_key`]), so migrated conversations keep their
     /// ids and later syncs still merge into them. The key is kept inside the
     /// page-encrypted file, which the history key already protects.
-    async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
+    pub(super) async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
         if let Some(key) = self.stored_adapter_id_key().await? {
             return Ok(key);
         }
@@ -511,26 +547,48 @@ impl Fts5HistoryStore {
 
     /// Whether a conversation with `id` is stored.
     pub async fn has_conversation(&self, id: &str) -> HistoryResult<bool> {
-        let row = sqlx::query("SELECT 1 FROM conversations WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT 1 FROM conversations WHERE id = ? \
+             UNION ALL SELECT 1 FROM chat_sessions WHERE session_id = ? LIMIT 1",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.is_some())
     }
 
-    /// The ids of every stored conversation, newest first.
+    /// The ids of every stored conversation: the adapter sources' newest
+    /// first, then the chat-session records' newest first.
     pub async fn conversation_ids(&self) -> HistoryResult<Vec<String>> {
-        let rows = sqlx::query("SELECT id FROM conversations ORDER BY activity DESC, id")
+        let mut ids: Vec<String> = Vec::new();
+        for row in sqlx::query("SELECT id FROM conversations ORDER BY activity DESC, id")
             .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(|row| Ok(row.try_get::<String, _>("id")?)).collect()
+            .await?
+        {
+            ids.push(row.try_get("id")?);
+        }
+        // Agent Harbor's own sources: the chat-session records.
+        for row in
+            sqlx::query("SELECT session_id FROM chat_sessions ORDER BY updated_at DESC, session_id")
+                .fetch_all(&self.pool)
+                .await?
+        {
+            ids.push(row.try_get("session_id")?);
+        }
+        Ok(ids)
     }
 
-    /// How many conversations are stored.
+    /// How many conversations are stored, of every source.
     pub async fn conversation_count(&self) -> HistoryResult<u64> {
-        let row = sqlx::query("SELECT COUNT(*) AS n FROM conversations")
-            .fetch_one(&self.pool)
-            .await?;
+        // The adapter sources' conversations and the chat-session records
+        // (Agent Harbor's own sources).
+        let row = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM conversations) \
+                  + (SELECT COUNT(*) FROM chat_sessions) AS n",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         let count: i64 = row.try_get("n")?;
         Ok(u64::try_from(count).unwrap_or_default())
     }
@@ -547,6 +605,17 @@ impl Fts5HistoryStore {
         &self,
         transcript: &ConversationTranscript,
     ) -> HistoryResult<()> {
+        // Agent Harbor's own sources are chat-session records here, as in the
+        // SDS8 store, written as a sync page of theirs is
+        // (`super::request_of`).
+        if !ADAPTER_SOURCES.contains(&transcript.conversation.source.as_str()) {
+            crate::history::ChatSessionStore::upsert_session(
+                self,
+                &super::request_of(transcript, None)?,
+            )
+            .await?;
+            return Ok(());
+        }
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let result = Self::upsert_in(tx.conn(), transcript).await;
         tx.finish(result.map_err(into_store_error)).await?;
@@ -703,15 +772,10 @@ impl Fts5HistoryStore {
     /// whatever its source (the migration's and the tests' unfiltered read;
     /// readers use [`HistoryStore::transcript`], which applies their filter).
     pub async fn transcript(&self, id: &str) -> HistoryResult<Option<ConversationTranscript>> {
-        let row = sqlx::query("SELECT payload FROM conversations WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let payload: Vec<u8> = row.try_get("payload")?;
-        Ok(Some(transcript_from_payload(&payload)?))
+        match self.adapter_transcript(id).await? {
+            Some(transcript) => Ok(Some(transcript)),
+            None => self.load(&StoredId::Chat(id.to_string())).await,
+        }
     }
 
     /// The conversations the `filter` admits, newest first, up to `limit`.
@@ -720,13 +784,21 @@ impl Fts5HistoryStore {
         filter: &HistoryFilter,
         limit: usize,
     ) -> HistoryResult<Vec<Conversation>> {
-        let transcripts =
-            self.admitted_transcripts(filter, None, self.max_scan, limit.max(1)).await?;
-        Ok(transcripts.into_iter().map(|transcript| transcript.conversation).collect())
+        let ids = self.admissible_ids(filter, None).await?;
+        let loaded = self
+            .load_admitted(
+                ids.ordered.into_iter().take(self.max_scan),
+                filter,
+                limit.max(1),
+            )
+            .await?;
+        Ok(loaded.into_iter().map(|transcript| transcript.conversation).collect())
     }
 
-    /// Search with the on-disk FTS5 indexes for narrowing, then rank and mask
-    /// the candidates exactly as the SDS8 store does.
+    /// Search: the candidates are narrowed on disk (an adapter source's by
+    /// its FTS5 indexes, Agent Harbor's own sources by the tokens their
+    /// records keep, as the SDS8 blind index narrows them), then ranked and
+    /// masked exactly as the SDS8 store does.
     pub async fn search(
         &self,
         query: &HistoryQuery,
@@ -735,13 +807,13 @@ impl Fts5HistoryStore {
         content: &dyn ContentFilter,
     ) -> HistoryResult<SearchOutcome> {
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-        // The candidates: the conversations either index matches, of the
-        // sources (and partition) the filter admits, the most recently active
-        // first, at most `max_candidates` of them, as the SDS8 store caps its
-        // blind-index candidates.
-        let transcripts = self
-            .admitted_transcripts(filter, Some(query), self.max_candidates, usize::MAX)
-            .await?;
+        let ids = self.admissible_ids(filter, Some(query)).await?;
+        let candidates: Vec<StoredId> = if ids.narrowed {
+            ids.ordered.into_iter().take(self.max_candidates).collect()
+        } else {
+            ids.ordered.into_iter().take(self.max_scan).collect()
+        };
+        let transcripts = self.load_admitted(candidates, filter, usize::MAX).await?;
         if transcripts.is_empty() {
             return Ok(SearchOutcome {
                 hits: Vec::new(),
@@ -771,72 +843,206 @@ impl Fts5HistoryStore {
         Ok(SearchOutcome { hits, masked })
     }
 
-    /// The transcripts of the conversations in the filter's sources (and
-    /// partition), the most recently active first, narrowed to those `query`
-    /// matches in either on-disk FTS5 index when there is a query. At most
-    /// `scan` rows are decoded; of those, the ones [`HistoryFilter::admits`]
-    /// are returned, at most `limit`.
-    ///
-    /// The narrowing runs inside the one statement as a subquery, so a query
-    /// that matches many conversations binds two MATCH strings, not one value
-    /// per match.
-    async fn admitted_transcripts(
+    /// The plaintext classification columns of every chat-session record,
+    /// as the SDS8 store reads them from its `chat_sessions`.
+    async fn own_rows(&self) -> HistoryResult<Vec<crate::chat_history::SessionIndexRow>> {
+        let rows = sqlx::query(
+            "SELECT session_id, session_kind, provider, profile_name, account_email, task_id, \
+                    updated_at \
+             FROM chat_sessions ORDER BY updated_at DESC, session_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(crate::chat_history::SessionIndexRow {
+                session_id: row.try_get("session_id")?,
+                session_kind: row.try_get::<Option<String>, _>("session_kind").ok().flatten(),
+                provider: row.try_get("provider")?,
+                profile_name: row.try_get("profile_name")?,
+                account_email: row.try_get::<Option<String>, _>("account_email").ok().flatten(),
+                task_id: row.try_get::<Option<String>, _>("task_id").ok().flatten(),
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The records whose tokens hold every character 3-gram of every word
+    /// of `words`: the SDS8 store's blind-index narrowing
+    /// (`EncryptedChatHistoryStore::trigram_candidates`), over the same
+    /// tokens kept in the clear; `None` when no word has a 3-gram.
+    async fn own_trigram_candidates(
+        &self,
+        words: &[String],
+    ) -> HistoryResult<Option<std::collections::BTreeSet<String>>> {
+        let trigrams: std::collections::BTreeSet<String> = words
+            .iter()
+            .flat_map(|word| crate::chat_history::extract_word_trigrams(word))
+            .collect();
+        if trigrams.is_empty() {
+            return Ok(None);
+        }
+        let mut intersection: Option<std::collections::BTreeSet<String>> = None;
+        for trigram in &trigrams {
+            let rows = sqlx::query(
+                "SELECT session_id FROM chat_session_tokens WHERE token = ? AND token_kind = ?",
+            )
+            .bind(trigram.as_str())
+            .bind(crate::chat_history::BlindTokenKind::Trigram.as_i32())
+            .fetch_all(&self.pool)
+            .await?;
+            let set: std::collections::BTreeSet<String> = rows
+                .iter()
+                .filter_map(|row| row.try_get::<String, _>("session_id").ok())
+                .collect();
+            intersection = Some(match intersection {
+                None => set,
+                Some(prev) => prev.intersection(&set).cloned().collect(),
+            });
+            if intersection.as_ref().is_some_and(std::collections::BTreeSet::is_empty) {
+                break;
+            }
+        }
+        Ok(intersection)
+    }
+
+    /// The stored conversations `filter` admits, the most recently active
+    /// first, in the SDS8 store's order: Agent Harbor's own sources from the
+    /// records' plaintext columns, the adapter sources from `conversations`,
+    /// merged by time with each table's own tie order kept. With a `query`,
+    /// both are narrowed when its words can narrow them (`narrowed`).
+    async fn admissible_ids(
         &self,
         filter: &HistoryFilter,
         query: Option<&HistoryQuery>,
-        scan: usize,
-        limit: usize,
-    ) -> HistoryResult<Vec<ConversationTranscript>> {
-        let Some((scope, scope_binds)) = scope_clause(filter) else {
-            return Ok(Vec::new());
-        };
-        let mut sql = format!("SELECT payload FROM conversations WHERE {scope}");
-        let mut matches: Vec<String> = Vec::new();
-        if let Some(query) = query {
-            sql.push_str(
-                " AND seq IN (SELECT rowid FROM conversations_words \
-                 WHERE conversations_words MATCH ?",
-            );
-            matches.push(query.fts_word_expression());
-            if let Some(expression) = query.fts_substring_expression() {
-                sql.push_str(
-                    " UNION SELECT rowid FROM conversations_subs \
-                     WHERE conversations_subs MATCH ?",
-                );
-                matches.push(expression);
+    ) -> HistoryResult<AdmissibleIds> {
+        let admitted = |source: &str| filter.sources.iter().any(|s| s == source);
+        // Both kinds are narrowed exactly when a word of the query has a
+        // 3-gram, as the SDS8 store's blind indexes narrow both or neither.
+        let narrowed = query.is_some_and(|query| {
+            query
+                .index_words()
+                .iter()
+                .any(|word| !crate::chat_history::extract_word_trigrams(word).is_empty())
+        });
+        let own_narrowed = match query {
+            Some(query) if narrowed && wants_own_sources(filter) => {
+                self.own_trigram_candidates(&query.index_words()).await?
             }
-            sql.push(')');
+            _ => None,
+        };
+        let mut ordered: Vec<(String, StoredId)> = Vec::new();
+        if wants_own_sources(filter) {
+            for row in self.own_rows().await? {
+                let (source, _) = classify_index_row(&row);
+                if !admitted(source) {
+                    continue;
+                }
+                if narrowed
+                    && own_narrowed.as_ref().is_some_and(|ids| !ids.contains(&row.session_id))
+                {
+                    continue;
+                }
+                ordered.push((
+                    crate::chat_history::normalize_chat_timestamp(&row.updated_at),
+                    StoredId::Chat(row.session_id),
+                ));
+            }
         }
-        sql.push_str(" ORDER BY activity DESC, id LIMIT ?");
-        let mut statement = sqlx::query(&sql);
-        for value in scope_binds.iter().chain(matches.iter()) {
-            statement = statement.bind(value.as_str());
-        }
-        let rows = statement
-            .bind(i64::try_from(scan).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| match query {
+        if let Some((scope, binds)) = adapter_scope_clause(filter) {
+            let mut sql = format!("SELECT id, activity FROM conversations WHERE {scope}");
+            let mut matches: Vec<String> = Vec::new();
+            if let (true, Some(query)) = (narrowed, query) {
+                sql.push_str(
+                    " AND seq IN (SELECT rowid FROM conversations_words \
+                     WHERE conversations_words MATCH ?",
+                );
+                matches.push(query.fts_word_expression());
+                if let Some(expression) = query.fts_substring_expression() {
+                    sql.push_str(
+                        " UNION SELECT rowid FROM conversations_subs \
+                         WHERE conversations_subs MATCH ?",
+                    );
+                    matches.push(expression);
+                }
+                sql.push(')');
+            }
+            sql.push_str(" ORDER BY activity DESC, id");
+            let mut statement = sqlx::query(&sql);
+            for value in binds.iter().chain(matches.iter()) {
+                statement = statement.bind(value.as_str());
+            }
+            let rows = statement.fetch_all(&self.pool).await.map_err(|error| match query {
                 // FTS5 refuses a MATCH string it cannot parse; the query
-                // compiler quotes every term, so this is a defect, reported as
-                // an invalid query rather than a store failure.
+                // compiler quotes every term, so this is a defect, reported
+                // as an invalid query rather than a store failure.
                 Some(_) => HistoryError::InvalidQuery(format!(
                     "the search index refused the query: {error}"
                 )),
                 None => HistoryError::from(error),
             })?;
+            for row in rows {
+                ordered.push((
+                    row.try_get("activity")?,
+                    StoredId::Adapter(row.try_get("id")?),
+                ));
+            }
+        }
+        // Stable, so each table's own tie order stays.
+        ordered.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(AdmissibleIds {
+            ordered: ordered.into_iter().map(|(_, id)| id).collect(),
+            narrowed,
+        })
+    }
+
+    /// One stored conversation: an adapter source's from `conversations`, an
+    /// own source's derived from its record ([`super::transcript_of`]).
+    async fn load(&self, id: &StoredId) -> HistoryResult<Option<ConversationTranscript>> {
+        match id {
+            StoredId::Adapter(id) => self.adapter_transcript(id).await,
+            StoredId::Chat(id) => Ok(crate::history::ChatSessionStore::get_session(self, id)
+                .await?
+                .map(transcript_of)),
+        }
+    }
+
+    /// The conversations of `ids` that `filter` admits, in the order given,
+    /// at most `limit`.
+    async fn load_admitted(
+        &self,
+        ids: impl IntoIterator<Item = StoredId>,
+        filter: &HistoryFilter,
+        limit: usize,
+    ) -> HistoryResult<Vec<ConversationTranscript>> {
         let mut out = Vec::new();
-        for row in rows {
+        for id in ids {
             if out.len() >= limit {
                 break;
             }
-            let payload: Vec<u8> = row.try_get("payload")?;
-            let transcript = transcript_from_payload(&payload)?;
+            let Some(transcript) = self.load(&id).await? else {
+                continue;
+            };
             if filter.admits(&transcript.conversation) {
                 out.push(transcript);
             }
         }
         Ok(out)
+    }
+
+    /// An adapter source's conversation stored under `id` in
+    /// `conversations`.
+    async fn adapter_transcript(&self, id: &str) -> HistoryResult<Option<ConversationTranscript>> {
+        let row = sqlx::query("SELECT payload FROM conversations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let payload: Vec<u8> = row.try_get("payload")?;
+        Ok(Some(transcript_from_payload(&payload)?))
     }
 
     /// Write a cursor row as it is, keeping an existing row unchanged unless
@@ -883,67 +1089,52 @@ fn into_store_error(error: HistoryError) -> ChatHistoryError {
 #[async_trait::async_trait]
 impl HistoryStore for Fts5HistoryStore {
     async fn sources(&self, filter: &HistoryFilter) -> HistoryResult<HistorySources> {
-        // Counted from the columns, without decoding a payload. Every source
-        // the filter names is listed, empty or not, as the SDS8 store lists
-        // them; a partition is counted for the sources that have them.
-        let mut by_source: BTreeMap<String, (u64, BTreeMap<String, u64>, Option<String>)> =
-            BTreeMap::new();
+        // Counted from the columns, without decoding a payload: Agent
+        // Harbor's own sources from the records' classification columns, as
+        // the SDS8 store counts them, the adapter sources from
+        // `conversations`. Every source the filter names is listed, empty or
+        // not; a partition is counted for the sources that have them.
+        let rows = if wants_own_sources(filter) {
+            self.own_rows().await?
+        } else {
+            Vec::new()
+        };
+        let mut by_source = tally_own_rows(&rows, filter);
         for source in &filter.sources {
-            if HISTORY_MODEL_SOURCES.contains(&source.as_str()) {
+            if ADAPTER_SOURCES.contains(&source.as_str()) {
                 by_source.insert(source.clone(), (0, BTreeMap::new(), None));
             }
         }
-        let Some((scope, binds)) = scope_clause(filter) else {
-            return Ok(HistorySources {
-                sources: Vec::new(),
-            });
-        };
-        let sql = format!(
-            "SELECT source, partition, COUNT(*) AS n, MAX(activity) AS latest \
-             FROM conversations WHERE {scope} GROUP BY source, partition"
-        );
-        let mut statement = sqlx::query(&sql);
-        for value in &binds {
-            statement = statement.bind(value.as_str());
-        }
-        for row in statement.fetch_all(&self.pool).await? {
-            let source: String = row.try_get("source")?;
-            let partition: Option<String> = row.try_get("partition")?;
-            let count = u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or_default();
-            let latest: Option<String> = row.try_get("latest")?;
-            let Some(entry) = by_source.get_mut(&source) else {
-                continue;
-            };
-            entry.0 += count;
-            if let Some(partition) = partition {
-                *entry.1.entry(partition).or_default() += count;
+        if let Some((scope, binds)) = adapter_scope_clause(filter) {
+            let sql = format!(
+                "SELECT source, partition, COUNT(*) AS n, MAX(activity) AS latest \
+                 FROM conversations WHERE {scope} GROUP BY source, partition"
+            );
+            let mut statement = sqlx::query(&sql);
+            for value in &binds {
+                statement = statement.bind(value.as_str());
             }
-            if latest
-                .as_ref()
-                .is_some_and(|latest| entry.2.as_ref().is_none_or(|seen| seen < latest))
-            {
-                entry.2 = latest;
+            for row in statement.fetch_all(&self.pool).await? {
+                let source: String = row.try_get("source")?;
+                let partition: Option<String> = row.try_get("partition")?;
+                let count = u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or_default();
+                let latest: Option<String> = row.try_get("latest")?;
+                let Some(entry) = by_source.get_mut(&source) else {
+                    continue;
+                };
+                entry.0 += count;
+                if let Some(partition) = partition {
+                    *entry.1.entry(partition).or_default() += count;
+                }
+                if latest
+                    .as_ref()
+                    .is_some_and(|latest| entry.2.as_ref().is_none_or(|seen| seen < latest))
+                {
+                    entry.2 = latest;
+                }
             }
         }
-        Ok(HistorySources {
-            sources: by_source
-                .into_iter()
-                .map(
-                    |(source, (conversations, partitions, last_activity))| HistorySourceSummary {
-                        source,
-                        conversations,
-                        partitions: partitions
-                            .into_iter()
-                            .map(|(partition, conversations)| HistoryPartitionSummary {
-                                partition,
-                                conversations,
-                            })
-                            .collect(),
-                        last_activity,
-                    },
-                )
-                .collect(),
-        })
+        Ok(sources_of(by_source))
     }
 
     async fn conversations(
@@ -969,9 +1160,13 @@ impl HistoryStore for Fts5HistoryStore {
         id: &str,
         filter: &HistoryFilter,
     ) -> HistoryResult<Option<ConversationTranscript>> {
-        Ok(Fts5HistoryStore::transcript(self, id)
-            .await?
-            .filter(|transcript| filter.admits(&transcript.conversation)))
+        // An adapter conversation's id is minted by the store, so it is
+        // looked up there first; every other id is a chat session's.
+        let transcript = match self.adapter_transcript(id).await? {
+            Some(transcript) => Some(transcript),
+            None => self.load(&StoredId::Chat(id.to_string())).await?,
+        };
+        Ok(transcript.filter(|transcript| filter.admits(&transcript.conversation)))
     }
 
     async fn sync_cursor(
@@ -1009,8 +1204,14 @@ impl HistoryStore for Fts5HistoryStore {
                 self.upsert_adapter_transcript(&id_key, transcript).await?;
             }
         } else {
+            // Agent Harbor's own sources are chat-session records, written as
+            // the SDS8 store writes them (`super::request_of`).
             for transcript in &page.conversations {
-                self.upsert_transcript(transcript).await?;
+                crate::history::ChatSessionStore::upsert_session(
+                    self,
+                    &super::request_of(transcript, page.account.as_ref())?,
+                )
+                .await?;
             }
         }
         let previous =
