@@ -423,6 +423,12 @@ impl JsonRpcPeer {
         self.child.lock().await.as_ref().and_then(Child::id)
     }
 
+    /// Whether the agent's stdout has closed: the agent exited, or is
+    /// exiting, and no request can be answered any more.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Send a request and wait for its result.
     ///
     /// `timeout` bounds the whole exchange: writing the request (an agent
@@ -437,7 +443,7 @@ impl JsonRpcPeer {
         timeout: Duration,
     ) -> Result<Value, PeerError> {
         let deadline = Instant::now() + timeout;
-        if self.closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return Err(PeerError::Closed(method.to_string()));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);

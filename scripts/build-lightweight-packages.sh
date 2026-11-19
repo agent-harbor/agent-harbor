@@ -173,6 +173,21 @@ collect_binaries() {
   llm_api_proxy_portable=$(nix build .#llm-api-proxy-portable --print-out-paths --out-link "${staging_dir}/.gcroots/llm-api-proxy-portable")
   cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
 
+  # oq, the Org query/schema CLI the TypeScript plan readers run, at the
+  # revision Cargo.lock pins for org-query (static musl). It ships beside `ah`,
+  # which names it in AH_OQ_BIN for the processes it starts.
+  local oq_portable
+  oq_portable=$(nix build .#oq-portable --print-out-paths --out-link "${staging_dir}/.gcroots/oq-portable")
+  cp "${oq_portable}/bin/oq" "${staging_dir}/bin/"
+
+  # The built-in SaaS connector server (static musl, built without the
+  # test-only `test-hooks` feature). It ships beside `ah`, the only place the
+  # Connector Tool Gateway starts it from (decision S,
+  # specs/Department-SaaS-Connectors.md § The connector server).
+  local ah_mcp_connector_portable
+  ah_mcp_connector_portable=$(nix build .#ah-mcp-connector-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ah-mcp-connector-portable")
+  cp "${ah_mcp_connector_portable}/bin/ah-mcp-connector" "${staging_dir}/bin/"
+
   # AI coding tools
   local ai_tools_portable
   ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --out-link "${staging_dir}/.gcroots/ai-coding-agents-portable")
@@ -254,6 +269,8 @@ build_package() {
   local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
   local LAUNCHER_DIR="${PROJECT_ROOT}/packaging/nfpm/launchers"
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
+  # APR-AREQ6: the polkit action that confirms the person on Linux.
+  local POLKIT_DIR="${PROJECT_ROOT}/packaging/linux/polkit"
   # M3: ah-lib standard library directory
   local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
   # M2: Electron app and desktop entry directories.
@@ -294,6 +311,7 @@ build_package() {
     -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
     -e "s|\${LAUNCHER_DIR}|${LAUNCHER_DIR}|g" \
     -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
+    -e "s|\${POLKIT_DIR}|${POLKIT_DIR}|g" \
     -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
     -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \

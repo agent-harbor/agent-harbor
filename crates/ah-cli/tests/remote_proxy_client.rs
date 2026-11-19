@@ -194,6 +194,7 @@ impl Server {
             access: ServerAccessContext {
                 user_config_path: catalog,
                 credentials_dir: None,
+                catalog_read: ah_cli::server_catalog::CatalogRead::MigrateInlineKeys,
             },
             _dir: dir,
         };
@@ -529,6 +530,8 @@ fn params() -> CaptureSessionParams {
         llm_policy: None,
         continues_native_session: None,
         manager_feed: None,
+        selection_strategy: None,
+        prefix_normalization: None,
     }
 }
 
@@ -1880,6 +1883,7 @@ fn catalog_for(dir: &Path, url: &str, api_key: &str) -> ServerAccessContext {
     ServerAccessContext {
         user_config_path: catalog,
         credentials_dir: None,
+        catalog_read: ah_cli::server_catalog::CatalogRead::MigrateInlineKeys,
     }
 }
 

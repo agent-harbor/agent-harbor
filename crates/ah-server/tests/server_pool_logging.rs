@@ -192,6 +192,7 @@ fn pool_with(url: &str, config: ServerPoolConfig) -> ServerConnectionPool {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         },
     )]);
     pool.reconcile(&catalog);
@@ -388,6 +389,7 @@ async fn a_local_network_refusal_is_reported_once_at_error_with_its_remedy() {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         },
     )]));
 

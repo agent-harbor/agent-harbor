@@ -138,7 +138,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
 
       {/* Panel */}
       <div class="fixed inset-x-0 top-[15%] z-50 mx-auto w-full max-w-2xl px-4">
-        <div class="overflow-hidden rounded-xl border border-bdr-subtle bg-surface-page shadow-2xl">
+        <div class="popup-surface overflow-hidden rounded-xl">
           {/* Search input */}
           <div class="flex items-center border-b border-bdr-subtle px-4">
             <svg

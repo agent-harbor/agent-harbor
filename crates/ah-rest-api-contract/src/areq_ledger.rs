@@ -1,0 +1,549 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Wire types of the AREQ ledger and the Manager conversations
+//! (`specs/REST-Service/API.md` § AREQ Ledger and Manager Conversations;
+//! `specs/Manager-Agent.md` `FM-AREQ39`..`FM-AREQ49`).
+//!
+//! The ledger is computed by `ah-areq-ledger` from files, git and records;
+//! these types are only its JSON shape, shared by the REST server, the
+//! `ah agent areq` / `ah agent conversation` commands (`--json`) and the
+//! WebUI's typed client.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Where an AREQ stands (`FM-AREQ42`). The first eight are the delivery path,
+/// in order; the last three are terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AreqStage {
+    Proposed,
+    Approved,
+    Planned,
+    Implemented,
+    Reviewed,
+    MergedIntoAgents,
+    LandedOnMainline,
+    Shipped,
+    Rejected,
+    Superseded,
+    Withdrawn,
+}
+
+impl AreqStage {
+    /// Every stage, path first, then the terminal ones.
+    pub const ALL: [AreqStage; 11] = [
+        AreqStage::Proposed,
+        AreqStage::Approved,
+        AreqStage::Planned,
+        AreqStage::Implemented,
+        AreqStage::Reviewed,
+        AreqStage::MergedIntoAgents,
+        AreqStage::LandedOnMainline,
+        AreqStage::Shipped,
+        AreqStage::Rejected,
+        AreqStage::Superseded,
+        AreqStage::Withdrawn,
+    ];
+
+    /// The stage's wire name (`merged_into_agents`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AreqStage::Proposed => "proposed",
+            AreqStage::Approved => "approved",
+            AreqStage::Planned => "planned",
+            AreqStage::Implemented => "implemented",
+            AreqStage::Reviewed => "reviewed",
+            AreqStage::MergedIntoAgents => "merged_into_agents",
+            AreqStage::LandedOnMainline => "landed_on_mainline",
+            AreqStage::Shipped => "shipped",
+            AreqStage::Rejected => "rejected",
+            AreqStage::Superseded => "superseded",
+            AreqStage::Withdrawn => "withdrawn",
+        }
+    }
+
+    /// Parse a wire name; `None` for anything else.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|stage| stage.as_str() == name)
+    }
+
+    /// Rejected, superseded and withdrawn: the AREQ left the path for good.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            AreqStage::Rejected | AreqStage::Superseded | AreqStage::Withdrawn
+        )
+    }
+
+    /// In the undelivered inventory (`FM-AREQ44`): approved and not yet
+    /// shipped, and not terminal.
+    pub fn is_undelivered(self) -> bool {
+        !self.is_terminal() && self != AreqStage::Proposed && self != AreqStage::Shipped
+    }
+}
+
+/// A milestone that plans an AREQ's delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqMilestoneRef {
+    /// Repository holding the milestones file.
+    pub repo: String,
+    /// The milestones file, relative to its repository.
+    pub file: String,
+    /// The milestone id (`FM15`).
+    pub id: String,
+    pub title: String,
+    /// Its `:status:` as written (`planned`, `in_progress`, `completed`, ...).
+    pub status: String,
+}
+
+/// How an approved AREQ's spec edit is landing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AreqLandingState {
+    /// Approval recorded; the spec edit is not prepared or not pushed yet.
+    Pending,
+    /// Pushed to a branch registered with the landing queue.
+    Queued,
+    /// The spec edit is on the repository's integration branch.
+    Landed,
+    /// A pull request to `latest` is open.
+    PrOpen,
+    /// The pull request merged.
+    Merged,
+    /// Preparing or pushing the edit failed; `message` says why.
+    Failed,
+}
+
+/// Through which route the spec edit lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AreqLandingVia {
+    LandQueue,
+    PullRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqLanding {
+    pub state: AreqLandingState,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub via: AreqLandingVia,
+    pub url: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqApproval {
+    pub at: DateTime<Utc>,
+    /// The id approval assigned to a proposal (`FM-AREQ50`).
+    pub assigned_id: Option<String>,
+    pub landing: Option<AreqLanding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqRejection {
+    pub at: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
+}
+
+/// One AREQ of the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqEntry {
+    /// `<repo>:<ID>` for a committed AREQ, `proposal:<slug>` for a proposal.
+    pub key: String,
+    /// `<NS>-AREQ<n>`; `None` for a proposal not yet approved.
+    pub id: Option<String>,
+    pub namespace: Option<String>,
+    pub repo: String,
+    /// The governing spec file (a proposal: the file it targets).
+    pub spec_path: Option<String>,
+    pub title: String,
+    /// The card body, Markdown, without the heading line.
+    pub text: String,
+    pub stage: AreqStage,
+    /// When the ledger first saw this stage; `None` when unknown.
+    pub stage_since: Option<DateTime<Utc>>,
+    pub stuck: bool,
+    pub superseded_by: Option<String>,
+    /// Shown in every session's changes sidebar.
+    pub global: bool,
+    /// The role branches whose spec files hold the heading.
+    pub branches: Vec<String>,
+    pub milestones: Vec<AreqMilestoneRef>,
+    pub sessions: Vec<String>,
+    pub initiative: Option<String>,
+    pub conversation_id: Option<String>,
+    pub origin: Option<String>,
+    pub proposed_by: Option<String>,
+    pub proposed_at: Option<DateTime<Utc>>,
+    pub approval: Option<AreqApproval>,
+    pub rejection: Option<AreqRejection>,
+}
+
+/// A repository the ledger could not read completely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqLedgerError {
+    pub repo: Option<String>,
+    pub message: String,
+}
+
+/// `GET /api/v1/areqs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqListResponse {
+    /// Changes whenever any entry of the whole ledger changes.
+    pub revision: String,
+    pub computed_at: DateTime<Utc>,
+    /// `false` when a repository could not be read.
+    pub complete: bool,
+    pub errors: Vec<AreqLedgerError>,
+    /// Over the whole ledger: one key per stage, plus `undelivered` and `stuck`.
+    pub counts: BTreeMap<String, u64>,
+    pub items: Vec<AreqEntry>,
+}
+
+/// `PATCH /api/v1/areqs/{key}` and the optional body of `approve`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqRewordRequest {
+    pub title: Option<String>,
+    pub text: Option<String>,
+}
+
+/// The optional body of `POST /api/v1/areqs/{key}/reject`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AreqRejectRequest {
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Manager conversations (FM-AREQ45..FM-AREQ49)
+// ---------------------------------------------------------------------------
+
+/// Why a conversation exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationOrigin {
+    Operator,
+    Event,
+    Schedule,
+    Split,
+}
+
+/// A conversation's state (`FM-AREQ46`). `Hidden` is computed: a settled
+/// conversation older than the hide delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationState {
+    Active,
+    Settled,
+    Hidden,
+}
+
+/// Who wrote a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TurnAuthor {
+    Operator,
+    Manager,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTurn {
+    /// 1-based, dense per conversation.
+    pub seq: u64,
+    pub author: TurnAuthor,
+    pub text: String,
+    pub at: DateTime<Utc>,
+    /// The event fork that served a Manager turn.
+    pub fork_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationLastTurn {
+    pub seq: u64,
+    pub author: TurnAuthor,
+    /// The turn's first 200 characters.
+    pub preview: String,
+    pub at: DateTime<Utc>,
+}
+
+/// What in a conversation waits on the operator (its badge).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationWaiting {
+    pub proposed_areqs: u64,
+    /// Open feedback requests of the conversation's forks (0 until the
+    /// conversation's forks are linked to the inbox).
+    pub feedback_requests: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub id: String,
+    pub title: String,
+    pub origin: ConversationOrigin,
+    pub origin_reason: Option<String>,
+    pub split_from: Option<String>,
+    pub state: ConversationState,
+    pub created_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
+    pub settled_at: Option<DateTime<Utc>>,
+    pub settle_note: Option<String>,
+    /// `settledAt` plus the hide delay, while settled.
+    pub hides_at: Option<DateTime<Utc>>,
+    pub unread: bool,
+    pub turn_count: u64,
+    pub last_turn: Option<ConversationLastTurn>,
+    pub waiting: ConversationWaiting,
+    pub summary: Option<String>,
+    /// The live event fork serving the current turn, when there is one.
+    pub current_session_id: Option<String>,
+}
+
+/// A conversation with all its turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    #[serde(flatten)]
+    pub summary: ConversationSummary,
+    pub turns: Vec<ConversationTurn>,
+}
+
+/// `GET /api/v1/manager/conversations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationListResponse {
+    pub items: Vec<ConversationSummary>,
+    pub hide_settled_after_secs: u64,
+}
+
+/// `POST /api/v1/manager/conversations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateConversationRequest {
+    pub message: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// `operator` (the default) for the WebUI; the Manager sends `event`,
+    /// `schedule` or `split`, and its message is then a Manager turn.
+    #[serde(default)]
+    pub origin: Option<ConversationOrigin>,
+    #[serde(default)]
+    pub split_from: Option<String>,
+    #[serde(default)]
+    pub origin_reason: Option<String>,
+}
+
+/// `POST /api/v1/manager/conversations/{id}/turns`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PostTurnRequest {
+    pub text: String,
+    /// `operator` (the default) or `manager`; a Manager turn comes from
+    /// `ah agent conversation` in a Manager session.
+    #[serde(default)]
+    pub author: Option<TurnAuthor>,
+    /// The event fork that served a Manager turn.
+    #[serde(default)]
+    pub fork_session_id: Option<String>,
+}
+
+/// `GET /api/v1/manager/conversations/{id}/turns`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTurnsResponse {
+    pub items: Vec<ConversationTurn>,
+}
+
+/// `POST /api/v1/manager/conversations/{id}/settle`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SettleConversationRequest {
+    pub note: Option<String>,
+}
+
+/// `POST /api/v1/manager/conversations/{id}/read`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarkConversationReadRequest {
+    pub seq: Option<u64>,
+}
+
+/// `PATCH /api/v1/manager/conversations/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RenameConversationRequest {
+    pub title: String,
+}
+
+// ---------------------------------------------------------------------------
+// Initiatives and their campaigns (WebUI-PRD.md WHOME-AREQ2 item 2)
+// ---------------------------------------------------------------------------
+
+/// A campaign's state, computed from its milestones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CampaignState {
+    /// No milestone started.
+    Planned,
+    /// Some milestone started or completed, not all completed.
+    Running,
+    /// Every milestone completed, or the plan says it is done.
+    Completed,
+}
+
+/// One milestones campaign: a `.milestones.org` plan and its progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Campaign {
+    /// `<repo>:<plan path>`.
+    pub id: String,
+    pub title: String,
+    pub repo: String,
+    /// The milestones file, relative to its repository.
+    pub plan_path: String,
+    /// The branch it was read at (the repository's unstable branch, or mainline).
+    pub branch: String,
+    pub state: CampaignState,
+    pub milestones_completed: u64,
+    pub milestones_total: u64,
+    /// The plan's `:current_milestone:`, else its first milestone not completed.
+    pub current_milestone: Option<String>,
+    /// The plan's `:manager:` (the campaign manager's alias).
+    pub manager: Option<String>,
+    /// Sessions working on it, as AREQ records name them (more sources later).
+    pub session_ids: Vec<String>,
+}
+
+/// An initiative: the campaigns of one `:initiative:`, or one plan alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Initiative {
+    /// `initiative:<name>`, or the campaign id for a plan with no initiative.
+    pub id: String,
+    pub title: String,
+    /// `running` when any campaign runs, `completed` when all completed.
+    pub state: CampaignState,
+    pub campaigns: Vec<Campaign>,
+    /// Undelivered AREQs whose record names this initiative.
+    pub undelivered_areqs: u64,
+}
+
+/// `GET /api/v1/initiatives`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InitiativeListResponse {
+    pub computed_at: DateTime<Utc>,
+    pub items: Vec<Initiative>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_wire_names_round_trip() {
+        for stage in AreqStage::ALL {
+            let json = serde_json::to_string(&stage).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", stage.as_str()));
+            assert_eq!(AreqStage::parse(stage.as_str()), Some(stage));
+        }
+        assert_eq!(AreqStage::parse("merged into agents"), None);
+    }
+
+    #[test]
+    fn undelivered_is_approved_up_to_but_not_shipped() {
+        let undelivered: Vec<_> =
+            AreqStage::ALL.into_iter().filter(|s| s.is_undelivered()).collect();
+        assert_eq!(
+            undelivered,
+            vec![
+                AreqStage::Approved,
+                AreqStage::Planned,
+                AreqStage::Implemented,
+                AreqStage::Reviewed,
+                AreqStage::MergedIntoAgents,
+                AreqStage::LandedOnMainline,
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_flattens_its_summary() {
+        let at = DateTime::parse_from_rfc3339("2026-11-18T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let conversation = Conversation {
+            summary: ConversationSummary {
+                id: "conv_1".into(),
+                title: "t".into(),
+                origin: ConversationOrigin::Operator,
+                origin_reason: None,
+                split_from: None,
+                state: ConversationState::Active,
+                created_at: at,
+                last_activity_at: at,
+                settled_at: None,
+                settle_note: None,
+                hides_at: None,
+                unread: false,
+                turn_count: 0,
+                last_turn: None,
+                waiting: ConversationWaiting::default(),
+                summary: None,
+                current_session_id: None,
+            },
+            turns: vec![],
+        };
+        let value = serde_json::to_value(&conversation).unwrap();
+        assert_eq!(value["id"], "conv_1");
+        assert_eq!(value["lastActivityAt"], "2026-11-18T09:00:00Z");
+        assert!(value["turns"].as_array().unwrap().is_empty());
+    }
+}

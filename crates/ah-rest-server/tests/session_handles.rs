@@ -790,3 +790,117 @@ async fn sh_areq5_create_with_a_held_name_names_the_holder() {
     );
     hub.stop().await;
 }
+
+/// The ids of a list answer's items, sorted.
+fn listed_ids(list: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = list["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+/// `GET /api/v1/sessions` narrows by handle, by manager and by parent
+/// (`specs/REST-Service/API.md` § List Sessions): a full handle in its
+/// scope, a name in every scope, the `@<manager>` suffix of the name, and
+/// the direct children of a session. The total counts only the matches, so
+/// a narrowed list pages like any other, and a value that cannot be a
+/// handle or a manager is refused rather than matching nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_filters_by_handle_manager_and_parent() {
+    let mut hub = Hub::start("list-identity-filters").await;
+    three_hosts(&mut hub).await;
+    let (status, _) = hub
+        .register(
+            "s-a-boss",
+            "origin-a",
+            running("host-a", Some("other@boss")),
+        )
+        .await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    // A child, shown as `host-a:term@mgr.corner`, holds no handle of its own.
+    let (status, _) = hub.register("s-a-term.corner", "origin-a", running("host-a", None)).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    // `s-b-term` is a child of `s-a-term` (`parentSessionIds`), and
+    // `s-a-boss` a child of a session whose id differs only in case.
+    hub.execute("UPDATE sessions SET parent_session_ids = '[\"s-a-term\"]' WHERE id = 's-b-term'")
+        .await;
+    hub.execute("UPDATE sessions SET parent_session_ids = '[\"S-A-TERM\"]' WHERE id = 's-a-boss'")
+        .await;
+
+    for (query, expected) in [
+        (vec![("handle", "host-a:term@mgr")], vec!["s-a-term"]),
+        (vec![("handle", "@term@mgr")], vec!["s-a-term", "s-b-term"]),
+        (vec![("handle", "term@mgr")], vec!["s-a-term", "s-b-term"]),
+        (vec![("handle", "solo")], vec!["prefix-session-solo"]),
+        (vec![("handle", "host-c:term@mgr")], vec![]),
+        (vec![("handle", "host-a:term@mgr.corner")], vec![]),
+        (vec![("manager", "mgr.corner")], vec![]),
+        (vec![("manager", "mgr")], vec!["s-a-term", "s-b-term"]),
+        (vec![("manager", "@boss")], vec!["s-a-boss"]),
+        (vec![("manager", "boss"), ("handle", "@term@mgr")], vec![]),
+        (vec![("parentSessionId", "s-a-term")], vec!["s-b-term"]),
+        (
+            vec![("parentSessionId", "s-a-term"), ("manager", "mgr")],
+            vec!["s-b-term"],
+        ),
+    ] {
+        let (status, list) = hub.get("/api/v1/sessions", &query).await;
+        assert_eq!(status, 200, "{query:?}: {}", hub.hint());
+        assert_eq!(listed_ids(&list), expected, "{query:?}: {}", hub.hint());
+        assert_eq!(list["total"], expected.len(), "{query:?}: {}", hub.hint());
+    }
+
+    // A narrowed list pages: one of two per page, the total still two.
+    let (status, list) = hub.get("/api/v1/sessions", &[("manager", "mgr"), ("perPage", "1")]).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(listed_ids(&list).len(), 1, "{}", hub.hint());
+    assert_eq!(list["total"], 2, "{}", hub.hint());
+
+    for query in [
+        [("handle", "Not A Handle")],
+        [("manager", "a@b")],
+        [("manager", "")],
+        [("parentSessionId", "")],
+    ] {
+        let (status, _) = hub.get("/api/v1/sessions", &query).await;
+        assert_eq!(status, 400, "{query:?}: {}", hub.hint());
+    }
+    hub.stop().await;
+}
+
+/// A `{id}` reference the store fails to read is answered `503`, not the
+/// route's `404` (`specs/REST-Service/API.md` § Get Session): a store that
+/// cannot answer has not shown that the handle names nothing, and the CLI
+/// reported such a `404` for a handle `ah session list` was showing.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq7_a_path_reference_the_store_cannot_read_is_not_a_404() {
+    let mut hub = Hub::start("sh-areq7-store-failure").await;
+    three_hosts(&mut hub).await;
+    let (status, body) = hub.get("/api/v1/sessions/host-a:term@mgr", &[]).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(body["id"], "s-a-term", "{}", hub.hint());
+
+    // The handle table becomes unreadable: the reference cannot be resolved.
+    hub.execute("ALTER TABLE session_handles RENAME TO session_handles_unreadable")
+        .await;
+    let (status, body) = hub.get("/api/v1/sessions/host-a:term@mgr", &[]).await;
+    assert_eq!(status, 503, "{}", hub.hint());
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("host-a:term@mgr"),
+        "{detail}: {}",
+        hub.hint()
+    );
+    assert!(
+        !detail.contains("session_handles"),
+        "no store detail before authentication: {detail}"
+    );
+    hub.stop().await;
+}

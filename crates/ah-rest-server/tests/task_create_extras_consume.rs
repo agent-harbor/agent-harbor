@@ -21,9 +21,26 @@
 //!
 //! `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`
 //! drives the same seam with a connector Extension (Department SaaS Connectors
-//! operator decisions C and B). No test double is used in either test: the store, the
-//! manifests and the workspace are real directories and the database is a real
-//! in-memory one.
+//! operator decisions C and B).
+//!
+//! The M7f tests (`a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`,
+//! `a_rest_task_without_shield_patterns_is_not_refused_at_launch`,
+//! `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`) drive
+//! the production `TaskExecutor`, the server's resolution and the same seam
+//! with connectors that declare `shield_patterns` (operator decision E).
+//!
+//! `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`
+//! drives the server's resolution and the same seam with a credentialed
+//! connector in a `third_party_no_store` session (operator decision F3).
+//!
+//! No test double is used: the executor, the session store, the Extension
+//! store, the manifests and the workspace are the production ones over real
+//! directories, and the database is a real in-memory one. One substitution:
+//! `a_rest_task_without_shield_patterns_is_not_refused_at_launch` points
+//! `GATEWAY_EXECUTABLE_ENV` at the test binary, because consumption resolves
+//! the Connector Tool Gateway's `ah` for every connector before reading its
+//! MCP servers and no `ah` binary is built for this crate's tests; the
+//! fixture connectors declare no MCP server, so the path is never executed.
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
@@ -31,6 +48,7 @@ mod failure_log;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ah_config_types::session_trust::ThirdPartyGrantPresence;
 use ah_domain_types::AgentSoftware;
 use ah_extensions as ah_extras;
 use ah_extras::InMemoryEntitlementSource;
@@ -281,7 +299,7 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
             .replace("name = \"stripe-finance\"", &format!("name = \"{name}\""));
         if credential {
             manifest.push_str(
-                "\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                "\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
                  inject_as = { env = \"STRIPE_API_KEY\" }\n",
             );
         }
@@ -355,4 +373,597 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
     assert!(message.contains("no Agent Harbor session id"), "{message}");
     assert!(!message.contains("cleartext"), "{message}");
     assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Department SaaS Connectors M7f (operator decision E): connector
+// `shield_patterns` run only in the session's LLM proxy, and no launch route of
+// the REST server hands them to one, so a task whose connectors declare any is
+// refused. No test double: the executor, the session store, the database, the
+// Extension store and the manifests are the production ones over real
+// directories and an in-memory database.
+// ---------------------------------------------------------------------------
+
+/// A read-only connector manifest declaring `patterns` as its
+/// `shield_patterns`. It declares no MCP server, so the Connector Tool Gateway
+/// never runs; the refusal under test depends only on the policy's patterns.
+fn shield_connector_manifest(name: &str, patterns: &[&str]) -> String {
+    let list: Vec<String> = patterns.iter().map(|p| format!("\"{p}\"")).collect();
+    format!(
+        "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name} connector\"\n\
+         categories = [\"saas-connector\"]\n\n[[skills]]\npath = \"SKILL.md\"\n\n\
+         [connector_policy]\ndepartment = \"finance\"\n\
+         allowed_egress_hosts = [\"api.{name}.example\"]\n\
+         read_only_tools = [\"{name}.records.list\"]\nforbidden_tools = [\"*\"]\n\
+         shield_patterns = [{}]\n",
+        list.join(", ")
+    )
+}
+
+/// Install the connector `name` (with a marker skill) into `root`.
+fn install_shield_connector(root: &Path, name: &str, patterns: &[&str]) {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("extra.toml"),
+        shield_connector_manifest(name, patterns),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\n---\n# {name}\n\nmarker-{name}\n"),
+    )
+    .unwrap();
+}
+
+/// A REST task request for one Claude session in `workspace`, in place (no
+/// snapshot provider), naming `connector` in `extras.with`.
+fn connector_task_request(
+    workspace: &Path,
+    connector: &str,
+) -> ah_rest_api_contract::CreateTaskRequest {
+    use ah_domain_types::{AgentChoice, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+    CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: "m7f shield-pattern connector".into(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".into(),
+            },
+            model: "sonnet".into(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("sonnet".into()),
+            acp_stdio_launch_command: None,
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: ah_rest_api_contract::OutputConfig::default(),
+        task_executor: None,
+        extras: Some(ExtrasRequest {
+            with: vec![ExtrasWithEntry::name(connector)],
+            ..ExtrasRequest::default()
+        }),
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        origin: None,
+        sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
+    }
+}
+
+/// M7f: a REST task naming a connector that declares `shield_patterns` is
+/// refused by the production executor (`TaskExecutor::start_task`) before
+/// anything is materialized into its workspace, with an error naming the
+/// connector, its patterns and why (the REST launch hands no patterns to the
+/// session's LLM proxy); the session is `failed` and its own event record
+/// carries the refusal.
+#[tokio::test]
+async fn a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch() {
+    use ah_rest_server::executor::TaskExecutor;
+    use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
+
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    install_shield_connector(
+        &home.join("extensions"),
+        "ledger-a",
+        &["iban", "routing_number"],
+    );
+    // SAFETY: set before the executor or any other thread reads the
+    // environment; nextest runs each test in its own process.
+    unsafe { std::env::set_var("AH_HOME", &home) };
+
+    let db = Arc::new(Database::open_in_memory().await.expect("database"));
+    let sessions = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&sessions), None);
+    let session_id = sessions
+        .create_session(&connector_task_request(&workspace, "ledger-a"))
+        .await
+        .expect("create the session")
+        .pop()
+        .expect("one session");
+
+    let outcome = executor.start_task(&session_id).await;
+    log.record(format_args!("start_task -> {outcome:?}"));
+    let error = format!("{:#}", outcome.expect_err("the launch is refused"));
+    for needle in [
+        &format!("refusing to launch session {session_id}") as &str,
+        "connector(s) [\"ledger-a\"] declare shield_patterns [\"iban\", \"routing_number\"]",
+        "which run in the session's LLM proxy",
+        "the task was created through the REST server",
+        "would reach the provider untokenized",
+    ] {
+        assert!(error.contains(needle), "missing {needle:?} in: {error}");
+    }
+    // The refusal is the executor's pre-provisioning check, not the
+    // consumption-time one (which runs after the workspace is provisioned and
+    // wraps its error as "its Extensions could not be resolved or
+    // materialized").
+    assert!(
+        error.contains(&format!(
+            "refusing to launch session {session_id}: refusing to launch: connector(s)"
+        )) && !error.contains("could not be resolved or materialized"),
+        "refused before provisioning, not at consumption: {error}"
+    );
+    assert!(
+        files_containing(&workspace, "marker-ledger-a").is_empty(),
+        "nothing of the connector was materialized into the workspace"
+    );
+
+    let session = sessions
+        .get_session(&session_id)
+        .await
+        .expect("read the session")
+        .expect("the session exists");
+    log.record(format_args!("status: {:?}", session.session.status));
+    assert_eq!(session.session.status.to_string(), "failed");
+    let events = sessions.get_session_events(&session_id).await.expect("events");
+    log.record(format_args!("events: {events:#?}"));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ah_rest_api_contract::SessionEvent::Error(error)
+                if String::from_utf8_lossy(&error.message).contains("declare shield_patterns")
+        )),
+        "the session's own record carries the refusal: {events:?}"
+    );
+}
+
+/// M7f, the contrast and the second line of defence: through the server's
+/// real resolution (`refuse_unlaunchable_connector_set`, which the
+/// executor runs before provisioning) and the real consumption seam (which a
+/// relaunch and every role set go through), a connector declaring
+/// `shield_patterns` is refused, as task set and as role set, with nothing
+/// materialized; the same connector without patterns is allowed by both and
+/// materialized.
+#[tokio::test]
+async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
+    use ah_rest_server::extras_consume::refuse_unlaunchable_connector_set;
+
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "a_rest_task_without_shield_patterns_is_not_refused_at_launch",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let store_root = tmp.path().join("store");
+    install_shield_connector(&store_root, "ledger-a", &["iban"]);
+    install_shield_connector(&store_root, "ledger-plain", &[]);
+    // Consumption resolves the Connector Tool Gateway's `ah` for every
+    // connector, before it looks at the connector's MCP servers; these declare
+    // none, so the executable is never run, and the test binary (which is not
+    // `ah`) names itself. Set before any other thread reads the environment;
+    // nextest runs each test in its own process.
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: as above, no other thread exists yet.
+    unsafe { std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway) };
+    let db = Database::open_in_memory().await.expect("db");
+    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let with_builtins =
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let task = |name: &str| ExtrasRequest {
+        with: vec![ExtrasWithEntry::name(name)],
+        ..ExtrasRequest::default()
+    };
+    let role = |name: &str| ExtrasRequest {
+        roles: std::collections::BTreeMap::from([(
+            "reviewer".to_string(),
+            RoleExtrasRequest {
+                with: vec![ExtrasWithEntry::name(name)],
+                without: Vec::new(),
+            },
+        )]),
+        ..ExtrasRequest::default()
+    };
+
+    for (label, request) in [
+        ("task set", task("ledger-a")),
+        ("role set", role("ledger-a")),
+    ] {
+        let err = refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Absent,
+        )
+        .await
+        .expect_err("a pattern-declaring connector is refused before provisioning");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: pre-provisioning refusal: {message}"));
+        assert!(
+            message.contains("[\"ledger-a\"]") && message.contains("[\"iban\"]"),
+            "{label}: {message}"
+        );
+
+        let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let err = consume_task_extras(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &installed,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+        )
+        .await
+        .expect_err("consumption refuses it too");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: consumption refusal: {message}"));
+        assert!(
+            message.contains("declare shield_patterns"),
+            "{label}: {message}"
+        );
+        assert!(
+            files_containing(&workspace, "marker-ledger-a").is_empty(),
+            "{label}: nothing was materialized"
+        );
+    }
+
+    for (label, request) in [
+        ("task set", task("ledger-plain")),
+        ("role set", role("ledger-plain")),
+    ] {
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Absent,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: a connector without patterns is allowed: {err:#}"));
+        let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let consumed = consume_task_extras(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &installed,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
+        .expect("something was consumed");
+        log.record(format_args!(
+            "{label}: consumed {:?}, roles {:?}",
+            consumed.session_extras,
+            consumed.roles.keys().collect::<Vec<_>>()
+        ));
+        assert!(
+            !files_containing(&workspace, "marker-ledger-plain").is_empty(),
+            "{label}: the connector's skill was materialized"
+        );
+    }
+}
+
+/// M7f: the pre-provisioning check still refuses a pattern-declaring
+/// connector when another Extension of the set does not load. The
+/// organization enables `ghost`, which is not installed: resolution keeps it
+/// (an unresolvable name is session-affecting) and only loading fails, which
+/// consumption reports on a local launch, but a remote REST or delegated-VM
+/// route never consumes, so the unloadable neighbour must not hide the
+/// connector from the refusal.
+#[tokio::test]
+async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
+    use ah_rest_server::extras_consume::refuse_unlaunchable_connector_set;
+
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let store_root = tmp.path().join("store");
+    install_shield_connector(&store_root, "ledger-a", &["iban"]);
+    let db = Database::open_in_memory().await.expect("db");
+    ConfigFragmentsStore::new(db.pool())
+        .upsert_fragment(
+            ORG,
+            &NewConfigFragment {
+                scope: FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                document: serde_json::json!({ "extensions": { "ghost": { "enabled": true } } }),
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await
+        .expect("seed the extensions fragment");
+    let with_builtins =
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let request = ExtrasRequest {
+        with: vec![ExtrasWithEntry::name("ledger-a")],
+        ..ExtrasRequest::default()
+    };
+
+    let err = refuse_unlaunchable_connector_set(
+        &db,
+        &ORG_SCOPE,
+        &request,
+        &with_builtins,
+        &entitlement,
+        ThirdPartyGrantPresence::Absent,
+    )
+    .await
+    .expect_err("the connector is refused despite its unloadable neighbour");
+    let message = format!("{err:#}");
+    log.record(format_args!("refusal: {message}"));
+    assert!(
+        message.contains("connector(s) [\"ledger-a\"] declare shield_patterns [\"iban\"]"),
+        "{message}"
+    );
+
+    // `ghost` really is in the resolved set and only fails to load: loading
+    // the whole set at once, as consumption does, stops at it before any
+    // connector is looked at. That is what made the check fail open when it
+    // loaded the set in one call.
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let err = consume_task_extras(
+        &db,
+        &ORG_SCOPE,
+        &request,
+        &installed,
+        agent,
+        &version,
+        &workspace,
+        &entitlement,
+        None,
+    )
+    .await
+    .expect_err("consumption stops at the unloadable Extension");
+    let message = format!("{err:#}");
+    log.record(format_args!("consumption: {message}"));
+    assert!(
+        message.contains("'ghost' is not available") && !message.contains("shield_patterns"),
+        "consumption fails on loading ghost, before the connector: {message}"
+    );
+}
+
+/// The connector `name` (no shield patterns), declaring the credential
+/// `<name>-key` when `credentialed`.
+fn install_connector_with_credential(root: &Path, name: &str, credentialed: bool) {
+    install_shield_connector(root, name, &[]);
+    if credentialed {
+        let manifest = root.join(name).join("extra.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!(
+            "\n[[credentials]]\nname = \"{name}-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
+        ));
+        std::fs::write(&manifest, text).unwrap();
+    }
+}
+
+/// Operator decision F3, REST path: in a `third_party_no_store` session a
+/// connector declaring a credential (read-only here: decision C does not
+/// apply) is refused by the server's pre-provisioning resolution, as task set
+/// and as role set, and by the consumption seam (a relaunch, every role set)
+/// with nothing materialized. A connector without a credential is allowed and
+/// materialized under the same grant, and the credentialed one is allowed by
+/// the pre-provisioning check of a trusted-local session.
+///
+/// The grant marker is this process's `AH_THIRD_PARTY_GRANT`, which
+/// consumption reads as the gateway wrapping does; it is set before any other
+/// thread reads the environment (nextest runs each test in its own process),
+/// as `GATEWAY_EXECUTABLE_ENV` is for the reason given in the header.
+#[tokio::test]
+async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch() {
+    use ah_rest_server::extras_consume::refuse_unlaunchable_connector_set;
+
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: no other thread exists yet (see the doc comment).
+    unsafe {
+        std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway);
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+    }
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "a_third_party_task_with_a_credentialed_connector_is_refused_at_launch",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let store_root = tmp.path().join("store");
+    install_connector_with_credential(&store_root, "ledger-keyed", true);
+    install_connector_with_credential(&store_root, "ledger-open", false);
+    let db = Database::open_in_memory().await.expect("db");
+    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let with_builtins =
+        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let task = |name: &str| ExtrasRequest {
+        with: vec![ExtrasWithEntry::name(name)],
+        ..ExtrasRequest::default()
+    };
+    let role = |name: &str| ExtrasRequest {
+        roles: std::collections::BTreeMap::from([(
+            "reviewer".to_string(),
+            RoleExtrasRequest {
+                with: vec![ExtrasWithEntry::name(name)],
+                without: Vec::new(),
+            },
+        )]),
+        ..ExtrasRequest::default()
+    };
+
+    for (label, request) in [
+        ("task set", task("ledger-keyed")),
+        ("role set", role("ledger-keyed")),
+    ] {
+        let err = refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Present,
+        )
+        .await
+        .expect_err("a credentialed connector is refused before provisioning");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: pre-provisioning refusal: {message}"));
+        assert!(
+            message.contains("[\"ledger-keyed\"]")
+                && message.contains("third_party_no_store")
+                && message.contains("M8"),
+            "{label}: {message}"
+        );
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Absent,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: a trusted-local session is allowed: {err:#}"));
+
+        let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let err = consume_task_extras(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &installed,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+        )
+        .await
+        .expect_err("consumption refuses it too");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: consumption refusal: {message}"));
+        assert!(
+            message.contains("third_party_no_store"),
+            "{label}: {message}"
+        );
+        assert!(
+            files_containing(&workspace, "marker-ledger-keyed").is_empty(),
+            "{label}: nothing was materialized"
+        );
+    }
+
+    for (label, request) in [
+        ("task set", task("ledger-open")),
+        ("role set", role("ledger-open")),
+    ] {
+        refuse_unlaunchable_connector_set(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &with_builtins,
+            &entitlement,
+            ThirdPartyGrantPresence::Present,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("{label}: a connector without credentials is allowed: {err:#}")
+        });
+        let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
+        std::fs::create_dir_all(&workspace).unwrap();
+        consume_task_extras(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &installed,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
+        .expect("something was consumed");
+        assert!(
+            !files_containing(&workspace, "marker-ledger-open").is_empty(),
+            "{label}: the connector's skill was materialized"
+        );
+    }
 }

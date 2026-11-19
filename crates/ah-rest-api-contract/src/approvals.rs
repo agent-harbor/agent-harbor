@@ -36,6 +36,19 @@ pub const APPROVAL_CATEGORIES: [RequestCategory; 3] = [
     RequestCategory::LegalApprove,
 ];
 
+/// The category of a [`ApprovalStepKind::SitePack`] request: `org.change`.
+///
+/// Approving a pack version admits code into what runs under the
+/// organization's logins, the same authority that changes the organization's
+/// own set of packs in `.ah/org/` (`specs/Extensions.md` § "Site packs",
+/// SITE-AREQ1 and SITE-AREQ3). It is deliberately not `publication.approve`,
+/// which SITE-AREQ2 reserves for publishing a pack outward (milestone SP2), so
+/// the grant that publishes a pack does not also let its code run, nor the
+/// reverse. Only a request Agent Harbor's own trust gate raises has this
+/// category: `POST /api/v1/approval-requests` still accepts only
+/// [`APPROVAL_CATEGORIES`] and refuses a `site_pack` step.
+pub const SITE_PACK_APPROVAL_CATEGORY: RequestCategory = RequestCategory::OrgChange;
+
 /// What the step does outside Agent Harbor (APR-AREQ1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -53,6 +66,16 @@ pub enum ApprovalStepKind {
     Contract,
     /// Solving a site's captcha through a solver service.
     Captcha,
+    /// Running an exact version of a site pack that is not signed in a
+    /// credentialed browser profile (`specs/Extensions.md` § "Site packs",
+    /// SITE-AREQ3). The step's `details` carry the pack (`pack`), the
+    /// Extension version (`extension`), the pack's content hash (`packHash`),
+    /// its domains and scripts; an approval covers that hash only. Its
+    /// category is [`SITE_PACK_APPROVAL_CATEGORY`] (`org.change`), and only
+    /// Agent Harbor's trust gate raises one: an agent cannot through
+    /// `POST /api/v1/approval-requests`. No session capability covers it, so
+    /// a person always decides.
+    SitePack,
 }
 
 /// One labelled fact the person needs to judge the step: a term of an offer,
@@ -562,10 +585,15 @@ pub struct ApprovalDocument {
     pub pending_grant: Option<PendingGrant>,
     /// Categories a decider must hold besides `category` (a lease needs
     /// `legal.approve` besides `spend.approve`). One person holding all of
-    /// them decides; a request with any is never covered by a capability
-    /// grant, since a grant is for one category.
+    /// them decides; a session covers the request alone only when it holds a
+    /// grant for each required category (`pay` and `sign` for a lease), each
+    /// within its limits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_requires: Vec<String>,
+    /// The grants that covered the categories of `also_requires`, once the
+    /// step completed on grants (`covered_by` is the grant of `category`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_covered_by: Vec<String>,
     // Boxed: most requests carry no order, and the document is held across
     // awaits by many request futures, whose size an inline order would grow
     // by hundreds of bytes each (it overflowed a test thread's stack).
@@ -639,6 +667,10 @@ pub struct ApprovalRequest {
     /// The capability grant that covered it, when no person had to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covered_by: Option<String>,
+    /// The grants that covered the further categories it required (the
+    /// signing grant of a lease), when no person had to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_covered_by: Vec<String>,
     /// A granted step waiting out its cancel window; a person can cancel it
     /// (`withdraw`) until `runsAt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,6 +833,8 @@ impl Capability {
             ApprovalStepKind::Payment => &[Capability::Pay],
             ApprovalStepKind::Contract => &[Capability::Sign],
             ApprovalStepKind::Captcha => &[Capability::SolveCaptcha],
+            // Trusting a pack's code is a person's review (SITE-AREQ3).
+            ApprovalStepKind::SitePack => &[],
         }
     }
 }
@@ -1023,6 +1057,11 @@ pub struct PendingGrant {
     pub capability: Capability,
     /// When the step runs unless cancelled (ISO 8601).
     pub runs_at: String,
+    /// The grants that cover the further categories the request requires
+    /// (the signing grant of a lease); their uses are given back with the
+    /// main grant's when the step is cancelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_grant_ids: Vec<String>,
 }
 
 /// Links of a grant.

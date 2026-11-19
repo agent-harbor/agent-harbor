@@ -458,8 +458,12 @@ fn collect_electron(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     if content.contains("target: nsis") || content.contains("target: msi") {
         add_component(inventory, "Windows", source, "windows-installer");
     }
+    // The Linux AppImage is the Electron app's own release artifact. It is
+    // not a portable CLI channel: the hot-upgrade "Linux AppImage" activation
+    // channel was retired on 2026-11-18 (BPP-M2n), and Packaging.md's stance
+    // table gives the Electron AppImage its own row.
     if content.contains("target: AppImage") {
-        add_component(inventory, "Portable", source, "AppImage");
+        add_component(inventory, "Electron", source, "AppImage");
     }
 }
 
@@ -509,7 +513,6 @@ fn collect_portable(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
         "scripts/build-lightweight-packages.sh",
         "scripts/verify-package-completeness.sh",
         "scripts/compare-portable-builds.sh",
-        "scripts/verify-appimage.sh",
         "packaging/portable/ah-launcher",
     ] {
         let content = read(&root.join(source));
@@ -593,9 +596,6 @@ fn collect_portable_script(
         }
     }
 
-    if content.contains("AppImage") || content.contains("appimage") {
-        add_component(inventory, "Portable", source, "AppImage");
-    }
     if content.contains("ah-lib/") || content.contains("ah-lib") {
         add_component(inventory, "Portable", source, "ah-lib");
     }
@@ -912,6 +912,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`llm-api-proxy`",
             aliases: &["`llm-api-proxy`"],
         },
+        // The built-in SaaS connector server, shipped beside `ah` in every
+        // package (decision S, specs/Department-SaaS-Connectors.md).
+        "ah-mcp-connector" | "ah-mcp-connector-musl" => ComponentRequirement {
+            canonical: "`ah-mcp-connector`",
+            aliases: &["`ah-mcp-connector`"],
+        },
         "ah-lib" | "ah-lib-docker" => ComponentRequirement {
             canonical: "`ah-lib` runtime assets",
             aliases: &["`ah-lib` runtime assets"],
@@ -983,9 +989,12 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "Stable launchers and current pointers",
             aliases: &["stable launchers", "current pointers"],
         },
+        // Only the Electron app ships an AppImage. Its stance row says it is
+        // not an installed-version activation channel; the portable tarball
+        // has a row of its own.
         "appimage" => ComponentRequirement {
-            canonical: "Portable tarball and AppImage",
-            aliases: &["portable tarball", "appimage"],
+            canonical: "Electron Linux AppImage",
+            aliases: &["electron linux appimage", "appimage"],
         },
         // Appium ships as a desktop-automation dependency: the nFPM payload
         // stages it under `.../pkg/${VERSION}/{bin,lib}/appium/` and the
@@ -1061,12 +1070,9 @@ fn channel_is_documented(channel: &str, packaged_in: &str) -> bool {
         ("Nix", &["nix", "nixos"][..]),
         ("nFPM", &["nfpm", "native linux", "linux"][..]),
         ("Homebrew", &["homebrew", "cask", "macos"][..]),
-        (
-            "Electron",
-            &["electron", "selected bundles", "appimage", "windows"][..],
-        ),
+        ("Electron", &["electron", "selected bundles", "windows"][..]),
         ("Windows", &["windows", "nsis", "msi", "electron"][..]),
-        ("Portable", &["portable", "appimage", "tarball"][..]),
+        ("Portable", &["portable", "tarball"][..]),
         ("Docker", &["docker"][..]),
     ]);
 

@@ -183,6 +183,9 @@ impl Device {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("AGENT_BROWSER_PROFILES_DIR", self.profiles_dir())
             .env("AH_CHAT_HISTORY_KEY_FILE", self.key_file())
+            // The OS store is this test's own (`isolated_keychain`): a test
+            // run may use it only when the harness says so.
+            .env(ah_local_db::TEST_ISOLATED_OS_STORE_ENV, "1")
             .env("NO_COLOR", "1")
             .env_remove("AGENT_BROWSER_PROFILE")
             .env_remove("AH_DAEMON_DB_PATH")
@@ -464,8 +467,29 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
     .into_iter()
     .map(str::to_string)
     .collect();
+    // So are the sync-state tables and their indexes since FSA12
+    // (`20261117000100_chat_history_sync_state_tenancy`, in the shape the
+    // store creates, with the tenant and the owner the store's open adds to
+    // a migrated HBR7 store), so they stay in the comparison too.
+    let sync_state_objects: BTreeSet<String> =
+        rows(&numbered_only, "SELECT name, tbl_name FROM sqlite_master")
+            .into_iter()
+            .filter(|row| {
+                row[1]
+                    .as_deref()
+                    .is_some_and(|table| ah_local_db::SYNC_STATE_TABLES.contains(&table))
+            })
+            .filter_map(|row| row[0].clone())
+            .collect();
+    assert!(
+        sync_state_objects.contains("chat_sync_conversations"),
+        "the numbered migrations create the sync-state tables: {sync_state_objects:?}"
+    );
     let numbered: BTreeSet<String> = object_names(&numbered_only)
         .difference(&session_index_objects)
+        .cloned()
+        .collect::<BTreeSet<String>>()
+        .difference(&sync_state_objects)
         .cloned()
         .collect();
     // SDS8's conversation-model sync cursors are created by the store on
@@ -1306,7 +1330,12 @@ fn e2e_account_key_migration_procedure_migrates_a_store_written_by_ah() {
         )
         .await
         .expect("open the store");
-        let session = store
+        // The store the CLI reads: `history.sqlite` (SDS3).
+        let backend = ah_local_db::history::open_history_backend(store)
+            .await
+            .expect("open the history store");
+        let session = backend
+            .sessions()
             .get_session("chatgpt:p-wrong:conv-r1")
             .await
             .expect("read")

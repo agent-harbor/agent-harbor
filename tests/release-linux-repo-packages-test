@@ -60,7 +60,10 @@ for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-0.6.17-1.x86_64.rpm \
   agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor-fs-0.6.17-1.x86_64.rpm; do
   : >"${tree}/dist/${f}"
 done
-# The bundler outputs, named as in run 42434308640.
+# The bundler outputs, named as in run 42434308640. Since BPP-M2n the release
+# bundles only agent-harbor-fs (specs/Packaging.md, "1. Nix Bundler
+# Packages"): result-deb-nix and result-rpm-nix stand for links a local run of
+# the removed agent-harbor bundles left behind, which must not be collected.
 : >"${tree}/result-deb-nix/agent-harbor_1.0_amd64.deb"
 : >"${tree}/result-rpm-nix/agent-harbor-1.0-1.x86_64.rpm"
 : >"${tree}/result-deb-agent-harbor-fs-nix/agent-harbor-fs_1.0_amd64.deb"
@@ -71,7 +74,7 @@ listing() { (cd "$1" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sor
 if ! (cd "$tree" && bash "$collect") >"$log_file" 2>&1; then
   fail "collect-linux-artifacts.sh failed on the observed bundler outputs"
 fi
-want="agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm agent-harbor-fs-nix-1.0-1.x86_64.rpm agent-harbor-fs-nix_1.0_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor-nix-1.0-1.x86_64.rpm agent-harbor-nix_1.0_amd64.deb agent-harbor_0.6.17-1_amd64.deb "
+want="agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm agent-harbor-fs-nix-1.0-1.x86_64.rpm agent-harbor-fs-nix_1.0_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor_0.6.17-1_amd64.deb "
 got="$(listing "${tree}/dist")"
 if [ "$got" != "$want" ]; then
   fail "collect produced: ${got} (wanted: ${want})"
@@ -86,8 +89,9 @@ fi
 pass
 
 # A bundler name this script does not understand must fail, not pass through without a -nix name.
-mkdir -p "${work}/odd/result-deb-nix" "${work}/odd/dist"
-: >"${work}/odd/result-deb-nix/surprise.deb"
+# It sits in the agent-harbor-fs result directory, the one the script reads.
+mkdir -p "${work}/odd/result-deb-agent-harbor-fs-nix" "${work}/odd/dist"
+: >"${work}/odd/result-deb-agent-harbor-fs-nix/surprise.deb"
 if (cd "${work}/odd" && bash "$collect") >"$log_file" 2>&1; then
   fail "an unparseable bundler name was accepted"
 fi

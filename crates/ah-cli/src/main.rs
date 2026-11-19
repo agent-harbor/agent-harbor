@@ -132,6 +132,19 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
     }
 }
 
+/// The notification store's connect hook (SDS3 decision 3c): the file this
+/// process holds the daemon key for (the daemon, or a child it handed the key
+/// to) is keyed with it; any other file is opened as before.
+fn key_notification_store_file(
+    file: &std::path::Path,
+    options: sqlx::sqlite::SqliteConnectOptions,
+) -> sqlx::sqlite::SqliteConnectOptions {
+    match ah_local_db::daemon_db_key::daemon_database_key(file) {
+        Some(key) => ah_local_db::sqlcipher::daemon_keyed_sqlite_connect_options(options, &key),
+        None => options,
+    }
+}
+
 /// Drive `ah` from a thread whose stack we size ourselves.
 ///
 /// This replaces `#[tokio::main]`, which runs `block_on` on the process main
@@ -184,6 +197,21 @@ fn main() -> Result<()> {
     // so it too precedes threads, arguments, configuration and the runtime.
     #[cfg(unix)]
     ah_agents::agent_process_group::watchdog::main_if_requested();
+    // SDS3 decision 3c: a child the daemon started may have been handed the
+    // daemon key on an inherited descriptor. It is read once here, before any
+    // thread or database open, and the descriptor is closed, so nothing this
+    // process starts inherits it. A handoff that cannot be read leaves this
+    // process without the key: its opens of the encrypted file then fail
+    // with `EncryptedWithoutKey`, which names the file.
+    if let Err(error) = ah_local_db::daemon_db_key::install_inherited_daemon_database_key() {
+        // Before logging is set up; stderr is where `ah` reports a startup
+        // failure.
+        let _ =
+            std::io::Write::write_all(&mut std::io::stderr(), format!("ah: {error}\n").as_bytes());
+    }
+    // The notification store opens `daemon.sqlite` with its own pool, outside
+    // `ah_local_db`: key it the same way, from the key this process holds.
+    ah_notification_routing::store::install_sqlite_connect_hook(key_notification_store_file);
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();
@@ -216,6 +244,10 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // Name the `oq` this package ships beside `ah` in `AH_OQ_BIN` for every
+    // process `ah` starts (the TypeScript plan readers run it), unless the
+    // operator set the variable. Still the only thread, as `set_var` requires.
+    ah_cli::bundled_oq::export_bundled_oq_at_process_start();
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and
@@ -258,6 +290,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
         }
+        // A recorder whose agent ended because it was asked to stop it over
+        // its task-manager connection (`ah session stop`) reports the run
+        // interrupted and exits with the stop signal's conventional code,
+        // `128 + N` (`specs/CLI/server.md` § Signals and exit status,
+        // REC-AREQ1). The launch's settlement, which ran before this, read it
+        // as no failure of its own.
+        if let Some(exit) = error.downcast_ref::<ah_tui::record::RequestedStopExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         // `ah sandbox` whose command failed exits with the command's status
         // (`specs/CLI/sandbox.md` § Exit Codes). The launch has cleaned up
         // (private temporary directory, drain endpoints, workspace) before
@@ -266,6 +309,13 @@ fn main() -> Result<()> {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
             std::process::exit(failed.exit_code());
+        }
+        // A Manager tool run outside a Manager session (specs/CLI/manager.md:
+        // "refused (exit 2, naming the reason)").
+        if error.downcast_ref::<ah_cli::agent_manager_cmd::ManagerOnlyRefused>().is_some() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(ah_cli::agent_manager_cmd::ManagerOnlyRefused::EXIT_STATUS);
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
@@ -526,6 +576,9 @@ async fn run() -> Result<()> {
                 | AgentCommands::TurnBoundary(_)
                 // And the status line, whose stdout Claude Code draws.
                 | AgentCommands::StatusLine(_)
+                // The Manager's tools run inside its agent, which reads their stdout.
+                | AgentCommands::Areq { .. }
+                | AgentCommands::Conversation { .. }
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -805,6 +858,22 @@ async fn run() -> Result<()> {
                 subcommand: ref cmd,
             } => cmd.clone().run(cli.fs_snapshots).await,
             AgentCommands::Workspace(ref args) => args.clone().run(cli.fs_snapshots).await,
+            AgentCommands::Areq { ref subcommand } => {
+                ah_cli::agent_manager_cmd::run_areq(
+                    subcommand.clone(),
+                    &config_result.config,
+                    cli.json,
+                )
+                .await
+            }
+            AgentCommands::Conversation { ref subcommand } => {
+                ah_cli::agent_manager_cmd::run_conversation(
+                    subcommand.clone(),
+                    &config_result.config,
+                    cli.json,
+                )
+                .await
+            }
             AgentCommands::AccessPoint(ref args) => (**args).clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
@@ -937,6 +1006,9 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                // The live viewer's version item and popup name this binary's
+                // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+                args.ah_version = Some(ah_cli::long_version_string());
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
@@ -969,7 +1041,14 @@ async fn run() -> Result<()> {
                 }
                 result
             }
-            AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
+            AgentCommands::Replay(args) => {
+                let mut args = args.clone();
+                // The replay viewer's version item and popup name this
+                // binary's version (`specs/Session-Viewer-Status-Bar.md`
+                // § Version popup, "In a replay").
+                args.ah_version = Some(ah_cli::long_version_string());
+                ah_tui::replay::execute(args).await
+            }
             AgentCommands::BranchPoints(args) => {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }
@@ -1129,12 +1208,27 @@ async fn run() -> Result<()> {
                 // nothing printed (4), said on stderr already.
                 None => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
                     Some(exit) => std::process::exit(exit.code),
-                    None => Err(error),
+                    None => match error
+                        .downcast_ref::<ah_cli::credentials::standing_cmd::StandingExit>()
+                    {
+                        Some(exit) => std::process::exit(exit.code),
+                        None => Err(error),
+                    },
                 },
             },
             Ok(()) => Ok(()),
         },
-        Some(Commands::Accounts(args)) => args.run(&config_result).await,
+        // `disable` and `enable` (`specs/Account-Onboarding.md` § Exit
+        // codes) said why on stderr already.
+        Some(Commands::Accounts(args)) => match args.run(&config_result).await {
+            Err(error) => {
+                match error.downcast_ref::<ah_cli::credentials::standing_cmd::StandingExit>() {
+                    Some(exit) => std::process::exit(exit.code),
+                    None => Err(error),
+                }
+            }
+            Ok(()) => Ok(()),
+        },
         // Exit statuses 2, 3 and 4 (`specs/CLI/account-limits.md` § Exit
         // status), each said on stderr already.
         Some(Commands::AccountLimits(args)) => match args.run(&config_result).await {
@@ -1216,7 +1310,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::milestone::run(args, &repo_root, &config_result.config).await
+            ah_cli::milestone::run(args, &repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {
@@ -1242,9 +1336,11 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
+        Some(Commands::ForeignHelper(args)) => args.run(),
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
+        Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {
             let repo_root =

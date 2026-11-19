@@ -1,0 +1,117 @@
+#+TITLE: The installer's DNF and YUM path requires package signatures that the published RPMs do not carry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; =install/install-native.sh= is identical on both); the served installer at https://install.agent-harbor.com and yum.agent-harbor.com, read anonymously 2026-11-19
+  :area: =install/install-native.sh= (=install_dnf()=, =install_yum()=); =scripts/install.sh=; =scripts/build-yum-repo.sh=; =.github/workflows/release.yml= (=build-and-upload-repos=)
+  :END:
+
+* Observed
+
+  The installer: =install_dnf()= and =install_yum()= in
+  =install/install-native.sh= write =/etc/yum.repos.d/agent-harbor.repo=
+  with =gpgcheck=1= unless =SKIP_GPG_CHECK=true= (the default is =false=).
+  =install_dnf()= also sets =repo_gpgcheck=1=. The script served at
+  =https://install.agent-harbor.com= (73,514 bytes, 2026-11-19) carries the
+  same code: =SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"=, then
+  =local gpg_check="1"=, =local repo_gpg_check="1"=, =gpgcheck=${gpg_check}=.
+  =scripts/install.sh= (not served) does the same (=GPG_CHECK_SETTING="1"=).
+
+  The packages: none of the five RPMs in the live repository has a package
+  signature. Their signature headers, read from a range request of the first
+  64 KiB of each:
+
+  | Package                                     | Signature-header tags |
+  |---------------------------------------------+-----------------------|
+  | =agent-harbor-0.6.17-1.x86_64.rpm=          | =HEADERSIGNATURES=, =PAYLOADSIZE=, =SHA256=, =SIZE= |
+  | =agent-harbor-cli-0.6.17-1.x86_64.rpm=      | same |
+  | =agent-harbor-fs-0.6.17-1.x86_64.rpm=       | same |
+  | =agent-harbor-ai-tools-0.6.17-1.x86_64.rpm= | same |
+  | =agent-harbor-gui-0.6.17.x86_64.rpm=        | adds =MD5=, =SHA1=, =RESERVEDSPACE= |
+
+  None of them has =RSA= (268), =DSA= (267), =PGP= (1002), =GPG= (1005) or
+  =OPENPGP= (278). The repository metadata is signed:
+  =repodata/repomd.xml.asc= and =gpg-key.asc= answer 200.
+
+  The rest of the project already assumes unsigned packages:
+  - =scripts/build-yum-repo.sh= publishes =agent-harbor.repo= with
+    =gpgcheck=0= ("packages are not individually signed") and
+    =repo_gpgcheck=0= ("DNF does not reliably import GPG keys for repo-level
+    verification via the gpgkey= directive alone"). The live file at
+    =https://yum.agent-harbor.com/agent-harbor.repo= says the same.
+  - =scripts/verify-yum-repo.sh=, the release's YUM check, writes
+    =gpgcheck=0= and =repo_gpgcheck=0= too. It never runs the configuration
+    the installer writes.
+
+  With =gpgcheck=1=, DNF refuses a package with no signature, so the
+  installer's default Fedora/RHEL path cannot install. This is inferred from
+  DNF's documented =gpgcheck= behaviour. It was not run end to end against the
+  live repository.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Linux Package
+    Repositories": "Packages are GPG-signed." The RPMs are not; only the
+    repository metadata is.
+  - PKG-AREQ1: a user who installs through channel 5 (YUM) gets the release.
+  - The installer, the published =.repo= file and the release's check should
+    agree on what is verified, and the installer should succeed by default.
+
+* Impact
+
+  - =curl -fsSL https://install.agent-harbor.com | sh= on Fedora, RHEL and
+    the other DNF/YUM hosts fails at =dnf install= unless the user sets
+    =SKIP_GPG_CHECK=true=, which also turns off the metadata check.
+  - The manual route (the published =.repo=) works but verifies nothing:
+    neither packages nor metadata.
+  - No release check runs the installer's configuration, so the failure
+    reaches users.
+
+* Suggested direction (test first)
+
+  - *Test first:* an installer test, driven from =--dry-run= output or with
+    fakes, that reads the generated =agent-harbor.repo=. It asserts that the
+    file does not demand a verification the published packages cannot pass.
+    It fails first on today's =gpgcheck=1=.
+  - A release-side check that the RPMs' signature state matches what the
+    installer and =agent-harbor.repo= require: =rpm -K=, or the header tags
+    above.
+  - Which way to make them agree is an *open operator decision*:
+    - (a) Sign the RPMs in =build-and-upload-repos= (=rpm --addsign= with
+      the release GPG key the job already imports), and keep =gpgcheck=1=.
+    - (b) Keep the RPMs unsigned, and have the installer write
+      =repo_gpgcheck=1=, =gpgcheck=0=, with =rpm --import= first, so that the
+      signed metadata is verified. The install-script draft (decision A8)
+      proposes this. It would also need the published =.repo= and
+      =verify-yum-repo.sh= to stop setting =repo_gpgcheck=0=, and their
+      stated reason for it to be re-checked.
+  - Either way, the spec sentence "Packages are GPG-signed" is amended to
+    whatever is chosen.
+
+* Related
+
+  - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
+    (the Arch and Alpine side of the same "Packages are GPG-signed" claim).
+  - =2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org=
+
+* Status after IS-M1 (2026-11-19, agent-harbor @ d9b57eca664)
+
+  Still open. c04e819ff2f (IS-M1) deleted =scripts/install.sh=, so
+  =install/install-native.sh= is the only installer, but its RPM plan keeps
+  the defect. =plan_rpm()= (which replaced =install_dnf()= and =install_yum()=)
+  sets =gpg_check="1"= unless =SKIP_GPG_CHECK=true=, and writes both
+  =gpgcheck=${gpg_check}= and =repo_gpgcheck=${gpg_check}=, after
+  =rpm --import ${YUM_REPO_URL}/gpg-key.asc=. =tests/install-script-native-routes-test=
+  checks the =.repo= path, the =baseurl= and the =rpm --import=, not the
+  =gpgcheck= values. The served script (v0.6.17 bundle) is unchanged.
+
+  This is planned in
+  =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3,
+  deliverable "Prerequisites (A7). Repository lines and keys per A8.". The
+  draft's §0 A8 chooses option (b) above: =repo_gpgcheck=1=, =gpgcheck=0=,
+  =rpm --import= first. The planned test =tests/install-script-repo-lines-test=
+  ("the DNF repo file has repo_gpgcheck=1, gpgcheck=0, and =rpm --import=
+  comes first") is written first. A8 awaits the operator's approval, so the
+  choice between (a) and (b) is still the operator's.

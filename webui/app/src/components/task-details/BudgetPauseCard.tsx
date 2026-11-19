@@ -1,0 +1,322 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * The budget approval card of a session paused by a spend circuit-breaker
+ * (specs/Spend-Circuit-Breakers.md § "Smart Inbox Escalation & Notification
+ * Routing", item 1, and § "Resuming via CLI, REST, and WebUI"): the
+ * `PausedByBudget` banner, the breakdown of what consumed the tripped window,
+ * the prompt-cache countdown, and the **Approve +$10 / +$50 & Resume**,
+ * **Custom Top-Up…** and **Cancel Session** actions.
+ *
+ * Its data is the session's `budget_approval_required` inbox item
+ * (`GET /api/v1/inbox`, `InboxItem.budget`): the item's page is the
+ * session's task-details page, and a sibling session of a campaign pause
+ * finds the campaign's item through `pausedSessions`. Every word comes from
+ * the budget approval view model; no dollar figure derived from API prices is
+ * shown (specs/WebUI-PRD.md § WUI-AREQ1).
+ *
+ * The `compact` card is the bell list's: the banner line, the countdown and
+ * the one-click top-ups, so an approval does not need the page.
+ */
+
+import { For, Show, createSignal, createUniqueId, type JSX } from 'solid-js';
+
+import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  InboxItem,
+} from '@agent-harbor/rest-client';
+import { readSpendApprovalRefusal } from '@agent-harbor/rest-client';
+import {
+  approvedMessage,
+  breakdownRows,
+  budgetHeadline,
+  cacheLine,
+  parseTopUp,
+  quickTopUps,
+  refusalMessage,
+  spenderRows,
+  suggestedTopUpText,
+  type RefusalMessage,
+} from '@agent-harbor/webui-shared/viewmodel/budget-approval-vm';
+
+export interface BudgetPauseCardProps {
+  /** The paused session the card is shown for. */
+  sessionId: string;
+  /** The inbox item holding its pause; `undefined` until the inbox has it. */
+  item: InboxItem | undefined;
+  /** The server's now in milliseconds (the countdown's reference). */
+  serverNowMs: number;
+  /** The bell list's card: banner, countdown and one-click top-ups only. */
+  compact?: boolean;
+  /** Approve `request` for the item (the inbox context's approval). */
+  approve: (request: ApproveBudgetRequest) => Promise<ApproveBudgetResponse>;
+  /** Cancel the session (the app's confirmed cancellation); absent hides the button. */
+  onCancel?: () => void;
+  /** Read the inbox again (after a refusal that says the pause changed). */
+  onStale?: () => void;
+}
+
+const actionClass =
+  'rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-cyan-400';
+const approveClass = `${actionClass} border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25`;
+const secondaryClass = `${actionClass} border-bdr bg-surface-card text-secondary hover:bg-surface-hover/50 hover:text-heading`;
+const cancelClass = `${actionClass} border-red-400/40 bg-transparent text-red-300 hover:bg-red-500/10`;
+
+export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
+  const [pending, setPending] = createSignal(false);
+  const [approved, setApproved] = createSignal<string | null>(null);
+  const [refused, setRefused] = createSignal<RefusalMessage | null>(null);
+  const [custom, setCustom] = createSignal(false);
+  const [customText, setCustomText] = createSignal('');
+  const [reason, setReason] = createSignal('');
+  const [customError, setCustomError] = createSignal<string | null>(null);
+  // The custom form's help text id, unique per card (SSR-stable).
+  const helpId = `budget-custom-help-${createUniqueId()}`;
+
+  const pause = () => props.item?.budget?.pause;
+  const spend = () => props.item?.budget?.spend;
+  const cache = () => (props.item ? cacheLine(props.item, props.serverNowMs) : null);
+
+  const run = async (request: ApproveBudgetRequest) => {
+    if (pending()) return;
+    setPending(true);
+    setRefused(null);
+    setApproved(null);
+    try {
+      const response = await props.approve(request);
+      setApproved(approvedMessage(response));
+      setCustom(false);
+    } catch (error) {
+      const message = refusalMessage(readSpendApprovalRefusal(error), props.sessionId, request);
+      setRefused(message);
+      if (message.refresh) props.onStale?.();
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const submitCustom = (event: Event) => {
+    event.preventDefault();
+    const current = pause();
+    if (!current) return;
+    const parsed = parseTopUp(customText(), current.unit, reason());
+    if (!parsed.ok) {
+      setCustomError(parsed.error);
+      return;
+    }
+    setCustomError(null);
+    void run(parsed.request);
+  };
+
+  return (
+    <section
+      class="border-b border-amber-400/30 bg-amber-500/10 px-4 py-2 text-xs"
+      role="region"
+      aria-label="Paused by budget"
+      data-testid="budget-pause-card"
+      data-session-id={props.sessionId}
+      data-compact={props.compact ? 'true' : 'false'}
+    >
+      <p class="font-semibold text-amber-200" data-testid="budget-pause-banner">
+        <span aria-hidden="true">⏸ </span>
+        Paused by budget
+        <Show when={pause()}>{current => <>: {budgetHeadline(current())}</>}</Show>
+      </p>
+      <Show when={(props.item?.budget?.pausedSessions.length ?? 0) > 1}>
+        <p class="text-secondary" data-testid="budget-pause-siblings">
+          {props.item?.budget?.pausedSessions.length} sessions are paused on this budget; one
+          approval resumes them all.
+        </p>
+      </Show>
+      <Show when={cache()}>
+        {line => (
+          <p class="text-orange-300" data-testid="budget-cache-countdown">
+            {line()}
+          </p>
+        )}
+      </Show>
+
+      <Show when={!props.compact && spend()}>
+        {current => (
+          <div class="mt-2 grid gap-3 sm:grid-cols-3" data-testid="budget-cost-breakdown">
+            <div>
+              <p class="font-medium text-heading">Tokens by category</p>
+              <ul>
+                <For each={breakdownRows(current())}>
+                  {row => (
+                    <li data-testid="budget-breakdown-row" data-category={row.key}>
+                      {row.label}: <span class="font-mono">{row.tokens}</span>{' '}
+                      <span class="text-muted">({row.percent}%)</span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </div>
+            <div>
+              <p class="font-medium text-heading">Top sessions</p>
+              <ul>
+                <For each={spenderRows(current().topSessions, current(), pause()?.unit ?? '')}>
+                  {row => (
+                    <li data-testid="budget-top-session" data-id={row.id}>
+                      <span class="font-mono">{row.id}</span> {row.share}{' '}
+                      <span class="text-muted">({row.tokens} tokens)</span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </div>
+            <div>
+              <p class="font-medium text-heading">Top models</p>
+              <ul>
+                <For each={spenderRows(current().topModels, current(), pause()?.unit ?? '')}>
+                  {row => (
+                    <li data-testid="budget-top-model" data-id={row.id}>
+                      <span class="font-mono">{row.id}</span> {row.share}{' '}
+                      <span class="text-muted">({row.tokens} tokens)</span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </div>
+          </div>
+        )}
+      </Show>
+
+      <div class="mt-2 flex flex-wrap items-center gap-2" data-testid="budget-actions">
+        <Show when={pause()}>
+          {current => (
+            <For each={quickTopUps(current())}>
+              {quick => (
+                <button
+                  type="button"
+                  class={approveClass}
+                  disabled={pending()}
+                  onClick={() => void run(quick.request)}
+                  data-testid="budget-approve-quick"
+                  data-amount={quick.request.amount}
+                >
+                  {quick.label}
+                </button>
+              )}
+            </For>
+          )}
+        </Show>
+        <Show when={!props.compact && pause()}>
+          {current => (
+            <button
+              type="button"
+              class={secondaryClass}
+              disabled={pending()}
+              aria-expanded={custom()}
+              onClick={() => {
+                if (!custom()) setCustomText(suggestedTopUpText(current()));
+                setCustom(value => !value);
+              }}
+              data-testid="budget-custom-toggle"
+            >
+              Custom Top-Up…
+            </button>
+          )}
+        </Show>
+        <Show when={!props.compact && props.onCancel}>
+          {cancel => (
+            <button
+              type="button"
+              class={cancelClass}
+              disabled={pending()}
+              onClick={() => cancel()()}
+              data-testid="budget-cancel-session"
+            >
+              Cancel Session
+            </button>
+          )}
+        </Show>
+      </div>
+
+      <Show when={custom() && !props.compact}>
+        <form
+          class="mt-2 flex flex-wrap items-end gap-2"
+          onSubmit={submitCustom}
+          data-testid="budget-custom-form"
+        >
+          <label class="flex flex-col gap-0.5 text-secondary">
+            Top-up
+            <input
+              class="w-36 rounded border border-bdr bg-surface-page px-2 py-1 font-mono text-primary"
+              value={customText()}
+              onInput={event => setCustomText(event.currentTarget.value)}
+              aria-describedby={helpId}
+              data-testid="budget-custom-amount"
+            />
+          </label>
+          <label class="flex min-w-48 flex-1 flex-col gap-0.5 text-secondary">
+            Reason (kept in the audit log)
+            <input
+              class="rounded border border-bdr bg-surface-page px-2 py-1 text-primary"
+              value={reason()}
+              onInput={event => setReason(event.currentTarget.value)}
+              data-testid="budget-custom-reason"
+            />
+          </label>
+          <button
+            type="submit"
+            class={approveClass}
+            disabled={pending()}
+            data-testid="budget-custom-submit"
+          >
+            Approve & Resume
+          </button>
+          <p id={helpId} class="w-full text-muted">
+            +$25 adds to the ceiling, $150 sets it, +2M-tokens adds tokens.
+          </p>
+          <Show when={customError()}>
+            {error => (
+              <p class="w-full text-red-300" role="alert" data-testid="budget-custom-error">
+                {error()}
+              </p>
+            )}
+          </Show>
+        </form>
+      </Show>
+
+      <Show when={approved()}>
+        {message => (
+          <p class="mt-2 text-emerald-300" role="status" data-testid="budget-approved">
+            {message()}
+          </p>
+        )}
+      </Show>
+      <Show when={refused()}>
+        {message => (
+          <div class="mt-2 text-red-300" role="alert" data-testid="budget-refusal">
+            <p data-testid="budget-refusal-title">{message().title}</p>
+            <Show when={message().command}>
+              {command => (
+                <code
+                  class="mt-1 block select-all rounded bg-surface-page px-2 py-1 font-mono text-primary"
+                  data-testid="budget-refusal-command"
+                >
+                  {command()}
+                </code>
+              )}
+            </Show>
+            <Show when={message().askNext}>
+              {next => <p data-testid="budget-refusal-next">Ask {next()} to approve it.</p>}
+            </Show>
+            <Show when={message().detail}>
+              {detail => (
+                <p class="text-muted" data-testid="budget-refusal-detail">
+                  {detail()}
+                </p>
+              )}
+            </Show>
+          </div>
+        )}
+      </Show>
+    </section>
+  );
+}

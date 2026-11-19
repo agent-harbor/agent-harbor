@@ -93,6 +93,7 @@ export default defineConfig(
             'crates/ah-cli/src/browser_local_runtime.js',
             'crates/ah-cli/src/browser_playwright_runtime.js',
             'crates/ah-cli/src/browser_usage_runtime.js',
+            'crates/ah-cli/src/browser_real_sites_flow.js',
             // A workload a Rust test feeds to node inside a seccomp sandbox, so
             // it belongs to no tsconfig and the project service refused to
             // parse it at all: `0:0 Parsing error: ... was not found by the
@@ -232,6 +233,14 @@ export default defineConfig(
     files: ['webui/app/src/**/__tests__/*.{ts,tsx}', 'webui/app/src/test/**/*.{ts,tsx}'],
     rules: {
       'import-x/no-unresolved': 'off',
+    },
+  },
+  {
+    // `ah-recording:<scenario>` is a virtual module of the WebUI's Vite plugin
+    // (webui/app/vite/ah-recording-plugin.ts), typed by its ambient declaration.
+    files: ['webui/app/src/**/*.{ts,tsx}'],
+    rules: {
+      'import-x/no-unresolved': ['error', { ignore: ['^ah-recording:'] }],
     },
   },
   {

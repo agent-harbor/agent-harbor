@@ -31,7 +31,17 @@ import {
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
-import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
+import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
+  InboxItem,
+  SessionPriority,
+} from '@agent-harbor/rest-client';
+import { readSpendApprovalRefusal } from '@agent-harbor/rest-client';
+import {
+  approvalTarget,
+  budgetItemFor,
+} from '@agent-harbor/webui-shared/viewmodel/budget-approval-vm';
 import {
   InboxNavigator,
   type InboxDegradedServer,
@@ -76,7 +86,39 @@ export interface InboxContextValue {
   setPriority: (sessionId: string, priority: SessionPriority) => Promise<SessionPriority>;
   /** Re-read the order now. */
   refresh: () => void;
+  /**
+   * The `budget_approval_required` item holding `sessionId`'s budget pause:
+   * its own, or the campaign's item it is a sibling in.
+   */
+  budgetItemFor: (sessionId: string) => InboxItem | null;
+  /**
+   * Approve a budget top-up for `sessionId`'s pause and resume every session
+   * paused on it (specs/Spend-Circuit-Breakers.md § "Authority Check and
+   * Audit Trail"), then re-read the order and the session list. A refusal
+   * rejects with the client's error (`readSpendApprovalRefusal` reads it).
+   */
+  approveBudget: (
+    sessionId: string,
+    request: ApproveBudgetRequest,
+  ) => Promise<ApproveBudgetResponse>;
+  /**
+   * How the last read of the order went: one in flight (since when, by
+   * {@link InboxContextValue.localNow}'s clock), the last one failed (why), or
+   * the order is current. A slow or failed read must not look like an empty
+   * inbox (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
+   */
+  readStatus: () => InboxReadStatus;
+  /** Whether any read has succeeded since the app opened. */
+  loaded: () => boolean;
+  /** This browser's now, ticking once a second (a pending read's age reads it). */
+  localNow: () => number;
 }
+
+/** {@link InboxContextValue.readStatus}. */
+export type InboxReadStatus =
+  | { state: 'current' }
+  | { state: 'loading'; sinceMs: number }
+  | { state: 'failed'; message: string };
 
 export const InboxContext = createContext<InboxContextValue>();
 
@@ -159,6 +201,8 @@ export function InboxProvider(props: { children: JSX.Element }) {
   const [version, setVersion] = createSignal(0);
   const [tick, setTick] = createSignal(readNow());
   const [navigated, setNavigated] = createSignal<string | null>(null);
+  const [readStatus, setReadStatus] = createSignal<InboxReadStatus>({ state: 'current' });
+  const [loaded, setLoaded] = createSignal(false);
   // A place saved by the page that loaded this one (Prev / Next between two
   // task pages): the item it opened is on screen.
   const saved = isServer ? null : takePlace();
@@ -185,12 +229,15 @@ export function InboxProvider(props: { children: JSX.Element }) {
       again = true;
       return;
     }
+    setReadStatus({ state: 'loading', sinceMs: readNow() });
     pending = (async () => {
       try {
         // The page's scope, as the session list reads it.
         const response = await apiClient.getInbox(currentRequestScope());
         if (disposed) return;
         navigator.update(response);
+        setLoaded(true);
+        setReadStatus({ state: 'current' });
         changed();
         if (nextChangeTimer) clearTimeout(nextChangeTimer);
         if (response.nextChangeAt) {
@@ -199,9 +246,15 @@ export function InboxProvider(props: { children: JSX.Element }) {
           // spin; at most a day, the timer's range.
           nextChangeTimer = setTimeout(refresh, Math.min(Math.max(wait, 1000), 86_400_000));
         }
-      } catch {
-        // An inbox that cannot be read leaves the last order in place; the
-        // next session-list change tries again.
+      } catch (error) {
+        // An inbox that cannot be read leaves the last order in place, and
+        // says so, with a retry: the next session-list change tries again too.
+        if (!disposed) {
+          setReadStatus({
+            state: 'failed',
+            message: error instanceof Error && error.message ? error.message : String(error),
+          });
+        }
       } finally {
         pending = null;
         if (again) {
@@ -278,24 +331,13 @@ export function InboxProvider(props: { children: JSX.Element }) {
 
   onMount(() => {
     const interval = Effect.runSync(clock.setInterval(() => setTick(readNow()), 1000));
-    // `[` and `]` walk the inbox when no text field has focus.
-    const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      // One step per press: a held key does not race through the inbox.
-      if (event.repeat || isTextEntry(event.target)) return;
-      if (event.key === ']') {
-        event.preventDefault();
-        go(navigator.next());
-      } else if (event.key === '[') {
-        event.preventDefault();
-        go(navigator.prev());
-      }
-    };
-    window.addEventListener('keydown', onKey);
+    const stopKeys = listenForInboxKeys(step =>
+      go(step === 'next' ? navigator.next() : navigator.prev()),
+    );
     onCleanup(() => {
       Effect.runSync(clock.clearInterval(interval));
       disposed = true;
-      window.removeEventListener('keydown', onKey);
+      stopKeys();
       if (nextChangeTimer) clearTimeout(nextChangeTimer);
     });
   });
@@ -336,6 +378,49 @@ export function InboxProvider(props: { children: JSX.Element }) {
       return session.priority ?? priority;
     },
     refresh,
+    budgetItemFor: sessionId => read(() => budgetItemFor(navigator.items(), sessionId) ?? null),
+    approveBudget: async (sessionId, request) => {
+      const item = budgetItemFor(navigator.items(), sessionId);
+      const target = approvalTarget(item, sessionId);
+      const done = () => {
+        sessions?.requestSessionsRefresh();
+        refresh();
+      };
+      try {
+        // A campaign's pause of several sessions is approved on the campaign
+        // (`POST /tasks/{taskId}/approve-budget`), which resumes them all.
+        const response =
+          target.kind === 'task'
+            ? await apiClient.approveTaskBudget(target.taskId, request, currentRequestScope())
+            : await apiClient.approveSessionBudget(
+                target.sessionId,
+                request,
+                currentRequestScope(),
+              );
+        done();
+        return response;
+      } catch (error) {
+        // The campaign's sessions stand on more than one ceiling: this
+        // session's pause is still approvable on its own, which resumes the
+        // sessions paused on the same ceiling.
+        if (
+          target.kind === 'task' &&
+          readSpendApprovalRefusal(error).code === 'spend_approval_ambiguous'
+        ) {
+          const response = await apiClient.approveSessionBudget(
+            sessionId,
+            request,
+            currentRequestScope(),
+          );
+          done();
+          return response;
+        }
+        throw error;
+      }
+    },
+    readStatus,
+    loaded,
+    localNow: () => tick(),
   };
 
   // The item on screen holds its place with the Manager while the tab is
@@ -357,6 +442,41 @@ export function useInbox(): InboxContextValue | undefined {
 }
 
 /** Whether `target` takes typed text (the keys must not steal from it). */
+/**
+ * The inbox step a key press asks for: Alt+] Next and Alt+[ Prev, by the
+ * physical key (BracketRight, BracketLeft), so Option+] works on macOS. Any
+ * other modifier, or another key: none.
+ */
+export function inboxStepForKey(
+  event: Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'code'>,
+): 'next' | 'prev' | null {
+  if (!event.altKey || event.ctrlKey || event.metaKey) return null;
+  if (event.code === 'BracketRight') return 'next';
+  if (event.code === 'BracketLeft') return 'prev';
+  return null;
+}
+
+/**
+ * Alt+[ and Alt+] walk the inbox, in a text field too (the operator,
+ * 2026-11-19): matched on the physical key (`event.code`), as on macOS
+ * Option+[ types a quote character, not `[`. A keydown on the window gets the
+ * presses that bubble up from inputs; the default (the character the field
+ * would type) is prevented. One step per press: a held key does not race
+ * through the inbox. The inbox provider and the stories' stand-in inbox both
+ * listen through this. Returns the detach.
+ */
+export function listenForInboxKeys(step: (step: 'next' | 'prev') => void): () => void {
+  const onKey = (event: KeyboardEvent) => {
+    const which = inboxStepForKey(event);
+    if (!which || event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    step(which);
+  };
+  window.addEventListener('keydown', onKey);
+  return () => window.removeEventListener('keydown', onKey);
+}
+
 export function isTextEntry(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;

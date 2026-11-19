@@ -1,0 +1,27 @@
+#+TITLE: session_recording_e2e replays events out of timestamp order on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= (=7663610eb51=, with and without the 5 s supervisor grace) on m3 (macOS), load average about 70 on 16 cores
+  :area: =tests/e2e-tests/acp-client-runs-scenario/tests/session_recording_e2e.rs=
+  :END:
+
+* Observed
+
+  =session_recording_full_pipeline= and =multi_session_recording_and_replay=
+  fail at their ordering checks: "Replayed events should be chronologically
+  ordered" and "Replayed events for session 1 should be chronologically
+  ordered". Both failed in two runs on 2026-11-19, once with the command
+  supervisor's grace at 2 s and once at 5 s, so the grace change did not
+  cause it. The cause has not been looked into: an event's =timestamp=
+  can be lower than the previous event's after replay, or a missing
+  =timestamp= reads as 0 (the check uses =unwrap_or(0)=).
+
+* Expected
+
+  The tests require the events replayed from a session's recording to have
+  non-decreasing =timestamp= values, as they had when they were recorded.
+  Either the replay or the recording breaks that, or the check reads the
+  wrong field.

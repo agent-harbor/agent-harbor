@@ -1,0 +1,62 @@
+#+TITLE: The installer ignores --version on Linux
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c13f31cda0a (IS-M3); live with the next release, see Resolution
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =install/install.sh= (=parse_args=), =install/install-native.sh= (=plan_apt=, =plan_rpm=, =plan_pacman=, =plan_apk=)
+  :END:
+
+* Observed
+
+  =install/install.sh= documents "=--version VERSION   Specific version to
+  install (default: latest)=", and =parse_args= sets =VERSION=. Only
+  =get_macos_dmg_url= reads it. Every Linux plan installs the bare package
+  name, for example =as_root apt-get install -y "$PACKAGE_VARIANT" tmux= and
+  =as_root apk add … "$PACKAGE_VARIANT" tmux=. So
+  =--version 0.6.16= on Linux installs whatever the repository's current
+  version is, and the banner still says =Version: 0.6.16=. Read from the
+  code at HEAD.
+
+  The repositories carry only the current release (the native-package
+  issues filed today list one version per package), so an older version
+  could not be installed from them anyway.
+
+* Expected
+
+  Not specified for Linux: Packaging.md's row 9 of § "Public Release
+  Channels" mentions =--version= only for the macOS DMG URL. Proposed (draft
+  §0 A13, pending approval): "The repositories carry only the current
+  release, so a value other than =latest= stops with exit 2 before any
+  change. … macOS keeps honoring it." An option that is accepted and then
+  ignored, while the banner repeats it, is a defect whichever way the spec
+  decides.
+
+* Plan
+
+  IS-M3 deliverable "Re-run and upgrade per A11; --dry-run per A12;
+  --version per A13; per-variant verification per A10", with the planned
+  test =tests/install-script-verify-test= ("A non-latest --version on Linux
+  exits 2 before any command"). The spec text is S4, pending approval.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3.
+
+* Resolution
+
+  c13f31cda0a (IS-M3) refuses a =--version= other than =latest= on Linux,
+  with exit 2 before any command, because the repositories serve only their
+  current version. On macOS it fetches that release's DMG. The review added a
+  format check on every platform: =latest= or a release version, otherwise
+  exit 2. That check is awaiting the operator's decision.
+  =--help= now says that =--version= applies to macOS only.
+
+  Test: =tests/install-script-verify-test= (=just test-install-script-verify=).
+  It failed 32 of 58 checks on the old tree and passes 84 of 84 at
+  ded2ad7cd54, including the format-check cases (2026-11-19).
+
+  Not live yet. https://install.agent-harbor.com still serves the v0.6.17
+  bundle. The live script is deployed by =release.yml=
+  =generate-install-script=, so the fix reaches users with the next release.

@@ -1039,6 +1039,21 @@ struct LiveView {
     release: PathBuf,
     /// How many requests the live view must count before the agent is let go.
     expect_counted: usize,
+    /// What the test types into the live view once it counted them, step by
+    /// step, while the agent still runs (empty: nothing).
+    script: Vec<LiveStep>,
+    /// The screen after each step of [`Self::script`]: its label and the
+    /// text of the screen as a terminal shows it.
+    screens: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+/// One step of a [`LiveView`] script: the bytes a terminal sends the live
+/// viewer, and the text its screen must then show (the step waits for it, up
+/// to [`LIVE_VIEW_PATIENCE`], and records the screen either way).
+struct LiveStep {
+    label: &'static str,
+    send: Vec<u8>,
+    wait_for: String,
 }
 
 /// How long the live view may take to count every record of the session.
@@ -1150,7 +1165,16 @@ async fn run_with_live_view(
     let mut child = pair.slave.spawn_command(builder).expect("spawn the recorded launch");
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().expect("terminal reader");
-    let mut replies = pair.master.take_writer().expect("terminal writer");
+    // What the terminal types: its answers to the viewer's queries and the
+    // keys a [`LiveStep`] sends, through the one writer.
+    let replies = Arc::new(std::sync::Mutex::new(
+        pair.master.take_writer().expect("terminal writer"),
+    ));
+    let reader_replies = Arc::clone(&replies);
+    // The screen the viewer draws: the bytes it writes, read as a terminal
+    // reads them (the steps of a [`LiveView`] script read it).
+    let screen = Arc::new(std::sync::Mutex::new(vt100::Parser::new(rows, cols, 0)));
+    let reader_screen = Arc::clone(&screen);
     let received = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let reader_received = Arc::clone(&received);
     // The terminal: drain what the viewer draws, and answer its cursor
@@ -1163,13 +1187,18 @@ async fn run_with_live_view(
             }
             let data = &buf[..n];
             let text = String::from_utf8_lossy(data);
-            for _ in 0..text.matches("\x1b[6n").count() {
-                let _ = replies.write_all(b"\x1b[1;1R");
+            if let Ok(mut replies) = reader_replies.lock() {
+                for _ in 0..text.matches("\x1b[6n").count() {
+                    let _ = replies.write_all(b"\x1b[1;1R");
+                }
+                for _ in 0..(text.matches("\x1b[c").count() + text.matches("\x1b[0c").count()) {
+                    let _ = replies.write_all(b"\x1b[?62;22c");
+                }
+                let _ = replies.flush();
             }
-            for _ in 0..(text.matches("\x1b[c").count() + text.matches("\x1b[0c").count()) {
-                let _ = replies.write_all(b"\x1b[?62;22c");
+            if let Ok(mut screen) = reader_screen.lock() {
+                screen.process(data);
             }
-            let _ = replies.flush();
             if let Ok(mut received) = reader_received.lock() {
                 received.extend_from_slice(data);
             }
@@ -1186,6 +1215,26 @@ async fn run_with_live_view(
             if counted.iter().map(|line| line.counted).max().unwrap_or(0) >= live.expect_counted
                 || started.elapsed() > LIVE_VIEW_PATIENCE
             {
+                // The script types into the live view while the agent is
+                // still running, and reads the screen after each step.
+                for step in &live.script {
+                    if !step.send.is_empty() {
+                        let mut typed = replies.lock().expect("terminal writer");
+                        typed.write_all(&step.send).expect("type into the live view");
+                        typed.flush().expect("flush");
+                    }
+                    let step_started = std::time::Instant::now();
+                    let text = loop {
+                        let text = screen.lock().expect("screen").screen().contents();
+                        if text.contains(&step.wait_for)
+                            || step_started.elapsed() > LIVE_VIEW_PATIENCE
+                        {
+                            break text;
+                        }
+                        sleep(Duration::from_millis(100)).await;
+                    };
+                    live.screens.lock().expect("screens").push((step.label.to_string(), text));
+                }
                 log.line(format!(
                     "letting the agent go after {:?}: the live view counted {counted:?}",
                     started.elapsed()
@@ -5396,6 +5445,9 @@ struct UsageSession {
     /// What the post-record viewer reads from the recording
     /// (`ah_tui::record::recorded_usage_event_feed`), read while it exists.
     post_record_feed: Vec<ah_core::SessionEvent>,
+    /// The live view's screen after each step of the launch's script
+    /// ([`LiveView::script`]): its label and the screen's text.
+    screens: Vec<(String, String)>,
 }
 
 /// `request_id role source` of each line the live view logged.
@@ -5437,9 +5489,47 @@ async fn usage_session_for(
     recorder: UsageRecorder,
     turns: &[(&str, &str, u64, u64)],
 ) -> UsageSession {
+    usage_session_with(test, scopes, recorder, turns, LiveExtras::default()).await
+}
+
+/// One account's seeded 5-hour observations: (`<agent>:<name>`, device,
+/// [(used percent, minutes before the launch)]).
+type FleetBurn = (&'static str, &'static str, Vec<(f64, i64)>);
+
+/// What a usage session's test adds to the launch of a live view.
+#[derive(Default)]
+struct LiveExtras {
+    /// The 5-hour observations the fleet made of an account before the
+    /// launch, which the hub's runway is computed from: (`<agent>:<name>`,
+    /// device, [(used percent, minutes before the launch)]).
+    fleet_burn: Vec<FleetBurn>,
+    /// The script typed into the live view ([`LiveView::script`]).
+    script: Vec<LiveStep>,
+}
+
+/// [`usage_session_for`] with `extras`: the fleet's observations seeded into
+/// the hub before the launch, and a script typed into the live view.
+async fn usage_session_with(
+    test: &str,
+    scopes: &[&str],
+    recorder: UsageRecorder,
+    turns: &[(&str, &str, u64, u64)],
+    extras: LiveExtras,
+) -> UsageSession {
     let mut log = TestLog::new(test);
     let work = tempfile::tempdir().expect("work");
     let server = Server::start_with_scopes(scopes).await;
+    for (account_id, device, points) in &extras.fleet_burn {
+        seed_fleet_burn(
+            &server,
+            device,
+            account_id,
+            chrono::Utc::now().timestamp_millis(),
+            points,
+        )
+        .await;
+    }
+    let screens: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
     let mut provider = Provider::start_with(work.path(), Some(replay_for(turns))).await;
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
@@ -5458,6 +5548,8 @@ async fn usage_session_for(
                 log_file: live_log.clone(),
                 release,
                 expect_counted,
+                script: extras.script,
+                screens: Arc::clone(&screens),
             }),
             ..LaunchOptions::default()
         },
@@ -5530,6 +5622,7 @@ async fn usage_session_for(
         ));
     }
     drop(proxy);
+    let screens_seen = screens.lock().expect("screens").clone();
     UsageSession {
         log,
         server,
@@ -5539,6 +5632,7 @@ async fn usage_session_for(
         session_id: ah_session_id,
         recording_events,
         post_record_feed,
+        screens: screens_seen,
     }
 }
 
@@ -6488,4 +6582,1097 @@ fn file_contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
             (path, bytes)
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The operator-initiated account switch (SVSB-AREQ7, ASTR-AREQ1, milestone M7)
+// ---------------------------------------------------------------------------
+//
+// `POST /api/v1/sessions/{id}/account-switch` through the real hub, which
+// queues the switch for the real remote proxy; the proxy re-binds the capture
+// session for the session's next request, whose upstream credential the
+// provider simulator records (counted outside the code under test). Two (and,
+// for the strategies, three) proxy-host accounts with different credentials
+// are enrolled; the provider replays each turn's recorded stream, with the
+// unified rate-limit headers the proxy reads the accounts' headroom from.
+//
+// The sessions are opened directly with a device token the hub issued (as the
+// device's `ah` would), and each request is its own CONNECT tunnel through the
+// proxy, as an agent's requests are, so "the next request" is observable; one
+// tunnel is opened before each switch and used after it, which proves a
+// connection that was bound to the old account at CONNECT presents the new one
+// from its next request.
+
+/// The turns the switch tests replay.
+const SWITCH_TURNS: &[(&str, &str, u64, u64)] = &[
+    ("sw-1", "main", 101, 11),
+    ("sw-2", "main", 102, 12),
+    ("sw-3", "main", 103, 13),
+    ("sw-4", "main", 104, 14),
+    ("sw-5", "main", 105, 15),
+    ("sw-6", "main", 106, 16),
+    ("sw-7", "main", 107, 17),
+    ("sw-8", "main", 108, 18),
+    ("sw-9", "main", 109, 19),
+    ("sw-10", "main", 110, 20),
+    ("sw-11", "main", 111, 21),
+    ("sw-12", "main", 112, 22),
+];
+
+/// A third enrolled proxy-host account, with its own credential, for the
+/// strategies (added to the host's registry while it runs).
+const HOST_THIRD_ACCOUNT: &str = "host-claude-third";
+const HOST_THIRD_KEY: &str = "sk-ant-api03-fake-remote-e2e-proxy-host-third-key";
+
+/// [`replay_for`] with the 5-hour share of each turn chosen (`used`, as the
+/// provider states it: a fraction) and its reset three hours from now, so the
+/// proxy's limit book reads a known headroom for the account that served it.
+fn replay_with_use(turns: &[(&str, &str)]) -> ReplayAnswers {
+    let reset = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        + 3 * 3600)
+        .to_string();
+    let weekly_reset = (reset.parse::<u64>().expect("seconds") + 4 * 86_400).to_string();
+    let answers = turns
+        .iter()
+        .map(|(turn, used)| {
+            let body = ANTHROPIC_STREAM
+                .replace(FIXTURE_MESSAGE_ID, &format!("msg_e2e_{turn}"))
+                .replace("\"input_tokens\":3,", "\"input_tokens\":100,");
+            let headers = vec![
+                ("request-id".to_string(), turn_request_id(turn)),
+                (
+                    "anthropic-ratelimit-unified-5h-status".to_string(),
+                    "allowed".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                    (*used).to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset".to_string(),
+                    reset.clone(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-status".to_string(),
+                    "allowed".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-utilization".to_string(),
+                    "0.10".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-reset".to_string(),
+                    weekly_reset.clone(),
+                ),
+            ];
+            (turn.to_string(), (headers, body))
+        })
+        .collect();
+    Arc::new(answers)
+}
+
+/// `POST /.well-known/agent-harbor/capture-sessions` with `token` and `body`:
+/// the status and the JSON answer.
+async fn open_session_with(proxy: &Proxy, token: &str, body: Value) -> (u16, Value) {
+    let mut tls = listener_tls(proxy).await;
+    let body = body.to_string();
+    tls.write_all(
+        format!(
+            "POST /.well-known/agent-harbor/capture-sessions HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\n\
+             Proxy-Authorization: Bearer {token}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write capture-session request");
+    tls.flush().await.expect("flush");
+    let mut raw = Vec::new();
+    let _ = timeout(STEP_TIMEOUT, tls.read_to_end(&mut raw)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let body = text.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or_default();
+    (
+        status_of(&text),
+        serde_json::from_str(body.trim()).unwrap_or(Value::Null),
+    )
+}
+
+type Tunnel = tokio_rustls::client::TlsStream<tokio_rustls::client::TlsStream<TcpStream>>;
+
+/// A CONNECT tunnel to the provider host for capture session `capture`, with
+/// its TLS handshake done and no request sent: its connection is bound to the
+/// session's account as it is now.
+async fn tunnel_for(proxy: &Proxy, capture: &str, token: &str) -> Tunnel {
+    let (head, tunnel) = direct_connect(proxy, Some(&basic(capture, token))).await;
+    assert_eq!(status_of(&head), 200, "CONNECT: {head:?}");
+    TlsConnector::from(client_config(&proxy.ca_pem()))
+        .connect(
+            ServerName::try_from(PROVIDER_HOST).expect("name"),
+            tunnel.expect("the tunnel"),
+        )
+        .await
+        .expect("TLS through the tunnel")
+}
+
+/// One request of replayed turn `turn` through `tunnel`: the status it got.
+async fn send_turn(tunnel: &mut Tunnel, turn: &str) -> u16 {
+    let body = r#"{"model":"claude-sonnet-4-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    tunnel
+        .write_all(
+            format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: {PROVIDER_HOST}\r\nx-api-key: {PLACEHOLDER}\r\n\
+                 anthropic-version: 2023-06-01\r\nx-e2e-turn: {turn}\r\n\
+                 content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write request");
+    tunnel.flush().await.expect("flush");
+    status_of(&response_head(tunnel).await)
+}
+
+/// A request of `turn` on a fresh tunnel, as a session's next request is.
+async fn request_turn(proxy: &Proxy, capture: &str, token: &str, turn: &str) -> u16 {
+    let mut tunnel = tunnel_for(proxy, capture, token).await;
+    send_turn(&mut tunnel, turn).await
+}
+
+/// The credential the provider received on the request of `turn`.
+fn key_of_turn(provider: &mut Provider, turn: &str) -> Vec<String> {
+    provider
+        .seen()
+        .iter()
+        .find(|seen| seen.header_values("x-e2e-turn") == [turn])
+        .map(|seen| seen.header_values("x-api-key"))
+        .unwrap_or_default()
+}
+
+/// `POST /api/v1/sessions/{session}/account-switch` with `body` as
+/// `authorization` (`None`: no credential): the status and the answer.
+async fn switch_post(
+    server: &Server,
+    session: &str,
+    body: Option<&str>,
+    authorization: Option<String>,
+) -> (u16, Value) {
+    let mut request = server.http.post(format!(
+        "{}/api/v1/sessions/{session}/account-switch",
+        server.url()
+    ));
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    if let Some(body) = body {
+        request = request.header("content-type", "application/json").body(body.to_string());
+    }
+    let response = request.send().await.expect("the switch");
+    let status = response.status().as_u16();
+    let text = response.text().await.expect("body");
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// [`switch_post`] as the session's owner, retried while the hub does not yet
+/// know the session (`404`) or a polling proxy (`503`), which the first switch
+/// of a test can meet before the proxy's opening notice for the session and its
+/// first poll arrive. Every later switch of a test is answered at once.
+async fn switch_as_owner(
+    server: &Server,
+    session: &str,
+    body: Option<&str>,
+    log: &mut TestLog,
+) -> (u16, Value) {
+    let owner = Some(format!("ApiKey {}", server.owner_key));
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        let (status, answer) = switch_post(server, session, body, owner.clone()).await;
+        if !matches!(status, 404 | 503) || tokio::time::Instant::now() >= deadline {
+            log.line(format!("switch {body:?}: {status} {answer}"));
+            return (status, answer);
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The `account_switched` events the proxy logged for capture session
+/// `capture`, as (from, to, reason).
+fn logged_switches(proxy: &Proxy, capture: &str) -> Vec<(String, String, String)> {
+    std::fs::read_to_string(
+        proxy.state_dir.join("capture-sessions").join(capture).join("events.jsonl"),
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    .filter(|event| event["event"] == "account_switched")
+    .map(|event| {
+        let text = |name: &str| event[name].as_str().unwrap_or_default().to_string();
+        (text("from_account"), text("account"), text("reason"))
+    })
+    .collect()
+}
+
+/// The account the proxy records the session on now.
+fn bound_account(proxy: &Proxy, capture: &str) -> String {
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            proxy.state_dir.join("capture-sessions").join(capture).join("session.json"),
+        )
+        .expect("session.json"),
+    )
+    .expect("session record");
+    record["account"].as_str().unwrap_or_default().to_string()
+}
+
+/// Seed the hub's account-limits store with the 5-hour observations of
+/// `account_id` (`<agent>:<name>`): `used` percent each at the given minutes
+/// before `base_ms`, from `device`, with the window resetting three hours after
+/// `base_ms`.
+async fn seed_fleet_burn(
+    server: &Server,
+    device: &str,
+    account_id: &str,
+    base_ms: i64,
+    points: &[(f64, i64)],
+) {
+    use ah_account_limits::{
+        LimitProvider, LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation,
+        WindowStatus, WindowValues,
+    };
+    for (used, minutes_ago) in points {
+        let observed_at_ms = base_ms - minutes_ago * 60_000;
+        let observation = WindowObservation {
+            values: WindowValues {
+                account_id: account_id.to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: Some("5-hour window".to_string()),
+                used_percent: Some(*used),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(base_ms + 3 * 3_600_000),
+                window_seconds: None,
+                observed_at_ms,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".to_string()),
+                device_id: device.to_string(),
+                observation_id: ObservationId::generate(observed_at_ms),
+            },
+            observed_at_raw_ms: observed_at_ms,
+            reset_basis: ResetBasis::Absolute,
+        };
+        ah_local_db::AccountLimitStore::new(server.harness.db.pool())
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &observation,
+                None,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .expect("record the fleet's observation");
+    }
+}
+
+/// `GET /api/v1/account-limits/{account_id}` as the owner: the account's
+/// `now_ms` and its `runway.rolling_5h`.
+async fn runway_of(server: &Server, account_id: &str) -> (i64, Value) {
+    let response = server
+        .http
+        .get(format!(
+            "{}/api/v1/account-limits/{}",
+            server.url(),
+            account_id.replace(':', "%3A")
+        ))
+        .header("authorization", format!("ApiKey {}", server.owner_key))
+        .send()
+        .await
+        .expect("the account's limits");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "account limits of {account_id}"
+    );
+    let account: Value = response.json().await.expect("JSON");
+    (
+        account["now_ms"]
+            .as_i64()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+        account["runway"]["rolling_5h"].clone(),
+    )
+}
+
+/// SVSB-AREQ7 and ASTR-AREQ1 end to end. A session on the proxy host's default
+/// account is switched, in turn, to a named account (`target_account`), to the
+/// scored selection's account (no body: `balanced`) and with strategy `auto`
+/// (answered as `balanced`); the next request of each, on a connection that was
+/// opened before the switch too, carries the other account's credential, which
+/// the provider simulator records. The response names `previous_account`,
+/// `account` and, for an automatic choice, `strategy`; the hub's runway for the
+/// session's account follows the account; a body naming both a target and a
+/// strategy and an unknown strategy are `400` and move nothing; the proxy logs
+/// each switch with reason `operator`.
+///
+/// Vacuity guards: the two enrolled accounts have different credentials (the
+/// constants differ and each is seen), and the request before each switch
+/// carried the credential the switch then replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_account_switch_moves_the_next_request_to_the_chosen_account() {
+    let test = "e2e_remote_proxy_account_switch_moves_the_next_request";
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    let mut provider = Provider::start_with(work.path(), Some(replay_for(SWITCH_TURNS))).await;
+    let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
+    log.check(
+        HOST_CLAUDE_KEY != HOST_TEAM_KEY,
+        "the two enrolled accounts have different credentials",
+    );
+    let token = server.issue_for(&uuid::Uuid::new_v4().simple().to_string()).await;
+    let session = "e2e-switch-1";
+    let (status, opened) = open_session_with(
+        &proxy,
+        &token,
+        json!({"ah_session_id": session, "agent": "claude"}),
+    )
+    .await;
+    log.check(
+        status == 201 && opened["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the session opens on the proxy host's default account: {status} {opened}"),
+    );
+    let capture = opened["capture_session_id"].as_str().expect("capture id").to_string();
+
+    // The fleet's burn of the two accounts, which the hub's runway reads: the
+    // default account at 1 point a minute (60 an hour) and 40 % used, so 60
+    // minutes left; the other at half a point a minute (30 an hour) and 20 %
+    // used, so 160 minutes left. Another device reported the middle reading.
+    let base = chrono::Utc::now().timestamp_millis();
+    seed_fleet_burn(
+        &server,
+        "dev-a",
+        "claude:host-claude",
+        base,
+        &[(20.0, 20), (40.0, 0)],
+    )
+    .await;
+    seed_fleet_burn(&server, "dev-b", "claude:host-claude", base, &[(30.0, 10)]).await;
+    seed_fleet_burn(
+        &server,
+        "dev-a",
+        "claude:host-claude-team",
+        base,
+        &[(10.0, 20), (15.0, 10), (20.0, 0)],
+    )
+    .await;
+
+    // Before: the default account's credential, on the session's first request
+    // and on a connection opened now (bound to it at CONNECT).
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-1").await == 200
+            && key_of_turn(&mut provider, "sw-1") == [HOST_CLAUDE_KEY],
+        "the first request carries the default account's credential",
+    );
+    let mut before_switch = tunnel_for(&proxy, &capture, &token).await;
+
+    // 1. A named target.
+    let (status, answer) = switch_as_owner(
+        &server,
+        session,
+        Some(&json!({"target_account": HOST_TEAM_ACCOUNT}).to_string()),
+        &mut log,
+    )
+    .await;
+    log.check(
+        status == 200
+            && answer
+                == json!({"previous_account": HOST_CLAUDE_ACCOUNT, "account": HOST_TEAM_ACCOUNT}),
+        format!("a named target answers its accounts and no strategy: {status} {answer}"),
+    );
+    log.check(
+        send_turn(&mut before_switch, "sw-2").await == 200
+            && key_of_turn(&mut provider, "sw-2") == [HOST_TEAM_KEY],
+        "a connection opened before the switch presents the new account from its next request",
+    );
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-3").await == 200
+            && key_of_turn(&mut provider, "sw-3") == [HOST_TEAM_KEY],
+        "a new connection carries the new account's credential",
+    );
+    let (now, runway) = runway_of(&server, "claude:host-claude-team").await;
+    log.check(
+        runway["state"] == "exhausts_at"
+            && runway["at_ms"]
+                .as_i64()
+                .is_some_and(|at| (at - (now + 160 * 60_000)).abs() < 30_000),
+        format!("the runway follows the session to its new account (160 minutes): {runway}"),
+    );
+
+    // 2. No target and no strategy: `balanced`, the scored selection, which
+    // can only choose the other account (the current one is excluded).
+    let mut before_switch = tunnel_for(&proxy, &capture, &token).await;
+    let (status, answer) = switch_as_owner(&server, session, None, &mut log).await;
+    log.check(
+        status == 200
+            && answer
+                == json!({
+                    "previous_account": HOST_TEAM_ACCOUNT,
+                    "account": HOST_CLAUDE_ACCOUNT,
+                    "strategy": "balanced"
+                }),
+        format!("no body is the default strategy and names it: {status} {answer}"),
+    );
+    log.check(
+        send_turn(&mut before_switch, "sw-4").await == 200
+            && key_of_turn(&mut provider, "sw-4") == [HOST_CLAUDE_KEY],
+        "the next request carries the scored selection's account",
+    );
+    let (now, runway) = runway_of(&server, "claude:host-claude").await;
+    log.check(
+        runway["state"] == "exhausts_at"
+            && runway["at_ms"]
+                .as_i64()
+                .is_some_and(|at| (at - (now + 60 * 60_000)).abs() < 30_000),
+        format!("the runway follows the session back (60 minutes): {runway}"),
+    );
+
+    // 3. `auto`: the alias of `balanced`, answered as `balanced`.
+    let mut before_switch = tunnel_for(&proxy, &capture, &token).await;
+    let (status, answer) =
+        switch_as_owner(&server, session, Some(r#"{"strategy":"auto"}"#), &mut log).await;
+    log.check(
+        status == 200
+            && answer
+                == json!({
+                    "previous_account": HOST_CLAUDE_ACCOUNT,
+                    "account": HOST_TEAM_ACCOUNT,
+                    "strategy": "balanced"
+                }),
+        format!("auto is answered as balanced: {status} {answer}"),
+    );
+    log.check(
+        send_turn(&mut before_switch, "sw-5").await == 200
+            && key_of_turn(&mut provider, "sw-5") == [HOST_TEAM_KEY],
+        "the next request carries the account auto chose",
+    );
+
+    // 4. A body naming both, and an unknown strategy: 400, listing what the
+    // host serves, and nothing moves.
+    let served = json!(["balanced", "highest-limit", "round-robin"]);
+    for (body, error) in [
+        (
+            json!({"target_account": HOST_CLAUDE_ACCOUNT, "strategy": "balanced"}).to_string(),
+            "target_and_strategy",
+        ),
+        (
+            json!({"strategy": "cheapest"}).to_string(),
+            "unknown_strategy",
+        ),
+    ] {
+        let (status, answer) = switch_as_owner(&server, session, Some(&body), &mut log).await;
+        log.check(
+            status == 400 && answer["error"] == error && answer["strategies"] == served,
+            format!("{body} is 400 {error} naming the served strategies: {status} {answer}"),
+        );
+    }
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-6").await == 200
+            && key_of_turn(&mut provider, "sw-6") == [HOST_TEAM_KEY]
+            && bound_account(&proxy, &capture) == HOST_TEAM_ACCOUNT,
+        "after the refused requests the session is still on the account of the last switch",
+    );
+
+    // The proxy logged exactly the three switches, as the operator's.
+    let switches = logged_switches(&proxy, &capture);
+    log.check(
+        switches
+            == [
+                (HOST_CLAUDE_ACCOUNT, HOST_TEAM_ACCOUNT, "operator"),
+                (HOST_TEAM_ACCOUNT, HOST_CLAUDE_ACCOUNT, "operator"),
+                (HOST_CLAUDE_ACCOUNT, HOST_TEAM_ACCOUNT, "operator"),
+            ]
+            .map(|(from, to, reason)| (from.to_string(), to.to_string(), reason.to_string())),
+        format!("the proxy logged the switches with reason operator: {switches:?}"),
+    );
+
+    // The session's owner alone: no credential is 401, another member 404.
+    let (status, _) = switch_post(&server, session, Some("{}"), None).await;
+    log.check(status == 401, format!("no credential is 401: {status}"));
+    let (status, _) = switch_post(
+        &server,
+        session,
+        Some("{}"),
+        Some(format!("ApiKey {}", server.bob_key)),
+    )
+    .await;
+    log.check(status == 404, format!("another member is 404: {status}"));
+    log.check(
+        bound_account(&proxy, &capture) == HOST_TEAM_ACCOUNT,
+        "neither of them moved the session",
+    );
+}
+
+/// The refusals, with a negative control each: a session opened with a named
+/// account (`--account`) refuses every switch with `409 pinned` and its next
+/// request keeps its credential; a target the session's policy does not permit,
+/// an account the proxy host does not hold and the session's own account are
+/// `409 target_not_permitted`; a strategy with no permitted alternate is `409
+/// no_alternate`. Nothing moves, and the proxy logs no switch.
+///
+/// Vacuity guard: the same switch on an unnamed, ungoverned session of the same
+/// proxy moves its next request to the other account, so the refusals are
+/// the refusals of the code under test and not a switch that cannot work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted() {
+    let test = "e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted";
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    let mut provider = Provider::start_with(work.path(), Some(replay_for(SWITCH_TURNS))).await;
+    let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
+    let token = server.issue_for(&uuid::Uuid::new_v4().simple().to_string()).await;
+    let owner = Some(format!("ApiKey {}", server.owner_key));
+
+    // A pinned session: named at launch.
+    let (status, pinned) = open_session_with(
+        &proxy,
+        &token,
+        json!({"ah_session_id": "e2e-switch-pinned", "agent": "claude", "account": HOST_CLAUDE_ACCOUNT}),
+    )
+    .await;
+    log.check(
+        status == 201 && pinned["selection_reason"] == "named",
+        format!("the named session opens: {status} {pinned}"),
+    );
+    let pinned_capture = pinned["capture_session_id"].as_str().expect("id").to_string();
+    // A governed session: the policy permits only the default account.
+    let (status, governed) = open_session_with(
+        &proxy,
+        &token,
+        json!({
+            "ah_session_id": "e2e-switch-governed", "agent": "claude",
+            "llm_policy": {"repositories": [
+                {"id": "governed-repo", "account_sets": [[HOST_CLAUDE_ACCOUNT]]}
+            ]}
+        }),
+    )
+    .await;
+    log.check(
+        status == 201 && governed["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the governed session opens on the permitted account: {status} {governed}"),
+    );
+    let governed_capture = governed["capture_session_id"].as_str().expect("id").to_string();
+    // An ordinary session, for the vacuity guard.
+    let (_, free) = open_session_with(
+        &proxy,
+        &token,
+        // Started on the account the switch leaves by the device's hint (the
+        // scored selection would otherwise balance it away from the two
+        // sessions already on that account), and not named.
+        json!({
+            "ah_session_id": "e2e-switch-free", "agent": "claude",
+            "associated_account": HOST_CLAUDE_ACCOUNT
+        }),
+    )
+    .await;
+    let free_capture = free["capture_session_id"].as_str().expect("id").to_string();
+
+    // Wait until the hub knows the sessions and the proxy polls (the guard
+    // is the first switch, which must succeed).
+    let (status, answer) = switch_as_owner(
+        &server,
+        "e2e-switch-free",
+        Some(&json!({"target_account": HOST_TEAM_ACCOUNT}).to_string()),
+        &mut log,
+    )
+    .await;
+    log.check(
+        status == 200 && answer["account"] == HOST_TEAM_ACCOUNT,
+        format!("vacuity guard: an ordinary session is switched: {status} {answer}"),
+    );
+    log.check(
+        request_turn(&proxy, &free_capture, &token, "sw-1").await == 200
+            && key_of_turn(&mut provider, "sw-1") == [HOST_TEAM_KEY],
+        "vacuity guard: its next request carries the other account's credential",
+    );
+
+    // Pinned: 409 whatever the body names.
+    for body in [
+        json!({"target_account": HOST_TEAM_ACCOUNT}).to_string(),
+        json!({"strategy": "balanced"}).to_string(),
+        "{}".to_string(),
+    ] {
+        let (status, answer) =
+            switch_post(&server, "e2e-switch-pinned", Some(&body), owner.clone()).await;
+        log.check(
+            status == 409 && answer["reason"] == "pinned",
+            format!("a pinned session refuses {body}: {status} {answer}"),
+        );
+    }
+    log.check(
+        request_turn(&proxy, &pinned_capture, &token, "sw-2").await == 200
+            && key_of_turn(&mut provider, "sw-2") == [HOST_CLAUDE_KEY]
+            && bound_account(&proxy, &pinned_capture) == HOST_CLAUDE_ACCOUNT,
+        "the pinned session's next request keeps its credential",
+    );
+
+    // Governed: a target outside the policy, one the host does not hold, and
+    // the session's own account.
+    for target in [HOST_TEAM_ACCOUNT, "no-such-account", HOST_CLAUDE_ACCOUNT] {
+        let (status, answer) = switch_post(
+            &server,
+            "e2e-switch-governed",
+            Some(&json!({"target_account": target}).to_string()),
+            owner.clone(),
+        )
+        .await;
+        log.check(
+            status == 409 && answer["reason"] == "target_not_permitted",
+            format!("target {target} is not permitted: {status} {answer}"),
+        );
+    }
+    // No permitted alternate: an automatic choice has nowhere to go.
+    for body in [
+        "{}",
+        r#"{"strategy":"highest-limit"}"#,
+        r#"{"strategy":"round-robin"}"#,
+    ] {
+        let (status, answer) =
+            switch_post(&server, "e2e-switch-governed", Some(body), owner.clone()).await;
+        log.check(
+            status == 409 && answer["reason"] == "no_alternate",
+            format!("{body} has no permitted alternate: {status} {answer}"),
+        );
+    }
+    log.check(
+        request_turn(&proxy, &governed_capture, &token, "sw-3").await == 200
+            && key_of_turn(&mut provider, "sw-3") == [HOST_CLAUDE_KEY]
+            && bound_account(&proxy, &governed_capture) == HOST_CLAUDE_ACCOUNT,
+        "the governed session's next request keeps its credential",
+    );
+    for capture in [&pinned_capture, &governed_capture] {
+        log.check(
+            logged_switches(&proxy, capture).is_empty(),
+            "a refused switch is logged nowhere",
+        );
+    }
+}
+
+/// ASTR-AREQ1 through the hub: three enrolled accounts of known headroom (the
+/// default account 0.7 left, the second 0.6, the third 0.9) are used by three
+/// named sessions in the order second, third, default, so the second was used
+/// least recently and the default account most recently. Every switch below is
+/// one the scored selection (`balanced`) would answer differently, because it
+/// prefers the host's default account whenever it is a candidate:
+///
+/// - from the second account, `highest-limit` moves the session's next request
+///   to the third (the most headroom among the candidates), not the default;
+/// - from the third, `round-robin` moves it to the second (used least
+///   recently among the candidates), not the default;
+/// - from the second, `balanced` (the control that the scored selection is
+///   what the strategies differ from) moves it to the default account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_account_switch_by_strategy_orders_by_headroom_and_recency() {
+    let test = "e2e_remote_proxy_account_switch_by_strategy";
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    let mut provider = Provider::start_with(
+        work.path(),
+        Some(replay_with_use(&[
+            // What each turn reports is the share used of the account that
+            // serves it: the second account 0.40 (0.6 left), the third 0.10
+            // (0.9 left), the default account 0.30 (0.7 left).
+            ("sw-1", "0.40"),
+            ("sw-2", "0.10"),
+            ("sw-3", "0.30"),
+            ("sw-4", "0.10"),
+            ("sw-5", "0.40"),
+            ("sw-6", "0.30"),
+        ])),
+    )
+    .await;
+    let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
+    // The third enrolled account, added to the running host's registry.
+    {
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(work.path().join("proxy-host-credentials")),
+            ..Default::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("load registry");
+        let account = ah_credentials::Account::new(
+            HOST_THIRD_ACCOUNT.to_string(),
+            ah_credentials::AgentSoftware::Claude,
+        );
+        registry.add_account(account.clone()).await.expect("add account");
+        registry.save().await.expect("save registry");
+        ah_credentials::storage::write_account_credentials(
+            &config,
+            &account,
+            &json!({ "ANTHROPIC_API_KEY": HOST_THIRD_KEY }),
+            None,
+            None,
+        )
+        .await
+        .expect("write account credentials");
+    }
+    let token = server.issue_for(&uuid::Uuid::new_v4().simple().to_string()).await;
+
+    // The three accounts are used, in this order, by named sessions: the
+    // limit book reads each one's headroom from the provider's headers, and
+    // the proxy host knows which was used least recently.
+    let mut used = Vec::new();
+    for (index, (account, turn, key)) in [
+        (HOST_TEAM_ACCOUNT, "sw-1", HOST_TEAM_KEY),
+        (HOST_THIRD_ACCOUNT, "sw-2", HOST_THIRD_KEY),
+        (HOST_CLAUDE_ACCOUNT, "sw-3", HOST_CLAUDE_KEY),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, opened) = open_session_with(
+            &proxy,
+            &token,
+            json!({"ah_session_id": format!("e2e-switch-seed-{index}"), "agent": "claude", "account": account}),
+        )
+        .await;
+        log.check(
+            status == 201,
+            format!("the named session of {account}: {status} {opened}"),
+        );
+        let capture = opened["capture_session_id"].as_str().expect("id").to_string();
+        log.check(
+            request_turn(&proxy, &capture, &token, turn).await == 200
+                && key_of_turn(&mut provider, turn) == [key],
+            format!("{account} is used and seen with its own credential"),
+        );
+        used.push(capture);
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    // The session to switch: not named (so it may be switched), started on the
+    // second account by the device's hint (step 3 of the selection).
+    let session = "e2e-switch-strategy";
+    let (status, opened) = open_session_with(
+        &proxy,
+        &token,
+        json!({
+            "ah_session_id": session, "agent": "claude",
+            "associated_account": HOST_TEAM_ACCOUNT
+        }),
+    )
+    .await;
+    log.check(
+        status == 201
+            && opened["account"] == HOST_TEAM_ACCOUNT
+            && opened["selection_reason"] == "associated_account",
+        format!("the session opens on the hinted account, not named: {status} {opened}"),
+    );
+    let capture = opened["capture_session_id"].as_str().expect("id").to_string();
+
+    // highest-limit from the second account: the third (0.9 left), not the
+    // default account (0.7 left) the scored selection prefers.
+    let (status, answer) = switch_as_owner(
+        &server,
+        session,
+        Some(r#"{"strategy":"highest-limit"}"#),
+        &mut log,
+    )
+    .await;
+    log.check(
+        status == 200
+            && answer
+                == json!({
+                    "previous_account": HOST_TEAM_ACCOUNT,
+                    "account": HOST_THIRD_ACCOUNT,
+                    "strategy": "highest-limit"
+                }),
+        format!("highest-limit chooses the account with the most headroom: {status} {answer}"),
+    );
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-4").await == 200
+            && key_of_turn(&mut provider, "sw-4") == [HOST_THIRD_KEY],
+        "the next request carries the third account's credential",
+    );
+    sleep(Duration::from_millis(30)).await;
+
+    // round-robin from the third account: the second (used first) before the
+    // default account (used last), which the scored selection prefers.
+    let (status, answer) = switch_as_owner(
+        &server,
+        session,
+        Some(r#"{"strategy":"round-robin"}"#),
+        &mut log,
+    )
+    .await;
+    log.check(
+        status == 200
+            && answer
+                == json!({
+                    "previous_account": HOST_THIRD_ACCOUNT,
+                    "account": HOST_TEAM_ACCOUNT,
+                    "strategy": "round-robin"
+                }),
+        format!("round-robin chooses the least recently used account: {status} {answer}"),
+    );
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-5").await == 200
+            && key_of_turn(&mut provider, "sw-5") == [HOST_TEAM_KEY],
+        "the next request carries the second account's credential",
+    );
+    sleep(Duration::from_millis(30)).await;
+
+    // Control: from the second account again, the scored selection (no
+    // strategy) is what the strategies above differ from; it takes the host's
+    // default account, which neither strategy chose. This makes the test fail
+    // when a strategy is ignored.
+    let (status, answer) = switch_as_owner(&server, session, Some("{}"), &mut log).await;
+    log.check(
+        status == 200
+            && answer
+                == json!({
+                    "previous_account": HOST_TEAM_ACCOUNT,
+                    "account": HOST_CLAUDE_ACCOUNT,
+                    "strategy": "balanced"
+                }),
+        format!("the scored selection prefers the default account: {status} {answer}"),
+    );
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-6").await == 200
+            && key_of_turn(&mut provider, "sw-6") == [HOST_CLAUDE_KEY],
+        "the next request carries the default account's credential",
+    );
+}
+
+/// The account the fleet's observations are recorded for: the proxy host's
+/// default account, which serves the session ([`HOST_CLAUDE_ACCOUNT`]).
+const FLEET_ACCOUNT_ID: &str = "claude:host-claude";
+/// An account the hub also knows, which the session could move to.
+const FLEET_ALTERNATE_ID: &str = "claude:host-claude-team";
+
+/// The words of `text` that follow `⟳ ` on its status row: `1h40m`,
+/// `resets 2h`.
+fn runway_words(screen: &str) -> Option<String> {
+    screen
+        .lines()
+        .find_map(|line| line.split_once('\u{27f3}'))
+        .map(|(_, rest)| rest.trim_start().split("  ").next().unwrap_or("").trim().to_string())
+}
+
+/// The minutes in a duration the account limits page words (`1h40m`, `2h`,
+/// `45m`).
+fn duration_minutes(text: &str) -> Option<i64> {
+    let mut minutes = 0;
+    let mut number = String::new();
+    for c in text.chars() {
+        match c {
+            '0'..='9' => number.push(c),
+            'h' => minutes += std::mem::take(&mut number).parse::<i64>().ok()? * 60,
+            'm' => minutes += std::mem::take(&mut number).parse::<i64>().ok()?,
+            _ => return None,
+        }
+    }
+    number.is_empty().then_some(minutes)
+}
+
+/// SVSB-AREQ7 and AL-AREQ13 end to end, in the session viewer's pseudo-
+/// terminal: a recorded launch through the real remote proxy, the real hub
+/// and a replayed provider, its live viewer (the real `ah` recorder) in a
+/// pseudo-terminal this test owns and reads as a terminal does (vt100).
+///
+/// The fleet's observations of the session's account are seeded into the hub
+/// (two 5-hour readings, 45 % twelve minutes and 50 % two minutes before the
+/// launch, from a device other than the session's): 5 points in 10 minutes
+/// are 30 percentage points an hour, so at 50 % used the hub serves a runway
+/// of (100 - 50) / 30 hours, 100 minutes. The test reads what the hub serves
+/// for the account over HTTP and checks the screen against that, and against
+/// the 100 minutes it worked out from the seeds: the status row ends in `⟳`
+/// and that runway (the viewer counts down against the hub's instant, so it
+/// reads 98 to 100 minutes); the leader's row lists `a Account` after
+/// `$ Cost`; the leader followed by `a` opens the popup with the account, its
+/// 5-hour window's utilization, burn rate and runway as served, and the
+/// alternates the hub's account picker serves.
+///
+/// The viewer asks the hub with the launch's own credential
+/// (`HubUsageSource::account_source`); a hub that refused it would leave the
+/// segment off the row and fail the first step.
+///
+/// Vacuity guards: the screen is read after the live view counted the
+/// session's four requests (the account is known from them), the runway the
+/// screen shows is compared with the hub's own served answer and with the
+/// seeds' arithmetic, and the alternate named on the screen must be the one
+/// the picker answered for the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_runway_and_account_popup_reach_the_live_view() {
+    let UsageSession {
+        mut log,
+        server,
+        live,
+        screens,
+        session_id,
+        served,
+        ..
+    } = usage_session_with(
+        "e2e_remote_proxy_runway_and_account_popup_reach_the_live_view",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::LiveView {
+            expect_counted: USAGE_TURNS.len(),
+        },
+        USAGE_TURNS,
+        LiveExtras {
+            fleet_burn: vec![
+                (
+                    FLEET_ACCOUNT_ID,
+                    "other-device",
+                    vec![(45.0, 12), (50.0, 2)],
+                ),
+                (FLEET_ALTERNATE_ID, "other-device", vec![(20.0, 2)]),
+            ],
+            script: vec![
+                LiveStep {
+                    label: "row",
+                    send: Vec::new(),
+                    wait_for: "\u{27f3}".to_string(),
+                },
+                LiveStep {
+                    label: "leader",
+                    // 0x1E, the leader (`Ctrl+6`).
+                    send: vec![0x1e],
+                    wait_for: "a Account".to_string(),
+                },
+                LiveStep {
+                    label: "popup",
+                    send: b"a".to_vec(),
+                    wait_for: "5-hour window".to_string(),
+                },
+                LiveStep {
+                    label: "alternates",
+                    send: Vec::new(),
+                    wait_for: HOST_TEAM_ACCOUNT.to_string(),
+                },
+            ],
+        },
+    )
+    .await;
+    log.check(
+        served == USAGE_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    log.check(
+        live.last().is_some_and(|line| line.counted == USAGE_TURNS.len()),
+        format!("the live view counted the session's requests: {live:?}"),
+    );
+    for (label, text) in &screens {
+        log.line(format!("--- screen after {label} ---\n{text}"));
+    }
+    log.check(
+        screens.len() == 4,
+        format!("the script ran its four steps: {}", screens.len()),
+    );
+    let screen = |label: &str| {
+        screens
+            .iter()
+            .find(|(step, _)| step == label)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_default()
+    };
+
+    // What the hub serves for the account, read over HTTP as the owner.
+    let (now_ms, served_runway) = runway_of(&server, FLEET_ACCOUNT_ID).await;
+    log.line(format!("the hub serves {served_runway} at {now_ms}"));
+    log.check(
+        served_runway["state"] == "exhausts_at"
+            && served_runway["rate_pct_per_hour"]
+                .as_f64()
+                .is_some_and(|rate| (rate - 30.0).abs() < 0.5),
+        format!("the hub serves a runway at 30 %/h: {served_runway}"),
+    );
+    let at_ms = served_runway["at_ms"].as_i64().unwrap_or_default();
+    let served_minutes = (at_ms - now_ms) / 60_000;
+    log.check(
+        (99..=101).contains(&served_minutes),
+        format!("(100 - 50) / 30 per hour is 100 minutes; the hub serves {served_minutes}"),
+    );
+
+    // The status row's segment (step "row").
+    let words = runway_words(screen("row")).unwrap_or_default();
+    log.line(format!("the segment reads {words:?}"));
+    log.check(
+        duration_minutes(&words).is_some_and(|minutes| (97..=100).contains(&minutes)),
+        format!("the segment counts down the hub's runway of about 100 minutes: {words:?}"),
+    );
+
+    // The leader-mode row (step "leader"): `a Account` follows `$ Cost`.
+    log.check(
+        screen("leader").contains("$ Cost   a Account   "),
+        "the leader-mode row lists a Account after $ Cost",
+    );
+
+    // The popup (steps "popup" and "alternates").
+    let popup = screen("alternates");
+    for expected in [
+        " Account ",
+        HOST_CLAUDE_ACCOUNT,
+        "5-hour window",
+        "Used",
+        "50%",
+        "Burn rate",
+        "30.0%/h",
+        "Runway",
+        "Alternates",
+    ] {
+        log.check(
+            popup.contains(expected),
+            format!("the popup shows {expected:?}"),
+        );
+    }
+    // The alternates are the ones the hub's account picker answers for the
+    // session, the choosable ones.
+    let picker: Value = server
+        .http
+        .get(format!(
+            "{}/api/v1/account-picker?agent=claude&sessionId={session_id}",
+            server.url()
+        ))
+        .header("authorization", format!("ApiKey {}", server.owner_key))
+        .send()
+        .await
+        .expect("the picker")
+        .json()
+        .await
+        .expect("JSON");
+    log.line(format!("the picker answers {picker}"));
+    let choosable: Vec<&str> = picker["accounts"]
+        .as_array()
+        .map(|accounts| {
+            accounts
+                .iter()
+                // The session has ended, so the picker marks no account
+                // current now: the session's own account is left out here.
+                .filter(|account| account["disabled"].is_null())
+                .filter_map(|account| account["account"].as_str())
+                .filter(|name| *name != HOST_CLAUDE_ACCOUNT)
+                .collect()
+        })
+        .unwrap_or_default();
+    log.check(
+        choosable == [HOST_TEAM_ACCOUNT],
+        format!("the picker offers the one other account: {choosable:?}"),
+    );
+    for name in &choosable {
+        log.check(
+            popup.contains(name),
+            format!("the popup lists the alternate {name}"),
+        );
+    }
 }

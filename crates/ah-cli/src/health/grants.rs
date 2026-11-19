@@ -187,11 +187,13 @@ impl GrantService for DaemonGrants {
             self.pid_file.clone(),
             self.control_sock.clone(),
         );
+        // The on-demand spawn's argv (`specs/Auto-Daemonization.md`
+        // AD-AREQ7): the hidden `ah daemon serve --daemon-child`.
         opts.spawn_args = vec![
             exe.into_os_string(),
-            "server".into(),
-            "start".into(),
-            "--no-access-point-loop".into(),
+            "daemon".into(),
+            "serve".into(),
+            "--daemon-child".into(),
         ];
         opts.spawn_env = std::env::vars_os().collect();
         // A running daemon of another build is not replaced here: that is

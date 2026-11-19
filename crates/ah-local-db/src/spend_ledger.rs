@@ -274,6 +274,23 @@ fn stored_count(row: &sqlx::any::AnyRow, column: &str) -> Result<u64> {
     })
 }
 
+/// The calendar window of `kind` starting at `start_ms`, as `[start, end)`
+/// Unix milliseconds. Its end is the start of the next window: a day or a
+/// week later, or the first of the next month, which is the start of the
+/// month holding the day 32 days after a month's first.
+fn calendar_window_range(kind: SpendWindowKind, start_ms: i64) -> (i64, i64) {
+    const DAY_MS: i64 = 86_400_000;
+    let end = match kind {
+        SpendWindowKind::Daily => start_ms.saturating_add(DAY_MS),
+        SpendWindowKind::Weekly => start_ms.saturating_add(7 * DAY_MS),
+        SpendWindowKind::Monthly => {
+            SpendWindowKind::Monthly.window_start_ms(start_ms.saturating_add(32 * DAY_MS))
+        }
+        SpendWindowKind::PerBranch | SpendWindowKind::PerCampaign => i64::MAX,
+    };
+    (start_ms, end)
+}
+
 const ROLLUP_COLUMNS: &str = "scope_kind, scope_id, window_kind, window_id, window_start_ms, \
      spent_microdollars, spent_tokens, unpriced_requests, last_warned_percent, \
      breaker_tripped_at_ms";
@@ -340,6 +357,126 @@ fn entry_row(row: &sqlx::any::AnyRow) -> Result<SpendLedgerEntry> {
             recorded_at_ms: row.try_get("recorded_at_ms")?,
         },
     })
+}
+
+/// The unit of a budget top-up: a USD cap's microdollars or a token cap's
+/// tokens. A subscription-window cap has no top-up: no approval clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendApprovalUnit {
+    /// Microdollars.
+    Usd,
+    /// Tokens.
+    Tokens,
+}
+
+impl SpendApprovalUnit {
+    /// The `unit` column's spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Usd => "usd",
+            Self::Tokens => "tokens",
+        }
+    }
+}
+
+/// One budget approval: a top-up of one tripped ceiling, with what the
+/// transaction checks it against ([`SpendLedgerStore::approve_budget`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetApproval {
+    /// The organization.
+    pub org_id: String,
+    /// The department (team key) the window belongs to, for the audit row.
+    pub team_id: Option<String>,
+    /// The tripped window (the rollup row's key).
+    pub key: SpendRollupKey,
+    /// The unit of the top-up.
+    pub unit: SpendApprovalUnit,
+    /// The top-up, in the unit's integer. Positive.
+    pub delta: u64,
+    /// What the raised ceiling is computed from.
+    pub ceiling: BudgetCeilingBase,
+    /// The ceiling's hard threshold, 0-100.
+    pub hard_limit_percent: u8,
+    /// When it tripped, Unix milliseconds: an approval of the same window at
+    /// or after it already answered this pause.
+    pub tripped_at_ms: i64,
+    /// The approving account, when one is authenticated.
+    pub approved_by_user_id: Option<String>,
+    /// The approving `[[org.people]]` id; `None` in a solo workspace.
+    pub approved_by_person_id: Option<String>,
+    /// The approver's monthly USD envelope in microdollars, `None` when it is
+    /// unlimited (or the workspace is solo).
+    pub envelope_microdollars: Option<u64>,
+    /// The start of the calendar month (UTC) the envelope is consumed in.
+    pub month_start_ms: i64,
+    /// The approver's note.
+    pub reason: Option<String>,
+    /// When the approval is made, Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// What [`SpendLedgerStore::approve_budget`] raises: the effective ceiling
+/// is `base_policy_ceiling + sum(active_overrides)`
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail",
+/// step 3), recomputed inside the transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetCeilingBase {
+    /// The policy's cap of the window as the layers resolve it now. The
+    /// transaction adds every approved top-up of the window, this one
+    /// included, so a policy edited since the trip is honoured.
+    Policy(u64),
+    /// The ceiling in force when it tripped (approved top-ups included),
+    /// for a window the policy no longer caps in this unit: the transaction
+    /// adds this top-up alone.
+    Recorded(u64),
+}
+
+/// What [`SpendLedgerStore::approve_budget`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetApprovalOutcome {
+    /// The audit row is written and the window's breaker disarmed.
+    Approved {
+        /// The new `spend_budget_overrides` row.
+        override_id: String,
+        /// The effective ceiling after the top-up.
+        new_limit: u64,
+        /// The window's committed spend.
+        spent: u64,
+    },
+    /// The approver's envelope does not hold this top-up; nothing written.
+    EnvelopeExceeded {
+        /// Microdollars the approver already approved this month.
+        used_before: u64,
+        /// The approver's monthly envelope, microdollars.
+        envelope: u64,
+    },
+    /// The window was topped up after the trip; nothing written.
+    AlreadyApproved,
+    /// The top-up leaves the window at or above its hard threshold; nothing
+    /// written.
+    StillTripped {
+        /// The window's committed spend.
+        spent: u64,
+        /// The ceiling the top-up would have made.
+        new_limit: u64,
+    },
+}
+
+/// The spend one session made on one model within a window
+/// ([`SpendLedgerStore::window_shares`]): the six token categories of its
+/// turns summed, and their cost.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpendWindowShare {
+    /// The session (branch).
+    pub session_id: String,
+    /// The model that served the turns.
+    pub model: String,
+    /// The tokens of the turns, per category.
+    pub usage: SpendTurnUsage,
+    /// The priced turns' cost, microdollars.
+    pub cost_microdollars: u64,
+    /// How many of the turns were unpriced (no cost recorded).
+    pub unpriced_turns: u64,
 }
 
 /// Store over the spend ledger tables.
@@ -609,6 +746,382 @@ impl<'a> SpendLedgerStore<'a> {
             .await?;
         let approved: i64 = row.try_get("approved")?;
         Ok(u64::try_from(approved).unwrap_or(0))
+    }
+
+    /// The approved top-ups of the window at `key`, summed per unit from
+    /// `spend_budget_overrides`: `(microdollars, tokens)`. The spend gate
+    /// adds them to the policy's cap of that scope and window, which makes
+    /// the effective ceiling `base_policy_ceiling + sum(active_overrides)`
+    /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
+    /// Trail"). An override belongs to one window instance (the same key a
+    /// rollup row has), so a top-up of today's window is not one of
+    /// tomorrow's.
+    pub async fn override_totals(&self, org_id: &str, key: &SpendRollupKey) -> Result<(u64, u64)> {
+        let sql = portable(
+            self.pool,
+            // The casts keep one integer type on both backends.
+            "SELECT CAST(COALESCE(SUM(delta_microdollars), 0) AS BIGINT) AS usd, \
+             CAST(COALESCE(SUM(delta_tokens), 0) AS BIGINT) AS tokens \
+             FROM spend_budget_overrides \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .fetch_one(self.pool)
+            .await?;
+        let usd: i64 = row.try_get("usd")?;
+        let tokens: i64 = row.try_get("tokens")?;
+        Ok((
+            u64::try_from(usd).unwrap_or(0),
+            u64::try_from(tokens).unwrap_or(0),
+        ))
+    }
+
+    /// The newest top-up of the window at `key`, Unix milliseconds; `None`
+    /// when nobody approved one. A breaker trip that predates it is stale: it
+    /// was decided against the ceiling the approval raised.
+    pub async fn latest_override_at(
+        &self,
+        org_id: &str,
+        key: &SpendRollupKey,
+    ) -> Result<Option<i64>> {
+        let sql = portable(
+            self.pool,
+            "SELECT MAX(created_at_ms) AS latest FROM spend_budget_overrides \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .fetch_one(self.pool)
+            .await?;
+        Ok(row.try_get::<Option<i64>, _>("latest")?)
+    }
+
+    /// Record a budget approval in one transaction
+    /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
+    /// Trail"): write the `spend_budget_overrides` audit row, then, before
+    /// committing, check that
+    ///
+    /// 1. nobody approved a top-up of the same window since the trip
+    ///    ([`BudgetApproval::tripped_at_ms`]): a second approver racing the
+    ///    first would otherwise raise the ceiling twice
+    ///    ([`BudgetApprovalOutcome::AlreadyApproved`]);
+    /// 2. the approver's USD approvals since [`BudgetApproval::month_start_ms`],
+    ///    this one included, stay within their monthly envelope
+    ///    ([`BudgetApprovalOutcome::EnvelopeExceeded`]);
+    /// 3. the window's committed spend is below the new ceiling's hard
+    ///    threshold, `spent * 100 < new_ceiling * hard_limit_percent`
+    ///    ([`BudgetApprovalOutcome::StillTripped`]), so the resumed session is
+    ///    not refused again on its next turn. The new ceiling is recomputed
+    ///    in the transaction ([`BudgetCeilingBase`]): the policy's cap now
+    ///    plus every approved top-up of the window, this one included.
+    ///
+    /// Any failed check rolls the row back. On success the window's breaker
+    /// is disarmed (`breaker_tripped_at_ms = NULL`), so a later turn that
+    /// reaches the raised ceiling arms it, and signals, again.
+    ///
+    /// Approvals of one organization are serialized, so two concurrent
+    /// approvals cannot both pass check 1 or both spend the same envelope:
+    /// on PostgreSQL by a transaction-scoped advisory lock keyed by the
+    /// organization, taken first; on SQLite by the insert being the
+    /// transaction's first statement, which takes the database's write lock
+    /// before anything is read (`specs/State-Persistence.md`, "A transaction
+    /// that will write must write first").
+    pub async fn approve_budget(&self, approval: &BudgetApproval) -> Result<BudgetApprovalOutcome> {
+        let (delta_usd, delta_tokens) = match approval.unit {
+            SpendApprovalUnit::Usd => (Some(column_count("delta", approval.delta)?), None),
+            SpendApprovalUnit::Tokens => (None, Some(column_count("delta", approval.delta)?)),
+        };
+        if approval.delta == 0 {
+            return Err(Error::generic("a budget top-up must be positive"));
+        }
+        let override_id = uuid::Uuid::now_v7().to_string();
+        let key = &approval.key;
+
+        let mut tx = self.pool.begin().await?;
+        if crate::db_time::conn_is_postgres(&mut tx) {
+            sqlx::query(
+                "SELECT pg_catalog.pg_advisory_xact_lock( \
+                 pg_catalog.hashtextextended($1, 0))",
+            )
+            .bind(format!("spend-budget-approval|{}", approval.org_id))
+            .execute(&mut *tx)
+            .await?;
+        }
+        let insert = portable_conn(
+            &mut tx,
+            "INSERT INTO spend_budget_overrides (override_id, org_id, team_id, scope_kind, \
+             scope_id, window_kind, window_id, window_start_ms, unit, delta_microdollars, \
+             delta_tokens, approved_by_user_id, approved_by_person_id, reason, created_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        sqlx::query(&insert)
+            .bind(override_id.as_str())
+            .bind(approval.org_id.as_str())
+            .bind(approval.team_id.as_deref())
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .bind(approval.unit.as_str())
+            .bind(delta_usd)
+            .bind(delta_tokens)
+            .bind(approval.approved_by_user_id.as_deref())
+            .bind(approval.approved_by_person_id.as_deref())
+            .bind(approval.reason.as_deref())
+            .bind(approval.created_at_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        // 1. Another approval of this window since the trip.
+        let earlier = portable_conn(
+            &mut tx,
+            "SELECT COUNT(*) AS earlier FROM spend_budget_overrides \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ? AND created_at_ms >= ? \
+             AND override_id <> ?",
+        );
+        let earlier: i64 = sqlx::query(&earlier)
+            .bind(approval.org_id.as_str())
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .bind(approval.tripped_at_ms)
+            .bind(override_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("earlier")?;
+        if earlier > 0 {
+            tx.rollback().await?;
+            return Ok(BudgetApprovalOutcome::AlreadyApproved);
+        }
+
+        // 2. The approver's monthly envelope, this approval included.
+        if let (Some(envelope), Some(person)) = (
+            approval.envelope_microdollars,
+            approval.approved_by_person_id.as_deref(),
+        ) {
+            let used = portable_conn(
+                &mut tx,
+                "SELECT CAST(COALESCE(SUM(delta_microdollars), 0) AS BIGINT) AS approved \
+                 FROM spend_budget_overrides \
+                 WHERE org_id = ? AND approved_by_person_id = ? AND unit = 'usd' \
+                 AND created_at_ms >= ?",
+            );
+            let used: i64 = sqlx::query(&used)
+                .bind(approval.org_id.as_str())
+                .bind(person)
+                .bind(approval.month_start_ms)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get("approved")?;
+            let used = u64::try_from(used).unwrap_or(0);
+            // A token top-up has no USD amount: a fixed envelope cannot
+            // confirm it is covered (`MonthlyUsd::covers(None)`), so the
+            // caller never asks for it under one.
+            let this = if approval.unit == SpendApprovalUnit::Usd {
+                approval.delta
+            } else {
+                0
+            };
+            if approval.unit != SpendApprovalUnit::Usd || used > envelope {
+                tx.rollback().await?;
+                return Ok(BudgetApprovalOutcome::EnvelopeExceeded {
+                    used_before: used.saturating_sub(this),
+                    envelope,
+                });
+            }
+        }
+
+        // 3. The window must be below the raised ceiling's hard threshold.
+        // The ceiling is recomputed here, under the serialization above:
+        // the policy's cap plus every top-up of the window, this one
+        // included.
+        let new_limit = match approval.ceiling {
+            BudgetCeilingBase::Policy(base) => {
+                let column = match approval.unit {
+                    SpendApprovalUnit::Usd => "delta_microdollars",
+                    SpendApprovalUnit::Tokens => "delta_tokens",
+                };
+                let sum = portable_conn(
+                    &mut tx,
+                    &format!(
+                        "SELECT CAST(COALESCE(SUM({column}), 0) AS BIGINT) AS approved \
+                         FROM spend_budget_overrides \
+                         WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+                         AND window_id = ? AND window_start_ms = ?"
+                    ),
+                );
+                let approved: i64 = sqlx::query(&sum)
+                    .bind(approval.org_id.as_str())
+                    .bind(key.scope_kind.as_str())
+                    .bind(key.scope_id.as_str())
+                    .bind(key.window_kind.as_str())
+                    .bind(key.window_id.as_str())
+                    .bind(key.window_start_ms)
+                    .fetch_one(&mut *tx)
+                    .await?
+                    .try_get("approved")?;
+                base.checked_add(u64::try_from(approved).unwrap_or(0))
+            }
+            BudgetCeilingBase::Recorded(limit) => limit.checked_add(approval.delta),
+        };
+        let Some(new_limit) = new_limit else {
+            tx.rollback().await?;
+            return Err(Error::generic("the raised ceiling overflows"));
+        };
+        let rollup = portable_conn(
+            &mut tx,
+            "SELECT spent_microdollars, spent_tokens FROM spend_window_rollups \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ?",
+        );
+        let row = sqlx::query(&rollup)
+            .bind(approval.org_id.as_str())
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let spent = match (&row, approval.unit) {
+            (None, _) => 0,
+            (Some(row), SpendApprovalUnit::Usd) => stored_count(row, "spent_microdollars")?,
+            (Some(row), SpendApprovalUnit::Tokens) => stored_count(row, "spent_tokens")?,
+        };
+        if u128::from(spent) * 100
+            >= u128::from(new_limit) * u128::from(approval.hard_limit_percent)
+        {
+            tx.rollback().await?;
+            return Ok(BudgetApprovalOutcome::StillTripped { spent, new_limit });
+        }
+
+        let disarm = portable_conn(
+            &mut tx,
+            "UPDATE spend_window_rollups SET breaker_tripped_at_ms = NULL \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ?",
+        );
+        sqlx::query(&disarm)
+            .bind(approval.org_id.as_str())
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(BudgetApprovalOutcome::Approved {
+            override_id,
+            new_limit,
+            spent,
+        })
+    }
+
+    /// What each session spent on each model within the window at `key`:
+    /// the turns whose rollups add up to that window's row, grouped by
+    /// session and model. It answers which sessions and models consumed a
+    /// tripped budget, and how its tokens split by category
+    /// (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
+    /// Notification Routing", the inbox card).
+    ///
+    /// A turn falls in the window when it falls under the key's scope (its
+    /// `session_id`, `campaign_id`, `role` or `team_id` column, or any turn of
+    /// the organization) and in the window instance: its session for
+    /// `per_branch`, its campaign for `per_campaign`, and the calendar
+    /// interval starting at `window_start_ms` otherwise.
+    pub async fn window_shares(
+        &self,
+        org_id: &str,
+        key: &SpendRollupKey,
+    ) -> Result<Vec<SpendWindowShare>> {
+        let scope_column = match key.scope_kind {
+            SpendScopeKind::Branch => Some("session_id"),
+            SpendScopeKind::Campaign => Some("campaign_id"),
+            SpendScopeKind::Role => Some("role"),
+            SpendScopeKind::Department => Some("team_id"),
+            SpendScopeKind::Org => None,
+        };
+        let (window_column, range) = match key.window_kind {
+            SpendWindowKind::PerBranch => (Some("session_id"), None),
+            SpendWindowKind::PerCampaign => (Some("campaign_id"), None),
+            calendar => (
+                None,
+                Some(calendar_window_range(calendar, key.window_start_ms)),
+            ),
+        };
+        let mut sql = String::from(
+            "SELECT session_id, model, \
+             CAST(SUM(uncached_input_tokens) AS BIGINT) AS uncached_input, \
+             CAST(SUM(cache_read_tokens) AS BIGINT) AS cache_read, \
+             CAST(SUM(cache_write_5m_tokens) AS BIGINT) AS cache_write_5m, \
+             CAST(SUM(cache_write_1h_tokens) AS BIGINT) AS cache_write_1h, \
+             CAST(SUM(cache_write_default_tokens) AS BIGINT) AS cache_write_default, \
+             CAST(SUM(output_tokens) AS BIGINT) AS output, \
+             CAST(COALESCE(SUM(cost_microdollars), 0) AS BIGINT) AS cost, \
+             CAST(SUM(CASE WHEN cost_microdollars IS NULL THEN 1 ELSE 0 END) AS BIGINT) \
+             AS unpriced \
+             FROM spend_ledger_entries WHERE org_id = ?",
+        );
+        if let Some(column) = scope_column {
+            sql.push_str(&format!(" AND {column} = ?"));
+        }
+        if let Some(column) = window_column {
+            sql.push_str(&format!(" AND {column} = ?"));
+        }
+        if range.is_some() {
+            sql.push_str(" AND recorded_at_ms >= ? AND recorded_at_ms < ?");
+        }
+        sql.push_str(" GROUP BY session_id, model ORDER BY session_id, model");
+        let sql = portable(self.pool, &sql).await?;
+        let mut query = sqlx::query(&sql).bind(org_id);
+        if scope_column.is_some() {
+            query = query.bind(key.scope_id.as_str());
+        }
+        if window_column.is_some() {
+            query = query.bind(key.window_id.as_str());
+        }
+        if let Some((start, end)) = range {
+            query = query.bind(start).bind(end);
+        }
+        let rows = query.fetch_all(self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(SpendWindowShare {
+                    session_id: row.try_get("session_id")?,
+                    model: row.try_get("model")?,
+                    usage: SpendTurnUsage {
+                        uncached_input: stored_count(row, "uncached_input")?,
+                        cache_read: stored_count(row, "cache_read")?,
+                        cache_write_5m: stored_count(row, "cache_write_5m")?,
+                        cache_write_1h: stored_count(row, "cache_write_1h")?,
+                        cache_write_default: stored_count(row, "cache_write_default")?,
+                        output: stored_count(row, "output")?,
+                    },
+                    cost_microdollars: stored_count(row, "cost")?,
+                    unpriced_turns: stored_count(row, "unpriced")?,
+                })
+            })
+            .collect()
     }
 
     /// The entries of one session of `org_id`, oldest first.

@@ -499,11 +499,14 @@ fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
 /// whose probe fails or times out is ranked as "version unknown" — resolution
 /// does not stop on it — and a warning names the binary and the reason, so
 /// the hung install is visible rather than silently skipped.
-fn read_semver_triplet_within(
+pub(crate) fn read_semver_triplet_within(
     binary_path: &Path,
     timeout: std::time::Duration,
 ) -> Option<(u64, u64, u64)> {
     let mut command = std::process::Command::new(binary_path);
+    // The candidate's `--version` gets none of the server's secrets when a
+    // server resolves it (`ah_proc_contain::server_secrets`).
+    ah_proc_contain::server_secrets::scrub_std(&mut command);
     command.arg("--version");
     let output = match ah_proc_contain::bounded_output::output_within(command, timeout) {
         Ok(output) => output,

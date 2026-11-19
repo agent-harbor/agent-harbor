@@ -1,7 +1,7 @@
 ---
 title: External Conversation Routing
 status: Draft
-last_updated: 2026-06-02
+last_updated: 2026-11-18
 ---
 
 # External Conversation Routing
@@ -443,14 +443,90 @@ The webhook URL **must** include the network in the path because the
 URL is the contract the network operator (Telegram BotFather / Slack
 app config / Discord webhook config) is given to call. The shape is:
 
-| Method | Path                                      | Description                                                     |
-| ------ | ----------------------------------------- | --------------------------------------------------------------- |
-| POST   | `/api/v1/chat/{network}/webhook/{secret}` | Network-specific inbound delivery; secret resolves to a channel |
+| Method | Path                                                | Description                                                                |
+| ------ | --------------------------------------------------- | -------------------------------------------------------------------------- |
+| POST   | `/api/v1/chat/{network}/webhook/{secret}`           | Network-specific inbound delivery; secret resolves to a channel or install |
+| POST   | `/api/v1/chat/gitlab/webhook/{install_id}/{secret}` | GitLab delivery to the hook the server registered for install `install_id` |
 
 The `{network}` segment is `telegram` / `slack` / `discord`. The
 `{secret}` segment is a per-channel value stored on the
 `manager_channels` row, so a single bot's webhook can't be replayed
 against another bot.
+
+For an org-having network the `{secret}` is the install's routing secret
+(`chat_org_installs.install_metadata.webhook_secret`), except for the two
+forges below.
+
+**GitHub** (operator decision 2026-11-18). A GitHub App has a single
+App-level webhook URL for every installation (GitHub's REST API has only
+`GET`/`PATCH /app/hook/config`, with no installation parameter), and Agent
+Harbor runs one App that any tenant installs. So no per-install value can be
+in the URL, and every installation's deliveries arrive at
+`/api/v1/chat/github/webhook/{segment}`, where `{segment}` is the value fixed
+at App registration and is not read. The handler:
+
+1. verifies the App-level `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the
+   raw body under the App's webhook secret, the server's
+   `github_webhook_secret` setting) in constant time **before it reads
+   anything else** — the delivery id, the payload or any install. A missing
+   or wrong signature, or a server with no App secret configured, is answered
+   `401`;
+2. resolves the installs by the signed payload's `installation.id`: every
+   active GitHub install whose `install_metadata.installation_id` is that id.
+   A payload without an installation, or an id no active install carries,
+   resolves no install (the generic `404`). An id that several organizations'
+   active installs carry resolves to each of them (operator decision
+   2026-11-18, "apply in each, rows decide"): the delivery is processed once
+   per install, each install read in its own organization's scope (on the
+   real-hosted plane its signed transaction), and the rows decide what
+   changes. The badge confirmation is the same ledger statement in every
+   share: it confirms only the rows whose repository, number and merged head
+   match a commit their users' sessions produced or saw
+   ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3,
+   "Matching"), so an organization with no such row is untouched and a repeat
+   changes nothing. On a single-database deployment the conversation half
+   (delivery dedupe, management events, bindings, dispatch) runs per install
+   too: each install records its own delivery key
+   (`{delivery id}/install/{install id}`; with a single linked install the key
+   is the delivery id), and a share dispatches a comment only when the
+   repository's project binding belongs to that install's organization, so a
+   conversation is dispatched once, through the binding owner's install, and
+   never through another organization's (the pause sweeper re-dispatches a
+   queued copy under the same rule). Because the key depends on how many
+   installs link the installation, a redelivery that arrives after a link was
+   added or revoked can be processed once more. A failure in any install's
+   processing answers `500`, so GitHub redelivers, and the installs that
+   completed see a duplicate. The App signature is what proves the id is
+   GitHub's, so this is not a lookup by a token alone (Hosted-Tenant-Isolation
+   rule 4).
+
+A GitHub install therefore carries no per-install routing secret or signing
+secret: the install callback stores the installation id and mints neither.
+Installs that predate this still hold the two keys, which nothing reads.
+
+**GitLab** (operator decision 2026-11-17, option (a)). The server registers
+each install's group hook (and a per-project hook) itself, so the URL can name
+the install: `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`, built from
+the install's row id and its routing secret when the Group Access Token is
+stored and when the webhook rescue re-registers the hook. The install
+resolves only when both match an active GitLab install (the secret compared in
+constant time); then the hook's own signature is verified (`webhook-signature`,
+or the legacy `X-Gitlab-Token`). This is the only URL a GitLab delivery is
+accepted on (operator decision 2026-11-18): the former one-segment
+`/api/v1/chat/gitlab/webhook/{secret}`, resolved by the routing secret alone,
+is served on no deployment, single-database ones included, and is answered
+the generic `404`. A hook registered before the install id was in the URL
+therefore delivers nothing until it is re-registered to the per-install URL,
+an external step for the operator of each deployment (the webhook rescue, or
+storing the Group Access Token again; `docs/operations/gitlab-cutover.md`,
+Appendix B).
+
+Both forge routes carry no user credential and authenticate by themselves, so
+the tenant middleware exempts exactly those two shapes (the GitHub
+one-segment route and the GitLab two-segment route with a numeric id); every
+other chat webhook route still needs a tenant on a multi-tenant server. On the
+real-hosted plane each resolves its install through an id-keyed SECURITY
+DEFINER resolver; see [Hosted storage](#hosted-storage).
 
 ### Channel CRUD (existing surface, unchanged)
 
@@ -547,6 +623,48 @@ row IS the install. `chat_org_installs` is empty for Telegram rows;
 the dispatcher special-cases `channel_type = "telegram"` to skip the
 org lookup. This keeps the existing M2-M5 code path unchanged while
 the new layer lights up only for the org-having networks.
+
+#### Hosted storage
+
+On the real-hosted plane `chat_org_installs` is a PostgreSQL relation
+(migration `20261116000100_chat_org_installs_hosted_store`, the SQLite
+columns, keys and indexes) under the forced tenant floor on `org_id`, class
+R of [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry): the
+request login holds SELECT, INSERT and UPDATE (nothing deletes an install;
+revocation sets `revoked_at`) and USAGE on the id sequence. Every operation
+that names the install's organization runs in that organization's signed
+transaction: the install callbacks' insert, the install routes' reads, their
+metadata updates and revocations, and
+`GET /api/v1/chat-installs/{id}/placement-info`. Another organization's
+install answers exactly as a missing one.
+
+A forge webhook delivery resolves its install before any organization is
+known through one of two SECURITY DEFINER resolvers converged by ah-migrate
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)):
+`chat_install_for_github_installation(p_installation_id)`, called only with
+the `installation.id` of a payload whose App signature the handler has
+verified, and `chat_install_for_gitlab_webhook(p_install_id, p_secret)`, keyed
+by the hook URL's pair. Each returns the install's id and organization only;
+the handler reads the install in that organization's signed transaction. Both
+forge routes are exempt from the tenant middleware ([Webhook
+receivers](#webhook-receivers-network--us)).
+
+The other lookups that name no organization are refused on that plane: the
+other networks' resolution by `{secret}`, the Slack event and slash-command resolution by team or enterprise, and
+the poll supervisors' cross-tenant listings. The other
+networks' webhook receivers are not exempt from the tenant middleware, which
+answers a delivery `401` before its handler runs.
+
+The conversation half of the GitHub and GitLab receivers has no hosted store:
+`chat_webhook_deliveries` (the delivery dedup) and `chat_project_bindings`
+exist only on single-database deployments. So on the real-hosted plane a
+verified, resolved delivery runs the forge merge confirmation of the public
+telemetry badges ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2
+item 3, idempotent without the dedup) and is then answered `200` with nothing
+dispatched, as a delivery for an unbound repository is on a single-database
+deployment. The GitHub management events (`installation.deleted`,
+`installation_repositories`, `repository.renamed`) are not applied there
+either, so an uninstall does not yet revoke the hosted install row.
 
 ### Per-tenant base URL handling
 
@@ -1389,6 +1507,69 @@ order ranks what a stopped or working session waits on, by its prompt cache
 ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)),
 and a thread has no session waiting; the reminder it prepares is an approval
 request, which is such an item.
+
+<a id="the-conversation-kind-router"></a>
+
+## The conversation-kind router
+
+Decided (operator, 2026-11-18; the details below decided 2026-11-19). The operator: "By default the messages sent
+to the new conversation input box are first router through the simple cheap
+model that decides whether this is a manager conversation or a web chat (this is
+already specified I think, with the trigger words that can force a mode, etc)."
+
+No spec defined this router or its trigger words before 2026-11-18. The nearest
+existing rules are the launcher's explicit Task/Chat switch and its prompt
+sigils ([Slint-Tier1-Launcher-PRD.md → Prompt Sigils](Slint-Tier1-Launcher-PRD.md#prompt-sigils)),
+the voice leader keyword that sends speech to the Manager
+([Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword)),
+and this spec's group-chat commands (`/ask`, `/work`, `/status`;
+[Group attention model](#group-attention-model)), which decide whether to invoke,
+not where. This section owns the router; the WebUI and TUI input boxes that use it
+are [WebUI-PRD.md → WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)
+and [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
+
+### CKR-AREQ1: A cheap model sends a new conversation to the Manager or to web chat
+
+A message sent from a new-conversation input with **Send to: Auto** is
+classified by one call to a cheap model (`[router] model`, default the cheapest
+model of the user's default agent's provider, e.g. a Haiku- or Flash-class
+model): **Manager conversation** (anything about the workspace, its repositories,
+sessions, plans or the fleet, or that asks for work to be done) or **web chat**
+(a self-contained question for a web chat service, run as `ah ask` /
+[`ah chat`](CLI/chat.md#ah-chat) runs it). The call sees the message and a
+fixed list of the workspace's repository and active branch names, nothing else. It
+returns its choice within `[router] timeout` (2 seconds) or the message goes to
+the Manager. When the model is unsure, or the call fails, the message goes to a
+**Manager conversation**: the Manager can hand a pure question to web chat,
+while the reverse loses the workspace's context. The timeout, its value, this
+Manager fallback and the `[router]` keys are decided (operator, 2026-11-19). The choice and its reason are
+recorded on the new conversation and shown with it.
+
+### CKR-AREQ2: Trigger words force a mode
+
+A trigger word at the very start of the message skips the router. The operator
+said trigger words exist ("with the trigger words that can force a mode") but no
+spec named any; the words below were decided on 2026-11-19 (operator, Q16):
+
+| Trigger                                                                                                                  | Forces                                              | Removed from the message                 |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |
+| The Manager's name followed by a comma (the voice leader keyword, `[voice.desktop] leader`, e.g. `Vega,`), or `@manager` | Manager conversation                                | yes                                      |
+| A web chat service sigil, `@claude`, `@chatgpt`, `@gemini`, `@grok` (as in the launcher's Chat mode), or `@chat`         | Web chat (to that service, or the default services) | the sigil stays as the launcher keeps it |
+
+A trigger word is matched only as the first token, exactly, so a message that
+mentions `@claude` later is not forced. The Advanced Launch Task dialog's **Send
+to** choice ([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
+overrides both the router and the trigger words.
+
+### CKR-AREQ3: The router never decides anything but the destination
+
+The router picks a destination and nothing else: no workspace, account,
+profile, model or permission comes from its answer or from the message text,
+as for every conversation dispatch ([Conversation dispatch](#conversation-dispatch)).
+Its calls are counted against the user's usage like any request and are listed
+in the LLM request viewer. Chat networks keep their own routing (§ Two routing
+modes); the router serves the WebUI's and the TUI's new-conversation inputs, and
+the launcher when it adds an Auto mode.
 
 ## Planned Changes: Shared Processing Execution Profile
 

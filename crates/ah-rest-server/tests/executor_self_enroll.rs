@@ -50,6 +50,10 @@ use axum::{Extension, Json};
 use serde::de::DeserializeOwned;
 use sqlx::AnyPool;
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+use failure_log::FailureLog;
+
 const GATEWAY_URL: &str = "https://exec.agent-harbor.test:443";
 
 /// Two well-formed §2.4.3 device ids (32 lowercase hex characters).
@@ -1396,4 +1400,422 @@ async fn an_svid_rotation_waits_for_a_concurrent_sqlite_writer() {
         .expect("the new issuance is recorded");
     assert_eq!(row.vm_id, issued.vm_id);
     assert_eq!(row.spiffe_id, issued.spiffe_id);
+}
+
+// =============================================================================
+// Single-user fleet listing
+// =============================================================================
+
+/// The single-user owner is told its own self-enrolled machine is usable.
+///
+/// On a single-user hub the owner key and every named per-host key
+/// authenticate as the deployment owner, with no user id, and the self-enroll
+/// mint anchors the machine to the deployment's one principal. The fleet
+/// listing must read that as the owner's own machine, as placement does
+/// (Executor-Enrollment.md §2.4.5). The executor is known only from its
+/// gateway lease here, never from the in-memory host registry, because that
+/// is the arm that compared the bound owner against the raw caller and
+/// answered `owned-by-another-principal`
+/// (`issues/2026-11-17-a-single-user-hub-lists-the-owners-own-self-enrolled-executor-as-owned-by-another-principal.org`).
+///
+/// The control, a machine bound to an explicit other principal on the same
+/// hub, shows the owner rule is still applied rather than switched off.
+///
+/// Both verdicts are then asked again with the two machines also in the host
+/// registry, as a connected executor is: the verdict must be the gateway
+/// owner's wherever the listing found the machine, or it moves between
+/// machines as they drop out of the registry and come back.
+#[tokio::test]
+async fn test_single_user_owner_may_use_its_self_enrolled_executor_in_the_fleet_listing() {
+    use ah_local_db::{
+        DEFAULT_CELL_ID, ExecutorGatewayStore, IssuedSvidRow, ServerNodeStore, TeamContext,
+    };
+    use ah_rest_server::fleet_assignment::AvailableHost;
+    use ah_rest_server::handlers::capabilities::{ExecutorsListQuery, list_executors};
+    use axum::extract::Query;
+
+    let mut config = ServerConfig::default();
+    config.deployment_mode = ah_rest_server::config::DeploymentMode::SingleUser;
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some(GATEWAY_URL.to_string());
+    let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
+    let tenant_ctx = TenantContext::default();
+    let org = tenant_ctx.org_id().as_str().to_string();
+    // What the tenant middleware resolves for the owner key and for a named
+    // key on a single-user deployment: the owner role, and no user id.
+    let owner = AuthenticatedTenantPrincipal {
+        user_id: None,
+        role: Some("owner".to_string()),
+    };
+
+    // The owner's own machine, enrolled through the real mint and redemption
+    // so the owner binding is the one production writes.
+    let (own_machine, issued) = mint_and_redeem(&state, &tenant_ctx, &owner, DEVICE_A).await;
+    // The premise: the mint bound the machine to the deployment's principal,
+    // not to "nobody".
+    let minted = IssuedSvidStore::new(state.db.pool())
+        .get_by_serial(&issued.serial_hex)
+        .await
+        .expect("read the owner's machine's issuance")
+        .expect("the owner's machine's issuance is recorded");
+    assert_eq!(minted.owner_user_id.as_deref(), Some("single-user"));
+
+    // The gateway node holding both leases.
+    ServerNodeStore::new(state.db.pool())
+        .register("gateway-test", "test", "internal-gateway-test")
+        .await
+        .expect("register the gateway node");
+    let gateways = ExecutorGatewayStore::new(state.db.pool());
+    gateways
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            &own_machine,
+            &org,
+            "gateway-test",
+            300,
+            &issued.serial_hex,
+        )
+        .await
+        .expect("claim the owner's machine's gateway lease");
+
+    // The control: a machine on the same hub bound to somebody else.
+    let foreign_machine = "byo-foreign-machine";
+    let now = chrono::Utc::now().timestamp();
+    IssuedSvidStore::new(state.db.pool())
+        .record_issued(&IssuedSvidRow {
+            serial_hex: "serial-foreign-machine".to_string(),
+            tenant: org.clone(),
+            team_id: None,
+            owner_user_id: Some("user-someone-else".to_string()),
+            project: None,
+            vm_id: foreign_machine.to_string(),
+            spiffe_id: format!("spiffe://example.test/ah/executor/{foreign_machine}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: None,
+            managed: None,
+        })
+        .await
+        .expect("record the foreign machine's issuance");
+    gateways
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            foreign_machine,
+            &org,
+            "gateway-test",
+            300,
+            "serial-foreign-machine",
+        )
+        .await
+        .expect("claim the foreign machine's gateway lease");
+
+    // The premise: neither machine is in the host registry, so the verdict
+    // below is the gateway arm's.
+    for id in [own_machine.as_str(), foreign_machine] {
+        assert!(
+            state.host_registry.get_all_hosts().iter().all(|host| host.name != id),
+            "{id} must be known only from its gateway lease"
+        );
+    }
+
+    // Asks the listing as the owner and checks both verdicts.
+    let check = |stage: &'static str| {
+        let state = state.clone();
+        let tenant_ctx = tenant_ctx.clone();
+        let owner = owner.clone();
+        let own_machine = own_machine.clone();
+        async move {
+            let response = list_executors(
+                Extension(tenant_ctx.clone()),
+                Extension(TeamContext::new(tenant_ctx, None)),
+                Extension(owner),
+                State(state),
+                Query(ExecutorsListQuery::default()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{stage}");
+            let body: serde_json::Value = body_of(response).await;
+            let entry = |id: &str| {
+                let matching: Vec<serde_json::Value> = body["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .filter(|item| item["id"] == id)
+                    .cloned()
+                    .collect();
+                assert_eq!(matching.len(), 1, "{stage}: {id} listed once: {body}");
+                matching.into_iter().next().expect("one entry")
+            };
+
+            let own = entry(&own_machine);
+            assert_eq!(
+                own["source"], "auto",
+                "{stage}: the premise: it is a self-enrolled machine: {own}"
+            );
+            assert_eq!(
+                own["capabilities"]["entitled"], true,
+                "{stage}: the single-user owner must be able to use the machine it enrolled: {own}"
+            );
+            assert!(
+                own["capabilities"].get("entitlementReason").is_none(),
+                "{stage}: a usable machine carries no refusal: {own}"
+            );
+
+            let foreign = entry(foreign_machine);
+            assert_eq!(
+                foreign["capabilities"]["entitled"], false,
+                "{stage}: {foreign}"
+            );
+            assert_eq!(
+                foreign["capabilities"]["entitlementReason"], "owned-by-another-principal",
+                "{stage}: {foreign}"
+            );
+        }
+    };
+    check("known only from the gateway leases").await;
+
+    // Connected: the fleet listener registers each machine in the host
+    // registry when its `Hello` arrives.
+    for id in [own_machine.as_str(), foreign_machine] {
+        let mut host = AvailableHost::new(id.to_string(), ah_domain_types::OperatingSystem::Linux);
+        host.org_id = Some(org.clone());
+        state.host_registry.register(host);
+    }
+    check("also in the host registry").await;
+}
+
+// =============================================================================
+// Issue 2026-11-18: superseded SVIDs and the unrecoverable 409
+// =============================================================================
+
+/// The issue both tests below reproduce.
+const SUPERSEDED_SVIDS_ISSUE: &str = "issues/2026-11-18-superseded-executor-svids-are-never-retired-and-a-device-that-loses-its-identity-files-is-refused-409-enrollment-already-active-forever.org";
+
+/// How far beyond "now" an unrevoked serial must stay valid to count as a
+/// live, long-lived identity. A fix may keep a superseded serial alive for a
+/// bounded grace period instead of revoking it at once; a serial cut to
+/// expire within this window is not counted. With the hub's default
+/// lifetime every serial is valid until year 9999, far beyond it.
+const RETIREMENT_GRACE_SECS: i64 = 3600;
+
+/// The serials of `executor_id` in `org_id` that are unrevoked and still valid
+/// past the retirement grace window, in issuance order.
+async fn long_lived_serials(state: &AppState, org_id: &str, executor_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT serial_hex FROM issued_svids
+         WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL AND expires_at > ?
+         ORDER BY issued_at, serial_hex",
+    )
+    .bind(org_id)
+    .bind(executor_id)
+    .bind(chrono::Utc::now().timestamp() + RETIREMENT_GRACE_SECS)
+    .fetch_all(state.db.pool())
+    .await
+    .expect("list live serials")
+}
+
+/// Renew `svid` through the real `POST /executors/enroll` handler with
+/// `method = "svid_renewal"`, signing the renewal statement with the SVID's own
+/// key exactly as the enrollment daemon does
+/// (`ah_cli::server::svid_renewal::RenewableIdentity::renew`).
+async fn renew_through_hub(state: &AppState, svid: &EnrollResponse) -> EnrollResponse {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    let key = rustls_pemfile::private_key(&mut svid.key_pem.as_bytes())
+        .expect("decode the SVID key")
+        .expect("the enrollment response carries a private key");
+    let signed_at = chrono::Utc::now().timestamp();
+    let signature = ah_executor_control_proto::svid_renewal::sign(
+        key.secret_der(),
+        &svid.serial_hex,
+        &svid.org_id,
+        signed_at,
+    )
+    .expect("sign the renewal statement");
+    let response = enroll(
+        State(state.clone()),
+        Json(EnrollRequest {
+            method: ah_executor_control_proto::svid_renewal::SVID_RENEWAL_METHOD.to_string(),
+            proof: serde_json::json!({
+                "cert_pem": svid.cert_pem,
+                "org_id": svid.org_id,
+                "signed_at": signed_at,
+                "signature": B64.encode(signature),
+            }),
+            vm_id_hint: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "renewing serial {} must succeed",
+        svid.serial_hex
+    );
+    body_of(response).await
+}
+
+/// Issue 2026-11-18 (Expected 2), see [`SUPERSEDED_SVIDS_ISSUE`]: a device that
+/// lost its identity files can be enrolled again by its own owner.
+///
+/// The device self-enrolls and redeems, then loses its certificate and key (the
+/// test discards the issued material) and asks again as the same device,
+/// stating `replace_existing` (the issue's proposed field; serde ignores it
+/// today, so the request is what a fixed daemon would send). Expected: a fresh
+/// capability whose redemption keeps the same `executor_id` and retires the
+/// lost serial. Fails today for the stated reason: the hub answers `409
+/// enrollment_already_active` because the lost serial is still valid (it never
+/// expires), and nothing short of an operator's revoke clears it.
+#[tokio::test]
+#[ignore = "fails until issues/2026-11-18-superseded-executor-svids-are-never-retired-and-a-device-that-loses-its-identity-files-is-refused-409-enrollment-already-active-forever.org is fixed"]
+async fn test_owner_recovers_a_device_that_lost_its_identity() {
+    let mut log = FailureLog::new("executor_self_enroll", "owner-recovers-lost-identity");
+    log.record(format_args!("issue: {SUPERSEDED_SVIDS_ISSUE}"));
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant("a1a1a1a1-1111-4111-8111-111111111111");
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    // A member role: it holds `executor.self_enroll` but not
+    // `ManageExecutors`, so it cannot revoke its own executor either.
+    let alice = member("user-alice", "viewer");
+
+    let (executor_id, lost) = mint_and_redeem(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    log.record(format_args!(
+        "enrolled {executor_id} with serial {} (notAfter {})",
+        lost.serial_hex, lost.not_after_unix
+    ));
+    // The device loses its identity directory. Nothing of `lost` is used again
+    // except its serial, to check the hub's view of it.
+    let lost_serial = lost.serial_hex.clone();
+    drop(lost);
+
+    let reclaim = |principal: AuthenticatedTenantPrincipal| {
+        let state = state.clone();
+        let tenant_ctx = tenant_ctx.clone();
+        async move {
+            let request: SelfEnrollRequest = serde_json::from_value(serde_json::json!({
+                "device_id": DEVICE_A,
+                "device_name": "alice-mbp",
+                "replace_existing": true,
+            }))
+            .expect("self-enroll request");
+            self_enroll(
+                Extension(tenant_ctx),
+                Extension(principal),
+                State(state),
+                HeaderMap::new(),
+                Json(request),
+            )
+            .await
+        }
+    };
+
+    // Guard that must keep holding after the fix: replacement is the owner's
+    // alone. Another member of the same organization cannot take the device.
+    let takeover = reclaim(member("user-mallory", "viewer")).await;
+    log.record(format_args!("other principal: {}", takeover.status()));
+    assert_eq!(
+        takeover.status(),
+        StatusCode::FORBIDDEN,
+        "another principal must never replace this device's identity"
+    );
+
+    let recovered = reclaim(alice.clone()).await;
+    let status = recovered.status();
+    let bytes = axum::body::to_bytes(recovered.into_body(), usize::MAX).await.expect("body");
+    log.record(format_args!(
+        "owner reclaim: {status} {}",
+        String::from_utf8_lossy(&bytes)
+    ));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the owner of a device that lost its identity must get a fresh capability, not a \
+         permanent refusal; got {status} {} ({SUPERSEDED_SVIDS_ISSUE})",
+        String::from_utf8_lossy(&bytes)
+    );
+    let minted: MintBootstrapTokenResponse =
+        serde_json::from_slice(&bytes).expect("decode the reclaim capability");
+    assert_eq!(
+        minted.executor_id, executor_id,
+        "a reclaimed device keeps its executor row"
+    );
+
+    let redeemed = enroll(
+        State(state.clone()),
+        Json(EnrollRequest {
+            method: "jwt_token".to_string(),
+            proof: serde_json::json!({ "token": minted.bootstrap_token }),
+            vm_id_hint: Some(minted.executor_id.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        redeemed.status(),
+        StatusCode::OK,
+        "the reclaim capability redeems"
+    );
+    let fresh: EnrollResponse = body_of(redeemed).await;
+    assert_eq!(fresh.vm_id, executor_id);
+
+    let lost_row = IssuedSvidStore::new(state.db.pool())
+        .get_by_serial(&lost_serial)
+        .await
+        .expect("read the lost serial")
+        .expect("the lost serial is recorded");
+    log.record(format_args!("lost serial row after reclaim: {lost_row:?}"));
+    assert!(
+        lost_row.revoked_at.is_some(),
+        "the serial whose key the device lost must be retired by the replacement"
+    );
+    let live = long_lived_serials(&state, &org_id, &executor_id).await;
+    log.record(format_args!("live serials after reclaim: {live:?}"));
+    assert_eq!(
+        live,
+        vec![fresh.serial_hex.clone()],
+        "only the replacement serial stays live"
+    );
+}
+
+/// Issue 2026-11-18 (Expected 1), see [`SUPERSEDED_SVIDS_ISSUE`]: a serial is
+/// retired once the serial that superseded it has been used.
+///
+/// A self-enrolled executor renews A → B, then renews again from B → C through
+/// the real `svid_renewal` handler. The renewal signed with B proves the holder
+/// received B, so A has no further use. Expected: A is retired, and at most the
+/// newest serial and the one it replaced stay live. Fails today for the stated
+/// reason: no issuance path revokes earlier rows and the hub's default lifetime
+/// never expires them, so all three serials stay live and the set keeps
+/// growing with every issuance.
+#[tokio::test]
+#[ignore = "fails until issues/2026-11-18-superseded-executor-svids-are-never-retired-and-a-device-that-loses-its-identity-files-is-refused-409-enrollment-already-active-forever.org is fixed"]
+async fn test_renewal_retires_the_serial_its_successor_superseded() {
+    let mut log = FailureLog::new("executor_self_enroll", "renewal-retires-superseded");
+    log.record(format_args!("issue: {SUPERSEDED_SVIDS_ISSUE}"));
+    let state = enrollment_state().await;
+    let tenant_ctx = tenant("b2b2b2b2-2222-4222-8222-222222222222");
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let alice = member("user-alice", "viewer");
+
+    let (executor_id, a) = mint_and_redeem(&state, &tenant_ctx, &alice, DEVICE_A).await;
+    let b = renew_through_hub(&state, &a).await;
+    let c = renew_through_hub(&state, &b).await;
+    log.record(format_args!(
+        "{executor_id}: A={} (notAfter {}), B={}, C={}",
+        a.serial_hex, a.not_after_unix, b.serial_hex, c.serial_hex
+    ));
+    assert_eq!(c.vm_id, executor_id, "a renewal keeps the executor id");
+
+    let live = long_lived_serials(&state, &org_id, &executor_id).await;
+    log.record(format_args!("live serials: {live:?}"));
+    assert!(
+        !live.contains(&a.serial_hex),
+        "serial A was superseded by B, and B has been used (it signed the renewal to C), \
+         so A must be retired; live serials: {live:?} ({SUPERSEDED_SVIDS_ISSUE})"
+    );
+    assert!(
+        live.len() <= 2,
+        "at most the newest serial and the one it replaced may stay live; got {} ({live:?})",
+        live.len()
+    );
+    assert!(live.contains(&c.serial_hex), "the newest serial stays live");
 }

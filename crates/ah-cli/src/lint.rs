@@ -32,6 +32,7 @@ use anyhow::Context;
 use clap::Args;
 use colored::Colorize;
 use parser::StatusFile;
+pub use rules::{DELIVERABLES_ADDRESSED_RULE, SPEC_CHANGES_RECORD_RULE};
 use rules::{LintError, LintResult, LintWarning};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -67,6 +68,13 @@ pub struct LintArgs {
     /// Output format
     #[arg(long, value_enum, default_value = "text")]
     pub format: LintOutputFormat,
+
+    /// Declarative-schema rule IDs whose diagnostics this run neither prints
+    /// nor counts. Not a command-line option: `ah milestone check|complete`
+    /// leave `spec-changes.record` to their own per-entry approval gate, so
+    /// one defect is not reported twice in one run.
+    #[arg(skip)]
+    pub suppressed_rules: Vec<String>,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -268,7 +276,12 @@ pub async fn run_with_context(
     // (structure) and `ah lint --status-gate` (status) as separate steps.
     if !args.status_gate {
         for file_path in &files {
-            let result = lint_file(file_path, check_tests, check_paths, context)?;
+            let mut result = lint_file(file_path, check_tests, check_paths, context)?;
+            let suppressed = |rule_id: &Option<String>| {
+                rule_id.as_ref().is_some_and(|id| args.suppressed_rules.contains(id))
+            };
+            result.errors.retain(|error| !suppressed(&error.rule_id));
+            result.warnings.retain(|warning| !suppressed(&warning.rule_id));
 
             if let LintOutputFormat::Text = &args.format {
                 print_result(file_path, &result);

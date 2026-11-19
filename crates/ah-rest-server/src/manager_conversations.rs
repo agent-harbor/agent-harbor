@@ -1,0 +1,679 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Manager conversation registry (`specs/Manager-Agent.md` § Manager
+//! Conversations, `FM-AREQ45`..`FM-AREQ48`; `specs/REST-Service/API.md`
+//! § Manager Conversations).
+//!
+//! A conversation is a named, durable thread between the operator and the
+//! workspace's Manager: its id, title, origin, the conversation it split
+//! from, whether it is settled, and its turns. Its state is computed, not
+//! stored: settled when it has a settle time, and hidden once that time is
+//! older than `manager.conversation-hide-settled-after`. A hidden
+//! conversation is never deleted (it stays in the history and reopens on a
+//! new message).
+//!
+//! Storage: one JSON file per conversation in the server's state directory,
+//! written atomically on every change and read back whole at start. The
+//! spec puts the registry in the server's database; this file store keeps
+//! the same API and is the one place to change when the tables land
+//! (ux-ledger, 2026-11-18; recorded in the track's questions).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ah_config_types::duration::parse_config_duration;
+use ah_rest_api_contract::areq_ledger::{
+    Conversation, ConversationLastTurn, ConversationOrigin, ConversationState, ConversationSummary,
+    ConversationTurn, ConversationWaiting, CreateConversationRequest, TurnAuthor,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ServerError, ServerResult};
+
+/// `manager.conversation-hide-settled-after`.
+pub const HIDE_SETTLED_AFTER_ENV: &str = "AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER";
+const DEFAULT_HIDE_SETTLED_AFTER: Duration = Duration::from_secs(3 * 24 * 3600);
+/// A title derived from a first message is cut to this many characters.
+const TITLE_MAX_CHARS: usize = 80;
+/// `lastTurn.preview` is cut to this many characters.
+const PREVIEW_MAX_CHARS: usize = 200;
+
+/// The registry's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationSettings {
+    /// Where conversations are kept; `None` keeps them in memory only.
+    pub dir: Option<PathBuf>,
+    pub hide_settled_after: Duration,
+}
+
+impl Default for ConversationSettings {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            hide_settled_after: DEFAULT_HIDE_SETTLED_AFTER,
+        }
+    }
+}
+
+impl ConversationSettings {
+    /// The hide delay from the environment, `dir` as given. A malformed
+    /// value is logged and the default applies.
+    pub fn from_env(dir: Option<PathBuf>) -> Self {
+        let hide_settled_after = match std::env::var(HIDE_SETTLED_AFTER_ENV) {
+            Ok(raw) => parse_config_duration(&raw).ok().filter(|d| !d.is_zero()).unwrap_or_else(|| {
+                tracing::warn!(variable = HIDE_SETTLED_AFTER_ENV, value = %raw, "invalid duration; using the default");
+                DEFAULT_HIDE_SETTLED_AFTER
+            }),
+            Err(_) => DEFAULT_HIDE_SETTLED_AFTER,
+        };
+        Self {
+            dir,
+            hide_settled_after,
+        }
+    }
+}
+
+/// One conversation as stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    id: String,
+    title: String,
+    origin: ConversationOrigin,
+    origin_reason: Option<String>,
+    split_from: Option<String>,
+    created_at: DateTime<Utc>,
+    settled_at: Option<DateTime<Utc>>,
+    settle_note: Option<String>,
+    summary: Option<String>,
+    /// The operator has read the turns up to this one.
+    last_read_seq: u64,
+    turns: Vec<ConversationTurn>,
+}
+
+impl Stored {
+    fn last_activity(&self) -> DateTime<Utc> {
+        self.turns.last().map_or(self.created_at, |t| t.at)
+    }
+
+    fn state(&self, hide_after: chrono::Duration, now: DateTime<Utc>) -> ConversationState {
+        match self.settled_at {
+            None => ConversationState::Active,
+            Some(at) if now - at >= hide_after => ConversationState::Hidden,
+            Some(_) => ConversationState::Settled,
+        }
+    }
+}
+
+/// Which conversations a list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListFilter {
+    /// What the tree shows: active, and settled not yet hidden.
+    #[default]
+    Visible,
+    Only(ConversationState),
+    All,
+}
+
+/// The registry.
+pub struct ConversationStore {
+    settings: ConversationSettings,
+    hide_after: chrono::Duration,
+    conversations: Mutex<BTreeMap<String, Stored>>,
+}
+
+impl std::fmt::Debug for ConversationStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConversationStore").field("settings", &self.settings).finish()
+    }
+}
+
+fn not_found(id: &str) -> ServerError {
+    ServerError::NotFound(format!("no conversation `{id}`"))
+}
+
+fn first_chars(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// A conversation id: `conv_` and 32 lowercase hex digits (a UUIDv7, so ids
+/// sort by creation).
+fn is_conversation_id(id: &str) -> bool {
+    id.strip_prefix("conv_")
+        .is_some_and(|hex| hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+impl ConversationStore {
+    /// The registry, with every conversation stored in `settings.dir` read
+    /// back. An unreadable file is logged and skipped, never deleted.
+    pub fn open(settings: ConversationSettings) -> Self {
+        let mut conversations = BTreeMap::new();
+        if let Some(entries) = settings.dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
+                    serde_json::from_slice::<Stored>(&bytes).map_err(|e| e.to_string())
+                }) {
+                    Ok(stored) if is_conversation_id(&stored.id) => {
+                        conversations.insert(stored.id.clone(), stored);
+                    }
+                    Ok(_) => {
+                        tracing::warn!(path = %path.display(), "conversation file with a bad id; skipped")
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "unreadable conversation; skipped")
+                    }
+                }
+            }
+        }
+        let hide_after = chrono::Duration::from_std(settings.hide_settled_after)
+            .unwrap_or_else(|_| chrono::Duration::days(3));
+        Self {
+            settings,
+            hide_after,
+            conversations: Mutex::new(conversations),
+        }
+    }
+
+    pub fn hide_settled_after(&self) -> Duration {
+        self.settings.hide_settled_after
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Stored>> {
+        self.conversations.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn save(&self, stored: &Stored) -> ServerResult<()> {
+        let Some(dir) = &self.settings.dir else {
+            return Ok(());
+        };
+        write_atomically(dir, &format!("{}.json", stored.id), stored).map_err(|error| {
+            ServerError::Internal(format!(
+                "could not save conversation {}: {error}",
+                stored.id
+            ))
+        })
+    }
+
+    fn summary(
+        &self,
+        stored: &Stored,
+        waiting: &dyn Fn(&str) -> u64,
+        now: DateTime<Utc>,
+    ) -> ConversationSummary {
+        let state = stored.state(self.hide_after, now);
+        ConversationSummary {
+            id: stored.id.clone(),
+            title: stored.title.clone(),
+            origin: stored.origin,
+            origin_reason: stored.origin_reason.clone(),
+            split_from: stored.split_from.clone(),
+            state,
+            created_at: stored.created_at,
+            last_activity_at: stored.last_activity(),
+            settled_at: stored.settled_at,
+            settle_note: stored.settle_note.clone(),
+            hides_at: stored.settled_at.map(|at| at + self.hide_after),
+            unread: stored
+                .turns
+                .iter()
+                .any(|t| t.seq > stored.last_read_seq && t.author != TurnAuthor::Operator),
+            turn_count: stored.turns.len() as u64,
+            last_turn: stored.turns.last().map(|t| ConversationLastTurn {
+                seq: t.seq,
+                author: t.author,
+                preview: first_chars(&t.text, PREVIEW_MAX_CHARS),
+                at: t.at,
+            }),
+            waiting: ConversationWaiting {
+                proposed_areqs: waiting(&stored.id),
+                feedback_requests: 0,
+            },
+            summary: stored.summary.clone(),
+            current_session_id: None,
+        }
+    }
+
+    /// The conversations `filter` selects: active ones by latest activity,
+    /// then settled ones by latest settle, then hidden ones.
+    pub fn list(
+        &self,
+        filter: ListFilter,
+        waiting: &dyn Fn(&str) -> u64,
+        now: DateTime<Utc>,
+    ) -> Vec<ConversationSummary> {
+        let conversations = self.lock();
+        let mut items: Vec<ConversationSummary> = conversations
+            .values()
+            .map(|stored| self.summary(stored, waiting, now))
+            .filter(|s| match filter {
+                ListFilter::Visible => s.state != ConversationState::Hidden,
+                ListFilter::Only(state) => s.state == state,
+                ListFilter::All => true,
+            })
+            .collect();
+        let rank = |s: &ConversationSummary| match s.state {
+            ConversationState::Active => 0,
+            ConversationState::Settled => 1,
+            ConversationState::Hidden => 2,
+        };
+        items.sort_by(|a, b| {
+            rank(a).cmp(&rank(b)).then_with(|| match a.state {
+                ConversationState::Active => b.last_activity_at.cmp(&a.last_activity_at),
+                _ => b.settled_at.cmp(&a.settled_at),
+            })
+        });
+        items
+    }
+
+    /// One conversation with all its turns.
+    pub fn get(
+        &self,
+        id: &str,
+        waiting: &dyn Fn(&str) -> u64,
+        now: DateTime<Utc>,
+    ) -> ServerResult<Conversation> {
+        let conversations = self.lock();
+        let stored = conversations.get(id).ok_or_else(|| not_found(id))?;
+        Ok(Conversation {
+            summary: self.summary(stored, waiting, now),
+            turns: stored.turns.clone(),
+        })
+    }
+
+    /// Whether the conversation exists.
+    pub fn exists(&self, id: &str) -> bool {
+        self.lock().contains_key(id)
+    }
+
+    /// Start a conversation whose first turn is `request.message` by `author`.
+    pub fn create(
+        &self,
+        request: CreateConversationRequest,
+        author: TurnAuthor,
+        now: DateTime<Utc>,
+    ) -> ServerResult<Conversation> {
+        let message = request.message.trim();
+        if message.is_empty() {
+            return Err(ServerError::BadRequest(
+                "a conversation starts with a message".into(),
+            ));
+        }
+        let origin = request.origin.unwrap_or(ConversationOrigin::Operator);
+        match (origin, &request.split_from) {
+            (ConversationOrigin::Split, None) => {
+                return Err(ServerError::BadRequest(
+                    "a split conversation names `splitFrom`".into(),
+                ));
+            }
+            (ConversationOrigin::Split, Some(from)) if !self.exists(from) => {
+                return Err(ServerError::BadRequest(format!(
+                    "`splitFrom` names no conversation: `{from}`"
+                )));
+            }
+            (ConversationOrigin::Split, Some(_)) => {}
+            (_, Some(_)) => {
+                return Err(ServerError::BadRequest(
+                    "`splitFrom` is only for origin `split`".into(),
+                ));
+            }
+            (_, None) => {}
+        }
+        let title = request
+            .title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                first_chars(
+                    message.lines().next().unwrap_or(message).trim(),
+                    TITLE_MAX_CHARS,
+                )
+            });
+        let stored = Stored {
+            id: format!("conv_{}", uuid::Uuid::now_v7().simple()),
+            title,
+            origin,
+            origin_reason: request.origin_reason.filter(|r| !r.trim().is_empty()),
+            split_from: request.split_from,
+            created_at: now,
+            settled_at: None,
+            settle_note: None,
+            summary: None,
+            // The operator has read what they wrote themselves.
+            last_read_seq: u64::from(author == TurnAuthor::Operator),
+            turns: vec![ConversationTurn {
+                seq: 1,
+                author,
+                text: message.to_string(),
+                at: now,
+                fork_session_id: None,
+            }],
+        };
+        self.save(&stored)?;
+        let conversation = Conversation {
+            summary: self.summary(&stored, &|_| 0, now),
+            turns: stored.turns.clone(),
+        };
+        self.lock().insert(stored.id.clone(), stored);
+        Ok(conversation)
+    }
+
+    fn update<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Stored) -> ServerResult<T>,
+    ) -> ServerResult<T> {
+        let mut conversations = self.lock();
+        let stored = conversations.get_mut(id).ok_or_else(|| not_found(id))?;
+        let mut updated = stored.clone();
+        let result = change(&mut updated)?;
+        self.save(&updated)?;
+        *stored = updated;
+        Ok(result)
+    }
+
+    /// Append a turn. A turn in a settled or hidden conversation makes it
+    /// active again (`FM-AREQ46`); an operator's turn marks everything
+    /// before it read.
+    pub fn post_turn(
+        &self,
+        id: &str,
+        author: TurnAuthor,
+        text: &str,
+        fork_session_id: Option<String>,
+        now: DateTime<Utc>,
+    ) -> ServerResult<ConversationTurn> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(ServerError::BadRequest("a turn has text".into()));
+        }
+        self.update(id, |stored| {
+            let turn = ConversationTurn {
+                seq: stored.turns.len() as u64 + 1,
+                author,
+                text: text.to_string(),
+                at: now,
+                fork_session_id,
+            };
+            stored.turns.push(turn.clone());
+            stored.settled_at = None;
+            stored.settle_note = None;
+            if author == TurnAuthor::Operator {
+                stored.last_read_seq = turn.seq;
+            }
+            Ok(turn)
+        })
+    }
+
+    /// Settle a conversation, unless something in it still waits on the
+    /// operator (`waiting_on_operator`, by key), which is a `409` naming it.
+    pub fn settle(
+        &self,
+        id: &str,
+        note: Option<String>,
+        waiting_on_operator: &[String],
+        now: DateTime<Utc>,
+    ) -> ServerResult<()> {
+        if !waiting_on_operator.is_empty() {
+            if !self.exists(id) {
+                return Err(not_found(id));
+            }
+            return Err(ServerError::Conflict(format!(
+                "conversation `{id}` still has proposed AREQs waiting on the operator: {}",
+                waiting_on_operator.join(", ")
+            )));
+        }
+        self.update(id, |stored| {
+            if stored.settled_at.is_none() {
+                stored.settled_at = Some(now);
+            }
+            stored.settle_note = note.filter(|n| !n.trim().is_empty());
+            Ok(())
+        })
+    }
+
+    pub fn reopen(&self, id: &str) -> ServerResult<()> {
+        self.update(id, |stored| {
+            stored.settled_at = None;
+            stored.settle_note = None;
+            Ok(())
+        })
+    }
+
+    /// Mark the turns up to `seq` (default: the last) read.
+    pub fn mark_read(&self, id: &str, seq: Option<u64>) -> ServerResult<()> {
+        self.update(id, |stored| {
+            let last = stored.turns.len() as u64;
+            let seq = seq.unwrap_or(last);
+            if seq > last {
+                return Err(ServerError::BadRequest(format!(
+                    "turn {seq} does not exist (last is {last})"
+                )));
+            }
+            stored.last_read_seq = stored.last_read_seq.max(seq);
+            Ok(())
+        })
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> ServerResult<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(ServerError::BadRequest("a title cannot be empty".into()));
+        }
+        self.update(id, |stored| {
+            stored.title = title.to_string();
+            Ok(())
+        })
+    }
+
+    /// The turns, oldest first: after `after_seq`, at or after `since`, and
+    /// only the last `last` of those.
+    pub fn turns(
+        &self,
+        id: &str,
+        last: Option<usize>,
+        since: Option<DateTime<Utc>>,
+        after_seq: Option<u64>,
+    ) -> ServerResult<Vec<ConversationTurn>> {
+        let conversations = self.lock();
+        let stored = conversations.get(id).ok_or_else(|| not_found(id))?;
+        let selected: Vec<ConversationTurn> = stored
+            .turns
+            .iter()
+            .filter(|t| after_seq.is_none_or(|after| t.seq > after))
+            .filter(|t| since.is_none_or(|since| t.at >= since))
+            .cloned()
+            .collect();
+        let skip = last.map_or(0, |n| selected.len().saturating_sub(n));
+        Ok(selected.into_iter().skip(skip).collect())
+    }
+}
+
+fn write_atomically(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dir.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(minutes: i64) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-18T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+            + chrono::Duration::minutes(minutes)
+    }
+
+    fn create(store: &ConversationStore, message: &str, now: DateTime<Utc>) -> String {
+        store
+            .create(
+                CreateConversationRequest {
+                    message: message.into(),
+                    title: None,
+                    origin: None,
+                    split_from: None,
+                    origin_reason: None,
+                },
+                TurnAuthor::Operator,
+                now,
+            )
+            .unwrap()
+            .summary
+            .id
+    }
+
+    fn store(dir: Option<PathBuf>) -> ConversationStore {
+        ConversationStore::open(ConversationSettings {
+            dir,
+            hide_settled_after: Duration::from_secs(3 * 24 * 3600),
+        })
+    }
+
+    #[test]
+    fn manager_conversation_settle_sinks_hides_and_reopens() {
+        let store = store(None);
+        let a = create(&store, "First\nsecond line", at(0));
+        let b = create(&store, "Other topic", at(1));
+        store.post_turn(&a, TurnAuthor::Manager, "reply", None, at(2)).unwrap();
+
+        let visible = store.list(ListFilter::Visible, &|_| 0, at(3));
+        assert_eq!(
+            visible.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec![&a, &b]
+        );
+        assert_eq!(visible[0].title, "First");
+        assert!(visible[0].unread, "a Manager turn is unread");
+        assert!(!visible[1].unread, "the operator's own turn is read");
+
+        // Settling sinks it below the active ones.
+        store.settle(&a, Some("done".into()), &[], at(4)).unwrap();
+        let visible = store.list(ListFilter::Visible, &|_| 0, at(5));
+        assert_eq!(visible[0].id, b);
+        assert_eq!(visible[1].state, ConversationState::Settled);
+        assert_eq!(visible[1].hides_at, Some(at(4) + chrono::Duration::days(3)));
+
+        // After the hide delay it leaves the tree but not the history.
+        let later = at(4) + chrono::Duration::days(3);
+        assert_eq!(store.list(ListFilter::Visible, &|_| 0, later).len(), 1);
+        let hidden = store.list(ListFilter::Only(ConversationState::Hidden), &|_| 0, later);
+        assert_eq!(hidden[0].id, a);
+        assert_eq!(store.get(&a, &|_| 0, later).unwrap().turns.len(), 2);
+
+        // A new message reopens it.
+        store
+            .post_turn(&a, TurnAuthor::Operator, "one more thing", None, later)
+            .unwrap();
+        let reopened = store.get(&a, &|_| 0, later).unwrap();
+        assert_eq!(reopened.summary.state, ConversationState::Active);
+        assert!(reopened.summary.settle_note.is_none());
+    }
+
+    #[test]
+    fn settle_is_refused_while_a_proposed_areq_waits() {
+        let store = store(None);
+        let a = create(&store, "x", at(0));
+        let error = store.settle(&a, None, &["proposal:p".to_string()], at(1)).unwrap_err();
+        assert!(matches!(error, ServerError::Conflict(message) if message.contains("proposal:p")));
+        assert_eq!(
+            store.get(&a, &|_| 1, at(1)).unwrap().summary.waiting.proposed_areqs,
+            1
+        );
+        assert!(matches!(
+            store.settle("conv_missing", None, &["k".into()], at(1)),
+            Err(ServerError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn split_conversations_name_an_existing_parent() {
+        let store = store(None);
+        let parent = create(&store, "parent", at(0));
+        let request = |split_from: Option<String>| CreateConversationRequest {
+            message: "child".into(),
+            title: Some("Child".into()),
+            origin: Some(ConversationOrigin::Split),
+            split_from,
+            origin_reason: None,
+        };
+        assert!(store.create(request(None), TurnAuthor::Manager, at(1)).is_err());
+        assert!(
+            store
+                .create(
+                    request(Some("conv_nope".into())),
+                    TurnAuthor::Manager,
+                    at(1)
+                )
+                .is_err()
+        );
+        let child =
+            store.create(request(Some(parent.clone())), TurnAuthor::Manager, at(1)).unwrap();
+        assert_eq!(child.summary.split_from.as_deref(), Some(parent.as_str()));
+        assert!(
+            child.summary.unread,
+            "a Manager-started conversation is unread"
+        );
+    }
+
+    #[test]
+    fn turns_filter_by_seq_time_and_count_and_mark_read_is_bounded() {
+        let store = store(None);
+        let a = create(&store, "1", at(0));
+        for n in 2..=5 {
+            store
+                .post_turn(
+                    &a,
+                    TurnAuthor::Manager,
+                    &n.to_string(),
+                    Some(format!("ses-{n}")),
+                    at(n),
+                )
+                .unwrap();
+        }
+        let seqs =
+            |turns: Vec<ConversationTurn>| turns.into_iter().map(|t| t.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(store.turns(&a, Some(2), None, None).unwrap()),
+            vec![4, 5]
+        );
+        assert_eq!(
+            seqs(store.turns(&a, None, Some(at(4)), None).unwrap()),
+            vec![4, 5]
+        );
+        assert_eq!(
+            seqs(store.turns(&a, None, None, Some(3)).unwrap()),
+            vec![4, 5]
+        );
+        assert!(store.mark_read(&a, Some(9)).is_err());
+        store.mark_read(&a, None).unwrap();
+        assert!(!store.get(&a, &|_| 0, at(6)).unwrap().summary.unread);
+    }
+
+    #[test]
+    fn conversations_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = store(Some(dir.path().to_path_buf()));
+        let a = create(&first, "persist me", at(0));
+        first.settle(&a, None, &[], at(1)).unwrap();
+        std::fs::write(dir.path().join("junk.json"), "{").unwrap();
+        let second = store(Some(dir.path().to_path_buf()));
+        let restored = second.get(&a, &|_| 0, at(2)).unwrap();
+        assert_eq!(restored.summary.state, ConversationState::Settled);
+        assert_eq!(restored.turns[0].text, "persist me");
+        assert_eq!(second.list(ListFilter::All, &|_| 0, at(2)).len(), 1);
+    }
+}

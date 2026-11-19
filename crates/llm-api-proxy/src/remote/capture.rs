@@ -267,6 +267,28 @@ pub struct CaptureSessionRequest {
     /// scheduler's (`MAS-AREQ4`).
     #[serde(default)]
     pub deferral_age_ms: Option<u64>,
+    /// The strategy that orders the scored selection of an unnamed choice
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1): `balanced`
+    /// (the default, which an absent field and `auto` mean), `highest-limit`
+    /// or `round-robin`. A name this host does not serve is refused
+    /// ([`CaptureSessionError::UnknownStrategy`]). Steps 1 to 3 (a named
+    /// account, the affinity record, the device's hint) come before any
+    /// strategy and ignore it.
+    #[serde(default)]
+    pub selection_strategy: Option<String>,
+}
+
+impl CaptureSessionRequest {
+    /// The strategy this request names, `balanced` when it names none.
+    /// Validated by [`CaptureSessions::parse_request`], so a request that got
+    /// past it never fails here; an unknown name reads as the default for a
+    /// request built without it.
+    pub fn strategy(&self) -> ah_domain_types::AccountStrategy {
+        self.selection_strategy
+            .as_deref()
+            .and_then(|name| ah_domain_types::AccountStrategy::parse(name).ok())
+            .unwrap_or(ah_domain_types::AccountStrategy::Balanced)
+    }
 }
 
 /// An agent conversation id in its canonical spelling (a lowercase,
@@ -368,6 +390,14 @@ pub enum CaptureSessionError {
     /// The caller's own session expired or was evicted; open a new one.
     #[error("capture session expired or was evicted; open a new capture session")]
     Expired,
+    /// The request names a selection strategy this host does not serve
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1); the
+    /// message lists the names it serves.
+    #[error(
+        "unknown selection strategy {0:?}; this proxy host serves: balanced, highest-limit, \
+         round-robin (auto is the alias of balanced)"
+    )]
+    UnknownStrategy(String),
     /// The session log cannot be written or read.
     #[error("capture-session log is unavailable")]
     Storage(#[source] std::io::Error),
@@ -378,6 +408,7 @@ impl CaptureSessionError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "remote_proxy_invalid_capture_session_request",
+            Self::UnknownStrategy(_) => "remote_proxy_unknown_strategy",
             Self::Rejected => "remote_proxy_capture_session_rejected",
             Self::Expired => "remote_proxy_capture_session_expired",
             Self::Storage(_) => "remote_proxy_capture_log_unavailable",
@@ -1106,6 +1137,37 @@ impl CaptureSessions {
         bindings
     }
 
+    /// When each account was last used by a session of this proxy host: the
+    /// latest `last_used` of the open sessions bound to it (the
+    /// `round-robin` strategy's "least recently used first",
+    /// `specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1). An account
+    /// no open session is bound to is absent.
+    pub fn last_used_by_account(&self) -> HashMap<String, DateTime<Utc>> {
+        let mut used: HashMap<String, DateTime<Utc>> = HashMap::new();
+        for session in self.lock().values().filter(|session| !session.is_closed()) {
+            let Some(account) = session.binding().account else {
+                continue;
+            };
+            let at = session.last_used();
+            used.entry(account)
+                .and_modify(|latest| *latest = (*latest).max(at))
+                .or_insert(at);
+        }
+        used
+    }
+
+    /// The open capture session `id`, by the id alone: for the operator's
+    /// account switch, which the hub forwards (the device is not the caller,
+    /// so [`Self::bind`]'s device check does not apply; the hub authorized the
+    /// caller). Only a session this process holds in memory is found: one
+    /// issued before a restart is reloaded when its device's next request
+    /// binds it. `None` for an unknown, closed or expired session.
+    pub fn open_session(&self, id: &str) -> Option<Arc<CaptureSession>> {
+        let id = uuid::Uuid::parse_str(id).ok()?.hyphenated().to_string();
+        let session = self.lock().get(&id).cloned()?;
+        (!session.is_closed() && !session.is_expired_at(Utc::now())).then_some(session)
+    }
+
     /// The live load of `agent`'s accounts at `now`: the open sessions of
     /// every device bound to each account and used within
     /// [`super::selection::LIVE_SESSION_WINDOW`]. A session reloaded after a
@@ -1279,6 +1341,16 @@ impl CaptureSessions {
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
+        // ASTR-AREQ1: a strategy is named from the set this host serves
+        // (`auto` is the default's alias); anything else is refused with the
+        // served names, before any account is chosen.
+        if let Some(name) = &request.selection_strategy {
+            ah_domain_types::AccountStrategy::parse(name).map_err(|unknown| {
+                // The name is the caller's bytes: bounded before it is
+                // echoed in the refusal.
+                CaptureSessionError::UnknownStrategy(unknown.name.chars().take(64).collect())
+            })?;
+        }
         // Each refusal names its field and the form it takes: the message
         // reaches the operator whose launch was refused (the client repeats
         // it after the code), and "invalid" alone does not say what to send
@@ -1312,6 +1384,13 @@ impl CaptureSessions {
             policy.validate().map_err(CaptureSessionError::InvalidRequest)?;
         }
         if let Some(spec) = request.manager_feed.take() {
+            // A host's sessions are registered as files on its device, which
+            // a fleet proxy cannot read.
+            if spec.role == ah_domain_types::manager_feed::ManagerFeedRole::Host {
+                return Err(CaptureSessionError::InvalidRequest(
+                    "manager_feed role host runs only in the local wrapper",
+                ));
+            }
             request.manager_feed = Some(spec.validated().map_err(|_| {
                 CaptureSessionError::InvalidRequest(
                     "invalid manager_feed: baseline_conversation is a UUID, state_dir an \
@@ -2073,6 +2152,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("invalid manager_feed"), "{error}");
+    }
+
+    /// A host's sessions are registered as files on its device, so a fleet
+    /// capture session refuses role `host`.
+    #[test]
+    fn a_host_manager_feed_is_refused_in_fleet_mode() {
+        let request = serde_json::json!({
+            "ah_session_id": "s", "agent": "claude",
+            "manager_feed": {"role": "host", "state_dir": "/var/lib/ah/feed"}
+        });
+        let error = CaptureSessions::parse_request(request.to_string().as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("role host"), "{error}");
     }
 
     /// `specs/Active-Proxy.md` § "Prefix normalization": a capture session

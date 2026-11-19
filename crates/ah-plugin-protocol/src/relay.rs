@@ -38,7 +38,8 @@ pub const SLOT_UPSERT_EVENT: &str = "plugin.slot.upsert";
 
 /// The SSE event name carrying the plugin host's state: whether it is up, and
 /// the status row widgets each of its plugins declares
-/// ([`crate::slot::declared_status_bar_widgets`]). While the host is down its
+/// ([`crate::slot::declared_status_bar_widgets`]) and the titles of its panels
+/// ([`crate::slot::declared_panel_titles`]). While the host is down its
 /// plugins are unhealthy and their widgets take no space.
 pub const HOST_STATE_EVENT: &str = "plugin.host.state";
 
@@ -70,6 +71,11 @@ pub struct WebFramePayload {
     pub html: String,
     /// How to morph: `outer` (default) or `inner`.
     pub morph: String,
+    /// The box's placement hint, passed through verbatim from the frame (absent
+    /// when the frame has none). The browser's client runtime applies `"row"`
+    /// and ignores any other value, so the relay does not filter it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<serde_json::Value>,
 }
 
 /// Relay a `panel/web/frame` into an SSE event for the shared fan-out.
@@ -78,6 +84,7 @@ pub fn web_frame_to_sse(params: &PanelWebFrameParams) -> SseEvent {
         contribution_id: params.contribution_id.clone(),
         html: params.html.clone(),
         morph: params.morph.clone().unwrap_or_else(|| "outer".to_string()),
+        span: params.span.clone(),
     };
     SseEvent {
         event: WEB_FRAME_EVENT.to_string(),
@@ -158,14 +165,18 @@ pub fn slot_upsert_to_sse(params: &SlotUpsertParams) -> SseEvent {
     }
 }
 
-/// One plugin of a [`HostStatePayload`]: its id and the status row widgets
-/// (slot ids) its manifest declares.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One plugin of a [`HostStatePayload`]: its id, the status row widgets
+/// (slot ids) its manifest declares, and the titles it gives its panels,
+/// which a widget's panel popup is titled with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPlugin {
     pub id: String,
     #[serde(default)]
     pub status_bar_widgets: Vec<String>,
+    /// Panel id to its manifest title ([`crate::slot::declared_panel_titles`]).
+    #[serde(default)]
+    pub panel_titles: std::collections::BTreeMap<String, String>,
 }
 
 /// The payload of [`HOST_STATE_EVENT`]: whether the plugin host is up, and the
@@ -336,6 +347,52 @@ mod tests {
         let payload: TuiFramePayload =
             serde_json::from_str(&tui_frame_to_sse(&params).data).unwrap();
         assert_eq!(payload.ansi, "");
+    }
+
+    fn web_frame(span: Option<serde_json::Value>) -> PanelWebFrameParams {
+        PanelWebFrameParams {
+            contribution_id: "promotion-monitor:promotions".to_string(),
+            viewer: Some("fixed-viewer".to_string()),
+            html: "<div class=\"ahpm\"></div>".to_string(),
+            morph: Some("outer".to_string()),
+            span,
+            extra: Default::default(),
+        }
+    }
+
+    /// The SSE relay carries a frame's `span` into the browser's payload beside
+    /// `contributionId`, `html` and `morph` (PF-AREQ1): the browser never sees
+    /// the manifest, so this field is the only way the hint reaches the box.
+    #[test]
+    fn web_frame_to_sse_carries_span() {
+        let ev = web_frame_to_sse(&web_frame(Some(serde_json::json!("row"))));
+        assert_eq!(ev.event, WEB_FRAME_EVENT);
+        let data: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(data["span"], "row", "payload: {}", ev.data);
+        assert_eq!(data["contributionId"], "promotion-monitor:promotions");
+        let payload: WebFramePayload = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(payload.span, Some(serde_json::json!("row")));
+    }
+
+    /// A frame without `span` relays a payload without the key (not `null`), so
+    /// the client runtime leaves the box in one cell.
+    #[test]
+    fn web_frame_to_sse_omits_absent_span() {
+        let ev = web_frame_to_sse(&web_frame(None));
+        let data: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+        assert!(data.get("span").is_none(), "payload: {}", ev.data);
+    }
+
+    /// A value this minor does not understand is passed through, not dropped or
+    /// rejected: the client runtime is the one consumer and ignores it, and a
+    /// later minor's value reaches a browser that understands it unchanged.
+    #[test]
+    fn web_frame_to_sse_passes_unknown_span_through() {
+        for span in [serde_json::json!("column"), serde_json::json!(2)] {
+            let ev = web_frame_to_sse(&web_frame(Some(span.clone())));
+            let data: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+            assert_eq!(data["span"], span, "payload: {}", ev.data);
+        }
     }
 
     /// `slot_frame_to_sse` emits the frozen slot event name and a payload carrying

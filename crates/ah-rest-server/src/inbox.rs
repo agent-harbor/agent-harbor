@@ -42,6 +42,12 @@
 //! harmless, because the fold keeps the earliest start of a wait and the
 //! latest release wins. Before the first read, with no load in flight,
 //! nothing is kept: the history the first read loads holds those events.
+//!
+//! A session one read is hydrating is not loaded again for its wait by
+//! another read, which waits for that load instead ([`InboxTracker::waiting`]):
+//! two overlapping cold reads of the hub's inbox each decoded every session's
+//! history
+//! (`issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -239,6 +245,30 @@ pub struct WaitFold {
     /// it is what the session waits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget: Option<Waiting>,
+    /// The ceilings approvals raised (`BudgetOverrideApproved`), one per
+    /// scope, window and unit, with the start of the window the approval
+    /// fell in. A trip of the same window below the raised ceiling was
+    /// decided before the approval (a refused turn racing it) and parks
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approved_ceilings: Vec<ApprovedCeiling>,
+}
+
+/// A ceiling an approval raised, as [`WaitFold`] remembers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ApprovedCeiling {
+    scope: String,
+    window: String,
+    unit: String,
+    window_start_ms: i64,
+    new_limit: u64,
+}
+
+/// The start of the window `window` that `at_ms` falls in: 0 for a lifecycle
+/// window and for an unknown one.
+fn window_start_of(window: &str, at_ms: i64) -> i64 {
+    ah_domain_types::spend::SpendWindowKind::parse(window)
+        .map_or(0, |window| window.window_start_ms(at_ms))
 }
 
 impl WaitFold {
@@ -416,7 +446,25 @@ impl WaitFold {
             SessionEvent::BudgetCircuitBreakerTripped(trip) => self.park_budget(event, trip),
             // A budget approval releases the budget pause alone; the resume
             // that follows it releases the rest.
-            SessionEvent::BudgetOverrideApproved(_) => self.budget = None,
+            SessionEvent::BudgetOverrideApproved(approved) => {
+                self.budget = None;
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                let ceiling = ApprovedCeiling {
+                    scope: text(&approved.scope),
+                    window: text(&approved.window),
+                    unit: text(&approved.unit),
+                    window_start_ms: window_start_of(
+                        &text(&approved.window),
+                        i64::try_from(approved.timestamp.saturating_mul(1_000)).unwrap_or(i64::MAX),
+                    ),
+                    new_limit: approved.new_limit,
+                };
+                self.approved_ceilings.retain(|known| {
+                    (&known.scope, &known.window, &known.unit)
+                        != (&ceiling.scope, &ceiling.window, &ceiling.unit)
+                });
+                self.approved_ceilings.push(ceiling);
+            }
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -494,6 +542,21 @@ impl WaitFold {
         let Some(at) = at else {
             return;
         };
+        let pause = trip.budget_pause();
+        let window_start = window_start_of(
+            &pause.window,
+            i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
+        );
+        let stale = self.approved_ceilings.iter().any(|approved| {
+            approved.scope == pause.scope
+                && approved.window == pause.window
+                && approved.unit == pause.unit
+                && approved.window_start_ms == window_start
+                && pause.limit_value < approved.new_limit
+        });
+        if stale {
+            return;
+        }
         match &mut self.budget {
             Some(budget) => budget.since = budget.since.min(at),
             None => {
@@ -692,6 +755,12 @@ pub struct InboxTracker {
     /// Every `BudgetCircuitBreakerTripped` the store publishes, for the
     /// budget-pause coordinator ([`crate::budget_pause`]).
     budget_trips: BudgetTrips,
+    /// One gate per session whose hydration is under way, so concurrent
+    /// reads (the start-up warm-up, the WebUI, the CLI) load a session's
+    /// history once between them ([`Self::waiting`]). An entry is removed
+    /// when its session is hydrated; one left by a cancelled read is
+    /// reused by the next.
+    hydrations: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// A session's budget trip as the store published it.
@@ -815,17 +884,36 @@ impl InboxTracker {
 
     /// What `session_id` waits on, hydrating it from `history` first if
     /// the tracker has not done so.
+    ///
+    /// A read that finds another read hydrating the session waits for that
+    /// hydration and does not call `history`: decoding a long recording
+    /// twice is what made two overlapping cold reads of the hub's inbox take
+    /// twice as long (module docs). If the read it waited for was cancelled,
+    /// the session is still not hydrated and this read loads it.
     pub async fn waiting<F, Fut>(&self, session_id: &str, history: F) -> Option<Waiting>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Vec<SessionEvent>>,
     {
         if !self.needs_history(session_id) {
-            let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
-            return sessions.get(session_id).and_then(|tracked| tracked.fold.waiting().cloned());
+            return self.hydrated_waiting(session_id);
         }
         if !self.watching.load(std::sync::atomic::Ordering::SeqCst) {
             return WaitFold::of(&history().await).waiting().cloned();
+        }
+        let gate = Arc::clone(
+            self.hydrations
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .entry(session_id.to_string())
+                .or_default(),
+        );
+        // Held until this read's hydration is recorded (or the read is
+        // dropped, which releases it to the next reader).
+        let _hydrating = gate.lock().await;
+        if !self.needs_history(session_id) {
+            self.forget_hydration_gate(session_id);
+            return self.hydrated_waiting(session_id);
         }
         // Announce the load before it reads, so a live event that races it
         // is buffered rather than lost.
@@ -835,7 +923,16 @@ impl InboxTracker {
             .entry(session_id.to_string())
             .or_default()
             .loading += 1;
+        // A read dropped during the load (a client that went away) takes its
+        // load back, so the session's buffer is cleared again once no load
+        // is in flight.
+        let mut in_flight = LoadInFlight {
+            sessions: &self.sessions,
+            session_id,
+            armed: true,
+        };
         let history = history().await;
+        in_flight.armed = false;
         let mut sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
         let tracked = sessions.entry(session_id.to_string()).or_default();
         tracked.loading = tracked.loading.saturating_sub(1);
@@ -850,7 +947,28 @@ impl InboxTracker {
         if tracked.loading == 0 {
             tracked.buffered.clear();
         }
-        tracked.fold.waiting().cloned()
+        let waiting = tracked.fold.waiting().cloned();
+        drop(sessions);
+        // Hydrated: later reads take the fold without the gate. A reader
+        // already queued on it holds its own handle and finds the session
+        // hydrated once it gets the gate.
+        self.forget_hydration_gate(session_id);
+        waiting
+    }
+
+    /// Drop `session_id`'s hydration gate: the session is hydrated, so no
+    /// later read takes it.
+    fn forget_hydration_gate(&self, session_id: &str) {
+        self.hydrations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(session_id);
+    }
+
+    /// What a hydrated `session_id` waits on, from its kept fold.
+    fn hydrated_waiting(&self, session_id: &str) -> Option<Waiting> {
+        let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+        sessions.get(session_id).and_then(|tracked| tracked.fold.waiting().cloned())
     }
 
     /// Every hydrated session that waits now, with what it waits on.
@@ -861,6 +979,30 @@ impl InboxTracker {
             .filter(|(_, tracked)| tracked.hydrated)
             .filter_map(|(id, tracked)| tracked.fold.waiting().map(|w| (id.clone(), w.clone())))
             .collect()
+    }
+}
+
+/// A history load [`InboxTracker::waiting`] announced in its session's
+/// `loading`; dropped while armed (the read was cancelled mid-load), it
+/// withdraws the announcement, as the completed load does.
+struct LoadInFlight<'a> {
+    sessions: &'a Mutex<HashMap<String, Tracked>>,
+    session_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for LoadInFlight<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(tracked) = sessions.get_mut(self.session_id) {
+            tracked.loading = tracked.loading.saturating_sub(1);
+            if tracked.loading == 0 {
+                tracked.buffered.clear();
+            }
+        }
     }
 }
 
@@ -1028,8 +1170,17 @@ async fn ranked_inbox(
         );
     }
     let now = state.cache_warmth.clock().now();
-    for members in budget_groups.into_values() {
-        let (candidate, context) = budget_item(state, members, now);
+    for mut members in budget_groups.into_values() {
+        sort_budget_members(&mut members);
+        // What consumed the tripped window: read once per item, for the
+        // session that stands for it.
+        let spend = match members.first() {
+            Some(first) => {
+                crate::budget_pause::window_spend(state, &first.session, &first.pause).await
+            }
+            None => None,
+        };
+        let (candidate, context) = budget_item(state, members, now, spend);
         contexts.insert(candidate.session_id.clone(), context);
         candidates.push(candidate);
     }
@@ -1062,11 +1213,10 @@ fn budget_item(
     state: &AppState,
     mut members: Vec<BudgetMember>,
     now: DateTime<Utc>,
+    spend: Option<ah_rest_api_contract::InboxBudgetSpend>,
 ) -> (InboxCandidate, ItemContext) {
     use ah_domain_types::SessionPriority;
-    members.sort_by(|a, b| {
-        (a.waiting.since, a.session.id.as_str()).cmp(&(b.waiting.since, b.session.id.as_str()))
-    });
+    sort_budget_members(&mut members);
     let priority =
         if members.iter().any(|member| member.session.priority == SessionPriority::Urgent) {
             SessionPriority::Urgent
@@ -1112,9 +1262,18 @@ fn budget_item(
             campaign_id: first.campaign,
             paused_sessions,
             cache_expires_in_secs,
+            spend,
         }),
     };
     (candidate, context)
+}
+
+/// The sessions of one budget item, earliest paused first (the session that
+/// stands for the item), by session id within the same instant.
+fn sort_budget_members(members: &mut [BudgetMember]) {
+    members.sort_by(|a, b| {
+        (a.waiting.since, a.session.id.as_str()).cmp(&(b.waiting.since, b.session.id.as_str()))
+    });
 }
 
 /// An item's title: the session's description, else its prompt's title,

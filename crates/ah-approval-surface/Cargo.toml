@@ -17,9 +17,13 @@ default = []
 # binary enables it.
 test-support = ["dep:tempfile"]
 
+[build-dependencies]
+# Compiles `preload/nodump_preload.c`, the surface browser's non-dumpable
+# preload, with the target's C compiler on Linux (APR-AREQ6, `build.rs`).
+cc = "1"
+
 [dependencies]
 async-trait = { workspace = true }
-futures = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true, optional = true }
@@ -32,8 +36,6 @@ tokio = { workspace = true, features = [
   "process",
   "rt",
 ] }
-# The DevTools Protocol is JSON over a WebSocket.
-tokio-tungstenite = "0.24"
 tracing = { workspace = true }
 url = { workspace = true }
 # Card and bank details are wiped from memory when dropped.
@@ -42,3 +44,8 @@ zeroize = { version = "1.8.2", features = ["zeroize_derive", "serde"] }
 [dev-dependencies]
 ah-approval-surface = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dependencies]
+# Placing the debugging pipe on a child's file descriptors 3 and 4 (`dup2`).
+libc = { workspace = true }

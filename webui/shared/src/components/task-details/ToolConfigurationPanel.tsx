@@ -131,7 +131,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
 
   return (
     <Show when={props.isOpen}>
-      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
         {/* Modal Container */}
         <div class="bg-surface-hover rounded-lg shadow-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
           {/* Header */}

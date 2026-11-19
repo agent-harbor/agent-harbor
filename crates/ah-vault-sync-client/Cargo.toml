@@ -16,22 +16,17 @@ ah-vault = { workspace = true }
 # Pure crypto foundation (only the SymmetricKey type is touched here directly).
 ah-vault-crypto = { workspace = true }
 
-# Transport. The object endpoints are not part of `ah-rest-api-contract`, so the
-# client speaks them directly over reqwest with the same `AuthMethod::Bearer`
-# header shape `ah-rest-client` uses.
-reqwest = { workspace = true }
-url = { workspace = true }
+# Freshness parsing (RFC3339 timestamps) for the conflict resolver.
+chrono = { workspace = true }
 
 # SSE invalidation subscriber (same client `ah-rest-client` uses for sessions).
 eventsource-client = { workspace = true }
 futures = { workspace = true }
 
-# Async runtime: the SSE subscriber spawns a background task + mpsc channel, and
-# the interval driver uses tokio timers + a watch cancel channel.
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
-
-# Freshness parsing (RFC3339 timestamps) for the conflict resolver.
-chrono = { workspace = true }
+# Transport. The object endpoints are not part of `ah-rest-api-contract`, so the
+# client speaks them directly over reqwest with the same `AuthMethod::Bearer`
+# header shape `ah-rest-client` uses.
+reqwest = { workspace = true }
 
 # Wire (de)serialization for the object request/response bodies.
 serde = { workspace = true, features = ["derive"] }
@@ -40,8 +35,13 @@ serde_json = { workspace = true }
 # Error handling.
 thiserror = { workspace = true }
 
+# Async runtime: the SSE subscriber spawns a background task + mpsc channel, and
+# the interval driver uses tokio timers + a watch cancel channel.
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+
 # Diagnostics.
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 # In-process mock platform vault store for the shared-object round-trip e2e

@@ -30,6 +30,7 @@ pub mod host_data;
 pub mod inbox;
 pub mod marketplace;
 pub mod messages;
+pub mod plugin_options;
 pub mod poll;
 pub mod providers;
 pub mod relay;
@@ -74,8 +75,13 @@ pub use messages::{
     DataSampleParams, DataSamplePoint, DataSubscribeParams, EventPayload, HelloParams, InboxAction,
     InboxItem, InboxRetractParams, InboxUpsertParams, ItemLink, Message, Negotiation,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, PanelContribution, PanelTuiFrameParams, PanelWebFrameParams,
-    PanelsRegisterParams, PluginManifest, SlotAction, SlotContribution, SlotForm, SlotFrameParams,
-    SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint, TimeseriesQueryParams, negotiate,
+    PanelsRegisterParams, PluginManifest, PluginOptionsParams, SlotAction, SlotContribution,
+    SlotForm, SlotFrameParams, SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint,
+    TimeseriesQueryParams, negotiate,
+};
+pub use plugin_options::{
+    OptionDeclError, PLUGIN_OPTION_INVALID, PLUGIN_OPTION_MISSING, PLUGIN_OPTIONS_METHOD,
+    PluginOptionDecl, PluginOptionType, check_option_value, declared_options,
 };
 pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
 pub use providers::{
@@ -101,8 +107,8 @@ pub use services::{
 pub use shared::HostStateStore;
 pub use slot::{
     PlacedSlot, SLOT_UPDATES_PER_SECOND, STATUS_BAR_SLOT_LOCATION, SlotLocation, SlotUpdateCap,
-    StatusBarWidget, StatusWidgetAction, ThemeRole, clamp_frame_text, declared_status_bar_widgets,
-    place_slot, status_bar_widget_name,
+    StatusBarWidget, StatusWidgetAction, ThemeRole, clamp_frame_text, declared_panel_titles,
+    declared_status_bar_widgets, place_slot, status_bar_widget_name,
 };
 pub use timeseries::{QueriedPoint, StoredPoint, TimeseriesResult, TimeseriesStore};
 pub use webhook::{WEBHOOK_SIGNATURE_HEADER, WebhookError, verify_webhook};

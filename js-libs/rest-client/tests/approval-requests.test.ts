@@ -89,10 +89,12 @@ const FULL_REQUEST: ApprovalRequest = {
     reason: 'fine',
   },
   coveredBy: 'grant-1',
+  alsoCoveredBy: ['grant-2'],
   pendingGrant: {
     grantId: 'grant-1',
     capability: 'message.send',
     runsAt: '2026-11-13T10:10:00.000Z',
+    alsoGrantIds: ['grant-2'],
   },
   audit: [
     {
@@ -198,6 +200,7 @@ describe('test_rest_client_approval_types_match_openapi', () => {
       'payment',
       'contract',
       'captcha',
+      'site_pack',
     ]);
     expect(schemas.ApprovalVerdict?.enum).toEqual(['approve', 'reject']);
     expect(schemas.ApprovalOutcome?.enum).toEqual(['approved', 'rejected']);

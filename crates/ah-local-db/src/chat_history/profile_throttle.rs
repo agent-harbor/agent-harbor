@@ -19,19 +19,25 @@
 //! `record_backfill_sweep_outcome` would replace the last two), and it needs
 //! no chat-history key, because these columns are not encrypted.
 //!
-//! The chat-history store creates `chat_backfill_cursors` with idempotent
-//! statements when it first opens, not through a migration, so the table is
-//! absent on a daemon that never ran chat history. Both the store
-//! ([`super::EncryptedChatHistoryStore::ensure_schema`]) and this accessor
-//! create it through one function, [`ensure_backfill_cursor_schema`], so the
-//! table has the same columns whichever creates it first. A read of a
+//! Migration `20261117000100_chat_history_sync_state_tenancy` (FSA12)
+//! creates `chat_backfill_cursors` on every daemon database. Before it, the
+//! chat-history store created the table with idempotent statements when it
+//! first opened, so the table was absent on a daemon that never ran chat
+//! history; a store opened over an unmigrated pool still does. Both the
+//! store ([`super::EncryptedChatHistoryStore::ensure_schema`]) and this
+//! accessor create it through one function, [`ensure_backfill_cursor_schema`],
+//! so the table has the same columns whichever creates it. A read of a
 //! database without the table creates nothing and finds no throttle.
 //!
 //! The store is SQLite (the daemon database), like the rest of the
-//! chat-history tables.
+//! chat-history tables. Each row is tenant zero's one member's (FSA12,
+//! [`super::HistoryScope`]): every statement here names that tenant and
+//! member, the only ones a SQLite database holds.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::{AnyPool, Row as _};
+
+use super::{BindHistoryScope as _, HistoryScope};
 
 /// The key-free schema of `chat_backfill_cursors`: the table, then the
 /// columns later milestones added (HBR3's sweep outcome, HBR7's status
@@ -61,6 +67,11 @@ pub async fn ensure_backfill_cursor_schema(pool: &AnyPool) -> Result<(), sqlx::E
     for alter in BACKFILL_CURSOR_ALTERS.iter().chain(super::status::STATUS_COLUMN_ALTERS.iter()) {
         let _ = sqlx::query(alter).execute(pool).await;
     }
+    // FSA12: the tenant and the owner, after every earlier column, as
+    // migration `20261117000100_chat_history_sync_state_tenancy` adds them.
+    for alter in super::scope::owner_column_alters("chat_backfill_cursors") {
+        let _ = sqlx::query(&alter).execute(pool).await;
+    }
     Ok(())
 }
 
@@ -75,15 +86,21 @@ const BACKFILL_CURSOR_ALTERS: [&str; 3] = [
 /// The shared throttle window of `(provider, profile_name)` pairs (module
 /// docs). The provider names are the backfill's (`claude`, `chatgpt`,
 /// `grok`); `cursor`, which has no backfill, uses its own.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BrowserProfileThrottle<'a> {
     pool: &'a AnyPool,
+    /// Tenant zero's one member: the only scope of a SQLite daemon database.
+    scope: HistoryScope,
 }
 
 impl<'a> BrowserProfileThrottle<'a> {
-    /// The accessor over the daemon database `pool`.
+    /// The accessor over the daemon database `pool`, for the daemon's one
+    /// user (tenant zero's one member).
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            scope: HistoryScope::single_user(),
+        }
     }
 
     /// The throttle window of `(provider, profile_name)` as stored, whether
@@ -126,12 +143,13 @@ impl<'a> BrowserProfileThrottle<'a> {
                     // reads the row it made.
                     let inserted = sqlx::query(
                         "INSERT INTO chat_backfill_cursors (provider, profile_name, \
-                         throttled_until) VALUES (?, ?, ?) \
+                         throttled_until, org_id, owner_user_id) VALUES (?, ?, ?, ?, ?) \
                          ON CONFLICT(provider, profile_name) DO NOTHING",
                     )
                     .bind(provider)
                     .bind(profile_name)
                     .bind(&wanted)
+                    .bind_scope(&self.scope)
                     .execute(self.pool)
                     .await?;
                     if inserted.rows_affected() == 1 {
@@ -147,12 +165,14 @@ impl<'a> BrowserProfileThrottle<'a> {
                     // Compare-and-set on the value read (`IS` matches NULL).
                     let updated = sqlx::query(
                         "UPDATE chat_backfill_cursors SET throttled_until = ? \
-                         WHERE provider = ? AND profile_name = ? AND throttled_until IS ?",
+                         WHERE provider = ? AND profile_name = ? AND throttled_until IS ? \
+                         AND org_id = ? AND owner_user_id = ?",
                     )
                     .bind(&wanted)
                     .bind(provider)
                     .bind(profile_name)
                     .bind(current.as_deref())
+                    .bind_scope(&self.scope)
                     .execute(self.pool)
                     .await?;
                     if updated.rows_affected() == 1 {
@@ -194,10 +214,11 @@ impl<'a> BrowserProfileThrottle<'a> {
     ) -> Result<Option<Option<String>>, sqlx::Error> {
         let row = sqlx::query(
             "SELECT throttled_until FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ?",
+             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(profile_name)
+        .bind_scope(&self.scope)
         .fetch_optional(self.pool)
         .await?;
         row.map(|row| row.try_get::<Option<String>, _>("throttled_until")).transpose()

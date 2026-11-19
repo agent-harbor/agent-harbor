@@ -48,6 +48,18 @@ call GitHub as a real App. Everything around it is real: the JWT is signed by
 half, and the token's git configuration is read back by ``git config
 --get-urlmatch``, which is git's own URL matching.
 
+**A fourth: the ``ah`` client that carries notices (§5.1).** Notices go
+through ``ah session prompt`` to the Agent Harbor hub, addressed by the
+session's handle. A test cannot run a hub with live fleet sessions on other
+hosts, so ``QueueTests`` give the queue a stand-in ``ah`` that records each
+invocation (its ``--server``, the handle, the message file's text and the
+``--operation-id``) and accepts, refuses or hangs as the test chooses. What
+the queue owns is exercised for real: which route it picks for a session on
+another host and for one on its own host, the stable delivery id, the
+fallback to the host's tmux window only for a local session, and that a
+failure is counted without undoing the landing. The tmux fallback is a
+recording command too, for the same reason as the ``ah`` stand-in.
+
 **A third: the lock command.** ``repro workspace lock`` needs a whole
 reprobuild workspace and publishes to a real record store, so the test of
 §3.4's records below the tip passes a command that records only where it ran
@@ -57,9 +69,13 @@ and what was checked out: the two facts the queue is responsible for.
 from __future__ import annotations
 
 import base64
+import contextlib
+import dataclasses
+import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -89,6 +105,63 @@ IDENTITY = {
     "GIT_CONFIG_VALUE_0": "always",
 }
 
+#: The recording ``ah`` (see the module docstring): ``ah [--server S |
+#: --api-base-url U] session prompt <handle> --message-file F --operation-id
+#: ID``, and ``ah daemon status``. It refuses a handle listed in
+#: ``control/refuse`` (``*`` refuses all) the way the hub does when no
+#: transport reaches the session, in ``control/unknown`` with a 404, and in
+#: ``control/conflict`` with a 409; it
+#: sleeps for the seconds in ``control/ah-sleep`` first. Each prompt is logged
+#: to ``control/ah.jsonl``, and its first line to ``messages.log``.
+FAKE_AH = r'''#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+CONTROL = Path({control!r})
+# As the real CLI parses: --api-base-url is global (before the subcommand),
+# --server belongs to `session prompt` (after it); either elsewhere is refused.
+rest = sys.argv[1:]
+opts, positional = {{}}, []
+while rest:
+    word = rest.pop(0)
+    if word.startswith("--"):
+        subcommand = positional[:2] == ["session", "prompt"]
+        if (word == "--api-base-url" and positional) or (word == "--server" and not subcommand):
+            print(f"error: unexpected argument '{{word}}' found", file=sys.stderr)
+            sys.exit(2)
+        opts[word] = rest.pop(0)
+    else:
+        positional.append(word)
+if positional[:2] == ["daemon", "status"]:
+    print("running\npid=1\nrest=127.0.0.1:4242\n")
+    sys.exit(0)
+assert positional[:2] == ["session", "prompt"], sys.argv
+positional = positional[2:]
+handle = positional[0]
+message = Path(opts["--message-file"]).read_text()
+pause = CONTROL / "ah-sleep"
+if pause.exists():
+    time.sleep(float(pause.read_text()))
+call = {{"server": opts.get("--server"), "base": opts.get("--api-base-url"), "handle": handle, "message": message, "operation_id": opts.get("--operation-id"), "extra": positional[1:]}}
+with open(CONTROL / "ah.jsonl", "a") as log:
+    log.write(json.dumps(call) + "\n")
+with open({messages!r}, "a") as log:
+    log.write(handle + " " + message.splitlines()[0] + "\n")
+refuse = CONTROL / "refuse"
+if refuse.exists() and ({{"*", handle}} & set(refuse.read_text().split())):
+    print("Error: the prompt was not delivered to session " + handle + ": structured_prompt_unavailable (no live prompt subscriber); delivery state rejected", file=sys.stderr)
+    sys.exit(1)
+unknown = CONTROL / "unknown"
+if unknown.exists() and ({{"*", handle}} & set(unknown.read_text().split())):
+    print("Error: Session Not Found: Session with ID '" + handle + "' not found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
+conflict = CONTROL / "conflict"
+if conflict.exists() and ({{"*", handle}} & set(conflict.read_text().split())):
+    print("Error: Conflict: stable operation id was reused with different input (HTTP 409)", file=sys.stderr)
+    sys.exit(1)
+print("accepted")
+'''
+
 #: The recording gate (see the module docstring). Paths are filled in per test.
 GATE = r'''#!/usr/bin/env python3
 import subprocess, sys, time
@@ -110,20 +183,61 @@ for f in files:
         errors.append("error: something broke, no location")
 if "a.flag" in files and "b.flag" in files:
     errors.append("error: interaction\n  --> core.rs:1:1")
+def holds():
+    listed = subprocess.run(["git", "ls-remote", sys.argv[1], "refs/landing/hold/*"], capture_output=True, text=True).stdout
+    return " ".join(sorted(line.split("\t")[1] for line in listed.splitlines() if "\t" in line))
+import os
+with open(CONTROL / "holds.log", "a") as log:
+    log.write(f"start {{time.time():.1f}} {{os.environ.get('AH_LANDING_HOLD_INSTANCE', '-')}} {{holds()}}\n")
 delay = CONTROL / "sleep"
 if delay.exists():
-    time.sleep(float(delay.read_text()))
+    until = time.time() + float(delay.read_text())
+    while time.time() < until:
+        time.sleep(0.25)
+        with open(CONTROL / "holds.log", "a") as log:
+            log.write(f"during {{time.time():.1f}} - {{holds()}}\n")
+# A refusal by the reproducibility check of the queue's own workspace, after
+# every gate hook passed: what ``repro check --mode=pre-push`` prints.
+own = CONTROL / "refuse-own"
+only_if = CONTROL / "refuse-own-if"  # refuse only a tree holding this file (a candidate's own lock)
+refused = own.exists() and not errors and (not only_if.exists() or only_if.read_text().strip() in files)
 with open(CONTROL / "gate.log", "a") as log:
-    log.write(f"{{tree}} {{'fail' if errors else 'pass'}}\n")
+    log.write(f"{{tree}} {{'fail' if errors else 'refused' if refused else 'pass'}}\n")
+if errors:
+    # prek's header for a failed hook, then the hook's own output.
+    print("lint (whole workspace)..........Failed")
+elif not refused:
+    print("lint (whole workspace)..........Passed")
 print("\n".join(errors))
-sys.exit(1 if errors else 0)
+if refused:
+    print(own.read_text())
+elif own.exists() and not only_if.exists() and errors:
+    print(own.read_text())
+sys.exit(1 if errors or refused else 0)
 '''
+
+#: What ``repro check --mode=pre-push`` printed when it refused the queue's own
+#: push on nixos-ci-bare-004 (2026-11-19, log 20261119T123126Z), trimmed.
+OWN_REFUSAL = (
+    "repro check: committed solved-graph lock present (/q/agent-harbor/repro.lock)\n"
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: agent-harbor: committed_lock_sibling_pin_stale \u2014 run `repro lock refresh /q/agent-harbor`, "
+    "commit repro.lock, then re-push [reprobuild-packages (../reprobuild-packages): repro.lock pins adb067c4c366, "
+    "checkout is at 29b7bb9bac83 (ahead)]\n"
+    "repro check: lock coherence: 1 needing attention, 0 informational\n"
+    "repro check:   agent-harbor: checked out b1d636f547c7\n"
+    "repro check: info: /q/agent-harbor/flake.nix:186 pins input 'x' at 3536c2efdbb9; no reason stated\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+)
+
 
 #: Moves `agents` to the commit named in `move-to` just before accepting a
 #: push, so the push loses the race exactly as on GitHub ("cannot lock ref").
 #: git refuses ref updates inside the push's object quarantine; the commit
 #: moved to is already in the repository, so the update leaves it.
 PRE_RECEIVE = r"""#!/bin/sh
+# Only a push that updates agents loses the race; the queue's hold refs do not.
+grep -q ' refs/heads/agents$' || exit 0
 if [ -e "$GIT_DIR/move-to" ]; then
   env -u GIT_QUARANTINE_PATH git update-ref refs/heads/agents "$(cat "$GIT_DIR/move-to")" || exit 1
   rm -f "$GIT_DIR/move-to"
@@ -248,6 +362,8 @@ class QueueTests(Harness, unittest.TestCase):
         self.base = self.agents()
         self.interlopers: set[str] = set()
         self.messages = self.tmp / "messages.log"
+        self.daemon_socket = self.control / "daemon.sock"  # its presence: a daemon runs here
+        self.daemon_socket.write_text("")
 
     def make_queue(self, name: str = "q", **overrides) -> lq.Queue:
         checkout = self.clone(self.origin, f"{name}-checkout")
@@ -255,12 +371,16 @@ class QueueTests(Harness, unittest.TestCase):
         hook.write_text(GATE.format(control=str(self.control)))
         hook.chmod(0o755)
         store = self.clone(self.records, f"{name}-store", "latest")
-        notify = [
+        ah = self.tmp / "fake-ah"
+        if not ah.exists():
+            ah.write_text(FAKE_AH.format(control=str(self.control), messages=str(self.messages)))
+            ah.chmod(0o755)
+        fallback = [
             sys.executable,
             "-c",
-            f"import json, sys; open({str(self.messages)!r}, 'a').write(sys.argv[1] + ' ' + sys.argv[2].splitlines()[0] + chr(10)); "
-            f"open({str(self.messages) + '.jsonl'!r}, 'a').write(json.dumps([sys.argv[1], sys.argv[2]]) + chr(10))",
-            "{host}:{window}",
+            f"import json, sys; open({str(self.control / 'tmux.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))",
+            "{host}",
+            "{window}",
             "{message}",
         ]
         config = dict(
@@ -268,7 +388,12 @@ class QueueTests(Harness, unittest.TestCase):
             store=store,
             use_lease=False,
             lock_command=None,
-            notify=notify,
+            ah=[str(ah)],
+            hub="test-hub",
+            host="gate-host",
+            daemon_socket=self.daemon_socket,
+            notify=fallback,
+            notify_timeout=10,
             poll_seconds=0,
             git_timeout=60,
             instance=name,
@@ -279,14 +404,28 @@ class QueueTests(Harness, unittest.TestCase):
         queue.log = lambda m: None
         return queue
 
-    def sent(self, address: str) -> list[str]:
-        """The whole messages the queue sent to ``address``, oldest first."""
+    def ah_calls(self, address: str | None = None) -> list[dict]:
+        """Every ``ah session prompt`` the queue ran (for ``address`` only, if given), oldest first."""
 
-        path = Path(str(self.messages) + ".jsonl")
+        path = self.control / "ah.jsonl"
         if not path.exists():
             return []
-        pairs = [json.loads(line) for line in path.read_text().splitlines()]
-        return [message for to, message in pairs if to == address]
+        calls = [json.loads(line) for line in path.read_text().splitlines()]
+        return [c for c in calls if address is None or c["handle"] == address]
+
+    def sent(self, address: str) -> list[str]:
+        """The whole messages the queue sent to ``address`` through ``ah``, oldest first."""
+
+        return [c["message"] for c in self.ah_calls(address)]
+
+    def tmux_calls(self) -> list[list[str]]:
+        """The local tmux fallback's invocations: [host, window, message]."""
+
+        path = self.control / "tmux.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def store_remote(self) -> Path:
+        return self.records
 
     def gate_log(self) -> list[tuple[str, str]]:
         path = self.control / "gate.log"
@@ -412,6 +551,154 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIn(f"below the batch tip {tip[:12]}", self.sent("host-one:one@mgr")[0])
         self.assertNotIn("below the batch tip", self.sent("host-two:two@mgr")[0])
         self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+
+    # -- notices by handle (§5.1, §5.2; §7 tests 16 and 17) ----------------
+
+    def test_a_notice_to_a_session_on_another_host_goes_through_the_hub_by_handle(self) -> None:
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        tip = self.agents()
+        calls = self.ah_calls()
+        self.assertEqual(len(calls), 1, calls)
+        call = calls[0]
+        self.assertEqual(call["server"], "test-hub")
+        self.assertEqual(call["handle"], "host-feat:feat@mgr")
+        self.assertEqual(call["extra"], [])
+        self.assertEqual(call["operation_id"], lq.notice_operation_id("landed", sha, call["message"]))
+        self.assertIsNone(call["base"])
+        self.assertTrue(call["message"].startswith(f"landing queue: feat @ {sha[:12]} landed"), call["message"])
+        self.assertEqual(self.tmux_calls(), [], "no tmux or ssh for a session on another host")
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+
+    def test_a_refused_notice_to_another_host_is_counted_and_the_landing_stands(self) -> None:
+        (self.control / "refuse").write_text("host-feat:feat@mgr\n")
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(len(self.ah_calls()), 1)
+        self.assertEqual(self.tmux_calls(), [], "the tmux fallback is for a session on the queue's host only")
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
+
+    def test_a_notice_that_hangs_times_out_and_is_counted(self) -> None:
+        (self.control / "ah-sleep").write_text("5")
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue(notify_timeout=1)
+        started = time.monotonic()
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
+        self.assertLess(time.monotonic() - started, 60)
+
+    def _land_local(self, repo: Path, name: str) -> str:
+        self.run_git(repo, "fetch", "-q", "origin")
+        self.run_git(repo, "merge", "-q", "--no-edit", "origin/agents")
+        return self.push(repo, (f"{name}.rs", f"fn {name}\n"))
+
+    def test_a_session_on_the_queue_s_host_is_told_through_its_daemon_then_tmux(self) -> None:
+        repo = self.session("local", register=False)
+        lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test")
+        q = self.make_queue()
+        sha = self._land_local(repo, "one")
+        self.assertTrue(q.step())
+        calls = self.ah_calls()
+        self.assertEqual([(c["server"], c["base"]) for c in calls], [(None, "http://127.0.0.1:4242")],
+                         "the running daemon's REST address, so ah never starts a daemon; the qualifier matches without case or domain")
+        self.assertEqual(self.tmux_calls(), [], "the daemon accepted it")
+        # The daemon has no transport to the session: the notice goes to its tmux window.
+        (self.control / "refuse").write_text("*\n")
+        sha2 = self._land_local(repo, "two")
+        self.assertTrue(q.step())
+        # A conflict may hide a delivery: no tmux, it counts as failed.
+        (self.control / "refuse").unlink()
+        (self.control / "conflict").write_text("*\n")
+        sha3 = self._land_local(repo, "three")
+        self.assertTrue(q.step())
+        # The daemon does not know the session (another daemon's): tmux.
+        (self.control / "conflict").unlink()
+        (self.control / "unknown").write_text("*\n")
+        sha4 = self._land_local(repo, "four")
+        self.assertTrue(q.step())
+        # No daemon on the host: tmux, and ah is not asked to start one.
+        self.daemon_socket.unlink()
+        sha5 = self._land_local(repo, "five")
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha, sha2, sha3, sha4, sha5])
+        self.assertEqual(len(self.ah_calls()), 4, "no prompt without a daemon")
+        tmux = self.tmux_calls()
+        self.assertEqual([t[:2] for t in tmux], [["Gate-Host.lan", "local@mgr"]] * 3, tmux)
+        for sent, landed in zip(tmux, (sha2, sha4, sha5)):
+            self.assertTrue(sent[2].startswith(f"landing queue: local @ {landed[:12]} landed"), sent[2])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 1, "only the conflict")
+
+    def test_a_notice_never_stops_the_queue(self) -> None:
+        q = self.make_queue()
+        before = q.metrics["landing_notify_failures_total"]
+        q._send("host-x:x\x00@mgr", "a NUL in the handle reaches argv", "test notice", "landed", "a" * 40)
+        self.assertEqual(q.metrics["landing_notify_failures_total"], before + 1)
+        with mock.patch.object(lq.tempfile, "NamedTemporaryFile", side_effect=OSError("No space left on device")):
+            q._send("host-x:x@mgr", "no room for the notice file", "test notice", "landed", "a" * 40)
+        self.assertEqual(q.metrics["landing_notify_failures_total"], before + 2)
+
+    def test_the_delivery_id_is_bound_to_the_text_and_fits_the_hub_for_any_hash(self) -> None:
+        sha256 = "b" * 64
+        a = lq.notice_operation_id("bounced", sha256, "text")
+        self.assertEqual(a, lq.notice_operation_id("bounced", sha256, "text"))
+        self.assertNotEqual(a, lq.notice_operation_id("bounced", sha256, "other text"))
+        self.assertRegex(a, r"^[A-Za-z0-9._:-]{1,128}$")
+
+    def test_a_bounce_notice_carries_a_stable_delivery_id(self) -> None:
+        a, b = self.session("a"), self.session("b")
+        self.push(a, ("README.md", "from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        calls = self.ah_calls("host-b:b@mgr")
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0]["operation_id"], lq.notice_operation_id("bounced", bsha, calls[0]["message"]))
+        self.assertEqual(calls[0]["server"], "test-hub")
+
+    def test_a_landing_another_instance_already_recorded_is_neither_counted_nor_announced(self) -> None:
+        """§5.2: a failover's second instance lands the identical merge; it records nothing more."""
+
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q1 = self.make_queue("q1")
+        self.assertTrue(q1.step())
+        tip = self.agents()
+        q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
+        merged = [lq.Merged(lq.Candidate("feat", sha, "host-feat:feat@mgr", 0), tip)]
+        q2.record_landed(merged, tip, lq.GateTime(1.0, 1.0, 0))
+        self.assertEqual(q2.metrics["landing_landed_total"], 0)
+        self.assertEqual(len(self.ah_calls("host-feat:feat@mgr")), 1, "one notice, from the instance that recorded it")
+        # A restarted queue recovering a batch its predecessor recorded does the same.
+        q3 = self.make_queue("q3", state_dir=self.tmp / "q3-state")
+        q3.state["in_flight"] = {"base": self.base, "tip": tip, "merged": [{"branch": "feat", "sha": sha, "session": "host-feat:feat@mgr", "merge": tip}]}
+        q3.recover()
+        self.assertEqual(q3.metrics["landing_landed_total"], 0)
+        self.assertEqual(len(self.ah_calls("host-feat:feat@mgr")), 1)
+        self.assertIsNone(q3.state["in_flight"])
+        self.assertEqual(q3.state["handled"].get("feat"), sha, "it is still marked handled")
+
+    def test_a_bounce_another_instance_already_published_is_neither_counted_nor_sent(self) -> None:
+        a, b = self.session("a"), self.session("b")
+        self.push(a, ("README.md", "from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q1 = self.make_queue("q1")
+        q1.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q1.step()
+        self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
+        q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
+        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.base, session="host-b:b@mgr", at="later")
+        q2.publish_bounces([bounce])
+        self.assertEqual(q2.metrics.get(f'landing_bounces_total{{reason="{lq.CONFLICT}"}}', 0), 0)
+        self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
+        self.assertEqual(q2.state["handled"].get("b"), bsha)
+        # A bounce of the same snapshot for another reason is a new outcome.
+        again = dataclasses.replace(bounce, reason=lq.RED, detail="error")
+        q2.publish_bounces([again])
+        self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 2)
 
     def test_batch_max_bounds_a_batch(self) -> None:
         for name in ("a1", "a2", "a3"):
@@ -563,8 +850,11 @@ class QueueTests(Harness, unittest.TestCase):
         # Only fast-forwards: the first-parent chain from the seed is unbroken.
         self.assertTrue(lq.is_ancestor(self.origin, self.base, self.agents()))
         self.assertEveryTipGated()
-        self.assertGreater(q1.metrics["landing_landed_total"], 0)
-        self.assertGreater(q2.metrics["landing_landed_total"], 0)
+        # Both raced: each gated at least once. Which of them wins a race is
+        # the scheduler's choice (under heavy load one can win them all), and
+        # the guarantees above hold either way.
+        self.assertGreater(q1.metrics["landing_gate_runs_total"], 0)
+        self.assertGreater(q2.metrics["landing_gate_runs_total"], 0)
         for name, sha in expected.items():
             self.assertIsNone(self.bounce(name, sha))
 
@@ -624,6 +914,133 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertTrue(q.step())
         self.assertEqual(self.landed_snapshots(self.base)[-1], pushed[1], "the second lands in the next round")
 
+    # -- the hold (§3.9) --------------------------------------------------------
+
+    def holds_now(self) -> list[str]:
+        listed = self.out(self.origin, "for-each-ref", "--format=%(refname)", "refs/landing/hold/")
+        return listed.split()
+
+    def hold_samples(self) -> list[tuple[str, float, list[str]]]:
+        path = self.control / "holds.log"
+        rows = []
+        for line in path.read_text().splitlines() if path.exists() else []:
+            kind, at, instance, *refs = line.split()
+            rows.append((kind, float(at), instance, refs))
+        return rows
+
+    def test_the_queue_holds_agents_while_it_gates_and_releases_however_the_push_ends(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        red = self.push(self.session("red"), ("bad.rs", "LINT\n"))
+        q = self.make_queue(batch_max=1)
+        q.state["seen"] = {"feat": {"sha": sha, "first_seen": 1}, "red": {"sha": red, "first_seen": 2}}
+        before = time.time()
+        q.step()  # lands feat
+        q.step()  # red bounces
+        self.assertEqual(self.holds_now(), [], "released after a landing and after a red")
+        starts = [row for row in self.hold_samples() if row[0] == "start"]
+        self.assertEqual(len(starts), 2)
+        for _, at, instance, refs in starts:
+            self.assertEqual(instance, "q", "the queue's push names its instance, so its own hold passes")
+            self.assertEqual(len(refs), 1, refs)
+            name = refs[0].removeprefix("refs/landing/hold/q/")
+            started, expires = (int(x) for x in name.split("-"))
+            self.assertLessEqual(before - 1, started)
+            self.assertGreater(expires, at, "the hold was live while the gate ran")
+            self.assertLessEqual(expires - at, 180 + 1, "a hold expires within 3 minutes unless renewed")
+        self.assertEqual(q.metrics["landing_holds_total"], 2)
+        self.assertEqual(q.metrics["landing_hold_active"], 0)
+
+    def test_a_hold_is_released_after_a_lost_race(self) -> None:
+        self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        (self.origin / "move-to").write_text(interloper)
+        self.interlopers.add(interloper)
+        q = self.make_queue()
+        q.step()
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        self.assertEqual(self.holds_now(), [])
+        self.assertEqual(q.metrics["landing_holds_total"], 2, "one hold per gate run")
+
+    def test_a_long_gate_renews_its_hold_until_the_cap_then_the_gap_holds_off_the_next(self) -> None:
+        sha = self.push(self.session("slow"), ("slow.rs", "fn slow\n"))
+        (self.control / "sleep").write_text("6.5")
+        q = self.make_queue(hold_ttl_seconds=1, hold_renew_seconds=0.4, hold_cap_seconds=4, hold_gap_seconds=600)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        rows = self.hold_samples()
+        start_at = rows[0][1]
+        names = {ref for _, _, _, refs in rows for ref in refs}
+        self.assertGreater(len(names), 2, f"renewed: each renewal is a new name ({names})")
+        started = {int(n.rsplit("/", 1)[1].split("-")[0]) for n in names}
+        self.assertEqual(len(started), 1, "a renewal keeps the start, so the cap counts from it")
+        late = [refs for kind, at, _, refs in rows if kind == "during" and at > start_at + 5]
+        self.assertTrue(late)
+        self.assertTrue(all(refs == [] for refs in late), f"released at the cap: {late}")
+        self.assertEqual(q.metrics["landing_hold_capped_total"], 1)
+        # The next gate, inside the gap, runs without a hold.
+        (self.control / "sleep").unlink()
+        nxt = self.push(self.session("next"), ("next.rs", "fn next\n"))
+        q.step()
+        self.assertIn(nxt, self.landed_snapshots(self.base))
+        self.assertEqual(self.hold_samples()[-1][3], [], "no hold within the gap after a capped hold")
+        self.assertEqual(q.metrics["landing_holds_total"], 1)
+
+    def test_a_restarted_queue_deletes_its_own_leftover_holds_only(self) -> None:
+        base = self.agents()
+        mine, theirs = "refs/landing/hold/q/100-200", "refs/landing/hold/other/100-200"
+        self.run_git(self.origin, "update-ref", mine, base)
+        self.run_git(self.origin, "update-ref", theirs, base)
+        q = self.make_queue()
+        q.recover()
+        self.assertEqual(len(self.holds_now()), 2, "recovery runs before the lease: it deletes no hold")
+        q.step()  # the lease holder's first round
+        self.assertEqual(self.holds_now(), [theirs])
+
+    def test_back_to_back_gates_share_one_cap(self) -> None:
+        """Holds less than a gap apart are one streak: the cap bounds a busy queue too."""
+
+        # The queue's clock runs with real time plus a jump the test controls,
+        # so a loaded host's overhead between the gates cannot move the result.
+        jump = [0.0]
+        (self.control / "sleep").write_text("1")
+        q = self.make_queue(clock=lambda: time.time() + jump[0], hold_ttl_seconds=1, hold_renew_seconds=0.4,
+                            hold_cap_seconds=30, hold_gap_seconds=600)
+        for name in ("one", "two"):
+            if name == "two":
+                # Released moments ago, within the gap; 20 s into the streak.
+                # Up to 10 s of overhead still takes the hold before the 30 s
+                # cap, and the 12 s gate then runs past it.
+                jump[0] = q.hold_started + 20 - time.time()
+                (self.control / "sleep").write_text("12")
+            self.push(self.session(name), (f"{name}.rs", f"fn {name}\n"))
+            q.step()
+        starts = [row for row in self.hold_samples() if row[0] == "start"]
+        self.assertEqual(len(starts), 2)
+        stamps = [int(refs[0].rsplit("/", 1)[1].split("-")[0]) for _, _, _, refs in starts]
+        self.assertEqual(stamps[0], stamps[1], "the second gate's hold continues the first one's streak")
+        self.assertEqual(q.metrics["landing_hold_capped_total"], 1, "the streak reached its cap during the second gate")
+        self.assertEqual(self.holds_now(), [])
+
+    def test_a_hold_that_cannot_be_pushed_never_stops_the_gate(self) -> None:
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        q = self.make_queue()
+        calls = []
+        push_env = q.push_env
+
+        def fails_after_the_gate_s_own(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:  # the gate's push gets its environment; every hold push fails
+                raise lq.LandQueueError("token mint failed")
+            return push_env(*args, **kwargs)
+
+        q.push_env = fails_after_the_gate_s_own
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(q.metrics["landing_holds_total"], 0)
+        self.assertEqual(self.holds_now(), [])
+
     # -- lease (§4) -----------------------------------------------------------
 
     def test_the_lease_keeps_a_second_instance_standing_by_until_it_goes_stale(self) -> None:
@@ -642,6 +1059,166 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(q2.metrics["landing_lease_reclaims_total"], 1)
         clock[0] += q1.c.lease_renew_seconds
         self.assertFalse(q1.acquire_lease(), "the old holder lost it")
+
+    def test_a_lease_whose_holder_died_on_this_host_is_taken_over_at_once(self) -> None:
+        """A restart need not wait out the heartbeat: the predecessor's pid is gone (fm-mgr, 2026-11-17)."""
+
+        host = socket.gethostname()
+        finished = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+        dead = int(finished.stdout)
+        clock = [1000.0]
+        for i, (holder, taken) in enumerate((
+            (f"{host}:{dead}", True),  # died: taken over at once
+            (f"{host}:{os.getpid()}", False),  # alive and running land_queue (this test's own process)
+            (f"elsewhere.example:{dead}", False),  # another host: only the heartbeat can tell
+        )):
+            with self.subTest(holder=holder):
+                held = self.make_queue(f"held-{i}", use_lease=True, clock=lambda: clock[0], instance=holder)
+                self.assertTrue(held.acquire_lease())
+                q = self.make_queue(f"new-{i}", use_lease=True, clock=lambda: clock[0], instance=f"{host}:1")
+                clock[0] += 60  # the heartbeat is fresh
+                self.assertEqual(q.acquire_lease(), taken)
+                self.assertEqual(q.metrics["landing_lease_reclaims_total"], int(taken))
+                clock[0] += q.c.lease_stale_seconds + 1  # let the next case start from a stale lease
+
+    def test_a_failed_lease_push_is_not_logged_as_another_holder(self) -> None:
+        """A lease push that fails says so; only a live other holder is "another instance" (hand-off, 07:21 on bare-004)."""
+
+        lines: list[str] = []
+        q = self.make_queue("q", use_lease=True)
+        q.log = lines.append
+        subprocess.run(["git", "-C", str(q.c.store), "remote", "set-url", "--push", "origin", str(self.tmp / "no-such-store")],
+                       check=True, capture_output=True)
+        self.assertFalse(q.step())
+        self.assertTrue(any("could not push the lease" in line for line in lines), lines)
+        self.assertFalse(any("another queue instance" in line for line in lines), lines)
+
+        lines.clear()
+        holder = self.make_queue("holder", use_lease=True, instance="elsewhere.example:42")
+        self.assertTrue(holder.acquire_lease())
+        other = self.make_queue("other", use_lease=True)
+        other.log = lines.append
+        self.assertFalse(other.step())
+        self.assertIn("another queue instance (elsewhere.example:42) holds the lease; standing by", lines)
+
+    # -- status: the queue's own health (§4) ------------------------------------
+
+    def status(self) -> str:
+        """What ``just land-status`` (no ``--branch``) prints, read from a manager's clone of the store."""
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(lq.main(["status", "--store", str(self.manager_store.path)]), 0)
+        return out.getvalue()
+
+    def test_status_without_a_branch_reports_the_queue_s_own_health(self) -> None:
+        """Gate host, unit and its level, running since, depth and last landing (agent-upgrades, 2026-11-17).
+
+        A system-level ``systemctl is-active`` on the gate host said ``inactive``
+        while the queue ran as a user unit; the status names the level.
+        """
+
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue("q", use_lease=True, instance="gate-host:4242",
+                            service_unit=("agent-harbor-land-queue.service", "user"))
+        self.assertTrue(q.step())
+        first = self.status()
+        health = first.splitlines()[0]
+        self.assertIn("gate host gate-host (pid 4242)", health)
+        self.assertIn("user unit agent-harbor-land-queue.service (systemctl --user status agent-harbor-land-queue.service)", health)
+        self.assertIn("running since ", health)
+        self.assertRegex(first, r"\n  depth 1 ready candidate\(s\) measured at \d{4}-", "the depth collect measured is published at once, with when")
+        self.assertIn("last landing: one@", first)
+        self.assertIn("one [active]", first, "the branches are still listed")
+
+        self.assertFalse(q.step())
+        self.assertRegex(self.status(), r"\n  depth 0 ready", "a changed depth is published again")
+
+    def test_a_queue_that_cannot_republish_its_lease_stands_by_instead_of_landing(self) -> None:
+        """Publishing the measured depth renews the lease; losing it there stops the round (§4)."""
+
+        sha = self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue("q", use_lease=True)
+        real = q.acquire_lease
+        calls: list[int] = []
+
+        def first_only() -> bool:
+            calls.append(1)
+            return real() if len(calls) == 1 else False
+
+        q.acquire_lease = first_only
+        self.assertFalse(q.step())
+        self.assertEqual(len(calls), 2, "the depth changed, so the lease was renewed after collect")
+        self.assertEqual(self.landed_snapshots(self.base), [], f"{sha[:12]} must not land without the lease")
+
+    def test_status_says_when_no_queue_holds_the_lease_or_its_heartbeat_is_stale(self) -> None:
+        self.assertIn("no queue instance holds the lease", self.status().splitlines()[0])
+
+        clock = [time.time() - 3600]
+        q = self.make_queue("q", use_lease=True, clock=lambda: clock[0], service_unit=None)
+        self.assertTrue(q.acquire_lease())
+        health = self.status().splitlines()[0]
+        self.assertIn("not running under a systemd unit", health)
+        self.assertIn("heartbeat 60 min ago: STALE", health)
+
+    def test_a_lease_with_unreadable_fields_still_reports_the_rest(self) -> None:
+        """``status`` must not fail on a lease another version wrote (review, 2026-11-17)."""
+
+        store = self.manager_store.path
+        tree = lq.git(store, "mktree", input_text="").stdout.strip()
+        message = "landing queue lease\n\nholder=gate-host:7\nheartbeat=not-a-number\nstarted=\ndepth=3\n"
+        commit = lq.git(store, "commit-tree", tree, "-m", message, env={**os.environ, **lq._bot_identity()}).stdout.strip()
+        lq.git(store, "push", "-q", "--no-verify", "origin", f"{commit}:refs/landing/{lq.REPO}/lease")
+        health = self.status().splitlines()
+        self.assertIn("gate host gate-host (pid 7)", health[0])
+        self.assertIn("heartbeat unknown", health[0])
+        self.assertNotIn("running since", health[0])
+        self.assertTrue(any(line.startswith("  depth 3 ready") for line in health), health)
+
+    def test_the_service_unit_and_its_level_are_read_from_the_cgroup(self) -> None:
+        cases = {
+            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service\n":
+                ("agent-harbor-land-queue.service", "user"),
+            "0::/system.slice/agent-harbor-land-queue.service\n": ("agent-harbor-land-queue.service", "system"),
+            "0::/user.slice/user-1004.slice/session-3.scope\n": None,
+            # A unit that delegates its cgroup runs in a sub-cgroup of it.
+            "0::/user.slice/user-1004.slice/user@1004.service/app.slice/agent-harbor-land-queue.service/payload\n":
+                ("agent-harbor-land-queue.service", "user"),
+            # cgroup v1: no unified line; systemd's own hierarchy names the unit.
+            "12:pids:/user.slice\n1:name=systemd:/user.slice/user-1004.slice/user@1004.service/agent-harbor-land-queue.service\n":
+                ("agent-harbor-land-queue.service", "user"),
+            "": None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(cgroup=text):
+                self.assertEqual(lq.service_unit_of(text), expected)
+
+    def test_a_queue_that_stops_releases_its_lease(self) -> None:
+        """A clean stop (SIGTERM ends ``run``) hands the lease over at once (§4)."""
+
+        q1 = self.make_queue("q1", use_lease=True)
+        q1.run(once=True)
+        self.assertEqual(self.out(self.store_remote(), "for-each-ref", "--format=%(refname)", "refs/landing/"), "",
+                         "the lease ref is gone")
+        q2 = self.make_queue("q2", use_lease=True)
+        self.assertTrue(q2.acquire_lease())
+        self.assertEqual(q2.metrics["landing_lease_reclaims_total"], 0, "nothing to reclaim")
+
+    def test_counters_survive_a_restart(self) -> None:
+        """``*_total`` metrics are cumulative across restarts (§4): they live in the state file."""
+
+        self.push(self.session("one"), ("one.rs", "fn one\n"))
+        q = self.make_queue(state_dir=self.tmp / "state")
+        q.step()
+        self.assertEqual(q.metrics["landing_landed_total"], 1)
+        restarted = self.make_queue("q-restarted", state_dir=self.tmp / "state")
+        self.assertEqual(restarted.metrics["landing_landed_total"], 1)
+        self.assertEqual(restarted.metrics["landing_gate_runs_total"], 1)
+        self.assertEqual(restarted.metrics["landing_hold_active"], 0, "a gauge is not carried over")
+        self.push(self.session("two"), ("two.rs", "fn two\n"))
+        restarted.step()
+        self.assertEqual(restarted.metrics["landing_landed_total"], 2)
+        self.assertIn("landing_landed_total 2", (self.tmp / "q-restarted.prom").read_text())
 
     # -- bounces (§2, §3.2, §5) -----------------------------------------------
 
@@ -765,6 +1342,201 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(len(self.gate_log()), gates, "no gate run while paused")
         self.assertIn("landing_gate_suspect 2", (self.tmp / "q.prom").read_text())
 
+    # -- the queue's own refusals (§3.5) ----------------------------------------
+
+    def test_a_refusal_of_the_queues_own_push_alerts_and_bounces_no_one(self) -> None:
+        """nixos-ci-bare-004, 2026-11-19: ``repro check`` refused every queue push
+        for its own sibling checkout (committed_lock_sibling_pin_stale) after
+        every gate hook passed; the queue read that as twelve reds and bounced
+        ux-home for it."""
+
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one), "a refusal of the queue's own push bounces no candidate")
+        self.assertEqual(self.agents(), self.base)
+        self.assertEqual(q.suspect, 0, "nor does it count as a candidate's red")
+        self.assertEqual(q.state["queue_error"]["codes"], ["committed_lock_sibling_pin_stale"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("committed_lock_sibling_pin_stale", alert)
+        self.assertIn("repro lock refresh", alert, "the alert carries the check's own remedy")
+        self.assertIn("landing_queue_errors_total 1", (self.tmp / "q.prom").read_text())
+        gates = len(self.gate_log())
+        self.assertFalse(q.step(), "the queue pauses after its own error")
+        self.assertEqual(len(self.gate_log()), gates)
+
+        q.suspect_until = 0.0  # the pause is over; the same error again
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(len(self.sent("ops-host:ops@mgr")), 1, "the same error is alerted once")
+
+        (self.control / "refuse-own").unlink()
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the candidate lands once the host is fixed")
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEveryTipGated()
+
+    def test_a_gate_hook_failure_stays_red_even_beside_an_own_refusal(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        bad = self.push(self.session("bad"), ("bad.rs", "LINT\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.bounce("bad", bad)["reason"], lq.RED)
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_queue_error_is_published_with_the_lease_for_land_status(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(use_lease=True)
+        q.step()
+        q.lease_renewed_at = float("-inf")
+        self.assertTrue(q.acquire_lease())
+        status = "\n".join(lq.queue_health(self.manager_store, time.time()))
+        self.assertIn("QUEUE ERROR", status)
+        self.assertIn("committed_lock_sibling_pin_stale", status)
+
+    def test_a_refusal_of_one_candidates_tree_cannot_hold_the_others(self) -> None:
+        """A refusal the candidate's own tree causes (its lock leaves a sibling
+        out, say) is first a queue error; the batch lands one at a time, and
+        when the same candidate is refused again after another landed, it is
+        bounced."""
+
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        (self.control / "refuse-own-if").write_text("bad.lock")
+        bad = self.push(self.session("bad"), ("bad.lock", "x\n"))
+        good = self.push(self.session("good"), ("good.rs", "x\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"bad": {"sha": bad, "first_seen": 1}, "good": {"sha": good, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [good], "the other candidate is not held")
+        self.assertIsNone(self.bounce("bad", bad), "a first refusal bounces no one")
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.bounce("bad", bad)["reason"], lq.RED)
+        self.assertIn("committed_lock_sibling_pin_stale", self.bounce("bad", bad)["detail"])
+        self.assertEveryTipGated()
+
+    def test_an_alert_that_was_not_delivered_is_sent_again(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        (self.control / "refuse").write_text("ops-host:ops@mgr")
+        self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertFalse(q.state["queue_error"]["alerted"])
+        (self.control / "refuse").unlink()
+        q.suspect_until = 0.0
+        q.step()
+        self.assertTrue(q.state["queue_error"]["alerted"])
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(len(self.ah_calls("ops-host:ops@mgr")), 2, "one failed delivery, one delivered, no more")
+
+    # -- siblings at the lock's pins (§3.3) ------------------------------------
+
+    def sibling(self, name: str) -> tuple[Path, list[str]]:
+        """A sibling repository beside the queue's checkout, with two published commits."""
+
+        remote = self.tmp / f"{name}.git"
+        self.run_git(self.tmp, "init", "-q", "--bare", "-b", "agents", str(remote))
+        work = self.tmp / f"{name}-author"
+        self.run_git(self.tmp, "clone", "-q", str(remote), str(work))
+        self.run_git(work, "checkout", "-q", "-b", "agents")
+        # ``keep`` is the same in both commits: a local edit of it survives a checkout.
+        shas = [self.write_commit(work, {"v": f"{i}\n", "keep": "k\n"}, f"v{i}") for i in range(2)]
+        self.run_git(work, "push", "-q", "origin", "agents")
+        self.declare(name)
+        return remote, shas
+
+    def declare(self, name: str) -> None:
+        """Declares ``name`` in the workspace (``repos/<name>.toml``) the queue's checkout sits in."""
+
+        (self.tmp / "repos").mkdir(exist_ok=True)
+        (self.tmp / "repos" / f"{name}.toml").write_text(f'schema = "reprobuild.workspace.repo.v2"\n\n[repo]\nname = "{name}"\npath = "{name}"\n')
+
+    def lock_pinning(self, name: str, url: str, rev: str) -> str:
+        return (
+            'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\n'
+            f'deps = [{{ name = "agent-harbor", self = "true", coord_kind = "vcs", revision = "{self.base}" }}, '
+            f'{{ name = "{name}", coord_kind = "vcs", url = "{url}", revision = "{rev}" }}]\n'
+        )
+
+    def test_the_gate_runs_with_siblings_at_the_revisions_the_lock_pins(self) -> None:
+        remote, (old, new) = self.sibling("pkgs")
+        q = self.make_queue()
+        here = self.clone(remote, "pkgs")  # beside the queue's checkout, at the newer commit
+        self.run_git(here, "checkout", "-q", "-b", "landing-queue-host")
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), new)
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), old, "the sibling is checked out at the lock's pin")
+        self.assertEqual(self.out(here, "rev-parse", "landing-queue-host"), new, "detached: its branch is left as it was")
+
+    def test_a_lock_moves_no_undeclared_repository(self) -> None:
+        remote, (old, new) = self.sibling("pkgs")
+        q = self.make_queue()
+        here = self.clone(remote, "pkgs")
+        (self.tmp / "repos" / "pkgs.toml").unlink()  # a checkout the workspace does not declare
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), new, "an undeclared name moves nothing")
+
+    def test_a_lock_never_moves_the_queues_own_checkout(self) -> None:
+        q = self.make_queue()
+        self.declare("q-checkout")  # even when the workspace declares it
+        lock = (
+            'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\n'
+            f'deps = [{{ name = "q-checkout", coord_kind = "vcs", url = "x", revision = "{self.base}" }}]\n'
+        )
+        one = self.push(self.session("one"), ("repro.lock", lock))
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertEqual(self.agents(), self.out(q.c.checkout, "rev-parse", "HEAD"), "the gated checkout is the landed tip, not the lock's pin")
+
+    def test_a_pin_on_no_branch_of_the_siblings_origin_is_a_queue_error(self) -> None:
+        remote, _ = self.sibling("pkgs")
+        q = self.make_queue()
+        here = self.clone(remote, "pkgs")
+        local = self.write_commit(here, {"local": "x\n"}, "never pushed")
+        self.run_git(here, "checkout", "-q", "HEAD~1")
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), local)))
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(q.state["queue_error"]["codes"], ["sibling_not_pinned"])
+        self.assertIn("on no branch of its origin", q.state["queue_error"]["detail"])
+
+    def test_a_pin_the_sibling_lacks_is_fetched(self) -> None:
+        remote, (old, _) = self.sibling("pkgs")
+        q = self.make_queue()
+        self.run_git(self.tmp, "init", "-q", "-b", "main", str(self.tmp / "pkgs"))
+        here = self.tmp / "pkgs"
+        self.run_git(here, "remote", "add", "origin", str(remote))
+        self.write_commit(here, {"other": "x\n"}, "unrelated")
+        self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        q.step()
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), old)
+
+    def test_a_sibling_that_cannot_be_pinned_is_a_queue_error_not_a_red(self) -> None:
+        remote, (old, _) = self.sibling("pkgs")
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        here = self.clone(remote, "pkgs")
+        # A file both pins share: git would carry the edit across a checkout,
+        # so only the queue's own refusal keeps the sibling untouched.
+        (here / "keep").write_text("local edit\n")
+        one = self.push(self.session("one"), ("repro.lock", self.lock_pinning("pkgs", str(remote), old)))
+        gates = len(self.gate_log())
+        q.step()
+        self.assertEqual(len(self.gate_log()), gates, "no gate runs on a workspace the lock does not describe")
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual((here / "keep").read_text(), "local edit\n")
+        self.assertEqual(self.out(here, "rev-parse", "HEAD"), self.out(remote, "rev-parse", "agents"), "the sibling did not move")
+        self.assertIn("pkgs", q.state["queue_error"]["detail"])
+        self.assertEqual(len(self.sent("ops-host:ops@mgr")), 1)
+
     def test_a_gate_that_times_out_twice_bounces(self) -> None:
         (self.control / "sleep").write_text("5")
         sha = self.push(self.session("slow"), ("slow.rs", "x\n"))
@@ -798,6 +1570,9 @@ class QueueTests(Harness, unittest.TestCase):
         notices = self.sent("host-feat:feat@mgr")
         self.assertEqual(len(notices), 2, "the first run's notice, then the recovered one")
         self.assertIn("Gate: not measured (the landing was recorded after a restart).", notices[-1])
+        calls = self.ah_calls("host-feat:feat@mgr")
+        self.assertEqual([c["operation_id"] for c in calls], [lq.notice_operation_id("landed", sha, c["message"]) for c in calls])
+        self.assertNotEqual(calls[0]["operation_id"], calls[1]["operation_id"], "another text, another id: never a 409 at the hub")
         self.manager_store.refresh()
         self.assertEqual(self.manager_store.registration("feat").last_landed_merge, landed)
         # A batch whose tip never reached agents is abandoned, never pushed.
@@ -869,6 +1644,37 @@ class DiagnosticsTests(unittest.TestCase):
         "  error: could not compile `gamma` (lib) due to 1 previous error\n"
         "   --> /nix/store/abc-dep/src/lib.rs:1:1\n"
     )
+
+    def test_a_reproducibility_refusal_after_passing_hooks_is_the_queues_own(self) -> None:
+        log = "clippy (whole workspace)......Passed\n" + OWN_REFUSAL
+        self.assertEqual(lq.own_refusal(log)[0], ["committed_lock_sibling_pin_stale"])
+        self.assertIn("repro lock refresh", lq.own_refusal(log)[1])
+
+    def test_a_failed_hook_makes_any_refusal_a_red(self) -> None:
+        self.assertIsNone(lq.own_refusal(self.LOG + OWN_REFUSAL))
+
+    def test_any_property_the_check_fails_is_named(self) -> None:
+        log = (
+            "repro check: mode=pre-push project=agent-harbor branch=b\n"
+            "repro check: reprobuild-packages: dirty [2 files]\n"
+            "repro check: platform: lock-backend-unreachable \u2014 retry\n"
+            "repro check: lock coherence: 1 needing attention, 0 informational\n"
+        )
+        self.assertEqual(lq.own_refusal(log)[0], ["dirty", "lock-backend-unreachable"])
+
+    def test_a_check_that_refused_without_a_named_property_is_still_the_queues(self) -> None:
+        log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: error: cannot read the lock\n"
+        self.assertEqual(lq.own_refusal(log)[0], ["repro_check_refused"])
+
+    def test_a_passing_check_is_no_refusal(self) -> None:
+        log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\nerror: failed to push some refs\n"
+        self.assertIsNone(lq.own_refusal(log))
+
+    def test_advisory_and_informational_check_lines_are_no_refusal(self) -> None:
+        advisory = "".join(line + "\n" for line in OWN_REFUSAL.splitlines() if "committed_lock_sibling_pin_stale" not in line)
+        self.assertEqual(lq.own_refusal(advisory)[0], ["repro_check_refused"], "notices are never named as a property")
+        self.assertIsNone(lq.own_refusal(advisory + "repro check: OK\n"))
+        self.assertIsNone(lq.own_refusal(""), "no check ran")
 
     def test_locations_are_read_from_rustc_arrows_and_leading_paths_but_not_absolute_ones(self) -> None:
         self.assertEqual(lq.diagnostic_paths(self.LOG), {"crates/gamma/src/lib.rs", "scripts/tool.py"})

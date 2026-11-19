@@ -46,8 +46,8 @@
  *
  * Alternatives that were not taken:
  *
- * - **ShadowRealm.** Electron 33 ships V8 13.0, where ShadowRealm exists only
- *   behind `--harmony-shadow-realm`; it is not shipped. It would also still
+ * - **ShadowRealm.** When this was chosen (Electron 33, V8 13.0) it existed
+ *   only behind `--harmony-shadow-realm`; it was not shipped. It would also still
  *   run in the main process: a V8 bug would be a full escape.
  * - **`utilityProcess` / a Node child process.** It is a full Node.js
  *   process; Node's permission model is explicitly not a sandbox against

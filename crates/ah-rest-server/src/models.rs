@@ -1061,6 +1061,32 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         let _ = team;
         self.create_session(request).await
     }
+    /// Create the sessions of task `task_id` (whose row exists), bound to it
+    /// from the moment they are runnable: the task is in each session's first
+    /// durable row and in the store's task binding before the session becomes
+    /// visible to the executor.
+    ///
+    /// Binding afterwards (`associate_session_with_task`) left a window in
+    /// which the executor could claim the queued session, find no task and so
+    /// no execution contract, and launch it without the grant re-check and
+    /// without the workspace its contract pins (`TaskExecutor`'s
+    /// `task_launch_context`; `specs/Workspace-Repositories.md` § "Server-side
+    /// preparation under the admitted contract"). The database store
+    /// overrides this; the default, for in-memory test stores whose sessions
+    /// the executor does not claim from a durable queue, associates each
+    /// session after creating it.
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let session_ids = self.create_session_for_team(request, team).await?;
+        for session_id in &session_ids {
+            self.associate_session_with_task(session_id, task_id).await?;
+        }
+        Ok(session_ids)
+    }
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>>;
     async fn get_session_for_tenant(
         &self,
@@ -1085,6 +1111,39 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()>;
+    /// Move `session_id` to `to` only if its status is one of `from`, and
+    /// append the status event when it moved. Returns whether this call moved
+    /// it.
+    ///
+    /// The status transitions that must not lose a race use it: the budget
+    /// pause (`crate::budget_pause`) and the approval that resumes it
+    /// (`crate::budget_approval`). A read-modify-write through
+    /// [`Self::update_session`] would write back a status another writer
+    /// changed in between (a stop, a terminal status, a second approver).
+    /// The database store decides it in one conditional `UPDATE`; this
+    /// default, for stores with no concurrent writers (tests, mocks), reads
+    /// and writes the session.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        let Some(mut session) = self.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if !from.contains(&session.session.status) {
+            return Ok(false);
+        }
+        session.session.status = to.clone();
+        self.update_session(session_id, &session).await?;
+        self.add_session_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
+    }
     /// Change a session's user-set priority (`specs/Inbox-Prioritization.md`)
     /// and return the level it had, or `None` when the store holds no record of
     /// the session that could carry a level.
@@ -1332,6 +1391,33 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             .await?
             .map(|_| None))
     }
+    /// Of `session_ids`, for which a read of the database's `sessions` table
+    /// found no row in organization `org_id`, those this store still holds
+    /// there ([`Self::session_team_scope_for_tenant`] is `Some`): a session it
+    /// keeps only in memory. A batched lookup that read the table once
+    /// (`handlers::sessions::session_launchers_in_org`) asks this about the
+    /// ids it did not find, so a store that answers from memory adds no query.
+    ///
+    /// The default asks [`Self::session_team_scope_for_tenant`] of each id, which
+    /// is right for every store and costs whatever that costs.
+    async fn unpersisted_sessions_for_tenant(
+        &self,
+        session_ids: &[&str],
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let mut held = HashSet::new();
+        for session_id in session_ids {
+            if self
+                .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+                .await?
+                .is_some()
+            {
+                held.insert((*session_id).to_string());
+            }
+        }
+        Ok(held)
+    }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
     async fn get_session_logs(
@@ -1355,6 +1441,28 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             );
         }
         Ok(events)
+    }
+
+    /// The stored request events of every session of `session_id`'s badge
+    /// owner (`specs/Public-Telemetry-Badges.md` §2, "Who the user is"),
+    /// this one included, by session id: what a session's finalization folds
+    /// into the owner's still-open requests to check them for merges in its
+    /// checkout (§1 item 5, "Merges observed in Git"). Empty for a session
+    /// that belongs to no badge.
+    ///
+    /// Each session's list holds at least its request events, in order
+    /// (`ah_local_db::BADGE_REQUEST_EVENT_KINDS`); it may hold other events
+    /// too, which the fold ignores. The default knows no owner and returns
+    /// this session's own events alone; the database store reads the
+    /// owner's sessions' request events, never the rest of their logs.
+    async fn badge_owner_request_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        Ok(vec![(
+            session_id.to_string(),
+            self.get_session_events(session_id).await?,
+        )])
     }
 
     /// Publish an already-persisted event to live subscribers without storing
@@ -1790,6 +1898,38 @@ impl SessionStore for InMemorySessionStore {
         Ok(())
     }
 
+    /// [`SessionStore::transition_session_status`] decided under the
+    /// sessions lock, so no other writer of this store interleaves.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        let moved = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(session_id) {
+                Some(session) if from.contains(&session.session.status) => {
+                    let previous = session.session.status.clone();
+                    session.session.status = to.clone();
+                    session.touch();
+                    Some((session.session.clone(), previous))
+                }
+                _ => None,
+            }
+        };
+        let Some((session, previous)) = moved else {
+            return Ok(false);
+        };
+        self.lifecycle.session_updated(&session, Some(&previous), Some(None));
+        self.push_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -1866,7 +2006,7 @@ impl SessionStore for InMemorySessionStore {
                         return false;
                     }
                 }
-                true
+                crate::session_list_filters::passes_identity_filters(&session.session, filters)
             })
             .map(|s| s.session.clone())
             .collect();
@@ -2257,6 +2397,14 @@ pub struct DatabaseSessionStore {
     /// tenant-chosen path on its organization's executor and the server never
     /// reads or writes it ([`Self::with_server_workspace_inspection`]).
     server_workspace_inspection: bool,
+    /// The deployment's mode, which decides whose badge a session of a task
+    /// without a recorded creator is
+    /// ([`crate::telemetry_badges::BadgeOwner::for_principal`]); read when a
+    /// session's finalization looks up its owner's open requests
+    /// ([`SessionStore::badge_owner_request_events`],
+    /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
+    /// configuration's default.
+    badge_deployment_mode: crate::DeploymentMode,
     /// The agent notification channel's class-3 publisher, over the queue the
     /// recipient's `ah agent monitor` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
@@ -2529,6 +2677,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
+            badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2587,6 +2736,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
             server_workspace_inspection: true,
+            badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2622,6 +2772,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
+            badge_deployment_mode: self.badge_deployment_mode,
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
             #[cfg(feature = "test-support")]
@@ -2730,6 +2881,13 @@ impl DatabaseSessionStore {
 
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Set the deployment mode that decides whose badge a session of a task
+    /// without a recorded creator is (see the field).
+    pub fn with_badge_deployment_mode(mut self, mode: crate::DeploymentMode) -> Self {
+        self.badge_deployment_mode = mode;
         self
     }
 
@@ -3419,6 +3577,11 @@ impl DatabaseSessionStore {
         if let Some(agent) = &filters.agent {
             sessions.retain(|session| {
                 session.agent.agent.software.to_string().eq_ignore_ascii_case(agent)
+            });
+        }
+        if filters.has_identity_filter() {
+            sessions.retain(|session| {
+                crate::session_list_filters::passes_identity_filters(session, filters)
             });
         }
     }
@@ -4151,85 +4314,16 @@ where
     publication.get_or_try_init(publish).await.map(|_| ())
 }
 
-#[async_trait::async_trait]
-impl SessionStore for DatabaseSessionStore {
-    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
-        self.event_observers.add(observer);
-        true
-    }
-
-    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
-        Some(self.lifecycle.clone())
-    }
-
-    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
-        matches!(
-            self.database_access,
-            SessionDatabaseAccess::BackgroundWorker
-        )
-        .then(|| self.db.pool().clone())
-    }
-
-    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
-        Some(match self.database_access {
-            SessionDatabaseAccess::Request => {
-                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
-            }
-            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
-        })
-    }
-
-    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
-        matches!(
-            self.database_access,
-            SessionDatabaseAccess::BackgroundWorker
-        )
-        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
-    }
-
-    async fn publish_delivered_inbound_message(
-        &self,
-        operation: &ah_local_db::SessionDeliveryOperation,
-    ) {
-        let Some(publisher) = self.inbound_messages.as_ref() else {
-            return;
-        };
-        let org_id = operation.org_id.clone();
-        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
-            publisher,
-            operation,
-            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
-        )
-        .await;
-        match outcome {
-            Ok(Some(event)) => debug!(
-                component = "ah-rest-server",
-                operation = "inbound_messages",
-                delivery_operation_id = %operation.operation_id,
-                recipient_session = %operation.session_id,
-                event_id = event.id,
-                kind = %event.kind,
-                "published a class-3 pointer for a finalized delivery"
-            ),
-            Ok(None) => {}
-            Err(error) => warn!(
-                component = "ah-rest-server",
-                operation = "inbound_messages",
-                delivery_operation_id = %operation.operation_id,
-                recipient_session = %operation.session_id,
-                "could not publish the class-3 pointer for a finalized delivery: {error}"
-            ),
-        }
-    }
-
-    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
-        self.create_session_for_team(request, None).await
-    }
-
-    async fn create_session_for_team(
+impl DatabaseSessionStore {
+    /// [`SessionStore::create_session_for_team`], with each session bound to
+    /// `task_id` (when given) from its first durable row and before it is
+    /// visible in the cache the executor claims from
+    /// ([`SessionStore::create_task_sessions`]).
+    async fn create_sessions_bound(
         &self,
         request: &CreateTaskRequest,
         team: Option<&ah_local_db::TeamId>,
+        task_id: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
         // Backstop for the handlers' own refusal: a create-task request is a
         // CALLER's label map, and the server-owned launch/workspace labels are
@@ -4370,6 +4464,16 @@ impl SessionStore for DatabaseSessionStore {
                     session_id.clone(),
                     owning_team.as_ref().map(|team| team.as_str().to_string()),
                 );
+                // The task binding, likewise before the cache row: the
+                // executor claims queued sessions from the cache, and one it
+                // claimed before knowing the task would launch without the
+                // task's execution contract (`create_task_sessions`).
+                if let Some(task_id) = task_id {
+                    self.session_task_ids
+                        .write()
+                        .await
+                        .insert(session_id.clone(), task_id.to_string());
+                }
                 {
                     let mut sessions = self.sessions.write().await;
                     self.deleted_sessions.write().await.remove(&session_id);
@@ -4401,7 +4505,10 @@ impl SessionStore for DatabaseSessionStore {
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
-                        task_id: None, // TODO: Link to parent task
+                        // The task (its row exists) is in the first durable
+                        // row, written together with the launch parameters
+                        // that make the session runnable.
+                        task_id: task_id.map(str::to_string),
                         role: session_role_from_labels(&request.labels),
                         project_id: request.project_id.clone(),
                         repo_id: None,
@@ -4500,6 +4607,99 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(session_ids)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for DatabaseSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.lifecycle.clone())
+    }
+
+    fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| self.db.pool().clone())
+    }
+
+    fn session_delivery_store(&self, org_id: &str) -> Option<DbSessionDeliveryStore<'_>> {
+        Some(match self.database_access {
+            SessionDatabaseAccess::Request => {
+                DbSessionDeliveryStore::for_database(self.db.as_ref(), org_id)
+            }
+            SessionDatabaseAccess::BackgroundWorker => DbSessionDeliveryStore::new(self.db.pool()),
+        })
+    }
+
+    fn session_delivery_worker_store(&self) -> Option<DbSessionDeliveryStore<'_>> {
+        matches!(
+            self.database_access,
+            SessionDatabaseAccess::BackgroundWorker
+        )
+        .then(|| DbSessionDeliveryStore::new(self.db.pool()))
+    }
+
+    async fn publish_delivered_inbound_message(
+        &self,
+        operation: &ah_local_db::SessionDeliveryOperation,
+    ) {
+        let Some(publisher) = self.inbound_messages.as_ref() else {
+            return;
+        };
+        let org_id = operation.org_id.clone();
+        let outcome = crate::inbound_messages::publish_for_finalized_delivery(
+            publisher,
+            operation,
+            |feedback_id| async move { self.feedback_task_id(&org_id, feedback_id).await },
+        )
+        .await;
+        match outcome {
+            Ok(Some(event)) => debug!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                event_id = event.id,
+                kind = %event.kind,
+                "published a class-3 pointer for a finalized delivery"
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(
+                component = "ah-rest-server",
+                operation = "inbound_messages",
+                delivery_operation_id = %operation.operation_id,
+                recipient_session = %operation.session_id,
+                "could not publish the class-3 pointer for a finalized delivery: {error}"
+            ),
+        }
+    }
+
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.create_session_for_team(request, None).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_sessions_bound(request, team, None).await
+    }
+
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_sessions_bound(request, team, Some(task_id)).await
     }
 
     async fn insert_session(
@@ -4712,6 +4912,41 @@ impl SessionStore for DatabaseSessionStore {
         Ok(Some(internal_session))
     }
 
+    /// Only a session in this store's cache can be held without a row (the
+    /// cache-before-DB window), so only the cached ones that match the
+    /// organization are asked about, through the full check, which fails
+    /// closed as it does for one session. The others cost no query.
+    async fn unpersisted_sessions_for_tenant(
+        &self,
+        session_ids: &[&str],
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        let cached: Vec<&str> = {
+            let cache = self.sessions.read().await;
+            session_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    cache.get(*id).is_some_and(|cached| {
+                        session_matches_tenant(&cached.session, org_id, allow_unscoped)
+                    })
+                })
+                .collect()
+        };
+        let mut held = HashSet::new();
+        for session_id in cached {
+            if self
+                .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+                .await?
+                .is_some()
+            {
+                held.insert(session_id.to_string());
+            }
+        }
+        Ok(held)
+    }
+
     async fn session_team_scope_for_tenant(
         &self,
         session_id: &str,
@@ -4795,6 +5030,61 @@ impl SessionStore for DatabaseSessionStore {
             self.lifecycle.session_updated(&published, Some(&previous_status), team);
         }
         Ok(())
+    }
+
+    /// [`SessionStore::transition_session_status`] as one conditional
+    /// `UPDATE` of the durable row (`ah_local_db::SessionStore::compare_and_set_status`),
+    /// then the cached copy and the status event. A writer that changed the
+    /// status between the read and the update makes it a no-op.
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        if from.is_empty() || self.deleted_sessions.read().await.contains(session_id) {
+            return Ok(false);
+        }
+        let Some(current) = self.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        let tenant = self.tenant_context_for_session_record(session_id, Some(&current)).await?;
+        let expected: Vec<String> = from
+            .iter()
+            .map(|status| Self::session_status_to_string(status.clone()))
+            .collect();
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        let moved = self
+            .db_session_store(&tenant)
+            .compare_and_set_status(
+                session_id,
+                &expected,
+                &Self::session_status_to_string(to.clone()),
+            )
+            .await?;
+        if !moved {
+            return Ok(false);
+        }
+        let updated = {
+            let mut sessions = self.sessions.write().await;
+            sessions.get_mut(session_id).map(|session| {
+                let previous = session.session.status.clone();
+                session.session.status = to.clone();
+                session.touch();
+                (session.session.clone(), previous)
+            })
+        };
+        if let Some((session, previous)) = updated {
+            log_terminal_transition(session_id, Some(&previous), &session.status);
+            let team = self.lifecycle_team_scope(session_id).await;
+            self.lifecycle.session_updated(&session, Some(&previous), team);
+        }
+        self.push_event(
+            session_id,
+            SessionEvent::status(to, Utc::now().timestamp_millis() as u64),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn update_session(
@@ -5195,11 +5485,15 @@ impl SessionStore for DatabaseSessionStore {
         // Agent software lives in serialized agent_config, so that uncommon
         // filter retains full decoding. Status/project/task are native columns
         // and remain eligible for the bounded production path.
-        let db_filter = SessionListFilter {
+        let mut db_filter = SessionListFilter {
             status: filters.status.clone(),
             project_id: filters.project_id.clone(),
             task_id: filters.task_id.clone(),
+            ..SessionListFilter::default()
         };
+        // Handle, manager and parent are evaluated in SQL too, so a filtered
+        // page costs its matches, not the table.
+        crate::session_list_filters::store_filter(filters, &mut db_filter);
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
         let mut persisted_agent_config_states = page
@@ -5427,6 +5721,85 @@ impl SessionStore for DatabaseSessionStore {
         self.load_session_events_batch(session_ids).await
     }
 
+    async fn badge_owner_request_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        use ah_local_db::BadgeLedgerStore;
+        // A database whose request connections see tenant rows only inside a
+        // signed organization transaction is the hosted plane's, where no
+        // session's workspace is inspected on the server; an owner's sessions
+        // across organizations are not read from here.
+        if self.db.has_tenant_transaction_context() {
+            return Ok(vec![(
+                session_id.to_string(),
+                self.get_session_events(session_id).await?,
+            )]);
+        }
+        let ownership = {
+            let mut conn = self.db.pool().acquire().await?;
+            BadgeLedgerStore::session_owner_on(&mut conn, session_id).await?
+        };
+        let Some(ownership) = ownership else {
+            return Ok(Vec::new());
+        };
+        let Some(owner) = crate::telemetry_badges::BadgeOwner::for_principal(
+            self.badge_deployment_mode,
+            ownership.created_by_user_id.as_deref(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let ledger = BadgeLedgerStore::new(self.db.pool());
+        if !self.event_storage_policy.writes_to_sqlite() {
+            // Events kept in memory alone: the owner's sessions' logs are
+            // already in this process, and no database row holds them.
+            let session_ids: Vec<String> = ledger
+                .owned_sessions(&owner.user_id, owner.owns_unattributed_sessions)
+                .await?
+                .into_iter()
+                .map(|owned| owned.session_id)
+                .collect();
+            let mut events = self.get_session_events_batch(&session_ids).await?;
+            return Ok(session_ids
+                .into_iter()
+                .map(|id| {
+                    let session_events = events.remove(&id).unwrap_or_default();
+                    (id, session_events)
+                })
+                .collect());
+        }
+        // The other sessions' request events, read from the durable log
+        // through the partial index that holds those alone, so the read
+        // follows the owner's requests rather than everything their sessions
+        // ever recorded. Those sessions' events were stored long before this
+        // finalization; the finalizing session's own log is read in full
+        // below, cache included, as its last events may not be durable yet.
+        let rows = ledger
+            .owned_request_event_payloads(&owner.user_id, owner.owns_unattributed_sessions)
+            .await?;
+        let mut sessions: Vec<(String, Vec<SessionEvent>)> = Vec::new();
+        for row in rows {
+            if row.session_id == session_id {
+                continue;
+            }
+            let event: SessionEvent = serde_json::from_str(&row.payload).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to decode a stored request event of session {}: {error}",
+                    row.session_id
+                )
+            })?;
+            match sessions.last_mut() {
+                Some((id, events)) if *id == row.session_id => events.push(event),
+                _ => sessions.push((row.session_id, vec![event])),
+            }
+        }
+        sessions.push((
+            session_id.to_string(),
+            self.get_session_events(session_id).await?,
+        ));
+        Ok(sessions)
+    }
+
     async fn publish_session_event(
         &self,
         session_id: &str,
@@ -5651,6 +6024,54 @@ mod tests {
     struct TestLog {
         path: PathBuf,
         file: File,
+    }
+
+    /// The durable kinds the owner's request events are read by
+    /// ([`ah_local_db::BADGE_REQUEST_EVENT_KINDS`], and the partial index
+    /// whose predicate spells them) are the kinds the store writes for the
+    /// three request events: a renamed variant would otherwise make the
+    /// finalization's merge check silently see no request (or no request's
+    /// base branch).
+    #[test]
+    fn badge_request_event_kinds_are_the_stored_kinds() {
+        let attributed = SessionEvent::SessionPullRequestAttributed(
+            ah_rest_api_contract::SessionPullRequestAttributedEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                head_sha: vec![b'b'; 40],
+                state: ah_rest_api_contract::BadgePullRequestState::Opened,
+                observed_at: b"2026-11-19T00:00:00Z".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let observed = SessionEvent::SessionPullRequestMergeObserved(
+            ah_rest_api_contract::SessionPullRequestMergeObservedEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                head_sha: vec![b'b'; 40],
+                evidence: ah_rest_api_contract::BadgeMergeEvidence::Ancestor,
+                timestamp: 1,
+            },
+        );
+        let base = SessionEvent::SessionPullRequestBaseBranch(
+            ah_rest_api_contract::SessionPullRequestBaseBranchEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                base_branch: b"release".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let kinds: Vec<String> = [attributed, observed, base]
+            .iter()
+            .map(|event| durable_session_event_kind(event).unwrap().0)
+            .collect();
+        assert_eq!(kinds, ah_local_db::BADGE_REQUEST_EVENT_KINDS);
     }
 
     /// The list a session is created with is written to its row and read back

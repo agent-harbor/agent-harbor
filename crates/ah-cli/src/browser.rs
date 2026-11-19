@@ -154,6 +154,12 @@ pub enum BrowserCommands {
     /// their measurements
     Handoffs(HandoffsArgs),
 
+    /// Run the live real-site suite: read-only flows against the sites of the
+    /// operator's user-level suite file, each classified pass, challenge or
+    /// block (never in CI)
+    #[command(name = "real-sites")]
+    RealSites(crate::browser_real_sites::RealSitesArgs),
+
     /// Hidden lifecycle host process used by `instance new`.
     #[command(name = "internal-host", hide = true)]
     Host(HostArgs),
@@ -214,6 +220,7 @@ impl BrowserArgs {
                 args.run().await
             }
             BrowserCommands::Handoffs(args) => args.run(global_json).await,
+            BrowserCommands::RealSites(args) => args.run(global_json).await,
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::InternalRun => internal_run().await,
             BrowserCommands::ElectronProbe => Ok(()),
@@ -511,8 +518,16 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct RunScriptArgs {
-    /// Script path. Reads stdin when omitted.
+    /// Script path. Reads stdin when omitted. With `--pack`, the name of one
+    /// of the pack's scripts.
     pub script_path: Option<PathBuf>,
+
+    /// Run a script of this installed or bundled site pack (`<pack>` or
+    /// `<extension>/<pack>`) instead of a file: SCRIPT_PATH names the script.
+    /// The pack runs only when it is signed or a person approved this exact
+    /// version, and only on its declared domains.
+    #[arg(long, value_name = "PACK")]
+    pub pack: Option<String>,
 
     /// Profile name used when resolving or auto-creating an instance
     #[arg(long)]
@@ -1150,13 +1165,68 @@ impl RunScriptArgs {
         // runtime. When `--os` is absent or equals the host OS, fall through to
         // the unchanged local path below.
         if let Some(guest_os) = crate::browser_guest::guest_dispatch_target(self.os) {
+            if self.pack.is_some() {
+                // A guest runs the Playwright backend, which cannot confine a
+                // run to the pack's domains.
+                bail!(
+                    "--pack does not run in a guest VM (--os): only the Electron automation host confines a pack to its domains"
+                );
+            }
             return run_script_in_guest(self, guest_os).await;
         }
 
         let timeout = validate_command_timeout(self.timeout)?;
         let service = self.service.clone();
-        let user_script = read_user_script(self.script_path.as_deref())?;
-        let script = prepare_browser_script(service.as_deref(), &user_script)?;
+        // A site pack's script (`--pack`): inside an agent session the
+        // daemon's browser host runs the gate on its own store, so only the
+        // names travel; otherwise the gate runs here, before anything is
+        // launched, and the script is the pack's own bytes.
+        let pack = match self.pack.as_deref() {
+            None => None,
+            Some(reference) => {
+                if self.service.is_some() {
+                    bail!(
+                        "--pack runs the pack's own script; --service cannot be combined with it"
+                    );
+                }
+                let script_name = self
+                    .script_path
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| anyhow!("--pack needs the name of one of the pack's scripts"))?
+                    .to_string();
+                Some((reference.to_string(), script_name))
+            }
+        };
+        let mut options = BrowserScriptOptions::default();
+        let mut pack_run = None;
+        let script = match &pack {
+            Some((reference, script_name))
+                if crate::browser_session::SessionBrowserClient::from_env()?.is_some() =>
+            {
+                options.session_site_pack =
+                    Some(ah_rest_server::browser_hosts::BrowserRunSitePack {
+                        pack: reference.clone(),
+                        script: script_name.clone(),
+                    });
+                String::new()
+            }
+            Some((reference, script_name)) => {
+                let profile = resolve_profile_seed(self.profile.as_deref(), None)?;
+                let gated = crate::browser_site_pack::gate(reference, script_name, &profile)
+                    .await
+                    .map_err(|refusal| anyhow!("{refusal}"))?;
+                options.site_pack = Some(gated.scope.clone());
+                let script = gated.script.clone();
+                pack_run = Some(gated);
+                script
+            }
+            None => {
+                let user_script = read_user_script(self.script_path.as_deref())?;
+                prepare_browser_script(service.as_deref(), &user_script)?
+            }
+        };
         let output_dir = self.output_dir.clone().unwrap_or_else(default_artifact_output_dir);
         let mut run = BrowserCommandRun::prepare(CommandRunOptions {
             command: "run-script",
@@ -1172,9 +1242,12 @@ impl RunScriptArgs {
         })
         .await?;
 
-        let execution = execute_browser_script(&mut run, &script, BrowserScriptOptions::default())
+        let execution = execute_browser_script(&mut run, &script, options)
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
+        if let Some(pack_run) = &pack_run {
+            crate::browser_site_pack::audit_run(pack_run, &run.profile_name, &execution.events);
+        }
         let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
         let result = json!({ "payload": execution.result.clone().unwrap_or(Value::Null) });
         run.finish(
@@ -1229,16 +1302,59 @@ async fn internal_run() -> Result<()> {
         exact_name: Some(request.instance_name.clone()),
     })
     .await?;
-    let execution = execute_browser_script(
-        &mut run,
-        &request.run.script,
-        BrowserScriptOptions {
-            include_body: request.run.include_body,
-            ..Default::default()
+    let mut options = BrowserScriptOptions {
+        include_body: request.run.include_body,
+        ..Default::default()
+    };
+    // A session's `run-script --pack`: the gate runs here, outside the
+    // session's sandbox, on the daemon's own store and database, and the
+    // script is the pack's own bytes (`crate::browser_site_pack`).
+    let mut pack_run = None;
+    let mut refusal = None;
+    let script = match &request.run.site_pack {
+        None => request.run.script.clone(),
+        Some(_) if !request.run.script.is_empty() => {
+            refusal = Some((
+                "INVALID_ARGUMENT",
+                "a site pack's run carries no script".to_string(),
+            ));
+            String::new()
+        }
+        Some(pack) => {
+            match crate::browser_site_pack::gate(&pack.pack, &pack.script, &request.run.profile)
+                .await
+            {
+                Ok(gated) => {
+                    options.site_pack = Some(gated.scope.clone());
+                    let script = gated.script.clone();
+                    pack_run = Some(gated);
+                    script
+                }
+                Err(refused) => {
+                    refusal = Some((refused.code, refused.message));
+                    String::new()
+                }
+            }
+        }
+    };
+    let execution = match refusal {
+        Some((code, message)) => BrowserScriptExecution {
+            result: None,
+            artifacts: Vec::new(),
+            events: Vec::new(),
+            error: Some(BrowserScriptError {
+                code: code.to_string(),
+                message,
+                refusal: None,
+            }),
         },
-    )
-    .await
-    .unwrap_or_else(BrowserScriptExecution::from_error);
+        None => execute_browser_script(&mut run, &script, options)
+            .await
+            .unwrap_or_else(BrowserScriptExecution::from_error),
+    };
+    if let Some(pack_run) = &pack_run {
+        crate::browser_site_pack::audit_run(pack_run, &run.profile_name, &execution.events);
+    }
     if run.instance_created && !keep {
         let registry = Registry::open(EntityKind::Browser)?;
         if let Err(error) = kill_one(&registry, &run.instance_id) {
@@ -1850,6 +1966,31 @@ pub(crate) struct BrowserScriptOptions {
     /// sandbox, where a path the script names would be read with the
     /// daemon's rights, not the session's ([`daemon_hosted_run`]).
     pub(crate) refuse_file_inputs: bool,
+    /// `ah browser real-sites sign-in` only: the site whose `read-only`
+    /// mode the Electron host lifts to `agent` for the requests of this
+    /// run's page while its handoff waits on the person (`personSignIn` to
+    /// the host; Browser-Command.md § The real-site suite, Consoles).
+    /// Private to this module: the one place that sets it is
+    /// [`run_person_sign_in`], which sends it only to an Electron host it
+    /// launched itself, over that host's stdio link. No flag, environment
+    /// variable or session request reaches it, and the durable instance
+    /// host refuses it (`browser_host`).
+    person_sign_in_site: Option<String>,
+    /// `ah browser real-sites sign-in` only: its registration with the
+    /// running local daemon, so the daemon serves its handoff's view to the
+    /// person (`crate::browser_handoff::TerminalViewHost`). Set only by
+    /// [`run_person_sign_in`].
+    terminal_view_host: Option<std::sync::Arc<crate::browser_handoff::TerminalViewHost>>,
+    /// A site pack's run (`run-script --pack`): its scope (`name`,
+    /// `domains`, `defaultMode`), sent to the Electron host as
+    /// `options.sitePack`, which confines the run to the pack's domains.
+    /// Set only after the pack passed the trust gate
+    /// (`crate::browser_site_pack::gate`).
+    pub(crate) site_pack: Option<Value>,
+    /// Inside an agent session: the pack and script a `run-script --pack`
+    /// names, for the daemon's browser host, which runs the gate on its own
+    /// store and sends the script itself (`crate::browser_session`).
+    pub(crate) session_site_pack: Option<ah_rest_server::browser_hosts::BrowserRunSitePack>,
 }
 
 /// The environment variable the daemon sets for the `ah browser` helpers it
@@ -1875,7 +2016,112 @@ fn script_options_json(timeout: Duration, options: &BrowserScriptOptions) -> Val
     if options.refuse_file_inputs {
         value["fileInputs"] = json!("refused");
     }
+    if let Some(site) = options.person_sign_in_site.as_deref() {
+        value[PERSON_SIGN_IN_OPTION] = json!({ "site": site });
+    }
+    if let Some(scope) = &options.site_pack {
+        value[SITE_PACK_OPTION] = scope.clone();
+    }
     value
+}
+
+/// The `sessionEvalScript` option of a site pack's run
+/// ([`BrowserScriptOptions::site_pack`]).
+pub(crate) const SITE_PACK_OPTION: &str = "sitePack";
+
+/// The `sessionEvalScript` option of a sign-in run
+/// ([`BrowserScriptOptions::person_sign_in_site`]).
+pub(crate) const PERSON_SIGN_IN_OPTION: &str = "personSignIn";
+
+/// Run the script of `ah browser real-sites sign-in` on `profile`: a fresh
+/// instance of the profile, served by an Electron host this process starts
+/// for the run alone (never a durable instance's host, which other
+/// commands reach), with the run told that `site`'s `read-only` mode turns
+/// to `agent` while its `ah.requestHumanAttention` waits on the person
+/// (Browser-Command.md § The real-site suite, Consoles).
+///
+/// Nothing is written to the profile: the widening exists only in that
+/// Electron host's memory, for that page, during the handoff. Every other
+/// `ah browser` command on the profile, at any moment, reads and is held to
+/// the configured modes, and a sign-in that dies leaves nothing widened.
+/// The run's instance is removed when the run ends.
+pub(crate) async fn run_person_sign_in(
+    profile: &str,
+    site: &str,
+    script: &str,
+    timeout: Duration,
+) -> Result<BrowserScriptExecution> {
+    if crate::browser_session::SessionBrowserClient::from_env()?.is_some() {
+        bail!("a sign-in does not run inside an agent session");
+    }
+    let registry = Registry::open(EntityKind::Browser)?;
+    if let Some(existing) = alive_for_profile(&registry, profile)? {
+        bail!(
+            "browser profile '{profile}' already has an alive instance ({}); kill it \
+             (`ah browser instance kill {}`) before signing in",
+            display_entity_name(&existing),
+            existing.id
+        );
+    }
+    let instance = create_instance(CreateInstanceOptions {
+        profile: profile.to_string(),
+        name: None,
+        idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        headed: false,
+        durable: false,
+        viewport: BrowserViewport::default(),
+    })
+    .await?;
+    let outcome = async {
+        let run = BrowserCommandRun::prepare(CommandRunOptions {
+            command: "run-script",
+            profile: Some(profile.to_string()),
+            service: None,
+            instance: Some(instance.id.clone()),
+            new_instance: false,
+            headed: false,
+            timeout,
+            viewport: None,
+            acts_on_current_page: false,
+            exact_name: None,
+        })
+        .await?;
+        let local = match &run.target {
+            RunTarget::Local(local) if local.host.is_none() && local.instance.id == instance.id => {
+                (**local).clone()
+            }
+            _ => bail!("the sign-in runs only in a browser this command starts itself"),
+        };
+        // The running daemon serves the handoff's view to the person (the
+        // inbox's Open) only for a request it can attest; without one the
+        // person reaches the view at its loopback address only.
+        let terminal_view_host = match crate::browser_handoff::TerminalViewHost::register().await {
+            Ok(host) => host.map(std::sync::Arc::new),
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ah browser: the daemon cannot serve this sign-in's view ({error:#}); \
+                     open it at the remote view's address printed below"
+                );
+                None
+            }
+        };
+        let options = BrowserScriptOptions {
+            person_sign_in_site: Some(site.to_string()),
+            terminal_view_host: terminal_view_host.clone(),
+            ..Default::default()
+        };
+        let execution = execute_browser_script_electron(&run, &local, script, options).await;
+        if let Some(host) = terminal_view_host {
+            host.unregister().await;
+        }
+        execution
+    }
+    .await;
+    if let Err(error) = kill_one(&registry, &instance.id) {
+        tracing::warn!(instance = %instance.id, %error, "could not remove the sign-in's instance");
+    }
+    outcome
 }
 
 #[derive(Debug, Clone)]
@@ -1905,6 +2151,10 @@ impl Default for BrowserScriptOptions {
                 .and_then(|raw| raw.parse().ok())
                 .unwrap_or(256 * 1024 * 1024),
             refuse_file_inputs: daemon_hosted_run(),
+            person_sign_in_site: None,
+            terminal_view_host: None,
+            site_pack: None,
+            session_site_pack: None,
         }
     }
 }
@@ -2268,6 +2518,24 @@ fn site_modes_unenforced_execution(backend: &str, profile: &str) -> BrowserScrip
     }
 }
 
+/// The local and Playwright test backends cannot confine a site pack's run
+/// to its declared domains (only the Electron host does), so they refuse it.
+fn site_pack_unenforced_execution(backend: &str) -> BrowserScriptExecution {
+    BrowserScriptExecution {
+        result: None,
+        artifacts: Vec::new(),
+        events: Vec::new(),
+        error: Some(BrowserScriptError {
+            code: "SITE_MODE_REFUSED".to_string(),
+            message: format!(
+                "a site pack's run is confined to its declared domains, which only the Electron \
+                 automation host enforces; the {backend} script backend cannot run it"
+            ),
+            refusal: Some(json!({ "reason": "engine-cannot-enforce" })),
+        }),
+    }
+}
+
 fn electron_ready_timeout_execution(
     error: &anyhow::Error,
     timeout: Duration,
@@ -2306,6 +2574,9 @@ async fn execute_browser_script(
         return execute_browser_script_via_host(run, &local, &endpoint, script, options).await;
     }
     if let Some(label @ ("local" | "playwright")) = backend.as_deref() {
+        if options.site_pack.is_some() {
+            return Ok(site_pack_unenforced_execution(label));
+        }
         if !local.site_policy.is_unrestricted() {
             return Ok(site_modes_unenforced_execution(label, &local.profile.name));
         }
@@ -2451,7 +2722,7 @@ async fn execute_browser_script_via_host(
     // This process answers the script's `ah.requestHumanAttention`, as in a
     // per-command run; the host only forwards (`browser_host`, "Handoffs
     // through the host").
-    let handoffs = handoff_broker_for(local);
+    let handoffs = handoff_broker_for(local, false, None);
     let body =
         crate::browser_host::HostRequestBody::Eval(Box::new(crate::browser_host::EvalRequest {
             script: script.to_string(),
@@ -2526,16 +2797,31 @@ fn execution_from_session_eval_value(value: Value) -> Result<BrowserScriptExecut
 /// The broker that answers a run's `ah.requestHumanAttention` calls, or
 /// `None` when handoffs cannot be raised (the script's call then fails at
 /// once with `HANDOFF_UNAVAILABLE`).
+///
+/// `announce` prints each raised request to stderr
+/// (`HandoffContext::announce_to_terminal`), and `terminal_host` attests
+/// them for the daemon (`HandoffContext::terminal_host`): a sign-in run's
+/// only.
 fn handoff_broker_for(
     local: &LocalTarget,
+    announce: bool,
+    terminal_host: Option<std::sync::Arc<crate::browser_handoff::TerminalViewHost>>,
 ) -> Option<std::sync::Arc<crate::browser_handoff::HandoffBroker>> {
     match crate::browser_handoff::HandoffContext::from_env(&local.instance.id, &local.profile.name)
     {
-        Ok(context) => Some(std::sync::Arc::new(
-            crate::browser_handoff::HandoffBroker::new(
-                context.with_site_policy(local.site_policy.clone()),
-            ),
-        )),
+        Ok(context) => {
+            let context = context
+                .with_site_policy(local.site_policy.clone())
+                .with_terminal_host(terminal_host);
+            let context = if announce {
+                context.announcing_to_the_terminal()
+            } else {
+                context
+            };
+            Some(std::sync::Arc::new(
+                crate::browser_handoff::HandoffBroker::new(context),
+            ))
+        }
         Err(error) => {
             tracing::warn!(%error, "browser handoffs are unavailable for this run");
             None
@@ -2572,7 +2858,11 @@ async fn execute_browser_script_electron(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
-    let handoffs = handoff_broker_for(local);
+    let handoffs = handoff_broker_for(
+        local,
+        options.person_sign_in_site.is_some(),
+        options.terminal_view_host.clone(),
+    );
     let request = ElectronBrowserScriptRequest {
         profile_name: local.profile.name.clone(),
         profile_path: local.profile.path.clone(),
@@ -2678,14 +2968,18 @@ fn execute_browser_script_electron_blocking(
         }
         return Err(err);
     }
+    let mut open_options = electron_browser_session_options(
+        request.timeout,
+        request.viewport,
+        request.headed,
+        request.site_modes.as_ref(),
+    );
+    if request.options.person_sign_in_site.is_some() {
+        person_sign_in_session_options(&mut open_options);
+    }
     let result = client.call_session_eval_script(
         &request.profile_path,
-        electron_browser_session_options(
-            request.timeout,
-            request.viewport,
-            request.headed,
-            request.site_modes.as_ref(),
-        ),
+        open_options,
         json!({
             "script": request.script,
             "profile": {
@@ -2708,6 +3002,24 @@ fn execute_browser_script_electron_blocking(
         tracing::debug!(error = %err, "Electron shutdown after browser script failed");
     }
     execution_from_session_eval_value(result?)
+}
+
+/// The Electron host's limit on a `sessionOpen` timeout
+/// (`MAX_AUTOMATION_SESSION_TIMEOUT_MS` in `electron-app/src/main/automation-rpc.ts`).
+const MAX_SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The `sessionOpen` options of a sign-in run ([`run_person_sign_in`]),
+/// whose script may outlast the host's session limit
+/// (`MAX_PERSON_SIGN_IN_TIMEOUT_MS` in `site-modes.ts`): the session's own
+/// timeout is held to the host's limit (it is also its default operation
+/// timeout), and `keepOpen` keeps the page open past it. The page still goes
+/// with the run: the script's limit ends it, and the per-command host,
+/// started for this run alone, shuts down after it.
+fn person_sign_in_session_options(options: &mut Value) {
+    let limit = MAX_SESSION_OPEN_TIMEOUT.as_millis() as u64;
+    let timeout = options["timeout"].as_u64().unwrap_or(limit).min(limit);
+    options["timeout"] = json!(timeout);
+    options["keepOpen"] = json!(true);
 }
 
 fn electron_browser_session_options(
@@ -3556,6 +3868,12 @@ fn validate_profile(
     expected_name: &str,
     profile_dir: &Path,
 ) -> Result<agent_browser_profiles::DiscoveredProfile> {
+    // Fail closed: a real-site sign-in that died while its site was widened
+    // to `agent` has its configured mode put back before anything drives
+    // the profile (Browser-Command.md § The real-site suite, Consoles).
+    crate::browser_real_sites::restore_interrupted_sign_in(profile_dir).with_context(|| {
+        format!("restoring the site modes of browser profile '{expected_name}'")
+    })?;
     let profile = agent_browser_profiles::load_profile(profile_dir)
         .with_context(|| format!("loading browser profile '{expected_name}'"))?;
     if profile.name != expected_name {
@@ -4750,6 +5068,35 @@ mod tests {
             assert!(
                 error.contains("--viewport-size"),
                 "unexpected error for {raw}: {error}; {}",
+                log.failure_context()
+            );
+        }
+    }
+
+    /// A sign-in run's session stays within the host's session limit and
+    /// keeps its page open past it; nothing else changes.
+    #[test]
+    fn a_sign_in_session_keeps_its_page_open_within_the_host_limit() {
+        let mut log = TestLog::new("a_sign_in_session_keeps_its_page_open_within_the_host_limit");
+        let viewport = BrowserViewport::default();
+        for (secs, expected) in [(1800, 300_000), (300, 300_000), (60, 60_000)] {
+            let mut options =
+                electron_browser_session_options(Duration::from_secs(secs), viewport, false, None);
+            let before = options.clone();
+            person_sign_in_session_options(&mut options);
+            log.record(format!("{secs}s: {options}"));
+            assert_eq!(options["timeout"], expected, "{}", log.failure_context());
+            assert_eq!(options["keepOpen"], true, "{}", log.failure_context());
+            assert_eq!(
+                options["headless"],
+                before["headless"],
+                "{}",
+                log.failure_context()
+            );
+            assert_eq!(
+                options["startUrl"],
+                before["startUrl"],
+                "{}",
                 log.failure_context()
             );
         }

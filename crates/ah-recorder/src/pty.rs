@@ -39,6 +39,37 @@ impl ChildKiller for PtyProcessGroupKiller {
     }
 }
 
+/// Wakes the capture thread's event wait once the wrapped killer returns, so a
+/// shutdown never depends on the thread noticing by itself (PTYE-AREQ1).
+#[cfg(unix)]
+struct WakingKiller {
+    inner: Box<dyn ChildKiller + Send + Sync>,
+    waker: crate::pty_wait::PtyWaker,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for WakingKiller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakingKiller").finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+impl ChildKiller for WakingKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        let result = self.inner.kill();
+        self.waker.wake();
+        result
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(Self {
+            inner: self.inner.clone_killer(),
+            waker: self.waker.clone(),
+        })
+    }
+}
+
 /// Configuration for PTY session recording
 #[derive(Debug, Clone)]
 pub struct PtyRecorderConfig {
@@ -244,16 +275,14 @@ pub fn exit_was_signal(status: &portable_pty::ExitStatus) -> bool {
 /// a descendant inherited the slave descriptor and keeps it open.
 const PTY_EXIT_DRAIN_QUIET_PERIOD: Duration = Duration::from_millis(100);
 const PTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
-/// How long the reader waits for output before it checks whether the child
-/// exited (the PTY need not report EOF while a descendant holds the slave).
+/// The timed path only (targets without a kernel child-exit notification, or
+/// when registering one failed): how long the reader waits for output before
+/// it checks whether the child exited. The event-driven path
+/// ([`crate::pty_wait`]) has no such timer (PTYE-AREQ1).
 const PTY_READ_WAIT: Duration = Duration::from_millis(10);
-/// How often the top of the capture loop refreshes the residual process group
-/// while the child runs. Members only matter once the child exits, and the exit
-/// path refreshes before the leader is reaped, so this only bounds how stale the
-/// set is meanwhile. (Off Linux, `try_wait_after_process_refresh` still
-/// refreshes before each wait check, since it cannot observe an exit without
-/// reaping; there the refresh lists the session's own process group, which is
-/// cheap.)
+/// The timed path only: how often the top of the capture loop refreshes the
+/// residual process group while the child runs. The event-driven path refreshes
+/// once, when the child's exit is reported and before the leader is reaped.
 #[cfg(unix)]
 const RESIDUAL_GROUP_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -501,6 +530,14 @@ pub struct PtyRecorder {
     /// Members captured while the original PTY leader proves group continuity.
     #[cfg(unix)]
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
+    /// Event-driven wait for the capture thread, registered right after spawn;
+    /// `None` where unsupported, which keeps the timed path.
+    #[cfg(unix)]
+    waiter: Option<crate::pty_wait::PtyWaiter>,
+    /// How many times the capture thread's loop turned; tests bound how often
+    /// an idle recorder wakes (PTYE-AREQ1).
+    #[cfg(test)]
+    capture_turns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Handle that allows the caller to resize the PTY while capture is in
@@ -667,6 +704,29 @@ impl PtyRecorder {
         self.child.try_wait()
     }
 
+    /// Block until the child can be reaped. With a registered exit
+    /// notification the thread sleeps until the kernel reports the exit; without
+    /// one (or after it was consumed, when the status is a moment from being
+    /// reapable) it re-checks every [`PTY_EXIT_DRAIN_POLL_INTERVAL`].
+    #[cfg(unix)]
+    fn wait_after_process_refresh(
+        &mut self,
+        waiter: &mut Option<crate::pty_wait::PtyWaiter>,
+    ) -> std::io::Result<portable_pty::ExitStatus> {
+        loop {
+            if let Some(status) = self.try_wait_after_process_refresh()? {
+                return Ok(status);
+            }
+            match waiter {
+                Some(waiter) if waiter.watching_child() => {
+                    waiter.wait(None);
+                }
+                _ => thread::sleep(PTY_EXIT_DRAIN_POLL_INTERVAL),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
     fn wait_after_process_refresh(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
         loop {
             if let Some(status) = self.try_wait_after_process_refresh()? {
@@ -853,6 +913,22 @@ impl PtyRecorder {
         let input_status = writer.as_ref().map(QueuedWriter::status);
         let writer = writer.map(|writer| Box::new(writer) as Box<dyn std::io::Write + Send>);
 
+        // Register for the child's exit now, as early as possible: an exit
+        // before the capture thread starts is then still reported. A child that
+        // is already gone is reported as exited by the first wait.
+        #[cfg(unix)]
+        let waiter = pair.master.as_raw_fd().and_then(|fd| {
+            match crate::pty_wait::PtyWaiter::new(fd, child.process_id()) {
+                Ok(waiter) => Some(waiter),
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::Unsupported {
+                        warn!(%error, "Event-driven PTY wait unavailable; polling instead");
+                    }
+                    None
+                }
+            }
+        });
+
         let master = std::sync::Arc::new(std::sync::Mutex::new(pair.master));
 
         #[cfg(unix)]
@@ -876,6 +952,10 @@ impl PtyRecorder {
             input_status,
             #[cfg(unix)]
             residual_process_group,
+            #[cfg(unix)]
+            waiter,
+            #[cfg(test)]
+            capture_turns: Arc::default(),
         };
 
         Ok((recorder, rx))
@@ -948,6 +1028,17 @@ impl PtyRecorder {
                 debug!("PTY recorder thread started, entering main loop");
                 #[cfg(unix)]
                 let mut last_group_refresh = Instant::now();
+                // The event-driven wait, when it could be registered. It is the
+                // only thing that blocks while the child runs and is silent.
+                #[cfg(unix)]
+                let mut waiter = self.waiter.take();
+                // The last wait reported a hang-up: a read that still finds
+                // nothing must not turn into a spin.
+                #[cfg(unix)]
+                let mut hangup_seen = false;
+                // The kernel reported the exit but reading the status failed.
+                #[cfg(unix)]
+                let mut exit_unreaped = false;
 
                 // Check initial child status
                 match self.try_wait_after_process_refresh() {
@@ -955,6 +1046,10 @@ impl PtyRecorder {
                         observed_exit_code = Some(status.exit_code());
                         observed_signal = exit_was_signal(&status);
                         exit_drain_deadline = Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
+                        #[cfg(unix)]
+                        if let Some(waiter) = waiter.as_mut() {
+                            waiter.stop_watching_child();
+                        }
                         debug!(
                             "Child already exited at thread start with status: {:?}",
                             status
@@ -969,8 +1064,12 @@ impl PtyRecorder {
                 }
 
                 loop {
+                    #[cfg(test)]
+                    self.capture_turns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(unix)]
-                    if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                    if waiter.is_none()
+                        && last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL
+                    {
                         if let Some(process_group) = &self.residual_process_group {
                             process_group.refresh();
                         }
@@ -1002,6 +1101,10 @@ impl PtyRecorder {
                             let data = buf[..n].to_vec();
                             trace!(bytes = n, "Read PTY output");
 
+                            #[cfg(unix)]
+                            {
+                                hangup_seen = false;
+                            }
                             if exit_drain_deadline.is_some() {
                                 exit_drain_deadline =
                                     Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
@@ -1045,7 +1148,80 @@ impl PtyRecorder {
                                     break;
                                 }
 
+                                // Wait for the final bytes, or for the deadline.
+                                #[cfg(unix)]
+                                if let Some(waiter) = waiter.as_mut() {
+                                    waiter.wait(Some(deadline - now));
+                                    continue;
+                                }
                                 thread::sleep(PTY_EXIT_DRAIN_POLL_INTERVAL.min(deadline - now));
+                                continue;
+                            }
+
+                            // Event-driven idle wait: block until the PTY has
+                            // output, the child exits or a shutdown wakes us.
+                            // Nothing here runs on a timer (PTYE-AREQ1).
+                            #[cfg(unix)]
+                            if let Some(waiter) = waiter.as_mut() {
+                                if hangup_seen {
+                                    // A hang-up that reads cannot see: wait out
+                                    // the period instead of spinning.
+                                    thread::sleep(PTY_READ_WAIT);
+                                }
+                                let wakeup = if exit_unreaped {
+                                    // The exit was reported but the status could
+                                    // not be read: retry, not wait for an event
+                                    // that was already consumed.
+                                    thread::sleep(PTY_READ_WAIT);
+                                    crate::pty_wait::Wakeup {
+                                        child_exited: true,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    waiter.wait(None)
+                                };
+                                hangup_seen = wakeup.hangup && !wakeup.child_exited;
+                                let exit = if wakeup.child_exited {
+                                    // The kernel reported the exit: scan the
+                                    // group while the zombie leader still pins
+                                    // it, then reap.
+                                    waiter.stop_watching_child();
+                                    if let Some(process_group) = &self.residual_process_group {
+                                        process_group.refresh();
+                                    }
+                                    match self.child.try_wait() {
+                                        // The status is a moment from being
+                                        // reapable: re-check briefly.
+                                        Ok(None) => {
+                                            Some(self.wait_after_process_refresh(&mut None))
+                                        }
+                                        other => other.transpose(),
+                                    }
+                                } else if wakeup.woken {
+                                    self.try_wait_after_process_refresh().transpose()
+                                } else {
+                                    None
+                                };
+                                match exit {
+                                    Some(Ok(status)) => {
+                                        exit_unreaped = false;
+                                        observed_exit_code = Some(status.exit_code());
+                                        observed_signal = exit_was_signal(&status);
+                                        exit_drain_deadline =
+                                            Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
+                                        waiter.stop_watching_child();
+                                        debug!(
+                                            exit_code = ?status.exit_code(),
+                                            "Child exited (reported by the kernel)"
+                                        );
+                                    }
+                                    Some(Err(e)) => {
+                                        debug!("Failed to check child status: {}", e);
+                                        exit_unreaped = wakeup.child_exited || exit_unreaped;
+                                        thread::sleep(PTY_READ_WAIT);
+                                    }
+                                    None => {}
+                                }
                                 continue;
                             }
 
@@ -1104,9 +1280,19 @@ impl PtyRecorder {
                 // `try_wait()` may consume the status on some portable-pty
                 // backends. Preserve the first observed status instead of
                 // waiting a second time and losing the real exit code.
+                //
+                // Output is no longer watched (the master reports a hang-up
+                // for good once the slave closed); only the child is.
+                #[cfg(unix)]
+                if let Some(waiter) = waiter.as_mut() {
+                    waiter.stop_watching_output();
+                }
                 let (exit_code, signaled) = match observed_exit_code {
                     Some(code) => (code, observed_signal),
                     None => {
+                        #[cfg(unix)]
+                        let status = self.wait_after_process_refresh(&mut waiter)?;
+                        #[cfg(not(unix))]
                         let status = self.wait_after_process_refresh()?;
                         (status.exit_code(), exit_was_signal(&status))
                     }
@@ -1210,11 +1396,20 @@ impl PtyRecorder {
         // cannot survive recorder shutdown. Other platforms retain
         // portable-pty's native child killer.
         #[cfg(unix)]
-        let child_killer: Box<dyn ChildKiller + Send + Sync> = match &self.residual_process_group {
-            Some(process_group) => Box::new(PtyProcessGroupKiller {
-                process_group: process_group.clone(),
-            }),
-            None => self.child.clone_killer(),
+        let child_killer: Box<dyn ChildKiller + Send + Sync> = {
+            let killer: Box<dyn ChildKiller + Send + Sync> = match &self.residual_process_group {
+                Some(process_group) => Box::new(PtyProcessGroupKiller {
+                    process_group: process_group.clone(),
+                }),
+                None => self.child.clone_killer(),
+            };
+            match &self.waiter {
+                Some(waiter) => Box::new(WakingKiller {
+                    inner: killer,
+                    waker: waiter.waker(),
+                }),
+                None => killer,
+            }
         };
         #[cfg(not(unix))]
         let child_killer = self.child.clone_killer();
@@ -2551,41 +2746,240 @@ mod tests {
     #[cfg(unix)]
     const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
 
-    /// A quiet child costs the capture loop a few group refreshes a second,
-    /// not one per turn of the loop: refreshing on every 10 ms wait held
-    /// recorders at one to two cores. Linux only, where the exit path
-    /// refreshes only once the child has exited, so the count is the loop's
-    /// alone; on macOS the CPU-budget integration test
-    /// (`crates/ah-cli/tests/quiet_session_cpu_budget.rs`) covers it.
-    #[cfg(target_os = "linux")]
+    /// An idle recorder wakes only when something happens (PTYE-AREQ1): while
+    /// the child runs and is silent the capture thread neither turns its loop
+    /// nor scans the process group on a timer. The polling loop turned 100
+    /// times a second here and scanned the group at every turn on macOS.
+    #[cfg(unix)]
     #[test]
-    fn a_quiet_childs_process_group_is_refreshed_a_few_times_a_second() {
+    fn an_idle_recorder_does_essentially_no_work() {
         let (recorder, _events) = PtyRecorder::spawn(
             "sh",
-            &["-c".to_string(), "sleep 5".to_string()],
+            &["-c".to_string(), "exec sleep 30".to_string()],
             PtyRecorderConfig::default(),
         )
         .expect("spawn a quiet PTY child");
         let group = recorder.residual_process_group().expect("the child leads its process group");
+        let turns = Arc::clone(&recorder.capture_turns);
         let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
-        let quiet = Duration::from_millis(1500);
-        let before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        // Let the thread start and settle, then watch a quiet window.
+        thread::sleep(Duration::from_millis(500));
+        let turns_before = turns.load(std::sync::atomic::Ordering::Relaxed);
+        let refreshes_before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        let quiet = Duration::from_secs(3);
         thread::sleep(quiet);
-        let refreshes = group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let turned = turns.load(std::sync::atomic::Ordering::Relaxed) - turns_before;
+        let refreshed =
+            group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - refreshes_before;
         killer.kill().expect("terminate the quiet child");
         capture
             .join()
             .expect("PTY capture thread must not panic")
             .expect("PTY capture must finish after the child is killed");
-        // 1.5 s at one refresh per 250 ms is 6; the slack absorbs a loaded host.
         assert!(
-            refreshes <= 10,
-            "the capture loop refreshed the process group {refreshes} times in {quiet:?}"
+            turned <= 2,
+            "the capture loop turned {turned} times in a quiet {quiet:?} (polling does ~300)"
+        );
+        assert_eq!(
+            refreshed, 0,
+            "the capture loop scanned the process group {refreshed} times in a quiet {quiet:?}"
+        );
+    }
+
+    /// Collect events until `Exit` (inclusive) or `timeout`; returns what was
+    /// seen and whether `Exit` arrived. Polls the channel only in the test.
+    #[cfg(unix)]
+    fn collect_until_exit(
+        events: &mut mpsc::UnboundedReceiver<PtyEvent>,
+        timeout: Duration,
+    ) -> (Vec<PtyEvent>, bool) {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(event) => {
+                    let exited = matches!(event, PtyEvent::Exit { .. });
+                    seen.push(event);
+                    if exited {
+                        return (seen, true);
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        (seen, false)
+    }
+
+    #[cfg(unix)]
+    fn data_of(events: &[PtyEvent]) -> String {
+        let bytes: Vec<u8> = events
+            .iter()
+            .filter_map(|event| match event {
+                PtyEvent::Data(data) => Some(data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Output written after an idle stretch is delivered, all of it before
+    /// `Exit`, and nothing follows `Exit`.
+    #[cfg(unix)]
+    #[test]
+    fn output_after_a_quiet_stretch_precedes_exit() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf one; sleep 0.4; printf two; sleep 0.4; printf three; exit 5".to_string(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert_eq!(data_of(&seen), "onetwothree");
+        assert!(
+            matches!(seen.last(), Some(PtyEvent::Exit { code: Some(5), .. })),
+            "{seen:?}"
+        );
+        assert!(events.try_recv().is_err(), "an event followed Exit");
+    }
+
+    /// A child that exits while a descendant still holds the slave open gives
+    /// no EOF: the exit is reported from the kernel's exit notification, after
+    /// the bounded quiet period, and the descendant's group is still reachable.
+    #[cfg(unix)]
+    #[test]
+    fn exit_is_reported_while_a_descendant_holds_the_slave() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "sleep 60 & echo started; exit 7".to_string(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        let started = Instant::now();
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert!(data_of(&seen).contains("started"), "{seen:?}");
+        assert!(
+            matches!(seen.last(), Some(PtyEvent::Exit { code: Some(7), .. })),
+            "{seen:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "Exit took {elapsed:?}");
+        capture.join().expect("no panic").expect("capture succeeds");
+        killer.kill().expect("terminate the descendant");
+    }
+
+    /// A child that exits before the capture thread starts (so before its
+    /// first wait) still yields its output and exit status.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_exited_before_capture_started_is_reported() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "printf early; exit 3".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        thread::sleep(Duration::from_millis(500));
+        let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert_eq!(data_of(&seen), "early");
+        assert!(
+            matches!(seen.last(), Some(PtyEvent::Exit { code: Some(3), .. })),
+            "{seen:?}"
+        );
+    }
+
+    /// Killing an idle recorded child ends the capture promptly with `Exit`.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_while_idle_ends_the_capture_promptly() {
+        let (recorder, mut events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "exec sleep 60".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn the child");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        thread::sleep(Duration::from_millis(400));
+        let started = Instant::now();
+        killer.kill().expect("terminate the child");
+        let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited, "no Exit event; saw {seen:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// While the child is idle, a resize reaches the event stream and the
+    /// PTY, and injected input reaches the child (and its echo the stream),
+    /// without waiting for any timer.
+    #[cfg(unix)]
+    #[test]
+    fn resize_and_input_work_while_the_recorder_is_idle() {
+        let (mut recorder, mut events) =
+            PtyRecorder::spawn("cat", &[], PtyRecorderConfig::default()).expect("spawn cat");
+        let mut writer = recorder.take_writer().expect("a PTY writer");
+        let (capture, mut killer, controller) = recorder.start_capture_and_get_killer();
+        thread::sleep(Duration::from_millis(400));
+
+        controller.resize(100, 30).expect("resize while idle");
+        let started = Instant::now();
+        writer.write_all(b"ping\n").expect("queue input");
+        writer.flush().expect("flush input");
+        let mut seen = Vec::new();
+        while Instant::now() - started < Duration::from_secs(5) {
+            match events.try_recv() {
+                Ok(event) => seen.push(event),
+                Err(_) => thread::sleep(Duration::from_millis(2)),
+            }
+            if seen.iter().any(|e| {
+                matches!(
+                    e,
+                    PtyEvent::Resize {
+                        cols: 100,
+                        rows: 30
+                    }
+                )
+            }) && data_of(&seen).contains("ping")
+            {
+                break;
+            }
+        }
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                PtyEvent::Resize {
+                    cols: 100,
+                    rows: 30
+                }
+            )),
+            "no Resize event; saw {seen:?}"
         );
         assert!(
-            refreshes >= 1,
-            "the capture loop still refreshes the process group"
+            data_of(&seen).contains("ping"),
+            "input was not echoed; saw {seen:?}"
         );
+        killer.kill().expect("terminate cat");
+        let (_, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+        capture.join().expect("no panic").expect("capture succeeds");
+        assert!(exited);
     }
 
     #[cfg(unix)]

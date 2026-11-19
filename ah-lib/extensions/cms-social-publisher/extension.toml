@@ -24,9 +24,9 @@
 # LinkedIn `w_organization_social`; WordPress.com `posts` covers both).
 #
 # Each provider has its own credential; a launch needs all four today (an
-# open item of M4 and M5). Not declared yet: `broker_only` (decision G), the
-# post-publish engagement poll (decision N), a `service` key on
-# [[credentials]] (decision H).
+# open item of M4 and M5). Not declared yet: the post-publish engagement poll
+# (decision N). There is no
+# `broker_only` field: every connector credential is brokered (decision G).
 name = "cms-social-publisher"
 version = "1.0.0"
 title = "CMS & Social Publishing Connector"
@@ -45,24 +45,28 @@ args = ["cms-social", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "wordpress-com-oauth"
+service = "wordpress-com"
 kind = "oauth_subscription"
 scopes = ["posts"]
 inject_as = { env = "WORDPRESS_COM_ACCESS_TOKEN" }
 
 [[credentials]]
 name = "webflow-site-token"
+service = "webflow"
 kind = "bearer_token"
 scopes = ["cms:read"]
 inject_as = { env = "WEBFLOW_API_TOKEN" }
 
 [[credentials]]
 name = "x-oauth"
+service = "x"
 kind = "oauth_subscription"
 scopes = ["tweet.read", "users.read"]
 inject_as = { env = "X_ACCESS_TOKEN" }
 
 [[credentials]]
 name = "linkedin-oauth"
+service = "linkedin"
 kind = "oauth_subscription"
 scopes = ["r_organization_social"]
 inject_as = { env = "LINKEDIN_ACCESS_TOKEN" }

@@ -79,11 +79,11 @@ impl Drop for TestLog {
 const HEIGHT: u16 = 12;
 const MIB: u64 = 1024 * 1024;
 
-const HALTS: &str = "\u{26E8} 3 halts prevented";
-const HALTS_COMPACT: &str = "\u{26E8} 3";
-const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
-const CHANGES_COMPACT: &str = "\u{25F3} 5 \u{00B7} 412 MB";
-const CHANGES_NO_DISK: &str = "\u{25F3} 5";
+const HALTS: &str = "3 halts prevented";
+const HALTS_COMPACT: &str = "3 halts";
+const CHANGES: &str = "5 changes recorded \u{00B7} 412 MB";
+const CHANGES_COMPACT: &str = "5 changes \u{00B7} 412 MB";
+const CHANGES_NO_DISK: &str = "5 changes";
 const CONTEXT: &str = "30% ctx";
 /// The cost of the fixture's one request (60,000 uncached input tokens of
 /// Claude Sonnet 4.5 at its $3 per million, LRC-AREQ2), and its spending
@@ -285,10 +285,11 @@ fn sep(a: &str, b: &str) -> String {
     format!("{a} \u{2022} {b}")
 }
 
-/// `left` followed by the cost and the spending rate (§ Layout: `{changes}
-/// {cost} {cost-rate}`).
+/// The cost, the spending rate and `N% ctx` followed by `left` (§ Layout:
+/// `{cost} {cost-rate} {context} {halts} {changes}`, the WebUI instructions
+/// card's order).
 fn with_cost(left: &str) -> String {
-    sep(&sep(left, COST), RATE)
+    sep(&sep(&sep(COST, RATE), CONTEXT), left)
 }
 
 /// The agents of the matrix and their gutters (§ Gutters).
@@ -298,8 +299,8 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 // The native live recorder at 80, 120 and 202 columns
 // ---------------------------------------------------------------------------
 
-/// The native live recorder's row, `{inbox} {halts} {changes} {cost}
-/// {cost-rate} {spacer} {context} {leader}`, for Claude Code (gutter 2) and
+/// The native live recorder's row, `{inbox} {cost} {cost-rate} {context}
+/// {halts} {changes} {spacer} {leader}`, for Claude Code (gutter 2) and
 /// Codex (gutter 1), with snapshots on and off, at 80, 120 and 202 columns:
 /// exact rows.
 ///
@@ -307,14 +308,14 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 /// Codex, so 120 and 202 show it whole; 80 shortens the caption (step 1) and,
 /// that not being enough, takes the halts and changes' compact forms (step 3),
 /// keeping the cost and the rate. Without snapshots there is no changes
-/// segment (SVSB-AREQ1): the full row needs 81 columns for Claude Code, whose
-/// caption shortens at 80, and 79 for Codex. No row has a scroll position
+/// segment (SVSB-AREQ1): the full row needs 80 columns for Claude Code and 78
+/// for Codex, so 80 shows it whole. No row has a scroll position
 /// (SVSB-AREQ2) or a switch affordance (SVSB-AREQ4).
 #[test]
 fn native_live_row_at_80_120_and_202_columns() {
     let mut log = TestLog::new("native_live_row_at_80_120_and_202_columns");
-    let full_right = format!("{CONTEXT}  {CAPTION}");
-    let short_right = format!("{CONTEXT}  {CAPTION_SHORT}");
+    let full_right = CAPTION.to_string();
+    let short_right = CAPTION_SHORT.to_string();
     for (agent, inset) in AGENTS {
         for snapshots in [FsSnapshotMode::Enabled, FsSnapshotMode::Disabled] {
             let on = snapshots == FsSnapshotMode::Enabled;
@@ -331,9 +332,6 @@ fn native_live_row_at_80_120_and_202_columns() {
                     ),
                     (true, _) => {
                         expected_row(width, inset, &with_cost(&sep(HALTS, CHANGES)), &full_right)
-                    }
-                    (false, 80) if inset == 2 => {
-                        expected_row(width, inset, &with_cost(HALTS), &short_right)
                     }
                     (false, _) => expected_row(width, inset, &with_cost(HALTS), &full_right),
                 };
@@ -352,11 +350,7 @@ fn native_live_row_at_80_120_and_202_columns() {
                     assert!(!row.contains(gone), "`{gone}` in {row:?}");
                 }
                 // ... and the changes segment follows the snapshot mode.
-                assert_eq!(
-                    row.contains("changes recorded") || row.contains('\u{25F3}'),
-                    on,
-                    "{snapshots:?}: {row:?}"
-                );
+                assert_eq!(row.contains(" changes"), on, "{snapshots:?}: {row:?}");
             }
         }
     }
@@ -377,10 +371,7 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
         let first = cells.iter().position(|c| *c != ' ').expect("a drawn row");
         let last = cells.iter().rposition(|c| *c != ' ').expect("a drawn row");
         assert_eq!(first, inset, "{agent:?}: the first glyph's column: {row:?}");
-        assert_eq!(
-            cells[first], '\u{26E8}',
-            "{agent:?}: the row starts with the halts"
-        );
+        assert_eq!(cells[first], '$', "{agent:?}: the row starts with the cost");
         assert_eq!(
             last,
             202 - 1 - inset,
@@ -400,57 +391,68 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
 #[test]
 fn native_live_row_narrows_in_the_specified_order() {
     let mut log = TestLog::new("native_live_row_narrows_in_the_specified_order");
-    let row_of = |left: String, right: &str| words(&format!("{left} {CONTEXT} {right}"));
+    let row_of = |left: String, right: &str| words(&format!("{left} {right}"));
     let with_snapshots: Vec<(u16, u16, String)> = vec![
-        (113, 202, row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION)),
+        (110, 202, row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION)),
         (
-            102,
-            112,
+            99,
+            109,
             row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION_SHORT),
         ),
         (
-            69,
-            101,
+            80,
+            98,
             row_of(
                 with_cost(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
                 CAPTION_SHORT,
             ),
         ),
         (
-            60,
-            68,
+            71,
+            79,
             row_of(
                 with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
                 CAPTION_SHORT,
             ),
         ),
         (
-            48,
             59,
+            70,
             row_of(with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)), CAPTION_KEY),
         ),
         // 7. The spending rate.
         (
-            38,
-            47,
-            row_of(sep(&sep(HALTS_COMPACT, CHANGES_NO_DISK), COST), CAPTION_KEY),
+            49,
+            58,
+            row_of(
+                sep(&sep(&sep(COST, CONTEXT), HALTS_COMPACT), CHANGES_NO_DISK),
+                CAPTION_KEY,
+            ),
         ),
         // 10. The changes, then the halts.
-        (32, 37, row_of(sep(HALTS_COMPACT, COST), CAPTION_KEY)),
-        (26, 31, row_of(COST.to_string(), CAPTION_KEY)),
+        (
+            37,
+            48,
+            row_of(sep(&sep(COST, CONTEXT), HALTS_COMPACT), CAPTION_KEY),
+        ),
+        (27, 36, row_of(sep(COST, CONTEXT), CAPTION_KEY)),
         // 11. The cost; 12. `N% ctx`.
-        (19, 25, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
+        (19, 26, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
         (10, 18, CAPTION_KEY.to_string()),
         (1, 9, String::new()),
     ];
     let without_snapshots: Vec<(u16, u16, String)> = vec![
-        (81, 202, row_of(with_cost(HALTS), CAPTION)),
-        (70, 80, row_of(with_cost(HALTS), CAPTION_SHORT)),
-        (54, 69, row_of(with_cost(HALTS_COMPACT), CAPTION_SHORT)),
-        (42, 53, row_of(with_cost(HALTS_COMPACT), CAPTION_KEY)),
-        (32, 41, row_of(sep(HALTS_COMPACT, COST), CAPTION_KEY)),
-        (26, 31, row_of(COST.to_string(), CAPTION_KEY)),
-        (19, 25, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
+        (80, 202, row_of(with_cost(HALTS), CAPTION)),
+        (69, 79, row_of(with_cost(HALTS), CAPTION_SHORT)),
+        (59, 68, row_of(with_cost(HALTS_COMPACT), CAPTION_SHORT)),
+        (47, 58, row_of(with_cost(HALTS_COMPACT), CAPTION_KEY)),
+        (
+            37,
+            46,
+            row_of(sep(&sep(COST, CONTEXT), HALTS_COMPACT), CAPTION_KEY),
+        ),
+        (27, 36, row_of(sep(COST, CONTEXT), CAPTION_KEY)),
+        (19, 26, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
         (10, 18, CAPTION_KEY.to_string()),
         (1, 9, String::new()),
     ];
@@ -467,9 +469,9 @@ fn native_live_row_narrows_in_the_specified_order() {
                 // The gutters hold at every width: two blank columns after
                 // the last glyph and, when the left group is shown, before
                 // its first.
-                if expected.starts_with('\u{26E8}') || expected.starts_with('$') {
+                if expected.starts_with(|c: char| c == '$' || c.is_ascii_digit()) {
                     assert!(
-                        row.starts_with("  \u{26E8}") || row.starts_with("  $"),
+                        row.starts_with("  ") && !row[2..].starts_with(' '),
                         "{snapshots:?}, {width}: the left gutter is two columns: {row:?}"
                     );
                 }
@@ -508,7 +510,7 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
                     width,
                     inset,
                     &with_cost(&sep(HALTS, CHANGES)),
-                    &format!("{CONTEXT}  F4 Switch to AH TUI")
+                    "F4 Switch to AH TUI"
                 ),
                 "{agent:?}, {width} columns"
             );
@@ -519,12 +521,7 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
         log.line(format!("{agent:?} 80, no snapshots: {row:?}"));
         assert_eq!(
             row,
-            expected_row(
-                80,
-                inset,
-                &with_cost(HALTS),
-                &format!("{CONTEXT}  F4 Switch to AH TUI")
-            ),
+            expected_row(80, inset, &with_cost(HALTS), "F4 Switch to AH TUI"),
             "{agent:?}, without snapshots"
         );
     }
@@ -550,7 +547,7 @@ fn activity_view_row_keeps_the_switch_affordance_and_the_default_gutter() {
             120,
             1,
             &with_cost(&sep(HALTS, CHANGES)),
-            &format!("{CONTEXT}  F4 Switch to Claude TUI")
+            "F4 Switch to Claude TUI"
         )
     );
 }

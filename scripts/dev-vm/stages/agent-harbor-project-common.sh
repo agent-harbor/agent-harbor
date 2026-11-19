@@ -876,7 +876,9 @@ else
   unset AH_DEVSHELL_SKIP_WORKSPACE_SETUP
 fi
 export IN_NIX_SHELL="${IN_NIX_SHELL:-cached-ah-agent-devshell}"
-export AH_DEV_MODE="${AH_DEV_MODE:-1}"
+# No AH_DEV_MODE: like the dev shell it mirrors, this wrapper runs agents, which
+# must reach the production snapshots daemon; tests select the test daemon
+# through their own entry points (nix/devshell.nix).
 
 exec "$@"
 EOF

@@ -358,12 +358,15 @@ impl MockServerDependencies {
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),
+            person_credentials: Default::default(),
+            approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
@@ -1837,6 +1840,8 @@ impl AcpBridgeSessionStore {
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             protocol_version: 1,
+            // The mock ACP bridge admits no session obligation.
+            supervision: None,
         };
 
         self.inner.bridge.spawn_agent(config).await?;
@@ -1859,27 +1864,21 @@ impl ah_local_db::session_git_state::Store for AcpBridgeSessionStore {
     }
 }
 
-#[async_trait]
-impl SessionStore for AcpBridgeSessionStore {
-    async fn publish_recorder_terminal_status(
-        &self,
-        id: &str,
-        status: ah_rest_api_contract::SessionStatus,
-    ) -> anyhow::Result<()> {
-        self.inner.store.publish_recorder_terminal_status(id, status).await
-    }
-
-    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
-        self.create_session_for_team(request, None).await
-    }
-
-    async fn create_session_for_team(
+impl AcpBridgeSessionStore {
+    /// Create sessions in the underlying store — bound to `task_id` from
+    /// their first durable row when given
+    /// ([`SessionStore::create_task_sessions`]) — and spawn their ACP agents.
+    async fn create_and_spawn(
         &self,
         request: &CreateTaskRequest,
         team: Option<&ah_local_db::TeamId>,
+        task_id: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
         // Create sessions in the underlying store
-        let session_ids = self.inner.store.create_session_for_team(request, team).await?;
+        let session_ids = match task_id {
+            Some(task_id) => self.inner.store.create_task_sessions(request, team, task_id).await?,
+            None => self.inner.store.create_session_for_team(request, team).await?,
+        };
 
         // Extract workspace provisioning config from request if available
         let workspace_config = if let (Some(mode), Some(path)) =
@@ -2034,6 +2033,38 @@ impl SessionStore for AcpBridgeSessionStore {
         }
 
         Ok(session_ids)
+    }
+}
+
+#[async_trait]
+impl SessionStore for AcpBridgeSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        self.inner.store.publish_recorder_terminal_status(id, status).await
+    }
+
+    async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.create_session_for_team(request, None).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_and_spawn(request, team, None).await
+    }
+
+    async fn create_task_sessions(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+        task_id: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.create_and_spawn(request, team, Some(task_id)).await
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
@@ -2260,12 +2291,15 @@ impl RealAgentDependencies {
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),
+            person_credentials: Default::default(),
+            approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),

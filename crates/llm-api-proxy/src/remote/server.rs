@@ -133,7 +133,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -518,6 +518,37 @@ impl Generation {
     }
 }
 
+/// The file in the state directory that holds the account cache ledger the
+/// cold-cache loss counters derive from (LOSS-AREQ3, LOSS-INV2).
+const COLD_CACHE_LEDGER_FILE: &str = "cold-cache-ledger.jsonl";
+
+/// Open the cold-cache feed on the state directory's ledger, rebuilding its
+/// counters from what an earlier process wrote.
+///
+/// A ledger that cannot be read (damaged by something other than an
+/// interrupted write) must not stop the proxy from serving: the feed then
+/// runs in memory, the file is left exactly as it is for an operator to
+/// inspect, and the failure is logged as an error. The counters restart from
+/// zero in that case, which a Prometheus counter reset represents correctly.
+fn open_cold_cache_feed(state_dir: &Path) -> Arc<crate::cold_cache_loss::ColdCacheFeed> {
+    let path = state_dir.join(COLD_CACHE_LEDGER_FILE);
+    match crate::cold_cache_loss::ColdCacheFeed::open(
+        &path,
+        crate::cold_cache_loss::CacheLifetimeTable::default(),
+    ) {
+        Ok(feed) => Arc::new(feed),
+        Err(error) => {
+            tracing::error!(
+                ledger = %path.display(),
+                error = format!("{error:#}"),
+                "cannot open the cold-cache account ledger; the cold-cache counters restart from \
+                 zero and are kept in memory only"
+            );
+            Arc::default()
+        }
+    }
+}
+
 struct Shared {
     state: CaStateDir,
     /// The second, narrowly-scoped CA (decision Q113, "per-host CA
@@ -789,6 +820,7 @@ impl RemoteProxyServer {
             bindings: Default::default(),
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
+            cold_cache: open_cold_cache_feed(&capture_root),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -904,6 +936,17 @@ impl RemoteProxyServer {
             .capture_sessions
             .set_closed_observer(Arc::new(move |id: &str| closed.end_session(id)));
         self.shared.accounts.context.set(holder).is_ok()
+    }
+
+    /// Perform the operator's account switches the hub queues for this proxy
+    /// (`super::switch_asks`, `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Operator-initiated switch): poll `source` and answer on it. The task
+    /// owns what it reads, so it outlives a call to [`Self::run`].
+    pub fn start_switch_poller(
+        &self,
+        source: Arc<dyn super::switch_asks::SwitchAskSource>,
+    ) -> tokio::task::JoinHandle<()> {
+        super::switch_asks::SwitchAskPoller::start(Arc::clone(&self.shared.accounts), source)
     }
 
     /// The liveness check of the context breakdown poller: whether a capture
@@ -1396,7 +1439,9 @@ impl Refusal {
 
     fn capture_session(error: &CaptureSessionError) -> Self {
         let (status, reason) = match error {
-            CaptureSessionError::InvalidRequest(_) => (400, "Bad Request"),
+            CaptureSessionError::InvalidRequest(_) | CaptureSessionError::UnknownStrategy(_) => {
+                (400, "Bad Request")
+            }
             CaptureSessionError::Rejected | CaptureSessionError::Expired => (403, "Forbidden"),
             CaptureSessionError::Storage(_) => (503, "Service Unavailable"),
         };

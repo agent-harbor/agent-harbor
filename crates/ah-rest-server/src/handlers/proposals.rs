@@ -51,7 +51,14 @@
 //! credential** ([`APPROVER_HEADER`]): the write gate exists to stop the
 //! requesting agent from performing the effect itself, and the agent reaches
 //! this API unauthenticated, so deciding as the local owner needs a secret in the
-//! sandbox-hidden connector proposal directory that the agent does not hold. An
+//! sandbox-hidden connector proposal directory that the agent does not hold.
+//! On a single-user server the person's GUI token is a second proof
+//! (operator decision Q; [`crate::data_auth::proposal_decision_gui_token`]),
+//! which the daemon mints only for an unsandboxed peer. The WebUI's
+//! `ah_ui_session` cookie is refused for decisions while a sandboxed agent can
+//! read it from the browser's cookie store, pending the operator's ruling
+//! (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`).
+//! The decision records which proof was presented (`credential`). An
 //! approval over the caller's envelope is refused (`403`) and escalated: the
 //! next chain level that covers the amount is notified and the attempt is
 //! recorded on the proposal.
@@ -79,6 +86,7 @@ use serde_json::{Value, json};
 
 use crate::ServerResult;
 use crate::config::DeploymentMode;
+use crate::data_auth::UiCredentialId;
 use crate::error::ServerError;
 use crate::middleware::tenant::RequestPrincipal;
 use crate::operation_effects::{self, LookupOutcome, SendOutcome};
@@ -241,6 +249,25 @@ fn open_credential_dir(state: &AppState) -> ServerResult<ApproverCredentialDir> 
         .map_err(|error| ServerError::Internal(error.to_string()))
 }
 
+/// Whether `headers` carry this server's local approver credential: the
+/// request comes from the local owner's own tools outside a sandbox, not from
+/// an agent (module docs of `ah_extensions::proposal::credential`). A spend
+/// approval by the unauthenticated local owner is told apart from an agent's
+/// the same way (`crate::budget_approval`). `false` when the header is absent
+/// or the directory cannot be opened.
+pub(crate) async fn request_presents_local_approver(state: &AppState, headers: &HeaderMap) -> bool {
+    if !headers.contains_key(APPROVER_HEADER) {
+        return false;
+    }
+    let Ok(directory) = open_credential_dir(state) else {
+        return false;
+    };
+    let headers = headers.clone();
+    blocking(move || presents_approver_token(&headers, &directory))
+        .await
+        .unwrap_or(false)
+}
+
 /// The proposals of the caller's organization.
 fn proposal_store(state: &AppState, tenant: &TenantContext) -> ProposalStore {
     ProposalStore::new(&state.db, tenant.org_id().as_str())
@@ -303,18 +330,37 @@ async fn org_context(
     }
 }
 
+/// The proof of the local owner a decision carried, if any: the approver
+/// credential, or (operator decision Q) the person's GUI token
+/// ([`crate::data_auth::proposal_decision_gui_token`]). The value is what the
+/// decision records as its `credential`.
+fn owner_credential(
+    holds_approver_token: bool,
+    gui_token: Option<UiCredentialId>,
+) -> Option<&'static str> {
+    if holds_approver_token {
+        return Some(proposal::OWNER_CREDENTIAL_APPROVER_TOKEN);
+    }
+    gui_token.map(|_| proposal::OWNER_CREDENTIAL_GUI_TOKEN)
+}
+
 /// Who is calling, and the org context their decision is checked against.
 ///
 /// An authenticated principal maps to the org person whose `ah_user_ids` lists
 /// its subject. An unauthenticated caller on the single-user default tenant is
 /// the local owner and holds every grant (as in `crate::grantee_resolver`), so
-/// the context is the unrestricted one.
+/// the context is the unrestricted one, **when it proves it**
+/// (`owner_credential`, from [`owner_credential`]); the third value is that
+/// proof, which the decision records. `presents_webui_cookie` only changes the
+/// refusal's reason, for a caller whose sole UI credential is the WebUI's
+/// cookie.
 fn approver_for(
     principal: &RequestPrincipal,
     tenant: &TenantContext,
     org: OrgContext,
-    holds_approver_token: bool,
-) -> ServerResult<(Approver, OrgContext)> {
+    owner_credential: Option<&'static str>,
+    presents_webui_cookie: bool,
+) -> ServerResult<(Approver, OrgContext, Option<&'static str>)> {
     Ok(match &principal.0 {
         Some(claims) => {
             let person = org.person_for_account(&claims.sub).map(str::to_string);
@@ -324,26 +370,45 @@ fn approver_for(
                     person,
                 },
                 org,
+                None,
             )
         }
         None if tenant.org_id().as_str() == DEFAULT_TENANT_ID => {
             // The requesting agent reaches this API unauthenticated too, so
-            // being unauthenticated is not enough to be the owner: the
-            // credential only the owner's own tools can read is.
-            if !holds_approver_token {
+            // being unauthenticated is not enough to be the owner: a
+            // credential only the owner's own tools hold is (the approver
+            // credential, or the person's GUI token, which the daemon mints
+            // only for an unsandboxed peer).
+            let Some(credential) = owner_credential else {
+                if presents_webui_cookie {
+                    // Operator decision Q accepted the WebUI's cookie on the
+                    // condition that no sandbox can reach it; a sandboxed
+                    // agent can read it from the browser's cookie store, so it
+                    // decides nothing until the operator rules
+                    // (issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org).
+                    return Err(ServerError::Forbidden(
+                        "the WebUI session cookie (`ah_ui_session`) is not accepted for proposal \
+                         decisions: a sandboxed agent can read it from the browser's cookie store, \
+                         and deciding with it awaits the operator's ruling on that finding; \
+                         decide from the Agent Harbor desktop app, or with `ah proposals approve|reject`"
+                            .to_string(),
+                    ));
+                }
                 return Err(ServerError::Forbidden(format!(
                     "deciding a proposal without signing in needs the local approver credential \
                      (the `{APPROVER_HEADER}` header, which `ah proposals approve|reject` reads \
-                     from {APPROVER_TOKEN_FILE} in the connector proposal directory); a sandboxed \
-                     agent does not hold it, so it cannot approve its own proposal"
+                     from {APPROVER_TOKEN_FILE} in the connector proposal directory) or the \
+                     Electron GUI's token; a sandboxed agent holds neither, so it cannot approve \
+                     its own proposal"
                 )));
-            }
+            };
             (
                 Approver {
                     subject: LOCAL_OWNER_SUBJECT.to_string(),
                     person: None,
                 },
                 ah_org_context::solo(),
+                Some(credential),
             )
         }
         // A real tenant with no principal: bound to nobody, so it decides
@@ -354,6 +419,7 @@ fn approver_for(
                 person: None,
             },
             org,
+            None,
         ),
     })
 }
@@ -518,6 +584,7 @@ pub(crate) fn to_wire(record: &ProposalRecord) -> Proposal {
             person: decision.person.clone(),
             at: decision.at.clone(),
             note: decision.note.clone(),
+            credential: decision.credential.clone(),
         }),
         escalations: record
             .escalations
@@ -1066,9 +1133,21 @@ async fn decide(
     // The record names the workspace whose org context decides who may act.
     let known = store.get(&id).await.map_err(store_error)?;
     let org = org_context(&state, &tenant, &known.workspace_root).await?;
+    // Operator decision Q: the person's GUI token also proves the local owner
+    // (checked here, not only by the data-auth middleware, so that a handler
+    // called without it still refuses a forged token). The WebUI's cookie
+    // does not, pending the operator's ruling (`approver_for`).
+    let gui_token = crate::data_auth::proposal_decision_gui_token(&state, &headers);
+    let presents_webui_cookie = crate::data_auth::presents_only_webui_session_cookie(&headers);
     let holds_approver_token =
         blocking(move || presents_approver_token(&headers, &credential_dir)).await?;
-    let (approver, org) = approver_for(&principal, &tenant, org, holds_approver_token)?;
+    let (approver, org, decided_with) = approver_for(
+        &principal,
+        &tenant,
+        org,
+        owner_credential(holds_approver_token, gui_token),
+        presents_webui_cookie,
+    )?;
 
     // An approval with nothing registered to run it would approve into the
     // void: refuse before anything is claimed.
@@ -1130,6 +1209,9 @@ async fn decide(
                     record
                         .decide(&approver, verdict, note.as_deref(), now, lease)
                         .map_err(Refusal::Decision)?;
+                    if let Some(decision) = record.decision.as_mut() {
+                        decision.credential = decided_with.map(str::to_string);
+                    }
                     Ok(match verdict {
                         Verdict::Approve => Claim::Approved(record.clone()),
                         Verdict::Reject => Claim::Rejected(record.clone()),

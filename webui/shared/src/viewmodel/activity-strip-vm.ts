@@ -247,7 +247,7 @@ export function eventLinks(event: ActivityEvent): ActivityLink[] {
   }
 }
 
-/** Create Branch starts a new session from a moment's files and conversation: only a moment with a snapshot has them. */
+/** Fork here starts a new session from a moment's files and conversation: only a moment with a snapshot has them. */
 export function canCreateBranch(event: ActivityEvent): boolean {
   return event.kind === 'moment' && Boolean(event.snapshotId);
 }

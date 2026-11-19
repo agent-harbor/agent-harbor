@@ -54,6 +54,24 @@ output redirected to files runs to completion without an `[AH-ANTI-HALT]` takeov
 § "A parent waiting on working descendants is never the hang"; the defect is recorded in
 `issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`.
 
+#### AAH-AREQ4: An idle wrapper does not walk the whole process table on a timer `[status:approved]`
+
+Operator requirement (2026-11-18), verbatim: "an idle wrapper must not walk the whole process
+table on a timer".
+
+Stated as an outcome: what the monitor's sampling tick costs grows with the process trees the
+wrapper guards, never with the number of processes on the host, and a tick with no taken-over
+tree does essentially nothing. Containment does not weaken for it: no lease member is lost or
+expired early, a descendant that double-forks or is reparented while it was a known member stays
+one, and a recycled pid is never taken for a member. Rationale: every wrapper on a host ran a full
+`/proc` (Linux) or `sysctl` (macOS) scan per taken-over tree per tick; a `perf` profile of an idle
+0.6.17 wrapper put ~45% of its CPU there, and fleet hosts with dozens of wrappers burned 2-5.5
+cores on it and on a session-file rescan. Observed: `test_the_watchdog_tick_does_not_scan_the_process_table`
+(`crates/ah-background-proc/tests/watchdog_scan_budget.rs`) — idle managers ticking at the
+production interval among hundreds of unrelated processes make no process-table listing and stay
+under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
+"Cleanup Safety Guarantees".
+
 ### Safety Invariants
 
 The anti-halting system is critical infrastructure. A bug in hang detection or recovery must never cause the system itself to hang or crash. All implementations MUST adhere to these invariants:
@@ -3979,6 +3997,13 @@ A backgrounded process:
      The clamp never leaves a half-terminated tree: the signals are always sent in order and always reach `SIGKILL`, which a stopped process cannot block; only _waiting for them to take effect_ is shortened — and only when the budget cannot afford the whole wait, so the 5 s sweep at session initialization still gives a tree the full `SIGTERM` grace period an owner's own teardown gives it, while never spending more than half of what is left of the budget on it. What the sweep then cannot observe it does not claim — the lease is kept and the next sweep, for which the tree is already gone, removes it. The bound an `ah` invocation actually pays after a crash is the budget plus the one step in flight when it expires (a process-table listing and one signal pass over one tree): measured at 169 ms for a real reap of a crashed session's three-process tree on an Apple M4, against an asserted ceiling of 250 ms + 750 ms. The ordinary case — nothing has crashed — is one read of an empty directory.
 
 4. **Timeout enforcement**: Auto-termination timers (`cleanup_expired`) use wall-clock deadlines with a watchdog task and invoke the `ah-proc-contain` termination sequence (not merely removing the entry from the in-memory map).
+
+   **Membership refresh cost** (AAH-AREQ4). The same watchdog tick refreshes the lease's `tracked_members` from every taken-over tree (`BackgroundProcessManager::refresh_lease_members`), so it runs every sampling interval (500 ms) for as long as a tree is taken over, and nothing at all while none is (`LiveCommands::check` skips the manager when it is empty). Each refresh **observes** the tree; it must cost the size of the tree, never a listing of the host's process table:
+   - **Linux**: `TreeContainment::members` proves members with `walk::Walker::remember_tree`, which descends from the anchor through `/proc/<pid>/task/<tid>/children` ([proc(5)](https://man7.org/linux/man-pages/man5/proc_pid_task_children.5.html), `CONFIG_PROC_CHILDREN`) and admits each child through the same `walk::Guard` identity and ancestry checks as the table walk: its `(pid, start_time)` is read, its parent links are re-read up to the still-identical anchor, and it is remembered by identity. A member remembered while attached stays a member after it is reparented (the guard's remembered set, re-checked by identity, is what `members` reports), and a recycled pid fails the identity check. Where the tree has a cgroup, the cgroup's `cgroup.procs` adds whatever forked or reparented between ticks, at the cost of the tree. A child whose state cannot be read (`hidepid`, an LSM) marks the remembered set incomplete, exactly as a partial listing does. A thread that exits between the task listing and its `children` file is skipped (a busy multi-threaded process would otherwise read as unlistable), and a member whose children cannot be read for any other reason marks the set incomplete. Only a kernel without the children files (probed with one `access` of the caller's own) sends the observer back to the table walk.
+   - **macOS**: `ProcessTreeContainedProcess::list_pids` walks the known members with `proc_listchildpids` / `proc_pidinfo` (`macos::tree::walk_descendants`).
+   - **Signalling paths keep the table walk**: freezing, terminating and adopting a tree into its cgroup list the whole table, because they must also see what a racing fork just created and re-list until a pass finds nothing new. They run once per termination, not on a timer.
+
+   The children files are a snapshot of a live list (a child forked while the file is read may be missed); the observer only ever adds to what it knows, so a member it misses on one tick is found on the next, and termination does not depend on it. A process that double-forks and is orphaned **between** two ticks is reached by neither walk; it is what the cgroup tier, and after a crash the lease's `AH_SESSION_ID` tag sweep, exist for. The counters `walk::process_table_listings` (Linux) and `macos::tree::process_table_scans` let tests prove an observer made no listing.
 
 5. **Safe kill sequence**:
 

@@ -27,6 +27,21 @@
 
   Run alone on the same tree right after, the Qwen cell passed.
 
+  2026-11-19, macOS (m3), =session-migration= with the remote session
+  hold: in a full =remote_agent_matrix= run (46 of 47 passed)
+  =remote_agent_matrix_codex_native_exec_routing_is_decisive= failed at
+  146.6 s with
+
+  #+begin_example
+  M12 codex decisiveness cell failed: probe remote marker /tmp/ah-m12-codex-…/m12_marker.txt
+  with one SSH-side polling command (600 checks, 150ms apart): Command timed out after 119.999999958s
+  #+end_example
+
+  The cell runs its command with the shim disabled, so the command never
+  reaches the remote daemon; no marker was written at all. Run alone right
+  after on the same tree it passed (140.6 s), and the same tree passed all
+  47 cells on =nixos-ci-bare-001= at load average about 100.
+
 * Expected
 
   A matrix cell's outcome does not depend on what else the suite runs at

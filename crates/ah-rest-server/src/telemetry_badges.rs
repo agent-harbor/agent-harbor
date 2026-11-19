@@ -66,8 +66,8 @@ use ah_analytics::{
     badge_rollup_bucket_start, compute_user_badge_rollup, ledger_observations, public_badge_rollup,
 };
 use ah_domain_types::telemetry_badge::{
-    BadgeOrgExclusions, BadgeOrgInclusion, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
-    normalize_badge_handle,
+    BadgeOrgExclusions, BadgeOrgInclusion, BadgePullRequestAction, BadgeTheme, BadgeWindow,
+    TelemetryBadgeConfig, normalize_badge_handle,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeSessionOwnership,
@@ -403,21 +403,34 @@ async fn materialize(
         exclusions.feeds(Some(org_id))
     })
     .await?;
-    for session in &replayed {
-        // The same idempotent writes the recording ingest made
-        // ([`record_session_attribution`]): a session whose events reached
-        // the ledger then changes nothing here.
-        let observer = BadgeObserver {
-            user_id,
-            org_id: &session.org_id,
-            exclusions: &exclusions,
-        };
-        record_observations(
-            &ledger,
-            &observer,
-            &ledger_observations(&session.session_id, &session.events),
-        )
-        .await?;
+    let observed: Vec<(&ReplayedSession, BadgeObservations)> = replayed
+        .iter()
+        .map(|session| {
+            (
+                session,
+                ledger_observations(&session.session_id, &session.events),
+            )
+        })
+        .collect();
+    // The same idempotent writes the recording ingest made
+    // ([`record_session_attribution`]): a session whose events reached the
+    // ledger then changes nothing here. Every session's commits and requests
+    // are written before any session's merges observed in Git, which only
+    // mark rows that exist: a later session can observe the merge of a
+    // request an earlier-sorting one never saw, and one that sorts after it
+    // may be the one that opened it.
+    for phase in [
+        ObservationPhase::Attribution,
+        ObservationPhase::MergesObserved,
+    ] {
+        for (session, observations) in &observed {
+            let observer = BadgeObserver {
+                user_id,
+                org_id: &session.org_id,
+                exclusions: &exclusions,
+            };
+            record_phase(&ledger, &observer, observations, phase).await?;
+        }
     }
     let inputs: Vec<BadgeSessionInput<'_>> = replayed
         .iter()
@@ -447,21 +460,60 @@ async fn materialize(
     ))
 }
 
+/// Which of a session's observations [`record_phase`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservationPhase {
+    /// Commits, then the requests the session opened, updated or merged.
+    Attribution,
+    /// The merges the session observed in Git (§ "Merges observed in Git"),
+    /// which only mark request rows that already exist.
+    MergesObserved,
+}
+
+/// Write one phase of `observations` to the ledger as `observer`'s.
+async fn record_phase(
+    ledger: &BadgeLedgerStore<'_>,
+    observer: &BadgeObserver<'_>,
+    observations: &BadgeObservations,
+    phase: ObservationPhase,
+) -> ah_local_db::Result<()> {
+    if phase == ObservationPhase::Attribution {
+        for commit in &observations.commits {
+            ledger.record_commit(observer, commit).await?;
+        }
+    }
+    for request in &observations.pull_requests {
+        let merge_observed = request.action == BadgePullRequestAction::MergeObserved;
+        if merge_observed == (phase == ObservationPhase::MergesObserved) {
+            ledger.record_pull_request(observer, request).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Record `observations` in the ledger as `observer`'s: commits first, so a
 /// request whose head is one of them is matched by the commit ledger as soon
-/// as its row exists.
+/// as its row exists, then the requests, then the merges observed in Git, so
+/// a merge observation finds the row of a request the same events opened.
 async fn record_observations(
     ledger: &BadgeLedgerStore<'_>,
     observer: &BadgeObserver<'_>,
     observations: &BadgeObservations,
 ) -> ah_local_db::Result<()> {
-    for commit in &observations.commits {
-        ledger.record_commit(observer, commit).await?;
-    }
-    for request in &observations.pull_requests {
-        ledger.record_pull_request(observer, request).await?;
-    }
-    Ok(())
+    record_phase(
+        ledger,
+        observer,
+        observations,
+        ObservationPhase::Attribution,
+    )
+    .await?;
+    record_phase(
+        ledger,
+        observer,
+        observations,
+        ObservationPhase::MergesObserved,
+    )
+    .await
 }
 
 /// Where [`record_session_attribution`] reads and writes.
@@ -500,13 +552,9 @@ pub enum BadgeIngestOutcome {
     /// The session belongs to no badge: it has no row or task, or (on a
     /// multi-tenant deployment) its task records no creator.
     NoOwner,
-    /// The session's organization opted out of badges: the ingest records
-    /// nothing of it (§2 "Ledger timing"; whether it should record it under
-    /// the opted-out organization, as it does for a hidden one, is pending
-    /// with the operator, badge milestone M3 Spec Changes).
-    OptedOutOrganization,
-    /// The observations were recorded in the owner's ledger and the owner's
-    /// materialized rollup dropped.
+    /// The observations were recorded in the owner's ledger, under the
+    /// session's organization whether or not it feeds the badge, and the
+    /// owner's materialized rollup dropped.
     Recorded {
         /// Commit observations recorded.
         commits: usize,
@@ -525,9 +573,10 @@ pub enum BadgeIngestOutcome {
 /// The session's owner is the creator of its task, or on a single-user
 /// installation the local owner for a task without one (§ "Who the user
 /// is"), exactly as [`user_badge_rollup`] finds the owner's sessions. A
-/// session of an organization that opted out of badges records nothing; one
-/// of an organization the owner hid is recorded under it, and the rollup
-/// leaves those rows out until the owner shows it again.
+/// session of an organization that does not feed the badge, because it
+/// opted out of badges or the owner hid it, is recorded under that
+/// organization, and the rollup leaves those rows out until the
+/// organization opts back in or the owner shows it again.
 ///
 /// Every write is idempotent (§2, Commit and Request ledger rules), so a
 /// retransmitted batch or the whole recording replayed at `/finalize`
@@ -563,15 +612,14 @@ pub async fn record_session_attribution(
     let user_id = owner.user_id.as_str();
     let config = TelemetryBadgeConfigStore::new(ingest.badge_pool).get(user_id).await?.config;
     let opted_out = BadgeOrgSettingsStore::new(ingest.badge_pool).opted_out_org_ids().await?;
-    if opted_out.contains(&ownership.org_id) {
-        return Ok(BadgeIngestOutcome::OptedOutOrganization);
-    }
-    // A session of an organization the owner hid is recorded under that
-    // organization: the rollup leaves its rows out while it stays hidden and
-    // counts them once the owner shows it again. Its uploaded frames are not
-    // in the stored session events the materialization replays, so skipping
-    // them here would lose them for good. The observer takes no row over
-    // from another organization (`BadgeObserver`).
+    // A session of an organization that opted out of badges, or that the
+    // owner hid, is recorded under that organization: the rollup leaves its
+    // rows out while the organization is excluded and counts them once it
+    // opts back in or is shown again (§ "Badge Scope Across Organizations").
+    // Its uploaded frames are not in the stored session events the
+    // materialization replays, so skipping them here would lose them for
+    // good. The observer takes no row over from another organization
+    // (`BadgeObserver`).
     let exclusions = org_exclusions(&opted_out, &config);
     let observer = BadgeObserver {
         user_id,

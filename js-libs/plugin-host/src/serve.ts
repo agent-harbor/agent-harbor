@@ -24,7 +24,17 @@
  *         protocol version and the manifests of the plugins that tenant has
  *         enabled, so the core knows each plugin's declared slots, and
  *   - applies inbound `contribution/event` envelopes read from **stdin**,
- *     forwarding each to the still-live consumer worker (the LiveView round-trip).
+ *     forwarding each to the still-live consumer worker (the LiveView round-trip),
+ *     and inbound `plugin/options` (protocol 1.2), handing a plugin's changed
+ *     option values to its running workers for that tenant without a restart.
+ *
+ * **Plugin options (protocol 1.2).** The enablement file carries, beside
+ * `tenants`, an optional `options: { <tenant>: { <plugin>: { <key>: <value> } } }`
+ * (the tenant's `extensions.<name>.options`). Each tenant-tier worker is activated
+ * with them resolved against the plugin's declared `options` (`ctx.options`); a
+ * shared-tier worker gets the declared defaults only. An invalid value becomes the
+ * default and is reported on stderr as `plugin_option_invalid`, a required option
+ * with no value as `plugin_option_missing`.
  *
  * **Multi-tenant execution (X9b-2).** Enablement is per `(tenant, plugin)`, read
  * from the `AH_PLUGIN_HOST_ENABLEMENT_FILE` the supervisor writes (absent ⇒ the
@@ -51,6 +61,7 @@ import { deploymentAdmitsPlugin } from './extension-points.js';
 import type { PluginManifest } from './host.js';
 import { LiveServiceHost, type CollectedFrame, type FrameOrigin } from './live-services.js';
 import type { ContributionEvent } from './plugin-api.js';
+import { formatOptionDiagnostic } from './plugin-options.js';
 import { scopedUnits } from './scope.js';
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
 import { parseConsumes, parseProvides } from './services.js';
@@ -113,27 +124,56 @@ function discover(dir: string): Discovered[] {
 type Enablement = Map<string, Set<string>>;
 
 /**
- * Load the per-tenant enablement the supervisor wrote (X9b-2). Absent/empty ⇒ the
- * single-tenant default: every discovered plugin enabled for {@link DEFAULT_TENANT},
- * so a pre-X9b deployment behaves exactly as it did before.
+ * Per-`(tenant, plugin)` configured option values (protocol 1.2): the
+ * enablement projection's `options[tenant][plugin]`, the tenant's
+ * `extensions.<name>.options` object, unresolved.
  */
-function loadEnablement(discoveredIds: string[]): Enablement {
+type ConfiguredOptions = Map<string, Map<string, Record<string, unknown>>>;
+
+/** A plain JSON object, or `undefined`. */
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * Load the per-tenant enablement the supervisor wrote (X9b-2), with the
+ * configured option values beside it (`options`, protocol 1.2). Absent/empty ⇒
+ * the single-tenant default: every discovered plugin enabled for
+ * {@link DEFAULT_TENANT} with no configured options, so a pre-X9b deployment
+ * behaves exactly as it did before.
+ */
+function loadEnablement(discoveredIds: string[]): {
+  enablement: Enablement;
+  options: ConfiguredOptions;
+} {
   const file = process.env['AH_PLUGIN_HOST_ENABLEMENT_FILE'];
   if (file && existsSync(file)) {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
         tenants?: Record<string, string[]>;
+        options?: unknown;
       };
       const map: Enablement = new Map();
       for (const [tenant, plugins] of Object.entries(parsed.tenants ?? {})) {
         map.set(tenant, new Set(Array.isArray(plugins) ? plugins : []));
       }
-      return map;
+      const options: ConfiguredOptions = new Map();
+      for (const [tenant, byPlugin] of Object.entries(asObject(parsed.options) ?? {})) {
+        const perPlugin = new Map<string, Record<string, unknown>>();
+        for (const [plugin, values] of Object.entries(asObject(byPlugin) ?? {})) {
+          const obj = asObject(values);
+          if (obj) perPlugin.set(plugin, obj);
+        }
+        options.set(tenant, perPlugin);
+      }
+      return { enablement: map, options };
     } catch (err) {
       logErr(`failed to read enablement file ${file}: ${String(err)}; using default`);
     }
   }
-  return new Map([[DEFAULT_TENANT, new Set(discoveredIds)]]);
+  return { enablement: new Map([[DEFAULT_TENANT, new Set(discoveredIds)]]), options: new Map() };
 }
 
 async function main(): Promise<void> {
@@ -161,7 +201,7 @@ async function main(): Promise<void> {
     return ok;
   });
 
-  const enablement = loadEnablement(admitted.map(d => d.id));
+  const { enablement, options: configuredOptions } = loadEnablement(admitted.map(d => d.id));
   const allTenants = [...enablement.keys()];
   /** The tenants a plugin is enabled for, in stable tenant order. */
   const enabledTenants = (pluginId: string): string[] =>
@@ -205,6 +245,9 @@ async function main(): Promise<void> {
           viewer: 'fixed-viewer',
           html: frame.html ?? '',
           morph: 'outer',
+          // The browser never sees the manifest: the panel's placement hint
+          // travels on each of its frames (PF-AREQ1).
+          ...(frame.span ? { span: frame.span } : {}),
         },
         routingFor(pluginId, origin),
       );
@@ -273,6 +316,10 @@ async function main(): Promise<void> {
         routingFor(pluginId, origin),
       );
     },
+    // A configured option value that does not fit its declaration, or a
+    // required one with no value: reported on stderr (which the supervisor
+    // logs) naming the plugin, the key and the scope, never the value.
+    onOptionDiagnostic: d => logErr(formatOptionDiagnostic(d)),
     onConsumerActivity: (pluginId, a, origin) => {
       // The commercial-tier activity feed. On OSS the host never loads a
       // commercial plugin so this never fires; the parent additionally gates the
@@ -292,6 +339,9 @@ async function main(): Promise<void> {
     const tenants = enabledTenants(d.id);
     for (const tenant of tenants) {
       caps.installFromManifest(tenant, d.id, capabilities);
+      // The tenant's configured option values reach the plugin's workers for
+      // that tenant at activation (`ctx.options`); the shared tier gets none.
+      host.setConfiguredOptions(tenant, d.id, configuredOptions.get(tenant)?.get(d.id));
       const secrets = (capabilities as { secrets?: unknown }).secrets;
       if (Array.isArray(secrets)) {
         for (const name of secrets) {
@@ -391,6 +441,29 @@ async function main(): Promise<void> {
         tenant?: string;
       };
     } catch {
+      return;
+    }
+    // Protocol 1.2: a configuration reload changed a plugin's option values for
+    // one tenant. Re-resolve them for that tenant's running workers and tell each
+    // plugin through `onOptionsChanged`, without restarting anything. Only a
+    // plugin the tenant has enabled is touched, and a line whose routing tag and
+    // params name different tenants is dropped rather than guessed at.
+    if (msg.method === 'plugin/options' && msg.params) {
+      const op = msg.params;
+      const plugin = typeof op['plugin'] === 'string' ? op['plugin'] : undefined;
+      const paramsTenant = typeof op['tenant'] === 'string' ? op['tenant'] : undefined;
+      const routedTenant = typeof msg.tenant === 'string' ? msg.tenant : undefined;
+      if (paramsTenant && routedTenant && paramsTenant !== routedTenant) {
+        logErr(`plugin/options for ${String(plugin)}: tenant mismatch; dropped`);
+        return;
+      }
+      const tenant = paramsTenant ?? routedTenant;
+      if (!plugin || !tenant || !enablement.get(tenant)?.has(plugin)) return;
+      try {
+        host.updateOptions(tenant, plugin, asObject(op['options']) ?? {});
+      } catch (err) {
+        logErr(`options update for ${plugin} (tenant ${tenant}) failed: ${String(err)}`);
+      }
       return;
     }
     // F3: a verified inbound forge webhook the server forwarded, tenant-resolved.

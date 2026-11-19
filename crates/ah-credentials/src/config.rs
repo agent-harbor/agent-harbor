@@ -85,9 +85,12 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub proxy_auto_switch: bool,
 
-    /// `[credentials.selection]`: the scored selection's operator settings, of
-    /// which the local launcher reads the overdue boost's depletion target,
-    /// time constant and scale ([`Self::overdue_boost_settings`]).
+    /// `[credentials.selection]`: the scored selection's operator settings,
+    /// all of which the local launcher reads: the cap on live sessions per
+    /// account ([`Self::selection_weights`]) and the overdue boost's
+    /// depletion target, time constant and scale
+    /// ([`Self::overdue_boost_settings`]). Filled from the resolved
+    /// configuration by [`selection_config_from_resolved`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<CredentialSelectionConfig>,
 
@@ -174,6 +177,58 @@ fn deserialize_interval_seconds<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_else(|_| UsageRefreshConfig::default_interval_seconds()))
 }
 
+/// The per-layer history of one floored `[credentials]` key, lowest
+/// precedence first, as the policy floor's values: `storage-path` as text,
+/// `on-demand-accounts` as a list, the `[credentials.crypto]` costs as
+/// counts. An explicit `null` declares an absence and is skipped, and a value
+/// of the wrong shape (which the schema refuses before this) is skipped too,
+/// so it can never pose as a request.
+fn credential_key_history(
+    key: ah_config_types::policy_floor::SecurityCriticalKey,
+    provenance: &config_core::provenance::Provenance,
+) -> Vec<(
+    ah_config_types::policy_floor::ScopeRef,
+    ah_config_types::policy_floor::SecurityValue,
+)> {
+    use ah_config_types::policy_floor::{Monotonicity, SecurityValue};
+    use serde_json::Value as Json;
+
+    let Some(changes) = provenance.changes.get(key.dotted()) else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .filter_map(|(scope, value)| {
+            let value = match (key.lattice(), value) {
+                (_, Json::Null) => return None,
+                (Monotonicity::AtLeast, Json::Number(number)) => {
+                    SecurityValue::Count(number.as_u64()?)
+                }
+                (Monotonicity::TrustedScopesOnly, Json::String(text)) => SecurityValue::text(text),
+                (Monotonicity::TrustedScopesOnly, Json::Array(items)) => SecurityValue::List(
+                    items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
+                ),
+                _ => return None,
+            };
+            Some((provenance.policy_scope_ref(*scope), value))
+        })
+        .collect()
+}
+
+/// Log what the policy floor did to one `[credentials]` key: the scope and the
+/// key, never the value (a path or an account list is the user's data).
+fn report_floor(
+    key: ah_config_types::policy_floor::SecurityCriticalKey,
+    constraint: &ah_config_types::policy_floor::Constraint,
+) {
+    tracing::warn!(
+        key = key.dotted(),
+        constraint = ?constraint,
+        "[credentials] value from an untrusted configuration scope ignored or clamped by the \
+         policy floor; `ah config --explain-security` shows it"
+    );
+}
+
 /// Cryptography tuning options surfaced via config
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -231,6 +286,7 @@ impl CredentialsConfig {
     /// Extract credentials config from resolved config-core configuration
     pub fn from_resolved_config(
         resolved_json: &serde_json::Value,
+        provenance: &config_core::provenance::Provenance,
         base_config_dir: PathBuf,
     ) -> crate::error::Result<Self> {
         use config_core::extract::get_at;
@@ -242,7 +298,75 @@ impl CredentialsConfig {
         // Set the base config directory from config-core resolution
         config.base_config_dir = Some(base_config_dir);
 
+        config.apply_trust_floor(provenance);
+
         Ok(config)
+    }
+
+    /// Apply the monotonic policy floor to the `[credentials]` keys an
+    /// untrusted scope must not set (decided 2026-11-16,
+    /// `issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org`;
+    /// `specs/Configuration.md` § "Security-critical keys and the monotonic
+    /// policy floor"):
+    ///
+    /// - `storage-path` and `[credentials.minting] on-demand-accounts` are
+    ///   honoured only from trusted scopes. An untrusted value is replaced by
+    ///   the highest-precedence trusted one, or by none.
+    /// - `[credentials.crypto]` `memory-kib`, `iterations` and `parallelism`
+    ///   may only be raised by an untrusted scope: a lower value is clamped
+    ///   to the strictest trusted value, or to the default.
+    ///
+    /// The merged JSON already holds the winning layer's value, so this
+    /// replaces only what the floor changed, reading each key's per-layer
+    /// history from `provenance`. `ah config --explain-security` reports the
+    /// same keys through [`ah_config_types::policy_floor::SecurityCriticalKey`].
+    fn apply_trust_floor(&mut self, provenance: &config_core::provenance::Provenance) {
+        use ah_config_types::policy_floor::{
+            Constraint, SecurityCriticalKey as Key, SecurityValue, apply_scope_floor,
+        };
+
+        let floor = |key: Key| -> Option<(Option<SecurityValue>, Constraint)> {
+            let history = credential_key_history(key, provenance);
+            if history.is_empty() {
+                return None;
+            }
+            let (effective, constraint) =
+                apply_scope_floor(&ah_config_types::policy_floor::KeyRequest { key, history });
+            (constraint != Constraint::Honoured).then_some((effective, constraint))
+        };
+
+        if let Some((effective, constraint)) = floor(Key::CredentialsStoragePath) {
+            self.storage_path = match effective {
+                Some(SecurityValue::Text(path)) => Some(PathBuf::from(path)),
+                _ => None,
+            };
+            report_floor(Key::CredentialsStoragePath, &constraint);
+        }
+        if let Some((effective, constraint)) = floor(Key::CredentialsMintingOnDemandAccounts) {
+            self.minting.on_demand_accounts = match effective {
+                Some(SecurityValue::List(accounts)) => accounts,
+                _ => Vec::new(),
+            };
+            report_floor(Key::CredentialsMintingOnDemandAccounts, &constraint);
+        }
+        for (key, field) in [
+            (Key::CredentialsCryptoMemoryKib, &mut self.crypto.memory_kib),
+            (
+                Key::CredentialsCryptoIterations,
+                &mut self.crypto.iterations,
+            ),
+            (
+                Key::CredentialsCryptoParallelism,
+                &mut self.crypto.parallelism,
+            ),
+        ] {
+            if let Some((effective, constraint)) = floor(key) {
+                if let Some(SecurityValue::Count(count)) = effective {
+                    *field = u32::try_from(count).unwrap_or(u32::MAX);
+                }
+                report_floor(key, &constraint);
+            }
+        }
     }
 
     /// Get the credentials storage directory path
@@ -337,6 +461,18 @@ impl CredentialsConfig {
         Ok(self.storage_dir()?.join("rotation-state.toml"))
     }
 
+    /// The scored selection's base weights under the configured
+    /// `[credentials.selection] max-concurrent-per-account`
+    /// ([`crate::PolicyWeights::with_configured_cap`], the same function the
+    /// proxy host uses, `MAS-INV7`).
+    pub fn selection_weights(&self) -> crate::PolicyWeights {
+        crate::PolicyWeights::with_configured_cap(
+            self.selection
+                .as_ref()
+                .and_then(|selection| selection.max_concurrent_per_account),
+        )
+    }
+
     /// The overdue boost's operator settings of `[credentials.selection.overdue-boost]`
     /// (`MAS-AREQ7`): the defaults when unset, an error naming the key when the
     /// table cannot be used.
@@ -379,6 +515,30 @@ pub use crate::routing::{
     ConfiguredAccount, GovernedRepo, RepoMatchSubject, RepoPolicyLayer, RoutingLayer,
     RuleEvaluationError,
 };
+/// The `[credentials.selection]` table of a resolved configuration document
+/// (`credentials` -> `selection`), the shared extraction both the local
+/// launcher and any other reader of the resolved JSON use (`MAS-INV7`).
+///
+/// `None` when the table is absent. A table that does not parse as
+/// [`CredentialSelectionConfig`] is reported with a warning that names the
+/// table and never quotes a value of the file, and also yields `None`, so the
+/// shipped defaults apply, exactly as at the proxy host.
+pub fn selection_config_from_resolved(
+    resolved: &serde_json::Value,
+) -> Option<CredentialSelectionConfig> {
+    let table = resolved.get("credentials")?.get("selection")?;
+    match serde_json::from_value::<CredentialSelectionConfig>(table.clone()) {
+        Ok(selection) => Some(selection),
+        Err(_) => {
+            tracing::warn!(
+                "[credentials.selection] of the configuration is invalid; \
+                 using the default cap and overdue-boost settings"
+            );
+            None
+        }
+    }
+}
+
 pub use ah_config_types::llm_policy::{
     CloakingMode, CredentialInterventionsConfig, CredentialRoutingConfig, CredentialRoutingRule,
     CredentialSelectionConfig, CredentialSwitchingConfig, DefaultUnmatchedPolicy,
@@ -1106,6 +1266,35 @@ fn resolve_one_repo(
 
 #[cfg(test)]
 mod tests {
+    /// The launcher's `[credentials.selection]` comes out of the resolved
+    /// JSON: the cap reaches the weights, an absent table is `None`, and a
+    /// table that does not parse is `None` (the defaults) rather than an error.
+    #[test]
+    fn t_selection_config_from_resolved_reads_the_table() {
+        let resolved = serde_json::json!({
+            "credentials": { "selection": { "max-concurrent-per-account": 25 } }
+        });
+        let selection = selection_config_from_resolved(&resolved).expect("the table");
+        assert_eq!(selection.max_concurrent_per_account, Some(25));
+        let config = CredentialsConfig {
+            selection: Some(selection),
+            ..Default::default()
+        };
+        assert_eq!(config.selection_weights().max_concurrent_per_account, 25);
+        assert_eq!(
+            CredentialsConfig::default().selection_weights().max_concurrent_per_account,
+            2
+        );
+        assert!(selection_config_from_resolved(&serde_json::json!({})).is_none());
+        assert!(
+            selection_config_from_resolved(&serde_json::json!({ "credentials": {} })).is_none()
+        );
+        let misspelled = serde_json::json!({
+            "credentials": { "selection": { "max-concurrent-per-acount": 25 } }
+        });
+        assert!(selection_config_from_resolved(&misspelled).is_none());
+    }
+
     use super::*;
     use std::collections::HashMap;
 
@@ -1247,12 +1436,12 @@ mod tests {
         assert!(unconfigured().storage_dir().is_err());
     }
 
-    /// CRED-AREQ10, scenario (b): a developer's ordinary interactive dev
-    /// shell sets `AH_DEV_MODE=1` (see this very workspace's own
-    /// `agent-harbor/AGENTS.md`), never `NEXTEST` or `AH_TEST_HARNESS`. Dev
-    /// mode and "running under an automated harness" are different facts, and
-    /// the guard must not conflate them -- otherwise every normal interactive
-    /// `ah` invocation in a dev shell would start failing.
+    /// CRED-AREQ10, scenario (b): a developer may run an interactive `ah` in
+    /// dev mode (`AH_DEV_MODE=1`, set by hand; the dev shell no longer sets
+    /// it), never with `NEXTEST` or `AH_TEST_HARNESS`. Dev mode and "running
+    /// under an automated harness" are different facts, and the guard must not
+    /// conflate them -- otherwise every interactive `ah` invocation in dev
+    /// mode would start failing.
     #[test]
     #[serial_test::serial(cred_areq10_guard_env)]
     fn interactive_dev_shell_without_test_harness_markers_is_not_refused() {

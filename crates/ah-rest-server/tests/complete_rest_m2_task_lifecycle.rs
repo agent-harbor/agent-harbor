@@ -235,6 +235,7 @@ async fn spawn_m2_server_with_recordings_dir(
     });
     let state = AppState {
         context_asks: Default::default(),
+        account_switches: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
@@ -277,6 +278,8 @@ async fn spawn_m2_server_with_recordings_dir(
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),
         data_access: Default::default(),
+        person_credentials: Default::default(),
+        approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),

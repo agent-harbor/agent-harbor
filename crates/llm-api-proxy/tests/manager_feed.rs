@@ -38,8 +38,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_domain_types::manager_feed::{
-    FEED_MESSAGE_ID_PREFIX, FEED_REPLY_TEXT, ManagerFeedRole, ManagerFeedSpec,
-    SYNTHESIZED_MANAGER_FEED,
+    FEED_MESSAGE_ID_PREFIX, FEED_REPLY_TEXT, HostSession, ManagerFeedRole, ManagerFeedSpec,
+    SYNTHESIZED_MANAGER_FEED, register_host_session,
 };
 use ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER;
 use llm_api_proxy::manager_feed::FeedStage;
@@ -530,6 +530,7 @@ fn feed_spec(role: ManagerFeedRole, state_dir: &Path) -> ManagerFeedSpec {
     ManagerFeedSpec {
         role,
         baseline_conversation: BASELINE.to_string(),
+        fork_conversation: None,
         state_dir: state_dir.to_path_buf(),
         fork_margin_blocks: ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS,
         never_warm: false,
@@ -1181,4 +1182,130 @@ async fn an_unreadable_feed_turn_is_refused_over_http1() {
 #[tokio::test]
 async fn an_unreadable_feed_turn_is_refused_over_http2() {
     an_unreadable_feed_turn_is_refused(Transport::Http2).await;
+}
+
+// ---------------------------------------------------------------------------
+// A long-lived host: several sessions behind one proxy, registered by file
+// ---------------------------------------------------------------------------
+
+/// A second baseline of the same host process.
+const SECOND_BASELINE: &str = "5e4d3c2b-1a09-4f8e-a7d6-c5b4a3928170";
+/// A session the host never registers.
+const UNREGISTERED: &str = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a";
+
+/// A host's stage (role `host`), its ledger in `dir`, its state in `dir/feed`.
+fn host_stage(dir: &Path) -> Arc<FeedStage> {
+    let ledger = SynthesizedTurnLedger::open(&ledger_path(dir)).expect("open the ledger");
+    let spec = ManagerFeedSpec::from_json(
+        &json!({"role": "host", "state_dir": dir.join("feed")}).to_string(),
+    )
+    .expect("a host spec");
+    Arc::new(FeedStage::new(spec, Some(Arc::new(ledger))).expect("host stage"))
+}
+
+/// `specs/Active-Proxy.md` § "Journal-feed turns", long-lived host: one
+/// proxy, one stage of role `host`, and the sessions the host registers.
+/// A request sent before its session is registered is forwarded; the feed
+/// turns of two registered baselines are answered, each under its own
+/// conversation; a registered fork is forwarded and its first turn advances
+/// its own baseline's record; an unregistered session is forwarded.
+async fn a_host_answers_its_registered_baselines(transport: Transport) {
+    let mut log = TestLog::new(&format!(
+        "a_host_answers_its_registered_baselines_{transport:?}"
+    ));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("feed");
+    let session = ProxiedSession::start(
+        dir.path(),
+        FakeUpstream::start().await,
+        transport,
+        Some(host_stage(dir.path())),
+    )
+    .await;
+    // claude-code-acp's first request, sent before the host registered it.
+    assert_forwarded(
+        &session.turn(BASELINE, &feed_request(0, true)).await,
+        "before the registration",
+    );
+    assert_eq!(session.upstream.take().len(), 1);
+    for baseline in [BASELINE, SECOND_BASELINE] {
+        register_host_session(
+            &state,
+            &HostSession::Baseline {
+                conversation: baseline.into(),
+            },
+        )
+        .expect("register");
+    }
+    let mut messages: Vec<Value> = Vec::new();
+    for index in 0..3 {
+        messages.push(entry(index));
+        let answer = session.turn(BASELINE, &request(messages.clone(), true)).await;
+        log.record(format!("feed {index}: {answer:?}"));
+        assert_feed_answer(&answer, "the first baseline's feed");
+        messages.push(answer.replayed_message());
+    }
+    assert_feed_answer(
+        &session.turn(SECOND_BASELINE, &feed_request(0, false)).await,
+        "the second baseline's feed",
+    );
+    assert!(
+        session.upstream.requests().is_empty(),
+        "no feed turn reaches the provider: {:?}",
+        session.upstream.requests()
+    );
+    let conversations: Vec<Value> = ledger_records(dir.path())
+        .iter()
+        .map(|record| record["conversation"].clone())
+        .collect();
+    assert_eq!(
+        conversations,
+        [
+            json!(BASELINE),
+            json!(BASELINE),
+            json!(BASELINE),
+            json!(SECOND_BASELINE)
+        ]
+    );
+
+    // The fork (`session/fork`): its own id, registered as forking BASELINE.
+    register_host_session(
+        &state,
+        &HostSession::Fork {
+            conversation: FORK.into(),
+            baseline: BASELINE.into(),
+        },
+    )
+    .expect("register the fork");
+    let mut fork_messages = messages.clone();
+    fork_messages
+        .push(json!({"role": "user", "content": [{"type": "text", "text": "Summarize."}]}));
+    assert_forwarded(
+        &session.turn(FORK, &request(fork_messages, true)).await,
+        "the fork",
+    );
+    assert_forwarded(
+        &session.turn(UNREGISTERED, &feed_request(1, true)).await,
+        "an unregistered session",
+    );
+    let received = session.upstream.take();
+    assert_eq!(received.len(), 2, "the fork and the unregistered session");
+    let stage = host_stage(dir.path());
+    assert_eq!(
+        stage.read_record_of(BASELINE).cached_blocks,
+        6,
+        "the fork's first turn cached its baseline's 6 fed blocks"
+    );
+    assert_eq!(stage.read_record_of(SECOND_BASELINE).cached_blocks, 0);
+    log.record(format!("records: {:?}", ledger_records(dir.path())));
+}
+
+#[tokio::test]
+async fn a_host_answers_its_registered_baselines_over_http1() {
+    a_host_answers_its_registered_baselines(Transport::Http1).await;
+}
+
+#[tokio::test]
+async fn a_host_answers_its_registered_baselines_over_http2() {
+    a_host_answers_its_registered_baselines(Transport::Http2).await;
 }

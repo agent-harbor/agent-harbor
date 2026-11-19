@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-14
+last_updated: 2026-11-19
 ---
 
 # Fleet Balance
@@ -143,10 +143,13 @@ raised as an approval request
 ([Interactive-Login-Requests.md → Approval requests and session capabilities](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5))
 that needs `spend.approve`, and `legal.approve` for a contract or lease. The
 person completes it on a surface prepared up to the payment, unless the
-operator granted the session the payment capability, in which case the session
-completes it within that grant's caps and payees. Rationale: the operator,
-2026-11-12: agents carry the acquisition, and what they may do alone, up to
-paying, is the operator's grant. Observed: a review recommending a purchase
+operator granted the session the payment capability and, for a contract or
+lease, the signing capability, in which case the session completes it within
+those grants' limits (the payment grant's caps and payees, the signing grant's
+counterparties and caps). Rationale: the operator, 2026-11-12: agents carry the
+acquisition, and what they may do alone, up to paying, is the operator's grant;
+the manager, 2026-11-16 ([Fleet-Economics.md](Fleet-Economics.md)): a contract
+or lease also needs the signing capability. Observed: a review recommending a purchase
 yields one approval request with the order lines; a session without the
 payment capability cannot complete it; it is marked verified when a machine
 matching the order enrolls.
@@ -225,6 +228,12 @@ Document**.
 1. **Popup wakes the daemon.** [Fleet-Popup.md](Fleet-Popup.md#when-the-daemon-is-asleep)
    shows the last snapshot and does not start the daemon, consistent with the
    tray. Should explicitly opening the popup start it?
+   **Proposed answer (2026-11-19, awaiting the operator):** no. Opening the
+   popup does not start the daemon. The approved
+   [Fleet-Popup.md](Fleet-Popup.md#when-the-daemon-is-asleep) already gives the
+   explicit action, the **Wake Agent Harbor** button, so a glance at the popup
+   never costs a daemon start and waking stays one deliberate click. The
+   balance feed (FBAL-M3) adds no wake path of its own.
 2. **Who sees costs.** [Fleet-Economics.md → Visibility](Fleet-Economics.md#visibility)
    shows money to people who hold `spend.approve`. Should a wider role, such as
    every member of an org, see cost per session-hour without the absolute
@@ -240,3 +249,14 @@ Document**.
    are the limits, and CPU acts only through latency, which shows up as longer
    tasks and as cache losses. Until the measurements settle it, the design
    stays as written.
+   **Proposed deferral (2026-11-19, awaiting the operator):** the first
+   implementation (FBAL-M1) computes `spare_sessions` as written, by CPU,
+   memory and `free_slots`, inside one function of the model that takes the
+   executor's measures and footprints and returns its spare sessions. The
+   alternative replaces that function and nothing else: the snapshot reports
+   sessions, not which limit bound, so the change does not alter the
+   [snapshot shape](Balance-Model.md#interfaces). Storage already acts
+   through the host-room verdict, which is `full` under 50 GiB free. The
+   question is revisited when measurements of per-session storage and memory
+   by project class exist. Nothing records them today, and recording them
+   needs its own approved proposal.

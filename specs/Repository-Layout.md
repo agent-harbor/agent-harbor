@@ -45,6 +45,8 @@ agent-harbor/
 │  └─ research/                  # Investigative notes (formerly specs/Research/): platform APIs, session formats, Electron packaging, …
 ├─ ah-lib/                       # Standard-library assets shipped with AH (loaded by ah-lib-loader)
 │  ├─ agents/                    # Built-in agent prompts (Manager-Agent, Implementation-Agent)
+│  │  └─ manager/                # Manager situation prompts (Distill-Operator-Message.md, Executive-Trajectory-Review.md, …)
+│  ├─ roles/                     # Role prompts and the default autonomy guide (default-autonomy.md)
 │  ├─ review-agents/             # Built-in review-agent profiles
 │  ├─ skills/                    # Reusable agent skills (Desktop-Automation, Onboard-Project-VM, …)
 │  ├─ workflows/                 # `/cmd` workflow definitions
@@ -108,7 +110,6 @@ agent-harbor/
 ├─ python-libs/
 │  └─ agent-harbor-sdk/          # Python SDK published to PyPI
 ├─ packaging/                    # Build/packaging assets (see dedicated section below)
-│  ├─ appimage/                  # AppImage definitions
 │  ├─ devcontainers/             # Reusable devcontainer base images (SC28)
 │  │  ├─ nixos-base/             # NixOS-based devcontainer base
 │  │  ├─ ubuntu-base/            # Ubuntu-based devcontainer base
@@ -186,6 +187,7 @@ The workspace contains **199 crates** under `crates/` (its members there, as `ca
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
 - `ah-background` — **Bin** the Background Process (Tier 1, formerly `ah-tier1`): always-running per-user process that owns the tray icon (animated activity icon, feedback requests, fleet machines), the global launcher and hold-to-talk shortcuts, the Slint composer launcher (Task/Chat modes, `@`/`/` sigil autocomplete), voice dictation and always-on listening, and feedback notifications. Ships inside the GUI on macOS as `Agent Harbor Background Process.app` (`crates/ah-background/macos/`); the GUI starts it. See [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) and [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
+- `ah-bundled-oq` — No code: its one dependency keeps `org-query-cli`, the CLI package of the `oq` that every package bundles beside `ah`, in `Cargo.lock`, so Nix builds that `oq` from the workspace lock under the shared Cargo registry policy (operator decision 2026-11-19, [Packaging.md § Package Components](Packaging.md)).
 
 #### 2. Core domain, configuration, and shared types
 
@@ -469,7 +471,7 @@ Production artifacts produced from this workspace:
 - **AgentHarborFS daemon + helpers** — `agentharborfs-daemon`, `agentharborfs-fuse`, `agentharborfs-fskit-host`, `agentharborfs-winfsp-host`, `ah-fs-snapshots-daemon` are packaged alongside the CLI install.
 - **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentharborfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
 - **SC28 devcontainer base images** — `packaging/devcontainers/{nixos-base,ubuntu-base,nix-on-ubuntu-base,agents-base}/` produce reusable devcontainer images. Each ships its own `vm-recipe.toml`. The `agents-base` image adds AH-specific hooks under `hooks/` (`ah-emit-session-moment.sh`, `claude/`, `codex/`). Flake outputs in `nix/sc28-devcontainer-images.nix`.
-- **AppImage** — `packaging/appimage/` for portable Linux distribution.
+- **AppImage** — the Linux AppImage is the Electron app's (see the Electron GUI bullet above); nothing in `packaging/` builds an AppImage. The CLI AppImage activation channel and its tests were retired on 2026-11-18.
 - **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
 - **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source, published to the `agent-harbor/agent-harbor.el` mirror that the recipe points at (see `ide-plugins/mirrors/`).
 - **Docker** — `packaging/docker/` and `deploy/docker/` for production container images; `deploy/{helm,kubernetes}` for orchestrated deployments; `deploy/postgres/` for the production DB.
@@ -501,7 +503,7 @@ Production artifacts produced from this workspace:
 - **Sandbox / enforcement**: `tests/cgroup-enforcement`, `tests/container-enforcement`, `tests/debugging-enforcement`, `tests/network-enforcement`, `tests/overlay-enforcement`, `tests/vm-enforcement`, `tests/sandbox-integration`.
 - **Anti-halting**: `tests/anti-halting-v1-acceptance/` (M37 v1 acceptance), `tests/agent-matrix/{sandbox-modes,stuck-commands}` (M34), `tests/stuck-binaries/`.
 - **Shim / hooks E2E**: `tests/e2e-shim-{a,b}`, `tests/e2e-call-real-shim`, `tests/e2e-auto-propagation-shim`, `tests/e2e-stackable-hooks{,-b}`.
-- **Packaging / install**: `tests/appimage-linux-upgrade`, `tests/native-linux-package-upgrade`, `tests/nix-{darwin-switch,home-manager-switch,install-test,nixos-system-switch}`, `tests/portable-linux-upgrade`, `tests/package-activation-gate`, `tests/package-release-gate`, `tests/package-test-log-hygiene`.
+- **Packaging / install**: `tests/native-linux-package-upgrade`, `tests/nix-{darwin-switch,home-manager-switch,install-test,nixos-system-switch}`, `tests/portable-linux-upgrade`, `tests/package-activation-gate`, `tests/package-release-gate`, `tests/package-test-log-hygiene`.
 - **Prepared-guest gating**: `tests/prepared-docker-guests`, `tests/prepared-incus-guests`, `tests/prepared-guest-capabilities`, `tests/prepared-guest-leases`.
 - **Capture / replay**: `tests/mitmproxy_local_capture/` (Python-based mitmproxy capture rig).
 - **Voice fixtures**: `tests/fixtures/voice/`.

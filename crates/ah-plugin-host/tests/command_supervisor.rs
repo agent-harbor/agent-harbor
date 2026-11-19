@@ -292,20 +292,29 @@ fn unkillable_retirement(root_exits: bool) {
                 libc::kill(supervisor.id() as i32, libc::SIGUSR1);
             }
         }
+        // The supervisor's grace, then its post-`SIGKILL` budget (2 s); a
+        // hurried retirement (`SIGUSR1`) skips the grace.
+        let grace = ah_proc_contain::command_supervisor::GRACE;
+        let kill_budget = Duration::from_secs(2);
+        let expected = if root_exits {
+            grace + kill_budget
+        } else {
+            kill_budget
+        };
         let started = Instant::now();
         let status = loop {
             if let Some(status) = supervisor.try_wait().unwrap() {
                 break status;
             }
             assert!(
-                started.elapsed() < Duration::from_secs(7),
+                started.elapsed() < expected + Duration::from_secs(3),
                 "retirement unbounded; log={}",
                 log_path.display()
             );
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(status.code(), Some(if root_exits { 23 } else { 1 }));
-        assert!(started.elapsed() >= Duration::from_secs(if root_exits { 4 } else { 2 }));
+        assert!(started.elapsed() >= expected);
         let diagnostic = std::fs::read_to_string(&log_path).unwrap();
         assert!(
             diagnostic.contains("retirement deadline expired"),
@@ -500,7 +509,7 @@ try:
     print('pids', pids(), flush=True)
     os.close(master)
     master = None
-    deadline = time.monotonic() + 6
+    deadline = time.monotonic() + float(sys.argv[3])
     while True:
         got, status = os.waitpid(pid, os.WNOHANG)
         if got:
@@ -533,6 +542,13 @@ finally:
     let output = Command::new("python3")
         .args(["-c", script, env!("CARGO_BIN_EXE_ah-plugin-host-fixture")])
         .arg(temp.path().join("pids"))
+        // How long the hangup's retirement may take: the supervisor's grace
+        // (the agent ignores the hangup), then a margin for the `SIGKILL`.
+        .arg(
+            (ah_proc_contain::command_supervisor::GRACE + Duration::from_secs(4))
+                .as_secs_f64()
+                .to_string(),
+        )
         .reliable_output()
         .unwrap();
     let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");

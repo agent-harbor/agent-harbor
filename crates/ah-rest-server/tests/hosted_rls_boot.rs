@@ -1462,6 +1462,130 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // Public-Telemetry-Badges M3: the chat-platform installs are class R
+        // (forced RLS; request SELECT/INSERT/UPDATE, never DELETE; USAGE
+        // alone on the id sequence their inserts draw from).
+        (
+            "chat_org_installs",
+            "ALTER TABLE public.chat_org_installs NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.chat_org_installs FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "GRANT DELETE ON TABLE public.chat_org_installs TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.chat_org_installs FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "REVOKE USAGE ON SEQUENCE public.chat_org_installs_id_seq FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT USAGE ON SEQUENCE public.chat_org_installs_id_seq TO {}",
+                names.request
+            ),
+        ),
+        (
+            "chat_org_installs",
+            format!(
+                "GRANT SELECT ON SEQUENCE public.chat_org_installs_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON SEQUENCE public.chat_org_installs_id_seq FROM {}",
+                names.request
+            ),
+        ),
+        // FSA12: the chat history's sync state is class R with the
+        // RESTRICTIVE owner policy (`ah_history_owner`) for the request role.
+        // Unforced, without the owner policy, with it PERMISSIVE (OR-ed into
+        // the floor, so every member of the organization reads every row),
+        // scoped to PUBLIC, with a widened predicate, or with a TRUNCATE
+        // grant, the relation refuses the boot.
+        (
+            "chat_sync_conversations",
+            "ALTER TABLE public.chat_sync_conversations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.chat_sync_conversations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "chat_accounts",
+            "DROP POLICY ah_history_owner ON public.chat_accounts".to_string(),
+            format!(
+                "CREATE POLICY ah_history_owner ON public.chat_accounts AS RESTRICTIVE FOR ALL \
+                 TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_sync_listings",
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_sync_listings; \
+                 CREATE POLICY ah_history_owner ON public.chat_sync_listings AS PERMISSIVE \
+                 FOR ALL TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_sync_listings; \
+                 CREATE POLICY ah_history_owner ON public.chat_sync_listings AS RESTRICTIVE \
+                 FOR ALL TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_backfill_cursors",
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_backfill_cursors; \
+                 CREATE POLICY ah_history_owner ON public.chat_backfill_cursors AS RESTRICTIVE \
+                 FOR ALL TO PUBLIC USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "DROP POLICY ah_history_owner ON public.chat_backfill_cursors; \
+                 CREATE POLICY ah_history_owner ON public.chat_backfill_cursors AS RESTRICTIVE \
+                 FOR ALL TO {request} USING (owner_user_id = {sec}.current_user_id()) \
+                 WITH CHECK (owner_user_id = {sec}.current_user_id())",
+                request = names.request,
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_sync_account_throttle",
+            format!(
+                "ALTER POLICY ah_history_owner ON public.chat_sync_account_throttle \
+                 USING (owner_user_id = '' OR owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+            format!(
+                "ALTER POLICY ah_history_owner ON public.chat_sync_account_throttle \
+                 USING (owner_user_id = {sec}.current_user_id())",
+                sec = names.sec_schema
+            ),
+        ),
+        (
+            "chat_session_aliases",
+            format!(
+                "GRANT TRUNCATE ON TABLE public.chat_session_aliases TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE TRUNCATE ON TABLE public.chat_session_aliases FROM {}",
+                names.request
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -2787,8 +2911,8 @@ async fn hosted_server_refuses_drifted_org_resource_ledger_clear_function() {
 /// The request role's converged column UPDATE grant on `workspaces`
 /// (`WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const WORKSPACE_COLUMN_UPDATES: &str = "UPDATE (team_id, enrollment_state, source_kind, \
-     source_repository, source_path, source_revision, enrolled_by, enrolled_at, unenrolled_by, \
-     unenrolled_at)";
+     source_repository, source_path, source_revision, source_materializer, enrolled_by, \
+     enrolled_at, unenrolled_by, unenrolled_at)";
 
 #[tokio::test]
 async fn hosted_server_refuses_drifted_workspaces_relation() {
@@ -4917,6 +5041,189 @@ async fn hosted_server_refuses_drifted_share_grant_resolver() {
     );
 }
 
+/// The webhook install resolvers (operator decisions of 2026-11-17 and
+/// 2026-11-18; `specs/Hosted-Tenant-Isolation.md`, "SECURITY DEFINER
+/// resolvers") and their owner-only policy on `chat_org_installs` are
+/// converged by ah-migrate only, so the boot posture check is the only thing
+/// that notices drift. Independent drifts, one at a time, each reverted
+/// exactly: the GitHub resolver made SECURITY INVOKER, its body changed to
+/// return revoked installs too, an
+/// installation-id-only overload of the GitLab resolver added (no secret),
+/// EXECUTE on the GitLab resolver granted to PUBLIC, its body changed to
+/// ignore the routing secret; and on the table the owner-only resolver policy
+/// dropped. Each must refuse the real hosted boot naming the resolver or the
+/// relation; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_chat_install_resolvers() {
+    let mut log = FailureLog::new("chat-install-resolver-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_chat_install_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let github = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES
+    );
+    let gitlab = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENT_TYPES
+    );
+    let definition = |function: &str, arguments: &str, body: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION public.{function}({arguments}) \
+             RETURNS {} LANGUAGE sql STABLE SECURITY DEFINER SET search_path = {} \
+             AS $resolver${body}$resolver$",
+            ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+            ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH,
+        )
+    };
+    let github_definition = |body: &str| {
+        definition(
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS,
+            body,
+        )
+    };
+    let gitlab_definition = |body: &str| {
+        definition(
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS,
+            body,
+        )
+    };
+    let github_body = ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_BODY;
+    let gitlab_body = ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_BODY;
+    let ignores_revocation = github_body.replace("AND install_row.revoked_at IS NULL", "");
+    assert_ne!(
+        ignores_revocation, github_body,
+        "the GitHub body drift must actually drop the revocation predicate"
+    );
+    let ignores_secret = gitlab_body.replace(
+        "AND (install_row.install_metadata::jsonb ->> 'webhook_secret') = p_secret",
+        "",
+    );
+    assert_ne!(
+        ignores_secret, gitlab_body,
+        "the GitLab body drift must actually drop the secret predicate"
+    );
+    let github_refusal = format!(
+        "GitHub webhook install resolver `{}`",
+        ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION
+    );
+    let gitlab_refusal = format!(
+        "GitLab webhook install resolver `{}`",
+        ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+    );
+    let table_refusal = "signed-request tenant relation `chat_org_installs`".to_string();
+    // (expected refusal, drift, exact revert)
+    let drifts = [
+        (
+            &github_refusal,
+            format!("ALTER FUNCTION {github} SECURITY INVOKER"),
+            format!("ALTER FUNCTION {github} SECURITY DEFINER"),
+        ),
+        (
+            &github_refusal,
+            github_definition(&ignores_revocation),
+            github_definition(github_body),
+        ),
+        (
+            &gitlab_refusal,
+            format!(
+                "CREATE FUNCTION public.{}(p_install_id bigint) RETURNS {} \
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public \
+                 AS $$ SELECT id, org_id FROM public.chat_org_installs WHERE id = p_install_id $$",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+            ),
+            format!(
+                "DROP FUNCTION public.{}(bigint)",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+            ),
+        ),
+        (
+            &gitlab_refusal,
+            format!("GRANT EXECUTE ON FUNCTION {gitlab} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {gitlab} FROM PUBLIC"),
+        ),
+        (
+            &gitlab_refusal,
+            gitlab_definition(&ignores_secret),
+            gitlab_definition(gitlab_body),
+        ),
+        (
+            &table_refusal,
+            format!(
+                "DROP POLICY {} ON public.chat_org_installs",
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY
+            ),
+            format!(
+                "CREATE POLICY {} ON public.chat_org_installs FOR SELECT TO {} USING (true)",
+                ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY,
+                names.owner
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (expected, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push(((*expected).clone(), drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (expected, drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&expected) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `{expected}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) chat_org_installs/resolver catalog must boot"
+    );
+}
+
 /// Department SaaS connector proposals (operator decision A of 2026-11-08;
 /// `specs/Hosted-Tenant-Isolation.md`, class U): `connector_proposals` and its
 /// effect log `connector_proposal_effects` are single-operator tables that no
@@ -5221,6 +5528,235 @@ async fn hosted_connector_proposals_are_unserved_and_tenant_floored() {
         );
     }
     assert_eq!(restored_error, None, "the reverted catalog must boot");
+}
+
+/// FSA12 (`specs/Hosted-Tenant-Isolation.md`, "Planned: tenant-scoped history
+/// (FSA12)"): the cross-tenant and cross-member negative tests of the chat
+/// history's seven sync-state relations, through the real request login.
+///
+/// One row of every relation is seeded for each of three members, with the
+/// same natural key: `a1` and `a2` of organization A, `b1` of organization B.
+/// Then, signed with the platform's real context functions:
+///
+/// * a request signed for an organization and a member reads that member's
+///   rows only: not the other member's of its organization, not the other
+///   organization's (also not when it claims a member id of the other
+///   organization), and nothing at all signed for the organization alone or
+///   not signed;
+/// * it cannot write a row for another organization, or for another member
+///   of its own, and an unfiltered UPDATE or DELETE reaches its own row only;
+/// * the real hosted boot accepts the converged posture (the drift refusals
+///   are in `hosted_server_refuses_drifted_signed_request_tenant_relation`).
+#[tokio::test]
+async fn hosted_chat_history_sync_state_is_isolated_per_tenant_and_member() {
+    let mut log = FailureLog::new("chat-history-sync-state-tenant-and-member");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_sync_state_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let members = [
+        ("a1", org_a.clone(), "user-fsa12-a1".to_string()),
+        ("a2", org_a.clone(), "user-fsa12-a2".to_string()),
+        ("b1", org_b.clone(), "user-fsa12-b1".to_string()),
+    ];
+    let key = "id:user-Ex4mpleAcc0untIdFsa12000b";
+    let insert = |relation: &str, org: &str, owner: &str| -> String {
+        match relation {
+            "chat_backfill_cursors" => format!(
+                "INSERT INTO public.chat_backfill_cursors (provider, profile_name, org_id, \
+                 owner_user_id) VALUES ('chatgpt', 'profile-1', '{org}', '{owner}')"
+            ),
+            "chat_sync_conversations" => format!(
+                "INSERT INTO public.chat_sync_conversations (provider, account_key, \
+                 provider_conversation_id, body_state, org_id, owner_user_id) \
+                 VALUES ('chatgpt', '{key}', 'conv-1', 'discovered', '{org}', '{owner}')"
+            ),
+            "chat_sync_listings" => format!(
+                "INSERT INTO public.chat_sync_listings (provider, account_key, \
+                 provider_conversation_id, profile_name, account_context, context_rank, \
+                 last_listed_at, org_id, owner_user_id) VALUES ('chatgpt', '{key}', 'conv-1', \
+                 'profile-1', 'personal', 0, '0', '{org}', '{owner}')"
+            ),
+            "chat_sync_accounts" => format!(
+                "INSERT INTO public.chat_sync_accounts (provider, account_key, account_context, \
+                 org_id, owner_user_id) VALUES ('chatgpt', '{key}', 'personal', '{org}', \
+                 '{owner}')"
+            ),
+            "chat_sync_account_throttle" => format!(
+                "INSERT INTO public.chat_sync_account_throttle (provider, account_key, updated_at, \
+                 org_id, owner_user_id) VALUES ('chatgpt', '{key}', '0', '{org}', '{owner}')"
+            ),
+            "chat_accounts" => format!(
+                "INSERT INTO public.chat_accounts (provider, account_key, provider_account_id, \
+                 first_seen_at, org_id, owner_user_id) VALUES ('chatgpt', '{key}', \
+                 'user-Ex4mpleAcc0untIdFsa12000b', '0', '{org}', '{owner}')"
+            ),
+            "chat_session_aliases" => format!(
+                "INSERT INTO public.chat_session_aliases (old_session_id, session_id, merged_at, \
+                 org_id, owner_user_id) VALUES ('old-1', 'new-1', '0', '{org}', '{owner}')"
+            ),
+            other => panic!("no fixture row for {other}"),
+        }
+    };
+    // The fixture superuser seeds one row per member (it bypasses row
+    // security), in the listing's foreign-key order.
+    let admin = admin_pool(&db_url).await;
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        for (_, org, owner) in &members {
+            sqlx::raw_sql(&insert(relation, org, owner))
+                .execute(&admin)
+                .await
+                .unwrap_or_else(|error| panic!("seed {relation}: {error}"));
+        }
+    }
+    let label_of = |org: &str, owner: &str| -> String {
+        members.iter().find(|(_, o, u)| o == org && u == owner).map_or_else(
+            || format!("other:{owner}"),
+            |(label, _, _)| (*label).to_string(),
+        )
+    };
+
+    let signer = test_support::org_context_signer_for_names(&names);
+    ensure_drivers();
+    let request = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    // (case, organization, member)
+    let signings: [(&str, Option<&str>, Option<&str>); 6] = [
+        ("a1", Some(org_a.as_str()), Some("user-fsa12-a1")),
+        ("a2", Some(org_a.as_str()), Some("user-fsa12-a2")),
+        ("b1", Some(org_b.as_str()), Some("user-fsa12-b1")),
+        (
+            "org-b-claiming-a1",
+            Some(org_b.as_str()),
+            Some("user-fsa12-a1"),
+        ),
+        ("org-a-only", Some(org_a.as_str()), None),
+        ("unsigned", None, None),
+    ];
+    let outcome = |result: Result<sqlx::any::AnyQueryResult, sqlx::Error>| -> String {
+        match result {
+            Ok(done) => format!("ok:{}", done.rows_affected()),
+            Err(error) if error.to_string().contains("row-level security") => {
+                "rls-denied".to_string()
+            }
+            Err(error) => format!("error:{error}"),
+        }
+    };
+    let mut observed = Vec::new();
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        let mut reads = Vec::new();
+        for (case, org, user) in signings {
+            let mut transaction = request.begin().await.expect("begin request probe");
+            if let Some(org) = org {
+                ah_platform_api::security::set_org_context(&mut transaction, &signer, org)
+                    .await
+                    .expect("sign the organization");
+            }
+            if let Some(user) = user {
+                ah_platform_api::security::set_user_context(&mut transaction, &signer, user)
+                    .await
+                    .expect("sign the member");
+            }
+            let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+                "SELECT org_id, owner_user_id FROM public.{relation} ORDER BY 1, 2"
+            ))
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap_or_else(|error| panic!("read {relation} as {case}: {error}"));
+            transaction.rollback().await.expect("rollback");
+            let labels: Vec<String> = rows.iter().map(|(o, u)| label_of(o, u)).collect();
+            reads.push(format!("{case}={labels:?}"));
+        }
+        observed.push(format!("{relation} reads {}", reads.join(" ")));
+
+        // Writes signed for a1.
+        let mut writes = Vec::new();
+        for (name, statement) in [
+            ("insert for b1", insert(relation, &org_b, "user-fsa12-b1")),
+            ("insert for a2", insert(relation, &org_a, "user-fsa12-a2")),
+            (
+                "insert for org-b as a1",
+                insert(relation, &org_b, "user-fsa12-a1"),
+            ),
+            (
+                "give own row to a2",
+                format!("UPDATE public.{relation} SET owner_user_id = 'user-fsa12-a2'"),
+            ),
+            (
+                "update",
+                format!("UPDATE public.{relation} SET org_id = org_id"),
+            ),
+            ("delete", format!("DELETE FROM public.{relation}")),
+        ] {
+            let mut transaction = request.begin().await.expect("begin write probe");
+            ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_a)
+                .await
+                .expect("sign organization A");
+            ah_platform_api::security::set_user_context(&mut transaction, &signer, "user-fsa12-a1")
+                .await
+                .expect("sign a1");
+            let result = sqlx::query(&statement).execute(&mut *transaction).await;
+            let _ = transaction.rollback().await;
+            writes.push(format!("{name}={}", outcome(result)));
+        }
+        observed.push(format!("{relation} writes as a1 {}", writes.join(" ")));
+    }
+    request.close().await;
+    let mut seeded = Vec::new();
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM public.{relation}"))
+            .fetch_one(&admin)
+            .await
+            .expect("count");
+        seeded.push(format!("{relation}={rows}"));
+    }
+    admin.close().await;
+    log.record(format!("observed={observed:#?} seeded_after={seeded:?}"));
+
+    let clean = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    log.record(format!("clean_boot={clean_error:?}"));
+    fixture.release().await;
+
+    let mut expected = Vec::new();
+    for relation in ah_local_db::SYNC_STATE_TABLES {
+        expected.push(format!(
+            "{relation} reads a1=[\"a1\"] a2=[\"a2\"] b1=[\"b1\"] org-b-claiming-a1=[] \
+             org-a-only=[] unsigned=[]"
+        ));
+        expected.push(format!(
+            "{relation} writes as a1 insert for b1=rls-denied insert for a2=rls-denied \
+             insert for org-b as a1=rls-denied give own row to a2=rls-denied update=ok:1 \
+             delete=ok:1"
+        ));
+    }
+    assert_eq!(
+        observed, expected,
+        "each member reaches its own sync state only, in its own organization"
+    );
+    assert!(
+        seeded.iter().all(|count| count.ends_with("=3")),
+        "every probe was rolled back: {seeded:?}"
+    );
+    assert_eq!(clean_error, None, "the converged posture must boot");
 }
 
 // ============================================================================

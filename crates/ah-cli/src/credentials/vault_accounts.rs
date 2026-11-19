@@ -98,6 +98,42 @@ pub fn read_snapshot(vault: &mut Vault) -> Result<VaultSnapshot> {
     Ok(snapshot)
 }
 
+/// The two-level model's view of one account: `payload` (its account
+/// entry, already opened) and the credential entries of `vault` (unlocked)
+/// that belong to it. Opens only that account's objects, so a per-object
+/// caller (the registration a pull runs once per pulled object) does not
+/// open the whole vault for each; a credential entry that does not open, or
+/// names another id, is left out as in [`read_snapshot`].
+pub fn read_account_snapshot(
+    vault: &mut Vault,
+    payload: &RegistryVaultPayload,
+) -> Result<VaultSnapshot> {
+    let name = &payload.account.name;
+    let agent = payload.account.agent;
+    let mut snapshot = VaultSnapshot {
+        accounts: vec![payload.clone()],
+        ..VaultSnapshot::default()
+    };
+    let ids: Vec<String> = vault
+        .read_sync_state()?
+        .objects
+        .keys()
+        .filter(|id| {
+            id.starts_with(ah_vault::CREDENTIAL_PREFIX)
+                && model::is_credential_object_of(id, name, agent)
+        })
+        .cloned()
+        .collect();
+    for id in ids {
+        if let Some(entry) = open_plaintext(vault, &id).and_then(|p| CredentialEntry::parse(&p)) {
+            if entry.object_id() == id {
+                snapshot.credentials.push(entry);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
 /// Overlay `snapshot` with the relay's newer versions of the two-level
 /// model's objects, read (never installed) through `client`: a publish then
 /// writes over the vault's current state even when this device has not
@@ -185,7 +221,33 @@ pub async fn refresh_view(
     vault: &mut Vault,
     config: &CredentialsConfig,
 ) -> Result<model::ProjectionReport> {
-    let snapshot = read_snapshot(vault)?;
+    refresh_view_of(vault, config, None).await
+}
+
+/// [`refresh_view`], or with `only = Some((name, agent))` the view of that
+/// one account of the vault: its entry is listed, updated or unlisted as
+/// the whole view would, from its own account, credential and status
+/// objects, and no other entry of the registry is listed, unlisted or
+/// given another account's vault state. `ah accounts enable --from-vault`
+/// restores one account and touches no other
+/// (`specs/Account-Onboarding.md` § Restore from the vault).
+pub async fn refresh_view_of(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    only: Option<(&str, AgentSoftware)>,
+) -> Result<model::ProjectionReport> {
+    let mut snapshot = read_snapshot(vault)?;
+    if let Some((name, agent)) = only {
+        snapshot
+            .accounts
+            .retain(|entry| entry.account.name == name && entry.account.agent == agent);
+        snapshot
+            .credentials
+            .retain(|entry| entry.account.name == name && entry.account.agent == agent);
+        snapshot
+            .statuses
+            .retain(|status| status.account.name == name && status.account.agent == agent);
+    }
     let mut registry = load_registry(config).await.context("load the credential registry")?;
     let before = registry.clone();
     let this_device = this_host_device_id(config);
@@ -451,29 +513,8 @@ pub async fn publish(
             Published::Copy { holder, reason } => copies.push((account, holder, reason)),
         }
     }
-    // The standing records (`specs/Account-Onboarding.md` § Synchronised):
-    // the account's own state, written by any device as a retire is, so a
-    // record set here reaches the account entry whether or not this device
-    // holds a secret of the account (a metadata entry included). The entry
-    // takes the merge of its record and the registry's
-    // (`model::account_with_standing`); an entry already carrying it is not
-    // written again.
-    for account in registry.accounts.iter().filter(|account| select(account)) {
-        let Some(standing) = account.standing.as_ref() else {
-            continue;
-        };
-        let Some(entry) = snapshot.accounts.iter().find(|entry| {
-            entry.account.name == account.name && entry.account.agent == account.agent
-        }) else {
-            // Not in the vault yet: the publish that records the account
-            // derives its entry with the registry's record.
-            continue;
-        };
-        if let Some(next) = model::account_with_standing(entry, Some(standing), &device.stamp()) {
-            seal_account_entry(vault, &mut snapshot, &next)?;
-            report.sealed.push(label_of(&account.name, account.agent));
-        }
-    }
+    let standings = seal_standings(vault, &mut snapshot, &device, &registry.accounts, select)?;
+    report.sealed.extend(standings.sealed);
     if changed_registry {
         save_registry(config, &registry).await.context("save the credential registry")?;
     }
@@ -491,6 +532,80 @@ pub async fn publish(
         ));
     }
     Ok(report)
+}
+
+/// What [`seal_standings`] did, by account label (`<agent>:<name>`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StandingSeal {
+    /// Accounts whose vault entry was sealed again with the registry's
+    /// record.
+    pub sealed: Vec<String>,
+    /// Accounts whose entry already carried it.
+    pub unchanged: Vec<String>,
+    /// Accounts with a record that have no entry in the vault yet: the
+    /// publish that records the account derives its entry with the record.
+    pub not_in_vault: Vec<String>,
+}
+
+/// Seal the standing record of every account of `accounts` that `select`
+/// accepts into its vault entry (`specs/Account-Onboarding.md` § Where the
+/// record lives): the account's own state, written by any device as a
+/// retire is, so a record set here reaches the account entry whether or not
+/// this device holds a secret of the account (a metadata entry included).
+/// The entry takes the merge of its record and the registry's
+/// (`model::account_with_standing`); an entry already carrying it is not
+/// written again. Only the account entry (`acct_<name>_<agent>`) is
+/// written, never a credential object; an entry that carries a reusable
+/// secret is resealed with that secret unchanged.
+///
+/// The one write path of the record into the vault, shared by every publish
+/// ([`publish`]) and by `ah accounts disable|enable` ([`publish_standing`]).
+fn seal_standings(
+    vault: &mut Vault,
+    snapshot: &mut VaultSnapshot,
+    device: &ThisDevice,
+    accounts: &[Account],
+    select: &(dyn Fn(&Account) -> bool + Sync),
+) -> Result<StandingSeal> {
+    let mut outcome = StandingSeal::default();
+    for account in accounts.iter().filter(|account| select(account)) {
+        let Some(standing) = account.standing.as_ref() else {
+            continue;
+        };
+        let label = label_of(&account.name, account.agent);
+        let Some(entry) = snapshot.accounts.iter().find(|entry| {
+            entry.account.name == account.name && entry.account.agent == account.agent
+        }) else {
+            outcome.not_in_vault.push(label);
+            continue;
+        };
+        match model::account_with_standing(entry, Some(standing), &device.stamp()) {
+            Some(next) => {
+                seal_account_entry(vault, snapshot, &next)?;
+                outcome.sealed.push(label);
+            }
+            None => outcome.unchanged.push(label),
+        }
+    }
+    Ok(outcome)
+}
+
+/// Seal the registry's standing record of the accounts `select` accepts
+/// into this device's vault ([`seal_standings`]), for `ah accounts
+/// disable|enable`. `vault` must be unlocked. The sealed entries are
+/// uploaded by the next push or sync, as a retire's are; `Ok(None)` when
+/// this store is not a device of the vault.
+pub async fn publish_standing(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    select: &(dyn Fn(&Account) -> bool + Sync),
+) -> Result<Option<StandingSeal>> {
+    let Some(device) = ThisDevice::read(vault, config) else {
+        return Ok(None);
+    };
+    let mut snapshot = read_snapshot(vault)?;
+    let registry = load_registry(config).await.context("load the credential registry")?;
+    seal_standings(vault, &mut snapshot, &device, &registry.accounts, select).map(Some)
 }
 
 /// What publishing one account did.

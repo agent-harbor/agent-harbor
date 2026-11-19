@@ -13,12 +13,6 @@ import type {
   SessionEvent,
   BranchMaintenanceStatusResponse,
   StartingPointImageGcStatusResponse,
-  ThinkingEvent,
-  ToolExecutionEvent,
-  FileEditEvent,
-  SessionFileReadEvent,
-  SessionUserInputEvent,
-  PipelineStage as ApiPipelineStage,
 } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '../../components/task-details/file-types';
 
@@ -54,6 +48,8 @@ export const mockSession: Session = {
   agent: {
     type: 'claude-code',
     version: 'latest',
+    // The feed's sender of the agent's rows: "Opus 4.7" (the April design).
+    settings: { model: 'claude-opus-4-7' },
   },
   links: {
     self: `/api/v1/sessions/${SESSION_ID}`,
@@ -204,125 +200,6 @@ export const mockStartingPointImageGcStatus: StartingPointImageGcStatusResponse 
     status: 'not-run',
     message: 'startup image reconciliation has not run for this tenant yet',
   },
-};
-
-// =============================================================================
-// Event fixtures
-// =============================================================================
-
-export const mockEvents: SessionEvent[] = [
-  {
-    type: 'user_input',
-    sessionId: SESSION_ID,
-    content: 'Implement OAuth2 authentication with refresh tokens',
-    input_type: 'text',
-    ts: '2026-01-26T10:22:00Z',
-  } satisfies SessionUserInputEvent,
-
-  {
-    type: 'thinking',
-    sessionId: SESSION_ID,
-    thought:
-      "I'll analyze the existing auth module and implement OAuth2 with PKCE flow and refresh token rotation...",
-    ts: '2026-01-26T10:23:15Z',
-  } satisfies ThinkingEvent,
-
-  {
-    type: 'file_read',
-    sessionId: SESSION_ID,
-    file_path: 'src/auth/index.ts',
-    start_line: 1,
-    end_line: 45,
-    ts: '2026-01-26T10:23:28Z',
-  } satisfies SessionFileReadEvent,
-
-  {
-    type: 'file_read',
-    sessionId: SESSION_ID,
-    file_path: 'src/auth/token.ts',
-    start_line: 12,
-    end_line: 38,
-    ts: '2026-01-26T10:23:30Z',
-  } satisfies SessionFileReadEvent,
-
-  {
-    type: 'thinking',
-    sessionId: SESSION_ID,
-    thought:
-      'The existing token module handles basic JWT creation. I need to extend it with refresh token support and add a TokenStore for persistent storage.',
-    ts: '2026-01-26T10:23:45Z',
-  } satisfies ThinkingEvent,
-
-  {
-    type: 'user_input',
-    sessionId: SESSION_ID,
-    content:
-      'Make sure to use PKCE flow instead of plain client credentials — we need it for the mobile app too',
-    input_type: 'text',
-    user_name: 'Alice',
-    ts: '2026-01-26T10:23:50Z',
-  } satisfies SessionUserInputEvent,
-
-  {
-    type: 'file_edit',
-    sessionId: SESSION_ID,
-    file_path: 'src/auth/oauth2.ts',
-    lines_added: 25,
-    lines_removed: 3,
-    ts: '2026-01-26T10:24:00Z',
-  } satisfies FileEditEvent,
-
-  {
-    type: 'file_edit',
-    sessionId: SESSION_ID,
-    file_path: 'src/config.ts',
-    lines_added: 5,
-    lines_removed: 1,
-    ts: '2026-01-26T10:24:01Z',
-  } satisfies FileEditEvent,
-
-  {
-    type: 'file_edit',
-    sessionId: SESSION_ID,
-    file_path: 'tests/auth.test.ts',
-    lines_added: 120,
-    lines_removed: 0,
-    ts: '2026-01-26T10:24:02Z',
-  } satisfies FileEditEvent,
-
-  {
-    type: 'tool_execution',
-    sessionId: SESSION_ID,
-    tool_name: 'bash',
-    tool_args: { command: "cat src/auth/oauth2.ts | grep -n 'async' | head -5" },
-    tool_output: `4:export async function authenticate(config: AuthConfig): Promise<Token> {\n14:      const refreshed = await refreshToken(existing.refreshToken, config);\n22:  const response = await fetch(config.tokenUrl, {\n32:  const token = await createToken(response);\n33:  await tokenStore.save(token);`,
-    exit_code: 0,
-    pipeline_stages: [
-      { command: 'cat', exit_code: 0, output_bytes: 1240, skipped: false },
-      { command: 'grep', exit_code: 0, output_bytes: 186, skipped: false },
-      { command: 'head', exit_code: 0, output_bytes: 186, skipped: false },
-    ] satisfies ApiPipelineStage[],
-    ts: '2026-01-26T10:24:10Z',
-  } satisfies ToolExecutionEvent,
-
-  {
-    type: 'tool_execution',
-    sessionId: SESSION_ID,
-    tool_name: 'bash',
-    tool_args: { command: 'npx tsc --noEmit' },
-    exit_code: 0,
-    ts: '2026-01-26T10:24:15Z',
-  } satisfies ToolExecutionEvent,
-];
-
-/** The currently running command (shown as hero card). */
-export const mockActiveEvent: ToolExecutionEvent = {
-  type: 'tool_execution',
-  sessionId: SESSION_ID,
-  tool_name: 'bash',
-  tool_args: { command: 'npx vitest run tests/auth.test.ts' },
-  exit_code: 0,
-  ts: '2026-01-26T10:24:30Z',
 };
 
 // =============================================================================

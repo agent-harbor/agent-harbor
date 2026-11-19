@@ -613,6 +613,14 @@ fn materialize_and_apply_for_session(
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
+    // Department SaaS Connectors operator decision F3 (2026-11-15): a
+    // `third_party_no_store` session gets no connector credential until the
+    // out-of-uid broker serves connector hosts (M8). Refused first, before
+    // anything is translated, written or injected.
+    ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        ah_config_types::session_trust::third_party_grant_presence_from_env(),
+    )?;
     // Department SaaS Connectors operator decision C (2026-11-08): a connector
     // with write-gated tools whose credential this launch would inject into the
     // sandbox in cleartext is refused before anything is translated or written,
@@ -763,26 +771,13 @@ pub fn department_shield_for_launch(
     route: &LlmTrafficRoute,
 ) -> Result<Vec<ShieldPattern>> {
     let patterns = connector_shield_patterns(resolved)?;
-    if let (false, LlmTrafficRoute::Unshielded { why }) = (patterns.is_empty(), route) {
-        let declaring: Vec<&str> = resolved
-            .iter()
-            .filter(|item| {
-                item.extra
-                    .manifest
-                    .connector_policy
-                    .as_ref()
-                    .is_some_and(|policy| !policy.shield_patterns.is_empty())
-            })
-            .map(|item| item.extra.name())
-            .collect();
-        let names: Vec<&str> = patterns.iter().map(|pattern| pattern.name()).collect();
-        bail!(
-            "refusing to launch: connector(s) {declaring:?} declare shield_patterns {names:?}, \
-             which run in the session's LLM proxy, but this launch's LLM traffic does not pass \
-             through a shielding proxy ({why}). The connectors' data would reach the provider \
-             untokenized; launch with request capture on (no --no-monitoring, no provider \
-             endpoint override, no --llm-api-proxy-url), or without these connectors"
-        );
+    if let LlmTrafficRoute::Unshielded { why } = route {
+        // The refusal and its wording are shared with the REST server's task
+        // launch and the remote-executor delivery, which refuse the same way.
+        ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
+            resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+            why,
+        )?;
     }
     Ok(patterns)
 }
@@ -1288,20 +1283,58 @@ pub fn materialize_apply_and_inject_with_options(
 }
 
 /// Resolve every `ah-extra-credential:<name>` placeholder in `config.env_vars`
-/// to the real decrypted secret from the (unlocked) vault.
-///
-/// The placeholder carries the Extra credential's `name`; the vault stores
-/// service credentials keyed by `(name, service)`. Because an Extra manifest
-/// does not carry a `service`, the injector resolves the service by opening each
-/// sealed service credential and matching the payload's `name` field — exactly
-/// one match is injected, zero is a fail-closed missing-secret error, and more
-/// than one is a fail-closed ambiguity.
+/// to the real decrypted secret from the (unlocked) vault, matching each
+/// vault entry by its sealed `name` alone ([`open_declared_secret`] with no
+/// declared service). [`inject_credentials`] resolves the placeholders with
+/// the services the resolved Extensions declare instead.
 ///
 /// Returns the number of placeholders resolved. Secrets are written only into
 /// the in-memory `config.env_vars`, never to disk.
 pub fn resolve_credential_placeholders(
     config: &mut AgentLaunchConfig,
     vault: &mut Vault,
+) -> Result<usize> {
+    resolve_declared_credential_placeholders(config, vault, &DeclaredServices::new())
+}
+
+/// The vault service each declared credential name is sealed under, as the
+/// resolved Extensions' `[[credentials]]` declare it (operator decision H):
+/// `Some` when the manifest names a `service` (every `saas-connector`
+/// credential does), `None` when it does not.
+type DeclaredServices = BTreeMap<String, Option<String>>;
+
+/// Collect [`DeclaredServices`] over `resolved`. The env placeholder carries
+/// only the credential's name, so two Extensions that declare one name under
+/// different services could not say which entry a placeholder means: that
+/// launch is refused rather than guessed.
+fn declared_services(resolved: &[ResolvedExtra]) -> Result<DeclaredServices> {
+    let mut services = DeclaredServices::new();
+    for item in resolved {
+        for credential in &item.extra.manifest.credentials {
+            match services.get(&credential.name) {
+                Some(existing) if existing != &credential.service => bail!(
+                    "Extra credential '{}' is declared under different vault services ({} and \
+                     {}) by the Extensions of this launch; refusing to guess which one to inject",
+                    credential.name,
+                    existing.as_deref().unwrap_or("any"),
+                    credential.service.as_deref().unwrap_or("any")
+                ),
+                Some(_) => {}
+                None => {
+                    services.insert(credential.name.clone(), credential.service.clone());
+                }
+            }
+        }
+    }
+    Ok(services)
+}
+
+/// [`resolve_credential_placeholders`] with each placeholder's credential
+/// looked up under the vault service `services` declares for its name.
+fn resolve_declared_credential_placeholders(
+    config: &mut AgentLaunchConfig,
+    vault: &mut Vault,
+    services: &DeclaredServices,
 ) -> Result<usize> {
     let needed: Vec<(usize, String)> = config
         .env_vars
@@ -1319,16 +1352,53 @@ pub fn resolve_credential_placeholders(
     }
 
     for (index, name) in &needed {
-        let secret = open_service_secret_by_name(vault, name)?;
+        let service = services.get(name).and_then(Option::as_deref);
+        let secret = open_declared_secret(vault, name, service)?;
         config.env_vars[*index].1 = secret;
     }
 
     Ok(needed.len())
 }
 
+/// Open the sealed secret of the declared credential `name`.
+///
+/// With a declared `service` (operator decision H) exactly the vault entry
+/// `(name, service)` is opened: an entry of the same name under another
+/// service is a different credential and is never injected in its place.
+/// Without one, the vault entries whose sealed `name` matches are searched
+/// ([`open_service_secret_by_name`]). Either way a missing entry fails closed.
+fn open_declared_secret(vault: &mut Vault, name: &str, service: Option<&str>) -> Result<String> {
+    let Some(service) = service else {
+        return open_service_secret_by_name(vault, name);
+    };
+    let ids = vault
+        .service_credential_ids()
+        .map_err(|e| anyhow!("listing vault service credentials: {e}"))?;
+    if !ids.contains(&ah_vault::svc_object_id(name, service)) {
+        bail!(
+            "Extra credential '{name}' (service '{service}') is not present in the vault: run \
+             `ah credentials add --service {service} --credential {name}` \
+             (fail-closed: refusing to launch with a missing secret)"
+        );
+    }
+    let bytes = zeroize::Zeroizing::new(
+        vault
+            .open_service_credential(name, service)
+            .map_err(|e| anyhow!("opening vault service credential '{service}:{name}': {e}"))?,
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("parsing vault service credential '{service}:{name}': {e}"))?;
+    value
+        .get("secret")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("vault service credential '{service}:{name}' has no 'secret' field"))
+}
+
 /// Open the single vault service credential whose payload `name` matches, and
 /// return its `secret` field. Fails closed on zero (missing) or many (ambiguous)
-/// matches so a launch never proceeds with an absent or wrong secret.
+/// matches so a launch never proceeds with an absent or wrong secret. Used for
+/// a credential whose manifest declares no `service`.
 fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> {
     let ids = vault
         .service_credential_ids()
@@ -1440,8 +1510,11 @@ pub fn inject_credentials(
     config: &mut AgentLaunchConfig,
     vault: &mut Vault,
 ) -> Result<CredentialInjection> {
+    // The vault service each credential is sealed under, where its manifest
+    // declares one (operator decision H).
+    let services = declared_services(resolved)?;
     // Env placeholders first (in-memory only; nothing to unwind on later error).
-    let env_injected = resolve_credential_placeholders(config, vault)?;
+    let env_injected = resolve_declared_credential_placeholders(config, vault, &services)?;
 
     let home_dir = config.home_dir.clone();
     let keychain = SessionKeychain::for_session(&home_dir);
@@ -1456,7 +1529,11 @@ pub fn inject_credentials(
                     // Handled by resolve_credential_placeholders above.
                     InjectTarget::Env(_) => {}
                     InjectTarget::File(rel_path) => {
-                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let secret = open_declared_secret(
+                            vault,
+                            &credential.name,
+                            credential.service.as_deref(),
+                        )?;
                         let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
                             .with_context(|| {
                             format!(
@@ -1467,7 +1544,11 @@ pub fn inject_credentials(
                         secrets.push(injected);
                     }
                     InjectTarget::Keychain(entry) => {
-                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let secret = open_declared_secret(
+                            vault,
+                            &credential.name,
+                            credential.service.as_deref(),
+                        )?;
                         let injected =
                             keychain.store(entry, secret.as_bytes()).with_context(|| {
                                 format!(
@@ -2679,7 +2760,7 @@ mod tests {
         store.add(
             "stripe-finance",
             &format!(
-                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
                  inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
                 ah_extensions::test_support::STRIPE_FINANCE_TOML
             ),
@@ -2762,6 +2843,106 @@ mod tests {
             std::fs::read_dir(&root).unwrap().count(),
             0,
             "nothing was materialized"
+        );
+    }
+
+    /// Operator decision F3 (Department SaaS Connectors M7d): under a
+    /// third-party grant (`AH_THIRD_PARTY_GRANT`, the session is
+    /// `third_party_no_store`) the CLI launch path refuses a connector that
+    /// declares a credential, here a read-only one that decision C lets
+    /// through, before anything is translated, written or injected, naming
+    /// the connector and M8. Under the same grant a connector without a
+    /// credential launches, and without the grant the credentialed one
+    /// launches. Real manifests on disk, the real resolver and materializer;
+    /// the injection step is the caller's closure, and the claim is that it
+    /// never runs on the refused launch.
+    ///
+    /// A launch that admits a connector resolves the gateway's `ah` and
+    /// creates the connector proposal directory beside the daemon database.
+    /// The fixtures declare no MCP server, so the gateway is never run: it is
+    /// pointed at an absolute path that is never executed, and the database
+    /// path at the test's own directory, so nothing outside it is touched.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_third_party_no_store_session_follows_the_decided_broker_rule() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        let keyed = format!(
+            "{}\n[[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
+            shielded_connector("ledger-keyed", &[])
+        );
+        let resolved = resolve_from_store(
+            temp.path(),
+            &[
+                ("ledger-keyed", keyed),
+                ("ledger-open", shielded_connector("ledger-open", &[])),
+            ],
+        );
+        let only = |name: &str| -> Vec<ResolvedExtra> {
+            resolved.iter().filter(|item| item.extra.name() == name).cloned().collect()
+        };
+        let launch = |set: &[ResolvedExtra], root: &Path, injected: &std::cell::Cell<bool>| {
+            std::fs::create_dir_all(root).unwrap();
+            let mut config = AgentLaunchConfig::new(root);
+            materialize_apply_and_inject_with_options(
+                set,
+                AgentSoftware::CursorCli,
+                "Cursor Agent 2026.04.08-a41fba1",
+                root,
+                &mut config,
+                &BTreeMap::new(),
+                Some("session-1"),
+                |_| {
+                    injected.set(true);
+                    Ok(CredentialInjection::default())
+                },
+            )
+            .map(|_| config)
+        };
+
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+        let root = temp.path().join("refused");
+        let injected = std::cell::Cell::new(false);
+        let err = launch(&only("ledger-keyed"), &root, &injected)
+            .expect_err("a credentialed connector is refused in a third_party_no_store session");
+        let message = format!("{err:#}");
+        assert!(message.contains("[\"ledger-keyed\"]"), "{message}");
+        assert!(
+            message.contains("third_party_no_store") && message.contains("M8"),
+            "{message}"
+        );
+        assert!(!injected.get(), "no credential was injected");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+
+        let injected = std::cell::Cell::new(false);
+        launch(&only("ledger-open"), &temp.path().join("open"), &injected)
+            .expect("a connector without a credential launches under the grant");
+
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        let injected = std::cell::Cell::new(false);
+        let config = launch(
+            &only("ledger-keyed"),
+            &temp.path().join("trusted"),
+            &injected,
+        )
+        .expect("a credentialed connector launches in a trusted-local session");
+        assert!(
+            injected.get(),
+            "the trusted-local launch reached credential injection"
+        );
+        assert!(
+            config.env_vars.iter().any(|(key, _)| key == "LEDGER_API_KEY"),
+            "the credential's placeholder reached the launch configuration"
         );
     }
 
@@ -3023,6 +3204,60 @@ mod tests {
             extra,
             dir,
         }
+    }
+
+    /// Operator decision H: a credential whose manifest declares `service` is
+    /// opened as exactly the vault entry `(name, service)`. A same-named entry
+    /// under another service (which the name-only match would have injected,
+    /// or refused as ambiguous) is never injected in its place; with only that
+    /// entry sealed the launch fails closed naming the declared service. Real
+    /// temporary vault, the real injector.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_declared_service_selects_the_one_vault_entry_injected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let declared = "DECLARED-SERVICE-SECRET-7731";
+        let other = "OTHER-SERVICE-SECRET-1377";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "svc-pass", "ledger-key", "other-svc", other);
+        let manifest = "name = \"ledger\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+             [[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\n\
+             kind = \"bearer_token\"\ninject_as = { env = \"LEDGER_TOKEN\" }\n";
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("ledger"),
+            "ledger",
+            manifest,
+        )];
+        let launch = |vault: &mut Vault| {
+            let mut config = AgentLaunchConfig::new(temp.path().join("home"));
+            config.env_vars.push((
+                "LEDGER_TOKEN".to_string(),
+                format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}ledger-key"),
+            ));
+            inject_credentials(&resolved, &mut config, vault).map(|_| config)
+        };
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("svc-pass").unwrap();
+        let error = launch(&mut vault).expect_err("only another service's entry is sealed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("service 'ledger'") && message.contains("not present"),
+            "{message}"
+        );
+        assert!(!message.contains(other));
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": "ledger-key", "service": "ledger", "kind": "bearer_token", "secret": declared,
+        }))
+        .unwrap();
+        vault.seal_service_credential("ledger-key", "ledger", &payload).unwrap();
+        let config = launch(&mut vault).expect("the declared entry is injected");
+        let injected = &config.env_vars.iter().find(|(k, _)| k == "LEDGER_TOKEN").unwrap().1;
+        assert_eq!(
+            injected, declared,
+            "the declared service's entry, not the other one"
+        );
     }
 
     /// The real File injector: an `inject_as = { file = … }` credential writes the

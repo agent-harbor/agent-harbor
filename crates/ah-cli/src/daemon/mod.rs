@@ -266,7 +266,11 @@ pub enum DaemonSubcommands {
     /// Sets `daemon.accept-remote-tasks` and asks the running daemon to
     /// reconcile now. A config key and a data row; no unit, no privilege.
     RemoteTasks(modes::RemoteTasksArgs),
-    /// Run the unified Agent Harbor daemon (M2 skeleton).
+    /// Run the per-user daemon. Hidden: it is the argv Agent Harbor's own
+    /// on-demand spawn runs (`ah daemon serve --daemon-child`,
+    /// `specs/Auto-Daemonization.md` AD-AREQ7); a person who
+    /// runs it is told it is deprecated.
+    #[command(hide = true)]
     Serve(Box<ServeArgs>),
     /// Print whether the daemon is running based on the PID file.
     Status(StatusArgs),

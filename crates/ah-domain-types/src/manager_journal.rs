@@ -193,8 +193,8 @@ mod tests {
             .expect("a diagnostic list")
             .iter()
             // Diagnostics with a null rule id came from checks that remain
-            // Agent Harbor policy (`#+PROPERTY:`, Verification entries); the
-            // schema is answerable for the rest.
+            // Agent Harbor policy (`#+PROPERTY:`, Verification uniqueness);
+            // the schema is answerable for the rest.
             .filter_map(|d| {
                 Some(Expected {
                     rule_id: d["rule_id"].as_str()?.to_owned(),
@@ -226,7 +226,7 @@ mod tests {
     ///    split-page and refinement-ledger fixtures (each also in a CRLF
     ///    variant). The schema must reproduce every schema-owned diagnostic —
     ///    rule ID, severity, line and message — in the same order.
-    /// 2. Query and lossless mutation through oq-core on a milestones fixture
+    /// 2. Query and lossless mutation through `oq_core` on a milestones fixture
     ///    and a journal entry fixture, with exact parsed properties and lines.
     /// 3. An `--ah-lib-overlay` copy of each schema adds a rule and a
     ///    subsection prefix; the overlay is resolved by `ah-lib-loader` at run
@@ -268,6 +268,7 @@ mod tests {
             baseline.keys()
         );
         let mut rules_seen = std::collections::BTreeSet::new();
+        let mut spec_change_records = 0;
         for (stem, mode) in modes {
             let name = format!("{stem}.parity.org");
             let lf = read(&format!("{fixture_dir}/{name}"));
@@ -283,8 +284,14 @@ mod tests {
                     expected_list(&legacy["errors"]),
                     "{key}: errors differ from the legacy lint suite"
                 );
+                // `spec-changes.record` was added after the baseline was
+                // frozen; its warnings are counted, not compared.
+                let (records, warnings): (Vec<_>, Vec<_>) = actual_list(&report, Severity::Warning)
+                    .into_iter()
+                    .partition(|d| d.rule_id == "spec-changes.record");
+                spec_change_records += records.len();
                 assert_eq!(
-                    actual_list(&report, Severity::Warning),
+                    warnings,
                     expected_list(&legacy["warnings"]),
                     "{key}: warnings differ from the legacy lint suite"
                 );
@@ -302,10 +309,14 @@ mod tests {
             "sections.prohibited",
             "sections.required",
             "sections.split-metadata",
+            "spec-changes.record",
             "title.missing",
             "title.suffix",
+            "verification.entry",
         ];
         assert_eq!(rules_seen.into_iter().collect::<Vec<_>>(), all_rules);
+        // The fleet plan snapshot's 40 records, in both line-ending forms.
+        assert_eq!(spec_change_records, 80);
 
         // --- 2. Query and lossless mutation ----------------------------------
         let plan = read(&format!("{fixture_dir}/inline-valid.parity.org"));

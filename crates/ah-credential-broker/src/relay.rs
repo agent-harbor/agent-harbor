@@ -454,6 +454,19 @@ fn contains_ref_prefix(bytes: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+/// Whether a header **name** carries the placeholder prefix, in any ASCII
+/// case, with or without its trailing `:`.
+///
+/// A field name is a token, which cannot contain `:` (RFC 9110 §5.1), so an
+/// HTTP/1.1 parser splits the line `ah_broker_ref:svc:cred` at its first
+/// colon into the name `ah_broker_ref` and the value `svc:cred`. Matching the
+/// full prefix would therefore never fire on a name a running broker parsed;
+/// matching the name part alone refuses that split placeholder too.
+fn contains_ref_name_marker(bytes: &[u8]) -> bool {
+    let needle = BROKER_REF_PREFIX.trim_end_matches(':').as_bytes();
+    bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Why the relay refused to substitute. No payload carries a secret.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SubstitutionRefusal {
@@ -961,6 +974,20 @@ impl ConnectorRelay {
         self.refreshes
     }
 
+    /// Every host some binding may release its credential to, deduplicated and
+    /// sorted. An egress broker accepts a tunnel only to one of these: a host no
+    /// bound connector allows gets neither a credential nor a route.
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = self
+            .bindings
+            .values()
+            .flat_map(|binding| binding.policy.hosts().iter().cloned())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
+
     /// The placeholder for a binding, if one exists. The only credential-shaped
     /// value that may be given to the sandbox.
     pub fn placeholder(&self, service: &str, credential: &str) -> Option<String> {
@@ -1042,7 +1069,7 @@ impl ConnectorRelay {
             Vec::with_capacity(request.headers.len());
         let mut distinct: Vec<BrokerRef> = Vec::new();
         for (name, value) in request.headers {
-            if contains_ref_prefix(name.as_bytes()) {
+            if contains_ref_name_marker(name.as_bytes()) {
                 return Err(SubstitutionRefusal::PlaceholderOutsideHeaderValues {
                     location: "header_name",
                 });
@@ -2102,6 +2129,18 @@ mod connector_tests {
                 vec![(
                     "x-ah_broker_ref:quickbooks:qbo-oauth".to_string(),
                     "v".to_string(),
+                )],
+                b"",
+            ),
+            // The same placeholder as an HTTP/1.1 parser splits it: the field
+            // name ends at the first `:`, so the name carries the prefix
+            // without its colon and the value carries `<svc>:<cred>`.
+            (
+                "header_name",
+                "/q",
+                vec![(
+                    "AH_Broker_Ref".to_string(),
+                    "quickbooks:qbo-oauth".to_string(),
                 )],
                 b"",
             ),

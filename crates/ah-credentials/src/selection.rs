@@ -184,8 +184,10 @@ pub struct PolicyWeights {
     /// ([`AccountCandidate::overdue_target_seconds`]) replaces it for that
     /// account.
     pub overdue_target_seconds: f64,
-    /// `τ` of the overdue boost: its time constant, in seconds. Default 1
-    /// day (a hypothesis of experiment `X14`).
+    /// `τ` of the overdue boost: its time constant, in seconds. Default half
+    /// a day, the operator's choice of 2026-11-17 from the `X14` grid
+    /// (`specs/Credentials-Management.md` § Expiry-weighted ordering); the
+    /// one source of the default, which every site reads.
     pub overdue_tau_seconds: f64,
     /// The unused weekly share below which an account has no quota left to
     /// spend and the boost is neutral: 2 %, as in `SEL-T-504`.
@@ -210,7 +212,7 @@ impl Default for PolicyWeights {
                 crate::selection_admission::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT,
             w_overdue: 2_500.0,
             overdue_target_seconds: 2.0 * 86_400.0,
-            overdue_tau_seconds: 86_400.0,
+            overdue_tau_seconds: 0.5 * 86_400.0,
             overdue_floor_fraction: 0.02,
             admission_min_headroom: AT_LIMIT_FRACTION,
         }
@@ -218,6 +220,21 @@ impl Default for PolicyWeights {
 }
 
 impl PolicyWeights {
+    /// The base weights under the operator's configured
+    /// `[credentials.selection] max-concurrent-per-account`: the shipped
+    /// defaults with that cap, never below 1 (a cap of 0 would exclude every
+    /// account). `None` (unset) keeps the shipped cap. The one place both
+    /// selection sites (the local launcher and the proxy host) turn the
+    /// configured cap into weights (`MAS-INV7`, `MAS-CON1`).
+    pub fn with_configured_cap(max_concurrent_per_account: Option<u32>) -> Self {
+        let shipped = Self::default();
+        Self {
+            max_concurrent_per_account: max_concurrent_per_account
+                .map_or(shipped.max_concurrent_per_account, |cap| cap.max(1)),
+            ..shipped
+        }
+    }
+
     /// The combined spread (largest possible total minus smallest) of the
     /// score terms the overdue boost must dominate: `weekly_pressure`,
     /// `new_window_bonus`, `five_hour_risk` at the lowest headroom admission
@@ -661,7 +678,7 @@ fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -
 /// when both are present, so a reading that carries counts scores exactly as
 /// it did before percentages were read. `None` when the window reports
 /// neither, which every component reads as "no telemetry".
-fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+pub fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
     match (rl.requests_limit, rl.requests_remaining) {
         (Some(limit), Some(remaining)) if limit > 0 => {
             Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))
@@ -874,7 +891,8 @@ impl CandidateGate {
 ///    account the gate denies is not a candidate for that slot. The
 ///    concurrency bound is [`AdmissionInputs::no_telemetry_cap`] (the
 ///    configured cap unless the caller lowers it) while the account's gate is
-///    unavailable, and the configured cap, as a fail-safe, while it decides
+///    unavailable for a window it cannot read, and the configured cap while
+///    it decides (as a fail-safe) or the account has no binding window
 ///    ([`concurrency_bound`], `OD-10`);
 /// 3. and 4. the ranking of what is left: the fewest slots of this call, then
 ///    the preference tier, then the score with the overdue boost.
@@ -882,11 +900,17 @@ impl CandidateGate {
 /// A later stage only reorders what an earlier one left (`MAS-INV2`,
 /// `MAS-INV28`). Slots are placed one at a time and each placed slot joins
 /// its account's live set before the next is tested (`#mas-admission`
-/// § Several slots). When nothing passes and at least one account was denied
-/// (not merely at the cap), an interactive launch is placed on the account
-/// with the lowest load (`five_hour_override`), and any other launch waits
-/// ([`AdmittedSelection::deferred`]). Without `admission` the pipeline is the
-/// shipped one exactly: no gate, and the configured cap.
+/// § Several slots). The gate tests an account at its concurrency bound too:
+/// such an account takes no slot, and if the gate denies it, it is a denied
+/// account like any other, which no fallback of either site chooses (the
+/// manager decision of 2026-11-16, `MAS-INV2`, `MAS-CON3`). When nothing
+/// passes and at least one account was denied (at its bound or not), an
+/// interactive launch is placed on the denied account with the lowest load
+/// (`five_hour_override`), and any other launch waits
+/// ([`AdmittedSelection::deferred`]). An account that is only at its bound,
+/// and not denied, is left to the caller's shipped fallbacks. Without
+/// `admission` the pipeline is the shipped one exactly: no gate, and the
+/// configured cap.
 #[allow(clippy::too_many_arguments)]
 fn run_selection(
     candidates: &[AccountCandidate],
@@ -928,8 +952,14 @@ fn run_selection(
     };
 
     // Stage 1. Scores are computed in candidate order so `candidate_index`
-    // is stable.
+    // is stable. With the admission stage, an account excluded only by its
+    // concurrency bound is kept aside (`at_bound`): it can take no slot, but
+    // stage 2 still tests it, so that the gate's denial of an account at its
+    // cap is a denial like any other (manager decision 2026-11-16, `MAS-INV2`,
+    // `MAS-CON3`): no fallback of either site may then choose it, and it
+    // counts for the no-pass rule.
     let preferred_index = Some(rotation.peek_next_index(agent, candidates.len()));
+    let mut at_bound: Vec<(usize, f64)> = Vec::new();
     let mut scored: Vec<(usize, f64)> = candidates
         .iter()
         .enumerate()
@@ -937,6 +967,11 @@ fn run_selection(
             let score = score_without_cap(candidate, weights, now, preferred_index, idx)?;
             let decision = gates[idx].as_ref().map(|gate| gate.decide(now_ms, &cfg));
             if candidate.concurrent_sessions >= bound_of(decision.as_ref()) {
+                // An account held at a limit (FC10) is not a candidate for
+                // stage 2 either.
+                if decision.is_some() && candidates[idx].limits.limited_until(now).is_none() {
+                    at_bound.push((idx, score));
+                }
                 return None;
             }
             // Concentrate-to-unlock: override the normal spread/preserve
@@ -949,7 +984,7 @@ fn run_selection(
             Some((idx, score + bonus))
         })
         .collect();
-    if scored.is_empty() {
+    if scored.is_empty() && at_bound.is_empty() {
         return out;
     }
     // Accounts known to be at a limit (FC10): while any eligible candidate is
@@ -997,7 +1032,9 @@ fn run_selection(
         let mut best_score: f64 = f64::NEG_INFINITY;
         // The accounts stage 2 denies for this slot: (index, load, live, score).
         let mut denied: Vec<(usize, f64, u32, f64)> = Vec::new();
-        for (idx, score) in &scored {
+        // The accounts at their bound come last: none of them can be ranked,
+        // and the gate tests them only for its denial.
+        for (idx, score) in scored.iter().chain(&at_bound) {
             let cand = &candidates[*idx];
             let name = cand.account.name.as_str();
             let already = assigned_now.get(name).copied().unwrap_or(0);
@@ -1012,19 +1049,23 @@ fn run_selection(
                 }
                 None => None,
             };
+            // A denial counts whether or not the account is also at its
+            // bound (manager decision 2026-11-16): it goes on the denied
+            // list, which no fallback may choose from.
+            if let Some(AdmissionOutcome::Denied { load }) = decision.as_ref().map(|d| d.outcome) {
+                denied.push((*idx, load, live, *score));
+                continue;
+            }
             if live >= bound_of(decision.as_ref()) {
                 continue;
             }
             let admitted_as = match decision.as_ref().map(|d| d.outcome) {
-                Some(AdmissionOutcome::Denied { load }) => {
-                    denied.push((*idx, load, live, *score));
-                    continue;
-                }
                 Some(AdmissionOutcome::Admitted { load }) => Some(SlotAdmission::Admitted { load }),
                 Some(AdmissionOutcome::Unavailable { why }) => {
                     Some(SlotAdmission::Unavailable { why })
                 }
-                None => None,
+                // A denial was set aside above.
+                Some(AdmissionOutcome::Denied { .. }) | None => None,
             };
             // Stages 3 and 4: rank only what stage 2 left.
             let tier = tier_of(*idx);
@@ -1756,6 +1797,31 @@ pub fn plan_concentrate_to_unlock(
 
 #[cfg(test)]
 mod tests {
+    /// The configured cap becomes the weights' cap at both selection sites:
+    /// unset keeps the shipped 2, 0 is lifted to 1, any other value stands, and
+    /// nothing else in the weights moves.
+    #[test]
+    fn t_with_configured_cap_applies_the_cap_and_nothing_else() {
+        let shipped = PolicyWeights::default();
+        assert_eq!(shipped.max_concurrent_per_account, 2);
+        assert_eq!(
+            PolicyWeights::with_configured_cap(None).max_concurrent_per_account,
+            2
+        );
+        assert_eq!(
+            PolicyWeights::with_configured_cap(Some(0)).max_concurrent_per_account,
+            1
+        );
+        assert_eq!(
+            PolicyWeights::with_configured_cap(Some(25)).max_concurrent_per_account,
+            25
+        );
+        let widened = PolicyWeights::with_configured_cap(Some(25));
+        assert_eq!(widened.w_overdue, shipped.w_overdue);
+        assert_eq!(widened.overdue_tau_seconds, shipped.overdue_tau_seconds);
+        assert_eq!(widened.w_pressure, shipped.w_pressure);
+    }
+
     use super::*;
     use crate::account_limits::InMemoryLimitSnapshots;
     use crate::types::{RateLimitInfo, VerifyResult};
@@ -3355,9 +3421,9 @@ mod tests {
 
     /// `B * (exp(o / τ) - 1) / (exp(O / τ) - 1)` from the specification,
     /// written independently of the implementation: `o` and `O` in hours,
-    /// `τ` of one day, the window a week long and the target 2 days in.
+    /// `τ` of half a day (the default), the window a week long and the target 2 days in.
     fn specified_boost(scale: f64, hours_to_reset: f64) -> f64 {
-        let (window, target, tau) = (168.0, 48.0, 24.0);
+        let (window, target, tau) = (168.0, 48.0, 12.0);
         let past_target = (window - hours_to_reset - target).clamp(0.0, window - target);
         scale * ((past_target / tau).exp() - 1.0) / (((window - target) / tau).exp() - 1.0)
     }
@@ -3379,7 +3445,8 @@ mod tests {
     ///   boost.
     /// * 517: an account admission refused (held at a limit, at the cap,
     ///   inactive, in back-off) is not chosen however large its boost, and
-    ///   the boost adds no candidate.
+    ///   the boost adds no candidate (a boosted account at the cap does not
+    ///   count as a free account that would drop the held ones).
     /// * 521: no weekly reading is neutral (`acct-c` is not taken as the
     ///   earliest reset); `acct-d`, with no 5-hour limit, is neither refused
     ///   nor given a 5-hour window and is ordered by its weekly reset.
@@ -3600,7 +3667,25 @@ mod tests {
             pick_one(&[a_held.clone(), b_held.clone()], 0).as_deref(),
             Some("acct-b")
         );
-        assert_eq!(pick_one(&[b_held, a_held], 0).as_deref(), Some("acct-b"));
+        assert_eq!(
+            pick_one(&[b_held.clone(), a_held], 0).as_deref(),
+            Some("acct-b")
+        );
+        // A boosted account at the cap is no candidate, so it does not count
+        // as the free account that would drop the held ones: the held
+        // `acct-b` is still chosen. Letting the boost past the stage-1 cap
+        // check alone (MUT-89) makes `acct-a` that free account, so `acct-b`
+        // is dropped and nothing is chosen.
+        let mut a_at_cap_free = acct_a();
+        a_at_cap_free.concurrent_sessions = weights.max_concurrent_per_account;
+        assert!(a_at_cap_free.limits.limited_until(now()).is_none());
+        assert!(overdue_boost(&a_at_cap_free, &weights, now()) > 0.0);
+        for preferred in 0..2 {
+            assert_eq!(
+                pick_one(&[a_at_cap_free.clone(), b_held.clone()], preferred).as_deref(),
+                Some("acct-b")
+            );
+        }
         // The hard exclusions come first: at the cap, inactive, in back-off,
         // credential expired. Each is a boosted candidate that is not chosen
         // and not added.

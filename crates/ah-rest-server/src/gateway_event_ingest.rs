@@ -374,6 +374,8 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "session_pull_request_base_branch",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",

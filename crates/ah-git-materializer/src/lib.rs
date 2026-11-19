@@ -35,10 +35,12 @@ use ah_project_materializer::capability;
 use ah_project_materializer::protocol::{
     CatalogProject, ClosureReason, DependencyLink, DescribeParams, DescribeResult,
     EVIDENCE_GIT_HEAD, ErrorCode, Evidence, MaterializeParams, MaterializeResult,
-    MaterializedRepository, Plan, PlanParams, PlannedRepository, ProtocolError, RequiredCredential,
-    ResolutionSnapshot, ResolveParams, ResolveResult, ResolvedSource, SUPPORTED_PROTOCOL_VERSIONS,
+    MaterializedRepository, PathIsolation, PathSelection, Plan, PlanParams, PlannedPathSelection,
+    PlannedRepository, ProtocolError, RequiredCredential, ResolutionSnapshot, ResolveParams,
+    ResolveResult, ResolvedSource, SCHEMA_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use ah_project_materializer::track::check_tracked_branch;
+use ah_project_materializer::validate::classify_path;
 use membership::{DEFAULT_MEMBERSHIP_PATH, Membership};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -101,6 +103,13 @@ pub struct SnapshotData {
     /// `plan` then reports the declared `track`, or nothing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub track: BTreeMap<String, Vec<String>>,
+    /// Every repository's directories at its pinned commit, sorted, against
+    /// which `plan` checks path-prefix selections as a pure function of the
+    /// snapshot (schema version 2). Absent from snapshots recorded before
+    /// path-prefix selections existed; such a snapshot is refused for a
+    /// path-prefix plan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub directories: BTreeMap<String, Vec<String>>,
 }
 
 /// The plain Git adapter.
@@ -126,8 +135,10 @@ fn data_of(snapshot: &ResolutionSnapshot) -> Result<SnapshotData, ProtocolError>
         .map_err(|e| ProtocolError::new(ErrorCode::InvalidRequest, format!("snapshot data: {e}")))
 }
 
-/// The cache bare repository for `url` under `cache_dir`.
-fn cache_repo(cache_dir: &Path, kind: &str, url: &str) -> PathBuf {
+/// The cache bare repository for `url` under `cache_dir`, in the sub-directory
+/// `kind`. Public so another adapter that fetches the same way (the Reprobuild
+/// adapter) names its cache repositories identically.
+pub fn cache_repo(cache_dir: &Path, kind: &str, url: &str) -> PathBuf {
     let digest = ah_project_materializer::canonical::sha256_address(url.as_bytes());
     cache_dir.join(kind).join(format!("{}.git", &digest["sha256:".len()..][..32]))
 }
@@ -153,6 +164,7 @@ impl ProjectMaterializerAdapter for GitMaterializer {
                 capability::CREDENTIALS_REPOSITORY.to_string(),
             ],
             config_schema: config_schema(),
+            schema_version: Some(SCHEMA_VERSION),
         })
     }
 
@@ -188,10 +200,16 @@ impl ProjectMaterializerAdapter for GitMaterializer {
             .map_err(|e| ProtocolError::new(ErrorCode::InvalidMembership, e))?;
         let mut pins = BTreeMap::new();
         let mut track = BTreeMap::new();
+        let mut directories = BTreeMap::new();
         for (id, repo) in &membership.repositories {
             let bare = cache_repo(&cache_dir, "repositories", &repo.url);
             let pinned = git::fetch_pin(&bare, &repo.url, &repo.git_ref)
                 .map_err(|e| failed(format!("repository {id}: {e}")))?;
+            directories.insert(
+                id.clone(),
+                git::tree_directories(&bare, &pinned)
+                    .map_err(|e| failed(format!("repository {id}: {e}")))?,
+            );
             pins.insert(id.clone(), pinned);
             let tracked = match &repo.track {
                 Some(declared) => declared.clone(),
@@ -205,6 +223,7 @@ impl ProjectMaterializerAdapter for GitMaterializer {
             membership,
             pins,
             track,
+            directories,
         };
         let data = serde_json::to_value(&data).expect("snapshot data serializes");
         let source = ResolvedSource {
@@ -230,6 +249,7 @@ impl ProjectMaterializerAdapter for GitMaterializer {
             &params.snapshot.id,
             &params.projects,
             params.repositories.as_deref(),
+            params.paths.as_ref(),
         )
     }
 
@@ -316,13 +336,14 @@ pub fn default_track(bare: &Path, url: &str, git_ref: &str) -> Result<Vec<String
     Ok(branch.into_iter().filter(|b| check_tracked_branch(b).is_ok()).collect())
 }
 
-/// The plan of `projects` (narrowed to `subset`) over a snapshot's data: a
-/// pure function.
+/// The plan of `projects` (narrowed to `subset`, with the path selection
+/// `paths`) over a snapshot's data: a pure function.
 pub fn plan_from(
     data: &SnapshotData,
     snapshot_id: &str,
     projects: &[String],
     subset: Option<&[String]>,
+    paths: Option<&PathSelection>,
 ) -> Result<Plan, ProtocolError> {
     let membership = &data.membership;
     membership
@@ -370,6 +391,10 @@ pub fn plan_from(
             }
         }
     }
+    let path_selection = match paths {
+        None => None,
+        Some(paths) => Some(path_selection(data, &members, subset, paths)?),
+    };
     let mut seen: BTreeSet<String> = queue.iter().cloned().collect();
     while let Some(id) = queue.pop_front() {
         for dependency in &membership.repositories[&id].depends_on {
@@ -436,5 +461,71 @@ pub fn plan_from(
             })
             .collect(),
         required_capabilities,
+        path_selection,
+    })
+}
+
+/// Check a path-prefix selection (`specs/Workspace-Repositories.md`
+/// § "Path-prefix selections"): its repository is in the selection, and every
+/// prefix names a directory of that repository at the pinned commit. The
+/// answer is focus-only (Named Starting Points, NSP-AREQ11): the closure is
+/// not narrowed, and the whole repository is materialized.
+fn path_selection(
+    data: &SnapshotData,
+    members: &BTreeSet<&str>,
+    subset: Option<&[String]>,
+    paths: &PathSelection,
+) -> Result<PlannedPathSelection, ProtocolError> {
+    let repository = paths.repository.as_str();
+    let selected = match subset {
+        Some(subset) => subset.iter().any(|id| id == repository),
+        None => members.contains(repository),
+    };
+    if !selected {
+        return Err(ProtocolError::new(
+            ErrorCode::UnknownRepository,
+            format!("the path selection's repository {repository} is not in the selection"),
+        ));
+    }
+    if paths.prefixes.is_empty() {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "the path selection names no prefix",
+        ));
+    }
+    let Some(directories) = data.directories.get(repository) else {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "the snapshot records no directories of {repository}: it predates path-prefix \
+                 selections (schema version 2); resolve the workspace again"
+            ),
+        ));
+    };
+    for prefix in &paths.prefixes {
+        let normalized = prefix.strip_suffix('/').unwrap_or(prefix);
+        if let Err((class, why)) = classify_path(normalized) {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "prefix {prefix:?} of {repository} is not a path inside it ({class}: {why})"
+                ),
+            ));
+        }
+        if directories.binary_search_by(|d| d.as_str().cmp(normalized)).is_err() {
+            let commit = data.pins.get(repository).map(String::as_str).unwrap_or("?");
+            return Err(ProtocolError::new(
+                ErrorCode::UnknownPath,
+                format!(
+                    "prefix {prefix:?} names no directory of repository {repository} at commit \
+                     {commit}"
+                ),
+            ));
+        }
+    }
+    Ok(PlannedPathSelection {
+        repository: repository.to_string(),
+        prefixes: paths.prefixes.clone(),
+        isolation: PathIsolation::FocusOnly,
     })
 }

@@ -11,10 +11,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The host name the fixture shop is reached by.
 pub const SHOP_HOST: &str = "checkout.example.localhost";
@@ -206,12 +205,73 @@ impl Drop for FixtureShop {
     }
 }
 
-/// A headless Chromium with its debugging port on loopback, killed on drop.
+/// How long a test waits for a just-started Chromium to answer over its pipe.
+///
+/// Longer than the server's own wait because of where tests run: the test
+/// runner gives every run a fresh `XDG_CACHE_HOME`, so the first Chromium of a
+/// run builds the fontconfig cache there before it answers anything. On a
+/// loaded host that took 15 to 30 s (measured on home-pc, 2026-11-17, where a
+/// 30 s wait failed the first test of a run with "did not answer in time");
+/// every later Chromium of the run starts in about a second.
+pub const TEST_ATTACH_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a test waits for the start page to load once Chromium answers.
+pub const START_PAGE_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait until the page `driver` drives is at an address containing
+/// `address_part` and `shop` has received a request, so a test drives the
+/// fixture page and not a page that never loaded.
+///
+/// The error says what was seen, so a page that never loaded is reported as
+/// that rather than as a missing element or an insecure origin later on. A
+/// Chromium that connects to the shop and then sends nothing is the signature
+/// of a browser blocked on the desktop keyring (a locked login keyring holds
+/// up its cookie store, and every request waits for the cookie store), which
+/// `--password-store=basic` in [`crate::browser::surface_browser_args`]
+/// prevents.
+pub async fn wait_for_start_page(
+    driver: &mut crate::cdp::CdpPageDriver,
+    address_part: &str,
+    shop: &FixtureShop,
+    within: Duration,
+) -> Result<(), String> {
+    use crate::driver::PageDriver;
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let url = driver.url().await;
+        let received = shop.received().len();
+        if received > 0 && url.as_ref().is_ok_and(|u| u.contains(address_part)) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let at = match url {
+                Ok(url) => format!("is at {url}"),
+                Err(error) => format!("cannot be read ({error})"),
+            };
+            let hint = if received == 0 {
+                "; the fixture shop received no request at all, so Chromium never asked \
+                 for the page (a browser that connects and then sends nothing is what a \
+                 locked desktop keyring does to one without --password-store=basic)"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "the start page did not load: after {} s the page {at}, not an address \
+                 containing {address_part}, and the fixture shop received {received} \
+                 request(s){hint}",
+                within.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A headless Chromium hosting a surface, started the way the server starts
+/// one (driven over its debugging pipe, [`crate::browser::SurfaceBrowser`]),
+/// killed on drop.
 pub struct Browser {
-    child: Child,
-    /// The debugging port.
-    pub port: u16,
-    _profile: tempfile::TempDir,
+    surface: crate::browser::SurfaceBrowser,
+    profile: tempfile::TempDir,
 }
 
 /// The Chromium binary: `AH_TEST_CHROMIUM`, or the first of the usual names
@@ -238,58 +298,48 @@ pub fn chromium_binary() -> Result<PathBuf, String> {
 }
 
 impl Browser {
-    /// Launch Chromium on `start_url`, with `extra` arguments.
+    /// Launch Chromium on `start_url`, with `extra` arguments. Must be called
+    /// inside a Tokio runtime.
     pub fn launch(start_url: &str, extra: &[&str]) -> Result<Self, String> {
-        let binary = chromium_binary()?;
         let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let child = Command::new(binary)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--no-proxy-server",
-                "--remote-debugging-port=0",
-                "--remote-debugging-address=127.0.0.1",
-            ])
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(extra)
-            .arg(start_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        let mut extra_args: Vec<String> = [
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--no-proxy-server",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        extra_args.extend(extra.iter().map(|s| s.to_string()));
+        let surface =
+            crate::browser::SurfaceBrowser::launch(&crate::browser::SurfaceBrowserLaunch {
+                executable: chromium_binary()?,
+                user_data_dir: profile.path().to_path_buf(),
+                start_url: start_url.to_string(),
+                window_class: None,
+                extra_args,
+                env: Vec::new(),
+            })
             .map_err(|e| format!("cannot start Chromium: {e}"))?;
-        let mut browser = Self {
-            child,
-            port: 0,
-            _profile: profile,
-        };
-        // Chromium writes the port it picked as the first line of this file.
-        let active = browser._profile.path().join("DevToolsActivePort");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&active) {
-                if let Some(port) = text.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    browser.port = port;
-                    return Ok(browser);
-                }
-            }
-            if let Ok(Some(status)) = browser.child.try_wait() {
-                return Err(format!("Chromium exited at start: {status}"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err("Chromium did not report its debugging port in 30 s".to_string())
+        Ok(Self { surface, profile })
     }
-}
 
-impl Drop for Browser {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// A driver attached to the browser's page (each call attaches a new
+    /// session over the same pipe), waiting up to [`TEST_ATTACH_WAIT`].
+    pub async fn driver(&self) -> Result<crate::cdp::CdpPageDriver, String> {
+        self.surface.driver(TEST_ATTACH_WAIT).await.map_err(|e| e.to_string())
+    }
+
+    /// The browser itself: its process and its pipe.
+    pub fn surface(&self) -> &crate::browser::SurfaceBrowser {
+        &self.surface
+    }
+
+    /// The browser's user-data directory.
+    pub fn profile(&self) -> &std::path::Path {
+        self.profile.path()
     }
 }

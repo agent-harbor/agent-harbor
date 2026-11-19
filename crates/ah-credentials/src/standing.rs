@@ -13,7 +13,10 @@
 //!   unchanged).
 //! - [`set_standing`] and [`clear_standing`] write it into the registry
 //!   entry, idempotently: writing the state and detail the account already
-//!   has changes nothing (no new `since`).
+//!   has changes nothing (no new `since`). [`enable_standing`] is the
+//!   operator's `enable`, which refuses over a live automatic read
+//!   ([`Error::LiveAutomaticRead`]) decided under the same registry lock as
+//!   its write.
 //! - [`share_standings`] exchanges the registry's records with the hub
 //!   ([`StandingHub`]), which stores them in its database (`MAS-INV29`), and
 //!   merges the hub's answer back. A hub that cannot be reached leaves the
@@ -111,8 +114,13 @@ pub struct StandingWrite {
     pub current: AccountStanding,
     /// Whether the record changed. A write of the state and detail the
     /// account already has is a no-op (spec § Idempotent): no new `since`,
-    /// and the caller appends no audit event.
+    /// and no audit event.
     pub changed: bool,
+    /// Why the change's `account.standing.changed` event could not be
+    /// appended to the event log ([`append_standing_event`]), when it could
+    /// not. The change itself is applied either way: the caller reports
+    /// this, it does not undo the write.
+    pub audit_error: Option<String>,
 }
 
 /// Write `change` as the standing of the account `(name, agent)` of
@@ -130,12 +138,20 @@ pub struct StandingWrite {
 /// [`normalize_standing_detail`] refuses, and a registry [`load_registry`]
 /// refuses ([`Error::Validation`]).
 ///
+/// A real change appends one `account.standing.changed` event to the event
+/// log ([`append_standing_event`], spec § Audit) after the registry is
+/// written; a no-op and a refusal append nothing.
+///
 /// The read, the decision and the write happen under the registry lock
 /// (`storage::edit_registry_document`), so a concurrent registry writer (another
 /// `ah` process, the daemon) neither loses its update to this one nor
 /// overwrites it with a stale copy. Only the account's `standing` table is
 /// rewritten; every other byte of `accounts.toml` is kept, and a no-op or a
 /// refusal writes nothing at all.
+///
+/// This write is unconditional: an operator's `ah accounts enable` goes
+/// through [`enable_standing`] instead, whose refusal over a live automatic
+/// read must be decided under the same lock as its write.
 pub async fn set_standing(
     config: &CredentialsConfig,
     name: &str,
@@ -143,7 +159,70 @@ pub async fn set_standing(
     change: StandingChange,
     now_ms: i64,
 ) -> Result<StandingWrite> {
-    let detail = normalize_standing_detail(&change.detail)?;
+    // Refused before the registry is locked: the detail is the caller's.
+    normalize_standing_detail(&change.detail)?;
+    edit_standing(config, name, agent, now_ms, |_| Ok(Some(change))).await
+}
+
+/// `ah accounts enable` (spec § `enable`): put the account `(name, agent)`
+/// back to `active` by the operator `actor`, stamped `now_ms`.
+///
+/// - An account that is already `active` is left alone, with or without
+///   `force`, and whatever its detail says (a `forced over …` is kept until
+///   the state changes again): `changed: false`, nothing written.
+/// - While the record is a live automatic read ([`live_automatic_read`]: an
+///   automatic source's non-`active` state within
+///   [`LIVE_AUTOMATIC_READ_WINDOW`] of `now_ms`), the enable is refused with
+///   [`Error::LiveAutomaticRead`], which names the read, and the registry is
+///   left byte-for-byte unchanged, unless `force` is set; a forced enable
+///   records the detail [`forced_over_detail`] of the overridden state.
+/// - Otherwise the record becomes `active` with no detail.
+///
+/// The decision reads the record under the registry lock, the same lock
+/// the write is made under (the one write path, [`set_standing`]'s): an
+/// automatic source that writes between a caller's read and this call is
+/// what the decision sees, so it is never overridden without `force`.
+/// Every other refusal, and the audit event of a real change, are
+/// [`set_standing`]'s.
+pub async fn enable_standing(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    actor: String,
+    force: bool,
+    now_ms: i64,
+) -> Result<StandingWrite> {
+    edit_standing(config, name, agent, now_ms, |previous| {
+        if previous.is_active() {
+            return Ok(None);
+        }
+        let detail = match live_automatic_read(previous, now_ms) {
+            Some(live) if !force => return Err(Error::LiveAutomaticRead(live)),
+            Some(live) => forced_over_detail(live.state),
+            None => String::new(),
+        };
+        Ok(Some(StandingChange {
+            state: StandingState::Active,
+            detail,
+            source: StandingSource::Operator,
+            actor,
+        }))
+    })
+    .await
+}
+
+/// The one write path of the record: under the registry lock, find the
+/// account `(name, agent)` (refusing what [`set_standing`] documents),
+/// let `decide` turn its current record into the change to write (`None`
+/// leaves it alone; an error refuses, writing nothing), and write that
+/// change unless it is a no-op. A real change then appends its audit event.
+async fn edit_standing(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: AgentSoftware,
+    now_ms: i64,
+    decide: impl FnOnce(&AccountStanding) -> Result<Option<StandingChange>>,
+) -> Result<StandingWrite> {
     let not_found = || Error::AccountNotFound(format!("{}:{name}", agent.cli_arg()));
     let edited = edit_registry_document(config, |registry, document| {
         // Refuse what `load_registry` refuses, and treat an account its
@@ -167,13 +246,19 @@ pub async fn set_standing(
         }
         let account_id = standing_account_id(agent, name);
         let previous = standing_of(account);
+        let unchanged = |previous: AccountStanding| StandingWrite {
+            account_id: account_id.clone(),
+            current: previous.clone(),
+            previous,
+            changed: false,
+            audit_error: None,
+        };
+        let Some(change) = decide(&previous)? else {
+            return Ok(unchanged(previous));
+        };
+        let detail = normalize_standing_detail(&change.detail)?;
         if previous.state == change.state && previous.detail == detail {
-            return Ok(StandingWrite {
-                account_id,
-                current: previous.clone(),
-                previous,
-                changed: false,
-            });
+            return Ok(unchanged(previous));
         }
         let current = AccountStanding {
             state: change.state,
@@ -188,11 +273,192 @@ pub async fn set_standing(
             previous,
             current,
             changed: true,
+            audit_error: None,
         })
     })
     .await?;
     // No registry file: no account to write.
-    edited.unwrap_or_else(|| Err(not_found()))
+    let mut write = edited.unwrap_or_else(|| Err(not_found()))?;
+    if write.changed {
+        // Appended after the registry lock is released: the event log is not
+        // the registry, and a slow disk must not hold every registry writer.
+        let event = StandingChangedEvent::of(&write, now_ms);
+        write.audit_error =
+            append_standing_event(config, &event).await.err().map(|error| error.to_string());
+    }
+    Ok(write)
+}
+
+/// The file of the account event log in the credentials directory: one JSON
+/// object per line, appended (spec § Audit).
+pub const ACCOUNT_EVENTS_FILE: &str = "account-events.jsonl";
+
+/// The `event` of a standing change.
+pub const STANDING_CHANGED_EVENT: &str = "account.standing.changed";
+
+/// One line of the event log for a standing change (spec § Audit): who
+/// changed which account from which state to which, and when. It never
+/// carries the detail text: the log is kept longer and read more widely than
+/// the record, and a detail is free text an operator typed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StandingChangedEvent {
+    /// Always [`STANDING_CHANGED_EVENT`].
+    pub event: String,
+    /// `<agent>:<name>`.
+    pub account: String,
+    /// The state before the change.
+    pub from: StandingState,
+    /// The state after it (the same as `from` when only the detail changed:
+    /// the one history line of a replaced record).
+    pub to: StandingState,
+    /// Who made the change.
+    pub source: Option<StandingSource>,
+    /// For [`StandingSource::Operator`], `<device>/<os user>`; otherwise
+    /// empty.
+    pub actor: String,
+    /// When the change was written (Unix milliseconds, the writer's clock).
+    pub at: i64,
+}
+
+impl StandingChangedEvent {
+    /// The event of `write`, written at `at_ms`.
+    pub fn of(write: &StandingWrite, at_ms: i64) -> Self {
+        Self {
+            event: STANDING_CHANGED_EVENT.to_string(),
+            account: write.account_id.clone(),
+            from: write.previous.state,
+            to: write.current.state,
+            source: write.current.source,
+            actor: write.current.actor.clone(),
+            at: at_ms,
+        }
+    }
+}
+
+/// The event log of `config`'s credentials directory.
+pub fn account_events_path(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
+    Ok(config.storage_dir()?.join(ACCOUNT_EVENTS_FILE))
+}
+
+/// Append `event` as one line to the event log ([`ACCOUNT_EVENTS_FILE`]),
+/// creating it (mode `0600` on Unix: it names accounts and devices) when it
+/// does not exist. One `write` of the whole line to a file opened for
+/// appending, so concurrent writers never interleave within a line.
+pub async fn append_standing_event(
+    config: &CredentialsConfig,
+    event: &StandingChangedEvent,
+) -> Result<()> {
+    let path = account_events_path(config)?;
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options.open(&path)?.write_all(&line)
+    })
+    .await
+    .map_err(|error| Error::Config(format!("append to the account event log: {error}")))?
+    .map_err(Error::from)
+}
+
+/// How recent an automatic read must be for `ah accounts enable` to refuse
+/// to clear it without `--force` ("within one health window", spec
+/// § `enable`). One hour: the proxy re-checks an account its provider
+/// refuses once an hour by default
+/// ([`crate::account_health::DEFAULT_RECHECK_INTERVAL`]), so a read older
+/// than that has not been confirmed by the latest check and no longer
+/// stands for what the provider says now.
+pub const LIVE_AUTOMATIC_READ_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// An automatic read that still says the account may not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveAutomaticRead {
+    /// What it says.
+    pub state: StandingState,
+    /// Which automatic source said it.
+    pub source: StandingSource,
+    /// When (Unix ms).
+    pub since_ms: i64,
+}
+
+/// The automatic read `ah accounts enable` must not override without
+/// `--force` (spec § `enable`): the record's source is an automatic one
+/// ([`StandingSource::is_automatic`]), its state is one that says the
+/// account may not be used (`suspended`, `payment_expired`, `disabled` or
+/// `credential_revoked`, [`StandingState::OPERATOR_REASONS`]), and its
+/// `since` is within [`LIVE_AUTOMATIC_READ_WINDOW`] of `now_ms` (a `since`
+/// ahead of the clock, a skewed proxy clock, counts as live).
+///
+/// An automatic `unknown` is not such a read: the source could not say
+/// why, so it says nothing the operator's `enable` would override, and
+/// `active` is the state `enable` writes.
+pub fn live_automatic_read(standing: &AccountStanding, now_ms: i64) -> Option<LiveAutomaticRead> {
+    let source = standing.source.filter(|source| source.is_automatic())?;
+    if !StandingState::OPERATOR_REASONS.contains(&standing.state) {
+        return None;
+    }
+    let window_ms = i64::try_from(LIVE_AUTOMATIC_READ_WINDOW.as_millis()).unwrap_or(i64::MAX);
+    (now_ms.saturating_sub(standing.since_ms) <= window_ms).then_some(LiveAutomaticRead {
+        state: standing.state,
+        source,
+        since_ms: standing.since_ms,
+    })
+}
+
+/// The detail `ah accounts enable --force` records over `state` (spec
+/// § `enable`).
+pub fn forced_over_detail(state: StandingState) -> String {
+    format!("forced over {state}")
+}
+
+/// `standing` as one line, as every surface that shows an account prints it
+/// (spec § Shown): `payment_expired since Nov 14, by operator: card expired`.
+/// The date is UTC, with the year when it is not `now_ms`'s; a record with
+/// no `since` (the default) is its state alone.
+pub fn describe_standing(standing: &AccountStanding, now_ms: i64) -> String {
+    use chrono::{Datelike as _, TimeZone as _};
+    let mut text = standing.state.as_str().to_string();
+    if standing.since_ms > 0 {
+        if let Some(since) = chrono::Utc.timestamp_millis_opt(standing.since_ms).single() {
+            let this_year = chrono::Utc.timestamp_millis_opt(now_ms).single().map(|now| now.year());
+            let date = if this_year == Some(since.year()) {
+                since.format("%b %-d").to_string()
+            } else {
+                since.format("%b %-d %Y").to_string()
+            };
+            text.push_str(&format!(" since {date}"));
+        }
+    }
+    if let Some(source) = standing.source {
+        text.push_str(&format!(", by {source}"));
+    }
+    if !standing.detail.is_empty() {
+        text.push_str(&format!(": {}", standing.detail));
+    }
+    text
+}
+
+/// `standing` as the `standing` object of every `--json` surface (spec
+/// § Shown): `state`, `detail`, `since_ms`, `source` and `actor`, each
+/// present, `null` when the record has none.
+pub fn standing_json(standing: &AccountStanding) -> serde_json::Value {
+    let text = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    serde_json::json!({
+        "state": standing.state.as_str(),
+        "detail": text(&standing.detail),
+        "since_ms": (standing.since_ms > 0).then_some(standing.since_ms),
+        "source": standing.source.map(StandingSource::as_str),
+        "actor": text(&standing.actor),
+    })
 }
 
 /// Replace the `standing` table of the `index`-th account of an
@@ -236,8 +502,10 @@ fn standing_item(standing: &AccountStanding) -> Result<toml_edit::Item> {
 }
 
 /// Put the account `(name, agent)` back to `active`, with no detail, from
-/// `source` (`ah accounts enable`, or an `active` answer from the provider
-/// after `since`). An active account is left alone.
+/// `source` (an `active` answer from the provider after `since`),
+/// unconditionally. An active account is left alone. The operator's
+/// `ah accounts enable` is [`enable_standing`], which refuses over a live
+/// automatic read.
 pub async fn clear_standing(
     config: &CredentialsConfig,
     name: &str,
@@ -520,6 +788,107 @@ mod tests {
         assert!(standing.is_active());
         assert_eq!(standing.source, None);
         assert!(standing.is_default());
+    }
+
+    #[test]
+    fn a_live_automatic_read_is_recent_automatic_and_not_active() {
+        let _log = TestLog::new("standing_live_automatic_read");
+        let hour = 60 * 60 * 1000;
+        let now = 10 * hour;
+        let suspended = |source, since_ms| AccountStanding {
+            state: StandingState::Suspended,
+            detail: String::new(),
+            since_ms,
+            source: Some(source),
+            actor: String::new(),
+        };
+        for source in [
+            StandingSource::UsageBody,
+            StandingSource::Fault403,
+            StandingSource::SecondChannel,
+        ] {
+            let live = live_automatic_read(&suspended(source, now - hour), now)
+                .expect("a read one window old is live");
+            assert_eq!(live.source, source);
+            assert_eq!(live.state, StandingState::Suspended);
+            assert_eq!(live.since_ms, now - hour);
+            // A clock ahead of ours is live; one older than the window is not.
+            assert!(live_automatic_read(&suspended(source, now + 5), now).is_some());
+            assert!(live_automatic_read(&suspended(source, now - hour - 1), now).is_none());
+        }
+        // The operator's and the restore's records are never automatic.
+        for source in [StandingSource::Operator, StandingSource::Restore] {
+            assert!(live_automatic_read(&suspended(source, now), now).is_none());
+        }
+        let active = AccountStanding {
+            state: StandingState::Active,
+            ..suspended(StandingSource::UsageBody, now)
+        };
+        assert!(live_automatic_read(&active, now).is_none());
+        assert!(live_automatic_read(&AccountStanding::default(), now).is_none());
+        // Every refusing state is live; an automatic `unknown` is not (the
+        // source could not say why, so `enable` proceeds without --force).
+        for state in StandingState::OPERATOR_REASONS {
+            let read = AccountStanding {
+                state,
+                ..suspended(StandingSource::UsageBody, now)
+            };
+            assert!(live_automatic_read(&read, now).is_some(), "{state}");
+        }
+        for source in [
+            StandingSource::UsageBody,
+            StandingSource::Fault403,
+            StandingSource::SecondChannel,
+        ] {
+            let unknown = AccountStanding {
+                state: StandingState::Unknown,
+                ..suspended(source, now)
+            };
+            assert!(live_automatic_read(&unknown, now).is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_standing_is_described_on_one_line() {
+        let _log = TestLog::new("standing_describe");
+        // 2026-11-14 09:00 UTC and a "now" two days later.
+        let since = 1_794_646_800_000;
+        let now = since + 2 * 24 * 60 * 60 * 1000;
+        let record = AccountStanding {
+            state: StandingState::PaymentExpired,
+            detail: "card expired".to_string(),
+            since_ms: since,
+            source: Some(StandingSource::Operator),
+            actor: "laptop/ops".to_string(),
+        };
+        assert_eq!(
+            describe_standing(&record, now),
+            "payment_expired since Nov 14, by operator: card expired"
+        );
+        assert_eq!(
+            describe_standing(&record, now + 365 * 24 * 60 * 60 * 1000),
+            "payment_expired since Nov 14 2026, by operator: card expired"
+        );
+        assert_eq!(
+            describe_standing(&AccountStanding::default(), now),
+            "active"
+        );
+        let json = standing_json(&record);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "state": "payment_expired",
+                "detail": "card expired",
+                "since_ms": since,
+                "source": "operator",
+                "actor": "laptop/ops",
+            })
+        );
+        let json = standing_json(&AccountStanding::default());
+        assert_eq!(json["state"], "active");
+        for key in ["detail", "since_ms", "source", "actor"] {
+            assert!(json[key].is_null(), "{key}: {json}");
+        }
     }
 
     #[test]

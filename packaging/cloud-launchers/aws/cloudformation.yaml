@@ -1,0 +1,239 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Agent Harbor OSS fleet hub on AWS (specs/One-Click-Cloud-Launchers.md,
+# "Provider-Specific 1-Click Launchers", section 1). Launch Stack target.
+#
+# Written with the long intrinsic-function spelling (Ref:, Fn::Sub:) so the
+# validation test in crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+# can evaluate it with a plain YAML parser.
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Agent Harbor self-hosted OSS fleet hub (one EC2 instance, retained encrypted data volume at /var/lib/ah)
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Instance }
+        Parameters:
+          [ImageId, InstanceType, VpcId, SubnetId, SshCidr, SshPublicKey, DataVolumeSizeGiB]
+      - Label:
+          { default: TLS (mode is chosen from these; see the spec's Automatic TLS Provisioning) }
+        Parameters:
+          [TlsMode, PublicDomain, AcmeEmail, TlsExtraSans, CustomCertificateFile, CustomKeyFile]
+
+Parameters:
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /agent-harbor/oss-hub/ami/x86_64/latest
+    Description: SSM parameter naming the appliance AMI. Use /agent-harbor/oss-hub/ami/arm64/latest with a Graviton InstanceType.
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.medium, m7i.large, t4g.medium, m7g.large]
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A public subnet of VpcId (the hub needs a public address).
+  SshCidr:
+    Type: String
+    AllowedPattern: '^[0-9a-fA-F:.]+/[0-9]{1,3}$'
+    ConstraintDescription: A CIDR block. There is deliberately no default; use your own address, not the whole internet.
+  SshPublicKey:
+    Type: String
+    AllowedPattern: '^(ssh|ecdsa|sk)-[A-Za-z0-9@.+/= -]+$'
+    Description: OpenSSH public key for break-glass access as user admin.
+  DataVolumeSizeGiB:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    MaxValue: 16384
+  TlsMode:
+    Type: String
+    Default: auto
+    AllowedValues: [auto, acme, internal-ca, custom]
+  PublicDomain:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z0-9.-]+)?$'
+    Description: AH_PUBLIC_DOMAIN. It must resolve to the Elastic IP (output ElasticIp) for ACME to issue.
+  AcmeEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z0-9._+-]+@[A-Za-z0-9.-]+)?$'
+    Description: AH_ACME_EMAIL. Required whenever PublicDomain is set and TlsMode is not custom.
+  TlsExtraSans:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z0-9.:_-]+)?$'
+    Description: One more address or name the internal-CA certificate covers (AH_TLS_SANS). The Elastic IP is always included.
+  CustomCertificateFile:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(/[A-Za-z0-9._/-]+)?$'
+  CustomKeyFile:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(/[A-Za-z0-9._/-]+)?$'
+
+Rules:
+  AcmeNeedsEmail:
+    RuleCondition:
+      Fn::Not:
+        - Fn::Equals: [{ Ref: PublicDomain }, '']
+    Assertions:
+      - Assert:
+          Fn::Or:
+            - Fn::Not:
+                - Fn::Equals: [{ Ref: AcmeEmail }, '']
+            - Fn::Equals: [{ Ref: TlsMode }, custom]
+            - Fn::Equals: [{ Ref: TlsMode }, internal-ca]
+        AssertDescription: PublicDomain needs AcmeEmail (NixOS's ACME module refuses to register without one).
+
+Conditions:
+  HasExtraSans:
+    Fn::Not:
+      - Fn::Equals: [{ Ref: TlsExtraSans }, '']
+
+Resources:
+  # Customer-managed key for the data volume. Retained so the volume stays
+  # readable after the stack is deleted.
+  DataKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Agent Harbor hub data volume
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: { 'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' } }
+            Action: 'kms:*'
+            Resource: '*'
+
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: { 'Fn::GetAtt': [Instance, AvailabilityZone] }
+      Size: { Ref: DataVolumeSizeGiB }
+      VolumeType: gp3
+      Encrypted: true
+      KmsKeyId: { Ref: DataKey }
+      Tags:
+        - { Key: Name, Value: { 'Fn::Sub': '${AWS::StackName}-ah-data' } }
+
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      Device: /dev/sdf
+      InstanceId: { Ref: Instance }
+      VolumeId: { Ref: DataVolume }
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Agent Harbor hub
+      VpcId: { Ref: VpcId }
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: { Ref: SshCidr }, Description: SSH }
+        - {
+            IpProtocol: tcp,
+            FromPort: 80,
+            ToPort: 80,
+            CidrIp: 0.0.0.0/0,
+            Description: ACME HTTP-01 and redirect to HTTPS,
+          }
+        - {
+            IpProtocol: tcp,
+            FromPort: 443,
+            ToPort: 443,
+            CidrIp: 0.0.0.0/0,
+            Description: HTTPS REST and WebUI,
+          }
+        - {
+            IpProtocol: udp,
+            FromPort: 9443,
+            ToPort: 9443,
+            CidrIp: 0.0.0.0/0,
+            Description: QUIC fleet gateway,
+          }
+
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  ElasticIpAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: { 'Fn::GetAtt': [ElasticIp, AllocationId] }
+      InstanceId: { Ref: Instance }
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: { Ref: ImageId }
+      InstanceType: { Ref: InstanceType }
+      SubnetId: { Ref: SubnetId }
+      SecurityGroupIds: [{ 'Fn::GetAtt': [SecurityGroup, GroupId] }]
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeType: gp3, VolumeSize: 30, Encrypted: true, DeleteOnTermination: true }
+      Tags:
+        - { Key: Name, Value: { Ref: 'AWS::StackName' } }
+      # The first-boot BootstrapPayload (Cloud-VM-Bootstrap-Wire.md). Kept in
+      # step with render_launcher_cloud_config() in crates/ah-cloud-bootstrap;
+      # the validation test compares the two.
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            - |
+              #cloud-config
+              write_files:
+                - path: /var/lib/ah/bootstrap.json
+                  permissions: "0600"
+                  owner: root:root
+                  content: '{"schema_version":1,"vm_id":"${AWS::StackName}","tenant_id":"self-hosted","project_id":"default","creator":{"ssh_authorized_key":"${SshPublicKey}","ssh_from_cidrs":["${SshCidr}"],"ssh_user":"admin","purpose":"operator break-glass administration of a self-hosted hub"},"enrollment":{"server_url":"https://127.0.0.1","fleet_url":"https://127.0.0.1:9443","server_spiffe_id":"spiffe://agent-harbor.local/ah/serve","server_tls_pin_sha256":"","method":"iid_aws"}}'
+                - path: /etc/ah/hub-tls.env
+                  permissions: "0600"
+                  owner: root:root
+                  content: |
+                    AH_TLS_SANS=${TlsSans}
+                - path: /etc/ah/hub-launcher.env
+                  permissions: "0644"
+                  owner: root:root
+                  content: |
+                    AH_TLS_MODE=${TlsMode}
+                    AH_PUBLIC_DOMAIN=${PublicDomain}
+                    AH_ACME_EMAIL=${AcmeEmail}
+                    AH_TLS_CUSTOM_CERT_FILE=${CustomCertificateFile}
+                    AH_TLS_CUSTOM_KEY_FILE=${CustomKeyFile}
+              fs_setup:
+                - label: ah-data
+                  filesystem: ext4
+                  device: /dev/sdf
+                  partition: none
+            - TlsSans:
+                Fn::If:
+                  - HasExtraSans
+                  - Fn::Sub: '${ElasticIp},${TlsExtraSans}'
+                  - Ref: ElasticIp
+
+Outputs:
+  ElasticIp:
+    Description: Public address of the hub. Point PublicDomain's DNS record here.
+    Value: { Ref: ElasticIp }
+  HubUrl:
+    Value: { 'Fn::Sub': 'https://${ElasticIp}' }
+  DataVolumeId:
+    Description: Retained data volume. It outlives the stack.
+    Value: { Ref: DataVolume }

@@ -1,4 +1,4 @@
-<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc -->
+<!-- cspell:words RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc -->
 
 ## AH Configuration
 
@@ -612,6 +612,11 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
+  - every `[repository-fetcher]` key (☐ planned, RSF-M1) — honoured only from
+    trusted scopes (`TrustedScopesOnly`). A repository could otherwise switch
+    the user's background fetching off, make it fetch other remotes or point
+    its mirrors at another location; an untrusted value is ignored and
+    reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -628,6 +633,18 @@ Configuration keys are therefore split into two classes:
     only add accounts to `exclude-accounts`, and its values of the other three
     are ignored (see
     [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[credentials] storage-path` and `[credentials.minting]
+on-demand-accounts` — honoured only from trusted scopes. A repository
+    could otherwise point the credentials registry at a directory it
+    controls, or opt accounts in to unattended minting, which
+    `Vault-Account-Credentials-Operations.md` restricts to this device's
+    user configuration. An untrusted value is ignored and reported by
+    `ah config --explain-security` (decided 2026-11-16).
+  - `[credentials.crypto] memory-kib`, `iterations` and `parallelism` — the
+    Argon2id cost of a written encrypted key. A lower-trust scope may only
+    raise them: a lower value is clamped to the strictest trusted value, or
+    to the default (64 MiB, 3, 1) when no trusted scope names one (decided
+    2026-11-16). The other `[credentials]` keys are ordinary preferences.
   - `[screen-activity] paused` and `[screen-activity.exclusions] deny-apps`
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
@@ -1121,7 +1138,7 @@ Examples:
 - `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string), `security-group-ids` (array of strings), `key-name` (string), `iam-instance-profile` (string, a name or an ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean) and `associate-public-ip` (boolean). A launch's own options override them field by field. An unknown key or a value of the wrong type fails the adapter's construction with the key named. Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
-- `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
+- `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
 - `editor`: string — editor command.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
@@ -1740,6 +1757,62 @@ self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
   `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
+Decided (operator, 2026-11-18; defaults decided 2026-11-19). How long a Manager
+event fork lives ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)).
+The operator named them `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`; those are their flag spellings, and in a file they
+are keys of `[manager]`:
+
+```toml
+[manager]
+event-forking-ttl = "0s"        # see Manager-Agent.md FM-AREQ25
+max-tokens-in-fork = 60000      # see Manager-Agent.md FM-AREQ25
+busy-fork-policy = "new-fork"   # "new-fork" | "queue"; see Manager-Agent.md FM-AREQ25
+```
+
+- `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`); default `0s`.
+- `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count; default `60000`.
+- `manager.busy-fork-policy`: **Flag** `--manager-busy-fork-policy`, **ENV**
+  `AH_MANAGER_BUSY_FORK_POLICY`. `"new-fork"` or `"queue"`; default
+  `"new-fork"` until the A/B comparison FM-AREQ25 describes decides it.
+- What the three keys mean, including that `0s` reproduces exactly one fresh fork
+  per event and that conversation stickiness is independent of them, is
+  specified only in [Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)
+  and [Event forks and their lifetime](Manager-Agent.md#event-forks-and-their-lifetime).
+- **Precedence**: the standard chain; the server and the daemon read both from
+  the host's layers. **Validation**: a negative or malformed duration, or a zero
+  or malformed token count, is logged naming its layer and the default applies;
+  it never keeps the server from starting; so is an unknown
+  `busy-fork-policy`.
+
+Decided (operator, 2026-11-18; defaults decided 2026-11-19): Manager conversations
+([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)):
+
+```toml
+[manager]
+conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
+conversation-summarize-on-expiry = false   # summary before a settled conversation is hidden (FM-AREQ48)
+conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
+```
+
+What these keys mean is specified in
+[Manager-Agent.md → FM-AREQ46..FM-AREQ48](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide);
+the operator asked for the hide delay and the summary knob and accepted
+`conversation-kickoff-turns` (2026-11-19).
+
+- `manager.conversation-hide-settled-after`: **Flag**
+  `--manager-conversation-hide-settled-after`, **ENV**
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; default `3d`.
+- `manager.conversation-summarize-on-expiry`: **Flag**
+  `--manager-conversation-summarize-on-expiry`, **ENV**
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean; default `false`.
+- `manager.conversation-kickoff-turns`: **Flag**
+  `--manager-conversation-kickoff-turns`, **ENV**
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
+- **Precedence and validation** as for `event-forking-ttl`.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1792,6 +1865,71 @@ leader_suffix = ""      # optional word required after the name; default empty
   It is a resident mode: onboarding, the tray item and Settings switch it with
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
+
+### `[router]` Section
+
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
+timeout and the Manager fallback).
+The conversation-kind router that sends a new
+conversation to the Manager or to web chat
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
+
+```toml
+[router]
+model = ""          # empty: the cheapest model of the default agent's provider
+timeout = "2s"      # past this, the message goes to a Manager conversation
+```
+
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
+- **Precedence**: the standard chain; the server reads both. A malformed value is
+  logged naming its layer and the default applies.
+
+### `[areq-ledger]` Section
+
+Decided (operator, 2026-11-18 for the ledger; 2026-11-19 for these keys and the
+approval policy). The AREQ ledger
+([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
+`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`) is computed from current state; these
+keys tune when it is recomputed, when an AREQ counts as stuck, and which AREQs
+an agent may write already approved:
+
+```toml
+[areq-ledger]
+stuck-after = "3d"          # an approved AREQ with no stage change for this long is flagged stuck
+refresh-interval = "5m"     # the periodic recomputation that makes the ledger converge without events
+approval = "judgement"      # "manual" | "judgement" | "automatic"; see Manager-Agent.md FM-AREQ50
+
+[[areq-ledger.approval-override]]
+repo = "infra"              # a workspace repository's name; omitted: every repository
+path = "specs/Security/**"  # a glob over spec paths in that repository; omitted: every spec file
+approval = "manual"
+```
+
+- `areq-ledger.stuck-after`: **ENV** `AH_AREQ_LEDGER_STUCK_AFTER`. A duration
+  above zero (FM-AREQ42).
+- `areq-ledger.refresh-interval`: **ENV** `AH_AREQ_LEDGER_REFRESH_INTERVAL`. A
+  duration above zero. Events (a push, a record written) recompute sooner; this
+  interval bounds how long a missed event can delay a change (FM-AREQ40).
+- `areq-ledger.approval`: **ENV** `AH_AREQ_LEDGER_APPROVAL`. `"manual"`,
+  `"judgement"` (default) or `"automatic"`; what each does, and how a policy
+  approval is attributed and reviewed, is specified only in
+  [Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved).
+- `[[areq-ledger.approval-override]]`: a list of tables with `repo`
+  (optional), `path` (optional glob) and `approval` (required). The most
+  specific match for an AREQ's repository and spec path wins (a table with
+  both beats one with `repo` only, which beats the top-level key); among equally
+  specific tables, the later one.
+- **Precedence**: the standard chain for `stuck-after` and
+  `refresh-interval`; the server reads them from the host's layers. A zero or
+  malformed value is logged naming its layer and the default applies.
+- **Who may set the approval policy.** `approval` and every
+  `approval-override` are honoured only from the trusted scopes (system,
+  managed, user, and the workspace root's own configuration), never from a
+  repository's layer, so an agent working in a repository cannot raise its own
+  approval level (FM-AREQ50). An untrusted value is ignored and reported by
+  `ah config --explain-security`; a malformed one is logged and `judgement`
+  applies.
 
 ### `[inbox]` Section
 
@@ -2049,6 +2187,61 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 (false), `groups` (array), `visibility`
 (`all`|`public`|`private`|`internal`, `all`), `timeout-seconds` (30).
 
+### `[repository-fetcher]` Section
+
+☐ Planned (RSF-M1). The [repository state fetcher](Repository-State-Fetcher.md)
+of the daemon and of a server (`RepositoryFetcherConfig` in `ah-config-types`).
+The daemon reads it from the user and system scopes; every key is
+[security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule, so a value in a repository or workspace
+scope is ignored and reported by `ah config --explain-security`. The REST
+server reads the same section from its own TOML file (`deny_unknown_fields`,
+as [`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
+when an entry is malformed.
+
+| Key                                         | Type                            | Purpose                                                                                                                                             | Default                               |
+| ------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `repository-fetcher.enabled`                | bool                            | Background fetching. Off: no rounds; the model keeps its last state, marked as not being refreshed                                                  | `true`                                |
+| `repository-fetcher.interval`               | duration                        | Round interval of an active remote                                                                                                                  | `5m` (daemon), `1m` (server)          |
+| `repository-fetcher.dormant-interval`       | duration                        | Round interval of a dormant remote                                                                                                                  | `1h`                                  |
+| `repository-fetcher.active-window`          | duration                        | How recently a checkout must have been used for its remotes to be active                                                                            | `7d`                                  |
+| `repository-fetcher.max-concurrent`         | integer ≥ 1                     | Rounds at once                                                                                                                                      | `4`                                   |
+| `repository-fetcher.max-per-host`           | integer ≥ 1                     | Rounds at once against one host                                                                                                                     | `2`                                   |
+| `repository-fetcher.probe-timeout`          | duration                        | Kill a probe after this; also the longest wait for a Reprobuild pool's lock                                                                         | `60s`                                 |
+| `repository-fetcher.fetch-timeout`          | duration                        | Kill a fetch after this                                                                                                                             | `10m`                                 |
+| `repository-fetcher.max-backoff`            | duration                        | Longest wait after failures                                                                                                                         | `1h`                                  |
+| `repository-fetcher.filter`                 | `blob:none` \| `none`           | Partial-clone filter of daemon-owned mirrors                                                                                                        | `blob:none` (daemon), `none` (server) |
+| `repository-fetcher.exclude`                | array of globs                  | Remotes (canonical form, e.g. `github.com/org/*`) or local paths never fetched                                                                      | `[]`                                  |
+| `repository-fetcher.mirror-retention`       | duration                        | Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's own refs) whose remote has been out of the set this long                      | `30d`                                 |
+| `repository-fetcher.mirror-location`        | `daemon` \| `reprobuild-clones` | Where remotes are fetched: daemon-owned bare mirrors, or the user's existing Reprobuild clone caches (daemon-owned mirrors for remotes without one) | `daemon`                              |
+| `repository-fetcher.reprobuild-clones-root` | path                            | The `…/reprobuild/clones` directory for `reprobuild-clones`                                                                                         | Reprobuild's cache-root resolution    |
+
+```toml
+[repository-fetcher]
+interval = "5m"
+dormant-interval = "1h"
+exclude = ["github.com/some-org/*", "~/scratch/**"]
+mirror-location = "reprobuild-clones"
+```
+
+- Durations use the duration-string form [`[starting-point]`](#starting-point-section)
+  uses (`15m`, `1h`, `7d`).
+- Background fetching on by default, with the 5-minute and hourly intervals,
+  is the operator's decision of 2026-11-19. Each round is an authenticated
+  access to the remote that the forge logs and counts against its rate
+  limits; `enabled` and `exclude` are how a user limits that.
+- `mirror-location = "reprobuild-clones"` never prunes, repacks or
+  garbage-collects a Reprobuild clone cache and moves no ref but the
+  fetcher's own; the rules are in
+  [Repository-State-Fetcher.md § Reprobuild clone-cache mode](Repository-State-Fetcher.md#reprobuild-clone-cache-mode).
+  Unset, `reprobuild-clones-root` is resolved as Reprobuild resolves it from
+  the daemon's environment (`REPRO_WORKSPACE_CLONES`, then
+  `$XDG_CACHE_HOME/reprobuild/clones`, then `%LOCALAPPDATA%\reprobuild\clones`
+  on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
+  refuses to start with `reprobuild-clones`.
+- On the server, `interval` replaces the workspace feed's
+  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
+
 ### Repository LLM Provider/Account Policy and Credential Switching
 
 ✓ Implemented by `RAR2` (schema, policy floor and resolver). Per-repository LLM
@@ -2160,6 +2353,34 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   that file's `[credentials.switching]` threshold, and applies both to every device's
   capture sessions
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  The local launcher applies the same cap: it reads `[credentials.selection]` from
+  the resolved configuration of the launch (`ah_cli::agent::credential_selection::configured_selection`)
+  and builds its weights through the same library function as the proxy host
+  (`PolicyWeights::with_configured_cap`), so one configuration places a launch in
+  the same account at both sites (`MAS-CON1`, `MAS-INV7`). A cap of 0 is read as 1.
+  A `[credentials.selection]` table that does not parse is reported by name only
+  and read as the defaults (cap 2) at both sites.
+- **`[credentials.selection.overdue-boost]`** (`ah_config_types::llm_policy::OverdueBoostConfig`,
+  resolved by `ah_credentials::OverdueBoostSettings`; `MAS-AREQ7`,
+  [Credentials-Management.md § Expiry-weighted ordering](Credentials-Management.md))
+  sets the exponential overdue boost of the scored selection. Under
+  `agents.<agent>` (the agent's name, such as `claude`): `target` (`N`, a duration:
+  how far into the weekly window the account should be depleted; default 2 days),
+  `time-constant` (`τ`, a duration above zero; default **0.5 days**, chosen by the
+  operator on 2026-11-17) and `scale` (`B`, finite and positive; default the
+  dominant scale, and a `B` below the other score terms' spread is raised to just
+  above it so the boost still dominates). Under `accounts."<agent>:<name>"`:
+  `target` (`N` for that one account; its agent's `τ` and `B` still apply). A key
+  that names no agent or no `<agent>:<name>`, a `time-constant` of zero and a key
+  set twice are unusable. The proxy host and the local launcher read the same table
+  through the same library (`MAS-INV7`): an unusable table keeps the defaults at the
+  proxy host (a warning names the key) and refuses the launch at the local launcher,
+  naming the key.
+  **Deploy order.** Every table rejects unknown keys, so a proxy build that predates
+  this table rejects `overdue-boost` as an unknown field and drops the whole
+  `[credentials.selection]` table, including `max-concurrent-per-account`, falling
+  back to a cap of 2. The table must not reach a machine before the proxy build that
+  understands it.
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
   values and malformed strings are schema/deserialization errors. Its default is
@@ -3265,6 +3486,34 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - An entry widens what tenants' URLs can reach from the server's network: list only
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
+- ☐ Planned (RSF-M2): the key keeps its name and meaning when the sweep's fetching
+  moves to the [repository state fetcher](Repository-State-Fetcher.md): it then
+  governs the fetcher's multi-tenant mode, which every multi-tenant fetch of a
+  tenant repository goes through.
+
+### `[named-starting-points]` Section (server)
+
+Starts the REST server's named starting-point maintenance worker, which keeps the
+named starting points of enrolled workspaces prepared and current when they are
+defined or a member's tracked branch moves
+([Named-Starting-Points.md §"Preparation"](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"What triggers maintenance"). The server reads the section from its own TOML file
+(`ah-rest-server --config`; `TomlNamedStartingPointsConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) and refuses to start
+when a value is malformed. Without the section no worker runs.
+
+| Key                                          | Type          | Purpose                                                                                                                               | Default |
+| -------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `named-starting-points.state-dir`            | absolute path | The preparation state root (`<state-dir>/<organization>/`), on the filesystem the snapshots daemon captures baselines from. Required. | none    |
+| `named-starting-points.environment`          | identifier    | The execution environment the starting points are prepared for (the updater key's environment)                                        | `local` |
+| `named-starting-points.refresh-cadence-secs` | integer       | Seconds between passes when no workspace feed sweep wakes the worker (a pass also follows every sweep). Positive.                     | `900`   |
+
+```toml
+[named-starting-points]
+state-dir = "/zpool/agent-harbor/named-starting-points"
+```
+
+- A multi-tenant server does not start the worker, and logs why.
 
 ### `[usage-summary]` Section (server)
 
@@ -3301,6 +3550,18 @@ actions (e.g. `draft-new-task`, `show-launch-options`, `share-session`), and
 snapshot navigation. The authoritative action list is the `TuiKeymapConfig` struct;
 the config schema accepts any of its kebab-case action keys mapped to a chord
 string.
+
+### `[workspace-tools]` Section
+
+☐ Proposed (2026-10-23). The tools the session TUI opens in a task's workspace
+([TUI-PRD.md → Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)):
+`workspace-tools.terminal` (command template; default the login shell),
+`workspace-tools.changes` (command template; default none), `workspace-tools.editor`
+(command template; default `{editor} .`) and `workspace-tools.placement`
+(`new-window` | `split`; default `new-window`; `split` goes through the viewer's one split
+routine, [Clickable-Identifiers.md § Split routine](Clickable-Identifiers.md#split-routine)).
+Templates take `{workspace}`, `{branch}`, `{session}` and `{editor}`. `tui-user-shell` is a
+deprecated alias of `workspace-tools.terminal`.
 
 ### `[session-viewer]` Section
 
@@ -3421,6 +3682,8 @@ kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profil
 
 Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
 
+`ca_cert_file` (optional, `ca-cert-file` accepted) names a PEM file holding the CA certificate the server's HTTPS endpoint is verified against **in addition to** the system roots (`~` is expanded). `ah login --bootstrap-token` writes it, to `<config dir>/certs/<name>.crt`, when it pinned a hub's internal TLS root (One-Click-Cloud-Launchers.md § "Mode 2"); a hand-written entry may name any CA file. The CLI registers the file when it loads the catalog and the daemon when it reads it, for the entry's `url` and each `fallback_urls` address, so the REST clients (`RestClient`, the session exchange and refresh, the fleet self-enroll mint) built for that origin trust it, and for no other origin. An unreadable or certificate-less file is logged and ignored: the connection then fails the TLS handshake instead of falling back to trusting anything. The fleet QUIC connection is unaffected: it authenticates with the hub's SVID CA, not with this certificate.
+
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
 
 ```toml
@@ -3437,7 +3700,7 @@ enroll = true
 
 `ah login --server <name>` and `ah logout --server <name>` resolve a name against the user file's catalog and the managed and system layers' entries, merged key by key, so a name the managed file declares resolves too.
 
-`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
+`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
 The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
 
@@ -3556,8 +3819,17 @@ connectors bring their own `shield_patterns` (financial identifiers, contact and
 signatory PII). The launch passes their union to the session's LLM proxy as
 `--shield-department-pattern <name>` flags, separate from the `patterns` backstop
 toggle; with any of them the proxy shields in `strict` mode even when `mode` is
-`off`, and a launch whose LLM traffic would not pass through the proxy is refused
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
+which today includes every task the REST server launches and every launch on a
+remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
+patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
+Separately, a session under a third-party grant (`third_party_no_store`) whose
+connectors declare credentials is refused on every launch path, whatever the
+`[secret-shielding]` settings, until the out-of-uid credential broker serves
+connector hosts (see
+[Department-SaaS-Connectors](Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials),
+item 3).
 
 #### Trust-tiered secret-shielding sources
 

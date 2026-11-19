@@ -31,9 +31,9 @@
     - [ ] Verify AppImage is produced in CI
 
 *** Verification
-    - test_name: verify_appimage
-      file: scripts/verify-appimage.sh
-      description: Verifies the AppImage runs and serves content in an Ubuntu container
+    - test_name: verify_electron_appimage_runs
+      file: scripts/verify-electron-linux.sh
+      description: Verifies the Electron AppImage runs (repointed on 2026-11-18 from scripts/verify-appimage.sh, a check of the Nix-bundler CLI AppImage that BPP-M2n removed and that could not check the Electron one)
       status: pending
 
 *** Implementation Details

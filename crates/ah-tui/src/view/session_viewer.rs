@@ -860,14 +860,26 @@ fn render_status_bar(
         return;
     }
 
-    // The live recorder's leader-mode row replaces the whole status row with
-    // the followers (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
-    if let Some(followers) = view_model
-        .live_status
-        .as_ref()
-        .and_then(|live| live.leader_followers.as_deref())
-    {
-        render_leader_followers(frame, area, followers, theme, gutter);
+    // The leader-mode row (the live recorder's, or the `.ahr` replay
+    // viewer's) replaces the whole status row with the followers and, at its
+    // right end, the version item (`specs/Session-Viewer-Status-Bar.md`
+    // § Leader mode, § The version item).
+    let leader_mode = match (&view_model.live_status, &view_model.replay_leader) {
+        (Some(live), _) => live
+            .leader_followers
+            .as_deref()
+            .map(|followers| (followers, live.version_item.as_deref())),
+        (None, Some(replay)) => replay
+            .leader_followers
+            .as_deref()
+            .map(|followers| (followers, replay.version_item.as_deref())),
+        (None, None) => None,
+    };
+    if let Some((followers, version)) = leader_mode {
+        let item = render_leader_followers(frame, area, followers, version, theme, gutter);
+        if let Some(rect) = item {
+            hit_registry.register(rect, SessionViewerMouseAction::OpenVersionPopup);
+        }
         return;
     }
 
@@ -915,14 +927,17 @@ fn render_status_bar(
 ///   enters leader mode (LRK-AREQ5). It has no switch affordance
 ///   (SVSB-AREQ4): the leader followed by `keys:toggle-agent-activity-ui` and
 ///   the command palette reach the switch;
-/// - the native post-record viewer: the switch affordance.
+/// - the native post-record viewer: the switch affordance;
+/// - the `.ahr` replay viewer, laid out from the post-record template: the
+///   leader caption, whose click enters leader mode (LRK-AREQ9).
 ///
-/// Both supply the halts, the changes segment when the session takes
+/// Each supplies the halts, the changes segment when the session takes
 /// snapshots (SVSB-AREQ1), the cost and spending-rate segments while a usage
 /// source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
-/// contributed widgets the template names (SVSB-AREQ9). The runway and
-/// shared widgets are not built yet, so a template naming them shows
-/// nothing in their place.
+/// contributed widgets the template names (SVSB-AREQ9), and the runway
+/// while the hub serves the session's account one (SVSB-AREQ7). The shared
+/// widget is not built yet, so a template naming it shows nothing in its
+/// place.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
@@ -940,6 +955,9 @@ fn native_status_row(
         }),
         view_model.footer_cost().map(|segment| {
             StatusWidget::cost_rate(segment, theme, SessionViewerMouseAction::OpenCostPopup)
+        }),
+        view_model.footer_runway().map(|segment| {
+            StatusWidget::runway(segment, theme, SessionViewerMouseAction::OpenAccountPopup)
         }),
         view_model.footer_context_percent().map(|percent| {
             StatusWidget::context(
@@ -990,6 +1008,14 @@ fn native_status_row(
                     })
                     .flatten(),
             );
+            if let Some(replay) = &view_model.replay_leader {
+                let captions: Vec<&str> = replay.captions.iter().map(String::as_str).collect();
+                available.push(StatusWidget::leader(
+                    &captions,
+                    theme,
+                    SessionViewerMouseAction::EnterLeader,
+                ));
+            }
         }
     }
     available.extend(contributed_status_widgets(
@@ -1002,26 +1028,49 @@ fn native_status_row(
         .with_drop_order(view_model.status_template().layout().drop_order().as_deref())
 }
 
-/// The live recorder's leader-mode status row: the followers in order,
-/// truncated from the right at whole items to fit the row, between the row's
-/// gutters (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
+/// The leader-mode status row of the live recorder and of the `.ahr` replay
+/// viewer (`specs/Session-Viewer-Status-Bar.md` § Leader mode, § The version
+/// item), between the row's gutters:
+///
+/// 1. the version item is laid out first, its last column the one before the
+///    right gutter: `Agent Harbor <version>` when that fits between the
+///    gutters, else `<version>` alone when that fits, else nothing; the
+///    version itself is never cut;
+/// 2. the followers fill the columns from the left gutter to three columns
+///    before the item (the whole row without it), in order, separated by
+///    three blank columns and cut from the right at whole items.
+///
+/// Returns the cells the version item is drawn in, for its hit zone; `None`
+/// when it is not drawn.
 fn render_leader_followers(
     frame: &mut Frame<'_>,
     area: Rect,
     followers: &[String],
+    version: Option<&str>,
     theme: &Theme,
     gutter: crate::view::status_bar::Gutter,
-) {
+) -> Option<Rect> {
+    use unicode_width::UnicodeWidthStr;
     let separator = "   ";
     let room =
         (area.width as usize).saturating_sub(usize::from(gutter.left) + usize::from(gutter.right));
+    let item = version.and_then(|version| {
+        crate::live_keys::version_item_forms(version)
+            .into_iter()
+            .find(|(prefix, version)| prefix.width() + version.width() <= room)
+    });
+    let item_width = item.as_ref().map_or(0, |(prefix, version)| prefix.width() + version.width());
+    // The followers stop three columns before the item.
+    let follower_room = match item {
+        Some(_) => room.saturating_sub(item_width + separator.width()),
+        None => room,
+    };
     let mut spans = vec![Span::raw(" ".repeat(usize::from(gutter.left)))];
     let mut used = 0;
-    for (index, item) in followers.iter().enumerate() {
+    for (index, follower) in followers.iter().enumerate() {
         let sep = if index == 0 { "" } else { separator };
-        let width = unicode_width::UnicodeWidthStr::width(sep)
-            + unicode_width::UnicodeWidthStr::width(item.as_str());
-        if used + width > room {
+        let width = sep.width() + follower.width();
+        if used + width > follower_room {
             break;
         }
         used += width;
@@ -1030,7 +1079,7 @@ fn render_leader_followers(
             Style::default().fg(theme.border),
         ));
         // The key is accented, its label plain.
-        let (key, label) = item.split_once(' ').unwrap_or((item.as_str(), ""));
+        let (key, label) = follower.split_once(' ').unwrap_or((follower.as_str(), ""));
         spans.push(Span::styled(
             key.to_string(),
             Style::default().fg(theme.accent),
@@ -1040,10 +1089,23 @@ fn render_leader_followers(
             Style::default().fg(theme.text),
         ));
     }
+    let zone = item.map(|(prefix, version)| {
+        // Right-aligned: the blank columns between the followers and the item.
+        spans.push(Span::raw(" ".repeat(room - used - item_width)));
+        spans.push(Span::styled(prefix, Style::default().fg(theme.muted)));
+        spans.push(Span::styled(version, Style::default().fg(theme.text)));
+        Rect {
+            x: area.x + gutter.left + (room - item_width) as u16,
+            y: area.y,
+            width: item_width as u16,
+            height: 1,
+        }
+    });
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
         area,
     );
+    zone
 }
 
 /// Render the exit-confirmation footer special state: the row's left group

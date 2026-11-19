@@ -6,6 +6,7 @@
 //! `ah milestone` — Milestone file management and verification commands.
 
 use ah_config_types::milestones::{MilestonesConfig, SpecApprovalMode};
+use ah_lib_loader::AhLib;
 use clap::{Args, Subcommand};
 use orgize::Org;
 use orgize::ast::{Headline, List, ListItem, OrgTable, OrgTableRow, PropertyDrawer};
@@ -52,7 +53,12 @@ pub enum MilestoneCommands {
     ///
     /// Runs automated checks:
     /// 1. Milestone file lints properly (structural validation)
-    /// 2. Completed milestones have all deliverable checkboxes checked
+    /// 2. Completed milestones have every deliverable row addressed (ticked
+    ///    `[x]`), with every `addressed:` line well formed. Rows addressed
+    ///    without being implemented (`finding`, `not-applicable`) are listed
+    ///    per milestone as "addressed, not implemented: N", each with its
+    ///    status, decider, date and reason, whether the gate passes or fails.
+    ///    See Milestones-Files.md "Deliverable Rows"
     /// 3. Verification criteria for completed milestones are met
     /// 4. Per-entry specification approval satisfies the configured policy
     Check {
@@ -72,6 +78,12 @@ pub enum MilestoneCommands {
     /// every gate passes flips the milestone's `:status:` to `completed`. On
     /// any failure it exits non-zero, prints the failing gate, and leaves
     /// `:status:` unchanged.
+    ///
+    /// A ticked row that carries an `addressed:` line (a `finding` or
+    /// `not-applicable` row, decided by a named human) satisfies the
+    /// deliverable gate. The gate prints every such row of the target, and
+    /// the closing message gives their count. Nothing more is required for
+    /// them.
     Complete {
         /// Milestone ID to close (e.g. `M2`).
         id: String,
@@ -114,12 +126,27 @@ pub enum MilestoneCommands {
     },
 }
 
+/// Run an `ah milestone` subcommand.
+///
+/// `ah_lib` is the invocation's ah-lib chain (`--ah-lib`, `--ah-lib-overlay`,
+/// the configured ah-lib). The structural-lint gate of `check` and `complete`
+/// lints through it and the configured Manager Journal directories, so it
+/// judges a file exactly as `ah lint` in the same invocation would
+/// (`ah-lib/specs/Milestones-Files.md` § "Closing a Milestone").
 pub async fn run(
     args: &MilestoneArgs,
     repo_root: &Path,
     config: &crate::config::Config,
+    ah_lib: &AhLib,
 ) -> anyhow::Result<()> {
     let policy = config.milestones().cloned().unwrap_or_default();
+    let lint_context = || {
+        crate::lint::LintContext::new(
+            repo_root,
+            ah_lib.clone(),
+            &crate::lint::configured_journal_dirs(config),
+        )
+    };
     match &args.command {
         MilestoneCommands::Create {
             name,
@@ -134,13 +161,30 @@ pub async fn run(
             }
         }
         MilestoneCommands::Check { file, run_tests } => {
-            check_milestone(file.as_deref(), repo_root, *run_tests, &policy).await
+            check_milestone(
+                file.as_deref(),
+                repo_root,
+                *run_tests,
+                &policy,
+                &lint_context(),
+            )
+            .await
         }
         MilestoneCommands::Complete {
             id,
             file,
             run_tests,
-        } => complete_milestone(id, file.as_deref(), repo_root, *run_tests, &policy).await,
+        } => {
+            complete_milestone(
+                id,
+                file.as_deref(),
+                repo_root,
+                *run_tests,
+                &policy,
+                &lint_context(),
+            )
+            .await
+        }
         MilestoneCommands::Announce { id, file } => {
             announce_milestone(id, file.as_deref(), repo_root).await
         }
@@ -348,6 +392,7 @@ async fn check_milestone(
     repo_root: &Path,
     run_tests: bool,
     policy: &MilestonesConfig,
+    lint_context: &crate::lint::LintContext,
 ) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Checking: {}\n", path.display());
@@ -361,8 +406,10 @@ async fn check_milestone(
         check_paths: false,
         status_gate: false,
         format: crate::lint::LintOutputFormat::Text,
+        // Gate 4 judges Spec Changes records; the lint warning would repeat it.
+        suppressed_rules: vec![crate::lint::SPEC_CHANGES_RECORD_RULE.to_string()],
     };
-    match crate::lint::run(&lint_args, repo_root).await {
+    match crate::lint::run_with_context(&lint_args, repo_root, lint_context).await {
         Ok(()) => println!("PASS"),
         Err(e) => {
             println!("FAIL");
@@ -370,25 +417,16 @@ async fn check_milestone(
         }
     }
 
-    // Gate 2: Completed milestones have all deliverables checked
+    // Gate 2: completed milestones have every deliverable row addressed.
     print!("  [2/4] Deliverable completeness... ");
     let milestones = parse_milestones_from_file(&path)?;
-    let mut completeness_ok = true;
-    for ms in &milestones {
-        if ms.status == "completed" || ms.status == "done" {
-            let unchecked: Vec<_> = ms.deliverables.iter().filter(|d| !d.checked).collect();
-            if !unchecked.is_empty() {
-                completeness_ok = false;
-                println!("FAIL");
-                for d in unchecked {
-                    println!("    {} has unchecked deliverable: {}", ms.id, d.text);
-                }
-            }
-        }
-    }
-    if completeness_ok {
-        println!("PASS");
-    }
+    let judged: Vec<DeliverableGate> = milestones
+        .iter()
+        .filter(|ms| ms.status == "completed" || ms.status == "done")
+        .map(DeliverableGate::judge)
+        .collect();
+    let completeness_ok = judged.iter().all(DeliverableGate::passes);
+    report_deliverable_gate(&judged);
 
     // Gate 3: Verification criteria
     print!("  [3/4] Verification criteria... ");
@@ -453,6 +491,87 @@ async fn check_milestone(
     }
 }
 
+/// Gate 2 (deliverable completeness) for one judged milestone, shared by
+/// `check` and `complete` (Milestones-Files.md § "Closing a Milestone").
+struct DeliverableGate<'a> {
+    milestone: &'a Milestone,
+    /// `[ ]` and `[-]` rows.
+    unticked: Vec<&'a Deliverable>,
+    /// One message per row whose `addressed:` line breaks the grammar.
+    malformed: Vec<String>,
+    /// Ticked rows addressed without being implemented, in document order.
+    addressed: Vec<(&'a Deliverable, &'a Addressed)>,
+}
+
+impl<'a> DeliverableGate<'a> {
+    fn judge(milestone: &'a Milestone) -> Self {
+        let mut gate = Self {
+            milestone,
+            unticked: Vec::new(),
+            malformed: Vec::new(),
+            addressed: Vec::new(),
+        };
+        for row in &milestone.deliverables {
+            if !row.checked {
+                gate.unticked.push(row);
+            }
+            if let Err(problem) = &row.addressed {
+                gate.malformed.push(addressed_problem_message(
+                    &milestone.id,
+                    row.first_line(),
+                    problem,
+                ));
+            }
+            if let Some(addressed) = row.alternative_status() {
+                gate.addressed.push((row, addressed));
+            }
+        }
+        gate
+    }
+
+    /// Every row is ticked and every `addressed:` line is well formed.
+    fn passes(&self) -> bool {
+        self.unticked.is_empty() && self.malformed.is_empty()
+    }
+}
+
+/// Print gate 2's verdict line, then the rows that failed it (unticked rows,
+/// then malformed `addressed:` lines), then, for each judged milestone that
+/// has any, its rows addressed without being implemented. That list prints
+/// whether the gate passes or fails, so such a row is never silent.
+fn report_deliverable_gate(judged: &[DeliverableGate]) {
+    let passes = judged.iter().all(DeliverableGate::passes);
+    println!("{}", if passes { "PASS" } else { "FAIL" });
+    for gate in judged {
+        for row in &gate.unticked {
+            println!(
+                "    {} has unchecked deliverable: {}",
+                gate.milestone.id, row.text
+            );
+        }
+    }
+    for message in judged.iter().flat_map(|gate| &gate.malformed) {
+        println!("    {message}");
+    }
+    for gate in judged.iter().filter(|gate| !gate.addressed.is_empty()) {
+        println!(
+            "    {} addressed, not implemented: {}",
+            gate.milestone.id,
+            gate.addressed.len()
+        );
+        for (row, addressed) in &gate.addressed {
+            println!(
+                "      {} (decided {} by {}): {}",
+                addressed.status.keyword(),
+                addressed.date,
+                addressed.decider,
+                row.first_line()
+            );
+            println!("        reason: {}", addressed.reason);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Complete (integrity + completion gate → flip :status: to completed)
 // ---------------------------------------------------------------------------
@@ -472,6 +591,7 @@ pub async fn complete_milestone(
     repo_root: &Path,
     run_tests: bool,
     policy: &MilestonesConfig,
+    lint_context: &crate::lint::LintContext,
 ) -> anyhow::Result<()> {
     let path = resolve_milestone_file(file, repo_root)?;
     println!("Completing milestone {id} in: {}\n", path.display());
@@ -485,8 +605,10 @@ pub async fn complete_milestone(
         check_paths: false,
         status_gate: false,
         format: crate::lint::LintOutputFormat::Text,
+        // Gate 4 judges Spec Changes records; the lint warning would repeat it.
+        suppressed_rules: vec![crate::lint::SPEC_CHANGES_RECORD_RULE.to_string()],
     };
-    match crate::lint::run(&lint_args, repo_root).await {
+    match crate::lint::run_with_context(&lint_args, repo_root, lint_context).await {
         Ok(()) => println!("PASS"),
         Err(e) => {
             println!("FAIL");
@@ -500,20 +622,27 @@ pub async fn complete_milestone(
         .find(|m| m.id == id)
         .ok_or_else(|| anyhow::anyhow!("Milestone {id} not found in {}", path.display()))?;
 
-    // Gate 2: the target milestone's deliverables are all checked.
+    // Gate 2: every deliverable row of the target is addressed.
     print!("  [2/4] Deliverable completeness... ");
-    let unchecked: Vec<&Deliverable> = target.deliverables.iter().filter(|d| !d.checked).collect();
-    if !unchecked.is_empty() {
-        println!("FAIL");
-        for d in &unchecked {
-            println!("    {id} has unchecked deliverable: {}", d.text);
+    let deliverables = DeliverableGate::judge(target);
+    report_deliverable_gate(std::slice::from_ref(&deliverables));
+    if !deliverables.passes() {
+        let mut reasons = Vec::new();
+        if !deliverables.unticked.is_empty() {
+            reasons.push(format!(
+                "{} deliverable(s) still unchecked",
+                deliverables.unticked.len()
+            ));
         }
-        anyhow::bail!(
-            "milestone {id} not closed: {} deliverable(s) still unchecked",
-            unchecked.len()
-        );
+        if !deliverables.malformed.is_empty() {
+            reasons.push(format!(
+                "{} malformed addressed: line(s)",
+                deliverables.malformed.len()
+            ));
+        }
+        anyhow::bail!("milestone {id} not closed: {}", reasons.join(", "));
     }
-    println!("PASS");
+    let addressed_count = deliverables.addressed.len();
 
     // Gate 3: the target milestone's verification criteria are satisfied.
     print!("  [3/4] Verification criteria... ");
@@ -550,7 +679,12 @@ pub async fn complete_milestone(
 
     // All gates passed — flip :status: to completed via the surgical writer.
     set_milestone_status_on_disk(&path, id, "completed")?;
-    println!("\nAll gates passed. Milestone {id} status set to `completed`.");
+    let addressed_note = match addressed_count {
+        0 => String::new(),
+        1 => " (1 deliverable addressed, not implemented)".to_string(),
+        n => format!(" ({n} deliverables addressed, not implemented)"),
+    };
+    println!("\nAll gates passed. Milestone {id} status set to `completed`{addressed_note}.");
 
     // The milestone boundary is news for whoever launched the workflow.
     publish_milestone_landed(&path, id).await;
@@ -837,10 +971,13 @@ fn list_milestones(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> 
     for ms in &milestones {
         let total = ms.deliverables.len();
         let done = ms.deliverables.iter().filter(|d| d.checked).count();
-        let progress = if total > 0 {
-            format!("{done}/{total}")
-        } else {
-            "-".to_string()
+        // A ticked row is addressed; say how many of those were addressed
+        // without being implemented, so the ratio never overstates the work.
+        let addressed = ms.deliverables.iter().filter(|d| d.alternative_status().is_some()).count();
+        let progress = match (total, addressed) {
+            (0, _) => "-".to_string(),
+            (_, 0) => format!("{done}/{total}"),
+            _ => format!("{done}/{total} ({addressed} addressed)"),
         };
         println!(
             "{:<8} {:<12} {:<40} {}",
@@ -879,8 +1016,7 @@ fn show_status(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> {
         println!("Status: {}", ms.status);
         println!("\nDeliverables:");
         for d in &ms.deliverables {
-            let mark = if d.checked { "x" } else { " " };
-            println!("  [{mark}] {}", d.text);
+            println!("  {}", d.checkbox_line());
         }
         if !ms.verifications.is_empty() {
             println!("\nVerification:");
@@ -1129,9 +1265,149 @@ fn report_spec_approval_gate(milestone: &Milestone, mode: SpecApprovalMode) -> a
     }
 }
 
+/// One deliverable row: a checkbox item under `*** Deliverables`
+/// (Milestones-Files.md § "Deliverable Rows").
 pub struct Deliverable {
+    /// The row's text after the checkbox, as the plan wrote it, without its
+    /// `addressed:` line.
     pub text: String,
+    /// Whether the checkbox is ticked (`[x]` or `[X]`), i.e. the row is
+    /// addressed. `[ ]` and `[-]` are not.
     pub checked: bool,
+    /// The row's `addressed:` line: `Ok(None)` when it has none (a ticked row
+    /// is then implemented), `Ok(Some(_))` when it is well formed, and
+    /// `Err(problem)` when it breaks the grammar. The problem text is the
+    /// suffix of the message gate 2 and the `deliverables.addressed` schema
+    /// rule print (see [`addressed_problem_message`]).
+    pub addressed: Result<Option<Addressed>, String>,
+}
+
+impl Deliverable {
+    /// The first line of the row's text, which names the row in diagnostics.
+    pub fn first_line(&self) -> &str {
+        self.text.lines().next().unwrap_or_default()
+    }
+
+    /// The row as `[x] <text>`, `[ ] <text>`, or, for a row addressed
+    /// without being implemented, `[x] (<status>) <text>`, so a reader (or an
+    /// implementing agent) never takes it for implemented work.
+    pub fn checkbox_line(&self) -> String {
+        match (self.checked, self.alternative_status()) {
+            (true, Some(addressed)) => {
+                format!("[x] ({}) {}", addressed.status.keyword(), self.text)
+            }
+            (true, None) => format!("[x] {}", self.text),
+            (false, _) => format!("[ ] {}", self.text),
+        }
+    }
+
+    /// The row's alternative status, when it is ticked and was addressed
+    /// without being implemented.
+    pub fn alternative_status(&self) -> Option<&Addressed> {
+        match &self.addressed {
+            Ok(Some(addressed)) if self.checked => Some(addressed),
+            _ => None,
+        }
+    }
+}
+
+/// The closed set of alternative statuses of a ticked deliverable row. There
+/// is no `implemented` keyword: a ticked row without an `addressed:` line is
+/// implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressedStatus {
+    /// The row's work was attempted and its outcome is a recorded result,
+    /// not the implementation the row asked for.
+    Finding,
+    /// The row is conditional and its condition did not arise.
+    NotApplicable,
+}
+
+impl AddressedStatus {
+    /// The keyword that spells the status on the `addressed:` line.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Finding => "finding",
+            Self::NotApplicable => "not-applicable",
+        }
+    }
+
+    fn from_keyword(keyword: &str) -> Option<Self> {
+        match keyword {
+            "finding" => Some(Self::Finding),
+            "not-applicable" => Some(Self::NotApplicable),
+            _ => None,
+        }
+    }
+}
+
+/// A well-formed `addressed: <status> (decided <date> by <decider>) <reason>`
+/// line of a ticked deliverable row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addressed {
+    pub status: AddressedStatus,
+    /// The day the decider decided, strict `YYYY-MM-DD`.
+    pub date: String,
+    /// The named human who decided.
+    pub decider: String,
+    /// Why the row is addressed without being implemented.
+    pub reason: String,
+}
+
+/// The diagnostic gate 2 prints, and the `deliverables.addressed` schema rule
+/// reports, for a malformed `addressed:` line. Both must produce exactly this
+/// text; a differential test holds them together.
+pub(crate) fn addressed_problem_message(milestone_id: &str, row: &str, problem: &str) -> String {
+    format!("milestone {milestone_id} deliverable '{row}': {problem}")
+}
+
+/// Interpret a row's `addressed:` line values (the text after `addressed:`,
+/// trimmed), in the order and with the messages of
+/// Milestones-Files.md § "Deliverable Rows" → "Errors"; the first failure is
+/// reported.
+fn parse_addressed(checked: bool, values: &[String]) -> Result<Option<Addressed>, String> {
+    const MALFORMED_DECISION: &str = "missing or malformed (decided <YYYY-MM-DD> by <decider>)";
+    let value = match values {
+        [] => return Ok(None),
+        _ if !checked => return Err("addressed: line on an unticked row".to_string()),
+        [value] => value,
+        _ => return Err("more than one addressed: line".to_string()),
+    };
+    let token_end = value.find(char::is_whitespace).unwrap_or(value.len());
+    let keyword = value[..token_end].trim_end_matches([',', ';', ':']);
+    let status = AddressedStatus::from_keyword(keyword).ok_or_else(|| {
+        format!("unknown addressed status '{keyword}', expected one of: finding, not-applicable")
+    })?;
+    let (inner, reason) = value[token_end..]
+        .trim_start()
+        .strip_prefix("(decided ")
+        .and_then(|decision| decision.split_once(')'))
+        .ok_or(MALFORMED_DECISION)?;
+    let (date, decider) = inner.split_once(" by ").ok_or(MALFORMED_DECISION)?;
+    if !is_strict_calendar_date(date) {
+        return Err(format!(
+            "decision date '{date}' is not a real day in YYYY-MM-DD form"
+        ));
+    }
+    let decider = decider.trim();
+    if decider.is_empty() {
+        return Err("empty decider".to_string());
+    }
+    if decider.starts_with('@') || decider.eq_ignore_ascii_case("operator") {
+        return Err(format!(
+            "decider '{decider}' is not a named human (an agent alias or the bare word operator)"
+        ));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("empty reason".to_string());
+    }
+    Ok(Some(Addressed {
+        status,
+        date: date.to_string(),
+        decider: decider.to_string(),
+        reason: reason.to_string(),
+    }))
 }
 
 pub struct Verification {
@@ -1743,10 +2019,76 @@ fn parse_deliverables(milestone: &Headline) -> Vec<Deliverable> {
         return Vec::new();
     };
 
-    headline_list_entries(&deliverables)
+    let addressed = addressed_lines_by_item_line(&deliverables);
+    headline_list_entries_with_lines(&deliverables)
         .into_iter()
-        .filter_map(|entry| parse_deliverable_entry(&entry))
+        .filter_map(|(line, entry)| {
+            parse_deliverable_entry(
+                &entry,
+                addressed.get(&line).map(Vec::as_slice).unwrap_or_default(),
+            )
+        })
         .collect()
+}
+
+/// The `addressed:` values of each list item in `headline`'s own section,
+/// keyed by the item's line index within `headline.raw()`.
+///
+/// Rows themselves come from the line-based [`headline_list_entries`], which
+/// joins every non-bullet line into the preceding entry. Which lines are a
+/// row's `addressed:` lines, though, follows Org's structure, as
+/// Milestones-Files.md § "Deliverable Rows" defines them and the schema rule
+/// `deliverables.addressed` reads them: a line of the item's own paragraphs,
+/// after its first line, never of a nested item, block, drawer or table.
+fn addressed_lines_by_item_line(headline: &Headline) -> HashMap<usize, Vec<String>> {
+    let mut by_line = HashMap::new();
+    let Some(section) = headline.section() else {
+        return by_line;
+    };
+    let raw = headline.syntax().to_string();
+    let headline_start = headline.syntax().text_range().start();
+    for item in section.syntax().descendants().filter_map(ListItem::cast) {
+        let offset = usize::from(item.syntax().text_range().start() - headline_start);
+        let line = raw.get(..offset).unwrap_or_default().matches('\n').count();
+        let values: Vec<String> = list_item_paragraph_lines(&item)
+            .into_iter()
+            .filter(|(on_first_line, _)| !on_first_line)
+            .filter_map(|(_, text)| {
+                text.trim().strip_prefix("addressed:").map(|value| value.trim().to_string())
+            })
+            .collect();
+        if !values.is_empty() {
+            by_line.insert(line, values);
+        }
+    }
+    by_line
+}
+
+/// The lines of `item`'s own paragraphs, in order, each flagged with whether
+/// it sits on the item's first (bullet) line.
+///
+/// orgize wraps an item's body in LIST_ITEM_CONTENT; only its immediate
+/// paragraphs are read, so nested lists, blocks, drawers, tables, keywords
+/// and comments contribute no line. The Spec Changes review records and the
+/// deliverable rows' `addressed:` lines are both read this way.
+fn list_item_paragraph_lines(item: &ListItem) -> Vec<(bool, String)> {
+    let item_raw = item.syntax().to_string();
+    let item_start = item.syntax().text_range().start();
+    let mut lines = Vec::new();
+    for paragraph in item
+        .syntax()
+        .children()
+        .filter(|node| node.kind() == orgize::SyntaxKind::LIST_ITEM_CONTENT)
+        .flat_map(|body| body.children().collect::<Vec<_>>())
+        .filter_map(orgize::ast::Paragraph::cast)
+    {
+        let offset = usize::from(paragraph.syntax().text_range().start() - item_start);
+        let starts_on_first_line = !item_raw.get(..offset).unwrap_or_default().contains('\n');
+        for (index, line) in paragraph.raw().lines().enumerate() {
+            lines.push((starts_on_first_line && index == 0, line.to_string()));
+        }
+    }
+    lines
 }
 
 fn parse_verification(milestone: &Headline) -> Vec<Verification> {
@@ -1773,23 +2115,15 @@ fn parse_spec_changes(milestone: &Headline) -> Vec<SpecChange> {
         .flat_map(|list| list.syntax().children().filter_map(ListItem::cast).collect::<Vec<_>>())
         .map(|item| {
             let mut change = SpecChange::default();
-            // orgize wraps the record body in LIST_ITEM_CONTENT. Read only
-            // its immediate paragraphs, excluding nested lists and blocks.
-            for paragraph in item
-                .syntax()
-                .children()
-                .filter(|node| node.kind() == orgize::SyntaxKind::LIST_ITEM_CONTENT)
-                .flat_map(|body| body.children().collect::<Vec<_>>())
-                .filter_map(orgize::ast::Paragraph::cast)
-            {
-                for line in paragraph.raw().lines() {
-                    let Some((key, value)) = line.trim().split_once(':') else {
-                        continue;
-                    };
-                    let key = key.trim().to_ascii_lowercase();
-                    if change.fields.insert(key.clone(), value.trim().to_string()).is_some() {
-                        change.duplicate_fields.push(key);
-                    }
+            // Only the record's own paragraphs, so nested lists and blocks
+            // can never grant approval.
+            for (_, line) in list_item_paragraph_lines(&item) {
+                let Some((key, value)) = line.trim().split_once(':') else {
+                    continue;
+                };
+                let key = key.trim().to_ascii_lowercase();
+                if change.fields.insert(key.clone(), value.trim().to_string()).is_some() {
+                    change.duplicate_fields.push(key);
                 }
             }
             change
@@ -1886,11 +2220,23 @@ fn title_from_page_cell(id: &str, page_cell: &str) -> Option<String> {
 }
 
 fn headline_list_entries(headline: &Headline) -> Vec<String> {
+    headline_list_entries_with_lines(headline)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// The list entries of `headline`'s body, each with the index of its bullet
+/// line within `headline.raw()` (the heading line is index 0). An entry joins
+/// its bullet line, without the bullet, and every following non-bullet line,
+/// each trimmed.
+fn headline_list_entries_with_lines(headline: &Headline) -> Vec<(usize, String)> {
     let mut entries = Vec::new();
     let mut current = Vec::new();
+    let mut current_line = 0;
     let mut in_properties = false;
 
-    for line in headline.raw().lines().skip(1) {
+    for (index, line) in headline.raw().lines().enumerate().skip(1) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1911,9 +2257,10 @@ fn headline_list_entries(headline: &Headline) -> Vec<String> {
 
         if let Some(entry) = strip_list_marker_prefix(trimmed) {
             if !current.is_empty() {
-                entries.push(current.join("\n").trim().to_string());
+                entries.push((current_line, current.join("\n").trim().to_string()));
                 current.clear();
             }
+            current_line = index;
             current.push(entry.trim().to_string());
         } else if !current.is_empty() {
             current.push(trimmed.to_string());
@@ -1921,10 +2268,10 @@ fn headline_list_entries(headline: &Headline) -> Vec<String> {
     }
 
     if !current.is_empty() {
-        entries.push(current.join("\n").trim().to_string());
+        entries.push((current_line, current.join("\n").trim().to_string()));
     }
 
-    entries.into_iter().filter(|entry| !entry.is_empty()).collect()
+    entries.into_iter().filter(|(_, entry)| !entry.is_empty()).collect()
 }
 
 fn strip_list_marker_prefix(line: &str) -> Option<&str> {
@@ -1947,7 +2294,9 @@ fn strip_list_marker_prefix(line: &str) -> Option<&str> {
     }
 }
 
-fn parse_deliverable_entry(entry: &str) -> Option<Deliverable> {
+/// One deliverable row from its joined `entry` text and the `addressed:`
+/// values [`addressed_lines_by_item_line`] found for its item.
+fn parse_deliverable_entry(entry: &str, addressed: &[String]) -> Option<Deliverable> {
     let trimmed = entry.trim();
     let (checked, text) = if let Some(rest) =
         trimmed.strip_prefix("[X] ").or_else(|| trimmed.strip_prefix("[x] "))
@@ -1960,13 +2309,26 @@ fn parse_deliverable_entry(entry: &str) -> Option<Deliverable> {
         return None;
     };
 
-    let text = text.trim();
+    // The row's text stays as the plan wrote it; its `addressed:` line is
+    // reported through `addressed`, not as part of the text.
+    let text = if addressed.is_empty() {
+        text.trim().to_string()
+    } else {
+        text.trim()
+            .lines()
+            .enumerate()
+            .filter(|(index, line)| *index == 0 || !line.trim().starts_with("addressed:"))
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     if text.is_empty() {
         None
     } else {
         Some(Deliverable {
-            text: text.to_string(),
+            text,
             checked,
+            addressed: parse_addressed(checked, addressed),
         })
     }
 }
@@ -2906,5 +3268,659 @@ mod tests {
             unmet.is_empty(),
             "check_milestone gate must accept 'done' status"
         );
+    }
+
+    /// FM1: the schema's `spec-changes.record` rule mirrors the per-entry
+    /// approval gate. Differential, no mocks: every variant of M1's first
+    /// record is judged by the production gate (`spec_approval_gate`, advisory
+    /// mode so `pending` passes) and by the shipped schema through `oq_core`;
+    /// a gate refusal must be exactly one warning with the gate's own message,
+    /// and a gate pass must be no diagnostic.
+    #[test]
+    fn test_spec_changes_schema_rule_agrees_with_the_approval_gate() {
+        let approved = include_str!("../tests/fixtures/per-entry-spec-approval.milestones.org");
+        let approval = "approval: approved 2026-11-04 by operator (relayed by fm-mgr)";
+        let record = "    - spec: specs/Fixture.md
+      sections: Review: [[file:Fixture.md][links]]; =markup=
+      summary: Preserve [[file:Fixture.md][links]], =markup= and \"quotes\": exactly.
+      commits: pending
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)";
+        assert!(approved.contains(record));
+        let mut variants: Vec<String> = [
+            "pending",
+            "editorial",
+            "'editorial'",
+            "\"pending\"",
+            "approved 2026-11-04 by operator (feedback fb-81c2)",
+            "approved 2026-11-04 by operator (relayed by Morgan (manager))",
+            "'approved 2026-11-04 by operator (relayed by fm-mgr)'",
+            "approved 2028-02-29 by operator (feedback fb-1)",
+            "approved 2000-02-29 by operator (feedback fb-1)",
+            "approved 0000-02-29 by operator (feedback fb-1)",
+            "approved 2026-11-04 by a by b (feedback x (y))",
+            "approved",
+            "approved 2026-02-30 by operator (feedback fb-1)",
+            "approved 2025-02-29 by operator (feedback fb-1)",
+            "approved 1900-02-29 by operator (feedback fb-1)",
+            "approved 2026-13-01 by operator (feedback fb-1)",
+            "approved 2026-00-10 by operator (feedback fb-1)",
+            "approved 2026-11-00 by operator (feedback fb-1)",
+            "approved +2026-11-04 by operator (feedback fb-1)",
+            "approved 20261-11-04 by operator (feedback fb-1)",
+            "approved 2026-11-4 by operator (feedback fb-1)",
+            "approved 2026-11-04 by  (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback )",
+            "approved 2026-11-04 by operator (relayed by )",
+            "approved 2026-11-04 by operator (relayed by fm-mgr) later",
+            "approved 2026-11-04 by operator, relayed by fm-mgr",
+            "requirements approved 2026-11-04 by operator (feedback fb-1)",
+            "=editorial=",
+            "[editorial]",
+            "\"'editorial'\"",
+            "'editorial\"",
+            "Editorial",
+            "unknown",
+            "",
+        ]
+        .iter()
+        .map(|value| approved.replacen(approval, &format!("approval: {value}"), 1))
+        .collect();
+        for (from, to) in [
+            // Missing and blank fields, in the gate's field order.
+            ("    - spec: specs/Fixture.md\n", "    - sections: x\n"),
+            ("      summary: Preserve", "      summery: Preserve"),
+            (
+                "      commits: pending\n      approval: approved",
+                "      commits:\n      approval: approved",
+            ),
+            (approval, ""),
+            // Names are case-insensitive; a repeated name is a duplicate.
+            ("      commits: pending", "      Commits: pending"),
+            (
+                "      commits: pending",
+                "      commits: pending\n      Summary: twice",
+            ),
+            (
+                "      commits: pending",
+                "      commits: pending\n      commits: twice\n      commits: thrice",
+            ),
+            // A deeper-indented field line is still a field line.
+            ("      commits: pending", "         commits: pending"),
+            // A ` :: ` inside a value does not hide the field.
+            ("      commits: pending", "      commits: pending :: later"),
+            // Nested lists and literal blocks hold no fields.
+            (approval, "- note\n        approval: editorial"),
+            (
+                approval,
+                "#+begin_src text\n      approval: editorial\n      #+end_src",
+            ),
+            (
+                approval,
+                "approval: pending\n      #+begin_example\n      approval: unknown\n      #+end_example",
+            ),
+            // An unstructured entry and a description-tag first line.
+            (record, "    - =specs/Fixture.md= (links)"),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - spec :: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    1. spec: specs/Fixture.md",
+            ),
+        ] {
+            assert!(approved.contains(from), "{from}");
+            variants.push(approved.replacen(from, to, 1));
+        }
+        // Vacuity guard: both verdicts are exercised many times.
+        assert_eq!(spec_changes_rule_agrees_with_the_gate(&variants), (16, 33));
+    }
+
+    /// Judge each source's M1 with the production gate (advisory mode, so
+    /// `pending` passes) and with the shipped schema's `spec-changes.record`
+    /// rule through `oq_core`; a gate refusal must be exactly one warning with
+    /// the gate's own message, and a gate pass must be no diagnostic. Returns
+    /// `(passed, refused)`.
+    fn spec_changes_rule_agrees_with_the_gate(variants: &[String]) -> (usize, usize) {
+        let schema = oq_core::Schema::from_toml(
+            &ah_lib_loader::AhLib::embedded()
+                .load_path("specs/milestones-file.schema.toml")
+                .unwrap(),
+        )
+        .unwrap();
+        let (mut refused, mut passed) = (0, 0);
+        for source in variants {
+            let milestones = parse_milestones(source);
+            let target = milestones.iter().find(|ms| ms.id == "M1").unwrap();
+            let gate = spec_approval_gate(target, SpecApprovalMode::Advisory)
+                .err()
+                .map(|error| error.to_string());
+            let warnings: Vec<_> = schema
+                .validate(source)
+                .unwrap()
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.rule_id == crate::lint::SPEC_CHANGES_RECORD_RULE)
+                .inspect(|d| assert_eq!(d.severity, oq_core::Severity::Warning))
+                .map(|d| d.message)
+                .collect();
+            assert_eq!(
+                warnings,
+                gate.iter().cloned().collect::<Vec<_>>(),
+                "{source:?}"
+            );
+            if gate.is_some() {
+                refused += 1;
+            } else {
+                passed += 1;
+            }
+        }
+        (passed, refused)
+    }
+
+    /// FM1 review: `spec-changes.record` agrees with the gate on layouts and
+    /// characters the first differential does not reach: Unicode and tab
+    /// whitespace, CRLF, approval casing, calendar extremes (years 0000 and
+    /// 9999, Feb 29 in 1900/2000), a lower-case checkbox, case-different
+    /// duplicate names, non-paragraph elements inside a record (drawer,
+    /// table, fixed-width, keyword, comment), deeper nested lists and a second
+    /// `Spec Changes` subsection. No mocks: production gate and shipped schema.
+    #[test]
+    fn test_spec_changes_schema_rule_agrees_with_the_gate_on_edge_layouts() {
+        let approved = include_str!("../tests/fixtures/per-entry-spec-approval.milestones.org");
+        let approval = "approval: approved 2026-11-04 by operator (relayed by fm-mgr)";
+        let mut variants: Vec<String> = [
+            "Pending",
+            "EDITORIAL",
+            "pending ",
+            "approved 0000-01-01 by operator (feedback fb-1)",
+            "approved 9999-12-31 by operator (feedback fb-1)",
+            "approved 2000-02-29 by operator (feedback fb-1)",
+            "approved 1900-02-29 by operator (feedback fb-1)",
+            "approved 2400-02-29 by operator (feedback fb-1)",
+            "approved 2100-02-29 by operator (feedback fb-1)",
+            "approved 2026-04-31 by operator (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback fb-1)\u{a0}",
+            "approved\u{a0}2026-11-04 by operator (feedback fb-1)",
+            "approved 2026-11-04 by \u{3000} (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback \u{2003})",
+            "approved 2026-11-04\tby operator (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback fb-1)\u{200b}",
+            "approved 2026-11-04 by operator (feedback fb-1\u{ad})",
+            "approved \u{ff12}026-11-04 by operator (feedback fb-1)",
+            "approved 2026-11-04 by operator (feedback \\ \"q\")",
+            "approved 2026-11-04 by ope\u{301}rator (feedback \u{1b}\u{7f}\u{85}\u{feff})",
+            "approved 2026-11-04 by operator (feedback fb-1) \u{2060}x\u{e0001}",
+        ]
+        .iter()
+        .map(|value| approved.replacen(approval, &format!("approval: {value}"), 1))
+        .collect();
+        for (from, to) in [
+            (
+                "    - spec: specs/Fixture.md",
+                "    - [x] spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - [X] spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - [-] spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    + spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    1) spec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    -\tspec: specs/Fixture.md",
+            ),
+            (
+                "    - spec: specs/Fixture.md",
+                "    - spec\u{a0}: specs/Fixture.md",
+            ),
+            ("      commits: pending\n", "      commits:\u{a0}\u{3000}\n"),
+            ("      commits: pending\n", "\tcommits: pending\n"),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      COMMITS: again\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      - nested\n        - deeper\n          approval: editorial\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      :LOGBOOK:\n      - a: b\n      :END:\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      | a: b | c |\n      | a: b | c |\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      : x: y\n      : x: y\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      #+caption: a\n      #+caption: b\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      # a: b\n      # a: b\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n\n      note: after a blank line\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n\n\n      approval: editorial\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n  stray: less indented\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      a\u{ad}b: 1\n      a\u{ad}b: 2\n",
+            ),
+            (
+                "      commits: pending\n",
+                "      commits: pending\n      \n      \n      approval: editorial\n",
+            ),
+            (
+                "    - spec: specs/Editorial.md\n",
+                "\n*** Spec Changes (second)\n    - spec: specs/Second.md\n      summary: s\n      commits: c\n      approval: unknown\n    - spec: specs/Editorial.md\n",
+            ),
+        ] {
+            assert!(approved.contains(from), "{from}");
+            variants.push(approved.replacen(from, to, 1));
+        }
+        // The whole set again with CRLF line endings.
+        let crlf: Vec<String> = variants.iter().map(|v| v.replace('\n', "\r\n")).collect();
+        variants.extend(crlf);
+        let (passed, refused) = spec_changes_rule_agrees_with_the_gate(&variants);
+        // Vacuity guard: both verdicts are exercised.
+        assert!(
+            passed >= 10 && refused >= 10,
+            "{passed} passed, {refused} refused"
+        );
+    }
+
+    /// A plan whose completed M1 holds an implemented row, a decided
+    /// `not-applicable` row, and a ticked parent with an implemented child and
+    /// a `finding` child (Milestones-Files.md § "Deliverable Rows").
+    const ADDRESSED_PLAN: &str = "#+TITLE: Addressed Rows Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Close M2
+  :last_updated: 2026-11-18
+  :current_milestone: M2
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Exercise addressed deliverable rows
+  :related_specs: ah-lib/specs/Milestones-Files.md
+  :END:
+
+* Milestones
+
+** M1: Closed with decided rows
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Implemented row
+    - [x] If no key is provided, close the milestone as skipped.
+      addressed: not-applicable (decided 2026-11-18 by Zahary Karadjov) the key was provided and the bench ran
+    - [x] Drive every provider
+      - [x] driven against OpenAI
+      - [x] driven against Gemini: not drivable from the page.
+        addressed: finding (decided 2026-11-17 by Zahary Karadjov) the page offers no voice control
+
+*** Verification
+    - test_name: test_m1
+      description: M1 behaviour
+      status: passing
+
+** M2: Planned work
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Future row
+
+*** Verification
+    - test_name: test_m2
+      description: M2 behaviour
+      status: pending
+";
+    const NOT_APPLICABLE_LINE: &str = "addressed: not-applicable (decided 2026-11-18 by Zahary Karadjov) the key was provided and the bench ran";
+
+    /// The `addressed:` line becomes the row's `Addressed`, leaves the row's
+    /// text as written, and nesting implies nothing: the ticked parent is
+    /// implemented and its `finding` child is reported on its own.
+    #[test]
+    fn test_deliverable_addressed_line_is_parsed_into_its_row() {
+        let milestones = parse_milestones(ADDRESSED_PLAN);
+        let m1 = &milestones[0];
+        let rows: Vec<_> = m1.deliverables.iter().map(|d| (d.text.as_str(), d.checked)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("Implemented row", true),
+                (
+                    "If no key is provided, close the milestone as skipped.",
+                    true
+                ),
+                ("Drive every provider", true),
+                ("driven against OpenAI", true),
+                ("driven against Gemini: not drivable from the page.", true),
+            ]
+        );
+        assert_eq!(m1.deliverables[0].addressed, Ok(None));
+        assert_eq!(
+            m1.deliverables[1].addressed,
+            Ok(Some(Addressed {
+                status: AddressedStatus::NotApplicable,
+                date: "2026-11-18".to_string(),
+                decider: "Zahary Karadjov".to_string(),
+                reason: "the key was provided and the bench ran".to_string(),
+            }))
+        );
+        // The parent's tick and the child's line are independent.
+        assert_eq!(m1.deliverables[2].addressed, Ok(None));
+        assert_eq!(
+            m1.deliverables[4].alternative_status().map(|a| a.status),
+            Some(AddressedStatus::Finding)
+        );
+        let gate = DeliverableGate::judge(m1);
+        assert!(gate.passes());
+        let listed: Vec<_> = gate.addressed.iter().map(|(row, _)| row.first_line()).collect();
+        assert_eq!(
+            listed,
+            [
+                "If no key is provided, close the milestone as skipped.",
+                "driven against Gemini: not drivable from the page.",
+            ]
+        );
+        assert_eq!(
+            m1.deliverables[4].checkbox_line(),
+            "[x] (finding) driven against Gemini: not drivable from the page."
+        );
+        assert_eq!(m1.deliverables[0].checkbox_line(), "[x] Implemented row");
+        // CRLF line endings read the same.
+        let crlf = parse_milestones(&ADDRESSED_PLAN.replace('\n', "\r\n"));
+        assert_eq!(
+            crlf[0].deliverables[1].addressed,
+            m1.deliverables[1].addressed
+        );
+    }
+
+    /// Each malformed form the spec lists is refused with its own problem,
+    /// and the first failure wins.
+    #[test]
+    fn test_parse_addressed_refuses_each_malformed_form() {
+        let one = |value: &str| parse_addressed(true, &[value.to_string()]);
+        let ok = "finding (decided 2026-11-17 by Zahary Karadjov) no control";
+        assert!(matches!(one(ok), Ok(Some(_))));
+        assert_eq!(
+            one("not-applicable, (decided 2028-02-29 by Zahary Karadjov) leap")
+                .unwrap()
+                .unwrap()
+                .date,
+            "2028-02-29"
+        );
+        assert_eq!(
+            parse_addressed(false, &[ok.to_string()]),
+            Err("addressed: line on an unticked row".to_string())
+        );
+        assert_eq!(
+            parse_addressed(true, &[ok.to_string(), ok.to_string()]),
+            Err("more than one addressed: line".to_string())
+        );
+        assert_eq!(parse_addressed(false, &[]), Ok(None));
+        for (value, problem) in [
+            (
+                "skipped (decided 2026-11-17 by Zahary Karadjov) r",
+                "unknown addressed status 'skipped'",
+            ),
+            (
+                "implemented (decided 2026-11-17 by Zahary Karadjov) r",
+                "unknown addressed status 'implemented'",
+            ),
+            (
+                "n/a (decided 2026-11-17 by Zahary Karadjov) r",
+                "unknown addressed status 'n/a'",
+            ),
+            (
+                "Finding (decided 2026-11-17 by Zahary Karadjov) r",
+                "unknown addressed status 'Finding'",
+            ),
+            ("", "unknown addressed status ''"),
+            ("finding", "missing or malformed (decided"),
+            (
+                "finding decided 2026-11-17 by Zahary Karadjov r",
+                "missing or malformed (decided",
+            ),
+            (
+                "finding (decided 2026-11-17 Zahary Karadjov) r",
+                "missing or malformed (decided",
+            ),
+            (
+                "finding (decided 2026-11-17 by Zahary Karadjov r",
+                "missing or malformed (decided",
+            ),
+            (
+                "finding (decided 2026-02-30 by Zahary Karadjov) r",
+                "decision date '2026-02-30'",
+            ),
+            (
+                "finding (decided 2026-11-7 by Zahary Karadjov) r",
+                "decision date '2026-11-7'",
+            ),
+            (
+                "finding (decided yesterday by Zahary Karadjov) r",
+                "decision date 'yesterday'",
+            ),
+            ("finding (decided 2026-11-17 by ) r", "empty decider"),
+            (
+                "finding (decided 2026-11-17 by @vmp-mgr) r",
+                "decider '@vmp-mgr' is not a named human",
+            ),
+            (
+                "finding (decided 2026-11-17 by operator) r",
+                "decider 'operator' is not a named human",
+            ),
+            (
+                "finding (decided 2026-11-17 by Operator) r",
+                "decider 'Operator' is not a named human",
+            ),
+            (
+                "finding (decided 2026-11-17 by Zahary Karadjov)",
+                "empty reason",
+            ),
+            (
+                "finding (decided 2026-11-17 by Zahary Karadjov)   ",
+                "empty reason",
+            ),
+        ] {
+            let error = one(value).unwrap_err();
+            assert!(error.starts_with(problem), "{value:?}: {error}");
+        }
+        // A named human who is also called an operator is a named human.
+        assert!(matches!(
+            one("finding (decided 2026-11-17 by the operator Zahary Karadjov) r"),
+            Ok(Some(_))
+        ));
+    }
+
+    /// The `deliverables.addressed` schema rule mirrors gate 2. Differential,
+    /// no mocks: every variant is judged by the production gate
+    /// ([`DeliverableGate::judge`] on every milestone, so a planned one's
+    /// lines count too, as they do in `ah lint`) and by the shipped schema
+    /// through `oq_core`; the rule's errors must be exactly the gate's
+    /// malformed-line messages, in document order.
+    #[test]
+    fn test_deliverables_addressed_schema_rule_agrees_with_gate_2() {
+        let line = NOT_APPLICABLE_LINE;
+        let mut variants: Vec<String> = [
+            "not-applicable (decided 2026-11-18 by Zahary Karadjov) r",
+            "finding, (decided 2026-11-18 by Zahary Karadjov) r",
+            "finding;\t(decided 2026-11-18 by Zahary Karadjov)\tr",
+            "finding\u{a0}(decided 2026-11-18 by Zahary Karadjov) r",
+            "finding (decided 2028-02-29 by Zahary Karadjov) leap day",
+            "finding (decided 2026-11-18 by Zahary (ZK)) a parenthesis in the name",
+            "finding (decided 2026-11-18 by a by b) two bys",
+            "finding (decided 2026-11-18 by operator Zahary) r",
+            "finding:(decided 2026-11-18 by Zahary Karadjov) r",
+            "skipped (decided 2026-11-18 by Zahary Karadjov) r",
+            "implemented (decided 2026-11-18 by Zahary Karadjov) r",
+            "n/a (decided 2026-11-18 by Zahary Karadjov) r",
+            "FINDING (decided 2026-11-18 by Zahary Karadjov) r",
+            "",
+            "finding",
+            "finding r",
+            "finding (decided 2026-11-18 by Zahary Karadjov r",
+            "finding (decided 2026-11-18 Zahary Karadjov) r",
+            "finding (Decided 2026-11-18 by Zahary Karadjov) r",
+            "finding (decided 2026)-11 by Zahary) r",
+            "finding (decided 2026-02-30 by Zahary Karadjov) r",
+            "finding (decided 2025-02-29 by Zahary Karadjov) r",
+            "finding (decided 2026-11-8 by Zahary Karadjov) r",
+            "finding (decided +2026-11-18 by Zahary Karadjov) r",
+            "finding (decided \u{ff12}026-11-18 by Zahary Karadjov) r",
+            "finding (decided 2026-11-18  by Zahary Karadjov) r",
+            "finding (decided 2026-11-18 by ) r",
+            "finding (decided 2026-11-18 by \u{3000}) r",
+            "finding (decided 2026-11-18 by @vmp-mgr) r",
+            "finding (decided 2026-11-18 by  @vmp-mgr) r",
+            "finding (decided 2026-11-18 by operator) r",
+            "finding (decided 2026-11-18 by OPERATOR ) r",
+            "finding (decided 2026-11-18 by Zahary Karadjov)",
+            "finding (decided 2026-11-18 by Zahary Karadjov) \u{a0} ",
+        ]
+        .iter()
+        .map(|value| ADDRESSED_PLAN.replacen(line, &format!("addressed: {value}"), 1))
+        .collect();
+        let row = "    - [x] If no key is provided";
+        for (from, to) in [
+            // The line on unticked rows, and in a planned milestone.
+            (row, "    - [ ] If no key is provided"),
+            (row, "    - [-] If no key is provided"),
+            (
+                "    - [ ] Future row",
+                "    - [ ] Future row\n      addressed: finding (decided 2026-11-18 by Zahary Karadjov) r",
+            ),
+            (
+                "    - [ ] Future row",
+                "    - [x] Future row\n      addressed: finding (decided 2026-11-18 by @agent) r",
+            ),
+            // Two lines, and two lines with a paragraph break between them.
+            (line, &format!("{line}\n      {line}")),
+            (line, &format!("{line}\n\n      {line}")),
+            // Not an `addressed:` line: a block, a fixed-width line, a
+            // comment, a drawer, the first line, another case, a table.
+            (
+                line,
+                "#+begin_example\n      addressed: skipped\n      #+end_example",
+            ),
+            (line, ": addressed: skipped"),
+            (line, "# addressed: skipped"),
+            (line, ":NOTES:\n      addressed: skipped\n      :END:"),
+            (line, "| addressed: skipped |"),
+            (line, "Addressed: skipped"),
+            (
+                "    - [x] Implemented row",
+                "    - [x] addressed: skipped (the row's own first line)",
+            ),
+            // Indentation: deeper and tab-indented continuation lines belong
+            // to the row; a line under a nested item belongs to that item.
+            (line, &format!("        {line}")),
+            (line, &format!("\t{line}")),
+            (
+                line,
+                "- [ ] a nested unticked row\n        addressed: finding (decided 2026-11-18 by Zahary Karadjov) r",
+            ),
+            (
+                line,
+                "- [x] a nested ticked row\n        addressed: skipped (decided 2026-11-18 by Zahary Karadjov) r",
+            ),
+            // A line after the nested list, back at the parent's paragraph.
+            (
+                "        addressed: finding (decided 2026-11-17 by Zahary Karadjov) the page offers no voice control",
+                "      addressed: skipped (decided 2026-11-17 by Zahary Karadjov) back in the parent",
+            ),
+            // The parent decided too; the child unticked under a ticked parent.
+            (
+                "    - [x] Drive every provider",
+                "    - [x] Drive every provider\n      addressed: finding (decided 2026-11-17 by Zahary Karadjov) parent decided",
+            ),
+            (
+                "      - [x] driven against Gemini",
+                "      - [ ] driven against Gemini",
+            ),
+            // Other bullets and a description tag.
+            (row, "    + [x] If no key is provided"),
+            (row, "    1. [x] If no key is provided"),
+            (row, "    - [X] If no key is provided"),
+            (row, "    - [x] If no key :: is provided"),
+        ] {
+            assert!(ADDRESSED_PLAN.contains(from), "{from}");
+            variants.push(ADDRESSED_PLAN.replacen(from, to, 1));
+        }
+        let crlf: Vec<String> = variants.iter().map(|v| v.replace('\n', "\r\n")).collect();
+        variants.extend(crlf);
+        let (passed, refused) = deliverables_addressed_rule_agrees_with_gate_2(&variants);
+        // Vacuity guard: both verdicts are exercised many times.
+        assert!(
+            passed >= 30 && refused >= 50,
+            "{passed} passed, {refused} refused"
+        );
+    }
+
+    /// Judge each source with gate 2 on every milestone and with the shipped
+    /// schema's `deliverables.addressed` rule through `oq_core`; the rule's
+    /// errors must equal the gate's malformed-line messages. Returns
+    /// `(passed, refused)`.
+    fn deliverables_addressed_rule_agrees_with_gate_2(variants: &[String]) -> (usize, usize) {
+        let schema = oq_core::Schema::from_toml(
+            &ah_lib_loader::AhLib::embedded()
+                .load_path("specs/milestones-file.schema.toml")
+                .unwrap(),
+        )
+        .unwrap();
+        let (mut passed, mut refused) = (0, 0);
+        for source in variants {
+            let milestones = parse_milestones(source);
+            let gate: Vec<String> =
+                milestones.iter().flat_map(|ms| DeliverableGate::judge(ms).malformed).collect();
+            let errors: Vec<String> = schema
+                .validate(source)
+                .unwrap()
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.rule_id == crate::lint::DELIVERABLES_ADDRESSED_RULE)
+                .inspect(|d| assert_eq!(d.severity, oq_core::Severity::Error))
+                .map(|d| d.message)
+                .collect();
+            assert_eq!(errors, gate, "{source:?}");
+            if gate.is_empty() {
+                passed += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        (passed, refused)
     }
 }

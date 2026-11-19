@@ -28,6 +28,7 @@ import numpy as np
 from audio_io import (FRAME, FRAME_BYTES, IN_RATE, OUT_RATE, ClockOutput, Player, Recorder, load_wav_16k,
                       voiced_span)
 from brain_client import BrainClient
+from notes import NOTE_TEMPLATE
 from scheduler import Conditions, NoteScheduler
 from screen import HelperSources, ScreenContext, TokenCounter, capped_item, stt_prompt
 from timeline import Timeline, short
@@ -43,7 +44,6 @@ A silent assistant, the agent, follows the same conversation. It can read the us
 
 Messages that begin with "[from the agent]" are the agent's findings, not the user's words. When one arrives, tell the user the finding right away, briefly and in your own words, as if you had found it yourself. Do not add facts it does not contain.{persona}"""
 
-NOTE_TEMPLATE = "[from the agent] {note}\n(Tell the user this now, briefly and in your own words.)"
 
 SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
                   "about what they are looking at):\n{text}")
@@ -381,8 +381,7 @@ class Conductor:
     async def barge_in(self):
         now = time.time()
         tag, played = self.player.flush()
-        for request in self.requests:
-            request["cancel"] = True  # cancel it as soon as it starts
+        self._supersede_requests(lambda request: True)
         self.deferred.clear()  # its audio is committed; the new turn's response covers it
         rid = self.active or tag
         resp = self.responses.get(rid)
@@ -409,6 +408,24 @@ class Conductor:
         elif self.requests:
             self.tl.event("interrupted: the talker's pending response will be cancelled", now)
         self.quiet_since = now
+
+    def _supersede_requests(self, which):
+        """The user speaks again: the requests not yet started that `which`
+        picks are not to be answered. A talker that answers them anyway
+        (Realtime: every response.create gets a response) keeps them queued,
+        marked to be cancelled as soon as each starts, so its responses still
+        pair with their requests in order. One that does not
+        (Gemini Live: talker.answers_superseded_requests False) gets every
+        unstarted request dropped, since the next activityStart drops them all
+        on its side too; kept, the first would claim the reply to a later turn
+        and cancel it. Returns whether `which` picked any."""
+        picked = [r for r in self.requests if which(r)]
+        if self.talker.answers_superseded_requests:
+            for request in picked:
+                request["cancel"] = True  # cancelled as soon as the talker starts it
+        else:
+            self.requests.clear()
+        return bool(picked)
 
     async def _turn_complete(self, now, how):
         p = self.detector.last_probability
@@ -473,10 +490,8 @@ class Conductor:
         rec = {"provisional_end": t.get("turn_end"), "retracted": now, "how": how,
                "lag": now - t["turn_end"] if t.get("turn_end") else None, "p": self.detector.last_probability}
         state = "none"
-        for request in self.requests:
-            if request.get("turn") == n and request["kind"] == "reply":
-                request["cancel"] = True  # cancelled as soon as the talker starts it
-                state = "requested"
+        if self._supersede_requests(lambda request: request.get("turn") == n and request["kind"] == "reply"):
+            state = "requested"
         for request in [r for r in self.deferred if r.get("turn") == n and r["kind"] == "reply"]:
             self.deferred.remove(request)  # never asked for: nothing to cancel
             state = "deferred"

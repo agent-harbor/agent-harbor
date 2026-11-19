@@ -1,0 +1,172 @@
+#+TITLE: ah branch create --fs-snapshots agentharborfs-fuse on Linux never launches the host: the packaged/fleet daemon ships no agentharborfs-fuse-host and resolves it by bare name, so the only symptom is a blind "mount did not become ready within 15s"
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-17
+  :resolved: 2026-11-19
+  :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= = =/nix/store/v35zcz736cp6731bbhvgnyp0f46980dd-agent-harbor-cli-0.6.17/bin/ah=, =ah 0.6.17-dev= (channel release) — a packaged install, no source checkout on =PATH=. Reproduced on =nixos-ci-bare-001= (same =ah 0.6.17-dev=). Code read at =agents= =bfb585d1e59=.
+  :area: =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (=host_bin_from_env= / the bare-name spawn and the 15 s mount-readiness wait), and the fleet/release packaging that is expected to ship =agentharborfs-fuse-host= beside the daemon (=crates/ah-activation-store= tests expect =libexec/agentharborfs-fuse-host=)
+  :END:
+
+* Observed
+
+  In the =~/ah/dev= agent-harbor workspace, the dogfooding campaign's cut command:
+  #+begin_example
+  env -u AH_DEV_MODE PATH=/run/wrappers/bin:$PATH \
+    ah branch create --name fuse-cleanup-probe \
+      --fs-snapshots agentharborfs-fuse --working-copy cow-overlay
+  #+end_example
+  fails deterministically (exit 1), after ~15.5-16.3 s:
+  #+begin_example
+  INFO ah_fs_snapshots::agentharborfs: AgentHarborFS mode selected mode=Fuse platform="linux"
+  INFO ah_fs_snapshots::agentharborfs: no pre-existing AgentHarborFS mount contains the
+       workspace; launching the FUSE host on demand repo=/home/zahary/ah/dev
+  ERROR ah_cli::agent::workspace: Failed to prepare isolated workspace: Provider error:
+       AgentHarborFS FUSE mode failed (explicitly requested): Provider error:
+       launch the AgentHarborFS FUSE host on demand: Daemon error:
+       mount did not become ready within 15s
+  Error: Generic database error: Provider 'agentharborfs-fuse' failed to prepare
+       cow-overlay working-copy mode: ... Try --fs-snapshots=git or --fs-snapshots=auto
+  #+end_example
+
+  Reproduced 3x on =gpu-server-002= (identically under =env -u AH_DEV_MODE= and
+  =AH_DEV_MODE=1= — the client talks to the same already-running daemon either
+  way) and 1x on =nixos-ci-bare-001= (16 s, same error). The ZFS cow-overlay
+  control on the same host works end to end (create ~2.5-2.75 s, delete
+  ~1.4-2.5 s, clean teardown), so this is specific to the =agentharborfs-fuse=
+  provider.
+
+  What actually happens underneath:
+  - The on-demand daemon that the packaged CLI spawns is
+    =/nix/store/sv2vzggm33336s6cq3rvx9myp666mlvq-agent-harbor-fleet-server/bin/ah-fs-snapshots-daemon=
+    (socket =/run/agentharborfsd/ah-fs-snapshots-daemon=, =--idle-exit-after 10min=,
+    =--allowed-zfs-dataset zfs_root/root/home --allowed-btrfs-path /dev/null=).
+  - That package's =bin/= contains only =ah=, =ah-command-relay=,
+    =ah-fs-snapshots-daemon=, =llm-api-proxy= — *no* =agentharborfs-fuse-host=.
+    =find= over the whole closure returns nothing; on =nixos-ci-bare-001= the only
+    =agentharborfs-fuse-host= under =/nix/store= is crate *source*, not a built
+    binary.
+  - The daemon's =/proc/<pid>/environ= =PATH= holds only zfs / btrfs / util-linux
+    / coreutils / findutils / gnugrep / gnused / systemd — no directory with the
+    host binary — and =AGENTHARBORFS_FUSE_HOST_BIN= is unset.
+  - A 1 Hz process watcher over the full 20 s window saw the daemon but *never*
+    any =agentharborfs-fuse-host= child: the host never launches.
+  - The six AgentHarborFS FUSE mounts that *are* live on this host are served by
+    *dev-build* hosts out of =~/.cache/ah/cargo-target/*/release/agentharborfs-fuse-host=.
+    So the FUSE backend works only from a dev =cargo build=, never from the
+    packaged install the campaign uses.
+
+* Root cause
+
+  =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=:
+  - =:32= =const DEFAULT_HOST_BIN: &str = "agentharborfs-fuse-host"= — a *bare
+    name*.
+  - =:653-656= =host_bin_from_env()= returns =$AGENTHARBORFS_FUSE_HOST_BIN= if
+    set, else =PathBuf::from(DEFAULT_HOST_BIN)= (the bare name); =:785= uses it and
+    the spawn resolves a bare name only through the daemon process's =PATH=. There
+    is *no* fallback to =current_exe()='s parent, a sibling =libexec/=, or any
+    install/bundle directory. This is the exact Linux analogue of the Windows
+    =locate_host_binary()= defect in
+    =issues/2026-11-08-ah-branch-create-agentharborfs-on-windows-cannot-find-the-winfsp-host-binary-...=.
+  - Because the packaged daemon has neither the env var, nor the binary on =PATH=,
+    nor a sibling/=libexec= copy, the spawn can never succeed.
+  - =:33= =DEFAULT_MOUNT_TIMEOUT_MS = 15_000=. The spawn failure is swallowed by a
+    restart-with-backoff loop (=:907-947= "agentharborfs-fuse-host crashed;
+    restarting with backoff"), and the outer mount-readiness wait fires at 15 s
+    first — so the real =ENOENT= ("binary not found") never reaches the user and
+    is reported as the uninformative "mount did not become ready within 15s" with
+    advice ("Try --fs-snapshots=git or --fs-snapshots=auto") that does not name
+    the cause.
+
+  Packaging corroboration: the activation-store tests
+  (=crates/ah-activation-store/tests/m4_filesystem_upgrade_safety.rs=,
+  =m6_cleanup_gate.rs=) treat =libexec/agentharborfs-fuse-host= as the installed
+  location, but the fleet-server bundle ships it in neither =bin/= nor =libexec/=,
+  and the daemon would not look in =libexec= anyway.
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md:248= — "The =ah-fs-snapshots-daemon=
+  is a privileged helper process ... **required on Linux and macOS**"; =:294= — its
+  socket is "Listened on by the installed service". The operator expectation
+  (and the dogfood premise) is that an *installed* =ah= + installed daemon serve
+  =agentharborfs-fuse= on Linux with no source checkout. The =agentharborfs-fuse-host=
+  is part of that installed tooling and must be shipped and discoverable by the
+  daemon. The spec is **silent** on where the daemon resolves the host binary (no
+  section names =current_exe=, =libexec= or =PATH= search order) — that gap should
+  be closed as part of the fix.
+
+* Suggested direction
+
+  (Filing only — the fix is a code/packaging change to land through agent-harbor's
+  own process.)
+  - Extend =host_bin_from_env= / the spawn in =fuse_manager.rs= to search, in
+    order: =$AGENTHARBORFS_FUSE_HOST_BIN=, =PATH=, then =parentDir(current_exe())=,
+    a sibling =libexec/=, and the documented install dir — mirroring the Windows
+    remedy proposed in =2026-11-08=, and keeping the dev/source path first.
+  - Package =agentharborfs-fuse-host= into the fleet-server/release bundle (beside
+    =ah-fs-snapshots-daemon= or under =libexec/=) so the path resolves for a
+    non-dev install.
+  - Fail fast with the real cause: when =agentharborfs-fuse= is requested
+    explicitly, probe host-binary availability up front (as the cow-overlay
+    executor-capability check already does) and surface the spawn =ENOENT=
+    immediately instead of a blind 15 s timeout; and make =ah health= not
+    advertise =AgentHarborFs= available on Linux when the host binary is
+    undiscoverable for the running =ah= (the same false-positive the Windows issue
+    flags).
+
+* Resolution
+
+  Fixed on =agents= (branch =fix/agentharborfs-fuse-packaging-and-reaper=).
+
+  - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=: =host_bin_from_env= is
+    replaced by =locate_host_bin= / =host_bin_candidates=, a deterministic
+    resolver that searches, in order, =$AGENTHARBORFS_FUSE_HOST_BIN= (an
+    unset-vs-bad-path distinction), then **beside the running daemon**
+    (=current_exe()='s directory — the real binary behind =/proc/self/exe=, so
+    it works through a =symlinkJoin= bundle), then a sibling
+    =../libexec/agentharborfs-fuse-host= (and =../libexec/agent-harbor/=). It
+    **never** falls back to the ambient =PATH=. The resolution now happens
+    **up front** in =AgentHarborFsFuseManager::mount= (before any runtime dir,
+    tmpfs or mount point is created), so an unresolvable host fails the mount
+    **immediately** with the real cause instead of the blind 15 s
+    "mount did not become ready" (the restart-with-backoff loop no longer
+    swallows the =ENOENT=).
+  - =nix/packages.nix=: a new =agentharborfs-fuse-host-binary= derivation builds
+    the helper (=--package agentharborfs-fuse-host --bin agentharborfs-fuse-host
+    --features fuse=), and =ah-fs-snapshot-daemon-binary= gains a Linux
+    =postInstall= that installs it into the daemon derivation's own =bin/=, so
+    it is a true sibling of =ah-fs-snapshots-daemon= in every bundle that
+    carries the daemon (the fleet-server / unified =agent-harbor= packages reach
+    the daemon through that derivation).
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= gains a
+    "How the daemon resolves the FUSE host binary" subsection closing the spec
+    gap (the resolution order, the ship-beside-the-daemon packaging rule, and
+    the fail-fast behaviour).
+  - Unit tests in =fuse_manager.rs= cover the search order
+    (=host_bin_candidates_*=), and the packaged-layout resolution is validated
+    end to end by running the daemon from a =bin/= + sibling-host layout with a
+    scrubbed =PATH= and confirming =ah branch create --fs-snapshots
+    agentharborfs-fuse --working-copy cow-overlay= mounts.
+
+* Cross-references
+  - This is the **Linux facet** of the shared theme *"the packaged/fleet install
+    path does not provide a working AgentHarborFS backend"*: macOS — the FSKit
+    system extension is unsigned/unregistered (see the macOS FSKit
+    install/registration issues filed alongside this one, and
+    =issues/2026-11-14-the-macos-fskit-install-recipes-kill-processes-by-name-pattern.org=);
+    Windows — =issues/2026-11-08-ah-branch-create-agentharborfs-on-windows-cannot-find-the-winfsp-host-binary-because-it-is-searched-only-under-the-branched-repos-target-dir.org=
+    (the WinFsp host searched only under the branched repo's =target/=); Linux —
+    this issue (the FUSE host not packaged with / discoverable by the daemon).
+  - =issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org=
+    (macOS daemon-lifecycle sibling — a helper expected installed, not produced on
+    demand).
+  - =1b11388a9a5= ("Linux now mounts the host on demand") — on-demand mounting
+    only works when the host binary is discoverable, which it is not for a
+    packaged install; this issue is the uncovered packaging facet of that work.
+  - =issues/2026-11-12-ah-claude-agentharborfs-on-linux-uses-one-global-mount-point-so-concurrent-sessions-on-different-workspaces-collide.org=
+    (same =fuse_manager.rs= surface).
+  - =issues/2026-11-17-agentharborfs-fuse-leaks-orphaned-mounts-and-stale-runtime-state-when-the-host-dies-with-no-reaper.org=
+    (the teardown side: once a host *does* start then die, its mount and runtime
+    state leak).

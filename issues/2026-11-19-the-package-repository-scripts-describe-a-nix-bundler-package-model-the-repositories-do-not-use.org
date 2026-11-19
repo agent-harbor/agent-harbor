@@ -1,0 +1,38 @@
+#+TITLE: The package repository scripts describe a Nix-bundler package model the repositories do not use
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 45c09250b6a (origin/agents)
+  :area: =scripts/build-apt-repo.sh=, =scripts/build-yum-repo.sh=, =scripts/build-arch-repo.sh=, =scripts/build-alpine-repo.sh= (header comments only)
+  :END:
+
+* Observed
+
+  Each of the four scripts opens with a "PACKAGE MODEL (Nix Bundler
+  Approach)" block: "Agent Harbor uses NixOS bundlers to create
+  self-contained .deb packages. Each package bundles ALL dependencies from
+  the Nix store …", "fuse3 and all other dependencies are bundled INTO the
+  package itself" (with .rpm, .pkg.tar.zst and .apk in the other three).
+
+  The repositories are built from the lightweight nfpm packages (M17/M18):
+  they declare system dependencies such as =fuse3= and bundle no Nix closure.
+  The release keeps every Nix-bundler package out of the repository input
+  (=release.yml= =linux-repo-packages= excludes =*-nix[_-]*=;
+  =scripts/check-repo-package-versions.sh=), and since BPP-M2n the only
+  Nix-bundler packages left are =agent-harbor-fs-nix=. NixOS/bundlers never
+  produced Arch or Alpine packages at all.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Distribution Formats": "1. Nix Bundler Packages" are
+  release assets only and "never input to the APT, YUM, Arch or Alpine
+  repositories"; "2. Lightweight Packages via nfpm" declare system
+  dependencies like =fuse3=. The headers should describe the nfpm packages
+  the scripts are given.
+
+* Related
+
+  - BPP-M2n (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=),
+    which listed these headers as out of its scope.

@@ -1,0 +1,98 @@
+#+TITLE: The device-relay single-flight test reads requests.jsonl before the proxy has appended its line
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ b5947acfbe77 (branch lsm4-cold-cache-loss merged with origin/agents)
+  :area: crates/llm-api-proxy/tests/device_relay.rs (=device_relay_opens_one_new_session_for_tunnels_refused_together=, =served_requests=), crates/llm-api-proxy/src/mitm.rs (=publish_capture=), crates/llm-api-proxy/src/remote/capture.rs (=CaptureSession::record_exchange=)
+  :milestone: milestones/2026-11-15-Loss-Metrics.milestones.org LSM4 (found while verifying it; unrelated to it)
+  :END:
+
+* Observed
+
+  The test fails intermittently, alone and in the full package, and it failed
+  before the cold-cache hook of LSM4 existed (it failed the same with the hook
+  disabled). The assertion that fails is the last counting one of step 3:
+
+  #+begin_example
+  thread 'device_relay_opens_one_new_session_for_tunnels_refused_together' (701421) panicked at crates/llm-api-proxy/tests/device_relay.rs:1502:9:
+  one request under A, five under B (full log: .../ah-serve-remote-tests/device_relay_opens_one_new_session_for_tunnels_refused_together-701401.log, 2842 bytes)
+  #+end_example
+
+  The test's own log shows every step before it passing: the five tunnels were
+  served (=[(200, Some(200)) x 5]=) and the one =capture_session_reopened= line
+  was found. Only the count of lines in =requests.jsonl= under A and B
+  (=served_requests=) is wrong.
+
+  Reproduced on 2026-11-17 by running the binary alone six times in a row
+  (command below): run 1 failed with the text above; run 2 failed in another
+  test of the same binary,
+  =device_relay_rides_out_a_proxy_listener_that_is_down_for_a_moment= ("the
+  relay's first dials were refused and repeated", =device_relay.rs:838=), which
+  is not this defect and is not explained here; runs 3 to 6 passed (9 of 9).
+  Earlier, on 2026-11-16, the same test failed in two full =just
+  test-rust-package llm-api-proxy= runs and passed in 4 of 5 solo runs.
+
+  Observed again on 2026-11-18 on nixos-ci-bare-002 (load average 50 to 99):
+  on a clean detached worktree of =agents= at =9cbef1ad0c=, =just
+  test-rust-package-focused llm-api-proxy -E 'binary(device_relay)'= failed
+  this test with the same assertion (=device_relay.rs:1502=, "one request under
+  A, five under B"), 8 of 9 passing. It also failed in two full package runs of
+  the EWS8 step-3 tree (=40862eae8b= and its parent branch), whose proxy source
+  changes are comments only.
+
+* Expected
+
+  [[file:../ah-lib/guides/Testing-Architecture.md][Testing-Architecture.md]] ("Flaky tests are worse than no tests"): a test that
+  fails intermittently is fixed at its root cause, never with a retry or a sleep,
+  and uses per-test isolation.
+
+  [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] LRC-AREQ5 requires the relay to open one new session for
+  tunnels refused together, and the Capture logs bullet says =requests.jsonl=
+  holds one line per served request. Neither says when the line is written
+  relative to the response, so the test may not assume the line exists once the
+  client has the response. Not specified. Proposed: the test waits for the
+  condition it asserts (the line counts under A and B reach 1 and 5, with a
+  bounded deadline), or reads the same record through an interface that is
+  complete when the response is.
+
+* Evidence
+
+  Cause, read from the code and not isolated by an experiment: the proxy
+  publishes the finished exchange (=publish_capture= in =src/mitm.rs=, which
+  calls =record_exchange= and so appends the =requests.jsonl= line) after it has
+  relayed the response body to the client. The test reads the file as soon as
+  its five client requests return, so the last of the five lines can still be
+  missing. The reviewer of LSM4 reached the same reading from the failing runs
+  (a read of =requests.jsonl= racing the response). Under host load (the runs
+  above were at a load average of 55 to 88 from other sessions) the window is
+  wide enough to hit about one run in three to five.
+
+  Reproduce, from the workspace's agent-harbor checkout, on the dev shell
+  (nextest, =single= profile, binary =device_relay=):
+
+  #+begin_example
+  CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 \
+    nix develop -c just test-rust-package-focused llm-api-proxy \
+    --no-fail-fast -E 'binary(device_relay)'
+  #+end_example
+
+  Repeat until the =FAIL= line shows (exit code 100). To confirm the cause,
+  run the single test while the host is loaded, or add a read of the file after
+  a short wait and see it count 1 and 5. No search of the issue archive
+  (=git log --diff-filter=D --name-only -- issues/=, and a pickaxe on the test
+  name) found an earlier record.
+
+* Suggested direction
+
+  Poll for the two counts with a deadline instead of reading once. Do not add
+  a fixed sleep. If the proxy should make the line visible before the
+  response ends, that is a design decision with a cost on the hot path and
+  would need a spec change first.
+
+* Related
+
+  - issues/2026-11-05-the-device-relay-never-tries-the-proven-proxy-address-when-a-lookup-omits-it.org
+    concerns the relay's dial order, not this test, and is a different defect.
+  - milestones/2026-11-15-Loss-Metrics.milestones.org LSM4, "Review 2026-11-16".

@@ -78,7 +78,9 @@ pub mod load;
 pub mod merge;
 pub mod model;
 pub mod pacing;
+pub mod plan_cost;
 pub mod probe;
+pub mod runway;
 pub mod schedule;
 pub mod screens;
 pub mod sync_test_support;
@@ -164,4 +166,8 @@ pub use pacing::{
     depletion_key_with, expected_fraction, is_depleted, limit_eta, limit_etas, limit_etas_with,
     nearest_reset_at_ms, pacing, pacing_order, pacing_with, provider_member_order,
     window_length_ms,
+};
+pub use runway::{
+    BurnSample, RUNWAY_HALF_LIFE_MS, RUNWAY_LOOKBACK_MS, RUNWAY_POINT_PERCENT, Runway,
+    RunwaySamples, RunwayState, Runways, burn_rate_pct_per_ms, runways_with, window_runway,
 };

@@ -50,7 +50,7 @@ describe('SessionTimelineScrubber', () => {
     const marker = screen.getByTestId('moment-marker-midpoint');
     await fireEvent.contextMenu(marker);
 
-    const branchButton = screen.getByRole('button', { name: 'Create Branch' });
+    const branchButton = screen.getByRole('button', { name: 'Fork here' });
     expect(branchButton).toBeTruthy();
     expect(marker.parentElement?.className).toContain('z-30');
 

@@ -17,7 +17,9 @@
 //! - the accounts (`chat_accounts`), the per-account counts, the account
 //!   throttle windows, the session counts and the conversations stored under
 //!   two accounts come from plaintext columns only: nothing here decrypts a
-//!   payload.
+//!   payload;
+//! - every statement over the sync-state tables names the store's tenant and
+//!   member (FSA12, [`super::HistoryScope`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use super::sync::{BARE_CONVERSATION_ID_SQL, SYNC_PROVIDERS_SQL};
-use super::{ChatHistoryResult, EncryptedChatHistoryStore};
+use super::{BindHistoryScope as _, ChatHistoryResult, EncryptedChatHistoryStore};
 
 /// The six §7.1 columns, added to `chat_backfill_cursors` by `ensure_schema`'s
 /// `ALTER TABLE … ADD COLUMN` guards (a column that exists makes its guard
@@ -324,8 +326,8 @@ impl EncryptedChatHistoryStore {
             r#"
             INSERT INTO chat_backfill_cursors (
                 provider, profile_name, last_outcome_at, last_reason, last_timeout_secs,
-                last_error_detail, last_success_at, last_account_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                last_error_detail, last_success_at, last_account_key, org_id, owner_user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, profile_name) DO UPDATE SET
                 last_outcome_at   = excluded.last_outcome_at,
                 last_reason       = excluded.last_reason,
@@ -343,6 +345,7 @@ impl EncryptedChatHistoryStore {
         .bind(detail)
         .bind(success_at)
         .bind(key)
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -358,10 +361,11 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<Option<String>> {
         let row = sqlx::query(
             "SELECT last_account_key FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ?",
+             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(profile_name)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
@@ -381,9 +385,11 @@ impl EncryptedChatHistoryStore {
                    last_outcome_at, last_reason, last_timeout_secs, last_error_detail,
                    last_success_at, last_account_key
             FROM chat_backfill_cursors
+            WHERE org_id = ? AND owner_user_id = ?
             ORDER BY provider ASC, profile_name ASC
             "#,
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -410,8 +416,10 @@ impl EncryptedChatHistoryStore {
     pub async fn list_chat_accounts(&self) -> ChatHistoryResult<Vec<ChatAccountRow>> {
         let rows = sqlx::query(
             "SELECT provider, account_key, provider_account_id, email, email_reported_at, \
-             first_seen_at, archived_at FROM chat_accounts ORDER BY provider, account_key",
+             first_seen_at, archived_at FROM chat_accounts WHERE org_id = ? AND owner_user_id = ? \
+             ORDER BY provider, account_key",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -446,33 +454,12 @@ impl EncryptedChatHistoryStore {
     /// profile)`, from plaintext columns (§7.1; the header and the stored
     /// conversations of each account).
     pub async fn chat_session_counts(&self) -> ChatHistoryResult<Vec<ChatSessionCount>> {
-        let rows = sqlx::query(&format!(
-            "SELECT provider, account_key, profile_name, COUNT(*) AS n \
-             FROM chat_sessions WHERE session_kind = 'chat' AND provider IN {SYNC_PROVIDERS_SQL} \
-             GROUP BY provider, account_key, profile_name \
-             ORDER BY provider, account_key, profile_name"
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(ChatSessionCount {
-                provider: row.try_get("provider")?,
-                account_key: row.try_get("account_key")?,
-                profile_name: row.try_get("profile_name")?,
-                sessions: u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0),
-            });
-        }
-        Ok(out)
+        chat_session_counts_in(&self.pool).await
     }
 
     /// The number of coding sessions in the store.
     pub async fn coding_session_count(&self) -> ChatHistoryResult<u64> {
-        let row =
-            sqlx::query("SELECT COUNT(*) AS n FROM chat_sessions WHERE session_kind = 'coding'")
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0))
+        coding_session_count_in(&self.pool).await
     }
 
     /// The sync rows per `(provider, account)` (§7.1 "State counts"). One
@@ -484,9 +471,12 @@ impl EncryptedChatHistoryStore {
              c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, c.fetched_at AS fetched_at, \
              CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l WHERE l.provider = c.provider \
                AND l.account_key = c.account_key \
-               AND l.provider_conversation_id = c.provider_conversation_id) THEN 1 ELSE 0 END AS listed \
-             FROM chat_sync_conversations c ORDER BY c.provider, c.account_key",
+               AND l.provider_conversation_id = c.provider_conversation_id \
+               AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id) THEN 1 ELSE 0 END AS listed \
+             FROM chat_sync_conversations c WHERE c.org_id = ? AND c.owner_user_id = ? \
+             ORDER BY c.provider, c.account_key",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out: BTreeMap<(String, String), AccountSyncSummary> = BTreeMap::new();
@@ -543,8 +533,10 @@ impl EncryptedChatHistoryStore {
     pub async fn list_account_throttles(&self) -> ChatHistoryResult<Vec<AccountThrottleRow>> {
         let rows = sqlx::query(
             "SELECT provider, account_key, throttled_until, deferred_count \
-             FROM chat_sync_account_throttle ORDER BY provider, account_key",
+             FROM chat_sync_account_throttle WHERE org_id = ? AND owner_user_id = ? \
+             ORDER BY provider, account_key",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -569,37 +561,78 @@ impl EncryptedChatHistoryStore {
     pub async fn conflicting_account_conversations(
         &self,
     ) -> ChatHistoryResult<Vec<ConflictingConversation>> {
-        let rows = sqlx::query(&format!(
-            "SELECT provider, {BARE_CONVERSATION_ID_SQL} AS bare_id, session_id, account_key, \
-             account_email, profile_name, updated_at FROM chat_sessions \
-             WHERE session_kind = 'chat' AND provider IN {SYNC_PROVIDERS_SQL} \
-             AND provider_conversation_id IS NOT NULL \
-             ORDER BY provider, bare_id, session_id"
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        let mut groups: BTreeMap<(String, String), Vec<ConflictingSession>> = BTreeMap::new();
-        for row in &rows {
-            let provider: String = row.try_get("provider")?;
-            let bare_id: String = row.try_get("bare_id")?;
-            groups.entry((provider, bare_id)).or_default().push(ConflictingSession {
-                session_id: row.try_get("session_id")?,
-                account_key: row.try_get("account_key")?,
-                account_email: row.try_get("account_email")?,
-                profile_name: row.try_get("profile_name")?,
-                updated_at: row.try_get("updated_at")?,
-            });
-        }
-        Ok(groups
-            .into_iter()
-            .map(|((provider, id), sessions)| ConflictingConversation {
-                provider,
-                provider_conversation_id: id,
-                sessions,
-            })
-            .filter(|group| group.account_keys().len() >= 2)
-            .collect())
+        conflicting_account_conversations_in(&self.pool).await
     }
+}
+
+/// [`EncryptedChatHistoryStore::chat_session_counts`] over the
+/// `chat_sessions` table of `pool` (either chat-session store's).
+pub(crate) async fn chat_session_counts_in(
+    pool: &sqlx::AnyPool,
+) -> ChatHistoryResult<Vec<ChatSessionCount>> {
+    let rows = sqlx::query(&format!(
+        "SELECT provider, account_key, profile_name, COUNT(*) AS n \
+         FROM chat_sessions WHERE session_kind = 'chat' AND provider IN {SYNC_PROVIDERS_SQL} \
+         GROUP BY provider, account_key, profile_name \
+         ORDER BY provider, account_key, profile_name"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(ChatSessionCount {
+            provider: row.try_get("provider")?,
+            account_key: row.try_get("account_key")?,
+            profile_name: row.try_get("profile_name")?,
+            sessions: u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+/// [`EncryptedChatHistoryStore::coding_session_count`] over `pool`.
+pub(crate) async fn coding_session_count_in(pool: &sqlx::AnyPool) -> ChatHistoryResult<u64> {
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM chat_sessions WHERE session_kind = 'coding'")
+        .fetch_one(pool)
+        .await?;
+    Ok(u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0))
+}
+
+/// [`EncryptedChatHistoryStore::conflicting_account_conversations`] over
+/// `pool`.
+pub(crate) async fn conflicting_account_conversations_in(
+    pool: &sqlx::AnyPool,
+) -> ChatHistoryResult<Vec<ConflictingConversation>> {
+    let rows = sqlx::query(&format!(
+        "SELECT provider, {BARE_CONVERSATION_ID_SQL} AS bare_id, session_id, account_key, \
+         account_email, profile_name, updated_at FROM chat_sessions \
+         WHERE session_kind = 'chat' AND provider IN {SYNC_PROVIDERS_SQL} \
+         AND provider_conversation_id IS NOT NULL \
+         ORDER BY provider, bare_id, session_id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    let mut groups: BTreeMap<(String, String), Vec<ConflictingSession>> = BTreeMap::new();
+    for row in &rows {
+        let provider: String = row.try_get("provider")?;
+        let bare_id: String = row.try_get("bare_id")?;
+        groups.entry((provider, bare_id)).or_default().push(ConflictingSession {
+            session_id: row.try_get("session_id")?,
+            account_key: row.try_get("account_key")?,
+            account_email: row.try_get("account_email")?,
+            profile_name: row.try_get("profile_name")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(groups
+        .into_iter()
+        .map(|((provider, id), sessions)| ConflictingConversation {
+            provider,
+            provider_conversation_id: id,
+            sessions,
+        })
+        .filter(|group| group.account_keys().len() >= 2)
+        .collect())
 }
 
 #[cfg(test)]

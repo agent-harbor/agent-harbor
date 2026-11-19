@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words narinfo
+#
+# The install script is published without the retired Nix route's payload
+# (IS-M2, milestones/2026-11-19-Install-Script-and-Nix-Route).
+#
+# Before IS-M2 the release bundled the install script with the Nix store paths
+# of its build: release.yml generate-install-script ran
+# scripts/generate-install-script.sh, which evaluated them with
+# `nix-pkg-build.sh eval`; nix-ci build-package collected the install-payload
+# and ah-agents metadata, build-install-script passed it as STORE_PATH_*, and
+# test-distro ran tests/nix-install-test/docker-test.sh, which ran
+# install/install-nix.sh.
+#
+# Checked here, on the workflows and recipes as written and by running the
+# bundler:
+#   1. the generator is gone, `just generate-install-script` runs the bundler,
+#      and the bundler embeds no store path even when STORE_PATH_* is set in its
+#      environment (only the provenance, GIT_COMMIT_SHA and GIT_PR_URL);
+#   2. release.yml generate-install-script runs the bundler, with no STORE_PATH_,
+#      no Nix setup, no nix-pkg-build.sh eval and no store reclamation;
+#   3. nix-ci: build-install-script passes no STORE_PATH_ and reads no build
+#      metadata; build-package collects no metadata (no ah-agents, no
+#      `nix-pkg-build.sh metadata`); no step runs install-nix.sh or
+#      docker-test.sh, and test-distro runs tests/install-script-distro-test.
+# No mocks: the workflow files are read as text and the bundler is run for real.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-release-contract.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+
+# job FILE NAME: the text of job NAME of workflow FILE (top-level jobs are
+# indented by two spaces).
+job() {
+  awk -v want="  $2:" '$0 == want {on=1; print; next} on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {exit} on {print}' "$1"
+}
+release="${root}/.github/workflows/release.yml"
+nix_ci="${root}/.github/workflows/nix-ci.yml"
+
+# --- 1. the generator and the bundler ------------------------------------------
+if [ -e "${root}/scripts/generate-install-script.sh" ]; then fail "[generator] scripts/generate-install-script.sh still exists"; else pass; fi
+recipe="$(awk '/^generate-install-script /{on=1; print; next} on && /^[^ \t#]/{exit} on{print}' "${root}/Justfile")"
+expect_contains "just generate-install-script" "$recipe" "scripts/bundle-install-script.sh"
+expect_lacks "just generate-install-script" "$recipe" "generate-install-script.sh"
+if (cd "$root" && STORE_PATH_x86_64_linux=/nix/store/aaaa-agent-harbor STORE_PATH_aarch64_darwin=/nix/store/bbbb-agent-harbor-cli-9.9.9 \
+  STORE_PATH_AGENTS_x86_64_linux=/nix/store/cccc-ah-agents GIT_COMMIT_SHA=0123abc GIT_PR_URL=https://example.invalid/pull/1 \
+  ./scripts/bundle-install-script.sh "${work}/bundle") >>"$log" 2>&1; then
+  pass
+else
+  fail "[bundler] scripts/bundle-install-script.sh failed"
+fi
+bundle="$(cat "${work}/bundle/install.sh" 2>/dev/null)"
+for needle in STORE_PATH_ /nix/store/ nix-pkg-build ah-agents BUILD_IS_PR; do
+  expect_lacks "bundle" "$bundle" "$needle"
+done
+expect_contains "bundle provenance" "$bundle" "BUILD_COMMIT_SHA=0123abc"
+expect_contains "bundle provenance" "$bundle" "BUILD_PR_URL=https://example.invalid/pull/1"
+bundler="$(cat "${root}/scripts/bundle-install-script.sh")"
+expect_lacks "bundler" "$bundler" "STORE_PATH"
+
+# --- 2. release.yml generate-install-script --------------------------------------
+gen="$(job "$release" generate-install-script)"
+if [ -n "$gen" ]; then pass; else fail "[release] no generate-install-script job"; fi
+expect_contains "release generate-install-script" "$gen" "scripts/bundle-install-script.sh dist"
+for needle in STORE_PATH_ setup-nix nix-pkg-build generate-install-script.sh ci-reclaim-nix-store "submodules: recursive"; do
+  expect_lacks "release generate-install-script" "$gen" "$needle"
+done
+
+# --- 3. nix-ci -------------------------------------------------------------------
+bis="$(job "$nix_ci" build-install-script)"
+if [ -n "$bis" ]; then pass; else fail "[nix-ci] no build-install-script job"; fi
+expect_contains "nix-ci build-install-script" "$bis" "scripts/bundle-install-script.sh"
+for needle in STORE_PATH_ build-metadata steps.metadata GIT_IS_PR_BUILD; do
+  expect_lacks "nix-ci build-install-script" "$bis" "$needle"
+done
+bp="$(job "$nix_ci" build-package)"
+if [ -n "$bp" ]; then pass; else fail "[nix-ci] no build-package job (a required check)"; fi
+# shellcheck disable=SC2016 # the literal workflow text
+expect_contains "nix-ci build-package" "$bp" './scripts/nix-pkg-build.sh build "$MAIN_PKG"'
+# (The runner housekeeping step may still remove a stale /tmp/build-metadata
+# that an older run left on a persistent runner; nothing writes into it.)
+for needle in "nix-pkg-build.sh metadata" ah-agents "/tmp/build-metadata/" "name: build-metadata-"; do
+  expect_lacks "nix-ci build-package" "$bp" "$needle"
+done
+summary="$(job "$nix_ci" summary)"
+expect_lacks "nix-ci summary" "$summary" "build-metadata"
+nix_ci_text="$(cat "$nix_ci")"
+for needle in install-nix.sh docker-test.sh nix-install-test STORE_PATH_ ci-docker-cache; do
+  expect_lacks "nix-ci" "$nix_ci_text" "$needle"
+done
+td="$(job "$nix_ci" test-distro)"
+# shellcheck disable=SC2016 # the literal workflow text
+expect_contains "nix-ci test-distro" "$td" './tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"'
+gtm="$(job "$nix_ci" generate-test-matrix)"
+expect_contains "nix-ci generate-test-matrix" "$gtm" "./tests/install-script-distro-test/distro-test.sh matrix"
+
+# The deleted harnesses and scripts of the Nix route stay deleted.
+for f in install/install-nix.sh install/lib/github-fallback.sh tests/nix-install-test \
+  scripts/test-nix-install-update.sh scripts/test-nix-install-reset.sh scripts/ci-docker-cache.sh; do
+  if [ -e "${root}/${f}" ]; then fail "[retired] ${f} still exists"; else pass; fi
+done
+for recipe in test-nix-install test-nix-install-list test-nix-install-update test-nix-install-reset test-nix-install-pr-build-context; do
+  if grep -qE "^${recipe}( |:)" "${root}/Justfile"; then fail "[retired] Justfile recipe ${recipe} remains"; else pass; fi
+done
+
+ish_finish install-script-release-contract "the release and nix-ci publish the install script without store paths, and test-distro runs the distro harness"

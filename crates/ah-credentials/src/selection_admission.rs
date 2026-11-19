@@ -41,12 +41,14 @@ use crate::admission::{
     default_forecast,
 };
 use crate::types::RateLimitInfo;
-use ah_account_limits::WindowKind;
+use ah_account_limits::{FiveHourLimitState, WindowKind};
 
 /// The shipped per-account concurrency cap (`max-concurrent-per-account`'s
 /// default): while an account's gate is unavailable it bounds a larger
 /// configured cap (`OD-10`: "the shipped cap of 2 stays as the no-telemetry
-/// fallback"; [`AdmissionInputs::no_telemetry_cap`]).
+/// fallback"; [`AdmissionInputs::no_telemetry_cap`]), except for an account
+/// with no binding window, which takes the configured cap
+/// ([`crate::admission::UnavailableReason::takes_configured_cap`]).
 pub const SHIPPED_MAX_CONCURRENT_PER_ACCOUNT: u32 = 2;
 
 /// `C-hat` of a percent-only window: 100, so one percentage point is one unit
@@ -108,14 +110,17 @@ pub struct AdmissionInputs {
     pub candidate: Option<SessionForecast>,
     /// The gate's tunables.
     pub config: AdmissionConfig,
-    /// The cap that applies while an account's gate is unavailable
-    /// (`MAS-INV4`): `Some(n)` is `min(configured, n)`; `None` is the
-    /// configured cap (`max-concurrent-per-account`). [`AdmissionInputs::new`]
-    /// and both selection sites use `Some(`
-    /// [`SHIPPED_MAX_CONCURRENT_PER_ACCOUNT`]`)`: an account without admission
-    /// is never above the shipped cap of 2 (`OD-10`, "the shipped cap of 2
-    /// stays as the no-telemetry fallback"; the manager's decision of
-    /// 2026-11-15).
+    /// The cap that applies while an account's gate is unavailable for any
+    /// reason but `NoBindingWindow` (`MAS-INV4`): `Some(n)` is
+    /// `min(configured, n)`; `None` is the configured cap
+    /// (`max-concurrent-per-account`). [`AdmissionInputs::new`] and both
+    /// selection sites use `Some(`[`SHIPPED_MAX_CONCURRENT_PER_ACCOUNT`]`)`:
+    /// an account whose binding window the gate cannot read is never above
+    /// the shipped cap of 2 (`OD-10`, "the shipped cap of 2 stays as the
+    /// no-telemetry fallback"; the manager's decision of 2026-11-15). An
+    /// account with no binding window at all is not bounded by it: it takes
+    /// the configured cap (`OD-40`, decided by the operator on 2026-11-17;
+    /// [`crate::admission::concurrency_bound`]).
     pub no_telemetry_cap: Option<u32>,
 }
 
@@ -145,7 +150,9 @@ pub enum SlotAdmission {
         /// `L_a` with the slot included.
         load: f64,
     },
-    /// The gate could not decide; the slot was placed under the shipped cap.
+    /// The gate could not decide; the slot was placed under the cap `why`
+    /// selects ([`UnavailableReason::takes_configured_cap`]): the configured
+    /// cap for `NoBindingWindow`, the shipped cap otherwise.
     Unavailable {
         /// Why the gate could not decide.
         why: UnavailableReason,
@@ -237,8 +244,10 @@ pub struct AdmittedSelection {
     /// Set when a slot could not be placed because nothing passed and the
     /// launch waits; the slots after it are not placed either.
     pub deferred: Option<AdmissionWait>,
-    /// The accounts the gate denied for the first slot, with their load:
-    /// never placed on except by an override (`MAS-INV2`).
+    /// The accounts the gate denied for the first slot, with their load,
+    /// including those also at their concurrency bound (manager decision
+    /// 2026-11-16): never placed on except by an override, and never by a
+    /// caller's fallback (`MAS-INV2`).
     pub denied: Vec<(String, f64)>,
     /// The closed-state row of every account the gate decided on, as it
     /// stands after the call (`None`: open). The caller stores them.
@@ -251,7 +260,14 @@ pub struct AdmittedSelection {
 /// - The gated window is the account-wide `rolling_5h` row, unless the
 ///   account's 5-hour limit is `absent` ([`admission_windows`], `AL48-SEL`):
 ///   the telemetry holds no other window of 24 hours or less, so such an
-///   account has no binding window and the gate is unavailable.
+///   account, and an account with no `rolling_5h` row, has no gated window.
+///   The weekly row is added after the gated windows: the gate never tests
+///   it, but it makes such an account `Unavailable { NoBindingWindow }` (the
+///   configured cap) only when its weekly reading is fresh; with no reading
+///   at all the gate is `Unavailable { NoReading }` (the shipped cap). An
+///   account whose 5-hour limit is `present` but has no `rolling_5h` row is
+///   not handed its weekly row: its binding window exists and is unread, so
+///   it is `NoReading` too.
 /// - `C-hat` is the row's `requests_limit` when it reports counts; for a
 ///   percent-only row it is `calibrated_capacity` when given, else
 ///   [`PERCENT_WINDOW_CAPACITY`] (one point, one unit). With neither counts
@@ -274,13 +290,36 @@ pub fn gate_input_from_limits(
     let windows: Vec<GateWindow> = limits
         .rolling_5h
         .as_ref()
-        .map(|rl| five_hour_gate_window(rl, calibrated_capacity))
+        .map(|rl| {
+            gate_window(
+                rl,
+                WindowKind::Rolling5h,
+                FIVE_HOUR_WINDOW_MS,
+                calibrated_capacity,
+            )
+        })
         .into_iter()
         .collect();
-    let windows = admission_windows(limits.five_hour_limit, windows);
+    let mut windows = admission_windows(limits.five_hour_limit, windows);
     let forecast = windows
         .iter()
         .find_map(|window| default_forecast(window.capacity?, window.length_ms, margin, n_cap));
+    // The weekly row is never tested (it is longer than 24 hours); it is
+    // handed over so the gate can tell an account with no binding window,
+    // which reports a fresh weekly reading, from one with no reading at all
+    // (`OD-40`, `admission::UnavailableReason::NoBindingWindow`). An account
+    // whose 5-hour limit is `present` has a binding window by definition:
+    // with no `rolling_5h` row that window is unread, so the weekly row is
+    // withheld and the gate is `NoReading` (the shipped cap), never
+    // `NoBindingWindow`.
+    if limits.five_hour_limit != FiveHourLimitState::Present {
+        windows.extend(
+            limits
+                .weekly
+                .as_ref()
+                .map(|rl| gate_window(rl, WindowKind::Weekly, WEEKLY_WINDOW_MS, None)),
+        );
+    }
     let live_burn = forecast.map_or(0.0, |f| f.burn_p90);
     let live = (0..live_sessions)
         .map(|_| LiveSession {
@@ -299,8 +338,18 @@ pub fn gate_input_from_limits(
     )
 }
 
-/// The gate window of an account-wide `rolling_5h` row.
-fn five_hour_gate_window(rl: &RateLimitInfo, calibrated_capacity: Option<f64>) -> GateWindow {
+/// The length of a weekly window whose row does not report one.
+const WEEKLY_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
+
+/// The gate window of an account-wide row of `kind` (`rolling_5h`, or the
+/// weekly row the gate reads only for availability), `default_length_ms`
+/// long when the row does not report its length.
+fn gate_window(
+    rl: &RateLimitInfo,
+    kind: WindowKind,
+    default_length_ms: i64,
+    calibrated_capacity: Option<f64>,
+) -> GateWindow {
     let counts = match (rl.requests_limit, rl.requests_remaining) {
         (Some(limit), Some(remaining)) if limit > 0 => Some((limit, remaining.min(limit))),
         _ => None,
@@ -328,11 +377,11 @@ fn five_hour_gate_window(rl: &RateLimitInfo, calibrated_capacity: Option<f64>) -
     let length_ms = rl
         .window_seconds
         .filter(|seconds| *seconds > 0)
-        .map_or(FIVE_HOUR_WINDOW_MS, |seconds| i64::from(seconds) * 1_000);
+        .map_or(default_length_ms, |seconds| i64::from(seconds) * 1_000);
     GateWindow {
-        kind: WindowKind::Rolling5h,
+        kind,
         length_ms,
-        // The providers' 5-hour windows reset at an instant they report; a
+        // The providers' windows reset at an instant they report; a
         // reading without one is "none open" (`window_state`).
         reset_rule: ResetRule::Fixed,
         capacity,
@@ -345,7 +394,6 @@ fn five_hour_gate_window(rl: &RateLimitInfo, calibrated_capacity: Option<f64>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_account_limits::FiveHourLimitState;
     use chrono::{DateTime, Utc};
 
     fn at(secs: i64) -> DateTime<Utc> {

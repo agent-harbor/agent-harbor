@@ -302,34 +302,31 @@ test.describe('Layout and Navigation Tests', () => {
 
       const header = page.getByTestId('task-details-header');
       const breadcrumbs = page.getByTestId('session-breadcrumbs');
-      const sessionSelector = page.getByTestId('task-details-session-selector');
       const headerControls = page.getByTestId('task-details-header-controls');
       const openIdeControl = page.getByTestId('open-ide-control');
-      const exportActions = page.getByTestId('conversation-export-actions');
+      // The downloads are the Share popup's (operator, 2026-11-19); the session
+      // selector is the status bar's.
+      const share = header.getByTestId('share-button');
       const semanticSearchToggle = page.getByTestId('semantic-search-toggle');
       const rightToggle = page.getByTestId('task-details-right-sidebar-toggle');
 
       await expect(header).toBeVisible();
       await expect(breadcrumbs).toBeVisible();
-      await expect(sessionSelector).toBeVisible();
       await expect(headerControls).toBeVisible();
       await expect(openIdeControl).toBeVisible();
-      await expect(exportActions).toBeVisible();
+      await expect(share).toBeVisible();
       await expect(semanticSearchToggle).toBeVisible();
       await expect(rightToggle).toBeVisible();
 
       await expectLocatorInside(header, breadcrumbs);
-      await expectLocatorInside(header, sessionSelector);
       await expectLocatorInside(header, headerControls);
       await expectLocatorInside(header, openIdeControl);
-      await expectLocatorInside(header, exportActions);
+      await expectLocatorInside(header, share);
       await expectLocatorInside(header, semanticSearchToggle);
       await expectLocatorInside(header, rightToggle);
 
-      await expectLocatorsDoNotOverlap(breadcrumbs, sessionSelector);
-      await expectLocatorsDoNotOverlap(sessionSelector, openIdeControl);
-      await expectLocatorsDoNotOverlap(openIdeControl, exportActions);
-      await expectLocatorsDoNotOverlap(exportActions, semanticSearchToggle);
+      await expectLocatorsDoNotOverlap(share, openIdeControl);
+      await expectLocatorsDoNotOverlap(openIdeControl, semanticSearchToggle);
       await expectLocatorsDoNotOverlap(semanticSearchToggle, rightToggle);
     } finally {
       await context.cleanup();

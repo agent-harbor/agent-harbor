@@ -3730,6 +3730,7 @@ async fn persist_task_contract(
             grants: Default::default(),
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: ah_execution_profiles::admission::policy_revision([]),
         })
         .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
@@ -3965,6 +3966,7 @@ async fn a_contract_whose_workspace_was_unenrolled_is_refused_at_dispatch() -> a
         repository: None,
         path: None,
         revision: None,
+        materializer: None,
     };
     let mut tx = db.begin_tenant_tx(org).await?;
     let enrolled = ah_local_db::WorkspaceCatalog::enroll(
@@ -6069,6 +6071,159 @@ async fn task_executor_launch_args_carry_the_manager_feed_launch() -> anyhow::Re
     Ok(())
 }
 
+/// A managerFeed fork that names its own conversation F
+/// (`forkConversation`) reaches the `ah claude` launcher with `--session-id F`
+/// after `--fork-session`, and its feed spec names F too, so the launcher can
+/// check the two agree and the recorder can follow `F.jsonl`
+/// (`specs/AHR-Event-Fusion.md` rule 4, the fork exception).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_manager_feed_fork_names_its_own_conversation() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const FORK: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({ "managerFeed": {
+        "conversation": ID, "launch": "fork", "stateDir": "/var/lib/ah/manager-feed",
+        "forkConversation": FORK,
+    }}))?;
+    let session_id = session_store.create_session(&request).await?.pop().unwrap();
+    let session = session_store.get_session(&session_id).await?.expect("session").session;
+
+    let mut cli_args = vec![
+        "ah".to_string(),
+        "claude".to_string(),
+        "--no-record".to_string(),
+        "the prompt".to_string(),
+    ];
+    cli_args.extend(manager_feed_cli_args(&session, true, false)?);
+    let parsed = parse_ah_cli(cli_args)?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.extra_args,
+        [
+            "--resume",
+            ID,
+            "--fork-session",
+            "--session-id",
+            FORK,
+            "--strict-mcp-config"
+        ]
+    );
+    let spec = claude.common.manager_feed.expect("the feed spec");
+    assert_eq!(
+        spec.role,
+        ah_domain_types::manager_feed::ManagerFeedRole::Fork
+    );
+    assert_eq!(spec.fork_conversation.as_deref(), Some(FORK));
+    Ok(())
+}
+
+/// The managerFeed `resume` and `fork` launches resume the baseline with the
+/// recovery capability registry's spelling of a Claude Code resume, not one
+/// of their own (`specs/Agent-Session-Supervision.md` §6, "argument
+/// construction"): after the launcher's `--`, `resume` is exactly what
+/// Claude Code's native resume recipe renders for the conversation and `fork`
+/// is that plus `--fork-session`, while `start` keeps `--session-id S`.
+///
+/// Then the registry's recipe is changed (its conversation-selection flag
+/// renamed) and the same launches are rendered from the changed registry:
+/// `resume` and `fork` follow the change and `start` does not, so a spelling
+/// kept beside the registry would fail here.
+///
+/// No mocks: the production registry, and a copy of it with one recipe
+/// changed, which is the registry's own way of testing a recipe bump
+/// (`Registry::from_entries`).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_manager_feed_resume_is_the_registry_recipe() -> anyhow::Result<()> {
+    use ah_recovery_capability::{ArgPart, Backend, Operation, Registry, ValueSlot};
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    const RENAMED: &str = "--select-conversation";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_for = |launch: &'static str| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let mut request = make_request();
+            request.agents[0].agent.software = AgentSoftware::Claude;
+            request.agents[0].settings = serde_json::from_value(serde_json::json!({
+                "managerFeed": {
+                    "conversation": ID, "launch": launch, "stateDir": "/var/lib/ah/manager-feed",
+                }
+            }))?;
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session").session)
+        }
+    };
+    // Claude Code's own arguments: the words after the launcher's `--`.
+    let after_separator = |args: Vec<String>| -> Vec<String> {
+        let separator = args.iter().position(|arg| arg == "--").expect("a `--`");
+        args[separator + 1..].to_vec()
+    };
+    let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
+
+    let production = ah_recovery_capability::registry();
+    let selection = production.native_resume(AgentSoftware::Claude)?.passthrough_args(ID)?;
+    let mut renamed_entries = production.entries().to_vec();
+    let mut renamed_flags = 0;
+    for entry in &mut renamed_entries {
+        if entry.key.software != AgentSoftware::Claude || entry.key.backend != Backend::NativeCli {
+            continue;
+        }
+        let Operation::Launch { recipe } = &mut entry.operations.resume else {
+            continue;
+        };
+        for part in &mut recipe.argv {
+            if let ArgPart::NativeId {
+                slot: ValueSlot::Option { flag },
+            } = part
+            {
+                *flag = RENAMED.to_string();
+                renamed_flags += 1;
+            }
+        }
+    }
+    assert!(
+        renamed_flags > 0,
+        "Claude Code's recipe selects by an option"
+    );
+    let renamed = Registry::from_entries(renamed_entries);
+    let renamed_selection = renamed.native_resume(AgentSoftware::Claude)?.passthrough_args(ID)?;
+    assert_eq!(renamed_selection, words(&[RENAMED, ID]));
+    assert_ne!(renamed_selection, selection);
+
+    for launch in ["start", "resume", "fork"] {
+        let session = session_for(launch).await?;
+        for (registry, selection) in [(production, &selection), (&renamed, &renamed_selection)] {
+            let mut expected = match launch {
+                "start" => words(&["--session-id", ID]),
+                "resume" => selection.clone(),
+                _ => {
+                    let mut fork = selection.clone();
+                    fork.push("--fork-session".to_string());
+                    fork
+                }
+            };
+            expected.push("--strict-mcp-config".to_string());
+            let args = manager_feed_cli_args_in(registry, &session, true, false)?;
+            assert_eq!(&args[0], "--manager-feed", "{launch}");
+            assert_eq!(after_separator(args), expected, "{launch}");
+        }
+        // The production entry point renders from the production registry.
+        assert_eq!(
+            manager_feed_cli_args(&session, true, false)?,
+            manager_feed_cli_args_in(production, &session, true, false)?,
+            "{launch}"
+        );
+    }
+    Ok(())
+}
+
 /// The account a task's agent entry chose (`settings.account`,
 /// `settings.accountsStrategy`; ACCP-AREQ2) survives the session store and
 /// reaches the `ah claude` launcher as `--account NAME` or `--accounts-strategy
@@ -6328,7 +6483,7 @@ async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
     let received = timeout(Duration::from_secs(1), msg_rx).await??;
     let _ = writeln!(log.file, "received={received:?}");
     match received {
-        TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\n"),
+        TaskManagerMessage::InjectInput(bytes) => assert_eq!(bytes, b"ping\r"),
         other => panic!("Unexpected message {:?}", other),
     }
 
@@ -6338,7 +6493,7 @@ async fn inject_message_forwards_to_recorder_socket() -> anyhow::Result<()> {
 /// A REST-created direct launcher is live but has no ACP prompt side
 /// connection. Delivery is liveness-agnostic, so the follow-up reaches it
 /// through the PTY that wraps its TUI: the recorder receives exactly one
-/// newline-terminated `InjectInput`, and the operation finalizes with the
+/// Enter-terminated (`\r`) `InjectInput`, and the operation finalizes with the
 /// message in durable history.
 ///
 /// The terminal transport cannot prove the agent consumed the bytes, so
@@ -6428,7 +6583,7 @@ async fn direct_noninteractive_delivery_reaches_the_recorder_terminal() -> anyho
     );
     match frame {
         TaskManagerMessage::InjectInput(bytes) => {
-            assert_eq!(bytes, b"must have a real consumer\n");
+            assert_eq!(bytes, b"must have a real consumer\r");
         }
         other => panic!("terminal delivery must be InjectInput, got {other:?}"),
     }
@@ -6579,7 +6734,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
                 other => format!("unexpected: {other:?}"),
             })
             .collect::<Vec<_>>(),
-        vec!["Use SQLite.\n".to_string()],
+        vec!["Use SQLite.\r".to_string()],
         "the answer must reach the agent's terminal exactly once"
     );
     assert_eq!(answered.status, ah_local_db::FeedbackStatus::Answered);
@@ -6634,7 +6789,7 @@ async fn terminal_delivery_reaches_a_passthrough_session_socket() -> anyhow::Res
 
     match frame {
         TaskManagerMessage::InjectInput(bytes) => {
-            assert_eq!(bytes, b"reach the pty\n");
+            assert_eq!(bytes, b"reach the pty\r");
         }
         other => panic!("terminal delivery must be InjectInput, got {other:?}"),
     }
@@ -7938,7 +8093,7 @@ async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::
     executor.inject_message(session_id, "secret-prompt").await?;
     assert_eq!(
         timeout(Duration::from_secs(5), recorder.recv()).await?,
-        Some(TaskManagerMessage::InjectInput(b"secret-prompt\n".to_vec())),
+        Some(TaskManagerMessage::InjectInput(b"secret-prompt\r".to_vec())),
         "the session's input must keep reaching its own recorder"
     );
 
@@ -8080,7 +8235,7 @@ async fn aggregator_attached_recorder_takes_terminal_input_and_missing_route_err
     executor.inject_resize(session_id, 100, 30).await?;
     assert_eq!(
         recorder.recv().await,
-        Some(TaskManagerMessage::InjectInput(b"steer\n".to_vec()))
+        Some(TaskManagerMessage::InjectInput(b"steer\r".to_vec()))
     );
     assert_eq!(
         recorder.recv().await,
@@ -16138,6 +16293,701 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
             "park: {park}"
         );
     }
+    Ok(())
+}
+
+/// WA3 fail-open regression (`specs/Workspace-Repositories.md` §
+/// "Server-side preparation under the admitted contract"): a task's session
+/// is bound to its task — and so launches under the task's admitted
+/// contract — from the moment it is runnable.
+///
+/// The task handler used to create the session unbound
+/// (`create_session_for_team`, which writes the row and the launch
+/// parameters, the executor's "runnable" signal, in one transaction) and
+/// associate it with its task only afterwards. An executor that claimed the
+/// session in between found no task, hence no contract: the session launched
+/// without the grant re-check and, for a contract pinning a closure, in the
+/// unprepared launch directory (seen in a parallel run of
+/// `wa5_admission_e2e`, where the `partial` session completed with
+/// `provider: none` instead of failing at preparation).
+///
+/// Deterministic: the executor's dispatch reads the launch context at the
+/// first instant the session is runnable — right after the store's create
+/// returns, before any later step of the handler (none of which runs here).
+/// Vacuity guard: the same instant on the unbound create path finds a
+/// runnable session WITHOUT its contract, so the fixture does model the
+/// window. Falsifying mutation: dropping the task from the bound create's
+/// first row and cache binding (`create_sessions_bound` writing
+/// `task_id: None`) turns this test red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_task_session_is_bound_to_its_contract_when_it_becomes_runnable() -> anyhow::Result<()> {
+    let mut log = crate::sub_session_workspace::tests::TestLog::new("task-bound-when-runnable");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let tenant = TenantContext::default();
+    let tasks = TaskStore::for_database(db.as_ref(), &tenant);
+    let task = TaskId("bound-when-runnable-task".to_string());
+    // As the handler does: the contract, then the task row, then sessions.
+    let stored = persist_task_contract(db.as_ref(), &task.0, serde_json::json!({}), None).await?;
+    tasks
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "a contracted task".to_string(),
+            workspace_path: Some("/repo".to_string()),
+            created_by_user_id: None,
+        })
+        .await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+    // The bound create: runnable at once, and already under its contract.
+    let bound = store.create_task_sessions(&make_request(), None, &task.0).await?;
+    assert_eq!(bound.len(), 1, "{bound:?}");
+    let session = store.get_session(&bound[0]).await?.expect("the session").session;
+    assert!(
+        store.durable_launch_params(&session.id).await?.is_some(),
+        "the fixture must observe the session at the instant it is runnable"
+    );
+    let row = DbSessionStore::for_database(db.as_ref(), &tenant)
+        .get(&session.id)
+        .await?
+        .expect("the durable row");
+    assert_eq!(
+        row.task_id.as_deref(),
+        Some(task.0.as_str()),
+        "the first row names the task"
+    );
+    assert_eq!(
+        store.cached_task_binding(&session.id).await.as_deref(),
+        Some(task.0.as_str())
+    );
+    let context = executor.task_launch_context(&session).await?;
+    log.record(format!(
+        "bound: contract {:?}",
+        context.contract.as_ref().map(|c| &c.id)
+    ));
+    assert_eq!(
+        context.contract.as_ref().map(|contract| contract.id.as_str()),
+        Some(stored.contract_id.as_str()),
+        "a runnable session of a contracted task launches under the task's contract"
+    );
+    assert_eq!(context.task_workspace.as_deref(), Some("/repo"));
+
+    // Vacuity guard: the unbound create (what the handler used to call) is
+    // runnable at the same instant without any contract.
+    let unbound = store.create_session_for_team(&make_request(), None).await?;
+    let session = store.get_session(&unbound[0]).await?.expect("the session").session;
+    assert!(store.durable_launch_params(&session.id).await?.is_some());
+    let context = executor.task_launch_context(&session).await?;
+    log.record(format!(
+        "unbound: contract {:?}",
+        context.contract.as_ref().map(|c| &c.id)
+    ));
+    assert!(
+        context.contract.is_none(),
+        "the unbound create path is the window this regression closes"
+    );
+    Ok(())
+}
+
+/// WA3 reclaim (`specs/Workspace-Repositories.md` § "Server-side preparation
+/// under the admitted contract", "Reclaiming a prepared directory"), on the
+/// real filesystem: releasing a session's workspace removes the directory
+/// its contract preparation made — but not while another session that has
+/// not ended (a continuation that inherited it) works inside it; that
+/// session's own release reclaims it. The preparer's cache, state and
+/// credential store are never touched.
+///
+/// Falsifying mutations: dropping the active-session check
+/// (`active_session_in`) removes the directory under the running
+/// continuation; dropping `release_prepared_workspace` from the release
+/// leaves it behind; each turns this test red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_prepared_workspace_is_reclaimed_when_no_active_session_works_in_it() -> anyhow::Result<()>
+{
+    let mut log = crate::sub_session_workspace::tests::TestLog::new("prepared-workspace-reclaim");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let base = tempfile::tempdir()?;
+    let preparer = crate::contract_preparation::ContractWorkspacePreparer::new(
+        base.path().to_path_buf(),
+        ah_project_materializer::registry::ProjectMaterializerDescriptor {
+            id: "plain-git".to_string(),
+            argv: vec![std::env::current_exe()?.display().to_string()],
+            protocol_version: ah_project_materializer::protocol::PROTOCOL_VERSION,
+            config: None,
+            required_capabilities: Vec::new(),
+            origin: ah_project_materializer::registry::DescriptorOrigin::Builtin,
+        },
+        ah_execution_profiles::Tenancy::SingleTenant,
+        Arc::new(crate::side_effects::SideEffectCounters::default()),
+    );
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+        .with_contract_preparer(preparer.clone());
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+
+    // The prepared session and a continuation working in its directory.
+    let owner = store.create_session(&make_request()).await?.pop().expect("owner");
+    let heir = store.create_session(&make_request()).await?.pop().expect("heir");
+    let prepared = preparer.destination(org, &owner).map_err(anyhow::Error::msg)?;
+    std::fs::create_dir_all(prepared.join("secret/.git"))?;
+    std::fs::write(prepared.join("secret/file"), "work")?;
+    let kept = [
+        "cache/plain-git/x",
+        "state/snapshots/x",
+        "credentials/x/acme-git.json",
+    ];
+    for file in kept {
+        let path = base.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("parent"))?;
+        std::fs::write(&path, "kept")?;
+    }
+    for (id, status) in [
+        (&owner, SessionStatus::Stopped),
+        (&heir, SessionStatus::Running),
+    ] {
+        let mut session = store.get_session(id).await?.expect("session");
+        session.session.workspace.mount_path = prepared.display().to_string();
+        session.session.status = status;
+        store.update_session(id, &session).await?;
+    }
+
+    // The owner's release keeps it: the continuation still works in it.
+    executor.cleanup_provisioned_workspace(&owner).await?;
+    log.record(format!("after the owner's release: {}", prepared.exists()));
+    assert!(
+        prepared.join("secret/file").is_file(),
+        "an active session works in it"
+    );
+
+    // The continuation ends; its release reclaims the directory it inherited.
+    let mut session = store.get_session(&heir).await?.expect("heir");
+    session.session.status = SessionStatus::Stopped;
+    store.update_session(&heir, &session).await?;
+    executor.cleanup_provisioned_workspace(&heir).await?;
+    log.record(format!(
+        "after the continuation's release: {}",
+        prepared.exists()
+    ));
+    assert!(
+        !prepared.exists(),
+        "reclaimed by the last session working in it"
+    );
+    for file in kept {
+        assert!(base.path().join(file).is_file(), "{file} is kept");
+    }
+    // Idempotent: a second release finds nothing to reclaim.
+    executor.cleanup_provisioned_workspace(&owner).await?;
+    Ok(())
+}
+
+/// WA3 reclaim, across organizations and replicas: the active-session check
+/// that keeps a prepared directory reads the session's own organization from
+/// the database, not only this server's cache and the default organization.
+///
+/// The continuation working in the directory belongs to a non-default
+/// organization and was created through another `DatabaseSessionStore` over
+/// the same database (another replica, or this server before a restart), so
+/// this executor's session cache does not hold it. The owner's release must
+/// still find it and keep the directory. Falsifying mutation: listing the
+/// sessions without the organization (`SessionStore::list_sessions`, which
+/// reads only the default organization's rows besides the cache) removes the
+/// directory under the running continuation and turns this test red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_prepared_workspace_is_kept_for_an_active_session_of_its_organization_on_another_replica()
+-> anyhow::Result<()> {
+    let mut log =
+        crate::sub_session_workspace::tests::TestLog::new("prepared-workspace-reclaim-org");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    // Another replica's store over the same database: its cache is its own.
+    let replica = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let base = tempfile::tempdir()?;
+    let preparer = crate::contract_preparation::ContractWorkspacePreparer::new(
+        base.path().to_path_buf(),
+        ah_project_materializer::registry::ProjectMaterializerDescriptor {
+            id: "plain-git".to_string(),
+            argv: vec![std::env::current_exe()?.display().to_string()],
+            protocol_version: ah_project_materializer::protocol::PROTOCOL_VERSION,
+            config: None,
+            required_capabilities: Vec::new(),
+            origin: ah_project_materializer::registry::DescriptorOrigin::Builtin,
+        },
+        ah_execution_profiles::Tenancy::MultiTenant,
+        Arc::new(crate::side_effects::SideEffectCounters::default()),
+    );
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+        .with_contract_preparer(preparer.clone());
+    let org = uuid::Uuid::new_v4().to_string();
+    assert_ne!(org, ah_local_db::DEFAULT_TENANT_ID);
+    let mut request = make_request();
+    request.org_id = Some(org.clone());
+
+    let owner = store.create_session(&request).await?.pop().expect("owner");
+    let heir = replica.create_session(&request).await?.pop().expect("heir");
+    let prepared = preparer.destination(&org, &owner).map_err(anyhow::Error::msg)?;
+    std::fs::create_dir_all(prepared.join("secret/.git"))?;
+    std::fs::write(prepared.join("secret/file"), "work")?;
+    for (session_store, id, status) in [
+        (&store, &owner, SessionStatus::Stopped),
+        (&replica, &heir, SessionStatus::Running),
+    ] {
+        let mut session = session_store.get_session(id).await?.expect("session");
+        session.session.workspace.mount_path = prepared.display().to_string();
+        session.session.status = status;
+        session_store.update_session(id, &session).await?;
+    }
+    // Vacuity guard: this executor's store does not hold the continuation
+    // in the view the unscoped listing gives.
+    let unscoped = store.list_sessions(&ah_rest_api_contract::FilterQuery::default()).await?;
+    assert!(
+        unscoped.iter().all(|session| session.id != heir),
+        "the fixture must hide the continuation from the unscoped listing"
+    );
+
+    executor.cleanup_provisioned_workspace(&owner).await?;
+    log.record(format!("after the owner's release: {}", prepared.exists()));
+    assert!(
+        prepared.join("secret/file").is_file(),
+        "an active session of the organization works in it"
+    );
+    Ok(())
+}
+
+/// A contract pinning a dependency closure, as admission seals it for a
+/// workspace with a materializer; `None` never prepares anything.
+fn closure_contract() -> anyhow::Result<ah_execution_profiles::admission::SealedContract> {
+    ah_execution_profiles::admission::canonicalize(ah_rest_api_contract::ExecutionContract {
+        schema_version: ah_execution_profiles::admission::CONTRACT_SCHEMA_VERSION,
+        profile: None,
+        profile_revision: None,
+        fields: Default::default(),
+        workspace: None,
+        sandbox: None,
+        closure: Some(ah_rest_api_contract::ContractClosure {
+            materializer: "plain-git".to_string(),
+            snapshot_id: "snap_wa3_sub_sessions".to_string(),
+            source_commit: "1".repeat(40),
+            projects: vec!["web".to_string()],
+            repositories: vec![ah_rest_api_contract::ContractRepository {
+                id: "app".to_string(),
+                path: "app".to_string(),
+                commit: "2".repeat(40),
+                reasons: vec!["requested".to_string()],
+            }],
+        }),
+        grants: Default::default(),
+        launch_slot: None,
+        llm_policy: None,
+        contraction: None,
+        policy_revision: ah_execution_profiles::admission::policy_revision([]),
+    })
+    .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))
+}
+
+/// Who a stored closure contract was admitted for (see [`store_closure_contract`]).
+struct ClosureContractRow<'a> {
+    task: &'a str,
+    caller_kind: &'a str,
+    caller_ref: Option<&'a str>,
+    session_id: Option<&'a str>,
+    parent_contract_id: Option<&'a str>,
+    /// Store it under a digest its document does not have: a row the
+    /// executor cannot read back (`AdmittedContract::from_stored` refuses it).
+    unreadable: bool,
+}
+
+/// Store [`closure_contract`] in the real `execution_contracts` table as
+/// admission persists it (a task's own contract, or a child launch's).
+async fn store_closure_contract(
+    db: &Database,
+    row: ClosureContractRow<'_>,
+) -> anyhow::Result<ah_local_db::StoredContract> {
+    let sealed = closure_contract()?;
+    let digest = if row.unreadable {
+        format!("sha256:{}", "0".repeat(64))
+    } else {
+        sealed.digest.clone()
+    };
+    let contract_id = format!("ctr_{}", uuid::Uuid::new_v4().simple());
+    let mut tx = db.begin_tenant_tx(ah_local_db::DEFAULT_TENANT_ID).await?;
+    let outcome = ah_local_db::ExecutionContracts::insert(
+        tx.as_mut(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        &ah_local_db::NewContract {
+            contract_id: &contract_id,
+            team_key: "",
+            digest: &digest,
+            document: &sealed.canonical_json,
+            origins: "{}",
+            caller_kind: row.caller_kind,
+            caller_ref: row.caller_ref,
+            task_id: Some(row.task),
+            session_id: row.session_id,
+            parent_contract_id: row.parent_contract_id,
+            idempotency_key: None,
+            request_digest: None,
+            principal: None,
+            scope_workspace: None,
+            binding: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    match outcome {
+        ah_local_db::ContractInsertOutcome::Inserted(stored) => Ok(stored),
+        other => anyhow::bail!("the contract was not stored: {other:?}"),
+    }
+}
+
+/// A contract preparer over `base` whose materializer cannot run (its argv
+/// names `/bin/false`, absent on NixOS hosts and failing elsewhere): preparing
+/// anything fails, naming the preparation, and that failure is the evidence
+/// that a preparation was attempted.
+fn failing_contract_preparer(
+    base: &Path,
+) -> crate::contract_preparation::ContractWorkspacePreparer {
+    crate::contract_preparation::ContractWorkspacePreparer::new(
+        base.to_path_buf(),
+        ah_project_materializer::registry::ProjectMaterializerDescriptor {
+            id: "plain-git".to_string(),
+            argv: vec!["/bin/false".to_string()],
+            protocol_version: ah_project_materializer::protocol::PROTOCOL_VERSION,
+            config: None,
+            required_capabilities: Vec::new(),
+            origin: ah_project_materializer::registry::DescriptorOrigin::Builtin,
+        },
+        ah_execution_profiles::Tenancy::MultiTenant,
+        Arc::new(crate::side_effects::SideEffectCounters::default()),
+    )
+}
+
+/// WA3 (`specs/Workspace-Repositories.md` § "Server-side preparation under
+/// the admitted contract"): a session whose contract was narrowed from its
+/// task's — an SDK sub-session, a GW1 operation's session — is a sub-session
+/// even when its spawn named no `parentSessionIds`, and is never prepared
+/// into a closure directory of its own: it keeps the workspace its spawner
+/// placed it in. The task's top-level session, under the task's own contract
+/// pinning the same closure, IS prepared (the negative control: the same
+/// preparer, which fails for anything it is asked to prepare, refuses it
+/// naming the preparation).
+///
+/// Real `execution_contracts` rows and real session store, read back through
+/// the executor's own contract lookup (`task_launch_context`). The preparer's
+/// materializer cannot run ([`failing_contract_preparer`]; justified: the test observes WHETHER the
+/// executor asks for a preparation, not what one produces; the end-to-end
+/// preparation is `e2e_wa3_sub_sessions_work_where_their_spawner_placed_them`
+/// in `wa5_admission_e2e`).
+///
+/// Falsifying mutation: deciding "sub-session" by `parent_session_ids` alone
+/// (the rule before 2026-11-15) sends both children to the preparer, which
+/// refuses them, and turns this test red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn sessions_narrowed_from_a_parent_contract_are_not_prepared_into_their_own_directory()
+-> anyhow::Result<()> {
+    let mut log = crate::sub_session_workspace::tests::TestLog::new("wa3-sub-session-exempt");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let tenant = TenantContext::default();
+    let task = TaskId("wa3-sub-session-task".to_string());
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    let task_contract = store_closure_contract(
+        db.as_ref(),
+        ClosureContractRow {
+            task: &task.0,
+            caller_kind: "manual",
+            caller_ref: None,
+            session_id: None,
+            parent_contract_id: None,
+            unreadable: false,
+        },
+    )
+    .await?;
+    TaskStore::for_database(db.as_ref(), &tenant)
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "a contracted task".to_string(),
+            workspace_path: Some("/repo".to_string()),
+            created_by_user_id: None,
+        })
+        .await?;
+    let base = tempfile::tempdir()?;
+    let preparer = failing_contract_preparer(base.path());
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+        .with_contract_preparer(preparer.clone());
+
+    // The task's sessions, as the task handler and `create_sub_session`
+    // bind them: the top-level one, an SDK sub-session and an operation's
+    // session — the two children spawned WITHOUT parent sessions.
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.extend(store.create_task_sessions(&make_request(), None, &task.0).await?);
+    }
+    let [top, sdk, operation] = <[String; 3]>::try_from(ids).expect("three sessions");
+    for (session, kind, reference) in [
+        (&sdk, "sub-session", "implementation"),
+        (
+            &operation,
+            "operation",
+            "op_00112233445566778899aabbccddeeff",
+        ),
+    ] {
+        store_closure_contract(
+            db.as_ref(),
+            ClosureContractRow {
+                task: &task.0,
+                caller_kind: kind,
+                caller_ref: Some(reference),
+                session_id: Some(session),
+                parent_contract_id: Some(&task_contract.contract_id),
+                unreadable: false,
+            },
+        )
+        .await?;
+    }
+    // The spawner's placement of each child: not the task's own path, so an
+    // unchanged mount path is the child's, not a default.
+    let spawner_placement = "/repo/sub-session-workspace";
+
+    for (id, kind) in [(&sdk, "sub-session"), (&operation, "operation")] {
+        let mut session = store.get_session(id).await?.expect("child").session;
+        session.workspace.mount_path = spawner_placement.to_string();
+        assert!(
+            session.parent_session_ids.is_empty(),
+            "the fixture models a spawn that named no parent sessions"
+        );
+        let context = executor.task_launch_context(&session).await?;
+        let contract = context.contract.as_ref().expect("the child's own contract");
+        assert_eq!(contract.stored.caller_kind, kind);
+        assert!(
+            contract.contract.closure.is_some(),
+            "vacuity: the child's contract pins the task's closure"
+        );
+        let outcome = executor.prepare_contract_workspace(&mut session, Some(contract)).await;
+        log.record(format!("{kind} {id} -> {outcome:?}"));
+        assert!(
+            matches!(outcome, Ok(None)),
+            "the {kind} session was sent to the preparer: {outcome:?}"
+        );
+        assert_eq!(
+            session.workspace.mount_path, spawner_placement,
+            "the {kind} session works where its spawner placed it"
+        );
+        assert!(
+            !preparer.destination(org, id).map_err(anyhow::Error::msg)?.exists(),
+            "no closure directory of the {kind} session's own"
+        );
+    }
+
+    // Negative control: the top-level session, under the task's own contract.
+    let mut session = store.get_session(&top).await?.expect("top").session;
+    let context = executor.task_launch_context(&session).await?;
+    let contract = context.contract.as_ref().expect("the task's contract");
+    assert_eq!(contract.id, task_contract.contract_id);
+    let outcome = executor.prepare_contract_workspace(&mut session, Some(contract)).await;
+    log.record(format!("top-level {top} -> {outcome:?}"));
+    let error = outcome.expect_err("the top-level session is prepared");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("could not be prepared under execution contract")
+            && message.contains(&task_contract.contract_id),
+        "the top-level session's refusal must come from its preparation: {message}"
+    );
+    Ok(())
+}
+
+/// WA3, fail closed: a session whose execution contract cannot be read is
+/// refused at dispatch, never launched unprepared — not even when the
+/// unreadable row is a sub-session's, which the exemption above would
+/// otherwise have kept out of preparation. Deciding "sub-session" needs the
+/// contract, so a lookup that fails cannot be taken for one.
+///
+/// Real store and real dispatch (`start_task`): the unreadable row is stored
+/// under a digest its document does not have, which the executor's contract
+/// lookup refuses (`AdmittedContract::from_stored`). Both the top-level case
+/// (the task's own contract unreadable) and the sub-session case (its own
+/// unreadable, its task's readable and pinning a closure) end failed, with
+/// the lookup's reason in their events, no agent started, and nothing
+/// prepared.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_whose_contract_cannot_be_read_is_refused_not_launched_unprepared()
+-> anyhow::Result<()> {
+    let mut log = crate::sub_session_workspace::tests::TestLog::new("wa3-unreadable-contract");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let tenant = TenantContext::default();
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    let base = tempfile::tempdir()?;
+    let preparer = failing_contract_preparer(base.path());
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+        .with_contract_preparer(preparer.clone());
+
+    // A task whose own contract is unreadable: its top-level session.
+    let broken_task = TaskId("wa3-unreadable-task-contract".to_string());
+    // A task whose contract is fine, and a sub-session of it whose own is not.
+    let task = TaskId("wa3-unreadable-child-contract".to_string());
+    let task_contract = store_closure_contract(
+        db.as_ref(),
+        ClosureContractRow {
+            task: &task.0,
+            caller_kind: "manual",
+            caller_ref: None,
+            session_id: None,
+            parent_contract_id: None,
+            unreadable: false,
+        },
+    )
+    .await?;
+    store_closure_contract(
+        db.as_ref(),
+        ClosureContractRow {
+            task: &broken_task.0,
+            caller_kind: "manual",
+            caller_ref: None,
+            session_id: None,
+            parent_contract_id: None,
+            unreadable: true,
+        },
+    )
+    .await?;
+    for id in [&broken_task, &task] {
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(id.clone()),
+                prompt: "a contracted task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+    }
+    let top = store
+        .create_task_sessions(&make_request(), None, &broken_task.0)
+        .await?
+        .pop()
+        .expect("top-level session");
+    let child = store
+        .create_task_sessions(&make_request(), None, &task.0)
+        .await?
+        .pop()
+        .expect("sub-session");
+    let child_row = store_closure_contract(
+        db.as_ref(),
+        ClosureContractRow {
+            task: &task.0,
+            caller_kind: "sub-session",
+            caller_ref: Some("implementation"),
+            session_id: Some(&child),
+            parent_contract_id: Some(&task_contract.contract_id),
+            unreadable: true,
+        },
+    )
+    .await?;
+
+    for (id, what, row_digest) in [
+        (&top, "the top-level session", None),
+        (&child, "the sub-session", Some(child_row.digest.as_str())),
+    ] {
+        let outcome = executor.start_task(id).await;
+        log.record(format!("{what} {id} -> {outcome:?}"));
+        let error = outcome.expect_err("an unreadable contract refuses the launch");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("does not match its content"),
+            "{what} must be refused for its unreadable contract: {message}"
+        );
+        if let Some(digest) = row_digest {
+            assert!(message.contains(digest), "{what}: {message}");
+        }
+        let session = store.get_session(id).await?.expect("session");
+        assert_eq!(
+            session.session.status,
+            SessionStatus::Failed,
+            "{what} ends failed"
+        );
+        let events = serde_json::to_string(&store.get_session_events(id).await?)?;
+        assert!(
+            events.contains("does not match its content"),
+            "{what}'s events carry the reason: {events}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(id.as_str()),
+            "no agent was launched for {what}"
+        );
+        assert!(
+            !preparer.destination(org, id).map_err(anyhow::Error::msg)?.exists(),
+            "nothing was prepared for {what}"
+        );
+    }
+    Ok(())
+}
+
+/// [`crate::admission::AdmittedContract::is_narrowed_from_parent`] and
+/// [`is_sub_session_for_preparation`] decide on a positive record only: a
+/// `sub-session` or `operation` caller, or a parent contract, makes a
+/// sub-session; any other caller, including one this server cannot read,
+/// does not, so an unreadable caller never exempts a session from
+/// preparation. Parent sessions still make one (unchanged).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn only_a_recorded_narrowing_or_parent_makes_a_sub_session_for_preparation()
+-> anyhow::Result<()> {
+    let store = DatabaseSessionStore::new(Arc::new(Database::open_in_memory().await?));
+    let id = store.create_session(&make_request()).await?.pop().expect("session");
+    let mut session = store.get_session(&id).await?.expect("session").session;
+    assert!(session.parent_session_ids.is_empty());
+    let sealed = closure_contract()?;
+    let contract = |caller_kind: &str, parent: Option<&str>| {
+        crate::admission::AdmittedContract::from_stored(ah_local_db::StoredContract {
+            contract_id: "ctr_x".to_string(),
+            team_key: String::new(),
+            digest: sealed.digest.clone(),
+            document: sealed.canonical_json.clone(),
+            origins: "{}".to_string(),
+            caller_kind: caller_kind.to_string(),
+            caller_ref: None,
+            task_id: Some("t".to_string()),
+            session_id: None,
+            parent_contract_id: parent.map(str::to_string),
+            idempotency_key: None,
+            request_digest: None,
+            principal: None,
+            scope_workspace: None,
+            created_at: "2026-11-15T00:00:00Z".to_string(),
+            binding: None,
+        })
+        .map_err(anyhow::Error::msg)
+    };
+    for (kind, parent, expected) in [
+        ("manual", None, false),
+        ("schedule", None, false),
+        ("delegated-agent", None, false),
+        ("conversation", None, false),
+        ("not-a-caller-kind", None, false),
+        ("sub-session", None, true),
+        ("operation", None, true),
+        ("manual", Some("ctr_parent"), true),
+    ] {
+        let admitted = contract(kind, parent)?;
+        assert_eq!(
+            admitted.is_narrowed_from_parent(),
+            expected,
+            "{kind} / {parent:?}"
+        );
+        assert_eq!(
+            is_sub_session_for_preparation(&session, &admitted),
+            expected,
+            "{kind} / {parent:?}"
+        );
+    }
+    session.parent_session_ids = vec!["ses_parent".to_string()];
+    assert!(is_sub_session_for_preparation(
+        &session,
+        &contract("manual", None)?
+    ));
     Ok(())
 }
 

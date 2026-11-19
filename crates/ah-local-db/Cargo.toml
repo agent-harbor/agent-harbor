@@ -54,10 +54,6 @@ semver = { version = "1", features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-# Host-owned Git I/O also supports on-disk SQLite test fixtures.
-tempfile = { workspace = true }
-wait-timeout = { workspace = true }
-zstd = { workspace = true }
 
 # Database abstraction layer with support for both SQLite and PostgreSQL
 sqlx = { version = "0.8", default-features = false, features = [
@@ -72,13 +68,17 @@ sqlx = { version = "0.8", default-features = false, features = [
   "any",
   "migrate",
 ] }
+# Host-owned Git I/O also supports on-disk SQLite test fixtures.
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+wait-timeout = { workspace = true }
 # Wiped on drop: the hex form of a SQLCipher key while a `PRAGMA key` statement
 # is built (`src/sqlcipher.rs`). Same release line as `ah-vault-crypto`.
 zeroize = "1.8"
+zstd = { workspace = true }
 
 # `build.rs` watches the migration roots and compiles in their set digests
 # (specs/Database-Promotion-Gates.md § Rules, rule 4). Without the default

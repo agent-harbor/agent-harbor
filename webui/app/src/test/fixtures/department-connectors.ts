@@ -7,13 +7,18 @@
  * `ah-lib/extensions/` as `GET /api/v1/extensions?category=saas-connector`
  * projects them (`crates/ah-rest-server/tests/connector_catalog.rs` checks
  * that projection against the real manifests); the proposal is the wire
- * `Proposal` of `specs/REST-Service/API.md` §"Proposals".
+ * `Proposal` of `specs/REST-Service/API.md` §"Proposals"; the credential
+ * statuses are the wire `ExtensionCredentialStatusResponse` of
+ * `specs/REST-Service/API.md` §"Extensions" (operator decision R), as
+ * `crates/ah-rest-server/tests/connector_credentials.rs` reads them from a
+ * real vault.
  */
 
 import type {
   ConnectorCatalogExtension,
   ConnectorCatalogResponse,
   ConnectorProposal,
+  ExtensionCredentialStatusResponse,
 } from '@agent-harbor/rest-client';
 
 export const STRIPE_FINANCE: ConnectorCatalogExtension = {
@@ -226,5 +231,107 @@ export const EXECUTED_REFUND: ConnectorProposal = {
       at: '2026-11-15T10:00:01Z',
       attempts: 1,
     },
+  },
+};
+
+/**
+ * {@link PENDING_REFUND} as the server answers it after the WebUI rejected it
+ * with feedback (operator decision Q: the local owner, proven by the desktop
+ * app's GUI token; the WebUI's cookie does not decide).
+ */
+export const REJECTED_BY_WEBUI: ConnectorProposal = {
+  ...PENDING_REFUND,
+  status: 'rejected',
+  decision: {
+    subject: 'owner',
+    at: '2026-11-18T09:00:00Z',
+    note: 'Refund the original card instead',
+    credential: 'gui_token',
+  },
+};
+
+/**
+ * {@link PENDING_REFUND} as the server answers it after the WebUI approved it
+ * from the desktop app (its GUI token) and the connector answered 2xx.
+ */
+export const APPROVED_BY_WEBUI: ConnectorProposal = {
+  ...PENDING_REFUND,
+  status: 'approved',
+  decision: { subject: 'owner', at: '2026-11-18T09:00:00Z', credential: 'gui_token' },
+  execution: {
+    state: 'executed',
+    receipt: {
+      outcome: 'effect_performed',
+      idempotency_key: PENDING_REFUND.id,
+      status: 200,
+      response: { id: 're_2' },
+      at: '2026-11-18T09:00:01Z',
+      attempts: 1,
+    },
+  },
+};
+
+// =============================================================================
+// Credential statuses (`GET /api/v1/extensions/{name}/credential-status`)
+// =============================================================================
+
+/** A sealed static key released to the connector's hosts. */
+export const STRIPE_CONNECTED: ExtensionCredentialStatusResponse = {
+  name: 'stripe-finance',
+  vault: 'readable',
+  credentials: [
+    {
+      name: 'stripe-restricted-key',
+      kind: 'api_key',
+      state: 'sealed',
+      service: 'stripe',
+      intersectedHosts: ['api.stripe.com'],
+    },
+  ],
+};
+
+/** A sealed OAuth bundle whose access token expired (2025-11-15T00:00:00Z). */
+export const HUBSPOT_EXPIRED: ExtensionCredentialStatusResponse = {
+  name: 'hubspot-crm',
+  vault: 'readable',
+  credentials: [
+    {
+      name: 'hubspot-oauth',
+      kind: 'oauth_subscription',
+      state: 'sealed',
+      service: 'hubspot',
+      oauth: { expiresAt: 1763164800, expired: true, refreshTokenStored: true },
+      intersectedHosts: ['api.hubapi.com'],
+    },
+  ],
+};
+
+/** One credential sealed, the other not in the vault. */
+export const DOCUSIGN_NEEDS_SETUP: ExtensionCredentialStatusResponse = {
+  name: 'docusign-pandadoc-legal',
+  vault: 'readable',
+  credentials: [
+    {
+      name: 'pandadoc-token',
+      kind: 'bearer_token',
+      state: 'sealed',
+      service: 'pandadoc',
+      intersectedHosts: ['api.pandadoc.com'],
+    },
+    { name: 'docusign-oauth', kind: 'oauth_subscription', state: 'missing' },
+  ],
+};
+
+/** The credential status of each fixture connector, by name. */
+export const CREDENTIAL_STATUSES: Record<string, ExtensionCredentialStatusResponse> = {
+  'stripe-finance': STRIPE_CONNECTED,
+  'hubspot-crm': HUBSPOT_EXPIRED,
+  'docusign-pandadoc-legal': DOCUSIGN_NEEDS_SETUP,
+  'mercury-brex-treasury': { name: 'mercury-brex-treasury', vault: 'readable', credentials: [] },
+  'notion-knowledge': {
+    name: 'notion-knowledge',
+    vault: 'locked',
+    vaultProblem: 'the vault could not be unlocked: no OS keystore entry',
+    credentials: [{ name: 'notion-token', kind: 'bearer_token', state: 'unknown' }],
   },
 };

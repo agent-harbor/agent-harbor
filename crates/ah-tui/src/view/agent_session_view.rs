@@ -427,8 +427,9 @@ fn draw_card_event_marks(
     // The geometry of `Card::render` and `ContentArea::render`.
     let content_x = area.x + CARD_HORIZONTAL_PADDING + 2;
     let content_y = area.y + CARD_HEADER_HEIGHT;
-    let content_rows =
-        area.height.saturating_sub(CARD_HEADER_HEIGHT.saturating_add(CARD_BOTTOM_HEIGHT));
+    let content_rows = area
+        .height
+        .saturating_sub(CARD_HEADER_HEIGHT.saturating_add(CARD_BOTTOM_HEIGHT));
     let max_w = area.width.saturating_sub(2 * CARD_HORIZONTAL_PADDING).saturating_sub(4) as usize;
     for (line_index, source) in card_event_lines(row).iter().enumerate() {
         let (Some(source), Some(text)) = (source, displayed.get(line_index)) else {
@@ -446,8 +447,7 @@ fn draw_card_event_marks(
         let widths: Vec<u16> =
             text.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0) as u16).collect();
         let cell_of = |chars: usize| -> u16 { widths[..chars].iter().sum() };
-        for placed in crate::view_model::event_text_marks::place_marks(source, text, shown, marks)
-        {
+        for placed in crate::view_model::event_text_marks::place_marks(source, text, shown, marks) {
             if !marks[placed.mark].is_file() {
                 continue;
             }
@@ -1745,7 +1745,8 @@ pub fn render_agent_session(
             width: tl_center.width,
             height,
         };
-        let displayed: Vec<String> = data.content_area.lines.iter().map(content_line_text).collect();
+        let displayed: Vec<String> =
+            data.content_area.lines.iter().map(content_line_text).collect();
         render_card(
             frame,
             card_area,
@@ -1790,7 +1791,8 @@ pub fn render_agent_session(
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
         let data = format_activity_row(hero, theme, false, render_now);
-        let displayed: Vec<String> = data.content_area.lines.iter().map(content_line_text).collect();
+        let displayed: Vec<String> =
+            data.content_area.lines.iter().map(content_line_text).collect();
         let [hero_left, hero_center_raw, hero_right] = split_with_spines(layout[2]);
         render_spine(frame, hero_left, theme);
         render_spine(frame, hero_right, theme);
@@ -1916,8 +1918,8 @@ pub fn render_agent_session(
         // The status row shared with the native views, laid out from the
         // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
         // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The view
-        // has no inbox source yet, and the runway and shared widgets are not
-        // built yet. The switch affordance and the ACP label are mutually
+        // has no inbox source yet, and the shared widget is not built yet.
+        // The switch affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
         //      (Session-Viewer-UI-Extensions M2), a clickable
@@ -1988,6 +1990,9 @@ pub fn render_agent_session(
             }),
             cost.as_ref().map(|segment| {
                 StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            vm.runway_segment().map(|segment| {
+                StatusWidget::runway(&segment, theme, AgentSessionMouseAction::OpenAccountPopup)
             }),
             vm.context_percent_opt().map(|percent| {
                 StatusWidget::context(
@@ -2131,7 +2136,8 @@ mod tests {
                 Some("end src/b.rs".to_string()),
             ]
         );
-        let displayed: Vec<String> = card.content_area.lines.iter().map(content_line_text).collect();
+        let displayed: Vec<String> =
+            card.content_area.lines.iter().map(content_line_text).collect();
         // The drawn text keeps each line's end, which the marks are placed by.
         for (source, shown) in lines.iter().zip(&displayed) {
             if let Some(source) = source {

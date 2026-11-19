@@ -963,10 +963,7 @@ fn lrk_recorded_changes_are_not_offered_without_snapshots() {
     let row = footer(&mut session);
     log.line(format!("row: {row:?}"));
     assert!(row.contains("halts prevented"), "{row:?}");
-    assert!(
-        !row.contains("changes recorded") && !row.contains('\u{25F3}'),
-        "{row:?}"
-    );
+    assert!(!row.contains(" changes"), "{row:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
     let outcome = press(

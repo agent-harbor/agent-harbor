@@ -166,6 +166,32 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
     *method == Method::POST && SESSION_TOOL_PATHS.contains(&path)
 }
 
+/// Whether a `method` request to `path` is one of the Manager's conversation
+/// and AREQ routes that an agent session may call with its capability token
+/// (`specs/REST-Service/API.md` § Who may decide, and the session listener;
+/// agent-upgrades P3, 2026-11-18, SDS5 owner's sign-off pending): reading the
+/// AREQ ledger and the initiatives, and listing, reading, starting, posting
+/// to, settling and reopening Manager conversations. Deciding on an AREQ
+/// (`approve`, `reject`, reword) is never among them: that is the operator's.
+/// The handlers derive who is calling from the token's session, never from
+/// the request body ([`DataPrincipal::AgentSession`]).
+pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    let get = *method == Method::GET;
+    let post = *method == Method::POST;
+    match segments.as_slice() {
+        ["areqs"] | ["areqs", _] | ["initiatives"] => get,
+        ["manager", "conversations"] => get || post,
+        ["manager", "conversations", id] => get && !id.is_empty(),
+        ["manager", "conversations", id, "turns"] => (get || post) && !id.is_empty(),
+        ["manager", "conversations", id, "settle" | "reopen"] => post && !id.is_empty(),
+        _ => false,
+    }
+}
+
 /// The listing of a session's browser handoffs
 /// (`specs/Browser-Automation/Browser-Command.md` § "Handing the page to a
 /// person"; `crate::browser_handoffs`): `ah browser handoffs list` inside a
@@ -404,6 +430,16 @@ fn is_endpoint_approval_route(path: &str) -> bool {
     !session.is_empty() && segments.next() == Some(ENDPOINT_APPROVALS_SEGMENT)
 }
 
+/// The approval requests' tree (`/api/v1/approval-requests[/…]`), whose
+/// decision and surface routes need the person credential (APR-AREQ6).
+pub const APPROVAL_REQUESTS_PATH: &str = "/api/v1/approval-requests";
+
+/// Whether `path` is [`APPROVAL_REQUESTS_PATH`] or under it.
+pub fn is_approval_request_route(path: &str) -> bool {
+    path.strip_prefix(APPROVAL_REQUESTS_PATH)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// A UI credential's identity: the SHA-256 digest of its secret, which is the
 /// key [`UiAuth`] already stores it under. It names one GUI token or one WebUI
 /// session, so a step-up grant can be bound to exactly the credential that
@@ -421,6 +457,14 @@ impl UiCredentialId {
     /// record or a log line.
     pub fn short(&self) -> String {
         hex::encode(&self.0[..8])
+    }
+
+    /// Equality in constant time: every byte is compared whatever the first
+    /// difference, so the time taken says nothing about where two digests
+    /// differ.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let difference = self.0.iter().zip(other.0.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(difference) == 0
     }
 }
 
@@ -715,6 +759,17 @@ impl UiAuth {
         self.web_sessions.authenticate(secret).is_some()
     }
 
+    /// Whether the GUI token `id` names is still live (not revoked, not
+    /// expired). A terminal command's handoff-view registration attests only
+    /// while it is (`crate::handoff_hosts`).
+    pub fn credential_is_live(&self, id: &UiCredentialId) -> bool {
+        let Ok(mut secrets) = self.lock() else {
+            return false;
+        };
+        purge_expired(&mut secrets, Instant::now());
+        secrets.get(&id.0).is_some_and(|entry| entry.kind == SecretKind::UiSession)
+    }
+
     /// The identity of `secret` when it is a live secret of one of `kinds`.
     fn live_secret_of(&self, secret: &str, kinds: &[SecretKind]) -> Option<UiCredentialId> {
         let mut secrets = self.lock().ok()?;
@@ -793,6 +848,18 @@ enum Presented<'a> {
     RestCredential,
     UnknownScheme,
     None,
+}
+
+/// Whether the request presents an agent's credential: a session capability
+/// token or an SDK token. Such a caller is an agent session, never the
+/// person, whatever role the deployment would otherwise grant; decisions
+/// reserved to the operator refuse it (`specs/Manager-Agent.md` § Approving,
+/// rewording and rejecting: "The Manager may not approve an AREQ").
+pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
+    matches!(
+        presented_credential(headers),
+        Presented::SessionToken(_) | Presented::SdkToken(_)
+    )
 }
 
 /// Classify the `Authorization` header as `<scheme> <credential>`.
@@ -1146,6 +1213,59 @@ pub(crate) fn person_ui_credential(
     }
 }
 
+/// The connector proposal decision routes, `POST /api/v1/proposals/{id}/approve`
+/// and `…/reject` (`specs/Department-SaaS-Connectors.md` § Approval Proposals),
+/// where a single-user server also accepts the person's GUI token
+/// ([`proposal_decision_gui_token`], operator decision Q).
+pub fn is_proposal_decision_route(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/proposals/") else {
+        return false;
+    };
+    match rest.split_once('/') {
+        Some((id, verdict)) => !id.is_empty() && matches!(verdict, "approve" | "reject"),
+        None => false,
+    }
+}
+
+/// The person's GUI token on a connector proposal decision (operator decision
+/// Q; `specs/Department-SaaS-Connectors.md` § Approval Proposals, "The WebUI
+/// decides as the local owner"): `Authorization: AhUiToken <token>` with a
+/// live GUI token. A bearer header is never sent ambiently by a browser, so a
+/// cross-site page cannot ride it and no CSRF proof is needed on top.
+///
+/// `None` on a multi-tenant server, where the local credentials mean nothing,
+/// and for anything else: an invalid or expired token, another scheme, or the
+/// WebUI's `ah_ui_session` cookie, which is **not** accepted for decisions
+/// while a sandboxed agent can read it from the browser's cookie store
+/// (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`;
+/// see [`presents_only_webui_session_cookie`]). Such a caller is
+/// unauthenticated, and the proposal handler then needs the approver
+/// credential.
+pub fn proposal_decision_gui_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<UiCredentialId> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return None;
+    }
+    match presented_credential(headers) {
+        Presented::UiToken(token) => state.ui_auth.authenticate_credential(token),
+        _ => None,
+    }
+}
+
+/// Whether the request's only UI credential is the WebUI's `ah_ui_session`
+/// cookie (no `Authorization` header), valid or not. The proposal handler uses
+/// it to say why such a decision is refused: the cookie is not accepted for
+/// decisions pending the operator's ruling on the sandbox-readable browser
+/// cookie store.
+pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
+    matches!(presented_credential(headers), Presented::None) && ui_session_cookie(headers).is_some()
+}
+
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
@@ -1173,6 +1293,11 @@ pub async fn data_endpoint_auth_middleware(
             {
                 return authorize_session_tool(&state, req, next, &path).await;
             }
+            if is_session_manager_route(req.method(), &path)
+                && !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+            {
+                return authorize_session_manager_route(&state, req, next, &path).await;
+            }
             return ServerError::Forbidden(
                 "a session capability token is accepted only on data endpoints".to_string(),
             )
@@ -1180,6 +1305,33 @@ pub async fn data_endpoint_auth_middleware(
         }
         if is_human_ui_route(&path) {
             return authorize_human_ui_route(&state, req, next, &path).await;
+        }
+        // APR-AREQ6: deciding an approval request and opening its surface need
+        // the person's UI credential (`crate::person_credential`). A request
+        // carrying a valid one is the deployment owner's, as on the data
+        // endpoints, so on a single-user hub with REST authentication it is
+        // admitted as tenant zero instead of being refused for lacking a REST
+        // credential. Without one it goes on unmarked, and the handlers refuse
+        // what needs the person.
+        if is_approval_request_route(&path) {
+            if let Some(credential) = person_ui_credential(&state, req.headers(), req.method()) {
+                let principal = DataPrincipal::HumanUi { credential };
+                insert_single_user_context(&mut req, &principal);
+                req.extensions_mut().insert(principal);
+            }
+        }
+        // Operator decision Q: a connector proposal decision carrying the
+        // person's GUI token is the local owner's, so on a single-user server
+        // with REST authentication it is admitted as tenant zero, as above.
+        // The proposal handler checks the token again and records that it
+        // decided; a request without one goes on unmarked and the handler
+        // refuses it unless it carries the approver credential.
+        if is_proposal_decision_route(req.method(), &path) {
+            if let Some(credential) = proposal_decision_gui_token(&state, req.headers()) {
+                let principal = DataPrincipal::HumanUi { credential };
+                insert_single_user_context(&mut req, &principal);
+                req.extensions_mut().insert(principal);
+            }
         }
         return next.run(req).await;
     };
@@ -1563,6 +1715,46 @@ async fn authorize_session_tool(
     }
 }
 
+/// Admit a session capability token of a live session to a Manager route
+/// ([`is_session_manager_route`]) on a single-user daemon. No data source is
+/// required; the handler reads [`DataPrincipal::AgentSession`] to decide
+/// whether the session is the workspace's Manager.
+async fn authorize_session_manager_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let Presented::SessionToken(token) = presented_credential(req.headers()) else {
+        return ServerError::DataAuthRequired("a session capability token is required".to_string())
+            .into_response();
+    };
+    match authorize_session_token(state, token, &[], true).await {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "session_manager_route_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a session token on a Manager route"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
 /// Admit a request to a session browser route ([`is_session_browser_route`])
 /// only with a session capability token of a live session, on a single-user
 /// daemon. The layer requires no data source: listing a session's own
@@ -1697,6 +1889,7 @@ pub async fn session_listener_gate(
             if data_endpoint_sources(req.method(), req.uri().path()).is_none()
                 && !is_session_tool_route(req.method(), req.uri().path())
                 && !is_session_browser_route(req.uri().path())
+                && !is_session_manager_route(req.method(), req.uri().path())
             {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
@@ -1946,6 +2139,45 @@ impl SessionCapabilities {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn session_manager_routes_are_the_conversation_routes_and_the_ledger_reads_only() {
+        let admitted = [
+            (Method::GET, "/api/v1/areqs"),
+            (Method::GET, "/api/v1/areqs/agent-harbor:FM-AREQ39"),
+            (Method::GET, "/api/v1/initiatives"),
+            (Method::GET, "/api/v1/manager/conversations"),
+            (Method::POST, "/api/v1/manager/conversations"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/settle"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/reopen"),
+        ];
+        for (method, path) in admitted {
+            assert!(is_session_manager_route(&method, path), "{method} {path}");
+        }
+        let refused = [
+            // Deciding on an AREQ is the operator's.
+            (Method::POST, "/api/v1/areqs/proposal:x/approve"),
+            (Method::POST, "/api/v1/areqs/proposal:x/reject"),
+            (Method::PATCH, "/api/v1/areqs/proposal:x"),
+            // The operator's own conveniences.
+            (Method::POST, "/api/v1/manager/conversations/conv_1/read"),
+            (Method::PATCH, "/api/v1/manager/conversations/conv_1"),
+            (Method::DELETE, "/api/v1/manager/conversations/conv_1"),
+            (Method::POST, "/api/v1/manager/conversations//turns"),
+            (
+                Method::GET,
+                "/api/v1/manager/conversations/conv_1/turns/extra",
+            ),
+            (Method::GET, "/api/v1/sessions"),
+            (Method::GET, "/areqs"),
+        ];
+        for (method, path) in refused {
+            assert!(!is_session_manager_route(&method, path), "{method} {path}");
+        }
+    }
     use super::*;
 
     #[test]

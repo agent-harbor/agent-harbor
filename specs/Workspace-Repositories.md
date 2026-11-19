@@ -70,8 +70,9 @@ Extend `.ah-workspace` with an `id` and an explicit workspace source declaration
   workspace.
 - **Trusted enrollment.** Enrollment is performed by an authenticated principal
   with workspace-administration permission on the owning team. It records the
-  workspace source (below), the accepted source revision, and the enrolling
-  principal. Only an enrolled workspace's accepted revision may install
+  workspace source (below), the accepted source revision, the project
+  materializer the workspace names (below, "Tracked branches"), and the
+  enrolling principal. Only an enrolled workspace's accepted revision may install
   server-side contributions (trigger listeners, owned schedules, persistent agents).
   `ah workspace unenroll` revokes that authority without deleting history.
   Checking out a repository, or fetching a new revision of it, never enrolls it.
@@ -318,6 +319,52 @@ by the enrolled commit. A recorded snapshot is verified against its content
 address when it is read. Recording is the preparer's own write, so the
 conformance suite's "`resolve` writes only to the cache" check excludes it.
 
+**Path-prefix selections (schema version 2).** ✓ Implemented by NSP1 of the
+[Named Starting Points campaign](../milestones/2026-11-13-Named-Starting-Points.milestones.org)
+([Named Starting Points](Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)).
+Within protocol version 1 the schema has a revision, `schema_version`, which
+`describe` reports (an integer; absent means 1). Schema version 2 adds
+path-prefix selections of a monorepo:
+
+- A `plan` request may carry `paths`: `{repository, prefixes}`, path prefixes of
+  **one** repository of the selection (the `repositories` subset when one is
+  given, else a member of a selected project). A prefix is relative to the
+  repository's root and `/`-separated, with no empty, `.`, `..` or `.git`
+  component.
+- The materializer answers `unknown-path` for a prefix that names no directory
+  of that repository at its pinned commit, and `unknown-repository` for a
+  repository outside the selection.
+- The closure is exactly the closure without `paths`: the whole repository is
+  materialized. The plan reports `path_selection` — the repository, the
+  prefixes and `isolation`, whose only value is `focus-only`. A path subset
+  focuses but does not isolate (Named Starting Points, NSP-AREQ11): the excluded
+  paths stay in the repository and readable, and enforced isolation applies to
+  whole repositories only.
+- The preparer (`ProjectMaterializerPreparer::plan_with_paths`) refuses to send
+  `paths` to a materializer whose `describe` reports a schema version below 2
+  (`ProjectMaterializerError::UnsupportedSchemaVersion`, naming the version it
+  reported and the version needed), and refuses a plan whose `path_selection`
+  does not answer the request, or that reports one when none was asked for.
+- The plain Git adapter reports schema version 2. Its `resolve` records each
+  repository's directories at the pinned commit in the snapshot
+  (`directories`), so `plan` checks the prefixes as a pure function of the
+  snapshot; a snapshot recorded before (without `directories`) is refused for
+  a path-prefix plan with a reason asking for it to be resolved again. A
+  snapshot of a repository with very many directories grows accordingly.
+- The conformance suite's `path-prefix-plan` check: with a materializer that
+  reports schema version 2 or more, it plans the fixture's path selection and
+  checks the focus-only `path_selection` and the unchanged closure, and that a
+  prefix the repository lacks is refused with `unknown-path`; with one that
+  reports schema version 1 (or no `schema_version`), it checks that the
+  preparer refuses to send it `paths` with `UnsupportedSchemaVersion` naming
+  version 1, before invoking it, and that the materializer itself refuses a
+  `plan` carrying `paths` when one is sent to it directly (a schema-version-1
+  materializer must refuse the field, never plan the whole selection and
+  ignore it). The check passes only when both refusals happen.
+- The Reprobuild adapter (WA2b) reports schema version 1 and refuses `paths`:
+  path-prefix selections of a Reprobuild-defined workspace wait for a later
+  milestone.
+
 **Isolation of each operation.** `describe` and `plan` run in the Linux session
 sandbox (`sandbox_core::SessionSandbox`): an isolated network in which only
 `localhost` resolves, a read-only host view, and an empty scratch directory as the
@@ -371,9 +418,10 @@ the admitted execution contract releases (`CredentialRelease`: the references
 and a `CredentialSource` that holds their secrets). The preparer scopes each
 reference to the URLs of the repositories that need it — for `materialize`, the
 authorized plan's repositories naming it; for `resolve`, which reads the
-membership itself, the caller's `ResolveScope` (on a server, the admitted
-contract's closure, planned from the recorded snapshot), never a URL the
-materializer names. When `credentials.repository` is granted and something is
+membership itself, the caller's `ResolveScope`, never a URL the materializer
+names. (A server does not resolve at dispatch: it materializes the snapshot the
+admitted contract recorded; see "Server-side preparation under the admitted
+contract".) When `credentials.repository` is granted and something is
 in scope, a broker serves the confined Git's credential requests over a Unix
 socket in a private `0700` directory that the sandbox reaches read-only (a
 socket on a read-only mount can be connected to, not bound, replaced or
@@ -525,28 +573,106 @@ accepted revision as a commit and not the source's location, so the server
 plans from the resolution snapshot its preparer recorded for that commit (as a
 [pure preview](Execution-Profiles.md#pure-preview) does) rather than resolving
 it; a workspace whose accepted commit was never resolved into the server's
-project materializer directory has nothing to sweep yet. Nothing records which
-materializer a workspace uses yet, so the server plans with the built-in plain
-Git materializer, the one previews select too: a workspace whose accepted
-commit only another materializer resolved has no plain Git snapshot and is not
-swept. Planned (WA2b): the workspace names its materializer, and the sweep and
-previews plan through that one, reporting a workspace whose materializer the
-server cannot run instead of skipping it.
+project materializer directory has nothing to sweep yet. The workspace
+names its materializer: the enrollment records its `id` (`plain-git`,
+`reprobuild`, …) beside the accepted source and revision
+(`AcceptedSource::materializer`, the `workspaces.source_materializer` column,
+`materializer` of the enrollment request and of the catalog's source, `ah
+workspace enroll --materializer`), and an enrollment that names none uses the
+built-in plain Git materializer. The id is only a name: the server looks it up in
+its **own** registry (the built-in adapter and the trusted
+`[project-materializers.<id>]` entries of the workspace's database
+configuration), so a workspace never chooses what runs on the server. The sweep plans each
+workspace from the snapshot _its_ materializer recorded for the accepted commit,
+and execution profile previews plan through the same one
+(`ah_rest_server::workspace_materializers`). A workspace that names a
+materializer the server cannot run (not registered, or registered but unable to
+start) is logged and is part of the sweep's report
+(`TrackedDeclarations::unswept`, returned by
+`CommitProducer::sweep_declarations`) with the reason, and is never planned through
+another materializer: planning a Reprobuild workspace with the plain Git adapter
+would read the wrong membership file and silently follow nothing. ✓ Implemented by
+WA2b. Not covered: the server's contract preparation (WA3,
+`ah_rest_server::contract_preparation`) still prepares with the built-in plain Git
+materializer, so a session of a workspace that names another materializer is
+refused at preparation (a closure planned by another materializer is refused).
+Preparing such a session through the workspace's own materializer is a named
+follow-up deliverable of WA3's materializer, not part of WA2b, and is not
+implemented.
 
-**Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
-lock records through Reprobuild commands, without duplicating its metadata parser
-in AH and without mutating the user's active project set or the host-wide clones
-cache. Reprobuild does not yet offer the commands this needs; the adapter waits for
-them rather than working around them (recorded upstream in reprobuild-pm):
+**Reprobuild adapter.** ✓ Implemented by WA2b (all twelve conformance checks pass on
+Linux, `plan-is-pure` included; on macOS, which has no session sandbox, eleven pass and
+`plan-is-pure` is reported as not verified)
+(`crates/ah-reprobuild-materializer`, the standalone `ah-reprobuild-materializer`
+executable, registered like any materializer and named `reprobuild`). It maps
+Reprobuild's projects, repo-sets, repo fragments and lock records onto the
+protocol through Reprobuild commands, without a parser of Reprobuild's metadata in
+AH and without mutating the user's active project set or the host-wide clones
+cache. The workspace source is the workspace's **metadata repository**
+(`projects/`, `repo-sets/`, `repos/`, `url-prefixes/`, `snapshots/`). The
+commands it runs (`reprobuild-pm/spec/CLI/workspace.md`), and the upstream
+requirements they close (reprobuild-pm issues, deleted when fixed):
 
-- [Machine-readable closure for a requested project set](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-machine-readable-closure-for-a-requested-project-set.md)
-- [Reading workspace metadata at a git revision](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-metadata-is-readable-only-from-a-working-tree.md)
-- [Materializing a project set at its lock pins](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-command-materializes-a-project-set-at-its-lock-pins.md)
-- [Opting out of the host-shared clones pool](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-clones-cannot-opt-out-of-the-host-shared-pool.md)
-- [`repro ws enable --dry-run` records membership](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-enable-dry-run-records-membership.md)
+| Need                                                                                   | Command                                                                                                                                   |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| the projects a metadata revision defines (the protocol's catalog)                      | `repro ws projects list --json` in a checkout of the revision the adapter makes in its cache                                              |
+| the repositories of one project, in union order, with `fetchUrl`, `revision`, `branch` | `repro ws projects resolve --at=<commit> --json <name>` in the bare metadata repository of the cache (no working tree)                    |
+| a project at recorded pins                                                             | `repro ws restore <metadata checkout> <scratch> --projects=<name> --at=<commit> (--snapshot=<name> \| --record=<key> [--record-store=…])` |
 
-Planned (WA2b): the adapter reports each repository's `track` as the one branch its
-repo fragment declares (`branch`), and as empty when the fragment declares none.
+Registered through trusted configuration
+([`[project-materializers.<id>]`](Configuration.md#project-materializersid-sections)),
+for a user's `ah workspace materialize --materializer reprobuild` and, in an
+organization, team or workspace database layer, for a server's workspaces that
+name it:
+
+```toml
+[project-materializers.reprobuild]
+argv = ["/opt/agent-harbor/bin/ah-reprobuild-materializer"]
+protocol-version = 1
+required-capabilities = ["network.fetch"]
+config = { repro = "/opt/reprobuild/bin/repro", pins = { web = { snapshot = "release" } } }
+```
+
+- **Closure and reasons.** A project and a repo-set are one namespace in
+  Reprobuild (`sets list`), so the catalog lists both. Resolving each name gives
+  its closure; the plan's reasons are the projects that reach a repository (a
+  repo-set shared by two projects puts each of its repositories in the closure
+  once, with a reason per project). A repo fragment declares identity and
+  placement, never dependencies (`reprobuild-pm/spec/Workspace-Manifests.md`
+  §"`repos/<repo>.toml`"), so no repository `depends_on` another.
+- **Pins.** A repository is pinned to the tip of the branch its fragment declares
+  (or the commit its fragment pins), fetched into the cache like the plain Git
+  adapter does. The descriptor's configuration (`describe` publishes its schema)
+  may instead name, per project, a lock source: `pins = { web = { snapshot =
+"rel" } }` or `{ record = "PROJECT/REPO@SHA", record-store = …,
+record-store-at = … }`. `resolve` then runs `repro ws restore` into a scratch
+  directory of the cache and pins each repository to the commit `repro` checked
+  out and verified; a source `repro` refuses (a missing snapshot, a record that
+  does not pin a member) fails `resolve`. `materialize` clones each planned
+  repository at its pinned commit, as the plain Git adapter does: the plan, which
+  the preparer has authorized, already carries Reprobuild's answer.
+- **No host state.** Every `repro` runs with a clone pool the preparer owns
+  (`REPRO_WORKSPACE_CLONES` set under the cache), never the host's, argv only and
+  without terminal prompts. The commands used create no workspace membership:
+  `ws projects list|resolve` only read, and `ws restore` writes its membership
+  into the scratch destination. The user's `.repro/`, the clones cache's refs and
+  its borrower list are unchanged by `resolve`, `plan` and `materialize`
+  (`e2e_wa2b_reprobuild_preparation_leaves_host_state_untouched`).
+- **Tracked branches.** A repository's `track` is the one branch its fragment
+  declares (`branch` in the resolve report: the fragment's `mainline`, directly or
+  through its profile) and is empty when the report carries none. Reprobuild
+  resolves a mainline for every valid fragment, so today every repository has one
+  (the older notion of a fragment with no branch does not exist; recorded in
+  reprobuild-pm issue `2026-11-17-mainline-false-is-accepted-and-reported-as-the-branch-false`).
+- **Reprobuild version.** The adapter needs Reprobuild 0.2.13 or newer (the first
+  release with `ws projects resolve --at` and `ws restore`); the dev shell pins
+  the `repro` its tests use (the `repro-pin` flake input) and the tests refuse an
+  older one.
+- **Remaining upstream gap.** Reprobuild cannot list the projects of a metadata
+  revision without a working tree
+  (reprobuild-pm issue `2026-11-17-projects-list-cannot-read-the-projects-of-a-metadata-revision`),
+  so `resolve` runs `projects list` in a content-addressed checkout of the
+  revision it makes in its cache and switches to `--at` when that exists.
 
 AH owns the protocol and authorization; materializers own their membership and
 build conventions. A conformance suite, runnable against any materializer
@@ -560,8 +686,9 @@ is refused, `resolve` writes only to its cache and is repeatable, `plan` is pure
 (sandboxed) and deterministic and passes the shared checks with the expected
 closure, an unknown project is refused with `unknown-project`, a non-empty
 destination is refused before invocation, `materialize` matches the plan, a retry
-with the same key after a preparer restart is idempotent, and a killed
-`materialize` publishes nothing.
+with the same key after a preparer restart is idempotent, a killed
+`materialize` publishes nothing, and path-prefix selections behave as
+"Path-prefix selections" above states (`path-prefix-plan`).
 
 ### Full workspace starting points and session views
 
@@ -602,9 +729,18 @@ or scanning the repositories it does not use.
    regardless of repository size.
 4. Add the parking directory to the session sandbox's `hidden_paths`
    ([Sandbox Spec](Sandboxing/Sandbox-Spec.md) `FilesystemPolicy`), which covers it
-   with an empty mount on Linux and denies it on macOS and Windows. The path-class
-   contract is already verified on all three platforms by
-   `crates/ah-cli/tests/sandbox_path_classes.rs`.
+   with an empty mount on Linux and denies it on macOS and Windows. On Linux the
+   parked directory's hiding is met through the session sandbox the executor
+   launches the session in (`e2e_wa3_hosted_selection_hides_every_copy` and the
+   other session-sandbox tests in `crates/ah-session-view/tests/`). The
+   standalone `ah sandbox` path-class cell for Linux is a measured gap (measured
+   2026-11-16): `ah sandbox` without `--static` does not enforce the path classes
+   there, so `test_parked_directory_is_hidden_on_every_platform` in
+   `crates/ah-cli/tests/sandbox_path_classes.rs` fails for it, as do four other
+   path-class tests of that file (issue
+   `issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org`,
+   owned by the Sandbox Profiles track). macOS and Windows are not yet measured
+   for this test.
 5. Verify the layout and publish the session root before the first sandboxed
    command starts. Hidden paths are applied by path each time a sandboxed command
    starts, and a path that does not exist then is skipped. A command started
@@ -629,10 +765,109 @@ preparation at three abort points (after the clone, after parking, after
 verification); a build without debug assertions contains no abort point and ignores
 the control variable.
 
+Publishing a baseline has two halves (`SessionViewStore::build_baseline`, which
+checks every repository's layout and commit and runs the recipe, and
+`publish_built_baseline`, which captures the built root and writes the baseline
+record last); only the first half's result reaches the second, so a baseline is
+never captured from a root whose recipe did not finish. The preparation of a named
+starting point runs its cache backend and records its artifacts between them, and
+adds four abort points of its own with the same control and the same release-build
+guarantee ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"Crash recovery").
+
 On a provider without same-filesystem copy-on-write clones, fall back to
 materializing only the selected closure into a fresh directory and report the
 slower path; never copy and then delete excluded repositories. The session reports
 the path it took (`clone`, with the provider, or `fallback`, with the reason).
+
+**Server-side preparation under the admitted contract.** A server prepares a
+session's workspace from its admitted execution contract at dispatch: after the
+contract's grants are re-checked and before the working copy is provisioned
+(`ah_rest_server::contract_preparation`, called from the executor's dispatch). It
+applies to a top-level session whose contract pins a dependency closure; a contract
+without a closure launches as before, and a sub-session works where its spawner
+placed it (its parent's workspace, or a sub-session workspace derived from it).
+A session is a sub-session here when the contract it launches under was narrowed
+from a parent contract — its stored caller kind is `sub-session` (an SDK
+`spawnSession` or a task-graph node) or `operation` (a GW1 durable operation's
+session), or it records a `parent_contract_id` — whether or not its spawn named
+`parentSessionIds`, or when it names parent sessions
+(`ah_rest_server::executor::is_sub_session_for_preparation`). Only a positive
+record counts: any other caller kind, including one the server cannot read, is a
+top-level session, and a session whose contract cannot be read is refused at
+dispatch rather than taken for a sub-session. (Decided 2026-11-15 for WA3: the
+first implementation recognised sub-sessions by `parentSessionIds` alone, so a
+sub-session spawned without them was prepared into a closure directory of its
+own instead of working where its spawner placed it. A task admitted with a
+contract of its own and a `parent_session_id` for event fan-out still counts as a
+sub-session by its parent; whether it should be prepared from its own contract is
+open.)
+A session is bound to its task, and so to the task's contract, from the moment it
+becomes runnable: the task handler creates it with the task's identity in its first
+durable row and in the session store's task binding
+(`SessionStore::create_task_sessions`), never by associating it afterwards. A
+session the executor could claim before that association would find no task and no
+contract, and would launch unprepared and without the grant re-check.
+
+- The closure is materialized through the confined preparer of the trust model
+  above: `materialize` runs in the session sandbox, never unconfined. Only the
+  built-in plain Git materializer runs, the one admission plans closures with; a
+  closure planned by another materializer is refused.
+- The server does not resolve the workspace again. It materializes the snapshot
+  the contract recorded (`ContractClosure::snapshot_id`, read from the preparer's
+  snapshot record and verified against its content address; a missing or
+  changed record refuses the launch). The snapshot's source commit must be the
+  contract's, and the plan of the contract's projects from it must be exactly
+  the contract's closure, each repository at its pinned commit; otherwise the
+  launch is refused. `materialize` fetches only the closure's repositories, each
+  at its pinned commit, and the result is verified against the plan (each
+  repository's `HEAD` at its pinned commit), so a pinned commit the remote no
+  longer serves refuses the launch rather than materializing anything else. A
+  repository outside the closure is never fetched, so it needs no credential:
+  a contract admitted as complete (every credential its closure needs released,
+  `credential-not-released` otherwise; [Execution
+  Profiles](Execution-Profiles.md) § "Admission") can be prepared whatever
+  the other repositories of the membership require. (Decided 2026-11-14 for WA3: the
+  earlier design re-resolved the whole membership with `resolve_scoped`, which
+  fetches every member repository, so a credentialed repository outside the
+  closure failed the launch.)
+- The preparer's `CredentialRelease` holds exactly the contract's
+  materialization credentials, and the broker scopes each released reference to
+  the authorized plan's repositories that name it. A closure repository whose
+  reference the contract does not release gets no credential: the broker refuses
+  the request, and the launch's error reports the refusal.
+- The secrets behind the released references come from the server's
+  **repository credential store**: one directory per organization,
+  `<project-materializer-dir>/credentials/<org-id>/`, holding
+  `<reference>.json` files (`{"username": "...", "secret": "..."}`) that the
+  operator provisions. A reference must be a plain name
+  (`[A-Za-z0-9][A-Za-z0-9._:-]*`, at most 128 bytes). The files and the directory
+  must belong to the server's user and grant no group or other permissions, and a
+  symbolic link is refused (`DirectoryCredentialSource`). The store is read only
+  for a released reference, when the broker answers a request in scope.
+- A single-tenant server lets the confined fetch read the closure's local
+  remotes (absolute paths and `file://` URLs of the closure's repositories in the
+  recorded plan, with the absolute object directories their alternates name). A
+  multi-tenant server never does: a tenant's `file://` URL would read the
+  server's own files.
+- The workspace is materialized at
+  `<project-materializer-dir>/sessions/<org-id>/<session-id>/` and becomes the
+  session's workspace path; the working-copy mode applies to it. A failed
+  preparation refuses the launch with the reason in the session's events and
+  publishes nothing.
+- **Reclaiming a prepared directory.** It is released with the session's
+  workspace, at the points where the server releases a provisioned workspace: a
+  launch that fails or is withdrawn before its agent starts, and the task owner's
+  stop or cancel (a session that ended on its own keeps its workspace for
+  inspection until then, as a provisioned one does). The release removes exactly
+  `<project-materializer-dir>/sessions/<org-id>/<session-id>/` (a real directory,
+  never followed through a symbolic link), and only when no other session that has
+  not ended works inside it (a continuation that inherited the workspace), as the
+  organization's durable session records show it, whichever server replica runs
+  that session; that
+  session's own release then reclaims it. The materializer's cache, its state
+  (snapshot and invocation records) and the credential store are never removed,
+  and a prepared clone is self-contained, so no shared object store is reached.
 
 **What a narrowed selection guarantees** depends on where the session runs. The
 sandbox model is that the filesystem is readable by default and sensitive paths are
@@ -651,6 +886,19 @@ hidden, so the parking directory is not the only place excluded code exists:
   sessions' instances (fallback instances included), since another session's
   instance may hold this session's excluded repositories not parked; the session's own
   root, a writable path below it, stays reachable.
+  A copy-on-write clone may hold more than the baseline's directory: a ZFS
+  clone is a clone of the whole dataset the baseline was captured from, so the
+  rest of the clone (other baselines, other preparations' state) is hidden as
+  well, the session's root below it staying reachable
+  (`CowProvider::instance_private_paths`; amended 2026-11-19 for NSP4). Today
+  the snapshots daemon mounts clones below `/tmp`, which the session sandbox
+  replaces with a private mount, so this is defense in depth that keeps the
+  guarantee independent of where a provider mounts its clones. An executor whose
+  preparation keeps other state beside the baselines registers it with the
+  store (`SessionViewStore::with_private_paths`), and hosted sessions hide it
+  too: the named starting-point preparer registers its whole state directory
+  and its materializer's cache and state ([Named Starting
+  Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
 - **A developer's own machine — a focus and speed aid, not a boundary.** Only the
   parking directory is hidden. The developer's live checkout and the shared clones
   cache stay readable, as everything else on the machine does. The session records

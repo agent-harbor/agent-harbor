@@ -103,6 +103,14 @@ pub struct RemoteLlmProxyLaunch {
     /// The Manager's feed stage for this launch (`ah agent start
     /// --manager-feed`), sent as `manager_feed`.
     manager_feed: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
+    /// The selection strategy the launch chose (`--accounts-strategy`), sent
+    /// as `selection_strategy` when it is one the proxy host's scored choice
+    /// is ordered by: `highest-limit` or `round-robin`
+    /// ([`wire_strategy`]). ASTR-AREQ1.
+    selection_strategy: Option<String>,
+    /// The Manager's prefix-normalization stage for this launch (`ah agent
+    /// start --prefix-normalization`), sent as `prefix_normalization`.
+    prefix_normalization: Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
@@ -141,12 +149,34 @@ impl RemoteLlmProxyLaunch {
         self
     }
 
+    /// Name the selection strategy of the launch (`--accounts-strategy`),
+    /// with the launch's named account, if any: a named account is step 1 of
+    /// the selection and takes no strategy ([`wire_strategy`]).
+    pub fn with_selection_strategy(
+        mut self,
+        strategy: Option<ah_credentials::SelectionStrategy>,
+        account: Option<&str>,
+    ) -> Self {
+        self.selection_strategy = wire_strategy(strategy, account);
+        self
+    }
+
     /// Name the Manager feed stage the session's proxy runs (FM-AREQ36).
     pub fn with_manager_feed(
         mut self,
         spec: Option<ah_domain_types::manager_feed::ManagerFeedSpec>,
     ) -> Self {
         self.manager_feed = spec;
+        self
+    }
+
+    /// Name the prefix-normalization stage the session's proxy runs
+    /// (FM-AREQ37).
+    pub fn with_prefix_normalization(
+        mut self,
+        spec: Option<ah_domain_types::prefix_normalization::PrefixNormalizationSpec>,
+    ) -> Self {
+        self.prefix_normalization = spec;
         self
     }
 
@@ -725,6 +755,8 @@ pub fn resolve_for_launch(
         associated_account: None,
         continues_native_session: None,
         manager_feed: None,
+        selection_strategy: None,
+        prefix_normalization: None,
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
@@ -792,7 +824,7 @@ pub async fn open_capture_session(
     let unfed_join = match (launch.manager_feed.as_ref(), joined_capture_session()) {
         (Some(spec), Some(joined)) => {
             joined.url == launch.proxy.url.origin()
-                && !joined_session_carries_manager_feed(&joined, spec)
+                && !joined_session_carries(&joined, "manager_feed", spec)
         }
         _ => false,
     };
@@ -800,6 +832,23 @@ pub async fn open_capture_session(
         anyhow::bail!(
             "--manager-feed: the capture session this launch joins was opened without the \
              Manager's feed stage, and a baseline without its stage would make model turns"
+        );
+    }
+    // FM-AREQ37: and likewise the prefix-normalization stage.
+    let unnormalized_join = match (
+        launch.prefix_normalization.as_ref(),
+        joined_capture_session(),
+    ) {
+        (Some(spec), Some(joined)) => {
+            joined.url == launch.proxy.url.origin()
+                && !joined_session_carries(&joined, "prefix_normalization", spec)
+        }
+        _ => false,
+    };
+    if unnormalized_join {
+        anyhow::bail!(
+            "--prefix-normalization: the capture session this launch joins was opened without \
+             the Manager's prefix-normalization stage"
         );
     }
     if launch.opened.is_some()
@@ -812,6 +861,14 @@ pub async fn open_capture_session(
         .with_connect_retry(launch.connect_retry.clone());
     let mut params = params;
     let mut prepared = client.prepare(&params).await;
+    // ASTR-AREQ1: a host that predates strategies refuses the strategy as an
+    // unknown field, and opened nothing; the launch does not run on another
+    // strategy instead.
+    if let (Err(error), Some(strategy)) = (&prepared, params.selection_strategy.as_deref()) {
+        if refused_for_its_strategy(&params, error) {
+            return Err(unserved_strategy_error(strategy, launch.proxy.url.origin()));
+        }
+    }
     // Decision Q119: a proxy host that predates `continues_native_session`
     // refuses it as an unknown field, and opened nothing. The continuation
     // is then opened without it, on whatever account that proxy selects:
@@ -896,37 +953,54 @@ pub async fn open_capture_session(
     }
 }
 
-/// Refuses a remote-mode launch that chose an automatic strategy the proxy
-/// host does not serve.
+/// The `selection_strategy` a remote-mode launch sends the proxy host: the
+/// name of `--accounts-strategy` when it is one that orders the host's scored
+/// choice differently (`highest-limit`, `round-robin`;
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` ASTR-AREQ1, "How a strategy
+/// name travels").
 ///
-/// The proxy host chooses the account of a remote-mode launch, and today it
-/// serves only the scored selection (`balanced`, with `auto` as its alias): the
-/// capture-session request has no `selection_strategy` and a host advertises no
-/// `selection_strategies` (`specs/Remote-LLM-Proxy-Account-Selection.md`
-/// ASTR-AREQ1, "How a strategy name travels"; the gap is recorded in
-/// `issues/2026-11-12-remote-proxy-hosts-serve-no-selection-strategies-so-a-launch-choice-of-highest-limit-or-round-robin-never-reaches-the-proxy.org`).
-/// `--accounts-strategy highest-limit` or `round-robin` would otherwise run on
-/// the scored selection's account without saying so, so the launch is refused
-/// naming the strategy and what the host serves, like the host's own
-/// `remote_proxy_unknown_strategy`. A named account (`--account`) is step 1 of
-/// the selection and takes no strategy, and `default` is the device's own
-/// prompting rule, which remote mode never runs.
-pub(crate) fn refuse_unserved_strategy(
+/// `None` for the default strategy (`balanced`, with `auto` as its alias,
+/// which is what a request that names none gets), for `default` (the device's
+/// own prompting rule, which remote mode never runs) and for a named account
+/// (`--account`), which is step 1 of the selection and takes no strategy. So a
+/// launch that asks for none of these sends the request a proxy host that
+/// predates strategies accepts.
+pub(crate) fn wire_strategy(
     strategy: Option<ah_credentials::SelectionStrategy>,
     account: Option<&str>,
-) -> anyhow::Result<()> {
+) -> Option<String> {
     use ah_credentials::SelectionStrategy;
     match strategy {
-        Some(unserved @ (SelectionStrategy::HighestLimit | SelectionStrategy::RoundRobin))
+        Some(served @ (SelectionStrategy::HighestLimit | SelectionStrategy::RoundRobin))
             if account.is_none() =>
         {
-            anyhow::bail!(
-                "remote_proxy_unknown_strategy: --accounts-strategy {} cannot be served by the                  remote LLM proxy host, which serves only: balanced (auto is its alias); name an                  account with --account or choose balanced",
-                unserved.as_cli_str()
-            )
+            Some(served.as_cli_str().to_string())
         }
-        _ => Ok(()),
+        _ => None,
     }
+}
+
+/// Whether the proxy host refused a capture-session request that named a
+/// strategy because it does not know strategies: a host that predates
+/// ASTR-AREQ1 refuses the unknown `selection_strategy` field as an invalid
+/// request. The launch is then refused naming the strategy
+/// (`remote_proxy_unknown_strategy`), because opening the session without it
+/// would run on the scored selection's account without saying so.
+fn refused_for_its_strategy(
+    params: &CaptureSessionParams,
+    error: &crate::llm_proxy_client::RemoteProxyClientError,
+) -> bool {
+    params.selection_strategy.is_some() && refused_as_invalid_request(error)
+}
+
+/// The launch's refusal when the proxy host serves no strategies.
+fn unserved_strategy_error(strategy: &str, proxy: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "remote_proxy_unknown_strategy: --accounts-strategy {strategy} cannot be served by the \
+         remote LLM proxy host {proxy}, which predates selection strategies and serves only \
+         balanced (auto is its alias); name an account with --account, choose balanced, or \
+         update the proxy host"
+    )
 }
 
 /// Log the account the proxy host bound the launch's capture session to, once,
@@ -1494,6 +1568,8 @@ fn capture_params(
     CaptureSessionParams {
         continues_native_session: launch.continues_native_session.clone(),
         manager_feed: launch.manager_feed.clone(),
+        selection_strategy: launch.selection_strategy.clone(),
+        prefix_normalization: launch.prefix_normalization.clone(),
         ..session_params(
             agent,
             session_id,
@@ -1529,19 +1605,18 @@ fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClient
 }
 
 /// Whether the capture session a recorder opened (and this launch joins) was
-/// opened with exactly the Manager feed spec `spec`.
-fn joined_session_carries_manager_feed(
+/// opened with exactly `spec` in its request's `field` (`manager_feed`,
+/// `prefix_normalization`).
+fn joined_session_carries<T: serde::de::DeserializeOwned + PartialEq>(
     joined: &RecordedLlmProxy,
-    spec: &ah_domain_types::manager_feed::ManagerFeedSpec,
+    field: &str,
+    spec: &T,
 ) -> bool {
     joined
         .capture_request
         .as_ref()
-        .and_then(|request| request.get("manager_feed"))
-        .and_then(|feed| {
-            serde_json::from_value::<ah_domain_types::manager_feed::ManagerFeedSpec>(feed.clone())
-                .ok()
-        })
+        .and_then(|request| request.get(field))
+        .and_then(|carried| serde_json::from_value::<T>(carried.clone()).ok())
         .is_some_and(|carried| &carried == spec)
 }
 
@@ -1557,6 +1632,7 @@ fn retries_without_continuation(
 ) -> bool {
     params.continues_native_session.is_some()
         && params.manager_feed.is_none()
+        && params.prefix_normalization.is_none()
         && refused_as_invalid_request(error)
 }
 
@@ -1591,6 +1667,8 @@ fn session_params(
         // Set by [`capture_params`] from the launch's arguments.
         continues_native_session: None,
         manager_feed: None,
+        selection_strategy: None,
+        prefix_normalization: None,
     }
 }
 
@@ -2240,12 +2318,6 @@ const GOOSE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
 /// keyring (Goose 1.50.1 `config/base.rs`).
 const GOOSE_DISABLE_KEYRING_ENV: &str = "GOOSE_DISABLE_KEYRING";
 
-/// Goose's extra root CA variable (`GOOSE_CA_CERT_PATH`, Goose 1.50.1
-/// `config/tls.rs`): added to its provider client's roots on every platform,
-/// so Goose trusts the proxy's CA per process on macOS too, where its
-/// platform verifier ignores `SSL_CERT_FILE`.
-pub(crate) const GOOSE_CA_CERT_PATH_ENV: &str = "GOOSE_CA_CERT_PATH";
-
 /// The variables every remote-mode Qwen Code launch removes (decision Q54,
 /// read from Qwen Code 0.23.4): `QWEN_OAUTH` selects the discontinued Qwen
 /// OAuth and `DASHSCOPE_PROXY_BASE_URL` names another DashScope endpoint.
@@ -2568,6 +2640,7 @@ fn wrap_in_relay(
         (trust.node_extra_ca, "--inject-node-extra-ca"),
         (trust.curl_ca, "--inject-curl-ca"),
         (trust.codex_ca, "--inject-codex-ca"),
+        (trust.goose_ca, "--inject-goose-ca"),
     ] {
         if enabled {
             args.push(flag.into());
@@ -2637,12 +2710,8 @@ fn wrap_in_relay(
     if agent == AgentSoftware::Grok {
         relay_command.env(GROK_EXTRA_CA_BUNDLE_ENV, &ca_copy);
     }
-    // Goose (decision Q53) adds `GOOSE_CA_CERT_PATH` to its provider
-    // client's roots on every platform; its platform verifier ignores
-    // `SSL_CERT_FILE` on macOS.
-    if agent == AgentSoftware::Goose {
-        relay_command.env(GOOSE_CA_CERT_PATH_ENV, &ca_copy);
-    }
+    // Goose's `GOOSE_CA_CERT_PATH` (decision Q53) comes from its trust flags
+    // (`--inject-goose-ca` above), which the relay applies to the agent.
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
     // configuration from the session-scoped directory holding it, or, for
@@ -2768,39 +2837,81 @@ mod tests {
     use super::*;
     use ah_config_types::llm_proxy::LlmProxyConfig;
 
-    /// ASTR-AREQ1: a strategy the proxy host does not serve is refused, never
-    /// run as `balanced`; a named account, `balanced`, its alias `auto` and no
-    /// strategy at all pass.
+    /// ASTR-AREQ1: a launch that chose `highest-limit` or `round-robin` sends
+    /// the name to the proxy host; `balanced`, its alias `auto`, `default`, a
+    /// named account and no strategy at all send none, which is the request a
+    /// host that predates strategies accepts.
     #[test]
-    fn a_strategy_the_proxy_host_does_not_serve_is_refused() {
+    fn a_launch_sends_the_strategies_the_host_orders_by_and_no_other() {
         use ah_credentials::SelectionStrategy as S;
         for (strategy, name) in [
             (S::HighestLimit, "highest-limit"),
             (S::RoundRobin, "round-robin"),
         ] {
-            let error = refuse_unserved_strategy(Some(strategy), None)
-                .expect_err("an unserved strategy must be refused")
-                .to_string();
-            assert!(
-                error.starts_with("remote_proxy_unknown_strategy:"),
-                "{error}"
-            );
-            assert!(
-                error.contains(&format!("--accounts-strategy {name}")),
-                "{error}"
-            );
-            assert!(error.contains("balanced"), "{error}");
+            assert_eq!(wire_strategy(Some(strategy), None).as_deref(), Some(name));
             // A named account is step 1 and takes no strategy.
-            refuse_unserved_strategy(Some(strategy), Some("work")).unwrap();
+            assert_eq!(wire_strategy(Some(strategy), Some("work")), None);
         }
-        for served in [
+        for unsent in [
             None,
             Some(S::Balanced),
             Some(S::Default),
             "auto".parse::<S>().ok(),
         ] {
-            refuse_unserved_strategy(served, None).unwrap();
+            assert_eq!(wire_strategy(unsent, None), None, "{unsent:?}");
         }
+        let params = CaptureSessionParams {
+            selection_strategy: wire_strategy(Some(S::RoundRobin), None),
+            ..session_params(AgentSoftware::Claude, "s", None, None, None)
+        };
+        assert_eq!(
+            serde_json::to_value(&params).expect("json")["selection_strategy"],
+            "round-robin"
+        );
+        assert!(
+            serde_json::to_value(session_params(AgentSoftware::Claude, "s", None, None, None))
+                .expect("json")
+                .get("selection_strategy")
+                .is_none()
+        );
+    }
+
+    /// ASTR-AREQ1: a host that predates strategies refuses the strategy field
+    /// as an unknown one; the launch is then refused naming the strategy (and
+    /// is never opened without it), where a refusal of anything else is not
+    /// taken for it.
+    #[test]
+    fn a_host_that_predates_strategies_refuses_the_launch_naming_the_strategy() {
+        let refused = |status: u16, code: &str| {
+            crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused {
+                status,
+                code: code.to_string(),
+                message: None,
+            }
+        };
+        let with = CaptureSessionParams {
+            selection_strategy: Some("highest-limit".to_string()),
+            ..session_params(AgentSoftware::Claude, "s", None, None, None)
+        };
+        let without = session_params(AgentSoftware::Claude, "s", None, None, None);
+        let invalid = refused(400, INVALID_CAPTURE_SESSION_REQUEST_CODE);
+        assert!(refused_for_its_strategy(&with, &invalid));
+        assert!(!refused_for_its_strategy(&without, &invalid));
+        assert!(!refused_for_its_strategy(
+            &with,
+            &refused(403, "remote_proxy_capture_session_rejected")
+        ));
+        let message =
+            unserved_strategy_error("highest-limit", "https://proxy.example.com:18443").to_string();
+        assert!(
+            message.starts_with("remote_proxy_unknown_strategy:"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--accounts-strategy highest-limit"),
+            "{message}"
+        );
+        assert!(message.contains("balanced"), "{message}");
     }
 
     fn section(url: &str) -> LlmProxyConfig {
@@ -4488,6 +4599,15 @@ mod tests {
             message: None,
         };
         assert!(!retries_without_continuation(&params, &refused));
+        let normalized = CaptureSessionParams {
+            manager_feed: None,
+            prefix_normalization: Some(
+                ah_domain_types::prefix_normalization::PrefixNormalizationSpec::agy_in_process_fork(
+                ),
+            ),
+            ..params.clone()
+        };
+        assert!(!retries_without_continuation(&normalized, &refused));
         let plain = CaptureSessionParams {
             manager_feed: None,
             ..params
@@ -4517,18 +4637,82 @@ mod tests {
         let with = |feed: &ah_domain_types::manager_feed::ManagerFeedSpec| {
             Some(serde_json::json!({ "agent": "claude", "manager_feed": feed }))
         };
-        assert!(joined_session_carries_manager_feed(
+        assert!(joined_session_carries(
             &joined(with(&spec)),
+            "manager_feed",
             &spec
         ));
-        assert!(!joined_session_carries_manager_feed(
+        assert!(!joined_session_carries(
             &joined(with(&other)),
+            "manager_feed",
             &spec
         ));
-        assert!(!joined_session_carries_manager_feed(
+        assert!(!joined_session_carries(
             &joined(Some(serde_json::json!({ "agent": "claude" }))),
+            "manager_feed",
             &spec
         ));
-        assert!(!joined_session_carries_manager_feed(&joined(None), &spec));
+        assert!(!joined_session_carries(
+            &joined(None),
+            "manager_feed",
+            &spec
+        ));
+    }
+
+    /// The prefix-normalization spec rides the capture-session request
+    /// (FM-AREQ37), and a launch that joins a capture session its recorder
+    /// opened must find the same spec in that session's request.
+    #[test]
+    fn a_prefix_normalization_is_sent_and_a_joined_session_must_carry_it() {
+        use ah_domain_types::prefix_normalization::{PrefixNormalizationSpec, PrefixRule};
+        let spec = PrefixNormalizationSpec::agy_in_process_fork();
+        let params = CaptureSessionParams {
+            prefix_normalization: Some(spec.clone()),
+            ..session_params(AgentSoftware::AntiGravity, "s", None, None, None)
+        };
+        let body = serde_json::to_value(&params).expect("json");
+        assert_eq!(
+            body["prefix_normalization"]["rules"],
+            serde_json::json!(["agy_conversation_id", "agy_fork_notice"])
+        );
+        assert!(
+            serde_json::to_value(session_params(
+                AgentSoftware::AntiGravity,
+                "s",
+                None,
+                None,
+                None
+            ))
+            .expect("json")
+            .get("prefix_normalization")
+            .is_none()
+        );
+        let joined = |request: Option<serde_json::Value>| RecordedLlmProxy {
+            url: "https://proxy.example".into(),
+            capture_session_id: "cs_1".into(),
+            placeholder: None,
+            capture_request: request,
+        };
+        let with = |carried: &PrefixNormalizationSpec| {
+            Some(serde_json::json!({ "agent": "agy", "prefix_normalization": carried }))
+        };
+        let fewer = PrefixNormalizationSpec {
+            rules: vec![PrefixRule::AgyConversationId],
+        };
+        assert!(joined_session_carries(
+            &joined(with(&spec)),
+            "prefix_normalization",
+            &spec
+        ));
+        assert!(!joined_session_carries(
+            &joined(with(&fewer)),
+            "prefix_normalization",
+            &spec
+        ));
+        assert!(!joined_session_carries(
+            &joined(Some(serde_json::json!({ "agent": "agy" }))),
+            "prefix_normalization",
+            &spec
+        ));
     }
 }

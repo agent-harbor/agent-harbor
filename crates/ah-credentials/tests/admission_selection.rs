@@ -235,7 +235,10 @@ fn the_reset_ordering_reason_neutralises_per_account_targets() {
 /// with the gate unavailable (here a reading older than `telemetry-max-age`)
 /// the shipped cap of 2 applies although 25 is configured, which is what
 /// [`AdmissionInputs::new`] and both sites use; `no_telemetry_cap: None`
-/// would apply the configured cap. With the gate available the configured 25
+/// would apply the configured cap. An account with no reading of any window
+/// is unavailable for `NoReading` and keeps 2; one that reports only a fresh
+/// weekly reading has no binding window and takes the configured 25
+/// (`OD-40`, decided 2026-11-17; SEL-T-135). With the gate available the configured 25
 /// is only the fail-safe, and the rung-4 default admits exactly 25 sessions
 /// on a fresh window (SEL-T-121 through the wiring). A percent-only window is
 /// available (operator ruling 2026-11-15: capacity 100, in points).
@@ -271,14 +274,34 @@ fn unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe(
         }
     )));
     assert!(unavailable.deferred.is_none(), "the cap is not a denial");
-    // An account with no 5-hour window at all is unavailable too: 2.
-    let no_window = select(
+    // An account with no reading of any window is unavailable too, for
+    // `NoReading`: 2, never widened (`OD-40` widens only an account that is
+    // read).
+    let unread = select(
         &[candidate("n", None, None, 0)],
         30,
         &weights(25),
         &scheduled,
     );
-    assert_eq!(no_window.assignments.len(), 2, "{no_window:?}");
+    assert_eq!(unread.assignments.len(), 2, "{unread:?}");
+    assert!(unread.admissions.iter().all(|a| *a
+        == SlotAdmission::Unavailable {
+            why: UnavailableReason::NoReading
+        }));
+    // One that reports only a fresh weekly reading has no binding window:
+    // the configured 25 (`OD-40`, decided 2026-11-17).
+    let no_window = select(
+        &[candidate("w", None, Some(weekly(3 * 24)), 0)],
+        30,
+        &weights(25),
+        &scheduled,
+    );
+    assert_eq!(no_window.assignments.len(), 25, "{no_window:?}");
+    assert!(no_window.admissions.iter().all(|a| *a
+        == SlotAdmission::Unavailable {
+            why: UnavailableReason::NoBindingWindow
+        }));
+    assert!(no_window.deferred.is_none(), "the cap is not a denial");
     // Without the shipped bound the configured cap would apply.
     let unbounded = AdmissionInputs {
         no_telemetry_cap: None,
@@ -304,7 +327,9 @@ fn unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe(
 
     // Fresh window, counts reported: the gate decides and admits all 25 (the
     // 25th fits exactly, W5's equality); the fail-safe cap then stops the
-    // placement, which is no denial.
+    // placement. The 26th would not fit the window either, so the gate
+    // denies the account at its cap, and a denial at the cap is a denial (the
+    // manager decision of 2026-11-16, SEL-T-125): the 26th slot waits.
     let available = select(
         &[candidate("c", Some(five_hour(0, 5 * HOUR)), None, 0)],
         30,
@@ -313,7 +338,11 @@ fn unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe(
     );
     assert_eq!(available.assignments.len(), 25, "{available:?}");
     assert!(available.admissions.iter().all(|a| matches!(a, SlotAdmission::Admitted { .. })));
-    assert!(available.deferred.is_none());
+    assert_eq!(
+        available.deferred.as_ref().map(|wait| wait.account_name.as_str()),
+        Some("c"),
+        "{available:?}"
+    );
     // With 1 % of the window spent the 25th no longer fits: 24 are admitted
     // and the 25th waits.
     let used = select(
@@ -362,7 +391,8 @@ fn unavailable_falls_back_to_the_shipped_cap_and_available_allows_the_fail_safe(
 /// SEL-T-108 through the wiring (W16): 50 simultaneous slots on three fresh
 /// accounts, each candidate burning 3 000 per hour (15 000 over the window):
 /// 5 per account, 15 placed, the rest wait; at 10 000 per hour one each. The
-/// cap-only baseline (no capacity known) places 6, two per account.
+/// cap-only baseline (a 5-hour row with no capacity known, or no reading of
+/// any window) places 6, two per account.
 #[test]
 fn sel_t_108_slots_are_placed_one_at_a_time() {
     let fleet = [
@@ -384,18 +414,32 @@ fn sel_t_108_slots_are_placed_one_at_a_time() {
         assert!(per.values().all(|n| *n == per_account), "{per:?}");
         assert!(selection.deferred.is_some(), "the rest wait");
     }
-    let cap_only: Vec<AccountCandidate> =
-        ["a", "b", "c"].iter().map(|name| candidate(name, None, None, 0)).collect();
-    let selection = select(
-        &cap_only,
-        50,
-        &weights(25),
-        &AdmissionInputs {
-            no_telemetry_cap: Some(SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
-            ..AdmissionInputs::new(LaunchClass::Automated)
-        },
-    );
+    let shipped_bound = AdmissionInputs {
+        no_telemetry_cap: Some(SHIPPED_MAX_CONCURRENT_PER_ACCOUNT),
+        ..AdmissionInputs::new(LaunchClass::Automated)
+    };
+    let no_capacity = RateLimitInfo {
+        observed_at: now(),
+        ..RateLimitInfo::default()
+    };
+    let cap_only: Vec<AccountCandidate> = ["a", "b", "c"]
+        .iter()
+        .map(|name| candidate(name, Some(no_capacity.clone()), None, 0))
+        .collect();
+    let selection = select(&cap_only, 50, &weights(25), &shipped_bound);
     assert_eq!(selection.assignments.len(), 6);
+    assert!(selection.admissions.iter().all(|a| *a
+        == SlotAdmission::Unavailable {
+            why: UnavailableReason::NoCapacity
+        }));
+    let no_window: Vec<AccountCandidate> =
+        ["a", "b", "c"].iter().map(|name| candidate(name, None, None, 0)).collect();
+    let selection = select(&no_window, 50, &weights(25), &shipped_bound);
+    assert_eq!(selection.assignments.len(), 6);
+    assert!(selection.admissions.iter().all(|a| *a
+        == SlotAdmission::Unavailable {
+            why: UnavailableReason::NoReading
+        }));
 }
 
 /// SEL-T-110 (the library half, W6 in kind): when no account passes, an
@@ -679,4 +723,308 @@ proptest::proptest! {
             100 * factor,
         );
     }
+}
+
+/// The fixture of SEL-T-125: two accounts at the configured cap of 3, the
+/// fail-safe while their gates decide. `full` (95 % of its 5-hour window
+/// spent, 4 hours left, the largest overdue boost and the earliest weekly
+/// reset) is also denied by the gate; `capped` (a fresh window that resets in
+/// 30 minutes) is admitted by the gate and only at its cap.
+fn at_cap_one_denied() -> Vec<AccountCandidate> {
+    vec![
+        candidate(
+            "capped",
+            Some(five_hour(0, 30 * 60)),
+            Some(weekly(5 * 24)),
+            3,
+        ),
+        candidate(
+            "full",
+            Some(five_hour(95_000, 4 * HOUR)),
+            Some(weekly(1)),
+            3,
+        ),
+    ]
+}
+
+/// SEL-T-125 (`MAS-INV2`, `MAS-CON3`; the manager decision of 2026-11-16;
+/// MUT-106), at the local launcher's entry point
+/// (`select_assignments_admitted_with_repo_policy`): the gate tests an account
+/// at its concurrency cap too, and an at-cap account it denies is a denied
+/// account. So the no-pass rule applies: a scheduled launch waits, with the
+/// account on the denied list (which no fallback may choose from), and an
+/// interactive one is overridden onto it, the only way onto a denied account.
+/// An account that is only at its cap is no denial: alone, it leaves the
+/// caller's shipped fallback (no assignment, no wait).
+#[test]
+fn sel_t_125_an_at_cap_account_the_gate_denies_is_denied() {
+    let local = |candidates: &[AccountCandidate], class: LaunchClass| {
+        ah_credentials::select_assignments_admitted_with_repo_policy(
+            candidates,
+            1,
+            &weights(3),
+            &RotationState::default(),
+            &AgentSoftware::Claude,
+            now(),
+            None,
+            &AdmissionInputs::new(class),
+        )
+        .expect("no repository policy")
+    };
+    let fleet = at_cap_one_denied();
+
+    let scheduled = local(&fleet, LaunchClass::Scheduled);
+    let denied: Vec<&str> = scheduled.denied.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(denied, ["full"], "{scheduled:?}");
+    assert!(scheduled.assignments.is_empty(), "{scheduled:?}");
+    let wait = scheduled.deferred.as_ref().expect("nothing admitted, one denied: it waits");
+    assert_eq!(wait.account_name, "full");
+    // The denial closed the account (it has live sessions): the row is
+    // returned for the caller to keep.
+    assert!(
+        scheduled.gate_states.iter().any(|(name, row)| name == "full" && row.is_some()),
+        "{scheduled:?}"
+    );
+
+    let interactive = local(&fleet, LaunchClass::Interactive);
+    assert_eq!(names(&interactive), ["full"], "{interactive:?}");
+    assert!(
+        matches!(
+            interactive.admissions[..],
+            [SlotAdmission::Overridden { .. }]
+        ),
+        "{interactive:?}"
+    );
+
+    // Only at its cap, not denied: the shipped behaviour, the caller's
+    // fallback decides.
+    let only_capped = local(&fleet[..1], LaunchClass::Scheduled);
+    assert!(only_capped.denied.is_empty(), "{only_capped:?}");
+    assert!(
+        only_capped.assignments.is_empty() && only_capped.deferred.is_none(),
+        "{only_capped:?}"
+    );
+}
+
+/// The account of SEL-T-135 with no binding window: the weekly window only
+/// (resetting in `weekly_reset_hours`), its 5-hour state `five_hour_state`, and
+/// when `superseded` the 95 % `rolling_5h` row a reading taken before
+/// verification left behind, which `AL48-SEL` drops for an `absent` account.
+fn verified(
+    name: &str,
+    five_hour_state: ah_account_limits::FiveHourLimitState,
+    superseded: bool,
+    weekly_reset_hours: i64,
+    live: u32,
+) -> AccountCandidate {
+    let mut account = candidate(
+        name,
+        superseded.then(|| five_hour(95_000, HOUR)),
+        Some(weekly(weekly_reset_hours)),
+        live,
+    );
+    account.limits.five_hour_limit = five_hour_state;
+    account
+}
+
+/// SEL-T-135 (`OD-40`, decided 2026-11-17; `#mas-admission`
+/// § Availability and the concurrency cap; MUT-115, MUT-116, MUT-117, and the
+/// denied-list rule of SEL-T-125 / MUT-106 alongside), through both library
+/// entry points: [`select_assignments_admitted`], which the proxy's
+/// `candidate_order_admitted` calls, and
+/// `select_assignments_admitted_with_repo_policy`, which the local
+/// launcher's `select_via_policy` calls. At a configured cap of 25:
+///
+/// - an account with no binding window (weekly only; 5-hour state unknown,
+///   or absent with or without the superseded 5-hour row) takes 25 slots,
+///   each recorded as `Unavailable { NoBindingWindow }`, and is still ranked
+///   by the score and the overdue boost (its earlier weekly reset wins);
+/// - an account whose 5-hour reading is stale, or that has no 5-hour row and
+///   only a stale weekly reading, takes 2, each recorded as
+///   `Unavailable { StaleReading }`;
+/// - an account with no reading of any window takes 2, each recorded as
+///   `Unavailable { NoReading }` (MUT-117), and so does one whose 5-hour
+///   limit is `present` but has no `rolling_5h` row (MUT-118);
+/// - a 5-hour-limited account the gate denies stays on the denied list and
+///   takes nothing, beside a no-binding-window account that takes the slots.
+///
+/// The recorded reasons are the vacuity guard: the counts cannot be met by
+/// a fixture that never reached either reason.
+#[test]
+fn sel_t_135_no_binding_window_takes_the_configured_cap_at_both_entry_points() {
+    use ah_account_limits::FiveHourLimitState::{Absent, Present, Unknown};
+    let local = |candidates: &[AccountCandidate], slots: usize| {
+        ah_credentials::select_assignments_admitted_with_repo_policy(
+            candidates,
+            slots,
+            &weights(25),
+            &RotationState::default(),
+            &AgentSoftware::Claude,
+            now(),
+            None,
+            &AdmissionInputs::new(LaunchClass::Scheduled),
+        )
+        .expect("no repository policy")
+    };
+    let proxy = |candidates: &[AccountCandidate], slots: usize| {
+        select(
+            candidates,
+            slots,
+            &weights(25),
+            &AdmissionInputs::new(LaunchClass::Scheduled),
+        )
+    };
+    let no_window = SlotAdmission::Unavailable {
+        why: UnavailableReason::NoBindingWindow,
+    };
+
+    for account in [
+        verified("v", Unknown, false, 3 * 24, 0),
+        verified("v", Absent, false, 3 * 24, 0),
+        verified("v", Absent, true, 3 * 24, 0),
+    ] {
+        let fleet = [account];
+        let (p, l) = (proxy(&fleet, 30), local(&fleet, 30));
+        assert_eq!(p, l, "one library, one answer");
+        assert_eq!(p.assignments.len(), 25, "{p:?}");
+        assert!(p.admissions.iter().all(|a| *a == no_window), "{p:?}");
+        assert!(p.deferred.is_none() && p.denied.is_empty(), "{p:?}");
+        // At 24 live it takes the 25th; at 25 it takes nothing and is no
+        // denial: the caller's shipped fallback decides.
+        let mut at = fleet[0].clone();
+        at.concurrent_sessions = 24;
+        assert_eq!(proxy(std::slice::from_ref(&at), 1).admissions, [no_window]);
+        at.concurrent_sessions = 25;
+        let full = local(std::slice::from_ref(&at), 1);
+        assert!(
+            full.assignments.is_empty() && full.deferred.is_none() && full.denied.is_empty(),
+            "{full:?}"
+        );
+    }
+
+    // No reading of any window (MUT-117): `NoReading`, the shipped cap of 2.
+    let fleet = [candidate("u", None, None, 0)];
+    let (p, l) = (proxy(&fleet, 30), local(&fleet, 30));
+    assert_eq!(p, l, "one library, one answer");
+    assert_eq!(p.assignments.len(), 2, "{p:?}");
+    assert!(
+        p.admissions.iter().all(|a| *a
+            == SlotAdmission::Unavailable {
+                why: UnavailableReason::NoReading
+            }),
+        "{p:?}"
+    );
+    // A 5-hour limit known `present` with no `rolling_5h` row and a fresh
+    // weekly reading: its binding window exists and is unread, so
+    // `NoReading` and 2, never the configured cap.
+    let fleet = [verified("p", Present, false, 3 * 24, 0)];
+    let (p, l) = (proxy(&fleet, 30), local(&fleet, 30));
+    assert_eq!(p, l, "one library, one answer");
+    assert_eq!(p.assignments.len(), 2, "{p:?}");
+    assert!(
+        p.admissions.iter().all(|a| *a
+            == SlotAdmission::Unavailable {
+                why: UnavailableReason::NoReading
+            }),
+        "{p:?}"
+    );
+    // A weekly reading older than `telemetry-max-age` and no 5-hour row: the
+    // account is not known to be read now, so `StaleReading` and 2.
+    let fleet = [candidate(
+        "o",
+        None,
+        Some(RateLimitInfo {
+            observed_at: now() - Duration::minutes(20),
+            ..weekly(3 * 24)
+        }),
+        0,
+    )];
+    let p = proxy(&fleet, 30);
+    assert_eq!(p.assignments.len(), 2, "{p:?}");
+    assert!(
+        p.admissions.iter().all(|a| matches!(
+            a,
+            SlotAdmission::Unavailable {
+                why: UnavailableReason::StaleReading { .. }
+            }
+        )),
+        "{p:?}"
+    );
+
+    // A stale 5-hour reading keeps the shipped cap of 2.
+    let stale = RateLimitInfo {
+        observed_at: now() - Duration::minutes(20),
+        ..five_hour(0, 5 * HOUR)
+    };
+    let fleet = [candidate("s", Some(stale), Some(weekly(3 * 24)), 0)];
+    let (p, l) = (proxy(&fleet, 30), local(&fleet, 30));
+    assert_eq!(p, l, "one library, one answer");
+    assert_eq!(p.assignments.len(), 2, "{p:?}");
+    assert!(
+        p.admissions.iter().all(|a| matches!(
+            a,
+            SlotAdmission::Unavailable {
+                why: UnavailableReason::StaleReading { .. }
+            }
+        )),
+        "{p:?}"
+    );
+
+    // Mixed: the no-binding-window account still takes part in the ranking
+    // (its weekly reset in 1 hour carries the boost and wins the first slot
+    // over the one resetting in 6 days), the stale one stops at 2, and every
+    // slot names its own reason.
+    let fleet = [
+        verified("late", Unknown, false, 6 * 24, 0),
+        candidate(
+            "stale",
+            Some(RateLimitInfo {
+                observed_at: now() - Duration::minutes(20),
+                ..five_hour(0, 5 * HOUR)
+            }),
+            Some(weekly(6 * 24)),
+            0,
+        ),
+        verified("early", Absent, true, 1, 0),
+    ];
+    let (p, l) = (proxy(&fleet, 60), local(&fleet, 60));
+    assert_eq!(p, l, "one library, one answer");
+    assert_eq!(names(&p)[0], "early", "{p:?}");
+    let mut per: HashMap<&str, usize> = HashMap::new();
+    for (assignment, admission) in p.assignments.iter().zip(&p.admissions) {
+        *per.entry(assignment.account_name.as_str()).or_default() += 1;
+        match assignment.account_name.as_str() {
+            "stale" => assert!(
+                matches!(
+                    admission,
+                    SlotAdmission::Unavailable {
+                        why: UnavailableReason::StaleReading { .. }
+                    }
+                ),
+                "{admission:?}"
+            ),
+            _ => assert_eq!(*admission, no_window),
+        }
+    }
+    assert_eq!(per.get("early"), Some(&25), "{per:?}");
+    assert_eq!(per.get("late"), Some(&25), "{per:?}");
+    assert_eq!(per.get("stale"), Some(&2), "{per:?}");
+
+    // The denied-list rule still holds beside it (SEL-T-125, MUT-106): a
+    // 5-hour-limited account at its cap that the gate denies is on the
+    // denied list and takes no slot; the no-binding-window account takes it.
+    let mut full = candidate(
+        "full",
+        Some(five_hour(95_000, 4 * HOUR)),
+        Some(weekly(1)),
+        25,
+    );
+    full.limits.five_hour_limit = ah_account_limits::FiveHourLimitState::Present;
+    let fleet = [full, verified("v", Unknown, false, 5 * 24, 3)];
+    let (p, l) = (proxy(&fleet, 1), local(&fleet, 1));
+    assert_eq!(p, l, "one library, one answer");
+    assert_eq!(names(&p), ["v"], "{p:?}");
+    assert_eq!(p.admissions, [no_window]);
+    let denied: Vec<&str> = p.denied.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(denied, ["full"], "{p:?}");
 }

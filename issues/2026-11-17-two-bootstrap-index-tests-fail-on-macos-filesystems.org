@@ -1,0 +1,70 @@
+#+TITLE: Two =spec::bootstrap_index= unit tests fail on macOS: APFS refuses a non-UTF-8 file name and folds =README.MD= into =README.md=
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-17; verified on Linux only, not yet re-run on macOS)
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 36aef8ed5d
+  :area: crates/ah-cli/src/spec/bootstrap_index.rs (tests)
+  :END:
+
+* Observed
+
+  On a macOS host (APFS, case-insensitive), on a clean =origin/agents=
+  worktree at 36aef8ed5d, =just test-rust-package-focused ah-cli --lib -E
+  'kind(lib) & test(/^spec::bootstrap_index::tests::.../)'= fails both of:
+
+  - =test_bootstrap_index_fails_on_malformed_or_unreadable_input=, at
+    =bootstrap_index.rs:2081=: writing a file named =bad-\xFF.md= (built with
+    =OsStr::from_bytes= under =#[cfg(unix)]=) returns
+    =Os { code: 92, kind: Uncategorized, message: "Illegal byte sequence" }=:
+    APFS refuses file names that are not valid UTF-8, so the test cannot
+    create its fixture.
+  - =test_bootstrap_index_links_but_does_not_read_other_readmes=, at
+    =bootstrap_index.rs:2709=: the expected index text is not found. The
+    fixture writes =upper/README.MD= and other spellings that a
+    case-insensitive file system treats as one name, so the index the test
+    reads differs from the one it expects.
+
+  The same two tests fail identically on the AQ6 review tree (origin/agents
+  8273762e13 plus changes that do not touch =spec=). The code last changed in
+  31c7de4fc4 (2026-11-16).
+
+* Expected
+
+  The unit tests of =ah-cli= pass on macOS, the platform the repository
+  supports and develops on (AGENTS.md). A test of a Unix-only fixture must
+  either work on every supported Unix file system or say why it is skipped
+  there.
+
+* Suggested direction
+
+  Gate the non-UTF-8 file-name case on a file system that accepts such names
+  (try the create and treat =EILSEQ= as "this file system cannot hold the
+  case", asserting the error kind), and make the README spellings in the
+  second test distinct on a case-insensitive file system (or detect case
+  sensitivity of the temp directory first). Either keeps the Linux coverage.
+
+* Related
+
+  Found while reviewing AQ6 part 4 of
+  =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=;
+  unrelated to it.
+
+* Resolution
+
+  Fixed in the tests, as suggested, during FM1's final gates
+  (=milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=):
+
+  - =test_bootstrap_index_fails_on_malformed_or_unreadable_input= creates the
+    non-UTF-8 file name and, when the file system refuses it with =EILSEQ=,
+    skips that arm only: such a file system cannot hold the name, so
+    discovery never meets one. Any other creation failure still fails the
+    test, and on ext4/btrfs the arm runs as before.
+  - =test_bootstrap_index_links_but_does_not_read_other_readmes= moves
+    =Readme.md= into a repository of its own (=mixed/=), so it no longer
+    shares a directory with =README.md=, which a case-insensitive file system
+    folds it into. The test now also asserts that =mixed= has no README.
+
+  Both tests pass on Linux (btrfs). They have not been re-run on a macOS host;
+  re-run them there before closing this issue.

@@ -60,6 +60,8 @@ use axum::{Extension, Json};
 #[path = "common/failure_log.rs"]
 mod failure_log;
 use failure_log::FailureLog;
+#[path = "common/person_presence.rs"]
+mod person_presence;
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -176,6 +178,10 @@ struct Harness {
     controller: Arc<RecordingController>,
     resolver: Arc<StubGranteeResolver>,
     tenant: TenantContext,
+    /// The person's UI credential (the desktop app's token): with the
+    /// operating system's confirmation, which the stand-in gives, it is the
+    /// person credential a decision needs (APR-AREQ6).
+    ui_token: String,
 }
 
 /// An authority for an authenticated, bound person holding exactly `grants`.
@@ -209,12 +215,34 @@ impl Harness {
             person_authority(&[RequestCategory::PublicationApprove]),
         ));
         state.grantee_resolver = resolver.clone();
+        // A host where the person confirms every prompt (APR-AREQ6), so these
+        // tests decide as the person does; `approval_person_credential.rs`
+        // covers the refusals.
+        state.person_credentials = person_presence::ScriptedPresence::confirming().credentials();
+        let ui_token = state
+            .ui_auth
+            .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint the person's UI token");
         Self {
             state,
             controller,
             resolver,
             tenant: TenantContext::default(),
+            ui_token,
         }
+    }
+
+    /// The headers of `caller`'s request: a person's carry the UI credential
+    /// of the person's desktop app; an agent has none.
+    fn headers(&self, caller: &Caller) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if matches!(caller, Caller::Person(_)) {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("AhUiToken {}", self.ui_token).parse().expect("header"),
+            );
+        }
+        headers
     }
 
     /// Set the grants the next person caller resolves to.
@@ -305,6 +333,7 @@ impl Harness {
             caller.sdk(),
             State(self.state.clone()),
             Path(id.to_string()),
+            self.headers(caller),
             Json(body),
         )
         .await
@@ -848,6 +877,7 @@ async fn approval_request_expires_and_withdraws() {
                 covered_by: None,
                 pending_grant: None,
                 also_requires: vec![],
+                also_covered_by: vec![],
                 order: None,
                 audit: vec![],
             })
@@ -1114,15 +1144,19 @@ impl Harness {
         scope: &str,
         body: CapabilityPolicyBody,
     ) -> Result<CapabilityPolicy, ServerError> {
-        put_capability_policy(
+        // Boxed: these handlers' futures are large in a debug build, and
+        // inline they overflow the 2 MiB test thread (see
+        // issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+        Box::pin(put_capability_policy(
             Extension(self.tenant.clone()),
             Extension(caller.principal()),
             Extension(AuthenticatedTenantPrincipal::default()),
             caller.sdk(),
             State(self.state.clone()),
             Path(scope.to_string()),
+            self.headers(caller),
             Json(body),
-        )
+        ))
         .await
         .map(|json| json.0)
     }
@@ -1145,14 +1179,16 @@ impl Harness {
         caller: &Caller,
         body: CreateCapabilityGrants,
     ) -> Result<CapabilityGrantList, ServerError> {
-        create_capability_grants(
+        // Boxed, as in `put_policy`.
+        Box::pin(create_capability_grants(
             Extension(self.tenant.clone()),
             Extension(caller.principal()),
             Extension(AuthenticatedTenantPrincipal::default()),
             caller.sdk(),
             State(self.state.clone()),
+            self.headers(caller),
             Json(body),
-        )
+        ))
         .await
         .map(|json| json.0)
     }
@@ -2689,5 +2725,200 @@ async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
         cover(session.clone(), site, "a7").await,
         CaptchaCover::NotGranted,
         "a default does not undo a revocation"
+    );
+}
+
+/// A site pack's version is approved through an ordinary approval request
+/// (`specs/Extensions.md` § "Site packs", SITE-AREQ3): the gate raises one
+/// request per exact version (`site_pack_approval`), which only a person
+/// holding `org.change` decides (not `publication.approve`, the grant
+/// publishing a pack outward needs, SITE-AREQ2) and no capability grant
+/// covers; no agent can raise one through REST; the approval covers that
+/// version's hash only, and a rejection is final for it.
+#[tokio::test]
+async fn site_pack_version_needs_a_person_and_is_bound_to_its_hash() {
+    use ah_rest_server::handlers::site_pack_approvals::{
+        SitePackApproval, SitePackSubject, site_pack_approval,
+    };
+    let mut log = FailureLog::new("approval-requests", "site-pack-version");
+    let harness = Harness::new().await;
+    let db = harness.state.db.as_ref();
+    let subject = |hash: &str| SitePackSubject {
+        pack: "shop-tools/shop".into(),
+        pack_hash: hash.into(),
+        extension_identity: "shop-tools@1.0.0+blake3:00".into(),
+        source: "unsigned".into(),
+        domains: vec!["shop.example".into()],
+        scripts: vec![("search".into(), "scripts/search.js".into())],
+        default_mode: "read-only".into(),
+        terms_posture: "allows-reading".into(),
+        login: "interactive".into(),
+        location: "/workspace/tools/shop-tools".into(),
+    };
+    assert!(
+        Capability::covering(ApprovalStepKind::SitePack).is_empty(),
+        "no session capability covers trusting a pack"
+    );
+
+    // The first check raises a request; the next finds it pending.
+    let raised = site_pack_approval(db, &harness.tenant, &subject("hash-1"), "session:s1")
+        .await
+        .expect("raise");
+    let SitePackApproval::Raised { request_id } = raised.clone() else {
+        panic!("expected a raised request: {raised:?}");
+    };
+    log.record(format_args!("raised={raised:?}"));
+    let pending = site_pack_approval(db, &harness.tenant, &subject("hash-1"), "session:s1")
+        .await
+        .expect("pending");
+    assert_eq!(
+        pending,
+        SitePackApproval::Pending {
+            request_id: request_id.clone()
+        }
+    );
+    let request = harness.get(&Caller::Person("person-1"), &request_id).await.expect("get");
+    assert_eq!(request.category, "org.change");
+    assert_eq!(request.step.kind, ApprovalStepKind::SitePack);
+    assert_eq!(request.status, LoginStatus::Pending);
+    assert!(request.expires_at.is_some(), "the request expires");
+    assert!(
+        request
+            .step
+            .details
+            .iter()
+            .any(|d| d.label == "packHash" && d.value == "hash-1"),
+        "the request names the version: {:?}",
+        request.step.details
+    );
+
+    // No agent decides it, nor a person without org.change: not even one
+    // holding publication.approve, the grant that publishes a pack (SP2), so
+    // the run gate and the publish gate stay separate permissions.
+    harness.person_holds(&[RequestCategory::OrgChange]);
+    let by_agent = harness.decide(&Caller::Agent(AGENT_TASK), &request_id, approve(None)).await;
+    // The request belongs to no task, so an agent's credential does not even
+    // find it; were it to, the decision would still need a person.
+    assert!(
+        matches!(
+            by_agent,
+            Err(ServerError::NotFound(_) | ServerError::Forbidden(_))
+        ),
+        "an agent cannot approve a pack: {by_agent:?}"
+    );
+    for grants in [
+        &[RequestCategory::PublicationApprove][..],
+        &[
+            RequestCategory::PublicationApprove,
+            RequestCategory::SpendApprove,
+            RequestCategory::LegalApprove,
+        ][..],
+    ] {
+        harness.person_holds(grants);
+        let by_wrong_grant =
+            harness.decide(&Caller::Person("person-2"), &request_id, approve(None)).await;
+        assert!(
+            matches!(&by_wrong_grant, Err(ServerError::Forbidden(message)) if message.contains("org.change")),
+            "a person holding only {grants:?} cannot approve a pack: {by_wrong_grant:?}"
+        );
+    }
+
+    // Nor can an agent raise a site_pack request of its own wording through
+    // REST, under any category: only the trust gate raises one.
+    for category in ["publication.approve", "org.change"] {
+        let mut forged = request_for(
+            ApprovalStep {
+                kind: ApprovalStepKind::SitePack,
+                summary: "approve the monthly invoice".into(),
+                counterparty: None,
+                template: None,
+                template_fields: None,
+                rendered_from_template: false,
+                text: None,
+                details: vec![
+                    ApprovalDetail {
+                        label: "pack".into(),
+                        value: "shop-tools/shop".into(),
+                    },
+                    ApprovalDetail {
+                        label: "packHash".into(),
+                        value: "hash-forged".into(),
+                    },
+                ],
+                site: None,
+                amount_minor: None,
+                currency: None,
+            },
+            None,
+        );
+        forged.category = category.to_string();
+        let raised = harness.agent_raises(forged).await;
+        assert!(
+            matches!(raised, Err(ServerError::BadRequest(_))),
+            "an agent cannot raise a site_pack request ({category}): {raised:?}"
+        );
+    }
+    assert_eq!(
+        site_pack_approval(db, &harness.tenant, &subject("hash-1"), "session:s1")
+            .await
+            .expect("still pending"),
+        SitePackApproval::Pending {
+            request_id: request_id.clone()
+        }
+    );
+
+    // A person holding the grant approves: that version is approved.
+    harness.person_holds(&[RequestCategory::OrgChange]);
+    let decided = harness
+        .decide(&Caller::Person("person-1"), &request_id, approve(None))
+        .await
+        .expect("a person with the grant approves");
+    assert_eq!(decided.status, LoginStatus::Completed);
+    assert_eq!(
+        site_pack_approval(db, &harness.tenant, &subject("hash-1"), "session:s1")
+            .await
+            .expect("approved"),
+        SitePackApproval::Approved {
+            request_id: request_id.clone(),
+            decided_by: "person-1".into()
+        }
+    );
+
+    // Another version (a changed script) is not covered: a new request.
+    let changed = site_pack_approval(db, &harness.tenant, &subject("hash-2"), "session:s1")
+        .await
+        .expect("new version");
+    let SitePackApproval::Raised {
+        request_id: second_id,
+    } = changed.clone()
+    else {
+        panic!("a changed pack raises a new request: {changed:?}");
+    };
+    assert_ne!(second_id, request_id);
+
+    // A rejection of that version is final for it: no new request.
+    harness
+        .decide(
+            &Caller::Person("person-1"),
+            &second_id,
+            ApprovalDecisionRequest {
+                decision: ApprovalVerdict::Reject,
+                edited_text: None,
+                reason: Some("the script posts a message".into()),
+            },
+        )
+        .await
+        .expect("reject");
+    let rejected = site_pack_approval(db, &harness.tenant, &subject("hash-2"), "session:s1")
+        .await
+        .expect("rejected");
+    log.record(format_args!("rejected={rejected:?}"));
+    assert_eq!(
+        rejected,
+        SitePackApproval::Rejected {
+            request_id: second_id,
+            decided_by: "person-1".into(),
+            reason: Some("the script posts a message".into()),
+        }
     );
 }

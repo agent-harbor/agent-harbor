@@ -46,6 +46,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
     let app_state = AppState {
         context_asks: Default::default(),
+        account_switches: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
@@ -90,6 +91,8 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),
         data_access: Default::default(),
+        person_credentials: Default::default(),
+        approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),

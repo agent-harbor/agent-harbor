@@ -29,8 +29,6 @@ harness = false
 test = false
 
 [dependencies]
-ah-proc-contain = { workspace = true }
-ah-process-output = { workspace = true }
 
 # Agent Harbor workspace crates
 # OpenTelemetry export (M3): the session span's prevented-halts count and the
@@ -53,6 +51,8 @@ ah-identifiers = { workspace = true }
 ah-ipc = { workspace = true }
 ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # SDS4: the `AHRE` recipient envelope seals an `.ahr` recording to the history
 # database's X25519 recipient public key, reusing the vault's sealed-box and
@@ -60,11 +60,6 @@ ah-rest-api-contract = { workspace = true }
 ah-vault-crypto = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
-# `src/agent_shell.rs` asks this crate, rather than a second probe of its
-# own, whether a shell can take the command-trace shim at all (macOS: dyld
-# kills an incompatible image and silently drops the insertion for a
-# SIP-restricted one).
-exec-image-compat = { workspace = true }
 
 # Recording-specific dependencies
 brotli = "7.0"
@@ -76,17 +71,22 @@ crossterm = { workspace = true }
 ahash = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
+# `src/agent_shell.rs` asks this crate, rather than a second probe of its
+# own, whether a shell can take the command-trace shim at all (macOS: dyld
+# kills an incompatible image and silently drops the insertion for a
+# SIP-restricted one).
+exec-image-compat = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
 portable-pty = "0.8"
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-sysinfo = { workspace = true }
 
 # Aliases for SSZ crates (matching daemon pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

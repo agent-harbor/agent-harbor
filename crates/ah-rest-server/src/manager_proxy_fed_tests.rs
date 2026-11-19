@@ -29,6 +29,7 @@ struct Launch {
     prompt: String,
     role: String,
     settings: serde_json::Map<String, serde_json::Value>,
+    parent: Option<String>,
 }
 
 impl Launch {
@@ -47,6 +48,11 @@ struct ScriptedLauncher {
     failing: Mutex<HashSet<usize>>,
     /// Launch numbers whose session never ends its turn.
     silent: Mutex<HashSet<usize>>,
+    /// Launch numbers whose session completes without parking and without
+    /// text, as a native `--resume S` feed does: it exits before the
+    /// recorder's quiet-period turn end is emitted, and its recorder skips
+    /// S's transcript, which existed before the launch.
+    completing: Mutex<HashSet<usize>>,
 }
 
 impl ScriptedLauncher {
@@ -77,13 +83,21 @@ impl ManagerSessionHost for ScriptedLauncher {
         if self.silent.lock().unwrap().contains(&Self::number(session)) {
             return Ok(Vec::new());
         }
+        if self.completing.lock().unwrap().contains(&Self::number(session)) {
+            // No text either: a `--resume S` feed's recorder skips S's
+            // transcript, which existed before the launch.
+            return Ok(vec![SessionEvent::status(SessionStatus::Completed, 1)]);
+        }
         Ok(vec![
             SessionEvent::log(SessionLogLevel::Info, "Noted.".to_string(), None, 1),
             SessionEvent::session_awaiting_input("turn", 2),
         ])
     }
 
-    async fn status(&self, _session: &str) -> anyhow::Result<Option<SessionStatus>> {
+    async fn status(&self, session: &str) -> anyhow::Result<Option<SessionStatus>> {
+        if self.completing.lock().unwrap().contains(&Self::number(session)) {
+            return Ok(Some(SessionStatus::Completed));
+        }
         Ok(Some(SessionStatus::Running))
     }
 
@@ -103,6 +117,7 @@ impl ManagerLauncher for ScriptedLauncher {
         prompt: String,
         role: &str,
         settings: serde_json::Map<String, serde_json::Value>,
+        parent: Option<&str>,
     ) -> anyhow::Result<String> {
         let mut launches = self.launches.lock().unwrap();
         let number = launches.len();
@@ -112,6 +127,7 @@ impl ManagerLauncher for ScriptedLauncher {
             prompt,
             role: role.to_string(),
             settings,
+            parent: parent.map(str::to_string),
         });
         if self.failing.lock().unwrap().contains(&number) {
             anyhow::bail!("launch {number} refused");
@@ -218,6 +234,59 @@ async fn the_first_spawn_starts_feeds_and_forks_one_conversation() {
     );
 }
 
+/// A native feed exits before the recorder parks its turn end, and a
+/// `--resume S` feed records no text, so its session completes with neither
+/// an ended-turn wait nor a reply. A completed feed the proxy's ledger
+/// records as answered feeds the baseline, and the spawn goes on to fork
+/// it. Seen in the full-loop end-to-end run, where the baseline's start
+/// failed with "ended (Completed) without replying" although the proxy had
+/// answered it.
+#[tokio::test]
+async fn a_feed_session_that_completes_without_parking_is_answered() {
+    let f = fixture();
+    f.launcher.completing.lock().unwrap().extend([0, 1, 2]);
+    let session = f.host.spawn(&spawn_of("role", 2, "event A")).await.expect("spawned");
+    let launches = f.launcher.launches();
+    assert_eq!(
+        launches.len(),
+        4,
+        "the start, two feeds and the fork: {launches:?}"
+    );
+    assert_eq!(launches[3].session, session);
+}
+
+/// The Manager session is S's start session: the start names no parent,
+/// and every later feed and every fork of S is a sub-agent session of it
+/// (`specs/Manager-Agent.md` § Mechanism selection follows the session UI
+/// style). A new S gets a new Manager session, whose launches name it.
+#[tokio::test]
+async fn feeds_and_forks_are_sub_agent_sessions_of_the_start() {
+    let f = fixture();
+    f.host.spawn(&spawn_of("role", 2, "event A")).await.expect("first");
+    f.host.spawn(&spawn_of("role", 3, "event B")).await.expect("second");
+    let launches = f.launcher.launches();
+    assert_eq!(launches[0].parent, None, "the start is the Manager session");
+    let start = launches[0].session.clone();
+    for launch in &launches[1..] {
+        assert_eq!(launch.parent.as_deref(), Some(start.as_str()), "{launch:?}");
+    }
+    assert!(launches.iter().any(|launch| launch.role == EVALUATION_ROLE));
+
+    // A rolling restart: the new S's start is the new Manager session.
+    let before = launches.len();
+    f.host.spawn(&spawn_of("new role", 1, "event C")).await.expect("restart");
+    let launches = f.launcher.launches();
+    assert_eq!(launches[before].parent, None, "the new start");
+    let restart = launches[before].session.clone();
+    for launch in &launches[before + 1..] {
+        assert_eq!(
+            launch.parent.as_deref(),
+            Some(restart.as_str()),
+            "{launch:?}"
+        );
+    }
+}
+
 /// A later spawn whose seed extends what S holds feeds only the new items,
 /// then forks the same S.
 #[tokio::test]
@@ -237,6 +306,68 @@ async fn a_later_spawn_feeds_only_the_new_items() {
     assert_eq!(
         launches[5].feed()["conversation"],
         launches[0].feed()["conversation"]
+    );
+}
+
+/// Each fork names a conversation of its own, F (`forkConversation`), a
+/// fresh UUID for every fork and never the baseline's, so its recorder knows
+/// the fork's transcript `F.jsonl` before the fork starts
+/// (`specs/AHR-Event-Fusion.md` rule 4, the fork exception). The start and
+/// the feeds name none: they run as S itself.
+#[tokio::test]
+async fn each_fork_names_a_fresh_conversation_of_its_own() {
+    let f = fixture();
+    f.host.spawn(&spawn_of("role", 1, "event A")).await.expect("first");
+    f.host.spawn(&spawn_of("role", 1, "event B")).await.expect("second");
+    f.host.spawn(&spawn_of("role", 2, "event C")).await.expect("third");
+    let launches = f.launcher.launches();
+    let conversation = launches[0].feed()["conversation"].as_str().expect("S").to_string();
+
+    let mut forks = HashSet::new();
+    for launch in &launches {
+        let feed = launch.feed();
+        if feed["launch"] == "fork" {
+            let fork = feed["forkConversation"].as_str().expect("a fork names F");
+            let parsed = uuid::Uuid::parse_str(fork).expect("F is a UUID");
+            assert_eq!(
+                fork,
+                parsed.hyphenated().to_string(),
+                "the canonical spelling"
+            );
+            assert_ne!(fork, conversation, "F is not the baseline's id");
+            assert!(
+                forks.insert(fork.to_string()),
+                "F is fresh per fork: {fork}"
+            );
+        } else {
+            assert!(
+                feed.get("forkConversation").is_none(),
+                "a start or feed names no F: {feed}"
+            );
+        }
+    }
+    assert_eq!(forks.len(), 3, "one fork per spawn: {launches:?}");
+
+    // The setting the executor reads is the one the host wrote: F reaches
+    // Claude Code's arguments after `--fork-session`.
+    let fork = launches.iter().rev().find(|launch| launch.feed()["launch"] == "fork").unwrap();
+    let parsed = ManagerFeedLaunch::from_settings(&fork.settings.clone().into_iter().collect())
+        .expect("a valid setting")
+        .expect("a setting");
+    let named = parsed.fork_conversation.clone().expect("F");
+    let args = parsed
+        .cli_args(|id| Ok::<_, std::convert::Infallible>(vec!["--resume".to_string(), id.into()]))
+        .unwrap();
+    assert_eq!(
+        args,
+        [
+            "--",
+            "--resume",
+            conversation.as_str(),
+            "--fork-session",
+            "--session-id",
+            named.as_str()
+        ]
     );
 }
 
@@ -344,6 +475,7 @@ fn the_ledger_is_read_as_the_feed_stage_writes_it() {
     let spec = ManagerFeedSpec {
         role: ManagerFeedRole::Baseline,
         baseline_conversation: conversation.to_string(),
+        fork_conversation: None,
         state_dir: dir.path().join("feed"),
         fork_margin_blocks: ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS,
         never_warm: true,
@@ -359,6 +491,7 @@ fn the_ledger_is_read_as_the_feed_stage_writes_it() {
     assert!(!ledger_answers(&text_before, conversation, 0));
 
     let turn = FeedTurn {
+        conversation: conversation.to_string(),
         blocks: 1,
         cached_blocks: 0,
         warm: false,

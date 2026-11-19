@@ -16,13 +16,20 @@
 //! the grantee resolver is the test-support stub, as in `approval_requests.rs`.
 //! Card numbers are public test numbers; the payee and the site are invented.
 //!
-//! What is not real: the surface *host*. In production `ah desktop
-//! login-session --approval-surface` launches the Chromium in a nested
-//! compositor behind noVNC and writes its DevTools port to the registry entry
-//! these tests write themselves (`store_approval_entry`) for the headless
-//! Chromium they launch. The launcher's arguments are unit-tested in
-//! `ah-cli` (`login_session_cmd`) and `handlers::login`; the noVNC path needs a
-//! compositor and was not run here.
+//! What is not real: the surface's *display host*. In production the daemon
+//! creates the browser's debugging pipe, `ah desktop login-session
+//! --approval-surface --cdp-pipe` starts the Chromium on it in a nested
+//! compositor behind noVNC, and the daemon registers its end of the pipe
+//! (`state.approval_surface_hosts`). These tests start a headless Chromium on
+//! a pipe the same way (`ah_approval_surface::SurfaceBrowser`, the same
+//! command line) and register its connection themselves. The launcher's
+//! arguments are unit-tested in `ah-cli` (`login_session_cmd`) and
+//! `handlers::login`; the compositor and noVNC were not run here.
+//!
+//! The person's decisions and handles carry the person credential of
+//! APR-AREQ6: the person's UI token, confirmed by a stand-in for the operating
+//! system's prompt (`common/person_presence.rs`), which confirms every prompt;
+//! `approval_person_credential.rs` covers the refusals.
 //!
 //! A missing Chromium fails the tests with the instruction to set
 //! `AH_TEST_CHROMIUM`: a skip would read as a pass.
@@ -36,9 +43,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ah_approval_surface::testkit::{Browser, FixtureShop, OTHER_HOST, SHOP_HOST};
+use ah_approval_surface::testkit::{
+    Browser, FixtureShop, OTHER_HOST, SHOP_HOST, START_PAGE_WAIT, wait_for_start_page,
+};
 use ah_approval_surface::{CdpPageDriver, PageDriver, PaymentDetails, PaymentMethod};
-use ah_domain_types::login_surface::{ApprovalSurfaceEntry, store_approval_entry};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{LoginRequestFilter, LoginRequestStore, TenantContext};
 use ah_org_context::OrgContextAuthority2;
@@ -80,6 +88,8 @@ use zeroize::Zeroizing;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 use failure_log::FailureLog;
+#[path = "common/person_presence.rs"]
+mod person_presence;
 
 // ---------------------------------------------------------------------------
 // Harness (the pieces of `approval_requests.rs` these tests need)
@@ -196,6 +206,11 @@ struct Harness {
     controller: Arc<RecordingController>,
     resolver: Arc<StubGranteeResolver>,
     tenant: TenantContext,
+    /// The person's UI credential (the desktop app's token), which with the
+    /// stand-in's confirmation is the person credential (APR-AREQ6).
+    ui_token: String,
+    /// The stand-in for the operating system's confirmation of the person.
+    presence: Arc<person_presence::ScriptedPresence>,
 }
 
 /// An authority for an authenticated, bound person holding exactly `grants`.
@@ -229,12 +244,33 @@ impl Harness {
             person_authority(&[RequestCategory::PublicationApprove]),
         ));
         state.grantee_resolver = resolver.clone();
+        let presence = person_presence::ScriptedPresence::confirming();
+        state.person_credentials = presence.credentials();
+        let ui_token = state
+            .ui_auth
+            .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint the person's UI token");
         Self {
             state,
             controller,
             resolver,
             tenant: TenantContext::default(),
+            ui_token,
+            presence,
         }
+    }
+
+    /// The headers of `caller`'s request: a person's carry the person's UI
+    /// credential; an agent has none.
+    fn headers(&self, caller: &Caller) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if matches!(caller, Caller::Person(_)) {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("AhUiToken {}", self.ui_token).parse().expect("header"),
+            );
+        }
+        headers
     }
 
     /// Set the grants the next person caller resolves to.
@@ -325,6 +361,7 @@ impl Harness {
             caller.sdk(),
             State(self.state.clone()),
             Path(id.to_string()),
+            self.headers(caller),
             Json(body),
         )
         .await
@@ -597,13 +634,12 @@ impl World {
         let shop = FixtureShop::start();
         let browser =
             Browser::launch(&shop.url("/checkout"), &[]).unwrap_or_else(|e| panic!("{e}"));
-        let mut peek = CdpPageDriver::connect(browser.port).await.expect("connect to Chromium");
-        for _ in 0..100 {
-            if peek.url().await.is_ok_and(|u| u.contains(SHOP_HOST)) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        // The person's view of the page and the test's: a session of its own
+        // over the browser's pipe.
+        let mut peek = browser.driver().await.expect("attach to Chromium");
+        wait_for_start_page(&mut peek, SHOP_HOST, &shop, START_PAGE_WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
         Self {
             harness,
             shop,
@@ -627,14 +663,13 @@ impl World {
         self._vault = Some(dir);
     }
 
-    /// Tell the server where the browser of request `id`'s surface listens, as
-    /// `ah desktop login-session --approval-surface` does.
+    /// Hand the server the browser of request `id`'s surface over its pipe, as
+    /// the daemon does when it provisions one.
     fn host_surface(&self, id: &str) {
-        store_approval_entry(&ApprovalSurfaceEntry {
-            request_id: id.to_string(),
-            cdp_port: self.browser.port,
-        })
-        .expect("register the surface");
+        self.harness
+            .state
+            .approval_surface_hosts
+            .register(id, self.browser.surface().connection());
     }
 
     fn surface(
@@ -785,6 +820,7 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path(scope.to_string()),
+            self.headers(&Caller::Person("operator")),
             Json(body),
         )
         .await
@@ -814,6 +850,7 @@ impl Harness {
             Extension(AuthenticatedTenantPrincipal::default()),
             None,
             State(self.state.clone()),
+            self.headers(&Caller::Person("operator")),
             Json(CreateCapabilityGrants {
                 session_id: session.to_string(),
                 profile: None,
@@ -1134,6 +1171,7 @@ async fn approval_surface_completion_is_confirmed_or_verified_and_its_handle_is_
     let handle = |caller: Caller, id: String, viewer: LoginSurfaceViewerQuery| {
         let state = world.harness.state.clone();
         let tenant = world.harness.tenant.clone();
+        let headers = world.harness.headers(&caller);
         async move {
             get_approval_surface(
                 Extension(tenant),
@@ -1143,6 +1181,7 @@ async fn approval_surface_completion_is_confirmed_or_verified_and_its_handle_is_
                 State(state),
                 Path(id),
                 Query(viewer),
+                headers,
             )
             .await
             .map(|json| json.0)
@@ -1179,18 +1218,16 @@ async fn approval_surface_completion_is_confirmed_or_verified_and_its_handle_is_
     assert_eq!(local.kind, "local_desktop");
     assert!(local.handle.is_none());
     // The handle's request is scoped to its own id and nothing of the agent's
-    // answers carries a handle or the DevTools port.
+    // answers carries a handle or a DevTools endpoint.
     let seen = world.agent_saw();
     assert!(!seen.contains("/novnc/"), "the agent never sees a handle");
     assert!(
-        !seen.contains(&world.browser.port.to_string()),
-        "the agent never sees the DevTools port"
+        !seen.to_ascii_lowercase().contains("devtools"),
+        "the agent never sees a DevTools endpoint"
     );
 
     // --- a surface needs a page the server can reach ------------------------------
-    let registry_entry =
-        ah_domain_types::login_surface::approval_entry_path(&confirmed.id).unwrap();
-    std::fs::remove_file(&registry_entry).expect("the entry exists");
+    world.harness.state.approval_surface_hosts.remove(&confirmed.id);
     let not_ready = world.agent_acts(&confirmed.id, SurfaceAction::Fields).await;
     assert!(
         matches!(not_ready, Err(ServerError::ServiceUnavailable(_))),
@@ -1254,6 +1291,415 @@ async fn approval_surface_completion_is_confirmed_or_verified_and_its_handle_is_
             "{what}: {outcome:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// APR-AREQ6: the surface browser is driven over a pipe, never a debugging port
+
+/// The command line of process `pid`, one argument per item.
+#[cfg(unix)]
+fn command_line(pid: u32) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .expect("the browser's command line")
+            .split(|b| *b == 0)
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Not exercised on the Linux host this was written on.
+        let out = std::process::Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// `pid` and every process descended from it.
+#[cfg(target_os = "linux")]
+fn process_tree(pid: u32) -> Vec<u32> {
+    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+        .expect("/proc")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|child| {
+            let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).ok()?;
+            let ppid = stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()?;
+            Some((child, ppid))
+        })
+        .collect();
+    let mut tree = vec![pid];
+    let mut index = 0;
+    while index < tree.len() {
+        let parent = tree[index];
+        tree.extend(parents.iter().filter(|(_, ppid)| *ppid == parent).map(|(child, _)| *child));
+        index += 1;
+    }
+    tree
+}
+
+/// The TCP sockets the processes `pids` hold that are listening (state `0A`
+/// in `/proc/net/tcp{,6}`), as `local address` strings. A non-dumpable
+/// process's descriptors cannot be listed (the surface browser itself since
+/// AQ10, `approval_surface_pipe_not_openable_through_proc`), so only its
+/// readable helpers are covered; the browser's own command line and profile
+/// are checked for a debugging port instead.
+#[cfg(target_os = "linux")]
+fn listening_sockets(pids: &[u32]) -> Vec<String> {
+    let mut inodes = BTreeSet::new();
+    for pid in pids {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path()) {
+                let target = target.to_string_lossy().into_owned();
+                if let Some(inode) =
+                    target.strip_prefix("socket:[").and_then(|t| t.strip_suffix(']'))
+                {
+                    inodes.insert(inode.to_string());
+                }
+            }
+        }
+    }
+    let mut listening = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() > 9 && fields[3] == "0A" && inodes.contains(fields[9]) {
+                listening.push(fields[1].to_string());
+            }
+        }
+    }
+    listening
+}
+
+/// Every file named `DevToolsActivePort` under `dir`.
+fn port_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_)
+                    if entry.file_name()
+                        == ah_approval_surface::browser::DEVTOOLS_ACTIVE_PORT_FILE =>
+                {
+                    found.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn approval_surface_browser_has_no_debugging_port() {
+    let mut log = FailureLog::new("approval-surfaces", "browser-has-no-debugging-port");
+    let mut world = World::new().await;
+    let session = world.harness.parked_session().await;
+    let request = world
+        .agent_raises_with(
+            payment(SHOP_HOST, PAYEE, 4_200),
+            &session,
+            Some(world.surface("/checkout", ApprovalCompletion::PersonConfirms, None)),
+        )
+        .await
+        .expect("raise");
+
+    // The server drives the page: a guarded action reaches it over the pipe.
+    let fields = world
+        .agent_acts(&request.id, SurfaceAction::Fields)
+        .await
+        .expect("the server drives the surface");
+    log.record(format_args!("fields: {}", fields.fields.len()));
+    assert!(
+        fields.fields.iter().any(|f| f.selector == "#coupon"),
+        "{fields:?}"
+    );
+    assert_eq!(world.value("#coupon").await, "");
+
+    // Its command line has the pipe and no debugging port or address.
+    let pid = world.browser.surface().pid().expect("the browser runs");
+    let args = command_line(pid);
+    log.record(format_args!("browser {pid}: {args:?}"));
+    assert!(
+        args.iter().any(|a| a == "--remote-debugging-pipe"),
+        "the browser is driven over its pipe: {args:?}"
+    );
+    assert!(
+        !args.iter().any(|a| a.starts_with("--remote-debugging-port")
+            || a.starts_with("--remote-debugging-address")),
+        "no debugging port: {args:?}"
+    );
+
+    // No DevToolsActivePort file anywhere in its profile.
+    let files = port_files(world.browser.profile());
+    assert!(files.is_empty(), "no port file: {files:?}");
+
+    // No process of the browser listens on a TCP port another local process
+    // could open.
+    #[cfg(target_os = "linux")]
+    {
+        let tree = process_tree(pid);
+        let listening = listening_sockets(&tree);
+        log.record(format_args!("tree {tree:?}, listening {listening:?}"));
+        assert!(tree.len() > 1, "the browser's helpers were found: {tree:?}");
+        assert!(listening.is_empty(), "the browser listens on {listening:?}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Not exercised on the Linux host this was written on.
+        let out = std::process::Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN", "-Fn"])
+            .output()
+            .expect("lsof");
+        let listening = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            !listening.contains('n'),
+            "the browser listens on {listening}"
+        );
+    }
+}
+
+/// What another process of the user reaches of `pids` through `/proc`: each
+/// `pid fd` whose `/proc/<pid>/fd/<fd>` (0..64) it could open (read-write, as
+/// a process writing CDP commands would), and each `pid exe` whose
+/// `/proc/<pid>/exe` it could read (only a dumpable process allows either).
+/// The probe is a separate `bash`, a child of this test and so a sibling of
+/// the browser, not an ancestor of it.
+#[cfg(target_os = "linux")]
+fn proc_reach(pids: &[u32]) -> Vec<String> {
+    let script = r#"
+        for pid in "$@"; do
+          for n in $(seq 0 63); do
+            (exec 9<>"/proc/$pid/fd/$n") 2>/dev/null && echo "$pid fd $n"
+          done
+          readlink "/proc/$pid/exe" >/dev/null 2>&1 && echo "$pid exe"
+        done
+        exit 0
+    "#;
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("proc-probe")
+        .args(pids.iter().map(u32::to_string))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the /proc probe");
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+}
+
+/// APR-AREQ6 / AQ10: another process of the same user cannot open the surface
+/// browser's debugging channel through `/proc/<pid>/fd`, neither the browser's
+/// ends nor the server's, while the server's driver still drives the page.
+/// Both processes are non-dumpable (the browser by its preload, the server by
+/// `debugging_pipe`), so nothing under their `/proc/<pid>` is open to it; the
+/// ends are sockets besides, whose `/proc` entries cannot be opened at all.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn approval_surface_pipe_not_openable_through_proc() {
+    let mut log = FailureLog::new("approval-surfaces", "pipe-not-openable-through-proc");
+    let world = World::new().await;
+    let session = world.harness.parked_session().await;
+    let request = world
+        .agent_raises_with(
+            payment(SHOP_HOST, PAYEE, 4_200),
+            &session,
+            Some(world.surface("/checkout", ApprovalCompletion::PersonConfirms, None)),
+        )
+        .await
+        .expect("raise");
+    let fields = world
+        .agent_acts(&request.id, SurfaceAction::Fields)
+        .await
+        .expect("the server drives the surface");
+    log.record(format_args!("fields before: {}", fields.fields.len()));
+
+    let browser = world.browser.surface().pid().expect("the browser runs");
+    let server = std::process::id();
+    for (what, pid) in [("browser", browser), ("server", server)] {
+        let state = ah_approval_surface::nodump::process_is_non_dumpable(pid);
+        log.record(format_args!("{what} {pid}: non-dumpable {state:?}"));
+        assert_eq!(
+            state.ok().flatten(),
+            Some(true),
+            "the {what} is non-dumpable"
+        );
+    }
+    let reached = proc_reach(&[browser, server]);
+    log.record(format_args!(
+        "browser {browser}, server {server}: reached {reached:?}"
+    ));
+    assert!(
+        !reached.iter().any(|r| r.starts_with(&format!("{browser} "))),
+        "another process of the user reached the browser through /proc: {reached:?}"
+    );
+    assert!(
+        !reached.iter().any(|r| r.starts_with(&format!("{server} "))),
+        "another process of the user reached the server through /proc: {reached:?}"
+    );
+
+    // The server's driver still drives the page over the same channel.
+    let fields = world
+        .agent_acts(&request.id, SurfaceAction::Fields)
+        .await
+        .expect("the server still drives the surface");
+    log.record(format_args!("fields after: {}", fields.fields.len()));
+    assert!(
+        fields.fields.iter().any(|f| f.selector == "#coupon"),
+        "{fields:?}"
+    );
+}
+
+/// APR-AREQ6 on the grants recorded before a deployment stopped meeting it
+/// (the polkit action removed, say): a payment grant covers nothing, so the
+/// payment is a request the person decides, and a profile that pays is
+/// refused when it is granted. Needs no browser: no surface is involved.
+#[tokio::test]
+async fn an_earlier_payment_grant_covers_nothing_where_aprareq6_is_not_met() {
+    let mut log = FailureLog::new("approval-surfaces", "earlier-payment-grant-covers-nothing");
+    let harness = Harness::new().await;
+    let session = harness.parked_session().await;
+    harness.grant_payment(&session, 5_000, &[PAYEE], &[SHOP_HOST]).await;
+    let pays = spec(
+        Capability::Pay,
+        CapabilityLimits {
+            max_per_step_minor: Some(5_000),
+            currency: Some("USD".into()),
+            counterparties: names(&[PAYEE]),
+            sites: names(&[SHOP_HOST]),
+            ..limits()
+        },
+        Some(0),
+    );
+    harness
+        .put_policy_as_operator(
+            "workspace",
+            CapabilityPolicyBody {
+                ceiling: vec![ceiling(Capability::Pay, limits())],
+                profiles: [("procurement".to_string(), vec![pays])].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // The host can no longer confirm the person.
+    harness.presence.set_available(false);
+
+    let raised = harness
+        .agent_raises(spend_request(payment(SHOP_HOST, PAYEE, 4_200), &session))
+        .await
+        .expect("raise the payment");
+    log.record(format_args!(
+        "raised: {:?} covered_by {:?}",
+        raised.status, raised.covered_by
+    ));
+    assert_eq!(raised.status, LoginStatus::Pending, "the person decides it");
+    assert!(raised.covered_by.is_none(), "{raised:?}");
+
+    let other = harness.parked_session().await;
+    let refused = create_capability_grants(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::Person("operator").principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        None,
+        State(harness.state.clone()),
+        harness.headers(&Caller::Person("operator")),
+        Json(CreateCapabilityGrants {
+            session_id: other,
+            profile: Some("procurement".into()),
+            grants: Vec::new(),
+        }),
+    )
+    .await;
+    log.record(format_args!("profile grant: {:?}", refused.as_ref().err()));
+    match refused {
+        Err(ServerError::Forbidden(reason)) => assert!(reason.contains("APR-AREQ6"), "{reason}"),
+        other => panic!("the paying profile must be refused: {:?}", other.err()),
+    }
+}
+
+/// APR-AREQ6 on a payment covered while the deployment met it: if the host
+/// can no longer confirm the person before Agent Harbor fills the payment (the
+/// polkit action removed, say), the fill is refused with a message naming
+/// APR-AREQ6 and audited, and no payment detail reaches the page; the person
+/// pays on the surface.
+#[tokio::test]
+#[serial_test::serial(env, login_surface_registry)]
+async fn a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met() {
+    let mut log = FailureLog::new(
+        "approval-surfaces",
+        "covered-payment-not-filled-without-aprareq6",
+    );
+    let mut world = World::new().await;
+    world.with_vault(&card());
+    let session = world.harness.parked_session().await;
+    world.harness.grant_payment(&session, 5_000, &[PAYEE], &[SHOP_HOST]).await;
+    let covered = world
+        .agent_raises_with(
+            payment(SHOP_HOST, PAYEE, 4_200),
+            &session,
+            Some(world.surface(
+                "/checkout",
+                ApprovalCompletion::PersonConfirms,
+                Some(METHOD),
+            )),
+        )
+        .await
+        .expect("raise the payment");
+    log.record(format_args!(
+        "covered: {:?} by {:?}",
+        covered.status, covered.covered_by
+    ));
+    assert!(
+        covered.covered_by.is_some(),
+        "the grant covers it: {covered:?}"
+    );
+
+    // The host can no longer confirm the person.
+    world.harness.presence.set_available(false);
+
+    let refused = world.agent_acts(&covered.id, SurfaceAction::FillPayment).await;
+    log.record(format_args!("fill: {refused:?}"));
+    match &refused {
+        Err(ServerError::Forbidden(reason)) => {
+            assert!(reason.contains("APR-AREQ6"), "{reason}")
+        }
+        other => panic!("the fill must be refused: {other:?}"),
+    }
+    for field in ["#cc", "#exp-m", "#exp-y", "#cvc", "#holder"] {
+        assert_eq!(world.value(field).await, "", "{field} must stay empty");
+    }
+    let after = world.agent_reads(&covered.id).await;
+    assert!(
+        after.audit.iter().any(|entry| entry
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("APR-AREQ6")),
+        "the refusal is audited on the request: {:#?}",
+        after.audit
+    );
 }
 
 async fn verify(world: &World, caller: &Caller, id: &str) -> Result<ApprovalRequest, ServerError> {
