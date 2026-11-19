@@ -36,6 +36,36 @@
   The session transcript continues to 00:52 and resumes cleanly, so the
   wrapper, not Claude Code, held the memory. Not reproduced; no heap profile.
 
+* Second occurrence (2026-11-19)
+
+  On nixos-ci-bare-002 (125 GB) a campaign driver ran under the same 0.6.17
+  launcher pair: an outer recording wrapper =ah claude --no-sandbox
+  --working-copy in-place --fs-snapshots disable --home-isolation host ...
+  -- --resume <id>= and its inner =ah claude --no-record ...= child, both
+  =/nix/store/...-agent-harbor-cli-0.6.17/bin/.ah-wrapped=. At 04:04:17 the
+  kernel OOM killer chose the older of the two, so the outer recording
+  wrapper:
+
+  : Out of memory: Killed process 3238863 (.ah-wrapped) total-vm:139568212kB, anon-rss:86244016kB
+
+  and the user manager reported for the tmux spawn scope: "Consumed 8h 50min
+  CPU time over 2h 11min 31s wall clock time, 97.5G memory peak, 48.3G memory
+  swap peak" (the CPU time is mostly a Rust build run in the same scope by a
+  sub-agent). The growth is far faster than the first occurrence: about
+  86 GB in at most 2 h 11 min, against 35 GB in 30 h. In that window the
+  session was a resumed transcript running one long background sub-agent
+  (task-progress redraws of the Claude Code TUI, no large terminal output:
+  the sub-agent's tool output does not reach the PTY). It was not a test: no
+  Cargo test binary carries the =.ah-wrapped= name, and the tests that ran
+  start only =sh=, =sleep= and in-process aggregators.
+
+  A freshly resumed outer wrapper sat at 298 MB RSS and grew by a few KB per
+  minute while idle, so the growth needs activity. The first occurrence
+  named the =--no-record= wrapper; this one is the recording wrapper, so the
+  retained state is probably on a path both share (PTY bridge, screen or
+  scrollback history, the activity stream) rather than the recorder alone.
+  Still no heap profile.
+
 * Suggested direction
 
   Run a long synthetic session through the direct launcher with
