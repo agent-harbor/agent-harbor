@@ -602,6 +602,45 @@ Operator-supplied certificates are given as file paths only; fetching them from 
 
 ---
 
+## Release Pipeline & Documentation
+
+(Added by M6; the section is an amendment awaiting human approval.)
+
+A release tag (`v<major>.<minor>.<patch>[-<pre>]`) runs
+`.github/workflows/cloud-launcher-release.yml`, which assembles, with
+`packaging/cloud-launchers/release/build_release_artifacts.py`, the artifacts the
+launch buttons load:
+
+- `stack.zip`: `oci/main.tf`, `oci/schema.yaml` and a copy of `terraform/oci/` as `module/`,
+  reproducible byte for byte (sorted entries, fixed timestamps);
+- `cloudformation.yaml`, `azuredeploy.json` and `deployment.yaml`: verbatim copies of the AWS,
+  Azure and GCP templates;
+- `image-manifest.json` (schema `agent-harbor.cloud-launchers.image-manifest.v1`): the release
+  tag, one row per provider and architecture (`ref` is the image the launcher resolves, the
+  `LAUNCHER_IMAGES` mapping; `id` is the published image's id, `null` until the image pipeline
+  publishes it), the artifact names and each provider's entrypoints. The copy committed at
+  `packaging/cloud-launchers/image-manifest.json` is the `unreleased` manifest and is generated;
+- `SHA256SUMS`.
+
+The manifest is the release's record of the image ids. The templates still resolve images by the
+names of the Provider-Specific sections (SSM parameter, image family, gallery definition, display
+name, label selector); wiring the published ids into template defaults is not done.
+
+Publishing an appliance image (building it with Nix, uploading it, registering it, updating the
+SSM parameter or image family, the gallery version, the marketplace listing) needs the provider's
+credentials and a built image. It is an operator or release-environment step:
+`release/publish-images.sh --dry-run` prints the plan per provider and architecture and has no
+other mode. The workflow assembles artifacts and prints the plans; it does not build or publish
+an image, attach release assets, or hold credentials.
+
+`README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
+(AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
+DigitalOcean have none) and a Terraform quickstart per cloud. Links that load a release artifact
+(`releases/latest/download/<artifact>`) are marked provisional until a release publishes it;
+CloudFormation's Launch Stack additionally needs the template mirrored to S3.
+
+---
+
 ## Health Check & Operational Verification
 
 Every deployed appliance exposes:

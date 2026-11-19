@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! M3, M4 and M5 verification of `milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org`:
+//! M3, M4, M5 and M6 verification of `milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org`:
 //! the AWS CloudFormation, AWS Terraform, GCP Deployment Manager, GCP
 //! Terraform, Azure Bicep/ARM, Azure Terraform, OCI Resource Manager stack and
 //! OCI Terraform, Hetzner cloud-init, `hcloud` launcher script and Terraform, and
@@ -24,13 +24,21 @@
 //! cloud accepts a template (`terraform validate` needs provider plugins,
 //! `cfn-lint` and the Bicep CLI are not part of the dev shell) is NOT
 //! established by this file.
+//!
+//! M6 (the release pipeline and the documentation buttons) is checked the same
+//! way: the release scripts under `packaging/cloud-launchers/release/` are run
+//! for real into a temporary directory (they publish nothing and need no
+//! credentials), the committed image manifest is compared with what the
+//! generator writes, the documentation links are resolved against the
+//! repository, and the workflow is parsed. Whether the workflow runs on a
+//! runner, and every real publication step, are NOT established here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use ah_cloud_bootstrap::launcher::{
     CpuArch, DATA_VOLUME_LABEL, GCP_IMAGE_PROJECT, HUB_LAUNCHER_ENV_PATH, HUB_TLS_ENV_PATH,
-    LauncherParams, TlsModeParam, VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH,
+    LAUNCHER_IMAGES, LauncherParams, TlsModeParam, VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH,
     VOLUME_MOUNT_UNIT_PATH, data_volume_discovery_glob, default_data_volume_device, launcher_image,
     parse_env_file, render_launcher_cloud_config, render_launcher_user_data, volume_mount_unit,
 };
@@ -2601,4 +2609,639 @@ fn test_hetzner_and_digitalocean_cloud_launcher_templates_validate() {
         let payload = p.bootstrap_payload(platform).unwrap();
         assert!(spec_for(platform).enrollment_methods.contains(&payload.enrollment.method));
     }
+}
+
+// ---------------------------------------------------------------------------
+// M6: release pipeline and documentation launch buttons
+// ---------------------------------------------------------------------------
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn provider_name(p: Platform) -> &'static str {
+    match p {
+        Platform::Aws => "aws",
+        Platform::Gcp => "gcp",
+        Platform::Azure => "azure",
+        Platform::Oci => "oci",
+        Platform::Hetzner => "hetzner",
+        Platform::DigitalOcean => "digitalocean",
+        other => panic!("{other:?} is not a launcher platform"),
+    }
+}
+
+fn arch_name(a: CpuArch) -> &'static str {
+    match a {
+        CpuArch::X86_64 => "x86_64",
+        CpuArch::Arm64 => "arm64",
+    }
+}
+
+/// Run `program args...` (stdin closed, no credentials in the environment)
+/// and return status, stdout and stderr.
+#[cfg(unix)]
+fn run_tool(program: &str, args: &[&std::ffi::OsStr]) -> (Option<i32>, String, String) {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .env_remove("HCLOUD_TOKEN")
+        .reliable_output()
+        .unwrap_or_else(|e| panic!("run {program}: {e}"));
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Run the release artifact generator (`python3 -I`: no site or current
+/// directory imports) for `tag` into `out`, with `extra` flags.
+#[cfg(unix)]
+fn run_generator(
+    tag: &str,
+    out: &std::path::Path,
+    extra: &[&str],
+) -> (Option<i32>, String, String) {
+    let script = root().join("release/build_release_artifacts.py");
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        "-I".as_ref(),
+        script.as_os_str(),
+        "--tag".as_ref(),
+        tag.as_ref(),
+        "--out".as_ref(),
+        out.as_os_str(),
+    ];
+    args.extend(extra.iter().map(|a| std::ffi::OsStr::new(*a)));
+    run_tool("python3", &args)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// All regular files below `dir` (relative, `/`-separated), sorted.
+fn files_below(dir: &std::path::Path) -> Vec<String> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path.strip_prefix(base).unwrap();
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+const RELEASE_ARTIFACTS: [&str; 4] = [
+    "stack.zip",
+    "cloudformation.yaml",
+    "azuredeploy.json",
+    "deployment.yaml",
+];
+
+/// The committed manifest is the generator's output; its image rows are the
+/// crate's launcher image mapping; its entrypoints exist.
+#[cfg(unix)]
+fn check_image_manifest() -> serde_json::Value {
+    let committed = read("image-manifest.json");
+    let tmp = tempfile::tempdir().unwrap();
+    let (code, _, err) = run_generator("unreleased", tmp.path(), &["--manifest-only"]);
+    assert_eq!(code, Some(0), "generator failed: {err}");
+    assert_eq!(
+        committed,
+        std::fs::read_to_string(tmp.path().join("image-manifest.json")).unwrap(),
+        "image-manifest.json is stale: regenerate it with \
+         `python3 -I release/build_release_artifacts.py --tag unreleased --manifest-only --out <dir>`"
+    );
+
+    let m = json("image-manifest.json");
+    assert_eq!(
+        m["schema"],
+        "agent-harbor.cloud-launchers.image-manifest.v1"
+    );
+    assert_eq!(m["release"], "unreleased");
+
+    // The image rows are exactly LAUNCHER_IMAGES, and nothing is published yet.
+    let images = m["images"].as_array().unwrap();
+    assert_eq!(images.len(), LAUNCHER_IMAGES.len());
+    for row in LAUNCHER_IMAGES {
+        let (provider, arch) = (provider_name(row.platform), arch_name(row.arch));
+        let found: Vec<_> = images
+            .iter()
+            .filter(|i| i["provider"] == provider && i["arch"] == arch)
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "{provider}/{arch} has exactly one manifest row"
+        );
+        assert_eq!(found[0]["ref"], row.image_ref, "{provider}/{arch} ref");
+        assert_eq!(
+            found[0]["default_machine_type"], row.default_machine_type,
+            "{provider}/{arch} machine type"
+        );
+        assert!(
+            found[0]["id"].is_null(),
+            "{provider}/{arch}: an unreleased manifest names no image id"
+        );
+        assert!(found[0]["kind"].as_str().is_some_and(|k| !k.is_empty()));
+    }
+
+    // Each template family names the image its manifest row says it resolves.
+    for row in LAUNCHER_IMAGES {
+        let provider = provider_name(row.platform);
+        let mut text = String::new();
+        for entry in m["entrypoints"][provider].as_array().unwrap() {
+            let path = root().join(entry.as_str().unwrap());
+            assert!(path.exists(), "{provider} entrypoint {entry} exists");
+            let files = if path.is_dir() {
+                files_below(&path).into_iter().map(|f| path.join(f)).collect()
+            } else {
+                vec![path]
+            };
+            for f in files {
+                text.push_str(&std::fs::read_to_string(&f).unwrap_or_default());
+            }
+        }
+        // Azure's templates default only the x86_64 definition (by a path whose
+        // case Terraform and Bicep spell differently) and name the arm64
+        // definition in a description, so for Azure the image-definition name
+        // is what must appear, ignoring case.
+        let (hay, needle) = if provider == "azure" {
+            (
+                text.to_lowercase(),
+                row.image_ref.split('/').nth(4).unwrap().to_lowercase(),
+            )
+        } else {
+            (text.clone(), row.image_ref.to_string())
+        };
+        assert!(
+            hay.contains(&needle),
+            "{provider} templates do not mention the manifest image {needle}"
+        );
+    }
+    // The six providers are exactly the ones the manifest lists.
+    let providers: BTreeSet<&str> =
+        m["entrypoints"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        providers,
+        BTreeSet::from(["aws", "gcp", "azure", "oci", "hetzner", "digitalocean"])
+    );
+    let artifacts: BTreeSet<&str> = m["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(artifacts, BTreeSet::from(RELEASE_ARTIFACTS));
+    m
+}
+
+/// A full assembly for a release tag: the artifacts, a reproducible stack.zip
+/// whose content is the OCI stack, digests that match, bad tags refused.
+#[cfg(unix)]
+fn check_release_assembly() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    for dir in [a.path(), b.path()] {
+        let (code, out, err) = run_generator("v9.8.7-rc.1", dir, &[]);
+        assert_eq!(code, Some(0), "assembly failed: {err}");
+        assert!(
+            out.contains("assembled 5 artifacts for v9.8.7-rc.1"),
+            "{out}"
+        );
+    }
+    let names = files_below(a.path());
+    let mut want: Vec<String> = RELEASE_ARTIFACTS.iter().map(|s| s.to_string()).collect();
+    want.extend(["SHA256SUMS".to_string(), "image-manifest.json".to_string()]);
+    want.sort();
+    assert_eq!(names, want);
+
+    // The release manifest is the tag's, with no image id invented.
+    let m: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(a.path().join("image-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(m["release"], "v9.8.7-rc.1");
+    assert!(m["images"].as_array().unwrap().iter().all(|i| i["id"].is_null()));
+
+    // The copied templates are byte-identical to their sources.
+    for (name, src) in [
+        ("cloudformation.yaml", "aws/cloudformation.yaml"),
+        ("azuredeploy.json", "azure/azuredeploy.json"),
+        ("deployment.yaml", "gcp/deployment.yaml"),
+    ] {
+        assert_eq!(
+            std::fs::read(a.path().join(name)).unwrap(),
+            std::fs::read(root().join(src)).unwrap(),
+            "{name} is a verbatim copy of {src}"
+        );
+    }
+
+    // SHA256SUMS lists every other artifact, with the right digest.
+    let sums = std::fs::read_to_string(a.path().join("SHA256SUMS")).unwrap();
+    let listed: BTreeMap<&str, &str> = sums
+        .lines()
+        .map(|l| {
+            let (d, n) = l.split_once("  ").expect("sha256sum format");
+            (n, d)
+        })
+        .collect();
+    assert_eq!(listed.len(), 5);
+    for (name, digest) in &listed {
+        assert_eq!(
+            *digest,
+            sha256_hex(&std::fs::read(a.path().join(name)).unwrap()),
+            "{name}"
+        );
+    }
+
+    // stack.zip is reproducible, and is main.tf, schema.yaml and terraform/oci as module/.
+    assert_eq!(
+        std::fs::read(a.path().join("stack.zip")).unwrap(),
+        std::fs::read(b.path().join("stack.zip")).unwrap(),
+        "stack.zip is reproducible"
+    );
+    let zip = a.path().join("stack.zip");
+    let (code, listing, err) = run_tool(
+        "python3",
+        &[
+            "-I".as_ref(),
+            "-m".as_ref(),
+            "zipfile".as_ref(),
+            "-l".as_ref(),
+            zip.as_os_str(),
+        ],
+    );
+    assert_eq!(code, Some(0), "zipfile -l: {err}");
+    let in_zip: BTreeSet<String> = listing
+        .lines()
+        .skip(1) // header
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect();
+    let mut expected: BTreeSet<String> = ["main.tf".to_string(), "schema.yaml".to_string()].into();
+    expected.extend(
+        files_below(&root().join("terraform/oci"))
+            .into_iter()
+            .map(|f| format!("module/{f}")),
+    );
+    assert_eq!(in_zip, expected);
+    let extract = tempfile::tempdir().unwrap();
+    let (code, _, err) = run_tool(
+        "python3",
+        &[
+            "-I".as_ref(),
+            "-m".as_ref(),
+            "zipfile".as_ref(),
+            "-e".as_ref(),
+            zip.as_os_str(),
+            extract.path().as_os_str(),
+        ],
+    );
+    assert_eq!(code, Some(0), "zipfile -e: {err}");
+    for f in &expected {
+        let src = match f.strip_prefix("module/") {
+            Some(rest) => root().join("terraform/oci").join(rest),
+            None => root().join("oci").join(f),
+        };
+        assert_eq!(
+            std::fs::read(extract.path().join(f)).unwrap(),
+            std::fs::read(&src).unwrap(),
+            "{f}"
+        );
+    }
+    // The stack root calls the module it ships.
+    let stack_main = std::fs::read_to_string(extract.path().join("main.tf")).unwrap();
+    assert!(stack_main.contains("source = \"./module\""));
+
+    // Bad tags are refused, and nothing is written for them.
+    for bad in ["1.2.3", "v1.2", "latest", "v1.2.3; rm -rf /", "../v1.2.3"] {
+        let out = tempfile::tempdir().unwrap();
+        let target = out.path().join("o");
+        let (code, _, err) = run_generator(bad, &target, &[]);
+        assert_eq!(code, Some(2), "{bad:?} must be refused: {err}");
+        assert!(!target.exists(), "{bad:?} wrote output");
+    }
+}
+
+/// `publish-images.sh` prints a plan per provider and refuses everything else.
+#[cfg(unix)]
+fn check_publish_plans() {
+    let script = root().join("release/publish-images.sh");
+    let src = std::fs::read_to_string(&script).unwrap();
+    assert!(src.starts_with("#!/usr/bin/env bash\n"));
+    // The plan is printed, never run: no command in the script's own body calls a cloud CLI.
+    let executable: Vec<&str> = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#') && !l.trim_start().starts_with("echo "))
+        .collect();
+    for cli in [
+        "aws ", "gcloud ", "az ", "oci ", "hcloud", "packer ", "doctl",
+    ] {
+        assert!(
+            !executable.iter().any(|l| l.trim_start().starts_with(cli)),
+            "publish-images.sh would run {cli:?}"
+        );
+    }
+
+    let plan = |provider: &str, arch: &str, tag: &str, dry: bool| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            script.as_os_str(),
+            "--provider".as_ref(),
+            provider.as_ref(),
+            "--arch".as_ref(),
+            arch.as_ref(),
+            "--tag".as_ref(),
+            tag.as_ref(),
+        ];
+        if dry {
+            args.push("--dry-run".as_ref());
+        }
+        run_tool("bash", &args)
+    };
+
+    for row in LAUNCHER_IMAGES {
+        let (provider, arch) = (provider_name(row.platform), arch_name(row.arch));
+        let (code, out, err) = plan(provider, arch, "v1.2.3", true);
+        assert_eq!(code, Some(0), "{provider}/{arch}: {err}");
+        assert!(out.starts_with("# plan for "), "{out}");
+        assert!(out.contains("v1.2.3"));
+        // The plan publishes to the place the launcher resolves the image from.
+        let needle = match provider {
+            "aws" | "gcp" | "hetzner" => Some(row.image_ref),
+            "azure" => row.image_ref.split('/').nth(4), // the image definition
+            "oci" => Some(row.image_ref),
+            _ => None,
+        };
+        if let Some(n) = needle {
+            let n = if provider == "hetzner" {
+                n.rsplit('=').next().unwrap()
+            } else {
+                n
+            };
+            assert!(
+                out.contains(n),
+                "{provider}/{arch} plan does not name {n}: {out}"
+            );
+        }
+    }
+    // Refusals: no --dry-run (publishing is external), bad tag, bad arch,
+    // unknown provider, DigitalOcean on arm64.
+    for (provider, arch, tag, dry) in [
+        ("aws", "x86_64", "v1.2.3", false),
+        ("aws", "x86_64", "1.2.3", true),
+        ("aws", "riscv", "v1.2.3", true),
+        ("ovh", "x86_64", "v1.2.3", true),
+        ("digitalocean", "arm64", "v1.2.3", true),
+    ] {
+        let (code, out, err) = plan(provider, arch, tag, dry);
+        assert_eq!(
+            code,
+            Some(2),
+            "{provider} {arch} {tag} dry={dry}: {out}{err}"
+        );
+        assert!(out.is_empty(), "a refused invocation printed a plan");
+    }
+}
+
+/// The release workflow parses, triggers on tags, publishes nothing, and runs
+/// only scripts that exist.
+fn check_release_workflow() {
+    let path = repo_root().join(".github/workflows/cloud-launcher-release.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let wf: Value = serde_yaml::from_str(&text).expect("workflow is valid YAML");
+    // YAML 1.1 reads the key `on` as a boolean; serde_yaml keeps the string, but accept both.
+    let on = wf
+        .get("on")
+        .or_else(|| wf.get(Value::Bool(true)))
+        .expect("workflow has a trigger");
+    let tags: Vec<String> = on["push"]["tags"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_eq!(tags, ["v*"]);
+    assert!(
+        on.get("pull_request").is_none(),
+        "no pull-request trigger: CI capacity is scarce"
+    );
+    assert_eq!(str_of(&wf["permissions"]["contents"]), "read");
+    assert_eq!(
+        wf["permissions"].as_mapping().unwrap().len(),
+        1,
+        "read-only token"
+    );
+    for banned in [
+        "secrets.",
+        "id-token",
+        "gh release",
+        "gh workflow",
+        "git push",
+        "aws ",
+        "gcloud ",
+        "az ",
+        "hcloud ",
+        "packer build",
+    ] {
+        // (comments name some of these; look at the non-comment lines)
+        let live: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+        assert!(
+            !live.iter().any(|l| l.contains(banned)),
+            "workflow contains {banned:?}"
+        );
+    }
+    let jobs = wf["jobs"].as_mapping().unwrap();
+    assert_eq!(
+        jobs.keys().map(str_of).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["artifacts".to_string(), "image-plan".to_string()])
+    );
+    for (name, job) in jobs {
+        let runs_on: Vec<String> =
+            job["runs-on"].as_sequence().unwrap().iter().map(str_of).collect();
+        assert_eq!(
+            runs_on,
+            ["self-hosted", "linux", "x64"],
+            "{} uses the default runner class",
+            str_of(name)
+        );
+        assert!(job["timeout-minutes"].as_u64().unwrap() <= 10);
+    }
+    // The plan loop covers each launcher image exactly once: the legs are the
+    // `provider:arch` words of the single plan step.
+    let steps = jobs["image-plan"]["steps"].as_sequence().unwrap();
+    let run: String = steps.iter().filter_map(|s| s.get("run")).map(str_of).collect();
+    let legs: Vec<(String, String)> = run
+        .split_whitespace()
+        .filter_map(|w| w.split_once(':'))
+        .filter(|(p, _)| p.chars().all(|c| c.is_ascii_lowercase()))
+        .map(|(p, a)| (p.to_string(), a.trim_end_matches(';').to_string()))
+        .collect();
+    let want: Vec<(String, String)> = LAUNCHER_IMAGES
+        .iter()
+        .map(|r| {
+            (
+                provider_name(r.platform).to_string(),
+                arch_name(r.arch).to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        legs.iter().collect::<BTreeSet<_>>().len(),
+        legs.len(),
+        "a leg is listed twice"
+    );
+    assert_eq!(
+        legs.iter().collect::<BTreeSet<_>>(),
+        want.iter().collect::<BTreeSet<_>>(),
+        "the plan loop must cover exactly the launcher images"
+    );
+    assert!(jobs["image-plan"].get("strategy").is_none());
+    // Every script it names exists, and the plan step can only dry-run.
+    for script in [
+        "release/build_release_artifacts.py",
+        "release/publish-images.sh",
+    ] {
+        let rel = format!("packaging/cloud-launchers/{script}");
+        assert!(text.contains(&rel), "workflow runs {rel}");
+        assert!(repo_root().join(&rel).is_file());
+    }
+    assert!(text.contains("--dry-run"));
+}
+
+/// Every relative link of a documentation file that points into
+/// `packaging/cloud-launchers`, the workflow or the spec resolves to a file or
+/// directory that exists.
+fn check_doc_links(doc_rel: &str) -> BTreeSet<String> {
+    let doc = repo_root().join(doc_rel);
+    let text = std::fs::read_to_string(&doc).unwrap();
+    let base = doc.parent().unwrap();
+    let mut targets = BTreeSet::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("](") {
+        rest = &rest[i + 2..];
+        let end = rest.find(')').unwrap();
+        let target = rest[..end].split('#').next().unwrap().to_string();
+        rest = &rest[end..];
+        if target.starts_with("http") || target.is_empty() {
+            continue;
+        }
+        let resolved = base.join(&target);
+        assert!(
+            resolved.exists(),
+            "{doc_rel}: link target {target} does not exist"
+        );
+        if target.contains("packaging/cloud-launchers") {
+            targets.insert(
+                target.split("packaging/cloud-launchers/").nth(1).unwrap_or("").to_string(),
+            );
+        }
+    }
+    targets
+}
+
+/// The browser-button URLs of the docs name only artifacts the release builds.
+fn check_button_urls(doc_rel: &str) {
+    let text = std::fs::read_to_string(repo_root().join(doc_rel)).unwrap();
+    let mut seen = BTreeSet::new();
+    for part in text.split("releases%2Flatest%2Fdownload%2F").skip(1) {
+        let name: String =
+            part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+        assert!(
+            RELEASE_ARTIFACTS.contains(&name.as_str()),
+            "{doc_rel}: button loads unknown artifact {name}"
+        );
+        seen.insert(name);
+    }
+    // AWS, Azure and OCI have a button that loads a release artifact.
+    assert_eq!(
+        seen,
+        BTreeSet::from(["cloudformation.yaml", "azuredeploy.json", "stack.zip"].map(String::from)),
+        "{doc_rel}"
+    );
+    // The links that cannot work before the first release say so.
+    assert!(
+        text.contains("provisional"),
+        "{doc_rel} must mark its launch links provisional"
+    );
+}
+
+fn check_docs(manifest: &serde_json::Value) {
+    for doc in ["README.md", "docs/guides/self-hosted-cloud-launchers.md"] {
+        let targets = check_doc_links(doc);
+        // Each provider's launcher entrypoint is linked, and the manifest's
+        // entrypoint list is the set of things the docs may link to.
+        for (provider, files) in manifest["entrypoints"].as_object().unwrap() {
+            // At least one of the provider's non-Terraform launcher files is linked.
+            let launchers: Vec<&str> = files
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap())
+                .filter(|f| !f.starts_with("terraform/"))
+                .collect();
+            assert!(
+                launchers.iter().any(|l| targets.contains(*l)),
+                "{doc} does not link a {provider} launcher entrypoint ({launchers:?})"
+            );
+            // The guide has a Terraform quickstart per provider; the README
+            // links the Terraform tree and shows one.
+            let text = std::fs::read_to_string(repo_root().join(doc)).unwrap();
+            if doc == "README.md" {
+                assert!(text.contains("](./packaging/cloud-launchers/terraform/)"));
+                assert!(text.contains("terraform apply"));
+            } else {
+                assert!(
+                    targets.contains(&format!("terraform/{provider}/")),
+                    "{doc} has no Terraform quickstart for {provider}"
+                );
+            }
+        }
+        check_button_urls(doc);
+    }
+    let guide =
+        std::fs::read_to_string(repo_root().join("docs/guides/self-hosted-cloud-launchers.md"))
+            .unwrap();
+    // The guide's snippets name the variables the modules require (the ones
+    // without a default), so a quickstart cannot drift from variables.tf.
+    for (provider, vars) in [
+        (
+            "aws",
+            &["vpc_id", "subnet_id", "ssh_cidr", "ssh_public_key"][..],
+        ),
+        (
+            "gcp",
+            &["project", "ssh_source_ranges", "ssh_public_key"][..],
+        ),
+        ("azure", &["ssh_source_ranges", "ssh_public_key"][..]),
+        (
+            "oci",
+            &["compartment_ocid", "ssh_source_ranges", "ssh_public_key"][..],
+        ),
+        ("hetzner", &["ssh_source_ranges", "ssh_public_key"][..]),
+        ("digitalocean", &["ssh_source_ranges", "ssh_public_key"][..]),
+    ] {
+        let body = tf::parse(&format!("terraform/{provider}/variables.tf"));
+        for v in vars {
+            assert_required_variable(&body, v);
+            assert!(
+                guide.contains(&format!("-var {v}="))
+                    || guide.contains(&format!("-var '{v}="))
+                    || guide.contains(&format!("-var \"{v}=")),
+                "guide quickstart for {provider} omits required variable {v}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cloud_launcher_release_manifest_and_doc_links() {
+    let manifest = check_image_manifest();
+    check_release_assembly();
+    check_publish_plans();
+    check_release_workflow();
+    check_docs(&manifest);
 }
