@@ -13,9 +13,10 @@
  */
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
 
-import { compile } from '@tailwindcss/node';
+import { compile } from 'tailwindcss';
 import { describe, expect, it } from 'vitest';
 
 const APP_SRC = resolve(__dirname, '..');
@@ -66,6 +67,24 @@ function candidates(): Map<string, string> {
   return found;
 }
 
+/**
+ * Resolves the stylesheet `@import`s as the build does: `tailwindcss` to the
+ * package's own stylesheet, a relative path from the importing file, a
+ * package path through Node's resolution.
+ */
+async function loadStylesheet(id: string, base: string) {
+  const require = createRequire(join(base, 'noop.js'));
+  const path = id.startsWith('.')
+    ? resolve(base, id)
+    : require.resolve(id === 'tailwindcss' ? 'tailwindcss/index.css' : id);
+  return { path, base: dirname(path), content: readFileSync(path, 'utf8') };
+}
+
+/** The app's theme compiled with Tailwind itself. */
+function compileTheme(css: string) {
+  return compile(css, { base: APP_SRC, loadStylesheet });
+}
+
 /** The class's selector as Tailwind writes it (`/` and other specials escaped). */
 function selector(candidate: string): string {
   return `.${candidate.replace(/[/:.[\]()%#,]/g, m => `\\${m}`)}`;
@@ -74,7 +93,7 @@ function selector(candidate: string): string {
 describe('tailwind colour utilities', () => {
   it('every colour class in the markup generates CSS with the theme', async () => {
     const css = readFileSync(join(APP_SRC, 'app.css'), 'utf8');
-    const compiler = await compile(css, { base: APP_SRC, onDependency: () => undefined });
+    const compiler = await compileTheme(css);
     const unknown: string[] = [];
     for (const [candidate, file] of candidates()) {
       if (NOT_CLASSES.has(candidate)) continue;
@@ -87,7 +106,7 @@ describe('tailwind colour utilities', () => {
 
   it('the short text colour names resolve to their theme tokens', async () => {
     const css = readFileSync(join(APP_SRC, 'app.css'), 'utf8');
-    const compiler = await compile(css, { base: APP_SRC, onDependency: () => undefined });
+    const compiler = await compileTheme(css);
     for (const name of ['primary', 'secondary', 'muted', 'heading']) {
       expect(compiler.build([`text-${name}`])).toContain(`color: var(--color-${name})`);
       expect(css).toContain(`--color-${name}: var(--text-${name});`);
