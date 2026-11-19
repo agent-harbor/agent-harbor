@@ -524,6 +524,12 @@ the replay.
   - Where the recorder's tools (`ah`, the agent CLI) are missing, the import
     fails with a message naming the recipe and the missing tool. It never
     falls back to stale or hand-written data.
+  - Page stories that show a whole session have a **scenario picker**, a
+    Storybook control listing the recordable scenarios (operator: "Having a
+    scenario picker in some stories is also a possibility"). Choosing one
+    re-renders the page from its recording. Picking one not yet recorded
+    shows a loading state while it records. Stories that demonstrate one
+    specific thing keep a fixed scenario.
   - _Observed:_ a test that a second resolution of the same scenario runs
     nothing, and that editing the scenario changes the cache key.
 
