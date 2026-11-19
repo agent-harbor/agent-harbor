@@ -33,8 +33,8 @@ not race, and keeps the result in `target/webui-recordings/<name>-<key>/`
 `--version` of `ah` and of the agent CLI, so a change to any of them records
 again. Later renders, story switches and test runs only read the cache.
 
-A machine without the recorder's tools (`ah`, `codex` or `claude`, `yq`, `jq`,
-`curl`, `git`, `python3`) fails the import with a message naming the recipe and
+A machine without the recorder's tools (`ah`, `codex` or `claude`, `curl`,
+`git`, `python3` with PyYAML) fails the import with a message naming the recipe and
 the missing tool. Nothing falls back to stale or hand-written data. Storybook
 and Vitest find the tools inside `nix develop`.
 

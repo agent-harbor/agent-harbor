@@ -72,7 +72,7 @@ const AGENT_TOOL: Record<string, { tool: string; env: string }> = {
   claude: { tool: 'claude', env: 'CLAUDE' },
 };
 /** What the recorder needs besides `ah` and the agent CLI. */
-const RECORDER_TOOLS = ['yq', 'jq', 'curl', 'git', 'python3'];
+const RECORDER_TOOLS = ['curl', 'git', 'python3'];
 
 export interface RecordableScenario {
   name: string;
@@ -202,7 +202,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
 
   const scenarios = (): RecordableScenario[] => {
     if (listed) return listed;
-    requireTool(INDEX, 'yq');
+    requireTool(INDEX, 'python3');
     const out = exec(join(repoRoot, RECORDER), ['--list']);
     listed = out
       .split('\n')
@@ -325,18 +325,26 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
           const tmp = join(cacheRoot, `.${id}.tmp-${process.pid}`);
           rmSync(tmp, { recursive: true, force: true });
           mkdirSync(tmp, { recursive: true });
-          await record(name, tmp, join(cacheRoot, `${id}.log`));
-          for (const file of Object.values(RECORDING_FILES)) {
-            if (!existsSync(join(tmp, file))) {
-              throw new Error(
-                `ah-recording:${name}: \`${RECIPE} ${name}\` wrote no ${file}; see ${join(cacheRoot, `${id}.log`)}`,
-              );
+          try {
+            await record(name, tmp, join(cacheRoot, `${id}.log`));
+            for (const file of Object.values(RECORDING_FILES)) {
+              if (!existsSync(join(tmp, file))) {
+                throw new Error(
+                  `ah-recording:${name}: \`${RECIPE} ${name}\` wrote no ${file}; see ${join(cacheRoot, `${id}.log`)}`,
+                );
+              }
             }
+            // A worker that broke a stale lock may have finished first: keep its
+            // recording rather than replace a directory others may be reading.
+            if (complete(dir)) return dir;
+            writeFileSync(join(tmp, COMPLETE), `${new Date().toISOString()}\n`);
+            rmSync(dir, { recursive: true, force: true });
+            renameSync(tmp, dir);
+            return dir;
+          } finally {
+            // A failed run leaves nothing a later resolution could take for a recording.
+            rmSync(tmp, { recursive: true, force: true });
           }
-          writeFileSync(join(tmp, COMPLETE), `${new Date().toISOString()}\n`);
-          rmSync(dir, { recursive: true, force: true });
-          renameSync(tmp, dir);
-          return dir;
         } finally {
           release();
         }

@@ -10,7 +10,7 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -43,7 +43,7 @@ beforeEach(() => {
   writeFileSync(join(root, 'scripts/record-webui-fixtures.sh'), '# recorder v1\n');
   writeFileSync(join(root, 'scripts/ahr-to-webui-fixtures.py'), '# exporter v1\n');
   writeFileSync(join(root, SCENARIO), 'name: demo\n');
-  for (const name of ['ah', 'codex', 'yq', 'jq', 'curl', 'git', 'python3']) tool(name);
+  for (const name of ['ah', 'codex', 'curl', 'git', 'python3']) tool(name);
 });
 
 afterEach(() => {
@@ -165,6 +165,32 @@ describe('wta_areq13 the ah-recording cache', () => {
     );
     expect(spawn).not.toHaveBeenCalled();
     expect(recordings.isRecorded('demo')).toBe(false);
+  });
+
+  it('a recording that fails halfway is not cached, and the next resolution records again', async () => {
+    // The recorder writes part of a recording, then fails.
+    const failing = vi.fn(
+      (_command: string, _args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+        const child = new EventEmitter();
+        const out = options.env?.['WEBUI_RECORDING_OUT'];
+        setTimeout(() => {
+          if (out) writeFileSync(join(out, RECORDING_FILES.meta), '{}');
+          child.emit('close', 1);
+        }, 5);
+        return child as unknown as ReturnType<NonNullable<RecordingCacheOptions['spawn']>>;
+      },
+    );
+    const { cache: recordings } = cache(failing as unknown as ReturnType<typeof fakeSpawn>);
+    await expect(recordings.ensure('demo')).rejects.toThrow(/exited 1/);
+    expect(recordings.isRecorded('demo')).toBe(false);
+    const cacheRoot = join(root, 'target/webui-recordings');
+    expect(readdirSync(cacheRoot).filter(entry => !entry.endsWith('.log'))).toEqual([]);
+
+    const spawn = fakeSpawn();
+    const { cache: retry } = cache(spawn);
+    await retry.ensure('demo');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(retry.isRecorded('demo')).toBe(true);
   });
 
   it('an unknown scenario names where recordable scenarios come from', async () => {

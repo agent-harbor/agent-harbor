@@ -48,7 +48,7 @@
 #        existing FIXTURE_SCRATCH without recording again),
 #        WEBUI_RECORDING_OUT (the output directory of the one scenario named;
 #        default: target/webui-recordings/manual/<name>).
-# Needs: yq, jq, curl, git, python3 (stdlib only).
+# Needs: curl, git, python3 with PyYAML (all in the nix dev shell).
 
 set -euo pipefail
 
@@ -68,25 +68,57 @@ agent_for_api() {
 # The parity scenario of each agent the recorder runs: session_format/<prefix>all_events.yaml.
 declare -A PARITY_PREFIX=([codex]=codex_ [claude]=claude_code_)
 
-# Prints `name<TAB>agent<TAB>file` for a scenario file the recorder can play, nothing otherwise.
-recordable() {
-  local file=$1 name api agent prompt
-  name=$(basename "$file" .yaml)
-  api=$(yq -r '.server.llmApiStyle // ""' "$file" 2>/dev/null) || return 0
-  agent=$(agent_for_api "$api") || return 0
-  prompt=$(yq -r '[.timeline[]? | select(.userInputs) | .userInputs[0].input][0] // ""' "$file" 2>/dev/null) || return 0
-  [[ -n $prompt ]] || return 0
-  printf '%s\t%s\t%s\n' "$name" "$agent" "$file"
+# The two keys the recorder reads from a scenario, as `api<TAB>prompt` per file
+# named (the prompt on one line; an empty field when absent or unreadable).
+# PyYAML comes with the dev shell's python3 (nix/package-sets/python-env.nix),
+# on its PYTHONPATH: `-P` keeps the current directory off sys.path, not -I.
+scenario_keys() { # scenario.yaml...
+  python3 -P -c '
+import sys, yaml
+for path in sys.argv[1:]:
+    api = prompt = ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = yaml.safe_load(f) or {}
+        server = doc.get("server") or {}
+        api = str(server.get("llmApiStyle") or "")
+        for step in doc.get("timeline") or []:
+            inputs = step.get("userInputs") if isinstance(step, dict) else None
+            if inputs:
+                first = inputs[0].get("input") if isinstance(inputs[0], dict) else None
+                prompt = " ".join(str(first or "").split())
+                break
+    except Exception:
+        api = prompt = ""
+    print(f"{api}\t{prompt}")
+' "$@"
+}
+
+# Prints `name<TAB>agent<TAB>file` for each scenario file the recorder can play.
+recordable() { # scenario.yaml...
+  local file api prompt agent
+  for file in "$@"; do
+    IFS=$'\t' read -r api prompt || break
+    agent=$(agent_for_api "$api") || continue
+    [[ -n $prompt ]] || continue
+    printf '%s\t%s\t%s\n' "$(basename "$file" .yaml)" "$agent" "$file"
+  done < <(scenario_keys "$@")
 }
 
 list_scenarios() {
-  local file agent
-  for file in "$WEBUI_STATE"/*.yaml; do recordable "$file"; done
+  local agent files=() file
+  for file in "$WEBUI_STATE"/*.yaml; do [[ -f $file ]] && files+=("$file"); done
   for agent in "${!PARITY_PREFIX[@]}"; do
     file="$SESSION_FORMAT/${PARITY_PREFIX[$agent]}all_events.yaml"
-    [[ -f $file ]] && recordable "$file"
-  done | sort
+    [[ -f $file ]] && files+=("$file")
+  done
+  recordable "${files[@]}" | sort
 }
+
+if ! python3 -P -c 'import yaml' 2>/dev/null; then
+  echo "$0: python3 has no PyYAML (the nix dev shell's has it: run inside \`nix develop\`)" >&2
+  exit 1
+fi
 
 if [[ ${1:-} == --list ]]; then
   list_scenarios | sed "s#\t$ROOT/#\t#"
@@ -223,8 +255,7 @@ EOF
 }
 
 first_prompt() { # scenario.yaml
-  yq -r '[.timeline[] | select(.userInputs) | .userInputs[0].input][0]' "$1" |
-    tr -s ' \n' ' ' | sed 's/ $//'
+  scenario_keys "$1" | cut -f2-
 }
 
 record_one() {
@@ -297,10 +328,13 @@ EOF
     timeout 600 "$AH" agent record --headless --out-file "$dir/session.ahr" \
     --notification-socket "$sock" --session-id "fixture-$name" --cols 120 --rows 36 -- \
     "${child[@]}") >"$dir/record.log" 2>&1 || rc=$?
-  [[ $rc == 0 ]] || echo "warning: $name: record exited $rc (see $dir/record.log)" >&2
-
   stop_started
   rm -rf "$sockdir"
+  # A recording that failed halfway is never exported: the plugin would cache it.
+  if [[ $rc != 0 ]]; then
+    echo "$name: \`ah agent record\` exited $rc (see $dir/record.log)" >&2
+    exit 1
+  fi
 
   # The native session file -> AHR, through the production importer.
   local native
@@ -309,13 +343,15 @@ EOF
   else
     native=$(ls -1t "$dir"/home/.claude/projects/*/*.jsonl 2>/dev/null | tail -1 || true)
   fi
-  if [[ -n $native ]]; then
-    env "${unset_args[@]}" "$AH" session import --agent "${agent/claude/claude-code}" \
-      --output "$dir/native.ahr" "$native" >"$dir/import.log" 2>&1 ||
-      echo "warning: $name: ah session import failed (see $dir/import.log)" >&2
-  else
-    echo "warning: $name: no native session file found" >&2
+  if [[ -z $native ]]; then
+    echo "$name: the agent wrote no native session file (see $dir/record.log)" >&2
+    exit 1
   fi
+  env "${unset_args[@]}" "$AH" session import --agent "${agent/claude/claude-code}" \
+    --output "$dir/native.ahr" "$native" >"$dir/import.log" 2>&1 || {
+    echo "$name: \`ah session import\` failed (see $dir/import.log)" >&2
+    exit 1
+  }
 }
 
 export_one() {
