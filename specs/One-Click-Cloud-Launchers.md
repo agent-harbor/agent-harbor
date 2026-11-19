@@ -458,10 +458,10 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
   - VPC firewall rules for TCP `22` (a required source range), `80`/`443` and UDP `9443`. A
     static external address is reserved and given to the instance for the same reason as on AWS.
 
-### First-boot UserData (AWS, GCP, Azure and OCI)
+### First-boot UserData (AWS, GCP, Azure, OCI, Hetzner and DigitalOcean)
 
 The launcher passes the instance a cloud-config document (AWS `UserData`, GCE `user-data`
-metadata) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
+metadata, Hetzner and DigitalOcean `user_data`) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
 template embeds; the validation test compares each template's document with the crate's. It
 writes:
 
@@ -470,7 +470,10 @@ writes:
   `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp` / `iid_azure` / `iid_oci`), an
   empty TLS pin (the hub's certificate does not exist yet), tenant `self-hosted`, project
   `default`, and the operator's SSH public key as the creator credential (user `admin`, limited
-  to the SSH source CIDR).
+  to the SSH source CIDR). Hetzner and DigitalOcean offer no signed instance identity (their
+  metadata service is unauthenticated), so their payload names `jwt_token`, the only method those
+  platforms support, with no token: the hub enrolls itself over loopback and its first-boot unit
+  mints the credential (amended M5).
 - `/etc/ah/hub-tls.env` (`AH_TLS_SANS`: the instance's public address, then the extra
   addresses), which the hub's certificate unit already reads.
 - `/etc/ah/hub-launcher.env` (`AH_TLS_MODE`, `AH_PUBLIC_DOMAIN`, `AH_ACME_EMAIL`,
@@ -481,12 +484,17 @@ writes:
   not yet done, so today the file is the launcher's half of the contract.
 - `fs_setup` for the data volume: an `ext4` file system labelled `ah-data` on the attached
   device, created only when the device holds no file system, so a retained volume re-attached to
-  a new instance keeps its contents.
+  a new instance keeps its contents. Hetzner and DigitalOcean name no device in advance (a
+  volume appears as `/dev/disk/by-id/scsi-0HC_Volume_<id>` or `scsi-0DO_Volume_<name>`), so
+  their document has no `fs_setup`; it writes `/etc/ah/ah-hub-volume-mount.sh` and
+  `ah-hub-volume-mount.service` instead and enables the unit with `runcmd` (amended M5; see
+  sections 4 and 5).
 
 Every value is restricted to characters that cannot inject lines into the environment files,
 and a launcher refuses what the module would refuse (ACME without a domain and an email, a lone
 certificate or key). The document stays well under 4 KiB (AWS's in-band limit of this crate is
-8 KiB, EC2's own 16 KiB in base64).
+8 KiB, EC2's own 16 KiB in base64), except on Hetzner and DigitalOcean, where it carries the
+mount script and stays under 12 KiB (their limits are 32 and 64 KiB; amended M5).
 
 Operator-supplied certificates are given as file paths only; fetching them from a cloud secret
 (an ARN) is not implemented.
@@ -524,25 +532,46 @@ Operator-supplied certificates are given as file paths only; fetching them from 
 ### 4. Hetzner Cloud
 
 - **Artifacts**:
-  - Portable Cloud-Init 1-click bundle: `packaging/cloud-launchers/hetzner/cloud-init.yaml`.
-  - `hcloud` CLI one-command launcher script: `packaging/cloud-launchers/hetzner/launch-hcloud.sh`.
+  - Portable Cloud-Init 1-click bundle: `packaging/cloud-launchers/hetzner/cloud-init.yaml`
+    (its `__AH_*__` markers are replaced by the operator or by the script).
+  - `hcloud` CLI one-command launcher script: `packaging/cloud-launchers/hetzner/launch-hcloud.sh`
+    (`--dry-run` validates and renders without running any `hcloud` command).
   - Terraform module: `packaging/cloud-launchers/terraform/hetzner/`.
+  - The appliance image is the newest snapshot labelled `agent-harbor-image=oss-hub-x86_64` or
+    `agent-harbor-image=oss-hub-arm64` (amended M5: Hetzner snapshots have no names; the label
+    values are provisional until the image pipeline publishes them).
 - **Provisioned Resources**:
-  - Hetzner Cloud Server (`cpx21` `x86_64` or `cax21` Ampere `arm64`).
-  - Hetzner Cloud Volume (`100 GiB`, `automount = false`, formatted and mounted at `/var/lib/ah`
-    by `ah-hub-volume-mount.service`).
-  - Hetzner Cloud Firewall allowing TCP `22`, `80`, `443`, and UDP `9443`.
+  - Hetzner Cloud Server (`cpx21` `x86_64` or `cax21` Ampere `arm64`) with a primary IPv4
+    created first (amended M5: the address is then known before the server, so it leads
+    `AH_TLS_SANS` as on AWS; it is not deleted with the server).
+  - Hetzner Cloud Volume (`100 GiB`, `automount = false`, not formatted by Hetzner; the guest's
+    `ah-hub-volume-mount.service` finds it by label `ah-data` or by
+    `/dev/disk/by-id/scsi-0HC_Volume_*`, creates an `ext4` file system labelled `ah-data` only
+    when the device holds no file system or partition table, and mounts it at `/var/lib/ah`
+    on every boot; amended M5). The Terraform module sets `prevent_destroy` on the Volume,
+    and deleting the server never removes it.
+  - Hetzner Cloud Firewall allowing TCP `22` (a required source range), `80`, `443`, and UDP
+    `9443`.
 
 ### 5. DigitalOcean
 
 - **Artifacts**:
-  - DigitalOcean 1-Click Droplet Marketplace image definition (`packaging/cloud-launchers/digitalocean/packer.pkr.hcl`
-    - Nix/systemd image builder).
-  - First-boot interactive MOTD & `doctl` one-liner (`packaging/cloud-launchers/digitalocean/README.md`).
+  - DigitalOcean 1-Click Droplet Marketplace image definition (`packaging/cloud-launchers/digitalocean/packer.pkr.hcl`).
+    Amended M5: it builds from an Ubuntu LTS base and installs the release `.deb` (pinned by
+    SHA-256) with the mount unit and the MOTD, not with a Nix image builder; the package
+    is an input (`hub_package_url`), so what the image contains is provisional.
+  - First-boot interactive MOTD (`motd/99-agent-harbor-hub`) and login prompt
+    (`motd/ah-hub-onboarding.sh`) that explain `sudo ah server bootstrap-token` and
+    `ah login --server https://<address> --bootstrap-token <token>`, and a `doctl` one-liner
+    (`packaging/cloud-launchers/digitalocean/README.md`).
   - Terraform module: `packaging/cloud-launchers/terraform/digitalocean/`.
 - **Provisioned Resources**:
-  - Droplet (`s-2vcpu-4gb` default) + attached DigitalOcean Block Storage Volume (`100 GiB`)
-    mounted at `/var/lib/ah` + Cloud Firewall + Reserved IP.
+  - Droplet (`s-2vcpu-4gb` default, `x86_64` only: Droplets have no Arm sizes) + attached
+    DigitalOcean Block Storage Volume (`100 GiB`, no initial file system) mounted at
+    `/var/lib/ah` by the same `ah-hub-volume-mount.service` (glob
+    `/dev/disk/by-id/scsi-0DO_Volume_*`) + Cloud Firewall (TCP `22` from a required range,
+    `80`, `443`, UDP `9443`, explicit outbound rules) + Reserved IP, which leads
+    `AH_TLS_SANS`. The Terraform module sets `prevent_destroy` on the volume.
 
 ### 6. Oracle Cloud Infrastructure (OCI)
 

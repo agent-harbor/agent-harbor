@@ -1,10 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! M3 and M4 verification of `milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org`:
+//! M3, M4 and M5 verification of `milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org`:
 //! the AWS CloudFormation, AWS Terraform, GCP Deployment Manager, GCP
 //! Terraform, Azure Bicep/ARM, Azure Terraform, OCI Resource Manager stack and
-//! OCI Terraform launcher templates under `packaging/cloud-launchers/` parse with
+//! OCI Terraform, Hetzner cloud-init, `hcloud` launcher script and Terraform, and
+//! DigitalOcean Packer and Terraform launcher templates under
+//! `packaging/cloud-launchers/` parse with
 //! real YAML and HCL parsers, enforce the security properties the spec
 //! requires (IMDSv2, Shielded VM, a retained data volume, the firewall ports),
 //! and embed first-boot UserData that is the same document this crate renders.
@@ -28,13 +30,15 @@ use std::path::PathBuf;
 
 use ah_cloud_bootstrap::launcher::{
     CpuArch, DATA_VOLUME_LABEL, GCP_IMAGE_PROJECT, HUB_LAUNCHER_ENV_PATH, HUB_TLS_ENV_PATH,
-    LauncherParams, TlsModeParam, default_data_volume_device, launcher_image, parse_env_file,
-    render_launcher_cloud_config, render_launcher_user_data,
+    LauncherParams, TlsModeParam, VOLUME_MOUNT_SCRIPT, VOLUME_MOUNT_SCRIPT_PATH,
+    VOLUME_MOUNT_UNIT_PATH, data_volume_discovery_glob, default_data_volume_device, launcher_image,
+    parse_env_file, render_launcher_cloud_config, render_launcher_user_data, volume_mount_unit,
 };
 use ah_cloud_bootstrap::{
     BootstrapPayload, GUEST_BOOTSTRAP_JSON_PATH, Platform, RenderedBootstrap, UserDataKind,
     base64_decode, spec_for,
 };
+use ah_process_output::ReliableOutput;
 use serde_yaml::Value;
 
 const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEY operator@example";
@@ -101,6 +105,10 @@ fn assert_same_cloud_config(platform: Platform, template_text: &str, params: &La
             let tp: BootstrapPayload = serde_json::from_str(content).expect("template payload");
             let rp: BootstrapPayload = serde_json::from_str(rcontent).expect("crate payload");
             assert_eq!(tp, rp, "bootstrap payload");
+        } else if path == VOLUME_MOUNT_SCRIPT_PATH || path == VOLUME_MOUNT_UNIT_PATH {
+            // Code, not variables: byte for byte (a parsed KEY=value map
+            // would ignore nearly all of it).
+            assert_eq!(content, rcontent, "content of {path}");
         } else {
             assert_eq!(
                 parse_env_file(content),
@@ -110,6 +118,7 @@ fn assert_same_cloud_config(platform: Platform, template_text: &str, params: &La
         }
     }
     assert_eq!(t.fs_setup, r.fs_setup, "data volume file system");
+    assert_eq!(t.runcmd, r.runcmd, "commands run at first boot");
     assert!(t.files.contains_key(HUB_TLS_ENV_PATH) && t.files.contains_key(HUB_LAUNCHER_ENV_PATH));
 }
 
@@ -117,6 +126,7 @@ struct CloudConfig {
     /// path -> (permissions, owner, content)
     files: BTreeMap<String, (String, String, String)>,
     fs_setup: Value,
+    runcmd: Value,
 }
 
 fn parse_cc(text: &str) -> CloudConfig {
@@ -142,6 +152,7 @@ fn parse_cc(text: &str) -> CloudConfig {
     CloudConfig {
         files,
         fs_setup: doc["fs_setup"].clone(),
+        runcmd: doc["runcmd"].clone(),
     }
 }
 
@@ -403,8 +414,15 @@ fn assert_image_mapping_is_complete() {
 /// UserData size: the cloud-config a template produces must stay well under
 /// the platform's ceiling, and AWS's base64 form under EC2's 16 KiB.
 fn assert_user_data_size(platform: Platform, text: &str) {
+    // Platforms that mount the volume with the embedded discovery script carry
+    // that script too (amended M5); their ceilings are 32 and 64 KiB.
+    let limit = if data_volume_discovery_glob(platform).is_some() {
+        12 * 1024
+    } else {
+        4 * 1024
+    };
     assert!(
-        text.len() < 4 * 1024,
+        text.len() < limit,
         "{} UserData is {} bytes",
         platform.id(),
         text.len()
@@ -1849,6 +1867,618 @@ fn check_oci_stack() {
 }
 
 // ---------------------------------------------------------------------------
+// Hetzner Cloud and DigitalOcean (M5)
+// ---------------------------------------------------------------------------
+
+/// The ports every launcher opens, with Hetzner's and DigitalOcean's world
+/// source covering IPv6 as well.
+fn expected_rules_dual_stack(ssh_source: &str) -> BTreeSet<Rule> {
+    let world = "0.0.0.0/0,::/0".to_string();
+    [
+        ("tcp", 22, ssh_source.to_string()),
+        ("tcp", 80, world.clone()),
+        ("tcp", 443, world.clone()),
+        ("udp", 9443, world),
+    ]
+    .into_iter()
+    .map(|(p, n, s)| (p.to_string(), n, s))
+    .collect()
+}
+
+/// The shared discovery-and-mount service: the one script and unit the
+/// launchers embed, the glob the provider links the volume under, and the
+/// guard that keeps a volume with data from being formatted.
+fn check_volume_mount_assets() {
+    // The crate's constant is the file; the unit names the hub units it must
+    // precede and is required by the ones that need the mount.
+    assert_eq!(VOLUME_MOUNT_SCRIPT, read("common/ah-hub-volume-mount.sh"));
+    let unit = read("common/ah-hub-volume-mount.service");
+    for must in [
+        "Before=ah-hub-first-boot.service",
+        "ah-fleet-hub.service",
+        "Type=oneshot",
+        "ExecStart=/etc/ah/ah-hub-volume-mount.sh",
+        "RequiredBy=ah-hub-first-boot.service ah-fleet-hub.service",
+        "Environment=AH_DATA_VOLUME_GLOB=@VOLUME_GLOB@",
+    ] {
+        assert!(unit.contains(must), "unit lacks {must}");
+    }
+    assert_eq!(
+        data_volume_discovery_glob(Platform::Hetzner),
+        Some("/dev/disk/by-id/scsi-0HC_Volume_*")
+    );
+    assert_eq!(
+        data_volume_discovery_glob(Platform::DigitalOcean),
+        Some("/dev/disk/by-id/scsi-0DO_Volume_*")
+    );
+    for platform in [Platform::Hetzner, Platform::DigitalOcean] {
+        assert!(volume_mount_unit(platform).unwrap().contains(&format!(
+            "AH_DATA_VOLUME_GLOB={}",
+            data_volume_discovery_glob(platform).unwrap()
+        )));
+    }
+
+    // The script: formats exactly once, only on the "nothing found" status of
+    // blkid, mounts nosuid/nodev at /var/lib/ah, and cannot be mistaken by the
+    // Terraform template language.
+    let s = VOLUME_MOUNT_SCRIPT;
+    assert_eq!(s.matches("mkfs.ext4").count(), 1, "one place formats");
+    let mkfs = s.find("mkfs.ext4").unwrap();
+    let guard = s.find("if has_signature \"$device\"").expect("format guard");
+    assert!(guard < mkfs, "the signature check precedes mkfs");
+    assert!(s.contains("blkid --probe") && s.contains("2) return 1"));
+    assert!(s.contains("-L \"$LABEL\"") && s.contains("LABEL=ah-data"));
+    assert!(s.contains("MOUNTPOINT=/var/lib/ah") && s.contains("nosuid,nodev"));
+    assert!(
+        s.contains("more than one volume"),
+        "an ambiguous match is fatal"
+    );
+    assert!(
+        !s.contains("${") && !s.contains("%{"),
+        "embeddable in .tftpl"
+    );
+    #[cfg(unix)]
+    {
+        for (what, args) in [
+            (
+                "bash",
+                vec![
+                    "-n",
+                    "../../packaging/cloud-launchers/common/ah-hub-volume-mount.sh",
+                ],
+            ),
+            (
+                "bash",
+                vec![
+                    "-n",
+                    "../../packaging/cloud-launchers/hetzner/launch-hcloud.sh",
+                ],
+            ),
+            (
+                "sh",
+                vec![
+                    "-n",
+                    "../../packaging/cloud-launchers/digitalocean/motd/99-agent-harbor-hub",
+                ],
+            ),
+            (
+                "sh",
+                vec![
+                    "-n",
+                    "../../packaging/cloud-launchers/digitalocean/motd/ah-hub-onboarding.sh",
+                ],
+            ),
+        ] {
+            let out = std::process::Command::new(what)
+                .args(&args)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .reliable_output()
+                .unwrap_or_else(|e| panic!("run {what}: {e}"));
+            assert!(
+                out.status.success(),
+                "{what} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+/// `hetzner/cloud-init.yaml`: the portable bundle, with its `__AH_*__` markers
+/// filled in, is the document the crate renders.
+fn check_hetzner_cloud_init() {
+    let text = read("hetzner/cloud-init.yaml");
+    assert!(text.starts_with("#cloud-config\n"));
+    let markers: BTreeSet<String> = text
+        .split("__AH_")
+        .skip(1)
+        .filter_map(|p| p.split_once("__"))
+        .map(|(n, _)| n.to_ascii_lowercase())
+        .filter(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        .collect();
+    let vars = tf_vars(&scenarios()[0], "ah-hub-1", CIDR);
+    assert_eq!(
+        markers,
+        vars.keys().map(|k| k.to_string()).collect::<BTreeSet<_>>(),
+        "markers == the module's template variables"
+    );
+    for p in scenarios() {
+        let mut filled = text.clone();
+        for (k, v) in tf_vars(&p, "ah-hub-1", CIDR) {
+            filled = filled.replace(&format!("__AH_{}__", k.to_ascii_uppercase()), &v);
+        }
+        assert!(!filled.contains("__AH_VM"), "every marker is filled");
+        assert_user_data_size(Platform::Hetzner, &filled);
+        assert_same_cloud_config(Platform::Hetzner, &filled, &p);
+    }
+}
+
+/// Run `launch-hcloud.sh --dry-run` (which runs no `hcloud` command: it only
+/// validates and renders) and return its status, stdout, stderr and the
+/// rendered user data.
+#[cfg(unix)]
+fn run_launch_script(args: &[&str]) -> (Option<i32>, String, String, Option<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("operator.pub");
+    std::fs::write(&key, format!("{KEY}\n")).unwrap();
+    let out_path = dir.path().join("user-data.yaml");
+    let script = root().join("hetzner/launch-hcloud.sh");
+    let output = std::process::Command::new("bash")
+        .arg(&script)
+        .arg("--dry-run")
+        .arg("--ssh-key-file")
+        .arg(&key)
+        .arg("--user-data-out")
+        .arg(&out_path)
+        .args(args)
+        .env_remove("HCLOUD_TOKEN")
+        .reliable_output()
+        .expect("run bash");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        std::fs::read_to_string(&out_path).ok(),
+    )
+}
+
+fn check_launch_hcloud() {
+    let script = read("hetzner/launch-hcloud.sh");
+    assert!(script.starts_with("#!/usr/bin/env bash\n"));
+    // The calls that create the resources, in dependency order, and none of
+    // the options that would let hcloud format or mount the volume itself.
+    let order = [
+        "hcloud firewall create",
+        "hcloud primary-ip create",
+        "hcloud volume create",
+        "hcloud server create",
+    ];
+    let pos: Vec<usize> = order
+        .iter()
+        .map(|c| script.find(c).unwrap_or_else(|| panic!("script lacks {c}")))
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "creation order");
+    // Comments may name the flags (the script explains why it omits them); only
+    // an executable line may not pass them.
+    let code: String = script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!code.contains("--automount") && !code.contains("--format"));
+    assert!(script.contains("--user-data-from-file") && script.contains("--primary-ipv4"));
+    assert!(
+        script.contains("--auto-delete=false"),
+        "the address outlives the server"
+    );
+    assert!(
+        !script.contains("hcloud volume delete \"$name-data\"\n"),
+        "never deletes the volume"
+    );
+    for (arch, ty) in [(CpuArch::X86_64, "cpx21"), (CpuArch::Arm64, "cax21")] {
+        let img = launcher_image(Platform::Hetzner, arch).unwrap();
+        assert_eq!(img.default_machine_type, ty);
+        assert!(script.contains(&format!("server_type={ty}")));
+        assert!(script.contains(img.image_ref), "{}", img.image_ref);
+    }
+    for rule in [
+        r#""port":"22""#,
+        r#""port":"80""#,
+        r#""port":"443""#,
+        r#"{"direction":"in","protocol":"udp","port":"9443""#,
+    ] {
+        assert!(script.contains(rule), "firewall rule {rule}");
+    }
+
+    #[cfg(unix)]
+    {
+        // Dry run: the script's rendering is the crate's, for both scenarios
+        // (the dry-run address is the documentation address 192.0.2.1).
+        let mut p = params("ah-hub-1", TlsModeParam::Auto, "", "", &["192.0.2.1"]);
+        let (code, stdout, stderr, ud) =
+            run_launch_script(&["--name", "ah-hub-1", "--ssh-cidr", CIDR]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.contains("no hcloud command was run"), "{stdout}");
+        assert_same_cloud_config(Platform::Hetzner, &ud.expect("user data written"), &p);
+
+        p = params(
+            "ah-hub-1",
+            TlsModeParam::Acme,
+            "ah.example.com",
+            "ops@example.com",
+            &["192.0.2.1", "hub.tailnet.example"],
+        );
+        let (code, _, stderr, ud) = run_launch_script(&[
+            "--name",
+            "ah-hub-1",
+            "--ssh-cidr",
+            CIDR,
+            "--tls-mode",
+            "acme",
+            "--domain",
+            "ah.example.com",
+            "--acme-email",
+            "ops@example.com",
+            "--tls-san",
+            "hub.tailnet.example",
+        ]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_same_cloud_config(Platform::Hetzner, &ud.unwrap(), &p);
+
+        // Several SSH ranges become one JSON array.
+        let (code, _, stderr, ud) =
+            run_launch_script(&["--ssh-cidr", CIDR, "--ssh-cidr", "198.51.100.0/24"]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let cc = parse_cc(&ud.unwrap());
+        let payload: BootstrapPayload =
+            serde_json::from_str(&cc.files[GUEST_BOOTSTRAP_JSON_PATH].2).unwrap();
+        assert_eq!(
+            payload.creator.ssh_from_cidrs,
+            [CIDR.to_string(), "198.51.100.0/24".to_string()]
+        );
+
+        // What the module would refuse, or could inject, is refused (status 2)
+        // before anything is created.
+        for bad in [
+            vec![],                                        // no SSH range: never open to the world
+            vec!["--ssh-cidr", "10.0.0.0/8\"],\"x\":[\""], // JSON injection
+            vec![
+                "--ssh-cidr",
+                CIDR,
+                "--domain",
+                "a.example\nAH_TLS_MODE=custom",
+            ],
+            vec!["--ssh-cidr", CIDR, "--domain", "ah.example.com"], // ACME without an email
+            vec!["--ssh-cidr", CIDR, "--cert-file", "/etc/c.pem"],  // a lone certificate
+            vec!["--ssh-cidr", CIDR, "--arch", "riscv"],
+            vec!["--ssh-cidr", CIDR, "--name", "x y"],
+            vec!["--ssh-cidr", CIDR, "--tls-san", "1.2.3.4,evil"],
+        ] {
+            let (code, _, stderr, ud) = run_launch_script(&bad);
+            assert_eq!(code, Some(2), "{bad:?}: {stderr}");
+            assert!(ud.is_none(), "{bad:?} wrote user data");
+        }
+    }
+}
+
+fn check_terraform_hetzner() {
+    let dir = "terraform/hetzner";
+    let main = tf::parse(&format!("{dir}/main.tf"));
+    let vars = tf::parse(&format!("{dir}/variables.tf"));
+    tf::parse(&format!("{dir}/versions.tf"));
+    tf::parse(&format!("{dir}/outputs.tf"));
+    let def = |v: &str| {
+        tf::text(tf::attr(
+            tf::labeled(&vars, "variable", &[v]).body(),
+            "default",
+        ))
+    };
+
+    // Both server types, with architecture and image selectors from the
+    // crate's mapping.
+    let x86 = launcher_image(Platform::Hetzner, CpuArch::X86_64).unwrap();
+    let arm = launcher_image(Platform::Hetzner, CpuArch::Arm64).unwrap();
+    assert_eq!(
+        (x86.default_machine_type, arm.default_machine_type),
+        ("cpx21", "cax21")
+    );
+    assert_eq!(def("server_type"), x86.default_machine_type);
+    let cond = tf::text(tf::attr(
+        tf::blocks(
+            tf::labeled(&vars, "variable", &["server_type"]).body(),
+            "validation",
+        )[0]
+        .body(),
+        "condition",
+    ));
+    assert!(cond.contains("cpx21") && cond.contains("cax21"));
+    let locals: String = tf::blocks(&main, "locals")
+        .iter()
+        .flat_map(|l| {
+            l.body().attributes().map(|a| format!("{} = {}", a.key(), tf::text(a.expr())))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(locals.contains(&format!(
+        "var.server_type == \"{}\"",
+        arm.default_machine_type
+    )));
+    assert!(locals.contains(x86.image_ref) && locals.contains(arm.image_ref));
+    assert!(
+        locals.contains("hcloud_primary_ip.hub.ip_address")
+            && locals.contains("var.tls_extra_sans")
+    );
+    assert!(locals.contains("\"arm\"") && locals.contains("\"x86\""));
+
+    // Server: firewall, the pre-created primary IPv4, the TLS preconditions.
+    let inst = tf::labeled(&main, "resource", &["hcloud_server", "hub"]);
+    assert_eq!(
+        tf::text(tf::attr(inst.body(), "server_type")),
+        "var.server_type"
+    );
+    assert!(tf::text(tf::attr(inst.body(), "firewall_ids")).contains("hcloud_firewall.hub.id"));
+    let net = tf::blocks(inst.body(), "public_net")[0].body();
+    assert_eq!(tf::text(tf::attr(net, "ipv4")), "hcloud_primary_ip.hub.id");
+    assert_tls_preconditions(inst);
+    let ip = tf::labeled(&main, "resource", &["hcloud_primary_ip", "hub"]);
+    assert_eq!(tf::text(tf::attr(ip.body(), "auto_delete")), "false");
+
+    // Retained Volume, attached without automount, and not formatted by
+    // Hetzner (the guest service formats it only when blank).
+    let vol = tf::labeled(&main, "resource", &["hcloud_volume", "data"]);
+    assert!(
+        prevent_destroy(vol),
+        "data volume survives terraform destroy"
+    );
+    assert!(
+        !tf::has_attr(vol.body(), "format"),
+        "formatting is the guest's, when blank"
+    );
+    assert!(!tf::has_attr(vol.body(), "automount"));
+    assert_eq!(def("data_volume_size_gb"), "100");
+    let att = tf::labeled(&main, "resource", &["hcloud_volume_attachment", "data"]);
+    assert_eq!(tf::text(tf::attr(att.body(), "automount")), "false");
+    assert_eq!(
+        tf::text(tf::attr(att.body(), "volume_id")),
+        "hcloud_volume.data.id"
+    );
+    assert_eq!(
+        tf::text(tf::attr(att.body(), "server_id")),
+        "hcloud_server.hub.id"
+    );
+
+    // Firewall.
+    let fw = tf::labeled(&main, "resource", &["hcloud_firewall", "hub"]);
+    let rules: BTreeSet<Rule> = tf::blocks(fw.body(), "rule")
+        .into_iter()
+        .map(|r| {
+            let b = r.body();
+            assert_eq!(tf::text(tf::attr(b, "direction")), "in");
+            let src = tf::text(tf::attr(b, "source_ips"));
+            let src = if src == "var.ssh_source_ranges" {
+                src
+            } else {
+                tf::strings(tf::attr(b, "source_ips")).join(",")
+            };
+            (
+                tf::text(tf::attr(b, "protocol")),
+                tf::text(tf::attr(b, "port")).parse().unwrap(),
+                src,
+            )
+        })
+        .collect();
+    assert_eq!(rules, expected_rules_dual_stack("var.ssh_source_ranges"));
+    assert_required_variable(&vars, "ssh_source_ranges");
+    assert_required_variable(&vars, "ssh_public_key");
+    assert_tls_variables(&vars);
+
+    check_tftpl(
+        dir,
+        Platform::Hetzner,
+        inst,
+        "${path.module}/user-data.yaml.tftpl",
+        false,
+    );
+}
+
+fn check_terraform_digitalocean() {
+    let dir = "terraform/digitalocean";
+    let main = tf::parse(&format!("{dir}/main.tf"));
+    let vars = tf::parse(&format!("{dir}/variables.tf"));
+    tf::parse(&format!("{dir}/versions.tf"));
+    tf::parse(&format!("{dir}/outputs.tf"));
+    let def = |v: &str| {
+        tf::text(tf::attr(
+            tf::labeled(&vars, "variable", &[v]).body(),
+            "default",
+        ))
+    };
+
+    let x86 = launcher_image(Platform::DigitalOcean, CpuArch::X86_64).unwrap();
+    assert!(
+        launcher_image(Platform::DigitalOcean, CpuArch::Arm64).is_none(),
+        "Droplets have no Arm sizes"
+    );
+    assert_eq!(def("size"), x86.default_machine_type);
+    assert_eq!(def("image"), x86.image_ref);
+    assert_eq!(def("data_volume_size_gb"), "100");
+
+    // Droplet: the volume is attached at creation, the reserved IP leads the
+    // certificate's addresses.
+    let inst = tf::labeled(&main, "resource", &["digitalocean_droplet", "hub"]);
+    assert!(tf::text(tf::attr(inst.body(), "volume_ids")).contains("digitalocean_volume.data.id"));
+    assert_tls_preconditions(inst);
+    let locals = tf::blocks(&main, "locals")[0].body();
+    let sans = tf::text(tf::attr(locals, "tls_sans"));
+    assert!(
+        sans.contains("digitalocean_reserved_ip.hub.ip_address")
+            && sans.contains("var.tls_extra_sans")
+    );
+    let assign = tf::labeled(
+        &main,
+        "resource",
+        &["digitalocean_reserved_ip_assignment", "hub"],
+    );
+    assert_eq!(
+        tf::text(tf::attr(assign.body(), "droplet_id")),
+        "digitalocean_droplet.hub.id"
+    );
+
+    // Retained Block Storage volume, no initial file system.
+    let vol = tf::labeled(&main, "resource", &["digitalocean_volume", "data"]);
+    assert!(
+        prevent_destroy(vol),
+        "data volume survives terraform destroy"
+    );
+    assert!(!tf::has_attr(vol.body(), "initial_filesystem_type"));
+    assert_eq!(
+        tf::text(tf::attr(vol.body(), "size")),
+        "var.data_volume_size_gb"
+    );
+
+    // Cloud Firewall: the same ports as every launcher, and explicit outbound
+    // rules (DigitalOcean denies outbound traffic no rule allows).
+    let fw = tf::labeled(&main, "resource", &["digitalocean_firewall", "hub"]);
+    let inbound = firewall_rules_hcl_do(fw);
+    assert_eq!(inbound, expected_rules_dual_stack("var.ssh_source_ranges"));
+    assert!(tf::blocks(fw.body(), "outbound_rule").len() >= 2);
+    assert_required_variable(&vars, "ssh_source_ranges");
+    assert_required_variable(&vars, "ssh_public_key");
+    assert_tls_variables(&vars);
+
+    check_tftpl(
+        dir,
+        Platform::DigitalOcean,
+        inst,
+        "${path.module}/user-data.yaml.tftpl",
+        false,
+    );
+}
+
+fn firewall_rules_hcl_do(fw: &hcl::Block) -> BTreeSet<Rule> {
+    tf::blocks(fw.body(), "inbound_rule")
+        .into_iter()
+        .map(|r| {
+            let b = r.body();
+            let src = tf::text(tf::attr(b, "source_addresses"));
+            let src = if src == "var.ssh_source_ranges" {
+                src
+            } else {
+                tf::strings(tf::attr(b, "source_addresses")).join(",")
+            };
+            (
+                tf::text(tf::attr(b, "protocol")),
+                tf::text(tf::attr(b, "port_range")).parse().unwrap(),
+                src,
+            )
+        })
+        .collect()
+}
+
+/// `digitalocean/packer.pkr.hcl` and the SSH onboarding it installs.
+fn check_digitalocean_image() {
+    let packer = tf::parse("digitalocean/packer.pkr.hcl");
+    let x86 = launcher_image(Platform::DigitalOcean, CpuArch::X86_64).unwrap();
+    let var_default = |v: &str| {
+        tf::text(tf::attr(
+            tf::labeled(&packer, "variable", &[v]).body(),
+            "default",
+        ))
+    };
+    assert_eq!(var_default("size"), x86.default_machine_type);
+    // An image is built from a release on purpose: no default package.
+    assert_required_variable(&packer, "hub_package_url");
+    assert_required_variable(&packer, "hub_package_sha256");
+    assert!(
+        tf::text(tf::attr(
+            tf::labeled(&packer, "variable", &["do_token"]).body(),
+            "sensitive"
+        )) == "true"
+    );
+    let source = tf::labeled(&packer, "source", &["digitalocean", "oss_hub"]);
+    assert!(tf::text(tf::attr(source.body(), "snapshot_name")).contains(x86.image_ref));
+    assert_eq!(
+        tf::blocks(
+            tf::labeled(&packer, "packer", &[]).body(),
+            "required_plugins"
+        )
+        .len(),
+        1
+    );
+
+    let build = tf::blocks(&packer, "build")[0];
+    let provisioners = tf::blocks(build.body(), "provisioner");
+    let files: Vec<String> = provisioners
+        .iter()
+        .filter(|p| p.labels()[0].as_str() == "file")
+        .map(|p| tf::text(tf::attr(p.body(), "source")))
+        .collect();
+    for (src, dest) in [
+        (
+            "common/ah-hub-volume-mount.sh",
+            "/tmp/ah-hub-volume-mount.sh",
+        ),
+        (
+            "common/ah-hub-volume-mount.service",
+            "/tmp/ah-hub-volume-mount.service",
+        ),
+        ("motd/99-agent-harbor-hub", "/tmp/99-agent-harbor-hub"),
+        ("motd/ah-hub-onboarding.sh", "/tmp/ah-hub-onboarding.sh"),
+    ] {
+        assert!(
+            files.iter().any(|f| f.contains(src)),
+            "packer uploads {src}"
+        );
+        let rel = if src.starts_with("common") {
+            src.to_string()
+        } else {
+            format!("digitalocean/{src}")
+        };
+        assert!(root().join(&rel).is_file(), "{rel} exists");
+        assert!(provisioners.iter().any(|p| p.labels()[0].as_str() == "file"
+            && tf::text(tf::attr(p.body(), "destination")) == dest));
+    }
+    let shell = provisioners
+        .iter()
+        .find(|p| p.labels()[0].as_str() == "shell")
+        .expect("shell provisioner");
+    let inline = tf::strings(tf::attr(shell.body(), "inline")).join("\n");
+    for must in [
+        "sha256sum -c",
+        "systemctl enable ah-hub-volume-mount.service",
+        "/etc/update-motd.d/99-agent-harbor-hub",
+        "/etc/profile.d/ah-hub-onboarding.sh",
+        "cloud-init clean",
+        // The image's unit is the one the launchers embed, with this glob.
+        data_volume_discovery_glob(Platform::DigitalOcean).unwrap(),
+        "@VOLUME_GLOB@",
+    ] {
+        assert!(inline.contains(must), "image build lacks {must}");
+    }
+
+    // The interactive SSH MOTD tells the operator how to claim the hub.
+    let motd = read("digitalocean/motd/99-agent-harbor-hub");
+    for must in [
+        "sudo ah server bootstrap-token",
+        "ah login --server https://",
+        "--bootstrap-token",
+        "/var/lib/ah/bootstrap/redeemed.marker",
+        "mountpoint -q /var/lib/ah",
+        "/etc/ah/hub-tls.env",
+    ] {
+        assert!(motd.contains(must), "MOTD lacks {must}");
+    }
+    assert!(
+        !motd.contains("source ") && !motd.contains(". /etc"),
+        "env files are data, never sourced"
+    );
+    let onboarding = read("digitalocean/motd/ah-hub-onboarding.sh");
+    assert!(
+        onboarding.contains("[ -t 0 ]") && onboarding.contains("sudo ah server bootstrap-token")
+    );
+    assert!(read("digitalocean/README.md").contains("doctl compute droplet create"));
+}
+
+// ---------------------------------------------------------------------------
 // The required test, and the properties of the parameter mapping it relies on
 // ---------------------------------------------------------------------------
 
@@ -1937,5 +2567,38 @@ fn test_azure_and_oci_cloud_launcher_templates_validate() {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+}
+
+#[test]
+fn test_hetzner_and_digitalocean_cloud_launcher_templates_validate() {
+    check_volume_mount_assets();
+    check_hetzner_cloud_init();
+    check_launch_hcloud();
+    check_terraform_hetzner();
+    check_digitalocean_image();
+    check_terraform_digitalocean();
+
+    // First-boot payloads render for both platforms as plain UTF-8 (the carrier
+    // of both clouds), under their ceilings, and enroll with the only method
+    // those platforms support. The volume is mounted by the discovery unit, not
+    // by cloud-init's fs_setup.
+    let p = &scenarios()[1];
+    for platform in [Platform::Hetzner, Platform::DigitalOcean] {
+        match render_launcher_user_data(platform, p).unwrap() {
+            RenderedBootstrap::UserData { bytes, kind } => {
+                assert_eq!(kind, UserDataKind::Utf8);
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.starts_with("#cloud-config\n"));
+                assert!(text.len() < spec_for(platform).max_user_data_bytes as usize);
+                assert_user_data_size(platform, &text);
+                // (the script embeds a comment naming fs_setup; the key must be absent)
+                assert!(!text.contains("\nfs_setup:"));
+                assert!(text.contains("ah-hub-volume-mount.service"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let payload = p.bootstrap_payload(platform).unwrap();
+        assert!(spec_for(platform).enrollment_methods.contains(&payload.enrollment.method));
     }
 }

@@ -142,6 +142,30 @@ pub const LAUNCHER_IMAGES: &[LauncherImage] = &[
         default_machine_type: "VM.Standard.A1.Flex",
         image_ref: "agent-harbor-oss-hub-arm64",
     },
+    // Hetzner: snapshots have no names, so the image is the newest snapshot
+    // whose label matches this selector (hcloud's `--selector`); the server
+    // type decides the architecture (amended M5).
+    LauncherImage {
+        platform: Platform::Hetzner,
+        arch: CpuArch::X86_64,
+        default_machine_type: "cpx21",
+        image_ref: "agent-harbor-image=oss-hub-x86_64",
+    },
+    LauncherImage {
+        platform: Platform::Hetzner,
+        arch: CpuArch::Arm64,
+        default_machine_type: "cax21",
+        image_ref: "agent-harbor-image=oss-hub-arm64",
+    },
+    // DigitalOcean: x86_64 only (Droplets have no Arm sizes). The reference is
+    // the Marketplace / custom-image slug; provisional until the image is
+    // published.
+    LauncherImage {
+        platform: Platform::DigitalOcean,
+        arch: CpuArch::X86_64,
+        default_machine_type: "s-2vcpu-4gb",
+        image_ref: "agent-harbor-oss-hub",
+    },
 ];
 
 /// The image a launcher for `platform` and `arch` boots, if one is mapped.
@@ -153,7 +177,8 @@ pub fn launcher_image(platform: Platform, arch: CpuArch) -> Option<&'static Laun
 /// `/dev/sdf` attachment as a symlink (an NVMe device on Nitro instances);
 /// GCP exposes a stable `google-<device_name>` link; Azure's udev rules link a
 /// data disk by its LUN (`lun = 0`); an OCI paravirtualized attachment made
-/// with `device = "/dev/oracleoci/oraclevdb"` appears under that name.
+/// with `device = "/dev/oracleoci/oraclevdb"` appears under that name. Hetzner
+/// and DigitalOcean have none (see [`data_volume_discovery_glob`]).
 pub fn default_data_volume_device(platform: Platform) -> Option<&'static str> {
     match platform {
         Platform::Aws => Some("/dev/sdf"),
@@ -162,6 +187,42 @@ pub fn default_data_volume_device(platform: Platform) -> Option<&'static str> {
         Platform::Oci => Some("/dev/oracleoci/oraclevdb"),
         _ => None,
     }
+}
+
+/// The by-id glob under which the provider links an attached volume, for the
+/// platforms that cannot name the device in advance (Hetzner links
+/// `scsi-0HC_Volume_<id>`, DigitalOcean `scsi-0DO_Volume_<name>`). Those
+/// launchers mount it with `ah-hub-volume-mount.service` instead of
+/// cloud-init's `fs_setup` (amended M5); see [`VOLUME_MOUNT_SCRIPT`].
+pub fn data_volume_discovery_glob(platform: Platform) -> Option<&'static str> {
+    match platform {
+        Platform::Hetzner => Some("/dev/disk/by-id/scsi-0HC_Volume_*"),
+        Platform::DigitalOcean => Some("/dev/disk/by-id/scsi-0DO_Volume_*"),
+        _ => None,
+    }
+}
+
+/// Where the discovery-and-mount script is written in the guest.
+pub const VOLUME_MOUNT_SCRIPT_PATH: &str = "/etc/ah/ah-hub-volume-mount.sh";
+
+/// Where the unit that runs it is written in the guest.
+pub const VOLUME_MOUNT_UNIT_PATH: &str = "/etc/systemd/system/ah-hub-volume-mount.service";
+
+/// The script `ah-hub-volume-mount.service` runs: find the volume, format it
+/// only when it holds no file system, mount it at [`DATA_VOLUME_MOUNT`]. The
+/// file under `packaging/cloud-launchers/common/` is the one source; the
+/// launcher templates embed copies and the validation test compares them.
+pub const VOLUME_MOUNT_SCRIPT: &str =
+    include_str!("../../../packaging/cloud-launchers/common/ah-hub-volume-mount.sh");
+
+/// The unit, with `@VOLUME_GLOB@` standing for the provider's glob.
+pub const VOLUME_MOUNT_UNIT_TEMPLATE: &str =
+    include_str!("../../../packaging/cloud-launchers/common/ah-hub-volume-mount.service");
+
+/// The unit for `platform`, with its by-id glob filled in.
+pub fn volume_mount_unit(platform: Platform) -> Option<String> {
+    data_volume_discovery_glob(platform)
+        .map(|glob| VOLUME_MOUNT_UNIT_TEMPLATE.replace("@VOLUME_GLOB@", glob))
 }
 
 /// TLS mode a launcher asks for. `Auto` leaves `tls.mode` unset, so the
@@ -419,6 +480,12 @@ impl LauncherParams {
             Platform::Gcp => EnrollmentMethod::IidGcp,
             Platform::Azure => EnrollmentMethod::IidAzure,
             Platform::Oci => EnrollmentMethod::IidOci,
+            // Hetzner and DigitalOcean offer no signed instance identity
+            // (their metadata service is unauthenticated), so the hub's own
+            // payload names the only method those platforms support and
+            // carries no token: the hub enrolls itself over loopback and its
+            // first-boot unit mints the credential (amended M5).
+            Platform::Hetzner | Platform::DigitalOcean => EnrollmentMethod::JwtToken,
             other => return Err(LauncherError::NoLauncher(other.id())),
         };
         Ok(BootstrapPayload::new(
@@ -487,7 +554,9 @@ fn file_entry(path: &str, perms: &str, content: String) -> Value {
 }
 
 /// Render the launcher's cloud-config for `platform`: the bootstrap payload,
-/// the two environment files and the data volume's file system.
+/// the two environment files and the data volume's file system (`fs_setup`
+/// where the device is fixed; on Hetzner and DigitalOcean the script and unit
+/// that discover, format when blank, and mount it, enabled by `runcmd`).
 ///
 /// Returns the exact document (before any transport encoding). Use
 /// [`render_launcher_user_data`] for the carrier form.
@@ -496,29 +565,58 @@ pub fn render_launcher_cloud_config(
     params: &LauncherParams,
 ) -> Result<String, LauncherError> {
     params.validate()?;
-    let device =
-        default_data_volume_device(platform).ok_or(LauncherError::NoLauncher(platform.id()))?;
+    // Either a fixed device cloud-init formats (`fs_setup`) or a provider that
+    // names the volume only after attachment, mounted by the discovery unit.
+    let fixed_device = default_data_volume_device(platform);
+    let discovery_unit = volume_mount_unit(platform);
+    if fixed_device.is_none() && discovery_unit.is_none() {
+        return Err(LauncherError::NoLauncher(platform.id()));
+    }
     let payload = params.bootstrap_payload(platform)?;
     let json = serde_json::to_string(&payload).map_err(RenderError::SerializeJson)?;
 
+    let mut files = vec![
+        file_entry(GUEST_BOOTSTRAP_JSON_PATH, "0600", json),
+        file_entry(HUB_TLS_ENV_PATH, "0600", params.tls_env()),
+        file_entry(HUB_LAUNCHER_ENV_PATH, "0644", params.launcher_env()),
+    ];
+    if let Some(unit) = discovery_unit {
+        files.push(file_entry(
+            VOLUME_MOUNT_SCRIPT_PATH,
+            "0755",
+            VOLUME_MOUNT_SCRIPT.to_string(),
+        ));
+        files.push(file_entry(VOLUME_MOUNT_UNIT_PATH, "0644", unit));
+    }
     let mut doc = Mapping::new();
-    doc.insert(
-        s("write_files"),
-        Value::Sequence(vec![
-            file_entry(GUEST_BOOTSTRAP_JSON_PATH, "0600", json),
-            file_entry(HUB_TLS_ENV_PATH, "0600", params.tls_env()),
-            file_entry(HUB_LAUNCHER_ENV_PATH, "0644", params.launcher_env()),
-        ]),
-    );
-    // `overwrite` is left at cloud-init's default (false): a volume that
-    // already holds a file system (a retained volume re-attached to a new
-    // instance) is never reformatted.
-    let mut fs = Mapping::new();
-    fs.insert(s("label"), s(DATA_VOLUME_LABEL));
-    fs.insert(s("filesystem"), s("ext4"));
-    fs.insert(s("device"), s(device));
-    fs.insert(s("partition"), s("none"));
-    doc.insert(s("fs_setup"), Value::Sequence(vec![Value::Mapping(fs)]));
+    doc.insert(s("write_files"), Value::Sequence(files));
+    if let Some(device) = fixed_device {
+        // `overwrite` is left at cloud-init's default (false): a volume that
+        // already holds a file system (a retained volume re-attached to a new
+        // instance) is never reformatted.
+        let mut fs = Mapping::new();
+        fs.insert(s("label"), s(DATA_VOLUME_LABEL));
+        fs.insert(s("filesystem"), s("ext4"));
+        fs.insert(s("device"), s(device));
+        fs.insert(s("partition"), s("none"));
+        doc.insert(s("fs_setup"), Value::Sequence(vec![Value::Mapping(fs)]));
+    } else {
+        // The unit mounts the volume (formatting it only when blank) on this
+        // and every later boot.
+        let cmd = |args: &[&str]| Value::Sequence(args.iter().map(|a| s(a)).collect());
+        doc.insert(
+            s("runcmd"),
+            Value::Sequence(vec![
+                cmd(&["systemctl", "daemon-reload"]),
+                cmd(&[
+                    "systemctl",
+                    "enable",
+                    "--now",
+                    "ah-hub-volume-mount.service",
+                ]),
+            ]),
+        );
+    }
 
     let yaml = serde_yaml::to_string(&Value::Mapping(doc)).map_err(RenderError::SerializeYaml)?;
     let text = format!("#cloud-config\n{yaml}");
@@ -535,7 +633,7 @@ pub fn render_launcher_cloud_config(
 }
 
 /// Render the launcher's UserData in the platform's carrier form (base64 on
-/// AWS, Azure and OCI, plain UTF-8 on GCP).
+/// AWS, Azure and OCI, plain UTF-8 on GCP, Hetzner and DigitalOcean).
 pub fn render_launcher_user_data(
     platform: Platform,
     params: &LauncherParams,
@@ -628,6 +726,29 @@ mod tests {
     }
 
     #[test]
+    fn hetzner_and_digitalocean_launchers_are_mapped() {
+        for platform in [Platform::Hetzner, Platform::DigitalOcean] {
+            assert!(launcher_image(platform, CpuArch::X86_64).is_some());
+            // No fixed device: the volume is discovered and mounted by the unit.
+            assert!(default_data_volume_device(platform).is_none());
+            assert!(volume_mount_unit(platform).unwrap().contains("by-id/scsi-0"));
+            let doc = render_launcher_cloud_config(platform, &base()).unwrap();
+            assert!(
+                doc.contains(VOLUME_MOUNT_UNIT_PATH) && doc.contains("runcmd"),
+                "{doc}"
+            );
+            // The script's comments mention fs_setup; the document must not have the key.
+            assert!(!doc.contains("\nfs_setup:"), "{doc}");
+        }
+        assert!(launcher_image(Platform::Hetzner, CpuArch::Arm64).is_some());
+        // DigitalOcean has no Arm Droplets.
+        assert!(launcher_image(Platform::DigitalOcean, CpuArch::Arm64).is_none());
+        // The script embeds in a Terraform template: no interpolation syntax.
+        assert!(!VOLUME_MOUNT_SCRIPT.contains("${") && !VOLUME_MOUNT_SCRIPT.contains("%{"));
+        assert!(volume_mount_unit(Platform::Aws).is_none());
+    }
+
+    #[test]
     fn user_data_is_small_and_per_carrier() {
         let mut p = base();
         p.tls_sans = vec!["203.0.113.7".into()];
@@ -642,8 +763,12 @@ mod tests {
             RenderedBootstrap::UserData { kind, .. } => assert_eq!(kind, UserDataKind::Utf8),
             other => panic!("unexpected {other:?}"),
         }
+        match render_launcher_user_data(Platform::Hetzner, &p).unwrap() {
+            RenderedBootstrap::UserData { kind, .. } => assert_eq!(kind, UserDataKind::Utf8),
+            other => panic!("unexpected {other:?}"),
+        }
         assert!(matches!(
-            render_launcher_user_data(Platform::Hetzner, &p),
+            render_launcher_user_data(Platform::Ovh, &p),
             Err(LauncherError::NoLauncher(_))
         ));
     }
