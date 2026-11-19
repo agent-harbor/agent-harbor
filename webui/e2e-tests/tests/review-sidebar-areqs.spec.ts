@@ -50,7 +50,10 @@ test.describe('changes sidebar: AREQs', () => {
     await page.goto('/changes?scope=branch&session=ux-ledger');
     const card = page.getByTestId(`areq-card-${PROPOSED}`);
     await expect(card).toBeVisible();
-    await expect(page.getByRole('tab', { name: /AReqs/ })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('tab', { name: /Requirements/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
 
     await page.getByTestId(`areq-reword-${PROPOSED}`).click();
     await page.getByTestId(`areq-editor-${PROPOSED}`).fill('Reworded by the operator.');

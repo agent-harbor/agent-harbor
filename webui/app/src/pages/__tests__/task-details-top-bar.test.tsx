@@ -15,6 +15,7 @@
  *  - the Terminal view downloads the terminal's text, built in the browser.
  */
 
+import { richFeedbackRequests } from '../../stories/fixtures/feedback';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
@@ -103,11 +104,12 @@ describe('the task details top bar', () => {
     expect(within(switcher).getByText('Create Workspace', { exact: false })).toBeTruthy();
     fireEvent.click(trigger);
 
-    // No copy-branch button: the branch is the status bar's text.
+    // No copy-branch button in the crumbs, and no branch in the status bar
+    // (the operator, 2026-11-19): the branch is the pie popup's.
     expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
-    const branch = await screen.findByTestId('task-details-branch-name');
-    expect(branch.textContent).toContain('feature/oauth2');
-    expect(screen.getByTestId('task-details-status-bar').contains(branch)).toBe(true);
+    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain(
+      'feature/oauth2',
+    );
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
@@ -132,6 +134,63 @@ describe('the task details top bar', () => {
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
+    let copied: string[] = [];
+    renderPage(defaultTaskDetailsFixture(), services => {
+      copied = (services.clipboard as unknown as { copied: string[] }).copied;
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    fireEvent.click(progress);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    // A popup in the pie's box, no full-screen backdrop.
+    expect(viewer.hasAttribute('data-anchored')).toBe(true);
+    expect(viewer.className).toContain('absolute');
+    expect(viewer.className).not.toContain('inset-0');
+    expect(progress.parentElement!.contains(viewer)).toBe(true);
+    expect(progress.getAttribute('aria-expanded')).toBe('true');
+    // The top row: the switch and the branch, not the task's title.
+    expect(within(viewer).getByTestId('task-progress-branch-name').textContent).toBe(
+      'feature/oauth2',
+    );
+    expect(viewer.textContent).not.toContain('Implement OAuth2');
+    const copy = within(viewer).getByTestId('task-progress-branch-copy');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));
+    expect(copied).toEqual(['feature/oauth2']);
+    // Escape closes it; so does a click outside.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    fireEvent.click(progress);
+    await screen.findByTestId('task-progress-viewer');
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+  });
+
+  it('drops the search completions under the box from the stand-in index, no modal', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const input = within(header).getByTestId('semantic-search-toggle-input');
+    await waitFor(() => expect((input as HTMLInputElement).disabled).toBe(false));
+    fireEvent.input(input, { target: { value: 'auth' } });
+    const list = await within(header).findByTestId('semantic-search-toggle-results', undefined, {
+      timeout: 3000,
+    });
+    await waitFor(() =>
+      expect(within(list).getAllByTestId('top-bar-search-result').length).toBeGreaterThan(0),
+    );
+    expect(screen.queryByTestId('semantic-search-panel')).toBeNull();
+  });
+
+  it("says when the clipboard refuses the pie popup's copy", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), clipboardRefuses: true });
+    const header = await screen.findByTestId('task-details-header');
+    fireEvent.click(await within(header).findByTestId('breadcrumb-progress'));
+    const copy = await screen.findByTestId('task-progress-branch-copy');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.textContent).toBe('Copy failed'));
   });
 
   it('puts the live agents right of the title, before the divider and the icons', async () => {
@@ -291,13 +350,22 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
 });
 
 describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
-  it('leads with the view switch and the spend, ends with the context, the composer buttons and Go', async () => {
+  it('leads with the view switch, centres the usage group, ends with the composer buttons and Go', async () => {
     renderPage();
     const row = await screen.findByTestId('instructions-bottom-row');
+    const tabs = within(row).getByTestId('center-view-tabs');
+    expect(
+      within(tabs)
+        .getAllByRole('tab')
+        .map(tab => tab.textContent),
+    ).toEqual(['GUI', 'TUI']);
+    expect(within(row).getByTestId('llm-traffic-link').textContent).toContain('RAW LLM');
+    const center = within(row).getByTestId('instructions-center');
     const order = [
-      within(row).getByTestId('center-view-tabs'),
-      await within(row).findByTestId('status-chip-cost'),
-      await within(row).findByTestId('status-chip-context'),
+      tabs,
+      within(center).getByTestId('usage-model'),
+      await within(center).findByTestId('status-chip-cost'),
+      await within(center).findByTestId('status-chip-context'),
       within(row).getByTestId('composer-attach'),
       within(row).getByTestId('composer-record'),
       within(row).getByTestId('submit-button'),
@@ -308,28 +376,102 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         `element ${i} precedes element ${i + 1}`,
       ).toBeTruthy();
     }
-    expect(within(row).getByTestId('instructions-leading').contains(order[1]!)).toBe(true);
-    expect(within(row).getByTestId('instructions-trailing').contains(order[2]!)).toBe(true);
-    // No view-switch line above the timeline; no chips left in the status bar.
-    expect(screen.queryByTestId('center-view-bar')).toBeNull();
+    // One rounded chip: model | spend | context pie; the rate is in the popup.
+    const group = within(center).getByTestId('usage-chip-group');
+    expect(group.className).toContain('rounded-full');
+    expect(within(group).queryByTestId('status-chip-rate')).toBeNull();
+    // The context is a pie; its figure is the tooltip.
+    const context = within(group).getByTestId('status-chip-context');
+    expect(within(context).getByTestId('context-pie')).toBeTruthy();
+    expect(context.getAttribute('title')).toMatch(/% ctx$/);
+    expect(context.textContent).toBe('');
+    // The group is dropped on a narrow card, the halts chip before it (container queries).
+    expect(center.className).toContain('hidden');
+    expect(center.className).toContain('@min-[540px]:flex');
+    expect(row.className).toContain('flex-nowrap');
+    // The halts prevented are the group's, not the status bar's.
+    const halts = await within(row).findByTestId('usage-halts');
+    expect(halts.className).toContain('@min-[680px]:flex');
+    expect(halts.textContent).toContain('2 halts prevented');
     expect(
       screen.getByTestId('task-details-status-bar').querySelector('[data-testid^="status-chip-"]'),
     ).toBeNull();
+    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain('halts');
   });
 
-  it('nests the choice of agents in the spend popup', async () => {
-    renderPage();
+  it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, models: { multiModelSpend: true } });
     const card = await screen.findByTestId('instructions-card');
-    // No agents dropdown in the card itself.
-    expect(within(card).queryByText('Agents')).toBeNull();
-    // The session's usage has arrived: the chip shows its cost, not "$ —".
     await waitFor(() =>
       expect(within(card).getByTestId('status-chip-cost').textContent).not.toBe('$ —'),
     );
     fireEvent.click(within(card).getByTestId('status-chip-cost'));
     const popup = await screen.findByTestId('cost-popup');
-    expect(within(popup).getByTestId('composer-agents')).toBeTruthy();
-    expect(within(popup).getByTestId('show-real-cost-checkbox')).toBeTruthy();
+    const rows = await within(popup).findAllByTestId('spend-by-model-row');
+    expect(rows.map(row => row.textContent)).toEqual([
+      expect.stringContaining('Opus 4.7'),
+      expect.stringContaining('Haiku 4.5'),
+      expect.stringContaining('Sonnet 4.6'),
+    ]);
+    expect(rows[1]!.textContent).toContain('Explore: token storage');
+    // The choice of agents left the spend popup for the model dialog.
+    expect(within(popup).queryByTestId('composer-agents')).toBeNull();
+  });
+
+  it("switches the model from the model's dialog; another agent asks to stop and resume first", async () => {
+    const holder: { switches?: string[] } = {};
+    renderPage(defaultTaskDetailsFixture(), services => {
+      holder.switches = (services.models as unknown as { switches: string[] }).switches;
+    });
+    const model = await screen.findByTestId('usage-model');
+    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    fireEvent.click(model);
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    // The session's agent software first, its models listed.
+    expect(
+      within(dialog).getByTestId('model-switch-agent-claude-code').getAttribute('aria-checked'),
+    ).toBe('true');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-sonnet-4-6'));
+    expect(within(dialog).getByTestId('model-switch-apply').textContent).toBe('Switch model');
+    fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
+    await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(holder.switches).toEqual(['model:claude-sonnet-4-6']);
+    await waitFor(() => expect(screen.getByTestId('usage-model').textContent).toBe('Sonnet 4.6'));
+
+    // Another agent software: a confirmation, then the stop-and-resume.
+    fireEvent.click(screen.getByTestId('usage-model'));
+    const again = await screen.findByTestId('model-switch-dialog');
+    fireEvent.click(within(again).getByTestId('model-switch-agent-codex'));
+    expect(within(again).getByTestId('model-switch-agent-note')).toBeTruthy();
+    fireEvent.click(within(again).getByTestId('model-switch-apply'));
+    const confirm = await within(again).findByTestId('model-switch-confirm');
+    expect(confirm.textContent).toContain('stopped');
+    expect(confirm.textContent).toContain('resumed under Codex');
+    expect(confirm.textContent).toContain('fidelity');
+    expect(holder.switches).toHaveLength(1);
+    fireEvent.click(within(again).getByTestId('model-switch-apply'));
+    await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(holder.switches).toEqual(['model:claude-sonnet-4-6', 'agent:codex/gpt-5.2-codex']);
+  });
+
+  it('keeps the model dialog open and says why when the switch fails', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused' } });
+    const model = await screen.findByTestId('usage-model');
+    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    fireEvent.click(model);
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-haiku-4-5'));
+    fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
+    const alert = await within(dialog).findByTestId('model-switch-error', undefined, {
+      timeout: 3000,
+    });
+    expect(alert.textContent).toContain('the agent refused');
+    expect(screen.getByTestId('usage-model').textContent).toBe('Opus 4.7');
   });
 
   it('attaches picked files and recorded voice clips as chips, and sends them with the message', async () => {
@@ -383,11 +525,14 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
 });
 
 describe("the task page's feedback requests (operator, 2026-11-19)", () => {
-  it('lists the open requests as rows above the instructions card; a click opens the form, an answer removes the row', async () => {
+  it('lists the open requests as rows at the top of the centre; a click opens the form over the feed, an answer removes the row', async () => {
     renderPage();
     const rows = await screen.findByTestId('feedback-requests');
-    const host = screen.getByTestId('instructions-card-host');
-    expect(rows.compareDocumentPosition(host) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const center = screen.getByTestId('task-details-activity-panel');
+    // The very top of the centre column, before the feed.
+    const feed = await screen.findByTestId('center-view-activity-host');
+    expect(center.contains(rows)).toBe(true);
+    expect(rows.compareDocumentPosition(feed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const question = within(rows).getByTestId('feedback-request-fb-rotation-window');
     expect(within(rows).getByTestId('feedback-request-fb-token-store')).toBeTruthy();
     expect(question.textContent).toContain('How long may a rotated refresh token');
@@ -395,6 +540,10 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     fireEvent.click(question);
     expect(question.getAttribute('aria-expanded')).toBe('true');
     const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    // An overlay that drops down from the rows: the feed below does not move.
+    expect(form.className).toContain('absolute');
+    expect(form.className).toContain('top-full');
+    expect(rows.className).toContain('relative');
     fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
       target: { value: 'Ten seconds.' },
     });
@@ -403,6 +552,50 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
       expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
     );
     expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+  });
+
+  it('keeps the form open and says why when the answer is not recorded', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), feedbackRespondFails: 'the hub is unreachable' });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-window'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    const alert = await within(form).findByTestId('feedback-request-error');
+    expect(alert.textContent).toContain('the hub is unreachable');
+    expect(screen.getByTestId('feedback-request-fb-rotation-window')).toBeTruthy();
+  });
+
+  it("opens a request's mockups full screen: arrows move between them, Escape closes", async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-signin-mockup'));
+    const form = screen.getByTestId('feedback-request-form-fb-signin-mockup');
+    const buttons = within(form).getAllByTestId('feedback-attachment-fullscreen');
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[1]!);
+    const box = await screen.findByTestId('image-lightbox');
+    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('2 / 2');
+    fireEvent.keyDown(document, { key: 'ArrowRight' });
+    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('1 / 2');
+    expect(within(box).getByTestId('image-lightbox-image').getAttribute('alt')).toBe(
+      'Mockup A: passkey first',
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('image-lightbox')).toBeNull();
+    // The request's form stays open behind it.
+    expect(screen.getByTestId('feedback-request-form-fb-signin-mockup')).toBeTruthy();
+  });
+
+  it("renders an agent's own HTML form in a sandboxed iframe", async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-policy'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-policy');
+    const frame = form.querySelector('iframe')!;
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(decodeURIComponent(frame.getAttribute('src')!)).toContain('<table>');
   });
 
   it('shows no rows without open requests', async () => {

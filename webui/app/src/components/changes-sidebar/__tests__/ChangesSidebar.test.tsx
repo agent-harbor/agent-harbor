@@ -34,19 +34,21 @@ function renderManager(api = createMockChangesApi()) {
 describe('ChangesSidebar', () => {
   afterEach(() => cleanup());
 
-  it('shows the five tabs in order and opens on AReqs when a proposal needs approval', async () => {
+  it('shows the five tabs in order and opens on Requirements when a proposal needs approval', async () => {
     renderManager();
     await screen.findByTestId('areq-card-' + PROPOSED_A);
     const tabs = screen.getAllByRole('tab').map(t => t.textContent?.replace(/\d+$/, '').trim());
-    expect(tabs).toEqual(['AReqs', 'Specs', 'Implementation Details', 'Tests', 'Code']);
-    expect(screen.getByRole('tab', { name: /AReqs/ }).getAttribute('aria-selected')).toBe('true');
+    expect(tabs).toEqual(['Requirements', 'Specs', 'Implementation Details', 'Tests', 'Code']);
+    expect(screen.getByRole('tab', { name: /Requirements/ }).getAttribute('aria-selected')).toBe(
+      'true',
+    );
     // No grouping dropdown in the tab bar: the tabs span its width.
     const tablist = screen.getByRole('tablist');
     expect(tablist.parentElement!.querySelector('select')).toBeNull();
     expect(tablist.className).toContain('w-full');
   });
 
-  it('filters every category from the filter box at its top; grouping is in its advanced panel', async () => {
+  it('filters a category from the filter box under the tab bar; grouping is in its advanced panel', async () => {
     const api = createMockChangesApi();
     render(() => (
       <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-changes' }} pollMs={0} />
@@ -54,9 +56,9 @@ describe('ChangesSidebar', () => {
     await screen.findByTestId('areqs-needs-approval');
     const sidebar = screen.getByTestId('changes-sidebar');
     const box = screen.getByTestId('changes-filter');
-    // The box comes first, above the tabs.
+    // The tabs come first, the box under them (the operator, 2026-11-19).
     expect(
-      box.compareDocumentPosition(screen.getByRole('tablist')) & Node.DOCUMENT_POSITION_FOLLOWING,
+      screen.getByRole('tablist').compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(within(sidebar).getAllByTestId(/^areq-card-/).length).toBeGreaterThan(1);
     fireEvent.input(screen.getByTestId('changes-filter-input'), {
@@ -91,6 +93,21 @@ describe('ChangesSidebar', () => {
         within(screen.getByTestId('areqs-needs-approval')).getAllByTestId(/^areq-card-/).length,
       ).toBeGreaterThan(1),
     );
+  });
+
+  it('keeps one filter per category: each tab has its own text', async () => {
+    const api = createMockChangesApi();
+    render(() => (
+      <ChangesSidebar api={api} scope={{ kind: 'branch', sessionId: 'ux-changes' }} pollMs={0} />
+    ));
+    await screen.findByTestId('areqs-needs-approval');
+    const input = () => screen.getByTestId('changes-filter-input') as HTMLInputElement;
+    fireEvent.input(input(), { target: { value: 'three days' } });
+    await waitFor(() => expect(input().value).toBe('three days'));
+    fireEvent.click(screen.getByTestId('changes-tab-spec'));
+    await waitFor(() => expect(input().value).toBe(''));
+    fireEvent.click(screen.getByTestId('changes-tab-areqs'));
+    await waitFor(() => expect(input().value).toBe('three days'));
   });
 
   it('lists every proposed AREQ under Needs your approval, from any scope', async () => {

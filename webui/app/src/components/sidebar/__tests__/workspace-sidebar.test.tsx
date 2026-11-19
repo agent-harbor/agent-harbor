@@ -153,23 +153,21 @@ describe('the left sidebar', () => {
     );
   });
 
-  it('ends a row with more than one active session with a count pill that shows the indented tree', async () => {
+  it('ends a row with the number of its sub-sessions, which collapses and expands the whole sub-tree', async () => {
     const { row, loaded } = setup();
     await loaded();
     const campaign = row(FCM, 'campaign')!;
-    const pill = campaign.querySelector<HTMLButtonElement>('[data-testid="sidebar-active-count"]')!;
-    expect(pill.textContent).toBe('6');
-    expect(pill.getAttribute('aria-label')).toBe('6 active sessions');
-    expect(pill.getAttribute('aria-expanded')).toBe('false');
-    // The pill ends the row: no chevron leads it.
+    const pill = campaign.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-subsession-count"]',
+    )!;
+    expect(pill.textContent).toBe('7');
+    expect(pill.getAttribute('aria-label')).toBe('7 sub-sessions');
+    expect(pill.getAttribute('aria-expanded')).toBe('true');
+    // The pill ends the row; the pie leads it.
     expect(pill.parentElement!.lastElementChild).toBe(pill);
     expect(pill.parentElement!.firstElementChild!.getAttribute('aria-label')).toBe(
       '9 of 19 milestones',
     );
-    expect(row('sess-fm-mgr')).toBeNull();
-
-    fireEvent.click(pill);
-    expect(pill.getAttribute('aria-expanded')).toBe('true');
     // The whole tree, finished sessions included, indented by depth.
     for (const id of [
       'sess-fm-mgr',
@@ -185,11 +183,29 @@ describe('the left sidebar', () => {
     expect(indent('sess-ux-ledger-explore')).toContain('56px');
     expect(row('sess-ux-ledger-explore')!.getAttribute('data-kind')).toBe('observed');
     expect(row('sess-ux-ledger-fork')!.getAttribute('data-kind')).toBe('fork');
-    // Inside the opened tree the rows have no pill of their own.
-    expect(row('sess-ux-ledger')!.querySelector('[data-testid="sidebar-active-count"]')).toBeNull();
 
     fireEvent.click(pill);
-    expect(row('sess-fm-mgr')).toBeNull();
+    expect(pill.getAttribute('aria-expanded')).toBe('false');
+    for (const id of ['sess-fm-mgr', 'sess-ux-ledger', 'sess-ux-ledger-explore'])
+      expect(row(id), id).toBeNull();
+    fireEvent.click(pill);
+    expect(row('sess-ux-ledger-explore')).toBeTruthy();
+  });
+
+  it('collapses a branch row with its campaigns and sessions', async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    const branch = row('initiative:Manager UX', 'initiative')!;
+    const pill = branch.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-subsession-count"]',
+    )!;
+    fireEvent.click(pill);
+    expect(row(FCM, 'campaign')).toBeNull();
+    expect(row(INBOX, 'campaign')).toBeNull();
+    expect(row('sess-typeahead')).toBeNull();
+    fireEvent.click(pill);
+    expect(row(FCM, 'campaign')).toBeTruthy();
+    expect(row('sess-typeahead')).toBeTruthy();
   });
 
   it('groups every live session under its branch: Active branches, no Other sessions', async () => {
@@ -201,7 +217,7 @@ describe('the left sidebar', () => {
     expect(sidebar.textContent).not.toContain('Initiatives');
     const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
     // By the inbox priority waiting in them, then how many wait, then by name;
-    // each row titled by its branch.
+    // every top-level row titled by its branch (WHOME-AREQ2).
     expect(
       rows.map(r => [
         r.getAttribute('data-kind'),
@@ -214,12 +230,12 @@ describe('the left sidebar', () => {
       ['branch', 'oauth2-refresh'],
       ['workdir', '~/ah (no branch)'],
     ]);
-    // A plan's row: its branch, then the plan's title, muted.
+    // A plan's row: only its pie, its branch and its count; the plan is in the tooltip.
     const planRow = row('initiative:Manager UX', 'initiative')!;
-    const plan = planRow.querySelector('[data-testid="initiative-plan-title"]')!;
-    expect(plan.textContent).toBe('Manager UX');
-    expect(plan.className).toContain('text-muted');
-    expect(planRow.querySelector('[data-row-title]')!.textContent).toBe('agents');
+    const title = planRow.querySelector('[data-row-title]')!;
+    expect(title.getAttribute('title')).toBe('agents\nPlan: Manager UX');
+    expect(planRow.querySelector('[data-testid="initiative-plan-title"]')).toBeNull();
+    expect(planRow.textContent).not.toMatch(/\d+\/\d+|undelivered/);
     // The session on the plan's branch is in the plan's row, not a row of its own.
     expect(
       group.querySelector(
@@ -235,30 +251,42 @@ describe('the left sidebar', () => {
     expect(row('sess-ah-claude')).toBeTruthy();
   });
 
-  it('shows no pill for one active session (the session itself shows) or none', async () => {
+  it('shows a count only where more than one session is under the row, and no other figures or tags', async () => {
     const { row, loaded } = setup();
     await loaded();
+    const own = row('session-detail')!.querySelector('[data-testid="sidebar-subsession-count"]')!;
+    expect(own.getAttribute('aria-label')).toMatch(/^\d+ sub-sessions$/);
+    expect(Number(own.textContent)).toBeGreaterThan(1);
+    // One session under it (WHOME-AREQ8): no count, and the session is always shown.
     expect(
-      row(INBOX, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]'),
+      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-subsession-count"]'),
     ).toBeNull();
-    expect(row('sess-inbox')).toBeTruthy();
+    expect(row('sess-capacity')).toBeTruthy();
+    const typeahead = row('sess-typeahead')!;
+    expect(typeahead.querySelector('[data-testid="sidebar-subsession-count"]')).toBeNull();
+    // No agent tag, no inbox badge, no handle line: the handle is in the tooltip.
+    expect(typeahead.querySelector('[data-testid="tree-badge"]')).toBeNull();
+    expect(typeahead.textContent!.trim()).toBe(
+      typeahead.querySelector('[data-row-title]')!.textContent!.trim(),
+    );
     expect(
-      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]'),
-    ).toBeNull();
-    expect(row('sess-capacity')).toBeNull();
-    // A session with two active sub-sessions has its own pill.
-    const own = row('session-detail')!.querySelector('[data-testid="sidebar-active-count"]')!;
-    expect(own.getAttribute('aria-label')).toBe('2 active sessions');
-    expect(row('sess-typeahead')!.querySelector('[data-testid="sidebar-active-count"]')).toBeNull();
+      row(FCM, 'campaign')!.textContent!.replace(
+        row(FCM, 'campaign')!.querySelector('[data-row-title]')!.textContent!,
+        '',
+      ),
+    ).toMatch(/^\d+$/);
   });
 
   it('highlights the selection, and the collapsed rows that hold it', async () => {
     const { row, loaded, setSelected } = setup({ kind: 'session', id: 'sess-ux-ledger-explore' });
     await loaded();
-    expect(row('initiative:Manager UX')!.hasAttribute('data-holds-selection')).toBe(true);
+    expect(row('initiative:Manager UX')!.hasAttribute('data-holds-selection')).toBe(false);
+    const pill = () =>
+      row(FCM, 'campaign')!.querySelector<HTMLElement>('[data-testid="sidebar-subsession-count"]')!;
+    fireEvent.click(pill());
     expect(row(FCM, 'campaign')!.hasAttribute('data-holds-selection')).toBe(true);
     expect(row(INBOX, 'campaign')!.hasAttribute('data-holds-selection')).toBe(false);
-    fireEvent.click(row(FCM, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]')!);
+    fireEvent.click(pill());
     expect(row(FCM, 'campaign')!.hasAttribute('data-holds-selection')).toBe(false);
     const selected = row('sess-ux-ledger-explore')!;
     expect(selected.hasAttribute('data-selected')).toBe(true);

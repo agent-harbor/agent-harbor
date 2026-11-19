@@ -5,14 +5,18 @@
  * A fake inbox for the page stories, so the top bar's ‹ Prev, bell and Next ›
  * show as they do in the app (InboxNavigation draws nothing outside an
  * inbox). Two items wait: a blocked question and a feedback request. Next and
- * Prev walk the items (the position and the buttons follow), opening one from
+ * Prev (and Alt+] / Alt+[) walk the items (the position and the buttons follow), opening one from
  * the bell makes it current, and a priority change is kept on its item.
  */
 
-import { createSignal, type JSX } from 'solid-js';
+import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
 
-import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
+import {
+  InboxContext,
+  listenForInboxKeys,
+  type InboxContextValue,
+} from '../../contexts/InboxContext';
 
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
@@ -122,9 +126,10 @@ export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): Inbox
 
 /** Provides {@link createFakeInbox} to the story's page. */
 export function FakeInboxProvider(props: { items?: InboxItem[]; children: JSX.Element }) {
-  return (
-    <InboxContext.Provider value={createFakeInbox(props.items)}>
-      {props.children}
-    </InboxContext.Provider>
+  const inbox = createFakeInbox(props.items);
+  // Alt+[ and Alt+] walk it as they walk the app's inbox.
+  onMount(() =>
+    onCleanup(listenForInboxKeys(step => (step === 'next' ? inbox.next() : inbox.prev()))),
   );
+  return <InboxContext.Provider value={inbox}>{props.children}</InboxContext.Provider>;
 }

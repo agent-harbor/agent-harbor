@@ -28,6 +28,7 @@ import type { ChatHistorySessionDetailDto } from './history-types';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
+import type { SessionModelsService } from './session-models';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -60,6 +61,12 @@ export interface RouterService {
     params: Record<string, string | undefined>,
     options?: { replace?: boolean },
   ): void;
+}
+
+/** The clipboard, as the page writes it. */
+export interface ClipboardService {
+  /** Resolves once copied; rejects when the clipboard refuses (no permission). */
+  writeText(text: string): Promise<void>;
 }
 
 export interface TaskDetailsServices {
@@ -96,6 +103,20 @@ export interface TaskDetailsServices {
    * Absent: no microphone button.
    */
   voice?: VoiceRecorder;
+  /**
+   * Writes text to the clipboard (the pie popup's copy-branch button).
+   * Production: the browser's clipboard; Storybook: a stand-in that records
+   * the copies and can refuse. Absent: no copy button.
+   */
+  clipboard?: ClipboardService;
+  /**
+   * The main session's model: the catalog of agent software and models, the
+   * live model switch, the stop-and-resume agent switch, and the spend per
+   * model with the sub-agents (the instructions card's centre group).
+   * Production: the REST routes; Storybook: the stand-in. Absent: the model
+   * shows as text only.
+   */
+  models?: SessionModelsService;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */
