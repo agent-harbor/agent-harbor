@@ -427,20 +427,69 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
     with `DeletionPolicy: Retain` on stack deletion.
   - Security Group opening TCP `22` (configurable CIDR), TCP `80`/`443` (HTTPS/ACME), and UDP
     `9443` (QUIC fleet gateway).
-  - Elastic IP (optional when `DomainName` is linked via Route 53 alias/A record).
+  - Elastic IP, always allocated and associated (amended M3): its address is the public address
+    the internal-CA certificate must cover (see Mode 2), and it survives a stop/start, so a
+    `DomainName` record (Route 53 or other) can point at it. A stack output names it.
+- **Image mapping**: the template resolves the AMI through the public SSM parameter
+  `/agent-harbor/oss-hub/ami/<arch>/latest` (`x86_64` or `arm64`), which the image-publishing
+  pipeline maintains (amended M3; a template cannot carry a current per-region AMI table). The
+  default instance type per architecture is `t3.medium` / `t4g.medium`. The mapping is
+  `LAUNCHER_IMAGES` in `crates/ah-cloud-bootstrap/src/launcher.rs`, and the validation test
+  checks the templates against it.
 
 ### 2. Google Cloud Platform (GCP)
 
 - **Artifacts**:
-  - Public GCE image family `agent-harbor-oss-hub` (`x86_64` and `arm64` T2A).
+  - Public GCE image families `agent-harbor-oss-hub` (`x86_64`) and `agent-harbor-oss-hub-arm64`
+    (T2A) in the image project `agent-harbor-images` (amended M3: an image family holds one
+    architecture, so the two architectures are two families; the project name is provisional).
   - Google Cloud Console Click-to-Deploy / Infrastructure Manager template:
     `packaging/cloud-launchers/gcp/deployment.yaml`.
   - Terraform module: `packaging/cloud-launchers/terraform/gcp/`.
 - **Provisioned Resources**:
   - GCE VM (`e2-standard-2` default) with Shielded VM (Secure Boot + vTPM) enabled.
-  - Regional Persistent Disk (`pd-ssd` / `hyperdisk-balanced`, `100 GiB`) attached with
-    `auto_delete = false` and mounted at `/var/lib/ah`.
-  - VPC firewall rules for TCP `80`/`443` and UDP `9443`.
+  - Persistent Disk (`pd-ssd`, `100 GiB`) attached under the device name `ah-data` (the guest's
+    `/dev/disk/by-id/google-ah-data`) with `auto_delete = false` and mounted at `/var/lib/ah`.
+    The disk is zonal, not regional (amended M3: the hub is one instance, and a regional disk
+    needs a replica-zone pair and an instance in one of them; high availability is out of
+    scope). Retention: the Terraform module sets `prevent_destroy` on the disk. Deployment
+    Manager has no per-resource retain setting, so deleting a deployment deletes the disk unless
+    the delete runs with `--delete-policy=ABANDON`; the config says so beside the disk.
+  - VPC firewall rules for TCP `22` (a required source range), `80`/`443` and UDP `9443`. A
+    static external address is reserved and given to the instance for the same reason as on AWS.
+
+### First-boot UserData (AWS and GCP)
+
+The launcher passes the instance a cloud-config document (AWS `UserData`, GCE `user-data`
+metadata) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
+template embeds; the validation test compares each template's document with the crate's. It
+writes:
+
+- `/var/lib/ah/bootstrap.json`: the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md §2).
+  The hub is its own server, so the payload enrolls over loopback (`https://127.0.0.1`, fleet
+  `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp`), an
+  empty TLS pin (the hub's certificate does not exist yet), tenant `self-hosted`, project
+  `default`, and the operator's SSH public key as the creator credential (user `admin`, limited
+  to the SSH source CIDR).
+- `/etc/ah/hub-tls.env` (`AH_TLS_SANS`: the instance's public address, then the extra
+  addresses), which the hub's certificate unit already reads.
+- `/etc/ah/hub-launcher.env` (`AH_TLS_MODE`, `AH_PUBLIC_DOMAIN`, `AH_ACME_EMAIL`,
+  `AH_TLS_CUSTOM_CERT_FILE`, `AH_TLS_CUSTOM_KEY_FILE`): the stack parameters that become
+  `tls.mode`, `tls.publicDomain`, `tls.acmeEmail` and `tls.custom.*`
+  (`LauncherParams::nixos_tls_options` is the one place that mapping lives). The image's
+  first-boot unit must read this file to apply the TLS options; that unit is image work
+  not yet done, so today the file is the launcher's half of the contract.
+- `fs_setup` for the data volume: an `ext4` file system labelled `ah-data` on the attached
+  device, created only when the device holds no file system, so a retained volume re-attached to
+  a new instance keeps its contents.
+
+Every value is restricted to characters that cannot inject lines into the environment files,
+and a launcher refuses what the module would refuse (ACME without a domain and an email, a lone
+certificate or key). The document stays well under 4 KiB (AWS's in-band limit of this crate is
+8 KiB, EC2's own 16 KiB in base64).
+
+Operator-supplied certificates are given as file paths only; fetching them from a cloud secret
+(an ARN) is not implemented.
 
 ### 3. Microsoft Azure
 
