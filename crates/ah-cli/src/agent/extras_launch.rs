@@ -1283,20 +1283,58 @@ pub fn materialize_apply_and_inject_with_options(
 }
 
 /// Resolve every `ah-extra-credential:<name>` placeholder in `config.env_vars`
-/// to the real decrypted secret from the (unlocked) vault.
-///
-/// The placeholder carries the Extra credential's `name`; the vault stores
-/// service credentials keyed by `(name, service)`. Because an Extra manifest
-/// does not carry a `service`, the injector resolves the service by opening each
-/// sealed service credential and matching the payload's `name` field — exactly
-/// one match is injected, zero is a fail-closed missing-secret error, and more
-/// than one is a fail-closed ambiguity.
+/// to the real decrypted secret from the (unlocked) vault, matching each
+/// vault entry by its sealed `name` alone ([`open_declared_secret`] with no
+/// declared service). [`inject_credentials`] resolves the placeholders with
+/// the services the resolved Extensions declare instead.
 ///
 /// Returns the number of placeholders resolved. Secrets are written only into
 /// the in-memory `config.env_vars`, never to disk.
 pub fn resolve_credential_placeholders(
     config: &mut AgentLaunchConfig,
     vault: &mut Vault,
+) -> Result<usize> {
+    resolve_declared_credential_placeholders(config, vault, &DeclaredServices::new())
+}
+
+/// The vault service each declared credential name is sealed under, as the
+/// resolved Extensions' `[[credentials]]` declare it (operator decision H):
+/// `Some` when the manifest names a `service` (every `saas-connector`
+/// credential does), `None` when it does not.
+type DeclaredServices = BTreeMap<String, Option<String>>;
+
+/// Collect [`DeclaredServices`] over `resolved`. The env placeholder carries
+/// only the credential's name, so two Extensions that declare one name under
+/// different services could not say which entry a placeholder means: that
+/// launch is refused rather than guessed.
+fn declared_services(resolved: &[ResolvedExtra]) -> Result<DeclaredServices> {
+    let mut services = DeclaredServices::new();
+    for item in resolved {
+        for credential in &item.extra.manifest.credentials {
+            match services.get(&credential.name) {
+                Some(existing) if existing != &credential.service => bail!(
+                    "Extra credential '{}' is declared under different vault services ({} and \
+                     {}) by the Extensions of this launch; refusing to guess which one to inject",
+                    credential.name,
+                    existing.as_deref().unwrap_or("any"),
+                    credential.service.as_deref().unwrap_or("any")
+                ),
+                Some(_) => {}
+                None => {
+                    services.insert(credential.name.clone(), credential.service.clone());
+                }
+            }
+        }
+    }
+    Ok(services)
+}
+
+/// [`resolve_credential_placeholders`] with each placeholder's credential
+/// looked up under the vault service `services` declares for its name.
+fn resolve_declared_credential_placeholders(
+    config: &mut AgentLaunchConfig,
+    vault: &mut Vault,
+    services: &DeclaredServices,
 ) -> Result<usize> {
     let needed: Vec<(usize, String)> = config
         .env_vars
@@ -1314,16 +1352,53 @@ pub fn resolve_credential_placeholders(
     }
 
     for (index, name) in &needed {
-        let secret = open_service_secret_by_name(vault, name)?;
+        let service = services.get(name).and_then(Option::as_deref);
+        let secret = open_declared_secret(vault, name, service)?;
         config.env_vars[*index].1 = secret;
     }
 
     Ok(needed.len())
 }
 
+/// Open the sealed secret of the declared credential `name`.
+///
+/// With a declared `service` (operator decision H) exactly the vault entry
+/// `(name, service)` is opened: an entry of the same name under another
+/// service is a different credential and is never injected in its place.
+/// Without one, the vault entries whose sealed `name` matches are searched
+/// ([`open_service_secret_by_name`]). Either way a missing entry fails closed.
+fn open_declared_secret(vault: &mut Vault, name: &str, service: Option<&str>) -> Result<String> {
+    let Some(service) = service else {
+        return open_service_secret_by_name(vault, name);
+    };
+    let ids = vault
+        .service_credential_ids()
+        .map_err(|e| anyhow!("listing vault service credentials: {e}"))?;
+    if !ids.contains(&ah_vault::svc_object_id(name, service)) {
+        bail!(
+            "Extra credential '{name}' (service '{service}') is not present in the vault: run \
+             `ah credentials add --service {service} --credential {name}` \
+             (fail-closed: refusing to launch with a missing secret)"
+        );
+    }
+    let bytes = zeroize::Zeroizing::new(
+        vault
+            .open_service_credential(name, service)
+            .map_err(|e| anyhow!("opening vault service credential '{service}:{name}': {e}"))?,
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("parsing vault service credential '{service}:{name}': {e}"))?;
+    value
+        .get("secret")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("vault service credential '{service}:{name}' has no 'secret' field"))
+}
+
 /// Open the single vault service credential whose payload `name` matches, and
 /// return its `secret` field. Fails closed on zero (missing) or many (ambiguous)
-/// matches so a launch never proceeds with an absent or wrong secret.
+/// matches so a launch never proceeds with an absent or wrong secret. Used for
+/// a credential whose manifest declares no `service`.
 fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> {
     let ids = vault
         .service_credential_ids()
@@ -1435,8 +1510,11 @@ pub fn inject_credentials(
     config: &mut AgentLaunchConfig,
     vault: &mut Vault,
 ) -> Result<CredentialInjection> {
+    // The vault service each credential is sealed under, where its manifest
+    // declares one (operator decision H).
+    let services = declared_services(resolved)?;
     // Env placeholders first (in-memory only; nothing to unwind on later error).
-    let env_injected = resolve_credential_placeholders(config, vault)?;
+    let env_injected = resolve_declared_credential_placeholders(config, vault, &services)?;
 
     let home_dir = config.home_dir.clone();
     let keychain = SessionKeychain::for_session(&home_dir);
@@ -1451,7 +1529,11 @@ pub fn inject_credentials(
                     // Handled by resolve_credential_placeholders above.
                     InjectTarget::Env(_) => {}
                     InjectTarget::File(rel_path) => {
-                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let secret = open_declared_secret(
+                            vault,
+                            &credential.name,
+                            credential.service.as_deref(),
+                        )?;
                         let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
                             .with_context(|| {
                             format!(
@@ -1462,7 +1544,11 @@ pub fn inject_credentials(
                         secrets.push(injected);
                     }
                     InjectTarget::Keychain(entry) => {
-                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let secret = open_declared_secret(
+                            vault,
+                            &credential.name,
+                            credential.service.as_deref(),
+                        )?;
                         let injected =
                             keychain.store(entry, secret.as_bytes()).with_context(|| {
                                 format!(
@@ -2674,7 +2760,7 @@ mod tests {
         store.add(
             "stripe-finance",
             &format!(
-                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                "{}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
                  inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
                 ah_extensions::test_support::STRIPE_FINANCE_TOML
             ),
@@ -2787,7 +2873,7 @@ mod tests {
         );
         std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
         let keyed = format!(
-            "{}\n[[credentials]]\nname = \"ledger-key\"\nkind = \"api_key\"\n\
+            "{}\n[[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
              inject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
             shielded_connector("ledger-keyed", &[])
         );
@@ -3118,6 +3204,60 @@ mod tests {
             extra,
             dir,
         }
+    }
+
+    /// Operator decision H: a credential whose manifest declares `service` is
+    /// opened as exactly the vault entry `(name, service)`. A same-named entry
+    /// under another service (which the name-only match would have injected,
+    /// or refused as ambiguous) is never injected in its place; with only that
+    /// entry sealed the launch fails closed naming the declared service. Real
+    /// temporary vault, the real injector.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_declared_service_selects_the_one_vault_entry_injected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let declared = "DECLARED-SERVICE-SECRET-7731";
+        let other = "OTHER-SERVICE-SECRET-1377";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "svc-pass", "ledger-key", "other-svc", other);
+        let manifest = "name = \"ledger\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+             [[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\n\
+             kind = \"bearer_token\"\ninject_as = { env = \"LEDGER_TOKEN\" }\n";
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("ledger"),
+            "ledger",
+            manifest,
+        )];
+        let launch = |vault: &mut Vault| {
+            let mut config = AgentLaunchConfig::new(temp.path().join("home"));
+            config.env_vars.push((
+                "LEDGER_TOKEN".to_string(),
+                format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}ledger-key"),
+            ));
+            inject_credentials(&resolved, &mut config, vault).map(|_| config)
+        };
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("svc-pass").unwrap();
+        let error = launch(&mut vault).expect_err("only another service's entry is sealed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("service 'ledger'") && message.contains("not present"),
+            "{message}"
+        );
+        assert!(!message.contains(other));
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": "ledger-key", "service": "ledger", "kind": "bearer_token", "secret": declared,
+        }))
+        .unwrap();
+        vault.seal_service_credential("ledger-key", "ledger", &payload).unwrap();
+        let config = launch(&mut vault).expect("the declared entry is injected");
+        let injected = &config.env_vars.iter().find(|(k, _)| k == "LEDGER_TOKEN").unwrap().1;
+        assert_eq!(
+            injected, declared,
+            "the declared service's entry, not the other one"
+        );
     }
 
     /// The real File injector: an `inject_as = { file = … }` credential writes the

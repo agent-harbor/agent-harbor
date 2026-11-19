@@ -9317,11 +9317,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1795096201,
-        "narHash": "sha256-ffZhn7GANtc+gD29Z7TwhQblgdp42i+JxiJI5N0b9jc=",
+        "lastModified": 1795118176,
+        "narHash": "sha256-wzoY2POPhPbBFosgHxk/wdOCFpJ/2AUUV/bcZ9sE5+4=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "f245661327d03b23d385dbd48e5bdbe957fd4e74",
+        "rev": "9f717241089453be65ad469a0fe6d0076e185c62",
         "type": "github"
       },
       "original": {

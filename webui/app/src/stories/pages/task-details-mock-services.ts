@@ -38,6 +38,7 @@ import type {
   SessionEvent,
   SessionFileDocument,
   SessionFileMetadata,
+  SessionFsSnapshot,
   SessionTimelineResponse,
   SessionUsageSummary,
   ShareGrant,
@@ -51,8 +52,18 @@ import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/
 import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { CenterView } from '../../viewmodel/center-view-vm';
-import type { RecordingEventSource } from '../../components/task-details/TerminalPanel';
-import type { RecordedPtyFrame } from '../fixtures/recorded';
+import type {
+  RecordingEventSource,
+  TerminalSocket,
+} from '../../components/task-details/TerminalPanel';
+import {
+  DEFAULT_RECORDING,
+  recordedEventsWithFileEdits,
+  recordedFileDiffs,
+  recordedTerminalLines,
+  type RecordedFixture,
+  type RecordedPtyFrame,
+} from '../fixtures/recorded';
 import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
@@ -62,7 +73,6 @@ import type {
 } from '../../pages/task-details/services';
 import {
   mockBranchMaintenanceStatus,
-  mockEvents,
   mockFileDiffs,
   mockSession,
   mockStartingPointImageGcStatus,
@@ -114,6 +124,13 @@ export interface TaskDetailsFixture {
    * (`respondToFeedback`) marks it answered. Absent: none.
    */
   feedback?: FeedbackResponseItem[];
+  /**
+   * The session's recorded changes (`GET /api/v1/sessions/{id}/fs-snapshots`):
+   * its snapshots, and whether it runs with snapshots disabled. The footprint
+   * is their count and bytes. Absent: none yet, snapshots on (the instructions
+   * card's "0 snapshots recorded", as the TUI shows it).
+   */
+  recordedChanges?: { snapshots: SessionFsSnapshot[]; snapshotsDisabled?: boolean };
   /** The clipboard refuses every copy (the pie popup's "Copy failed"). */
   clipboardRefuses?: boolean;
   /** Answering a feedback request fails with this message (the form says so). */
@@ -347,19 +364,6 @@ export const oauth2Milestones: MilestoneProgressResponse = {
   ],
 };
 
-const terminalTranscript = [
-  '$ claude --continue',
-  '╭─ Claude Code ─────────────────────────────────╮',
-  '│ Implement OAuth2 authentication               │',
-  '╰───────────────────────────────────────────────╯',
-  '> Running the auth tests',
-  '$ npx vitest run tests/auth.test.ts',
-  ' ✓ tests/auth.test.ts (12 tests) 412ms',
-  '',
-  ' Test Files  1 passed (1)',
-  '      Tests  12 passed (12)',
-];
-
 export const LOCAL_CAPABILITIES: PlatformCapabilities = {
   mode: 'local',
   auth: false,
@@ -372,23 +376,6 @@ export const LOCAL_CAPABILITIES: PlatformCapabilities = {
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
 const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
-
-/** The events with the binary file's edit after the last file edit. */
-function withBinaryFileEdit(events: SessionEvent[], sessionId: string): SessionEvent[] {
-  let last = -1;
-  events.forEach((event, index) => {
-    if (event.type === 'file_edit') last = index;
-  });
-  const edit = {
-    type: 'file_edit',
-    sessionId,
-    file_path: BINARY_FIXTURE_PATH,
-    lines_added: 0,
-    lines_removed: 0,
-    ts: '2026-01-26T10:24:03Z',
-  } as SessionEvent;
-  return [...events.slice(0, last + 1), edit, ...events.slice(last + 1)];
-}
 
 /** The events with two prevented halts appended (the halts the proxy absorbed). */
 function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionEvent[] {
@@ -410,11 +397,47 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
   ];
 }
 
+/**
+ * The recorded changes behind a timeline's snapshot moments: one snapshot per
+ * moment that names one, `bytesEach` on disk.
+ */
+export function snapshotsOfTimeline(
+  timeline: SessionTimelineResponse,
+  bytesEach: number,
+): SessionFsSnapshot[] {
+  return timeline.moments.flatMap(moment => {
+    const id = moment.fsSnapshotId ?? moment.snapshotId;
+    if (!id) return [];
+    return [
+      {
+        id,
+        ts: moment.ts,
+        label: moment.label,
+        provider: 'agentharborfs',
+        snapshot: {
+          id,
+          contentId: id,
+          sizeBytes: bytesEach,
+          createdAt: new Date(moment.ts).toISOString(),
+        },
+        nominalBytes: bytesEach,
+        reclaimableBytes: bytesEach,
+        reportability: 'exact',
+        branchable: true,
+        usedInBranches: [],
+        momentId: moment.id,
+      },
+    ];
+  });
+}
+
 /** The default fixture: the OAuth2 task of the Storybook design, running. */
 export function defaultTaskDetailsFixture(
   overrides: Partial<TaskDetailsFixture> = {},
+  recording: RecordedFixture = DEFAULT_RECORDING,
 ): TaskDetailsFixture {
   const sessionId = mockSession.id;
+  const timeline = recentTimeline(sessionId);
   return {
     taskId: 'task-oauth2',
     // The checkout's path: the search (Ctrl+K) and Open in IDE need it.
@@ -442,14 +465,28 @@ export function defaultTaskDetailsFixture(
         },
       ],
     } as TaskSessionsResponse,
-    events: withBinaryFileEdit(mockEvents, sessionId),
-    fileDiffs: { ...mockFileDiffs, [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF },
+    // The centre's three views serve a recorded run (WTA-AREQ13): its wire
+    // events (GUI), its terminal (TUI, replayed over the live socket while the
+    // session runs) and its LLM traffic (RAW LLM). No hand-written events.
+    events: recordedEventsWithFileEdits(recording),
+    ptyFrames: recording.ptyFrames,
+    terminalLines: recordedTerminalLines(recording),
+    llmTraffic: { list: recording.trafficList, exchanges: recording.trafficExchanges },
+    // The OAuth2 branch's diffs (its review categories), and the recorded
+    // run's own, so the Code category agrees with the feed.
+    fileDiffs: {
+      ...mockFileDiffs,
+      [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF,
+      ...recordedFileDiffs(recording),
+    },
     binaryFiles: { [BINARY_FIXTURE_PATH]: { contentType: 'image/png', bytes: FIXTURE_PNG } },
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
-    timeline: recentTimeline(sessionId),
+    timeline,
+    // The snapshots of its timeline's snapshot moments: the instructions
+    // card's "3 changes recorded".
+    recordedChanges: { snapshots: snapshotsOfTimeline(timeline, 48 * 1024 * 1024) },
     milestones: oauth2Milestones,
-    terminalLines: terminalTranscript,
     feedback: oauth2FeedbackRequests(sessionId),
     // The spend and context indicators of the instructions card's bottom row.
     usageSummaries: [planSessionSummary()],
@@ -554,10 +591,22 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       rows: 24,
       grid: fixture.terminalLines ?? [],
     }),
-    listSessionFsSnapshots: async () => ({
-      snapshots: [],
-      footprint: { snapshotCount: 0, totalNominalBytes: 0 },
-    }),
+    listSessionFsSnapshots: async () => {
+      const recorded = fixture.recordedChanges ?? { snapshots: [] };
+      const bytes = (pick: (snapshot: SessionFsSnapshot) => number) =>
+        recorded.snapshots.reduce((sum, snapshot) => sum + pick(snapshot), 0);
+      return {
+        snapshots: recorded.snapshots,
+        total: recorded.snapshots.length,
+        footprint: {
+          snapshotCount: recorded.snapshots.length,
+          totalNominalBytes: bytes(snapshot => snapshot.nominalBytes),
+          totalReclaimableBytes: bytes(snapshot => snapshot.reclaimableBytes ?? 0),
+          reclaimableReportable: true,
+        },
+        ...(recorded.snapshotsDisabled ? { snapshotsDisabled: true } : {}),
+      };
+    },
     getTaskMilestones: async () => fixture.milestones ?? { files: [] },
     listFeedback: async (_taskId: string, query?: { status?: string }) => {
       const items = feedback().filter(item => !query?.status || item.status === query.status);
@@ -1082,6 +1131,52 @@ export function createRecordedPtySource(
   } as RecordingEventSource;
 }
 
+/**
+ * The live terminal socket of a running session over recorded frames: it
+ * opens, then sends each frame as the server's `pty` (or `resize`) message
+ * after the pause the recording had before it (capped), and stays open, as a
+ * session that keeps running. What the viewer types goes nowhere.
+ */
+export function createRecordedTerminalSocket(
+  frames: readonly RecordedPtyFrame[],
+  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
+): TerminalSocket {
+  const handlers = {
+    message: [] as Array<(event: { data: string }) => void>,
+    open: [] as Array<() => void>,
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const step = (index: number) => {
+    if (closed || index >= frames.length) return;
+    const frame = frames[index]!;
+    const message =
+      frame.type === 'terminal'
+        ? { type: 'pty', data: frame.data }
+        : { type: 'resize', cols: frame.cols, rows: frame.rows };
+    for (const handler of handlers.message) handler({ data: JSON.stringify(message) });
+    const next = frames[index + 1];
+    const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
+    timer = setTimeout(() => step(index + 1), gap);
+  };
+  // Start once the panel has added its listeners.
+  timer = setTimeout(() => {
+    for (const handler of handlers.open) handler();
+    step(0);
+  }, 0);
+  return {
+    send: () => undefined,
+    close: () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+    },
+    addEventListener: ((type: string, handler: never) => {
+      if (type === 'message') handlers.message.push(handler);
+      else if (type === 'open') handlers.open.push(handler);
+    }) as TerminalSocket['addEventListener'],
+  };
+}
+
 /** A stand-in clipboard: keeps the copied texts, or refuses each copy. */
 export function createStandInClipboard(refuses = false): {
   writeText: (text: string) => Promise<void>;
@@ -1153,10 +1248,12 @@ export function createMockTaskDetailsServices(
     // The RAW LLM view: the recorded traffic, or none.
     llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
     // The TUI view's replay of an ended session: the recorded frames, paced.
+    // and the live socket of a running one, over the same recorded frames.
     ...(fixture.ptyFrames
       ? {
           terminal: {
             createEventSource: () => createRecordedPtySource(fixture.ptyFrames ?? []),
+            createSocket: () => createRecordedTerminalSocket(fixture.ptyFrames ?? []),
           },
         }
       : {}),

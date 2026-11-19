@@ -411,6 +411,9 @@ jobs:
       - name: Build portable ah-mcp-connector binary (bundled beside ah)
         run: just build-portable-ah-mcp-connector
 
+      - name: Build portable llm-api-proxy binary (bundled beside ah)
+        run: just build-portable-llm-api-proxy
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -451,9 +454,11 @@ jobs:
       #     bin/ah
       #     bin/oq
       #     bin/ah-mcp-connector
+      #     bin/llm-api-proxy
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
+      #     share/polkit-1/actions/org.agentharbor.approval.policy  (APR-AREQ6)
       # Run tarball creation inside nix develop to ensure tools like `file`
       # are available on NixOS runners.
       # Package the portable + musl-static CLI tarballs (logic in scripts/, run via
@@ -693,6 +698,9 @@ jobs:
       - name: Build portable ah-mcp-connector binary (bundled beside ah)
         run: just build-portable-ah-mcp-connector
 
+      - name: Build portable llm-api-proxy binary (bundled beside ah)
+        run: just build-portable-llm-api-proxy
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -711,6 +719,10 @@ jobs:
 
       - name: Create portable binaries tarball
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
+
+      # IS-M2: the agent-harbor/nixpkgs package repackages this tarball too.
+      - name: Verify portable tarball contents (IS-M2)
+        run: just verify-portable-linux-tarball-contents "${GITHUB_REF_NAME#v}" aarch64
 
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
@@ -2681,43 +2693,18 @@ jobs:
     name: Generate install script
     needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 120
+    # The bundler (scripts/bundle-install-script.sh) is bash, sed and grep over
+    # install/: it evaluates nothing (IS-M2: no Nix store paths), so this job
+    # needs no Nix, no submodules and no store reclamation.
+    timeout-minutes: 10
 
     steps:
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
       - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
 
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
-
-      - name: Reclaim runner disk space
-        run: |
-          echo "=== Disk space before reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
-          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
-          echo "=== Disk space after reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      - name: Generate install script with embedded store paths
+      - name: Generate install script
         run: |
           mkdir -p dist
-          just generate-install-script dist
+          scripts/bundle-install-script.sh dist
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html

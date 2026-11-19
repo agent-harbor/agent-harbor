@@ -366,18 +366,68 @@ pub async fn migrate_history(
     Ok(report)
 }
 
+/// How long [`encrypt_sqlite_in_place`] waits for the exclusive lock: long
+/// enough for connections a pool is closing as the daemon starts, short
+/// enough not to delay a start that finds a recorder holding the file.
+pub const EXCLUSIVITY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What [`encrypt_sqlite_in_place`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InPlaceEncryption {
+    /// The file was plaintext and is now a SQLCipher file under the key.
+    Encrypted,
+    /// Another connection (another process, or a connection of this one) has
+    /// the file open, so it was left exactly as it was: converting it would
+    /// replace the file under that connection, whose later writes would go to
+    /// the replaced inode and be lost (SDS3 decision 3b). The text says what
+    /// SQLite reported.
+    InUse(String),
+}
+
 /// Convert a plaintext SQLite database at `path` into a SQLCipher
-/// page-encrypted database keyed with `key`, in place.
+/// page-encrypted database keyed with `key`, in place, **only when no other
+/// connection has it open** (SDS3 decision 3b,
+/// `specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
+/// (SDS3)").
 ///
 /// Uses `sqlcipher_export` into an attached keyed database, the conversion
-/// SDS2 proved (`specs/Encrypted-Chat-History-Database.md` § "SDS2 spike
-/// results"): a plaintext database cannot simply be keyed (that fails with
-/// "file is not a database"), so its contents are exported into a fresh keyed
-/// file, which then replaces the original.
+/// SDS2 proved (§ "SDS2 spike results"): a plaintext database cannot simply be
+/// keyed (that fails with "file is not a database"), so its contents are
+/// exported into a fresh keyed file, which then replaces the original.
+///
+/// The exclusivity check is SQLite's own lock, so it is the same on every
+/// platform. The converting connection sets `PRAGMA locking_mode = EXCLUSIVE`
+/// (<https://www.sqlite.org/pragma.html#pragma_locking_mode>) and takes the
+/// write lock, waiting at most [`EXCLUSIVITY_WAIT`] for connections that are
+/// closing. A connection to a WAL
+/// database holds a shared lock on the file for as long as it is open, idle or
+/// not (<https://www.sqlite.org/walformat.html>, "Locks"), so the lock is
+/// granted only when no other connection exists; otherwise the outcome is
+/// [`InPlaceEncryption::InUse`] and nothing changed. Once granted, exclusive
+/// locking mode keeps the lock until the connection closes, so no connection
+/// can start reading the old file during the conversion: one that opens it
+/// meanwhile waits on the lock.
+///
+/// Such a waiter already holds the old file's descriptor, and the rename
+/// would leave it reading and writing the replaced inode. So, still holding
+/// the lock, the old inode's content is overwritten with a short marker that
+/// is not a SQLite header before the lock is released: the waiter then fails
+/// with "file is not a database" instead of writing where nothing reads. The
+/// plaintext pages are gone from the replaced file too (the file system may
+/// keep freed blocks; that is outside what a page-encrypted file can promise).
+///
+/// The database leaves WAL mode first (`journal_mode = DELETE`, which
+/// checkpoints the WAL into the file), so the export sees every committed page
+/// and closing the converting connection writes nothing back. The new file is
+/// in rollback-journal mode; the keyed open that follows sets WAL again under
+/// the migration lock, as it does for any file not in WAL mode.
 ///
 /// A no-op flag is not offered: the caller decides when a database is still
-/// plaintext (a keyed open fails) and calls this once.
-pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> HistoryResult<()> {
+/// plaintext ([`crate::sqlite_file_is_plaintext`]) and calls this once.
+pub async fn encrypt_sqlite_in_place(
+    path: &Path,
+    key: &SymmetricKey,
+) -> HistoryResult<InPlaceEncryption> {
     fn sql_error(context: &str, error: sqlx::Error) -> HistoryError {
         HistoryError::Index(format!("{context}: {error}"))
     }
@@ -385,14 +435,60 @@ pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> History
     // A stale temp from an interrupted run would make ATTACH fail; remove it.
     let _ = std::fs::remove_file(&encrypted_tmp);
 
+    // Only a WAL database shows an idle connection as a held lock; a
+    // rollback-journal database holds no lock between transactions, so its
+    // readers cannot be seen. Such a file is left for a later start, after an
+    // ordinary open has put it in WAL mode (every `Database::open` does).
+    if !sqlite_file_is_in_wal_mode(path)
+        .map_err(|error| HistoryError::Index(format!("read the database header: {error}")))?
+    {
+        return Ok(InPlaceEncryption::InUse(
+            "the database is not in WAL mode, so connections other than this one cannot be \
+             detected"
+                .to_string(),
+        ));
+    }
+
     let source_url = crate::connection::sqlite_url_from_path(path)
         .map_err(|error| HistoryError::Index(error.to_string()))?;
     let mut conn = sqlx::sqlite::SqliteConnectOptions::from_str(&source_url)
         .map_err(|error| HistoryError::Index(format!("invalid source URL: {error}")))?
+        // The URL creates missing files (`mode=rwc`), which the attached
+        // encrypted copy needs: ATTACH inherits the main database's open
+        // flags. The plaintext file exists (its header was just read).
+        // Set before the first read, so the connection never uses the shared
+        // WAL index and its first lock is the exclusive one.
+        .locking_mode(sqlx::sqlite::SqliteLockingMode::Exclusive)
+        // The exclusivity check waits only for connections that are closing
+        // (a pool this process dropped a moment ago); a holder is reported.
+        .busy_timeout(EXCLUSIVITY_WAIT)
         .disable_statement_logging()
         .connect()
         .await
         .map_err(|error| sql_error("open plaintext database", error))?;
+
+    if let Err(error) = conn.execute("BEGIN EXCLUSIVE").await {
+        // SQLITE_BUSY (5) or SQLITE_LOCKED (6), extended codes included.
+        let in_use = matches!(
+            &error,
+            sqlx::Error::Database(db)
+                if db.code().and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+        );
+        let _ = conn.close().await;
+        return if in_use {
+            Ok(InPlaceEncryption::InUse(error.to_string()))
+        } else {
+            Err(sql_error("lock the plaintext database", error))
+        };
+    }
+    // The lock stays after the commit (exclusive locking mode).
+    conn.execute("COMMIT")
+        .await
+        .map_err(|error| sql_error("commit the exclusive lock", error))?;
+    conn.execute("PRAGMA journal_mode = DELETE")
+        .await
+        .map_err(|error| sql_error("leave WAL mode", error))?;
 
     // The raw-key blob literal SQLCipher expects (`"x'<64 hex>'"`), wiped on
     // drop. Spliced, not bound: ATTACH ... KEY takes no parameters.
@@ -412,9 +508,21 @@ pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> History
     conn.execute("DETACH DATABASE encrypted")
         .await
         .map_err(|error| sql_error("detach", error))?;
+
+    // Windows refuses to replace a file that is open, so there the converting
+    // connection closes first; the exclusive lock was the check, and an open
+    // by another process now makes the rename fail rather than lose writes.
+    #[cfg(windows)]
     conn.close()
         .await
         .map_err(|error| sql_error("close plaintext database", error))?;
+
+    // The old inode, kept open so it can be neutralized after the rename.
+    #[cfg(not(windows))]
+    let old_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| HistoryError::Index(format!("open the plaintext file: {error}")))?;
 
     // Replace the plaintext file with the encrypted one and drop the plaintext
     // journal sidecars, which belong to the old file.
@@ -423,5 +531,39 @@ pub async fn encrypt_sqlite_in_place(path: &Path, key: &SymmetricKey) -> History
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(sidecar(path, suffix));
     }
-    Ok(())
+
+    #[cfg(not(windows))]
+    {
+        use std::io::Write as _;
+        let mut old_file = old_file;
+        old_file
+            .set_len(0)
+            .and_then(|()| old_file.write_all(REPLACED_FILE_MARKER))
+            .and_then(|()| old_file.sync_all())
+            .map_err(|error| {
+                HistoryError::Index(format!("overwrite the replaced plaintext file: {error}"))
+            })?;
+        drop(old_file);
+        conn.close()
+            .await
+            .map_err(|error| sql_error("close plaintext database", error))?;
+    }
+    Ok(InPlaceEncryption::Encrypted)
 }
+
+/// Whether the SQLite file at `path` is in WAL mode: its header's file format
+/// write and read versions (bytes 18 and 19) are 2
+/// (<https://www.sqlite.org/fileformat2.html#the_database_header>).
+fn sqlite_file_is_in_wal_mode(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut header = [0u8; 20];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    Ok(header[18] == 2 && header[19] == 2)
+}
+
+/// What the replaced plaintext inode holds after [`encrypt_sqlite_in_place`]:
+/// not a SQLite header, so a connection still holding that inode fails with
+/// "file is not a database".
+#[cfg(not(windows))]
+const REPLACED_FILE_MARKER: &[u8] =
+    b"agent-harbor: replaced by an encrypted copy of this database (SDS3)\n";

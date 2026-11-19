@@ -1216,10 +1216,24 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
     bin/agentharborfs-fuse
     bin/agentharborfs-daemon
     bin/ah-fs-snapshots-daemon
-    bin/llm-api-proxy
+    bin/llm-api-proxy            # capture proxy (static musl), beside ah
     lib/libagentharborfs_interpose_shim.so
     lib/libseccomp.so.2
+    share/ah-lib/
+    share/polkit-1/actions/org.agentharbor.approval.policy  # approval polkit action (APR-AREQ6)
 ```
+
+The release checks this layout for both architectures with
+`scripts/verify-portable-linux-tarball-contents.sh` (run by
+`just verify-portable-linux-tarballs`, and in the aarch64 job by
+`just verify-portable-linux-tarball-contents`): every entry listed above except
+`lib/libseccomp.so.2`, which the tarball does not ship, must be present, and the
+polkit action must be byte-identical to
+`packaging/linux/polkit/org.agentharbor.approval.policy` (the file the native
+packages install), readable by all, in directories all can list, because the polkit
+daemon reads it as its own unprivileged user. The `agent-harbor/nixpkgs` package
+repackages the x86_64 tarball and installs `oq`, `ah-mcp-connector`,
+`llm-api-proxy` and the polkit action from it.
 
 #### 4. Musl Static Binaries
 

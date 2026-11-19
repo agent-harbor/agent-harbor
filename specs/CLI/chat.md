@@ -52,6 +52,14 @@ ah chat --service claude
 ah chat --service chatgpt --model gpt-4o
 ```
 
+☐ Proposed (operator, 2026-11-18): a message typed into the WebUI's or the TUI's
+new-conversation input can become a web chat without naming `ah chat`: the
+conversation-kind router sends it to web chat or to a Manager conversation, and
+trigger words force either
+([External-Conversation-Routing.md → The conversation-kind router](../External-Conversation-Routing.md#the-conversation-kind-router)).
+A web chat started that way runs as `ah chat` does, with the services the
+message's sigil names or the `[chat]` defaults.
+
 ### ah cloud-agent
 
 ```text

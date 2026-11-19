@@ -29,7 +29,10 @@ import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switch
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { SessionModelsService } from './session-models';
-import type { RecordingEventSource } from '../../components/task-details/TerminalPanel';
+import type {
+  RecordingEventSource,
+  TerminalSocket,
+} from '../../components/task-details/TerminalPanel';
 import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 
 /** The REST client; a fake implements the methods the page calls. */
@@ -132,6 +135,12 @@ export interface TaskDetailsServices {
    */
   terminal?: {
     createEventSource(url: string): RecordingEventSource;
+    /**
+     * Opens the live terminal's socket of a running session (the TUI view).
+     * Production: absent, the browser's `WebSocket`; Storybook: a stand-in
+     * replaying a recorded run.
+     */
+    createSocket?(url: string): TerminalSocket;
   };
   platform: {
     capabilities: Accessor<PlatformCapabilities>;

@@ -5,10 +5,10 @@
 //! (`specs/Session-Viewer-Status-Bar.md` § Segments).
 //!
 //! Two health indicators replace the former raw snapshot count:
-//! - **⛨ N halts prevented** — running count of prevented halts for the session
+//! - **N halts prevented** — running count of prevented halts for the session
 //!   (see `specs/Prevented-Halts-Metric.md`). Activating it deep-links
 //!   into the Analytics session view (destination screen lands in SA M5).
-//! - **◳ N changes recorded · S MB** — number of recorded changes (filesystem
+//! - **N changes recorded · S MB** — number of recorded changes (filesystem
 //!   snapshots, one per top-level tool execution) and the disk they consume
 //!   (see `specs/Session-Analytics.md`). Activating it opens the
 //!   recorded-changes management modal. It is shown only while the session
@@ -112,37 +112,40 @@ impl SessionIndicatorsViewModel {
         self.disk_bytes / (1024 * 1024)
     }
 
-    /// Rendered halts-prevented label, e.g. `⛨ 3 halts prevented`.
+    /// Rendered halts-prevented label, e.g. `3 halts prevented` (no symbol
+    /// before the count, as the WebUI's instructions card).
     pub fn halts_label(&self) -> String {
-        format!("\u{26E8} {} halts prevented", self.halts_prevented)
+        format!("{} halts prevented", self.halts_prevented)
     }
 
-    /// Rendered changes-recorded label, e.g. `◳ 5 changes recorded · 412 MB`.
+    /// Rendered changes-recorded label, e.g. `5 changes recorded · 412 MB`
+    /// (no symbol before the count, as the WebUI's instructions card).
     pub fn changes_label(&self) -> String {
         format!(
-            "\u{25F3} {} changes recorded \u{00B7} {} MB",
+            "{} changes recorded \u{00B7} {} MB",
             self.changes_recorded,
             self.disk_mb()
         )
     }
 
-    /// Compact halts-prevented label for a narrow footer: the glyph and the
-    /// count only, e.g. `⛨ 3`.
+    /// Compact halts-prevented label for a narrow footer: the count and
+    /// `halts`, e.g. `3 halts`.
     pub fn halts_label_compact(&self) -> String {
-        format!("\u{26E8} {}", self.halts_prevented)
+        format!("{} halts", self.halts_prevented)
     }
 
-    /// Compact changes-recorded label for a narrow footer: the glyph, the
-    /// count and, when `with_disk`, the disk size, e.g. `◳ 5 · 412 MB` or `◳ 5`.
+    /// Compact changes-recorded label for a narrow footer: the count,
+    /// `changes` and, when `with_disk`, the disk size, e.g. `5 changes · 412 MB`
+    /// or `5 changes`.
     pub fn changes_label_compact(&self, with_disk: bool) -> String {
         if with_disk {
             format!(
-                "\u{25F3} {} \u{00B7} {} MB",
+                "{} changes \u{00B7} {} MB",
                 self.changes_recorded,
                 self.disk_mb()
             )
         } else {
-            format!("\u{25F3} {}", self.changes_recorded)
+            format!("{} changes", self.changes_recorded)
         }
     }
 }
@@ -155,21 +158,18 @@ mod tests {
     fn labels_render_expected_text() {
         let vm =
             SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, FsSnapshotMode::Enabled);
-        assert_eq!(vm.halts_label(), "\u{26E8} 3 halts prevented");
-        assert_eq!(
-            vm.changes_label(),
-            "\u{25F3} 5 changes recorded \u{00B7} 412 MB"
-        );
+        assert_eq!(vm.halts_label(), "3 halts prevented");
+        assert_eq!(vm.changes_label(), "5 changes recorded \u{00B7} 412 MB");
         assert_eq!(vm.disk_mb(), 412);
     }
 
     #[test]
-    fn compact_labels_keep_glyph_and_count() {
+    fn compact_labels_keep_the_count() {
         let vm =
             SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, FsSnapshotMode::Enabled);
-        assert_eq!(vm.halts_label_compact(), "\u{26E8} 3");
-        assert_eq!(vm.changes_label_compact(true), "\u{25F3} 5 \u{00B7} 412 MB");
-        assert_eq!(vm.changes_label_compact(false), "\u{25F3} 5");
+        assert_eq!(vm.halts_label_compact(), "3 halts");
+        assert_eq!(vm.changes_label_compact(true), "5 changes \u{00B7} 412 MB");
+        assert_eq!(vm.changes_label_compact(false), "5 changes");
     }
 
     /// SVSB-AREQ1: the changes segment follows the snapshot mode, not the

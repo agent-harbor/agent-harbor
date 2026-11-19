@@ -1,0 +1,51 @@
+#+TITLE: Packaging.md says nix-ci redeploys the production installer, but release.yml does
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M2 deliverable "Specs and docs as approved", draft S9 and S11, pending approval)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =specs/Packaging.md= § "Installation Methods Summary" and the key-files table
+  :END:
+
+* Observed
+
+  =specs/Packaging.md= § "Installation Methods Summary":
+
+  #+begin_example
+  Publishing is handled by `.github/workflows/nix-ci.yml`:
+
+  - On `main`, `build-install-script` redeploys the production installer on
+    `https://install.agent-harbor.com`.
+  #+end_example
+
+  The key-files table says the same: "=.github/workflows/nix-ci.yml= | Nix
+  install-script pipeline: publishes production + PR preview domains".
+
+  The same spec's § "Public Release Channels", row 9, says otherwise, and
+  it matches the workflows: =release.yml= job =generate-install-script=
+  deploys the production script (=--branch=main=), and nix-ci
+  =build-install-script= "deploys a per-branch build (=--branch=<ref>=)
+  … it is not what serves the domain". The product repositories have no
+  =main= branch (the branching policy's product model is =stable=, =dev=,
+  =agents=). The same section also still says the script "exposes two
+  installation paths", the Nix path and =--native=.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Public Release Channels",
+  row 9, the record of who publishes channel 9: =release.yml=. The two
+  sections should agree.
+
+* Plan
+
+  Fixed by IS-M2's deliverable "Specs and docs as approved: …, S9, S10, S11,
+  …". S9 replaces the lines from "The website install-script path now has
+  two operational modes:" through the preview bullet: production by
+  =release.yml= =generate-install-script=, previews by nix-ci
+  =build-install-script=. S11 corrects the two key-files rows. The text
+  awaits the operator's approval.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.

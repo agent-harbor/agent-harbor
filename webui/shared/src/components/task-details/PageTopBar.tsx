@@ -33,9 +33,7 @@
 
 import { For, Show, children, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
-/** The bar's icon button look: 28 px square, like every control of the bar. */
-const TOP_BAR_ICON_BUTTON_CLASS =
-  'inline-flex h-7 w-7 flex-none items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:text-muted disabled:hover:bg-transparent';
+import { barIconButtonClass } from './bar-icon-button.js';
 
 export interface PageTopBarProps {
   left?: JSX.Element;
@@ -127,8 +125,7 @@ export function TopBarIconButton(props: TopBarIconButtonProps): JSX.Element {
   return (
     <button
       type="button"
-      class={TOP_BAR_ICON_BUTTON_CLASS}
-      classList={{ 'text-brand': props.pressed === true }}
+      class={barIconButtonClass({ on: props.pressed === true })}
       title={props.title ?? props.label}
       aria-label={props.label}
       aria-pressed={props.pressed}

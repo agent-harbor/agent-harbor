@@ -196,6 +196,86 @@ DESCRIPTION
   Unregister a communication channel.
 ```
 
+## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
+
+Decided (operator, 2026-11-18: "When I say that the manager is given tools to
+do something, I typically mean having suitable `ah agent` commands and having
+corresponding instructions how to use them."; details accepted 2026-11-19). The
+requirements are [Manager-Agent.md → FM-AREQ41..FM-AREQ50](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
+this section owns the commands' syntax. They run inside a session. A
+Manager-only command is refused with exit 2, naming the reason, unless
+`AH_SESSION_ID` names a session whose task carries the `ah.manager.role` label
+(the label every Manager session's task carries:
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+Every command takes `--json`.
+
+### ah agent conversation
+
+```text
+ah agent conversation start --title <TITLE> [--reason event|schedule|split] [--why <TEXT>]
+                            [--split-from <CONVERSATION>] [--message <TEXT>|--message-file <FILE>]
+ah agent conversation reply <CONVERSATION> (--message <TEXT>|--message-file <FILE>)
+ah agent conversation settle <CONVERSATION> [--note <TEXT>]
+ah agent conversation reopen <CONVERSATION>
+ah agent conversation list [--state active|settled|hidden|all]
+ah agent conversation history <CONVERSATION> [--turns <N>] [--since <TIME>]
+ah agent conversation current
+```
+
+- `start` creates a conversation (`FM-AREQ45`), posts the message as the
+  Manager's first turn, records a journal entry, and prints the conversation id.
+  `--reason split` requires `--split-from`. `--why` records the origin reason
+  in the Manager's words (the event, the scheduled task's finding, or the topic
+  split off), shown with the conversation's origin.
+- `reply` posts the Manager's answer as a Manager turn of the conversation; the
+  turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
+  so `history` and `ah session transcript` can find it.
+- `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
+  `settle` is refused, naming them, while a proposed AREQ or an open feedback
+  request belongs to the conversation).
+- `history` prints the turns, oldest first, each with the id of the session
+  that served it, for `ah session transcript`: the conversation's session, or
+  the fresh fork of a continuation, never an event fork. `--turns` keeps the
+  last N.
+- `current` prints the conversation the calling fork is serving, if any.
+- Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
+  subcommand except `list` and `show`.
+
+### ah agent areq
+
+```text
+ah agent areq propose --repo <REPO> --spec <PATH> [--branch <BRANCH>] [--namespace <NS>]
+                      --title <TITLE> (--text <TEXT>|--text-file <FILE>) --origin <TEXT>
+                      [--status proposed|approved]
+ah agent areq track <ID> [--milestone <FILE>#<ID>]... [--session <ALIAS|ID>]... [--remove]
+ah agent areq withdraw <ID> [--reason <TEXT>]
+ah agent areq list [--stage <STAGE>]... [--undelivered] [--stuck] [--approved-by-policy]
+                   [--repo <REPO>] [--branch <BRANCH>]
+ah agent areq show <ID>
+```
+
+- `propose` writes the card into the governing spec file (`FM-AREQ41`): on
+  `--branch` (default: the repository's agentic mainline; any other branch must
+  be an active branch), with the next free number of its namespace, an
+  `Origin:` line naming the calling conversation and `--origin` (the
+  operator's words), and the status the approval policy allows (`FM-AREQ50`):
+  `--status approved` is refused under `manual` and is written
+  `[status:approved by policy:<value>] [origin:agent]
+[approved-by:policy:<value>]`. It commits and pushes the edit the way the
+  branch takes spec edits (the landing queue, or a pull request to `latest`),
+  appends a journal entry naming the policy, and prints the id. The AREQ is in
+  the ledger once the edit is pushed.
+- `track` appends a journal entry naming the AREQ and the milestones or
+  sessions that no file names yet (`FM-AREQ43`); `--remove` records that they
+  no longer work on it.
+- `withdraw` writes `[status:withdrawn]` and the reason on the caller's own
+  proposed card.
+- `list` and `show` print the ledger (`FM-AREQ40`, `FM-AREQ44`) and are also
+  allowed outside a Manager session, read-only.
+- There is no `approve`: an agent approves only by writing a card under the
+  approval policy (`propose --status approved`); the operator approves from the
+  changes sidebar or `POST /api/v1/areqs/{key}/approve`.
+
 ---
 
 [← Back to CLI Overview](README.md)
