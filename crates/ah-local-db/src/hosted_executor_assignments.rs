@@ -310,6 +310,30 @@ async fn placement_on(
     }))
 }
 
+/// A hosted session's hard deadline (D5, `specs/Executor-Enrollment.md`
+/// §3.1.1, Batch K2c-2): when it was placed (`assigned_at`) plus the
+/// maximum session lifetime. The server sends it to the executor in
+/// `ExecuteAgent.session_deadline_unix` (a guest-mode host never lets the
+/// session's guest outlive it), and the reaper ends the session once it
+/// passes (`HostedExecutorAssignmentStore::list_past_deadline`), with or
+/// without a `session_instance` lease. `None` when `assigned_at` does not
+/// parse.
+pub fn hosted_session_deadline(
+    assigned_at: &str,
+    max_lifetime_secs: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    // Bounded as `session_instance_deadline` bounds it: a century is no
+    // deadline anyone means, and `chrono::Duration::seconds` panics on more.
+    const CENTURY_SECS: i64 = 100 * 365 * 24 * 60 * 60;
+    let lifetime = chrono::Duration::seconds(
+        i64::try_from(max_lifetime_secs).unwrap_or(CENTURY_SECS).min(CENTURY_SECS),
+    );
+    chrono::DateTime::parse_from_rfc3339(assigned_at)
+        .ok()
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .and_then(|placed| placed.checked_add_signed(lifetime))
+}
+
 /// How long an `EndSession` waits for its executor to connect before it
 /// dead-letters: well past the default maximum session lifetime (D5, 24 h), by
 /// when the executor has torn the session's guest down on its own (D8's

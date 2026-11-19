@@ -559,6 +559,7 @@ mod unix {
                     credential_projection: None,
                     output_files,
                     prompt_snapshot,
+                    session_deadline_unix,
                 } => PullRpcRequest::ExecuteAgent {
                     session_id,
                     agent,
@@ -574,6 +575,7 @@ mod unix {
                     credential_projection: None,
                     output_files,
                     prompt_snapshot,
+                    session_deadline_unix,
                 },
                 other => other,
             })

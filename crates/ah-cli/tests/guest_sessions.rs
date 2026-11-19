@@ -249,6 +249,7 @@ fn samples(workspace: &str) -> Vec<PullRpcRequest> {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
         PullRpcRequest::GetSessionDiff {
             session_id: s.clone(),
@@ -407,6 +408,34 @@ fn without_credentials(request: &PullRpcRequest) -> PullRpcRequest {
     request
 }
 
+/// What the guest receives for `request`: no credentials, and, for an
+/// `ExecuteAgent`, the guest's own deadline (Batch K2c-2, D5: with no
+/// deadline from the server, the host's maximum lifetime from now), which
+/// `seen` (what the guest received) must carry.
+fn as_forwarded(request: &PullRpcRequest, seen: &[&PullRpcRequest]) -> PullRpcRequest {
+    let mut request = without_credentials(request);
+    if let PullRpcRequest::ExecuteAgent {
+        session_deadline_unix,
+        ..
+    } = &mut request
+    {
+        let told = seen.iter().find_map(|rpc| match rpc {
+            PullRpcRequest::ExecuteAgent {
+                session_deadline_unix,
+                ..
+            } => *session_deadline_unix,
+            _ => None,
+        });
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            told.is_some_and(|deadline| deadline > now && deadline <= now + 24 * 60 * 60 + 60),
+            "the guest is told its deadline: {told:?}"
+        );
+        *session_deadline_unix = told;
+    }
+    request
+}
+
 async fn router(
     guests: &std::path::Path,
     seen: Arc<Mutex<Seen>>,
@@ -466,7 +495,7 @@ async fn guest_session_forwards_every_session_scoped_verb() {
                     .collect();
                 assert_eq!(
                     rpcs,
-                    vec![&without_credentials(&request)],
+                    vec![&as_forwarded(&request, &rpcs)],
                     "{name} reaches the guest unchanged, without credentials; log: {}",
                     log.path().display()
                 );
@@ -534,6 +563,7 @@ async fn launch(services: &RetainingLocalServices, session_id: &str, workspace: 
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
     )
     .await;
@@ -842,6 +872,7 @@ async fn a_guest_on_another_protocol_version_is_refused_at_the_router() {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
     )
     .await;
@@ -1382,6 +1413,7 @@ async fn concurrent_launches_of_one_session_provision_one_guest() {
         credential_projection: None,
         output_files: Vec::new(),
         prompt_snapshot: None,
+        session_deadline_unix: None,
     };
     let (one, two) = tokio::join!(
         dispatch(guest_router.as_ref(), request.clone()),

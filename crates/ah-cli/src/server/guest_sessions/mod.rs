@@ -596,9 +596,11 @@ impl GuestSessionServices {
         }
         let starting_point =
             self.options.starting_points.starting_point(session_id, request.cwd)?;
-        let lifetime =
-            i64::try_from(self.options.config.max_session_lifetime.as_secs()).unwrap_or(i64::MAX);
-        let deadline_unix = chrono::Utc::now().timestamp().saturating_add(lifetime);
+        let deadline_unix = guest_deadline(
+            request.session_deadline_unix,
+            chrono::Utc::now().timestamp(),
+            self.options.config.max_session_lifetime,
+        )?;
         let handle = provisioner
             .provision(&GuestSpec {
                 session_id: session_id.to_string(),
@@ -687,6 +689,29 @@ impl GuestSessionServices {
                 .map_err(transport::GuestTransportError::into_pull_rpc_error)?,
             "starting the guest's runner",
         )
+    }
+}
+
+/// When a session's guest is torn down at the latest (D5, the backstop of D8),
+/// in Unix seconds: the session's deadline as the server sent it
+/// (`ExecuteAgent.session_deadline_unix`), never later than `now` plus the
+/// host's own `max_lifetime` (`[enrollment.guest] max-session-lifetime-secs`);
+/// with no deadline from the server, `now` plus `max_lifetime`. A session
+/// whose deadline has already passed is refused: its guest would be torn
+/// down as soon as it booted.
+pub fn guest_deadline(
+    server_deadline: Option<i64>,
+    now: i64,
+    max_lifetime: Duration,
+) -> Result<i64, PullRpcError> {
+    let lifetime = i64::try_from(max_lifetime.as_secs()).unwrap_or(i64::MAX);
+    let ceiling = now.saturating_add(lifetime);
+    match server_deadline {
+        None => Ok(ceiling),
+        Some(deadline) if deadline <= now => Err(PullRpcError::bad_request(format!(
+            "the session's deadline ({deadline}) has already passed; no guest is started for it"
+        ))),
+        Some(deadline) => Ok(deadline.min(ceiling)),
     }
 }
 
@@ -945,6 +970,9 @@ impl LocalServices for GuestSessionServices {
             credential_projection: None,
             output_files: request.output_files.to_vec(),
             prompt_snapshot: request.prompt_snapshot.map(str::to_string),
+            // The guest's own deadline, which is the session's (or the
+            // host's fallback, never later than its configured maximum).
+            session_deadline_unix: Some(entry.handle.deadline_unix),
         };
         let remaining = |entry: &GuestEntry| {
             let left = entry.handle.deadline_unix.saturating_sub(chrono::Utc::now().timestamp());
@@ -1092,6 +1120,31 @@ mod tests {
             features.iter().filter(|f| f.name.as_str() == "session.shape").collect();
         assert_eq!(shapes.len(), 1, "exactly one session.shape");
         shapes[0].clone()
+    }
+
+    /// Batch K2c-2 (D5): a guest lives until the session's deadline as the
+    /// server sent it, capped by the host's own maximum lifetime; the
+    /// host-computed deadline is only the fallback when the server sent none,
+    /// and a session already past its deadline gets no guest.
+    #[test]
+    fn the_guest_deadline_is_the_servers_capped_by_the_hosts_maximum() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = 1_000_000;
+        assert_eq!(
+            guest_deadline(Some(now + 600), now, day).unwrap(),
+            now + 600
+        );
+        assert_eq!(
+            guest_deadline(Some(now + 10 * 86_400), now, day).unwrap(),
+            now + 86_400,
+            "never later than the host's maximum"
+        );
+        assert_eq!(guest_deadline(None, now, day).unwrap(), now + 86_400);
+        assert_eq!(
+            guest_deadline(Some(now), now, day).unwrap_err().code,
+            "bad_request"
+        );
+        assert!(guest_deadline(Some(now - 1), now, day).is_err());
     }
 
     /// Batch K2c-1: a host-mode `Hello` keeps everything it advertised and

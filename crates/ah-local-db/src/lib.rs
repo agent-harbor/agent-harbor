@@ -679,7 +679,7 @@ pub use executor_credential_grants::{
 };
 pub use hosted_executor_assignments::{
     END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
-    NewHostedExecutorAssignment, end_session_command_id,
+    NewHostedExecutorAssignment, end_session_command_id, hosted_session_deadline,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the
