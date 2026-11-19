@@ -1387,7 +1387,7 @@ It complements
 
 #### VAR-AREQ3: An account's pool of credentials decides which accounts are admissible
 
-_Stated 2026-11-15 by the operator; amended 2026-11-16 at the operator's direction. Status: ✓ Approved 2026-11-16 by Zahary Karadjov, on the terms of the decisions Q120-Q126 ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)). Not yet implemented._
+_Stated 2026-11-15 by the operator; amended 2026-11-16 at the operator's direction. Status: ✓ Approved 2026-11-16 by Zahary Karadjov, on the terms of the decisions Q120-Q126 ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)). Partly implemented (2026-11-19): membership, the reserve-to-consume claim with its single owner, and the admission hook (milestones M27.1 to M27.4); HA failover (M27.5) is not started._
 
 An account can hold several non-reusable credentials at once, each a rotation
 family of its own, on its own holder. Today an account whose tried credential
