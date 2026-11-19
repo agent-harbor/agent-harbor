@@ -66,6 +66,16 @@
   scrollback history, the activity stream) rather than the recorder alone.
   Still no heap profile.
 
+  After the relaunch the same outer wrapper was sampled every minute. It does
+  not grow steadily; it grows in steps: 0.36 GB to 1.27 GB within the minute
+  04:48-04:49, and 1.1 GB to 10.5 GB within 04:56-05:02, then it stayed at
+  9-10 GB for hours of further activity. The second step falls in the same
+  minute as a kernel OOM kill inside a memory-capped =systemd-run --user
+  --scope= build that a sub-agent started (05:02:00). Every shell command the
+  session runs is spawned through the installed =ah-command-relay=, so a
+  candidate worth checking first is retained relayed-command output or
+  per-command state in the wrapper; this is a hypothesis, not a measurement.
+
 * Suggested direction
 
   Run a long synthetic session through the direct launcher with
