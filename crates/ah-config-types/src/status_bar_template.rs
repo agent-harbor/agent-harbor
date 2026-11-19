@@ -15,7 +15,8 @@
 //!
 //! A template is widget names in braces, in order, separated by spaces. A
 //! name is one of the built-in widgets ([`BUILT_IN_WIDGETS`]), `spacer` (at
-//! most once), or a contributed widget `<plugin-id>.<widget-id>`. This module
+//! most twice: the left, centre and right groups of SVSB-AREQ14), or a
+//! contributed widget `<plugin-id>.<widget-id>`. This module
 //! is the one grammar: `config-core` reports a template's faults through it
 //! when a configuration layer loads (so `ah config` names the key and its
 //! file), and the session viewer parses the same text through it.
@@ -30,6 +31,10 @@ use std::fmt;
 /// `specs/Session-Viewer-Status-Bar.md` § Configuration.
 pub const BUILT_IN_WIDGETS: &[&str] = &[
     "inbox",
+    "next",
+    "new",
+    "help",
+    "model",
     "halts",
     "changes",
     "cost",
@@ -37,13 +42,18 @@ pub const BUILT_IN_WIDGETS: &[&str] = &[
     "runway",
     "shared",
     "context",
+    "tools",
     "switch",
     "acp",
     "leader",
 ];
 
-/// The template entry where the right-aligned group starts.
+/// The template entry between two groups: the first ends the left group, the
+/// second (when there is one) the centre group (SVSB-AREQ14).
 pub const SPACER: &str = "spacer";
+
+/// How many `{spacer}`s a template may have: three groups at most.
+pub const MAX_SPACERS: usize = 2;
 
 /// The keys of `[tui.status-bar]` that hold a template: one for every view,
 /// then the per-view keys, which win over it.
@@ -91,8 +101,8 @@ pub enum TemplateError {
     /// A name that is neither built in, `spacer`, nor of the
     /// `<plugin-id>.<widget-id>` shape.
     UnknownWidget(String),
-    /// A second `{spacer}`.
-    SecondSpacer,
+    /// A third `{spacer}`: a row has three groups at most.
+    ThirdSpacer,
 }
 
 impl fmt::Display for TemplateError {
@@ -102,7 +112,7 @@ impl fmt::Display for TemplateError {
             Self::UnclosedBrace => f.write_str("a `{` is not closed"),
             Self::EmptyName => f.write_str("an empty `{}` names no widget"),
             Self::UnknownWidget(name) => write!(f, "unknown widget `{{{name}}}`"),
-            Self::SecondSpacer => f.write_str("`{spacer}` appears twice"),
+            Self::ThirdSpacer => f.write_str("`{spacer}` appears more than twice"),
         }
     }
 }
@@ -152,8 +162,10 @@ fn entry_for(name: &str) -> Result<TemplateEntry, TemplateError> {
 
 /// Parse a template: widget names in braces, in order, separated by
 /// whitespace. A widget named twice is kept once, at its first place
-/// (SVSB-AREQ8, § Configuration); a second `{spacer}`, text outside braces
+/// (SVSB-AREQ8, § Configuration); a third `{spacer}`, text outside braces
 /// or an unknown name is an error. An empty template is valid (an empty row).
+/// One `{spacer}` gives the two-group layout, two the three groups of
+/// SVSB-AREQ14.
 pub fn parse_template(text: &str) -> Result<Vec<TemplateEntry>, TemplateError> {
     let mut entries: Vec<TemplateEntry> = Vec::new();
     let mut rest = text.trim_start();
@@ -167,10 +179,14 @@ pub fn parse_template(text: &str) -> Result<Vec<TemplateEntry>, TemplateError> {
         };
         let name = after_open[..close].trim();
         let entry = entry_for(name)?;
-        if entry == TemplateEntry::Spacer && entries.contains(&TemplateEntry::Spacer) {
-            return Err(TemplateError::SecondSpacer);
-        }
-        if !entries.contains(&entry) {
+        if entry == TemplateEntry::Spacer {
+            if entries.iter().filter(|known| **known == TemplateEntry::Spacer).count()
+                >= MAX_SPACERS
+            {
+                return Err(TemplateError::ThirdSpacer);
+            }
+            entries.push(entry);
+        } else if !entries.contains(&entry) {
             entries.push(entry);
         }
         rest = &after_open[close + 1..];
@@ -259,6 +275,28 @@ mod tests {
             ]
         );
         assert_eq!(parse_template("").unwrap(), Vec::new());
+        // Two spacers: three groups (SVSB-AREQ14).
+        assert_eq!(
+            parse_template("{inbox} {next} {spacer} {model} {spacer} {spacer}").unwrap_err(),
+            TemplateError::ThirdSpacer
+        );
+        assert_eq!(
+            parse_template(
+                "{inbox} {next} {new} {help} {spacer} {model} {spacer} {tools} {leader}"
+            )
+            .unwrap(),
+            vec![
+                TemplateEntry::BuiltIn("inbox"),
+                TemplateEntry::BuiltIn("next"),
+                TemplateEntry::BuiltIn("new"),
+                TemplateEntry::BuiltIn("help"),
+                TemplateEntry::Spacer,
+                TemplateEntry::BuiltIn("model"),
+                TemplateEntry::Spacer,
+                TemplateEntry::BuiltIn("tools"),
+                TemplateEntry::BuiltIn("leader"),
+            ]
+        );
         assert_eq!(
             parse_template("{ halts }").unwrap(),
             vec![TemplateEntry::BuiltIn("halts")]
@@ -272,7 +310,10 @@ mod tests {
                 "{cost} {bogus}",
                 TemplateError::UnknownWidget("bogus".to_string()),
             ),
-            ("{spacer} {cost} {spacer}", TemplateError::SecondSpacer),
+            (
+                "{spacer} {cost} {spacer} {context} {spacer}",
+                TemplateError::ThirdSpacer,
+            ),
             (
                 "{cost}{context}",
                 TemplateError::TextOutsideBraces("{context}".to_string()),
@@ -306,7 +347,7 @@ mod tests {
         let json = serde_json::json!({
             "tui": { "status-bar": {
                 "template": "{halts} {nope}",
-                "template-activity": "{spacer} {spacer}",
+                "template-activity": "{spacer} {spacer} {spacer}",
                 "template-post-record": "{halts} {spacer} {context}",
                 "drop-order": ["cost-rate", "spacer", "x.y", "zap"],
             }}
@@ -321,7 +362,7 @@ mod tests {
                 ),
                 (
                     "tui.status-bar.template-activity".to_string(),
-                    "the template is rejected: `{spacer}` appears twice".to_string()
+                    "the template is rejected: `{spacer}` appears more than twice".to_string()
                 ),
                 (
                     "tui.status-bar.drop-order.1".to_string(),

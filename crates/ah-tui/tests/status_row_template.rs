@@ -58,7 +58,7 @@ const RATE: &str = "$4.20/h";
 const CONTEXT: &str = "45% ctx";
 const SWITCH: &str = "F4 Switch to AH TUI";
 const SWITCH_SHORT: &str = "AH TUI";
-const CAPTION: &str = "Ctrl+6 to execute AH commands";
+const CAPTION: &str = "Ctrl+6 then key";
 const DOT: &str = " \u{2022} ";
 
 /// The `[tui.status-bar]` table of a user file, read as the viewer reads it.
@@ -120,12 +120,12 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
     vm.set_footer_context_percent(Some(45));
     vm.set_status_row_gutter_setting(GutterSetting::Fixed(Gutter::both(1)));
     if live {
-        vm.live_status = Some(LiveStatusRow {
-            leader_caption: Some(CAPTION.to_string()),
-            leader_caption_short: Some("Ctrl+6 AH commands".to_string()),
-            leader_key: Some("Ctrl+6".to_string()),
-            ..LiveStatusRow::default()
-        });
+        vm.live_status = Some(LiveStatusRow::default());
+        vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
+            &ah_tui::settings::Settings::default().keymap(),
+            ah_tui::live_keys::LeaderForm::Plain,
+            None,
+        );
     } else {
         vm.show_switch_affordance = true;
         vm.switch_affordance_label = SWITCH.to_string();
@@ -166,6 +166,24 @@ fn laid_out(width: u16, left: &str, right: &str) -> String {
     format!(" {left}{}{right} ", " ".repeat(fill))
 }
 
+/// A row of `width` columns in three groups (SVSB-AREQ14): `left` after the
+/// gutter, `right` before it, `centre` centred in the free room between them.
+fn laid_out3(width: u16, left: &str, centre: &str, right: &str) -> String {
+    let free = usize::from(width) - 2 - left.width() - centre.width() - right.width();
+    let before = free / 2;
+    format!(
+        " {left}{}{centre}{}{right} ",
+        " ".repeat(before),
+        " ".repeat(free - before)
+    )
+}
+
+/// `? All shortcuts`, the post-record viewer's global shortcut, and the live
+/// recorder's New conversation and All shortcuts by their post-leader keys
+/// (SVSB-AREQ14).
+const HELP: &str = "? All shortcuts";
+const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
+
 fn post_record_row(table: &str, width: u16) -> String {
     row(
         &mut native(SessionViewerMode::SessionReview, width, layout(table)),
@@ -174,20 +192,27 @@ fn post_record_row(table: &str, width: u16) -> String {
     .0
 }
 
-/// The default templates render every built-in segment in the WebUI
-/// instructions card's order (spend, context, halts prevented, changes
-/// recorded), at 120 columns in the post-record viewer and the live
-/// recorder.
+/// The default templates render the three groups of SVSB-AREQ14: the
+/// global shortcuts left, every built-in indicator centred in the WebUI's
+/// order (spend, context, halts prevented, changes recorded), the
+/// contextual shortcuts right, in the post-record viewer at 120 columns and
+/// the live recorder at 140.
 #[test]
 fn the_default_templates_render_the_rows_they_always_did() {
-    let left = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
-    assert_eq!(post_record_row("", 120), laid_out(120, &left, SWITCH));
+    let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+    assert_eq!(
+        post_record_row("", 120),
+        laid_out3(120, HELP, &centre, SWITCH)
+    );
     let mut live = native(
         SessionViewerMode::LiveRecording,
         140,
         StatusBarLayout::default(),
     );
-    assert_eq!(row(&mut live, 140).0, laid_out(140, &left, CAPTION));
+    assert_eq!(
+        row(&mut live, 140).0,
+        laid_out3(140, LIVE_SHORTCUTS, &centre, CAPTION)
+    );
 }
 
 /// The template's order is the row's order, on both sides of the spacer.
@@ -284,12 +309,10 @@ fn an_unknown_widget_rejects_the_template_and_names_it() {
         // The rest of the row is the default template's, laid out in the
         // room the notice leaves (each side keeps its gutter).
         let rest = &row[prefix.len()..];
-        let left = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
-        let right = SWITCH.to_string();
-        let fill = rest.width() - 2 - left.width() - right.width();
+        let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
         assert_eq!(
             rest,
-            format!(" {left}{}{right} ", " ".repeat(fill)),
+            laid_out3(rest.width() as u16, HELP, &centre, SWITCH),
             "{row:?}"
         );
     }
@@ -411,9 +434,10 @@ fn deploy_row(table: &str, width: u16) -> String {
 /// without their size), then the contributed widget its shorter form
 /// (step 6); at 82 the same row fits. With `drop-order = ["cost-rate",
 /// "ops.deploy", "cost"]` the widgets it does not list go first, in the
-/// default order: at 120 the changes, the halts and `N% ctx` drop and the
-/// widget keeps its full form; at 80 the spending rate (the first listed)
-/// drops too, then the widget shortens.
+/// default order (SVSB-AREQ14: the shortcuts by tier, then the indicators):
+/// at 120 the switch affordance, the changes and the halts drop and the
+/// widget keeps its full form; at 80 `N% ctx` and the spending rate (the
+/// first listed) drop too, then the widget shortens.
 #[test]
 fn a_drop_order_override_at_80_and_120_columns() {
     let default_row = |width| {
@@ -430,13 +454,13 @@ fn a_drop_order_override_at_80_and_120_columns() {
         format!("{DEPLOY_TEMPLATE}\ndrop-order = [\"cost-rate\", \"ops.deploy\", \"cost\"]");
     assert_eq!(
         deploy_row(&table, 120),
-        laid_out(120, &[COST, RATE, &deploy_long()].join(DOT), SWITCH_SHORT),
-        "the changes, the halts and `N% ctx`, unlisted, drop first; the widget keeps its form"
+        laid_out(120, &[COST, RATE, &deploy_long()].join(DOT), CONTEXT),
+        "the switch, the changes and the halts, unlisted, drop first; the widget keeps its form"
     );
     assert_eq!(
         deploy_row(&table, 80),
-        laid_out(80, &[COST, DEPLOY_SHORT].join(DOT), SWITCH_SHORT),
-        "then the spending rate, the first listed; then the widget shortens"
+        laid_out(80, &[COST, DEPLOY_SHORT].join(DOT), ""),
+        "then `N% ctx` and the spending rate, the first listed; then the widget shortens"
     );
     // At the full width nothing gives up its space, with or without it.
     let full = laid_out(

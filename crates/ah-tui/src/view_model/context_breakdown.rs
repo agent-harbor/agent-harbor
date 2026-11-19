@@ -334,6 +334,20 @@ impl SessionUsage {
         self.attached.then(|| self.percent())
     }
 
+    /// The session's current model while a source is attached: the model
+    /// of the last main request (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ14, the `model` widget); `None` before one completed, which
+    /// hides the widget.
+    pub fn current_model(&self) -> Option<String> {
+        if !self.attached {
+            return None;
+        }
+        self.last_main
+            .as_ref()
+            .map(|(_, occupancy)| occupancy.model.clone())
+            .filter(|model| !model.is_empty())
+    }
+
     /// Ask `source` for the context breakdown when the operator opens the popup
     /// or the sidebar (LRC-AREQ4).
     pub fn set_context_source(&mut self, source: std::sync::Arc<dyn ContextBreakdownSource>) {

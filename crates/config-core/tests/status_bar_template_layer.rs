@@ -53,7 +53,7 @@ fn valid_templates_and_drop_order_load() {
     assert_eq!(section["drop-order"][0], "repo-stats.ci");
 }
 
-/// A template naming an unknown widget, a second `{spacer}`, text outside
+/// A template naming an unknown widget, a third `{spacer}`, text outside
 /// braces, a drop-order entry naming no widget, or a value of the wrong type
 /// makes the layer report the key, the file and (for a name) the widget.
 #[test]
@@ -66,9 +66,9 @@ fn a_rejected_template_is_reported_with_its_key_file_and_widget() {
             "unknown widget `{bogus}`",
         ),
         (
-            "template-post-record = \"{spacer} {halts} {spacer}\"",
+            "template-post-record = \"{spacer} {halts} {spacer} {context} {spacer}\"",
             "tui.status-bar.template-post-record",
-            "`{spacer}` appears twice",
+            "`{spacer}` appears more than twice",
         ),
         (
             "template-native-live = \"{halts}, {context}\"",

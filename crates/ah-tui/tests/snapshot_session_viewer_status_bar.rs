@@ -148,21 +148,12 @@ fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     vm.show_switch_affordance = true;
     vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("F4"));
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
-    vm.live_status = Some(LiveStatusRow {
-        leader_caption: ah_tui::live_keys::leader_caption(
-            &keymap,
-            ah_tui::live_keys::LeaderForm::Plain,
-        ),
-        leader_caption_short: ah_tui::live_keys::leader_caption_short(
-            &keymap,
-            ah_tui::live_keys::LeaderForm::Plain,
-        ),
-        leader_key: ah_tui::live_keys::leader_caption_key(
-            &keymap,
-            ah_tui::live_keys::LeaderForm::Plain,
-        ),
-        ..LiveStatusRow::default()
-    });
+    vm.live_status = Some(LiveStatusRow::default());
+    vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
+        &keymap,
+        ah_tui::live_keys::LeaderForm::Plain,
+        None,
+    );
 }
 
 /// A live recording at 60 columns with the live recorder's status row and
@@ -183,19 +174,21 @@ fn narrow_live_recording() -> Buffer {
 }
 
 /// At 60 columns the row keeps the leader caption at its right edge in its
-/// short form (LRK-AREQ5), shows no switch affordance (SVSB-AREQ4), and
-/// switches the health group to its compact labels instead of cutting a word
-/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+/// compact form (LRK-AREQ5) while All shortcuts, a leader command, is shown;
+/// New conversation (tier 3) has dropped, and the health group takes its
+/// compact labels instead of cutting a word
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow",
+/// SVSB-AREQ14).
 #[test]
 fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "3 halts \u{2022} 5 changes \u{00B7} 412 MB Ctrl+6 AH commands",
-        "compact health labels and the short caption, no switch affordance"
+        words, "? All shortcuts 3 halts \u{2022} 5 changes Ctrl+6 \u{2026}",
+        "All shortcuts, compact health labels and the compact caption"
     );
     assert!(
-        row.ends_with("Ctrl+6 AH commands"),
+        row.ends_with("Ctrl+6 \u{2026}"),
         "the leader caption stays docked at the right edge: {row:?}"
     );
 }

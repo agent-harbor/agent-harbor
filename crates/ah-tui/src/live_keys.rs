@@ -268,26 +268,65 @@ pub fn leader_label(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
     })
 }
 
-/// The status row's caption naming the resolved leader:
-/// `Ctrl+6 to execute AH commands` (LRK-AREQ5). `None` when the leader has
-/// no binding.
+/// The status row's caption naming the resolved leader: `Ctrl+6 then key`
+/// (LRK-AREQ5, `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14): the
+/// post-leader keys the shortcut widgets show are typed after it. `None`
+/// when the leader has no binding.
 pub fn leader_caption(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
-    leader_label(keymap, form).map(|leader| format!("{leader} to execute AH commands"))
+    leader_label(keymap, form).map(|leader| format!("{leader} then key"))
 }
 
-/// The caption's short form, `Ctrl+6 AH commands`, which the status row
-/// shows when it is too narrow for [`leader_caption`] (LRK-AREQ5).
+/// The caption's compact form, `Ctrl+6 …`, which the status row shows when
+/// it is too narrow for [`leader_caption`] (SVSB-AREQ14).
 pub fn leader_caption_short(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
-    leader_label(keymap, form).map(|leader| format!("{leader} AH commands"))
+    leader_label(keymap, form).map(|leader| format!("{leader} \u{2026}"))
 }
 
-/// The caption's shortest form, the leader alone (`Ctrl+6`), which the status
-/// row shows when it is too narrow for [`leader_caption_short`] beside the
-/// halts and changes in their compact forms
-/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow", step
-/// 5).
+/// The leader alone (`Ctrl+6`).
 pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<String> {
     leader_label(keymap, form)
+}
+
+/// The live recorder's shortcut widgets (SVSB-AREQ14), the same in both of
+/// its views: the bell and `Alt+] Next in inbox` while an inbox source is
+/// attached (`inbox_count`; LRK-AREQ7, no leader), New conversation and All
+/// shortcuts by their post-leader keys (`keys:draft-new-task`'s key, `?`,
+/// which opens the command palette after the leader), and the leader the
+/// caption names. Every key is the user's binding.
+pub fn live_status_shortcuts(
+    keymap: &KeymapConfig,
+    form: LeaderForm,
+    inbox_count: Option<usize>,
+) -> crate::view::status_bar::StatusShortcuts {
+    use crate::view::status_bar::{HELP_KEY, ShortcutKey, StatusShortcuts};
+    StatusShortcuts {
+        inbox: inbox_count.map(|count| {
+            (
+                count,
+                ShortcutKey::bare(
+                    primary_key_label(keymap, KeyboardOperation::InboxNext).unwrap_or_default(),
+                ),
+            )
+        }),
+        new: Some(ShortcutKey::after_leader(
+            command_key_label(keymap, KeyboardOperation::DraftNewTask).unwrap_or_default(),
+        )),
+        help: Some(ShortcutKey::after_leader(HELP_KEY)),
+        leader: leader_label(keymap, form),
+    }
+}
+
+/// The `.ahr` replay viewer's shortcut widgets (SVSB-AREQ14): All shortcuts
+/// by its own key (`?`; the replay viewer's leader reaches only its popups,
+/// LRK-AREQ9) and the leader caption, which a click turns into leader mode.
+pub fn replay_status_shortcuts(
+    keymap: &KeymapConfig,
+    form: LeaderForm,
+) -> crate::view::status_bar::StatusShortcuts {
+    crate::view::status_bar::StatusShortcuts {
+        leader: leader_label(keymap, form),
+        ..crate::view::status_bar::StatusShortcuts::without_leader(None)
+    }
 }
 
 /// The leader-mode status row, as separate items in display order:
@@ -606,7 +645,7 @@ mod tests {
         );
         assert_eq!(
             leader_caption(&keymap, LeaderForm::Plain).as_deref(),
-            Some("Ctrl+6 to execute AH commands")
+            Some("Ctrl+6 then key")
         );
         let no_leader = KeymapConfig {
             ah_leader: Some(Vec::new()),
@@ -648,12 +687,12 @@ mod tests {
             let form = LeaderForm::for_host(term_program, os);
             assert_eq!(
                 leader_caption(&keymap, form),
-                Some(format!("{leader} to execute AH commands")),
+                Some(format!("{leader} then key")),
                 "{term_program:?} on {os}"
             );
             assert_eq!(
                 leader_caption_short(&keymap, form),
-                Some(format!("{leader} AH commands")),
+                Some(format!("{leader} \u{2026}")),
                 "{term_program:?} on {os}"
             );
             assert_eq!(

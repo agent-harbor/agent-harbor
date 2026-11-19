@@ -922,31 +922,33 @@ fn render_status_bar(
 /// configured drop order. The view supplies the widgets it shows at the
 /// moment; the template places them:
 ///
-/// - the native live recorder: the inbox segment `‹ N ›` while an inbox
-///   source is attached (LRK-AREQ7) and the leader caption, whose click
-///   enters leader mode (LRK-AREQ5). It has no switch affordance
-///   (SVSB-AREQ4): the leader followed by `keys:toggle-agent-activity-ui` and
-///   the command palette reach the switch;
-/// - the native post-record viewer: the switch affordance;
-/// - the `.ahr` replay viewer, laid out from the post-record template: the
-///   leader caption, whose click enters leader mode (LRK-AREQ9).
-///
-/// Each supplies the halts, the changes segment when the session takes
-/// snapshots (SVSB-AREQ1), the cost and spending-rate segments while a usage
-/// source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
-/// contributed widgets the template names (SVSB-AREQ9). The runway and
-/// shared widgets are not built yet, so a template naming them shows
-/// nothing in their place.
+/// - the shortcut widgets the view offers ([`SessionViewerViewModel::status_shortcuts`],
+///   SVSB-AREQ14): the bell and `Next in inbox` while an inbox source is
+///   attached (LRK-AREQ7), New conversation, All shortcuts and, in a view
+///   with a leader, the leader caption (LRK-AREQ5, LRK-AREQ9), whose click
+///   enters leader mode;
+/// - the switch affordance where the view shows one;
+/// - the model, the halts, the changes segment when the session takes
+///   snapshots (SVSB-AREQ1), the cost and spending-rate segments while a
+///   usage source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
+///   contributed widgets the template names (SVSB-AREQ9). The runway, shared
+///   and tools widgets are not built yet, so a template naming them shows
+///   nothing in their place.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
     theme: &Theme,
     template: &crate::view::status_bar::StatusTemplate,
 ) -> crate::view::status_bar::StatusRow<SessionViewerMouseAction> {
-    use crate::view::status_bar::{StatusRow, StatusWidget, contributed_status_widgets};
+    use crate::view::status_bar::{
+        ShortcutHits, StatusRow, StatusWidget, contributed_status_widgets, shortcut_widgets,
+    };
 
     let gutter = view_model.status_row_gutter();
     let mut available = vec![
+        view_model.footer_model.as_deref().and_then(|model| {
+            StatusWidget::model(model, theme, SessionViewerMouseAction::OpenCostPopup)
+        }),
         Some(StatusWidget::halts(indicators, theme)),
         StatusWidget::changes(indicators, theme),
         view_model.footer_cost().map(|segment| {
@@ -962,58 +964,32 @@ fn native_status_row(
                 SessionViewerMouseAction::OpenContextBreakdown,
             )
         }),
-    ];
-    match &view_model.live_status {
-        Some(live) => {
-            available.push(live.inbox_count.map(|count| {
-                StatusWidget::inbox(
-                    count,
+        // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
+        // clickable switch segment docked at the right of the row. Native
+        // sessions never carry a passive ACP label.
+        view_model
+            .show_switch_affordance
+            .then(|| {
+                StatusWidget::switch(
+                    &view_model.switch_affordance_label,
+                    &view_model.switch_affordance_short,
                     theme,
-                    SessionViewerMouseAction::InboxPrev,
-                    SessionViewerMouseAction::InboxNext,
+                    SessionViewerMouseAction::SwitchUi,
                 )
-            }));
-            let captions: Vec<&str> = [
-                &live.leader_caption,
-                &live.leader_caption_short,
-                &live.leader_key,
-            ]
-            .into_iter()
-            .filter_map(|form| form.as_deref())
-            .collect();
-            available.push(StatusWidget::leader(
-                &captions,
-                theme,
-                SessionViewerMouseAction::EnterLeader,
-            ));
-        }
-        None => {
-            // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
-            // clickable switch segment docked at the right of the row. Native
-            // sessions never carry a passive ACP label.
-            available.push(
-                view_model
-                    .show_switch_affordance
-                    .then(|| {
-                        StatusWidget::switch(
-                            &view_model.switch_affordance_label,
-                            &view_model.switch_affordance_short,
-                            theme,
-                            SessionViewerMouseAction::SwitchUi,
-                        )
-                    })
-                    .flatten(),
-            );
-            if let Some(replay) = &view_model.replay_leader {
-                let captions: Vec<&str> = replay.captions.iter().map(String::as_str).collect();
-                available.push(StatusWidget::leader(
-                    &captions,
-                    theme,
-                    SessionViewerMouseAction::EnterLeader,
-                ));
-            }
-        }
-    }
+            })
+            .flatten(),
+    ];
+    available.extend(shortcut_widgets(
+        &view_model.status_shortcuts,
+        theme,
+        ShortcutHits {
+            inbox: SessionViewerMouseAction::InboxNext,
+            next: SessionViewerMouseAction::InboxNext,
+            new: SessionViewerMouseAction::NewConversation,
+            help: SessionViewerMouseAction::ShowAllShortcuts,
+            leader: SessionViewerMouseAction::EnterLeader,
+        },
+    ));
     available.extend(contributed_status_widgets(
         template,
         view_model.contributed_widgets(),

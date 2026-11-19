@@ -279,6 +279,10 @@ pub struct AgentSessionViewModel {
     /// modal listing every session-viewer control, with key labels sourced from
     /// the live keymap so user overrides show correctly.
     show_shortcut_help: bool,
+    /// The shortcut widgets the status row offers and the keys they show
+    /// (SVSB-AREQ14): `? All shortcuts` alone outside the live recorder,
+    /// whose switchable session sets the same widgets as its native view's.
+    status_shortcuts: crate::view::status_bar::StatusShortcuts,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -309,6 +313,14 @@ pub enum AgentSessionMouseAction {
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
     /// switchable session runs the action the widget's plugin declared.
     ContributedWidget(usize),
+    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14).
+    InboxNext,
+    /// Click on `<key> New conversation` (SVSB-AREQ14).
+    NewConversation,
+    /// Click on `<key> All shortcuts` (SVSB-AREQ14): the `?` help modal.
+    ShowAllShortcuts,
+    /// Click on the leader caption (SVSB-AREQ14): leader mode.
+    EnterLeader,
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -403,6 +415,7 @@ impl AgentSessionViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             show_shortcut_help: false,
+            status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(None),
         }
     }
 
@@ -478,6 +491,16 @@ impl AgentSessionViewModel {
     /// The status row's template state.
     pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
         &self.status_template
+    }
+
+    /// The shortcut widgets the status row offers (SVSB-AREQ14).
+    pub fn status_shortcuts(&self) -> &crate::view::status_bar::StatusShortcuts {
+        &self.status_shortcuts
+    }
+
+    /// Set the shortcut widgets the status row offers (SVSB-AREQ14).
+    pub fn set_status_shortcuts(&mut self, shortcuts: crate::view::status_bar::StatusShortcuts) {
+        self.status_shortcuts = shortcuts;
     }
 
     /// Set the contributed widgets the status row may show (SVSB-AREQ9).
@@ -1559,10 +1582,17 @@ impl AgentSessionViewModel {
                 self.usage.open_context();
                 None
             }
-            // The cost popup and the contributed widgets' actions belong to
-            // the switchable session, which takes the click before the model
-            // sees it.
-            OpenCostPopup | ContributedWidget(_) => None,
+            // `? All shortcuts` opens the help modal, as `?` does.
+            ShowAllShortcuts => {
+                self.show_shortcut_help = true;
+                Some(AgentSessionMsg::RedrawRequested)
+            }
+            // The cost popup, the contributed widgets' actions, the inbox,
+            // New conversation and the leader belong to the switchable
+            // session, which takes the click before the model sees it.
+            OpenCostPopup | ContributedWidget(_) | InboxNext | NewConversation | EnterLeader => {
+                None
+            }
         }
     }
 

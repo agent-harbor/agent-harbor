@@ -1767,9 +1767,10 @@ pub fn render_agent_session(
     } else {
         // The status row shared with the native views, laid out from the
         // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
-        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The view
-        // has no inbox source yet, and the runway and shared widgets are not
-        // built yet. The switch affordance and the ACP label are mutually
+        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The
+        // shortcut widgets are the view's (SVSB-AREQ14; the live recorder's
+        // are its native view's), and the runway, shared and tools widgets
+        // are not built yet. The switch affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
         //      (Session-Viewer-UI-Extensions M2), a clickable
@@ -1778,8 +1779,8 @@ pub fn render_agent_session(
         //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
         use crate::view::status_bar::{
-            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusView, StatusWidget,
-            contributed_status_widgets, render_relay_notice, render_status_row,
+            DEFAULT_STATUS_ROW_INSET, ShortcutHits, StatusRow, StatusView, StatusWidget,
+            contributed_status_widgets, render_relay_notice, render_status_row, shortcut_widgets,
         };
 
         // The row spans the whole screen width: its gutter is counted from the
@@ -1832,7 +1833,11 @@ pub fn render_agent_session(
         // SVSB-AREQ10), and the contributed widgets the template names
         // (SVSB-AREQ9).
         let cost = vm.cost_segment();
+        let model = vm.context_usage().current_model();
         let mut available = vec![
+            model.as_deref().and_then(|model| {
+                StatusWidget::model(model, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
             Some(StatusWidget::halts(&indicators, theme)),
             StatusWidget::changes(&indicators, theme),
             cost.as_ref().map(|segment| {
@@ -1851,6 +1856,18 @@ pub fn render_agent_session(
             switch,
             acp,
         ];
+        // The shortcut widgets (SVSB-AREQ14).
+        available.extend(shortcut_widgets(
+            vm.status_shortcuts(),
+            theme,
+            ShortcutHits {
+                inbox: AgentSessionMouseAction::InboxNext,
+                next: AgentSessionMouseAction::InboxNext,
+                new: AgentSessionMouseAction::NewConversation,
+                help: AgentSessionMouseAction::ShowAllShortcuts,
+                leader: AgentSessionMouseAction::EnterLeader,
+            },
+        ));
         available.extend(contributed_status_widgets(
             &template,
             vm.contributed_widgets(),

@@ -38,8 +38,7 @@ use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
-    INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_caption, leader_caption_key,
-    leader_caption_short, leader_followers,
+    INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_followers, live_status_shortcuts,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -1076,6 +1075,7 @@ impl SwitchableSession {
     fn sync_native_usage(&mut self) {
         self.sync_native_context_percent();
         self.native.set_footer_cost(self.activity.cost_segment());
+        self.native.footer_model = self.activity.context_usage().current_model();
     }
 
     /// Resolve the display string of the **primary** key currently bound to
@@ -2352,6 +2352,28 @@ impl SwitchableSession {
                         self.activate_contributed_widget(index);
                         return Ok(SwitchMouseOutcome::Composited);
                     }
+                    // The shortcut widgets run their commands without the
+                    // leader (SVSB-AREQ14).
+                    match hit.action {
+                        AgentSessionMouseAction::InboxNext => {
+                            self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        AgentSessionMouseAction::NewConversation => {
+                            self.new_conversation(switch)?;
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        AgentSessionMouseAction::ShowAllShortcuts => {
+                            self.show_all_shortcuts();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        AgentSessionMouseAction::EnterLeader => {
+                            self.leader_pending = true;
+                            self.refresh_live_status();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        _ => {}
+                    }
                     let msg = self.activity.handle_mouse_action(hit.action);
                     return Ok(SwitchMouseOutcome::Activity(msg));
                 }
@@ -2382,6 +2404,16 @@ impl SwitchableSession {
                         }
                         SessionViewerMouseAction::InboxNext => {
                             self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // `n New conversation` and `? All shortcuts` run
+                        // their commands without the leader (SVSB-AREQ14).
+                        SessionViewerMouseAction::NewConversation => {
+                            self.new_conversation(switch)?;
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        SessionViewerMouseAction::ShowAllShortcuts => {
+                            self.show_all_shortcuts();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // `N% ctx` opens the context breakdown (SVSB-AREQ3).
@@ -2457,13 +2489,42 @@ impl SwitchableSession {
         }
         let keymap = self.settings.keymap();
         self.native.live_status = Some(crate::view_model::session_viewer_model::LiveStatusRow {
-            leader_caption: leader_caption(&keymap, self.leader_form),
-            leader_caption_short: leader_caption_short(&keymap, self.leader_form),
-            leader_key: leader_caption_key(&keymap, self.leader_form),
             leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
             version_item: self.leader_pending.then(|| self.versions.item_version()),
-            inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
         });
+        // Both views of the live recorder show the same shortcut widgets
+        // (SVSB-AREQ1, SVSB-AREQ14).
+        let shortcuts = live_status_shortcuts(
+            &keymap,
+            self.leader_form,
+            self.inbox.as_ref().map(|inbox| inbox.count()),
+        );
+        self.activity.set_status_shortcuts(shortcuts.clone());
+        self.native.status_shortcuts = shortcuts;
+    }
+
+    /// `New conversation` from its status-row widget (SVSB-AREQ14): the
+    /// native view's instruction overlay, as `keys:draft-new-task` opens it,
+    /// shown over the Agent Activity view first.
+    fn new_conversation<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
+        if self.active.is_activity() {
+            self.set_active(ActiveUi::Native, switch)?;
+        }
+        let _ = self.native.run_operation(KeyboardOperation::DraftNewTask);
+        Ok(())
+    }
+
+    /// `All shortcuts` from its status-row widget (SVSB-AREQ14): in the live
+    /// recorder the command palette, which lists every command with its keys
+    /// (LRK-AREQ4); elsewhere the active view's `?` help modal.
+    fn show_all_shortcuts(&mut self) {
+        if self.live {
+            self.open_palette();
+        } else if self.active.is_activity() {
+            self.activity.open_shortcut_help();
+        } else {
+            self.native.show_shortcut_help = true;
+        }
     }
 
     /// Take one inbox step on the attached source; without one the step is
@@ -2703,6 +2764,11 @@ impl SwitchableSession {
             .find(|cmd| cmd.mnemonic.is_some_and(|follower| keymap.matches(follower, &key)));
         if let Some(cmd) = mnemonic {
             return self.run_live_command(cmd.operation, switch);
+        }
+        // New conversation's post-leader key acts over either view, as its
+        // widget says in both (SVSB-AREQ14).
+        if keymap.matches(KeyboardOperation::DraftNewTask, &key) {
+            return self.run_live_command(KeyboardOperation::DraftNewTask, switch);
         }
         if self.active.is_activity() {
             return self.handle_activity_key(key, keymap, switch);

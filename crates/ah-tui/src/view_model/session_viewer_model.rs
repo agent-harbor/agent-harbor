@@ -256,9 +256,18 @@ pub enum SessionViewerMouseAction {
     /// follower list is discoverable by mouse (`specs/ah-agent-record.md`
     /// §6.0.5 LRK-AREQ8).
     EnterLeader,
-    /// Click on the inbox segment's `‹` / `›` (LRK-AREQ7).
+    /// The previous inbox item (LRK-AREQ7); no widget of the row runs it
+    /// (Prev stays a key, SVSB-AREQ14).
     InboxPrev,
+    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14): the next
+    /// inbox item.
     InboxNext,
+    /// Click on `<key> New conversation` (SVSB-AREQ14): what
+    /// `keys:draft-new-task` does, without the leader.
+    NewConversation,
+    /// Click on `<key> All shortcuts` (SVSB-AREQ14): the list of every
+    /// shortcut, without the leader.
+    ShowAllShortcuts,
     /// Click on `N% ctx`: open the context breakdown popup
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
     OpenContextBreakdown,
@@ -274,24 +283,14 @@ pub enum SessionViewerMouseAction {
     ContributedWidget(usize),
 }
 
-/// What the live recorder's native status row shows besides the session
-/// health (`specs/Session-Viewer-Status-Bar.md` § Layout; the leader caption
-/// and inbox segment of `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and
-/// LRK-AREQ7). Set by the switchable session before every render; `None`
-/// outside the live recorder. The live row has no switch affordance
-/// (SVSB-AREQ4): the leader and the palette reach the switch.
+/// What the live recorder's leader shows in place of the native status row
+/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode,
+/// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5). Set by the switchable
+/// session before every render; `None` outside the live recorder. The
+/// ordinary row's leader caption and inbox widgets are shortcut widgets
+/// ([`SessionViewerViewModel::status_shortcuts`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveStatusRow {
-    /// `<leader> to execute AH commands`, drawn at the right edge; a click
-    /// on it enters leader mode. `None` when the leader has no binding.
-    pub leader_caption: Option<String>,
-    /// The caption's short form, `<leader> AH commands`, drawn when the row
-    /// is too narrow for the full one.
-    pub leader_caption_short: Option<String>,
-    /// The caption's shortest form, the leader alone (`<leader>`), drawn when
-    /// the row is too narrow for the halts and changes' compact forms beside
-    /// the short caption.
-    pub leader_key: Option<String>,
     /// While leader mode is active: the followers that replace the whole row,
     /// in order, truncated from the right to fit.
     pub leader_followers: Option<Vec<String>>,
@@ -300,23 +299,16 @@ pub struct LiveStatusRow {
     /// without its build metadata (`specs/Session-Viewer-Status-Bar.md`
     /// § The version item).
     pub version_item: Option<String>,
-    /// The inbox item count while an inbox source is attached: the `N` of the
-    /// clickable `‹ N ›` segment.
-    pub inbox_count: Option<usize>,
 }
 
-/// What the `.ahr` replay viewer's status row shows of its leader
+/// What the `.ahr` replay viewer's leader shows in place of its status row
 /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9,
-/// `specs/Session-Viewer-Status-Bar.md` § Layout and § Leader mode). Set by
-/// the replay viewer before every render. Unlike [`LiveStatusRow`] it keeps
-/// the row on the post-record template, where the `{leader}` widget draws
-/// the caption.
+/// `specs/Session-Viewer-Status-Bar.md` § Leader mode). Set by the replay
+/// viewer before every render. Its leader caption is a shortcut widget of
+/// the ordinary row, on the post-record template
+/// ([`SessionViewerViewModel::status_shortcuts`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplayLeaderRow {
-    /// The caption's forms, widest first (`Ctrl+6 to execute AH commands`,
-    /// `Ctrl+6 AH commands`, `Ctrl+6`); empty when the leader has no
-    /// binding. A click on the caption enters leader mode.
-    pub captions: Vec<String>,
     /// While leader mode is active: the replay viewer's followers
     /// (`c Context`, `$ Cost`, `Esc Cancel`), which replace the whole row.
     pub leader_followers: Option<Vec<String>>,
@@ -682,6 +674,16 @@ pub struct SessionViewerViewModel {
     /// `None` hides both.
     pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
 
+    /// The session's current model for the `model` widget (SVSB-AREQ14),
+    /// set like [`Self::footer_cost`]; `None` hides it.
+    pub footer_model: Option<String>,
+
+    /// The shortcut widgets the row offers and the keys they show
+    /// (SVSB-AREQ14). The switchable session sets them from the user's
+    /// keymap; a standalone viewer offers `? All shortcuts` and its own
+    /// New conversation key.
+    pub status_shortcuts: crate::view::status_bar::StatusShortcuts,
+
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
     pub show_shortcut_help: bool,
@@ -820,6 +822,13 @@ impl SessionViewerViewModel {
             scrub_grid: None,
             footer_context_percent: None,
             footer_cost: None,
+            footer_model: None,
+            status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
+                crate::live_keys::primary_key_label(
+                    &crate::Settings::default().keymap(),
+                    KeyboardOperation::DraftNewTask,
+                ),
+            ),
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }

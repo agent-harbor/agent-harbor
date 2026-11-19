@@ -798,7 +798,9 @@ fn footer_states_golden() {
 /// footer-redesign invariant that the bar is stable across a runtime UI switch.
 #[test]
 fn native_and_activity_share_identical_footer_spine() {
-    const WIDTH: u16 = 120;
+    // Wide enough for every label's full form beside the shortcut widgets
+    // (SVSB-AREQ14).
+    const WIDTH: u16 = 200;
     const HEIGHT: u16 = 30;
 
     let mut session = make_session_with_native_view(ActiveUi::Native, true);
@@ -935,7 +937,7 @@ fn live_record_session(settings: Settings) -> SwitchableSession {
 /// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
 /// `ah agent record` / `ah claude` session could not switch and F4 did
 /// nothing). The session the live viewer builds shows the leader caption
-/// "Ctrl+6 to execute AH commands" on the native view (§6.0.5 LRK-AREQ5; the
+/// "Ctrl+6 then key" on the native view (§6.0.5 LRK-AREQ5; the
 /// bare-key "F10 Close session" hint is gone, since the key is a follower of
 /// the leader there) and no switch affordance
 /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4: the leader and the
@@ -946,10 +948,10 @@ fn live_record_session(settings: Settings) -> SwitchableSession {
 /// stays on the primary screen without mouse capture in both views.
 #[test]
 fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
-    // 120 columns: wide enough for the full caption and affordance (LRK-AREQ5;
-    // narrower rows shorten them, see
-    // `live_record_session_status_row_names_the_leader`).
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    // 200 columns: wide enough for the full caption and affordance beside
+    // the shortcut widgets (LRK-AREQ5, SVSB-AREQ14; narrower rows shorten
+    // them, see `live_record_session_status_row_names_the_leader`).
+    let mut terminal = Terminal::new(TestBackend::new(200, 30)).unwrap();
     let mut session = live_record_session(Settings::default());
     let mut sw = RecordingSwitch::default();
 
@@ -966,7 +968,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         "the live native row shows no switch affordance (SVSB-AREQ4):\n{native}"
     );
     assert!(
-        native.contains("Ctrl+6 to execute AH commands") && !native.contains("F10 Close session"),
+        native.contains("Ctrl+6 then key") && !native.contains("F10 Close session"),
         "the live native footer names the leader instead of the close key (LRK-AREQ5):\n{native}"
     );
     assert!(
@@ -1012,7 +1014,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         back.contains("HIDDEN-OUTPUT"),
         "PTY output produced while hidden is shown after flipping back:\n{back}"
     );
-    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+6 to execute AH commands"));
+    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+6 then key"));
 
     // Neither flip reconfigured the terminal: the live recorder never enters the
     // alternate screen or captures the mouse.
@@ -1043,10 +1045,10 @@ fn live_record_session_honours_toggle_key_override() {
         keymap: Some(keymap),
         ..Settings::default()
     };
-    // 120 columns: wide enough for the full caption and affordance (LRK-AREQ5;
-    // narrower rows shorten them, see
-    // `live_record_session_status_row_names_the_leader`).
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    // 200 columns: wide enough for the full caption and affordance beside
+    // the shortcut widgets (LRK-AREQ5, SVSB-AREQ14; narrower rows shorten
+    // them, see `live_record_session_status_row_names_the_leader`).
+    let mut terminal = Terminal::new(TestBackend::new(200, 30)).unwrap();
     let mut session = live_record_session(settings);
     let mut sw = RecordingSwitch::default();
 
@@ -1075,11 +1077,10 @@ fn live_record_session_honours_toggle_key_override() {
 }
 
 /// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
-/// ends with `<leader> to execute AH commands` (default `Ctrl+6`) at 120
-/// columns and wider, and with its short form `<leader> AH commands` at 100,
-/// where the cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10) take
-/// the room (step 1 of § "When the row is too narrow"; at 120 every segment
-/// is shown). It shows no bare-key hint of before and no switch affordance
+/// ends with `<leader> then key` (default `Ctrl+6`) at 160 columns and
+/// wider, and with its compact form `<leader> …` at 100 and 120, where the
+/// shortcut widgets and the indicators take the room (step 1 of § "When
+/// the row is too narrow", SVSB-AREQ14). It shows no bare-key hint of before and no switch affordance
 /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact rows and the
 /// narrowing are pinned by `status_row_layout.rs`.
 #[test]
@@ -1087,10 +1088,10 @@ fn live_record_session_status_row_names_the_leader() {
     for width in [100_u16, 120, 160] {
         let mut session = live_record_session(Settings::default());
         let row = render_footer_row(&mut session, width, 30);
-        let caption = if width < 120 {
-            "Ctrl+6 AH commands"
+        let caption = if width < 160 {
+            "Ctrl+6 \u{2026}"
         } else {
-            "Ctrl+6 to execute AH commands"
+            "Ctrl+6 then key"
         };
         assert!(
             row.ends_with(caption) && row.contains("% ctx") && row.contains("$0.00/h"),
