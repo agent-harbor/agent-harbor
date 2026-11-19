@@ -32,10 +32,10 @@ use ah_domain_types::telemetry_badge::{
     BadgeWindow, TelemetryBadgeConfig, fold_message_duplicates,
 };
 use ah_local_db::{
-    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database,
-    Error, MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
-    TelemetryBadgeConfigStore,
+    BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
+    BadgeOwnedSession, BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome,
+    DEFAULT_TENANT_ID, Database, Error, MaterializedBadgeRollup, PoolConfig, PostgresConfig,
+    PullRequestLedgerOutcome, SslMode, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
 };
 use test_log::TestLog;
 
@@ -1025,6 +1025,136 @@ async fn owned_sessions(db: &Database) {
     }
 }
 
+/// The stored request events of a badge owner's sessions, which a session's
+/// finalization folds into the owner's open requests (§1 item 5, "Merges
+/// observed in Git"): only the two request kinds, only of the owner's
+/// sessions (the unattributed ones too for a single-user installation's
+/// local owner), in session and sequence order, rows without a payload
+/// skipped; and the read is answered by the partial index that holds the
+/// request events alone, never by walking the owner's whole event log.
+async fn owned_request_events(log: &mut TestLog, db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let events = ah_local_db::SessionEventStore::new(db.pool());
+    let alice = user();
+    let bob = user();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    task_with_sessions(db, &format!("t1-{suffix}"), Some(&alice), DEFAULT_TENANT_ID).await;
+    task_with_sessions(db, &format!("t2-{suffix}"), None, DEFAULT_TENANT_ID).await;
+    task_with_sessions(db, &format!("t3-{suffix}"), Some(&bob), DEFAULT_TENANT_ID).await;
+    let [opened, observed] = BADGE_REQUEST_EVENT_KINDS;
+    let session = |task: &str, n: u8| format!("{task}-{suffix}-s{n}");
+    // Each session's log, request events among others, in append order: a
+    // stored event's kind and its payload, if any.
+    type StoredEvent<'a> = (&'a str, Option<&'a str>);
+    let logs: [(String, Vec<StoredEvent<'_>>); 5] = [
+        (
+            session("t1", 1),
+            vec![
+                ("status", Some("alice-s1-status")),
+                (opened, Some("alice-s1-opened")),
+                ("session_git_commit_attributed", Some("alice-s1-commit")),
+                (observed, Some("alice-s1-observed")),
+                // A row without a payload carries nothing to fold.
+                (opened, None),
+            ],
+        ),
+        (
+            session("t1", 0),
+            vec![
+                ("log", Some("alice-s0-log")),
+                (opened, Some("alice-s0-opened")),
+            ],
+        ),
+        (
+            session("t2", 0),
+            vec![(opened, Some("unattributed-opened"))],
+        ),
+        (session("t3", 0), vec![(opened, Some("bob-opened"))]),
+        (session("t3", 1), vec![(observed, Some("bob-observed"))]),
+    ];
+    for (session_id, log) in &logs {
+        for (kind, payload) in log {
+            events.append(session_id, kind, *payload).await.unwrap();
+        }
+    }
+    let read = |rows: Vec<ah_local_db::BadgeRequestEventPayload>| -> Vec<(String, String)> {
+        rows.into_iter()
+            .filter(|row| row.session_id.contains(&suffix))
+            .map(|row| (row.session_id, row.payload))
+            .collect()
+    };
+    let row = |session_id: String, payload: &str| (session_id, payload.to_string());
+    let alices = vec![
+        row(session("t1", 0), "alice-s0-opened"),
+        row(session("t1", 1), "alice-s1-opened"),
+        row(session("t1", 1), "alice-s1-observed"),
+    ];
+    assert_eq!(
+        read(ledger.owned_request_event_payloads(&alice, false).await.unwrap()),
+        alices,
+        "alice's sessions' request events alone, in order"
+    );
+    let mut local = alices.clone();
+    local.push(row(session("t2", 0), "unattributed-opened"));
+    assert_eq!(
+        read(ledger.owned_request_event_payloads(&alice, true).await.unwrap()),
+        local,
+        "the local owner's unattributed sessions too"
+    );
+    assert_eq!(
+        read(ledger.owned_request_event_payloads(&bob, false).await.unwrap()),
+        vec![
+            row(session("t3", 0), "bob-opened"),
+            row(session("t3", 1), "bob-observed"),
+        ],
+        "bob's alone"
+    );
+    assert!(
+        ledger.owned_request_event_payloads(&user(), false).await.unwrap().is_empty(),
+        "a user without sessions has none"
+    );
+
+    // The plan: the read reaches `session_events` through the partial index.
+    // PostgreSQL weighs costs and may prefer a scan of tables this small, so
+    // its plan is taken with sequential scans priced out: what is asserted is
+    // that the index applies to the statement (its literal kinds prove the
+    // index predicate), which a bound or misspelled kind list would break.
+    let backend = format!("{:?}", db.backend());
+    let postgres = db.backend() == ah_local_db::DatabaseBackend::Postgres;
+    let mut tx = db.pool().begin().await.unwrap();
+    if postgres {
+        sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await.unwrap();
+    }
+    let statement = ah_local_db::dialect::portable_conn(&mut tx, &badge_owned_request_events_sql());
+    let explain = if postgres {
+        format!("EXPLAIN (COSTS OFF) {statement}")
+    } else {
+        format!("EXPLAIN QUERY PLAN {statement}")
+    };
+    let plan: Vec<String> = sqlx::query(&explain)
+        .bind(alice.as_str())
+        .bind(0_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|line| {
+            use sqlx::Row as _;
+            if postgres {
+                line.try_get::<String, _>(0).unwrap()
+            } else {
+                line.try_get::<String, _>("detail").unwrap()
+            }
+        })
+        .collect();
+    tx.rollback().await.unwrap();
+    log.record(format!("{backend} owner request events plan: {plan:#?}"));
+    assert!(
+        plan.iter().any(|line| line.contains("idx_session_events_badge_requests")),
+        "{backend}: the read searches idx_session_events_badge_requests: {plan:#?}"
+    );
+}
+
 /// Each ledger row records the organization it is counted under. A row
 /// whose organization no longer feeds the badge (opted out or hidden), or
 /// that an older build wrote without one, moves to the organization of the
@@ -1374,6 +1504,7 @@ async fn all(log: &mut TestLog, db: &Database) {
     forge_merge_confirmation(log, db).await;
     merge_observation(log, db).await;
     owned_sessions(db).await;
+    owned_request_events(log, db).await;
     ledger_organizations(log, db).await;
     organization_settings(db).await;
 }
