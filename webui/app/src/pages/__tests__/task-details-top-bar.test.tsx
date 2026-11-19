@@ -441,6 +441,36 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     expect(within(off).queryByTestId('usage-changes')).toBeNull();
   });
 
+  it("keeps the composer buttons' box in every view; Watch only takes it in the TUI view", async () => {
+    // The pixel check (the group's box equal in the three views at 1280 px)
+    // runs in a browser; here: the box is never removed, only hidden.
+    for (const centerView of ['activity', 'terminal', 'raw-llm'] as const) {
+      renderPage({ ...defaultTaskDetailsFixture(), centerView });
+      const row = await screen.findByTestId('instructions-bottom-row');
+      const slot = within(row).getByTestId('instructions-composer-slot');
+      const buttons = within(slot).getByTestId('instructions-composer-buttons');
+      // Attach, voice, launch options and Go: in the layout in every view.
+      for (const id of ['composer-attach', 'composer-record', 'options-button', 'submit-button']) {
+        expect(within(buttons).getByTestId(id), `${centerView}: ${id}`).toBeTruthy();
+      }
+      const hidden = centerView !== 'activity';
+      expect(buttons.className.split(/\s+/).includes('invisible'), centerView).toBe(hidden);
+      expect(buttons.getAttribute('aria-hidden'), centerView).toBe(hidden ? 'true' : null);
+      const watch = within(row).queryByTestId('terminal-watch-only-toggle');
+      if (centerView === 'terminal') {
+        expect(watch).toBeTruthy();
+        expect(within(slot).getByTestId('instructions-collapsed-controls').contains(watch)).toBe(
+          true,
+        );
+        // Not beside the view switch any more.
+        expect(within(row).getByTestId('center-view-switch').contains(watch)).toBe(false);
+      } else {
+        expect(watch).toBeNull();
+      }
+      cleanup();
+    }
+  });
+
   it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
     const base = defaultTaskDetailsFixture();
     renderPage({ ...base, models: { multiModelSpend: true } });
@@ -561,7 +591,10 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     const host = await screen.findByTestId('instructions-card-host');
     await waitFor(() => expect(host.hasAttribute('data-collapsed')).toBe(true));
     expect(within(host).queryByTestId('instructions-input')).toBeNull();
-    expect(within(host).queryByTestId('submit-button')).toBeNull();
+    // The composer's buttons keep their box, hidden (the group keeps its x).
+    expect(within(host).getByTestId('instructions-composer-buttons').className).toContain(
+      'invisible',
+    );
     expect(within(host).getByTestId('center-view-tabs')).toBeTruthy();
     fireEvent.click(within(host).getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(within(host).getByTestId('instructions-input')).toBeTruthy());

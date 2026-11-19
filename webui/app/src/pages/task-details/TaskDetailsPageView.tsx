@@ -604,8 +604,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
 
   // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
   // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
-  // end of the instructions card's bottom row (the operator, 2026-11-19), with
-  // Watch only in the Terminal view.
+  // end of the instructions card's bottom row (the operator, 2026-11-19).
   const viewSwitch = () => (
     <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
       <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
@@ -658,23 +657,29 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           </Present>
         </div>
       </div>
-      <Show when={centerView() === 'terminal' && !terminalEnded()}>
-        <button
-          type="button"
-          aria-pressed={terminalWatchOnly()}
-          data-testid="terminal-watch-only-toggle"
-          title="Watch the terminal without typing into it"
-          onClick={() => setTerminalWatchOnly(value => !value)}
-          class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
-            terminalWatchOnly()
-              ? 'bg-amber-500/15 text-amber-300'
-              : 'text-secondary hover:text-primary'
-          }`}
-        >
-          Watch only
-        </button>
-      </Show>
     </div>
+  );
+  // Watch only, in the Terminal view: in the place of the composer's buttons
+  // at the right end of the instructions card's bottom row (the operator,
+  // 2026-11-19: "The 'watch only' button can be placed in the place of the
+  // instruction card buttons in TUI mode").
+  const watchOnlyToggle = () => (
+    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+      <button
+        type="button"
+        aria-pressed={terminalWatchOnly()}
+        data-testid="terminal-watch-only-toggle"
+        title="Watch the terminal without typing into it"
+        onClick={() => setTerminalWatchOnly(value => !value)}
+        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
+          terminalWatchOnly()
+            ? 'bg-amber-500/15 text-amber-300'
+            : 'text-secondary hover:text-primary'
+        }`}
+      >
+        Watch only
+      </button>
+    </Show>
   );
   // The downloads of what the centre shows, in the Share popup's Download
   // section (the operator, 2026-11-19): the conversation as Markdown / HTML
@@ -1596,6 +1601,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     leading={viewSwitch()}
                     center={usageGroup()}
                     composerControls={composerControls()}
+                    collapsedControls={watchOnlyToggle()}
                     attachments={attachmentChips()}
                   />
                 </div>
