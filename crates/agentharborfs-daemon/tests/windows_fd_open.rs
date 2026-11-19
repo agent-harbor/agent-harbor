@@ -2222,7 +2222,8 @@ fn test_daemon_windows_a_created_file_is_made_by_the_forwarded_open() {
 // exact request instead of a usable `FdOpenWindows` handle.
 #[test]
 fn test_daemon_windows_fd_open_overlay_cache_create_survives_a_long_backstore_path() {
-    const TEST: &str = "test_daemon_windows_fd_open_overlay_cache_create_survives_a_long_backstore_path";
+    const TEST: &str =
+        "test_daemon_windows_fd_open_overlay_cache_create_survives_a_long_backstore_path";
     let Some(daemon_bin) = try_daemon_binary() else {
         skip(TEST, "agentharborfs-daemon binary not found");
         return;
