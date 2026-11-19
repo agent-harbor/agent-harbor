@@ -37,8 +37,9 @@ existing auto-answer mechanism
 ([Agent Question Automation](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)).
 
 ☐ Proposed (2026-10-21) on top of that: the inbox is not a separate screen but
-**Prev / Next buttons beside the notifications icon** that walk the selector's order
-through each item's own page ([Navigation](#navigation-prev-and-next-beside-the-bell));
+**Next and Prev beside the notifications icon** (in the WebUI since 2026-11-19 the
+bell and a **Next in inbox** button in the status bar, with Prev on a key) that walk
+the selector's order through each item's own page ([Navigation](#navigation-prev-and-next-beside-the-bell));
 each item shows how much context the operator needs, from a model of
 [the operator's memory of the session](#the-operators-memory-of-a-session); and a
 manager's **draft answer** is shown on the item once it exists
@@ -647,27 +648,34 @@ decides on, and the task-details page — with the review record of
 [Milestones-Files.md → Review record](Milestones-Files.md#review-record) in its
 sidebar — gives more context for a decision than a modal can.
 
-Instead, the header carries two buttons immediately beside the notifications icon:
+Instead, the WebUI offers two actions beside the notifications icon. On the home,
+Manager conversation and task-details pages the bell, with its count, opens the
+status bar's left group, followed by a **Next in inbox** button
+(`⌥] Next in inbox`, disabled when nothing waits); Prev has no button and is the
+Alt+[ key, listed in the shortcut help
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
 
 - **Next** opens the top item of the selector's order (excluding the one on screen)
   on its own page: the task-details page of the waiting session, focused on the
-  waiting session and scrolled to the question card in the Activity view (a coding
-  session opens on its Terminal, where the agent's own TUI shows the question and
+  waiting session and scrolled to the question card in the GUI view (a coding
+  session opens on its TUI view, where the agent's own TUI shows the question and
   takes the answer; see
   [TDP-AREQ4](WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal));
-  or, for an async feedback
-  request with prepared content, the feedback request screen
-  ([Agent-Feedback.md](Agent-Feedback.md)).
+  or, for an async feedback request, its session's page with the request's row
+  opened at the top of the central column, where its prepared content
+  ([Agent-Feedback.md](Agent-Feedback.md)) is shown
+  ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 - **Prev** walks back through the items visited in this inbox session, as before.
 
 The notifications icon keeps its counter and the two urgency levels. Answering an
 item on its page does not navigate on its own; the operator presses **Next** when
 ready, so a page is never replaced while being read (the [Stability](#stability)
-rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus
-(☐ amended for the WebUI, operator 2026-11-19: Alt+] for Next and Alt+[ for Prev,
-matched on `KeyboardEvent.code` and working from focused text fields, the bare
-brackets no longer navigating; the buttons are in the status bar, drawn
-`⌥[ ‹ Prev 🔔 Next › ⌥]`; [WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)). The TUI
+rule). Keyboard in the WebUI: Alt+] for Next and Alt+[ for Prev (⌥] and ⌥[ on
+macOS), matched on `KeyboardEvent.code` and working from focused text fields; the
+bare bracket keys no longer navigate (☐ amended, operator 2026-11-19; until
+then the bare brackets navigated when no text field had focus; the status bar
+was first drawn as `⌥[ ‹ Prev 🔔 Next › ⌥]` and rearranged the same day as
+above). The TUI
 dashboard gets the same two actions.
 
 **Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
@@ -688,9 +696,9 @@ the inbox owns which items they are:
   bar follows with `history.pushState`, so reload and the browser's Back still
   open the same item, with the place Prev walks back through. When the cache
   holds no entry for it (the order changed in the same instant), the page opens
-  it as any link would. A feedback request screen would open the same way; no
-  such screen exists yet, and async feedback requests are not collected into
-  the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
+  it as any link would. A feedback request would open the same way, on its
+  session's page with its row opened (TDP-AREQ22); async feedback requests are
+  not collected into the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
   every item today is a task page.
 - Preloading changes when an item shows, never which item: `peekNext()` is what
   Next would open under [Order](#order) and [Stability](#stability) (priority,
@@ -731,7 +739,7 @@ They all read the selector's order and move a shared **cursor**:
   `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`, which return the item
   landed on.
 - A **cursor** is server state per user: the item it is on and the items it visited.
-  Prev / Next beside the WebUI bell, in the session TUI's status line
+  Next in inbox beside the WebUI bell (and Alt+[ back), in the session TUI's status line
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line))
   and `ah inbox next` use the user's default cursor per client device, so the
   terminal and the browser on one machine walk the inbox together; a tool that keeps
@@ -784,8 +792,10 @@ confidence and drafter, and a **Send draft** button. The explanation line gains
 
 ## WebUI Changes
 
-- **Prev / Next beside the bell** replace the Input Required Modal
-  ([Navigation](#navigation-prev-and-next-beside-the-bell)). Each item's page shows
+- **Next in inbox beside the bell**, with Alt+[ for Prev, replaces the Input
+  Required Modal ([Navigation](#navigation-prev-and-next-beside-the-bell)); on
+  the home, Manager conversation and task-details pages both are in the status
+  bar (TDP-AREQ21). Each item's page shows
   its priority chip, the warmth chip with the countdown, the explanation line and a
   priority control.
 - **Auto-show inbox** is retired with the modal: nothing takes over the screen when
@@ -1022,7 +1032,8 @@ test and its harness.
   item is not replaced while it is shown; a contract test keeping the mock server's
   responses on the server's OpenAPI schema; a TUI golden snapshot.
 - **Navigation.** Playwright against the mock server: Next opens the top item's
-  task-details page focused on its question card, or the feedback request screen;
+  task-details page focused on its question card, or the feedback request's row
+  opened at the top of its session's central column;
   Prev walks visit history; answering does not navigate; Alt+[ and Alt+] work
   inside and outside text fields (amended 2026-11-19, TDP-AREQ21); no modal exists.
 - **Familiarity.** Unit tests of the interaction rules (message, attach, dwell

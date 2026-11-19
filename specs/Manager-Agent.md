@@ -111,9 +111,12 @@ and shown as well.
 
 ### FM-AREQ10: Review in order of importance, extracted from milestones files
 
-Task details show what a campaign changed in this order: spec changes (a summary by
-default, the actual diff on request), the tests developed and which pass or fail,
-the implementation details, then the code. All of it is extracted from the
+Task details show what a campaign changed in this order: the requirements (AREQs),
+the spec changes (a summary by default, the actual diff on request), the
+implementation details, the tests developed and which pass or fail, then the code
+(the changes sidebar's tabs Requirements, Specs, Implementation Details, Tests and
+Code as the operator ordered them on 2026-11-18/19,
+[Task-Details-Review-Sidebar.md → RS-AREQ9](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)). All of it is extracted from the
 milestones files, whose structure is defined in their spec, which implementation
 agents are told to maintain, and which the milestone review gates enforce.
 
@@ -123,9 +126,12 @@ No surface spends LLM tokens to render a screen. (Non-negotiable constraint.)
 
 ### FM-AREQ12: The inbox is navigation, not a screen
 
-The inbox is two buttons beside the notifications icon that move to the previous
-and next item's task-details or feedback-request page in inbox priority order; the
-useful screen area is not reduced by a modal.
+The inbox is navigation: in the WebUI, the notifications bell and **Next in inbox**
+at the left of the status bar, with Alt+[ going back
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)),
+move to the next and the previous item's task-details page in inbox priority
+order, with a waiting feedback request opened at the top of its central column
+(TDP-AREQ22); the useful screen area is not reduced by a modal.
 
 ### FM-AREQ13: Two manager roles
 
@@ -386,7 +392,7 @@ check whether it contains durable statements that should be captured in:
 ### FM-AREQ29: At-a-glance review and post-hoc undo/refinement for AREQ and wide-blast-radius changes
 
 Rather than blocking behind pre-approval gates by default (which remain an optional
-workspace policy), the Task Details Review Sidebar (`Spec Changes` tab) and Manager
+workspace policy), the Task Details Review Sidebar (the `Requirements` and `Specs` tabs) and Manager
 surfaces highlight **AREQ changes** and **wide-blast-radius changes** (edits to
 `AGENTS.md`, Manager behavior files, and `.ah/autonomy.md`) at a glance, giving the
 developer one-click **Undo / Revert** and **Request Changes** actions after the fact.
@@ -691,8 +697,9 @@ Every AREQ that the operator approved and that is not yet `shipped` (nor
 which the operator can examine at any time: grouped by stage and by initiative,
 each AREQ with its milestones, its sessions, its age in its stage and its stuck
 flag. It is a view of the ledger, not a list anyone maintains. The changes
-sidebar shows it under its AREQs category, the sidebar's full-screen dashboard
-shows it beside the initiatives
+sidebar shows it under its Requirements category, the dashboard page
+(`/dashboard`, a page of its own since 2026-11-18, WHOME-AREQ3) shows it beside
+the active branches
 ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page); this placement
 is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)), and
 `ah agent areq list --undelivered` prints it.
@@ -1914,11 +1921,12 @@ and the UI makes them effortless to inspect, undo, or refine after the fact:
   and in the Manager Chat / Workspace Feed:
   1. **AREQ changes at a glance**: every added, modified, or removed
      `<NS>-AREQ<n>` requirement card across all repositories in the
-     branch/workspace, in the sidebar's first tab, **AREQs** (RS-AREQ9; until
-     2026-11-18 a block pinned at the top of Spec Changes).
+     branch/workspace, in the sidebar's first tab, **Requirements** (RS-AREQ9;
+     until 2026-11-18 a block pinned at the top of Spec Changes, then a tab
+     titled AREQs until 2026-11-19).
   2. **Wide-blast-radius behavior changes at a glance**: edits to `AGENTS.md`,
      Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace
-     role definitions, at the top of **Spec Changes** (RS-AREQ3).
+     role definitions, at the top of **Specs** (RS-AREQ3).
   3. **1-Click Undo & Request Changes**: Every `AREQ` and wide-blast-radius change card
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
@@ -1940,7 +1948,7 @@ think will solve this is a level-triggered notification ledger for AREQs."
 
 Distillation (FM-AREQ28) turns operator statements into AREQs in many spec files
 across many repositories. The **AREQ ledger** is the one place that lists them
-all with where each one stands. It is what the changes sidebar's AREQs category
+all with where each one stands. It is what the changes sidebar's Requirements category
 shows ([Task-Details-Review-Sidebar.md → RS-AREQ9](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)),
 what `ah agent areq` prints ([CLI/manager.md → ah agent areq](CLI/manager.md#ah-agent-areq)),
 and what the Manager reads to know which AREQs are waiting on whom. This

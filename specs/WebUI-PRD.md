@@ -122,7 +122,7 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 Opening the WebUI (route `/`) or the Agent Harbor GUI shows the **new-conversation
 page**: the left tree sidebar, an empty chat column with the input box focused,
 and the changes sidebar on the right. Sending the first message turns the page
-into that conversation's page (its task-details page in the Activity view, labelled GUI,
+into that conversation's page (its task-details page in the GUI view,
 [WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)).
 The dashboard of [Dashboard Layout](#dashboard-layout) moves to `/dashboard`,
 a page of its own that the hamburger menu reaches; maximizing the sidebar does
@@ -416,7 +416,7 @@ The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follo
 a simple, task-focused design with two main areas:
 
 - **Header**: Navigation controls, centered search/breadcrumbs, input required indicator, and account menu.
-  - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
+  - **Input Required Indicator** (the dashboard's header bar; on the home, Manager conversation and task-details pages the bell is at the left end of the status bar, followed by **Next in inbox**, [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
     - ✓ Implemented (Inbox Prioritization M5, 2026-11-05): the Input Required Modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
@@ -1070,18 +1070,18 @@ After using the page on the real fleet the operator called it "very user-unfrien
    - A warm item is **read-only until shown**: its terminal attaches as a watch-only follower (no keystrokes are forwarded, whatever the input focus), its question form cannot be submitted and it records no "seen" marks. Showing it upgrades it to interactive; the item that was shown stays warm for Prev.
    - The warm set is bounded (shown, next and previous). An item leaves the set when the selector stops proposing it or the set overflows, and its terminal attachment is closed then. A hidden terminal obeys Terminal size & column layout below: attaching it never changes the PTY size.
    - If the selector re-ranks while an item warms, the stale warm item is dropped and the new answer warms. Next shows the item that is warm for the current selector answer and falls back to a normal load only when none is ready (the first click after a cold start).
-   - Ownership: the selector and the Prev/Next strip belong to the inbox work; this section specifies only the warm-cache contract the strip relies on.
+   - Ownership: the selector and its navigation (the status bar's bell and Next in inbox, and Alt+[ back, TDP-AREQ21) belong to the inbox work; this section specifies only the warm-cache contract that navigation relies on.
 2. **One top bar, no redundant breadcrumbs.** _"The top-bar design doesn't match the spec IMO. It has two redundant breadcrumbs."_
-   - The page has exactly **one** header row, as in the reference design: left sidebar toggle, hamburger menu (decision 8), priority light (decision 5) and task title, fork name and progress, live-agents pill and Manager chevron, inbox indicator, search, right sidebar toggle. The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb with no separate workspace crumb before the task title; the hamburger menu's Dashboard entry is the way back.
+   - The page has exactly **one** header row, the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9) of 2026-11-18/19: left sidebar toggle, hamburger menu (decision 8), workspace selector, pie, priority chevrons (decision 5), title, active-agent icons, then the Share and Open in IDE icons, search and the right sidebar toggle; the inbox is in the status bar (TDP-AREQ21). The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb; its first item is the workspace selector (amended 2026-11-18, TDP-AREQ2), shown once; the hamburger menu's Dashboard entry is the way back.
 3. **The earlier Storybook design is the reference.** _"In the past I've worked on the design of the task details page in StoryBook ... see if the design I had created back then is still there."_ It is; see the departures table below.
 4. **No Instructions Card while the terminal is shown.** _"When the terminal is displayed, the agent instructions card at the bottom of the screen doesn't need to be displayed because the native TUI of the third party agent has its own input box."_
-   - In the Terminal view the bottom Instructions Card is not rendered and the terminal takes the space. The Activity view keeps the card. For an ended or watch-only terminal the card stays hidden too; instructions to such a session are sent from the Activity view.
+   - In the TUI and RAW LLM views the bottom Instructions Card collapses to its bottom row (the view switch, the indicator group and, in TUI, **Watch only**; [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)) and the terminal takes the rest of the space. The GUI view keeps the whole card. For an ended or watch-only terminal the composer stays hidden too; instructions to such a session are sent from the GUI view.
 5. **Priority is a light indicator in the top bar.** _"The row that is used to specify the priority is not needed. The priority can be visualized as some kind of light indicator (with multiple upward pointing chevrons) to indicate the priority. Clicking on it brings a menu to set the priority. This can be just in front of the task name in the top bar."_
-   - The priority part of the inbox strip row is removed. A **priority light** sits immediately before the task title: upward chevrons with a glow in the existing priority tones (three chevrons are always drawn; `urgent` lights three, `high` two, `normal` one, `low` none). It has an accessible name ("Priority: high") and a tooltip. Clicking opens a menu with one entry per level, the current one checked; choosing calls the same priority API the row used.
+   - The priority part of the inbox strip row is removed. A **priority light** sits between the pie and the task title: upward chevrons laid side by side, with a glow in the existing priority tones (three chevrons are always drawn; `urgent` lights three, `high` two, `normal` one, `low` none). It has an accessible name ("Priority: high") and a tooltip. Clicking opens a menu with one entry per level, the current one checked; choosing calls the same priority API the row used.
    - Warmth and the selector's explanation line are not priority: they stay with the inbox strip.
 6. **Portal and Account limits leave the top bar.** _"The Portal and Account limits links should not take space in the top bar."_ They live in the hamburger menu (decision 8).
 7. **The session timeline is a discreet strip on the top bar.** _"I think the timeline is interesting, but I think we can make it much more discreet by drawing it as the bottom layer of the top bar. The primary value for me is the fact that it can quickly show the moments this task was idle. Placing the mouse over the timeline can show a tooltip-like popup with the nearest event (where events are things like started sessions, compactions, commits, etc). These events can have clickable information that allows you to examine the respective item of interest."_ (This replaces the earlier request to make the control self-explanatory with a legend.)
-   - The scrubber becomes a thin strip forming the bottom edge of the top bar. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Create Branch stays reachable from the popup. Details and checks: TDP-AREQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-AREQ12), and its highlight is the route's session (TDP-AREQ13).
+   - The scrubber becomes a thin strip along the top edge of the viewport, above the header row (amended 2026-11-18, TDP-AREQ7), in subtle low-contrast tones. Its main encoding is active versus idle time (idle spans drawn distinct, using the idle model of Session-Analytics.md). Hovering shows a popup with the nearest event (session started or ended, compaction, commit, question, sub-agent, turn end, recorded moment) whose links open the item: the commit's diff, the moment's screen (click-to-seek), the compaction summary, the session. Create Branch stays reachable from the popup. Details and checks: TDP-AREQ7. Two further requirements come from the operator's report that the sessions sidebar empties after rapid Next and does not follow the focused session: it keeps the last good list and says when it is stale (TDP-AREQ12), and its highlight is the route's session (TDP-AREQ13).
 8. **The brand label becomes a hamburger menu.** _"The 'Agent Harbor' label in the top bar can just be hamburger menu where everything is discoverable."_
    - The logo and label are replaced by a hamburger button opening a menu with **every navigation destination**: Dashboard, Portal (every portal page the deployment shows), Account limits, Analytics, Org & Heartbeat, Settings and any other destination the navbar carries. Only task-relevant controls remain in the top bar. The menu is built from the nav registry, so a new destination is added there, not in the bar. It is keyboard operable (Enter/Space opens, arrows move, Escape closes and returns focus) and every entry is a real link.
 
@@ -1118,17 +1118,18 @@ in this section differs from them, they win.
         - **Merging**: A session can have multiple parents (e.g., supervisor merges implementation + review outputs)
         - **Compaction continuations**: When an agent's context is compacted, the continuation session is the same logical session in a new context window. Compaction is visually indicated (not hidden) so users can inspect the starting prompt after compaction and understand where context boundaries fell.
         - **Parallel roots**: Multiple agents starting independently on the same task create multiple root sessions
-      - **Breadcrumb Bar**: Three-segment format: "workspace → task description → fork name [progress bar]"
+      - **Breadcrumb Bar**: the workspace selector, then the pie, the priority chevrons, the title and the active-agent icons (the [Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)); until 2026-11-18 it was "workspace → task description → fork name [progress bar]"
         - ☐ Amended (operator, 2026-11-18/19): the breadcrumb is the workspace selector, then the pie, the priority chevrons, the title (plain text, longer maximum width, not a dropdown) and the active-agent icons; there is no progress bar, no "N/M" count and no copy button. The pie opens the anchored Task Progress Viewer, whose top row holds the branch name with its copy button. Where the bullets below differ, [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page) and [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name) win.
-        - **Workspace**: Clickable, navigates to dashboard
-        - **Task description**: Human-readable task title (generous width, truncates with ellipsis). Copy button next to it copies the VCS branch name.
-        - **Fork name**: The currently viewed execution fork. Default name matches the selected agent name (e.g., "Claude Opus 4.6"). When the user explicitly forks the timeline, Agent Harbor assigns a descriptive fork name. No dropdown chevron — the fork name is plain text.
-        - **Progress bar**: Compact progress indicator (h-1, matches sidebar style) with "N/M" count. Clicking opens the **Task Progress Viewer** popup which contains both Milestones and Sessions views with a toggle switch.
+        - **Workspace selector**: the first item; the workspace name with a dropdown of the workspaces ([Workspace Navigation](#workspace-navigation), TDP-AREQ2). The hamburger menu's Dashboard entry leads to the dashboard.
+        - **Pie and priority**: the progress-and-activity ring (WHOME-AREQ8), which opens the **Task Progress Viewer** anchored below it (TDP-AREQ19), then the priority chevrons, laid side by side (TDP-AREQ5).
+        - **Task description**: Human-readable task title, plain text with the full title in a tooltip (maximum width at least 40 rem, truncates first with ellipsis). There is no copy button beside it; the branch name and its copy button head the Task Progress Viewer (TDP-AREQ19).
+        - **Fork name**: not in the row, which has no slot for it (Header model, 2026-11-18). As specified before: the currently viewed execution fork. Default name matches the selected agent name (e.g., "Claude Opus 4.6"). When the user explicitly forks the timeline, Agent Harbor assigns a descriptive fork name. No dropdown chevron — the fork name is plain text.
+        - **No progress bar** and no "N/M" count (TDP-AREQ18). The **Task Progress Viewer** the pie opens is an anchored popup, never full screen, whose top row holds the branch name with its copy button and the **[Milestones | Sessions]** switch.
       - **Compaction Inspection**: When viewing a compaction continuation session:
         - The activity timeline shows a **compaction boundary card** at the top: "Context compacted — continued from [session]" with a clickable link to the prior segment
         - An expandable section shows the **starting prompt after compaction** — the summary/context that was injected to bootstrap the continuation session
         - The breadcrumb shows the segment number: "Implementation (2/3)" indicating part 2 of 3 compaction segments
-      - **Session Navigator Dropdown** (☐ amended 2026-11-18: the title no longer opens it; the sessions are the progress popup's Sessions view, TDP-AREQ18, a default the operator may revise): Clicking the dropdown chevron opens a grouped navigator showing all sessions for the current task:
+      - **Session Navigator** (☐ amended 2026-11-18: the title no longer opens a dropdown; the sessions are the progress popup's Sessions view, TDP-AREQ18, a default the operator may revise): the **Sessions** view of the Task Progress Viewer, which the pie opens, is a grouped navigator showing all sessions for the current task:
         - **Grouped by role**: Manager, Implementation, Reviews, Coordination, Research
         - **Status indicators**: Colored dots (green=completed, cyan-pulse=active, red=failed, gray=queued)
         - **Compaction display**: Continuations shown as a chain within the session entry. Each compaction segment is individually clickable. A compaction icon (⟳ or chain-link) visually distinguishes compaction transitions from true forks. Clicking a segment navigates to that session and shows the compaction boundary card with starting prompt. Segment count displayed, e.g., "Implementation (part 2 of 3)".
@@ -1141,18 +1142,18 @@ in this section differs from them, they win.
 
       | Action                                                                  | Behavior                                                                        |
       | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-      | Click workspace link in breadcrumb bar                                  | Navigate to the task list / dashboard view                                      |
-      | Click a parent session name in the breadcrumb bar                       | Navigate to that session's activity timeline                                    |
-      | Click the dropdown chevron on the current session                       | Open/close the Session Navigator dropdown                                       |
-      | Click a session entry in the dropdown                                   | Navigate to that session's activity timeline; dropdown closes                   |
-      | Click a compaction segment pill in the dropdown                         | Navigate to that specific compaction segment; show its compaction boundary card |
-      | Hover over a merge node icon in the dropdown                            | Tooltip shows "Merges: [parent session names]"                                  |
-      | Click outside the dropdown                                              | Close the dropdown                                                              |
-      | Press Escape while dropdown is open                                     | Close the dropdown                                                              |
+      | Click the workspace selector in the breadcrumb bar                      | Open the dropdown of the workspaces                                             |
+      | Click the pie in the breadcrumb bar                                     | Open/close the Task Progress Viewer, anchored below the pie                     |
+      | Click Sessions in the Task Progress Viewer                              | Show the Session Navigator                                                      |
+      | Click a session entry in the Session Navigator                          | Navigate to that session's activity timeline; the popup closes                  |
+      | Click a compaction segment pill in the Session Navigator                | Navigate to that specific compaction segment; show its compaction boundary card |
+      | Hover over a merge node icon in the Session Navigator                   | Tooltip shows "Merges: [parent session names]"                                  |
+      | Click outside the Task Progress Viewer                                  | Close it and return focus to the pie                                            |
+      | Press Escape while the Task Progress Viewer is open                     | Close it and return focus to the pie                                            |
       | Click the "continued from [session]" link in a compaction boundary card | Navigate to the prior compaction segment                                        |
       | Click the expand toggle on a compaction boundary card                   | Expand/collapse the starting prompt after compaction                            |
-      | Hover over a status dot in the dropdown                                 | Tooltip shows status text (e.g., "Running", "Completed")                        |
-      | Click a role group header in the dropdown                               | Collapse/expand that role group (optional, for large session counts)            |
+      | Hover over a status dot in the Session Navigator                        | Tooltip shows status text (e.g., "Running", "Completed")                        |
+      | Click a role group header in the Session Navigator                      | Collapse/expand that role group (optional, for large session counts)            |
       | Click a leaf agent avatar in the live-agents row                        | Retarget the bottom Instructions Card and activity panel to that session        |
       | Click the chevron next to the Manager avatar                            | Open/close the Manager-message popup                                            |
       | Press Ctrl+M / ⌘M anywhere on the task details page                     | Open the Manager-message popup and focus its textarea (no-op while typing)      |
@@ -1163,10 +1164,10 @@ in this section differs from them, they win.
 
       ##### Active Agents Row & Manager Popup
 
-      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** appended at the tail of the path:
+      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** right after the title, before the separator that precedes the Share and Open in IDE icons:
       - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
       - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
-      - **Leaf avatars**: one small circular chip per non-Manager active session. Each chip uses the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning) and shows a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`). A small pulsing status dot in the lower-right corner indicates `running`. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator dropdown, but one click away.
+      - **Leaf avatars**: one icon per non-Manager active session, no larger than the header's other icons (default 16 px). Each is a plain glyph in the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning): a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`), without a ring or a pulsing status dot. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator, but one click away.
       - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
 
       The popup is anchored to the chevron and:
@@ -1177,7 +1178,7 @@ in this section differs from them, they win.
 
       The **task title** in the breadcrumb is the only `flex-1 min-w-0` element in the top bar: when the page is narrow (deep DAGs, many live agents, or a small viewport) the title is the first thing to truncate so the live-agents pill, Manager chevron, search box, and other top-bar controls remain visible at their natural width.
 
-      Backing data: the live-agents projection is derived from `GET /api/v1/tasks/{id}/sessions` by keeping the Manager (always shown when present) plus any leaf session whose status is actionable (`running`, `paused`, `queued`). The same endpoint feeds the Session Navigator dropdown.
+      Backing data: the live-agents projection is derived from `GET /api/v1/tasks/{id}/sessions` by keeping the Manager (always shown when present) plus any leaf session whose status is actionable (`running`, `paused`, `queued`). The same endpoint feeds the Session Navigator.
 
       ##### Session Graph as History Navigator
 
@@ -1207,15 +1208,15 @@ in this section differs from them, they win.
 
   - **Left Column** (collapsible, ~280px): Unified Session & Task list sidebar
     - **New Conversation Button** (renamed from "New Task", operator 2026-11-18): At top of sidebar, clicking opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2)
-    - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
+    - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), the shortcuts of the shared filter language (the sigils, `-` negation, `?` opening the menu of keys; [WHOME-AREQ9](#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)), a placeholder ending "Type ? for help", with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
-    - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives) and is no longer a toggle over the list above, which survives as the tree's **History** group.
+    - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its pie (state and progress), its title and, with more than one active session under it, their count, and no badge ([WHOME-AREQ8](#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)); clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
-    - **View switch (Activity ⇄ Terminal, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and RAW LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); Activity is GUI, Terminal is TUI): For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
-      - **Default** (amended 2026-11-04, terminal bridge): the **Terminal** is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The Activity timeline is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to Activity when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
-      - **The knob is remembered.** A click on either tab is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows Activity. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
+    - **View switch (GUI ⇄ TUI ⇄ RAW LLM, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and RAW LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); GUI was "Activity", TUI was "Terminal"): For coding sessions, the center panel has three switchable views — **TUI**, the live terminal panel showing the session's native TUI; **GUI**, the structured activity timeline; and **RAW LLM**, the session's LLM traffic ([LLM Request Viewer](#llm-request-viewer)). The switch at the left of the Instructions Card's bottom row flips between them; in TUI and RAW LLM the card collapses to that row. The GUI and TUI views mirror the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
+      - **Default** (amended 2026-11-04, terminal bridge): the **TUI** view is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The GUI view is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to GUI when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
+      - **The knob is remembered.** A click on the switch is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows GUI. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
     - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
       - **Output**: Renders the raw terminal bytes — backlog then live — from the session's PTY stream, reusing the mechanisms that already exist. The read-only stream is the existing `GET /api/v1/sessions/{id}/pty` (SSE emitting base64 `PtyData` / `PtyResize` frames); the terminal decodes and writes them to xterm.js. For finished/recorded sessions there is nothing new to build: the **AHR file already precisely recreates the native TUI** (its `RecData`/`RecResize` records replayed through the vt100 model), so the panel replays the recording read-only via the same path as `ah agent replay`.
       - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel scrolls horizontally at its fixed font, and when the column is larger than the grid it draws the grid top left and leaves the rest empty (operator decision 2026-11-05: fonts are never scaled; [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ1). Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
@@ -1245,7 +1246,7 @@ in this section differs from them, they win.
       - **Click-to-Branch**: Clicking the branch indicator moves the InstructionsCard inline into the timeline at that position (with fork mode styling — yellow accent border and "Fork Point" label). The bottom InstructionsCard is hidden. Entering a new prompt starts a sub-session from that moment.
       - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
       - **Scroll Shadows**: Gradient overlays at top/bottom of the scrollable timeline area, fading in/out based on scroll position to indicate more content above/below
-      - **Activity Card Types**: Cards use a chat-style layout with sender avatar and name (e.g., "Opus 4.7", "You", "Alice"). No visible borders between cards — alternating subtle background tints provide visual rhythm. Controls (copy, expand, timestamp) appear on hover.
+      - **Activity Card Types**: Cards use a cardless chat-style layout with a leading sender avatar and name (e.g., "Opus 4.7", "You", "Alice"); an agent's avatar is the logo of its model's family, with the model's full name and size in a tooltip ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)). No visible borders between cards — alternating subtle background tints provide visual rhythm. Controls (copy, expand, timestamp) appear on hover.
         - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
         - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
           - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
@@ -1286,14 +1287,14 @@ in this section differs from them, they win.
         - **UI**: Search input replaces footer temporarily
         - **Navigation**: Ctrl+G next, Ctrl+Shift+G previous
         - **Highlighting**: Matching cards/text highlighted
-      - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom
+      - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom, the status bar's right-aligned contextual hints ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
         - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search • Ctrl+M Message manager"
         - **Input focused**: "Enter Send • Shift+Enter New Line • Esc Cancel"
         - **Search active**: "Enter Next • Shift+Enter Prev • Esc Cancel"
         - The Ctrl+M / ⌘M hint is shown only on task-details routes; it uses the same kbd styling as every other footer shortcut (no special color).
       - **Instructions Card (User Input)**: A persistent input area for providing instructions to the active agent
         - **Position**: Below the Hero Card, or movable for forking
-        - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
+        - **Components**: Text area for instructions, and the bottom row of [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons): the view switch (GUI, TUI, RAW LLM), the centered indicator group (`[ model | spend rate context-pie ]`, `[ N halts prevented ]`, `[ N changes recorded · S ]`; the model chip opens the model selection dialog, which switches the model or the agent software), and the composer buttons (attach, voice, launch options) before **Go**
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
         - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
           - ☐ Amended (operator, 2026-11-19): the indicator is a small pie in the card's centered indicator group, its figure only in a tooltip; a click opens the context breakdown popup ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
@@ -1401,7 +1402,7 @@ in this section differs from them, they win.
       - **Lazy Loading**: Diff sections load as they come into view
       - **Memory Management**: Large file diffs are loaded on-demand
 
-- **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open IDE (positioned in top-right corner)
+- **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open in IDE (an icon button of the header row, after the separator, beside Share; TDP-AREQ18)
 
 <a id="review-sidebar"></a>
 
@@ -1458,24 +1459,29 @@ Task: "Implement user authentication with JWT"
 
 ##### Task Details Header
 
-Enhanced task header showing session information:
+The task header is the single row of the
+[Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9);
+the session-health chips are in the Instructions Card's bottom row
+([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
 
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│ Task: Implement user authentication with JWT              [▸] [⏸] [×]   │
-├─────────────────────────────────────────────────────────────────────────┤
-│ Status: Running • Session 3 of 3 • 2h 15m elapsed • 🔔 1 pending        │
-│ 3 halts prevented • 5 changes recorded · 412 MB                         │
-│ Sessions: [Session 1 ✓] [Session 2 ✓] [Session 3 ▸ active]              │
-└─────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ [◧] [☰] workspace ▾  ◔ ›››  Implement user authentication with JWT…  </> RV  |  [share] [ide]  [search…]  [◨]          │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ … feed …                                                                                                               │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ [GUI|TUI|RAW LLM]  [Opus 4.7 | $1.20 $0.30/h ◔] [3 halts prevented] [5 changes recorded · 412 MB]  [+] [mic] [⚙] Go    │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-☐ Amended (operator, 2026-11-18/19): the halts-prevented count is in the
-Instructions Card's centered indicator group (TDP-AREQ24) and the
-recorded-changes chip is in the status bar, only while the session has recorded
-changes (TDP-AREQ21); neither is in the header.
+☐ Amended (operator, 2026-11-18/19): the halts-prevented count and the
+recorded-changes chip are in the Instructions Card's centered indicator group
+(TDP-AREQ24), the recorded-changes chip only while snapshots are enabled
+(SVSB-AREQ1); neither is in the header or the status bar. The task's sessions,
+which this section's earlier drawing listed in the header, are the Sessions
+view of the progress popup the pie opens (TDP-AREQ19).
 
-The status line carries two session-health chips:
+The indicator group carries two session-health chips:
 
 - **N halts prevented** — the running count of prevented halts for the session: every
   time Agent Harbor kept the session progressing via anti-halting, the LLM proxy's silent
@@ -1500,16 +1506,19 @@ The WebUI offers the features of the TUI session viewer's status row
 ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
 similar interaction. ☐ Amended (operator, 2026-11-18/19): the cost, spending
 rate and context are now the Instructions Card's centered indicator group, the
-context drawn as a small pie, and the spend popup also holds the choice of
-agents
+context drawn as a small pie, and the choice of agents is in the model
+selection dialog the group's model chip opens
 ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons));
-the info row is gone. Where the text below says "info row", read that group.
-They were chips in the task details page's info row
-([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
-in the status row's order after the halts and changes chips (cost, spending
-rate, runway, then context); a chip opens a popup anchored to it, which closes
-on `Esc` or a click outside and is operable from the keyboard; the chips wrap
-with the rest of the info row and never overlap (TDP-AREQ9). A requirement here
+the info row they were in until 2026-11-18 is gone.
+They are chips of that group, in the order model · spend (cost, then spending
+rate) · context · halts prevented · changes recorded, the order of the TUI's
+status row; the runway has no chip of its own and is reached from the spend
+popup (default; operator may revise;
+[Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)).
+A chip opens a popup anchored to it, which closes on `Esc` or a click outside
+and is operable from the keyboard; the chips never wrap or overlap: as the card
+narrows, changes recorded and then halts prevented are dropped, then the whole
+group (TDP-AREQ24). A requirement here
 **references** the SVSB and
 [LLM-Request-Capture.md](LLM-Request-Capture.md) (LRC) requirements for what is
 shown and defines no figure: labels, the `~` mark, thresholds and colors,
@@ -1524,7 +1533,7 @@ not carry its own price table or ledger rules: the server computes them
 
 ###### WPAR-AREQ1: Cost and spending-rate chips, with the cost popup
 
-The info row shows the session's cost and spending rate
+The indicator group shows the session's cost and spending rate, separately
 ([SVSB-AREQ6, SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6);
 [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)). A click opens the
 [cost popup](Session-Viewer-Status-Bar.md#cost-popup): the **Show real cost**
@@ -1545,7 +1554,8 @@ This is the exception to [WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui).
 
 ###### WPAR-AREQ2: The context chip, with the context-breakdown popup
 
-The info row shows `N% ctx`
+The indicator group shows the context as a small pie, its `N% ctx` figure in
+the pie's tooltip
 ([SVSB-AREQ3](Session-Viewer-Status-Bar.md#svsb-areq3);
 [LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3)). A click opens the
 [context breakdown](Session-Viewer-Status-Bar.md#context-breakdown)
@@ -1558,9 +1568,10 @@ defines. _Observed_: for a Claude Code session that read `src/foo.rs` lines
 
 <a id="wpar-areq3"></a>
 
-###### WPAR-AREQ3: The runway chip, with the account popup and Switch Account
+###### WPAR-AREQ3: The runway, with the account popup and Switch Account
 
-The info row shows the runway
+The spend popup shows the runway (it has no chip since 2026-11-18; Header
+model, a default the operator may revise)
 ([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7);
 [AL-AREQ13](Account-Limits-Dashboard.md#al-areq13)). A click opens the
 [account popup](Session-Viewer-Status-Bar.md#account-popup), whose **Switch
@@ -1632,10 +1643,10 @@ chip of item 3.
    with it. In multi-tenant mode the store keeps one document per organization
    and authenticated user, so each user of an organization has a Show real cost
    choice of their own.
-3. **Two places show cost.** The task details page's info row shows the chips
-   and the popup
-   ([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9),
-   TDP-AREQ9). Each task card and session list row of the dashboard and its
+3. **Two places show cost.** The Instructions Card's indicator group shows the
+   chips and the popup
+   ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons);
+   the task details page's info row until 2026-11-18). Each task card and session list row of the dashboard and its
    lists shows the compact cost chip alone, with the card's other badges: the
    figure the Show real cost choice selects from the session's `cost`
    (`realMicroUsd` when `show_real_cost` is `true`, else
@@ -1669,17 +1680,19 @@ Clicking a session tab switches the activity timeline to that session's history.
 
 ##### Feedback Request UI
 
-When an agent requests feedback, a notification badge appears and a feedback panel slides in.
-
-☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and
-task-details pages, the open feedback requests of the shown session are
-collapsed rows at the very top of the central column; clicking a row opens its
-form as an overlay that does not move the content below, agent-written HTML is
-rendered as [Agent-Feedback.md](Agent-Feedback.md) specifies, mockups and
-screenshots open full screen in a lightbox, and no badge, sidebar entry or
-status-bar indicator shows them
+On the home, Manager conversation and task-details pages (☐ amended,
+operator, 2026-11-18/19), the open feedback requests of the shown session are
+**questions**: collapsed rows at the very top of the central column, each
+labelled "Question" (or "Notice" for an `information` request) with who asks
+and the title, at most three rows with paging and an "All N" list beyond that;
+clicking a row opens its form as an overlay that does not move the content
+below, agent-written HTML is rendered as [Agent-Feedback.md](Agent-Feedback.md)
+specifies, every attachment and a `custom_form` open full screen, and no badge,
+sidebar entry or status-bar indicator shows them
 ([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
-The panel and queue below are the dashboard's.
+
+On the dashboard, when an agent requests feedback, a notification badge appears
+and a feedback panel slides in. The panel and queue below are the dashboard's.
 
 **Feedback Types:**
 
@@ -1754,7 +1767,10 @@ When multiple feedback requests are pending:
 
 **Global Notification:**
 
-- **Badge**: Bell icon in top navigation
+- **Badge**: Bell icon with the count of waiting items: in the dashboard's top
+  navigation, and at the left end of the status bar on the home, Manager
+  conversation and task-details pages, followed by **Next in inbox**
+  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 - **Dropdown**: Quick access to all pending requests
 
 ##### Feedback Submission Flow
@@ -2515,11 +2531,13 @@ scope always a host.
   sessions of more than one scope, and a short form otherwise. The page shows
   the full `display` always until the hub names the short form on the wire
   (not built).
-- _Task details page:_ the handle is a monospace chip in the header's info row,
-  next to the agent label, with a copy button (`aria-label` "Copy handle
-  <handle>") and the full handle as its text, never truncated in the middle (on
-  a phone the info row wraps, TDP-AREQ9). The page title and the breadcrumb's
-  current segment stay as they are. The chip follows the focused session.
+- _Task details page:_ the handle is a monospace chip beside the branch name in
+  the top row of the progress popup the pie opens (since 2026-11-18, when the
+  header's info row went; Header model and TDP-AREQ19, a default the operator
+  may revise), with a copy button (`aria-label` "Copy handle <handle>") and the
+  full handle as its text, never truncated in the middle. The page title and
+  the breadcrumb's title stay as they are. The chip follows the focused
+  session.
 - _Session list and cards:_ the sidebar's session rows show the handle as a
   second, muted monospace line under the title; the dashboard's session cards
   show it first in the meta line. A long handle truncates at its end with the
@@ -2798,7 +2816,9 @@ Direction for the campaign's briefs (operator, 2026-11-19):
   find screenshots for online." Reviews may compare the WebUI with public
   screenshots of comparable products.
 - **One background is a preference, not a hard rule.** The single background
-  with subtle borders (WUI-AREQ1) stays the direction: "I like the new design
+  with subtle borders
+  ([TDP-AREQ23](WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background))
+  stays the direction: "I like the new design
   better than the previous one, as it makes the whole screen much calmer and
   the content pops out of the surrounding scaffolding, but perhaps it's going
   a bit too far and some elements now are a bit hard to distinguish and some
@@ -2833,14 +2853,20 @@ Direction for the campaign's briefs (operator, 2026-11-19):
 
 #### Keyboard Shortcuts Footer
 
-Single-line footer (like Lazygit) showing keyboard shortcuts as hints:
+Single-line footer (like Lazygit) showing keyboard shortcuts as hints. On the home, Manager conversation and task-details pages it is the status bar of [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox) (☐ amended, operator, 2026-11-18/19):
 
-- Left side: Context-sensitive keyboard shortcut hints that change dynamically based on application state:
+- Left (global): the inbox's bell with its count, `⌥] Next in inbox`, `⌘N New conversation` (renamed from "New Task") and `⌘? All shortcuts` (Ctrl and Alt on Windows and Linux). Alt+[ goes back to the previous inbox item and has no hint.
+- Right-aligned (contextual): the context-sensitive hints listed below.
+- Every hint is also a button that does what its key does; a hint whose action does not apply is disabled, not hidden. As the page narrows the contextual hints go first, then New conversation, then All shortcuts; the bell and Next in inbox stay.
+
+On the dashboard, as before:
+
+- Left side: Context-sensitive keyboard shortcut hints that change dynamically based on application state (on the three pages above, these are the right-aligned contextual hints):
   - **Task feed focused**: "↑↓ Navigate • Enter Select Task"
   - **New task text area focused**: "Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field"
   - **Task details route (in addition to context-specific hints)**: "Ctrl+M Message manager" — opens the Manager popup anchored to the Manager avatar's chevron in the breadcrumb. Suppressed while focus is inside an `<input>`, `<textarea>`, or contentEditable region so it never hijacks ordinary typing. Rendered with the same kbd styling as every other shortcut.
   - **Modal/dialog open**: "Esc Cancel • Tab Next • Shift+Tab Previous"
-- ☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and task-details pages the footer is the status bar of [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox): left the **New Conversation** button (renamed from "New Task"), middle the context-sensitive shortcuts, right the inbox group `⌥[ ‹ Prev 🔔 Next › ⌥]`.
+- ☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and task-details pages the footer is the status bar of [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox), first in three groups (left the **New Conversation** button, renamed from "New Task", middle the context-sensitive shortcuts, right the inbox group `⌥[ ‹ Prev 🔔 Next › ⌥]`), and since the later 2026-11-19 amendment as described at the top of this section.
 - Right side: Clickable "New Task" button styled prominently with integrated keyboard shortcut display (Ctrl+N on Windows/Linux, Cmd+N on macOS)
   - Button has hover cursor (pointer) to indicate it's clickable
   - Keyboard shortcut Ctrl+N / Cmd+N works globally to create new drafts

@@ -154,12 +154,31 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Notes**: Defined by the developer on 2026-11-04. A front-end shows the
   active initiatives, each with its state and its progress (milestones completed
   of milestones planned) and the sessions working on it. Not a single session,
-  and not a task: an initiative outlives its sessions.
+  and not a task: an initiative outlives its sessions. The WebUI's left sidebar
+  lists them as **Active Branches**, one row per branch named by the branch
+  ([WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
 
 **Hero Card**
 
 - **Definition**: The active, currently-running Activity Card that can dock when scrolling.
 - **Notes**: Typically the latest Shell Execution or Thought.
+
+**Question (feedback request)**
+
+- **Definition**: What the UI calls an open feedback request
+  ([Agent-Feedback.md](Agent-Feedback.md)): the user's view of an agent asking
+  for input. The WebUI labels each one "Question" ("Notice" for an
+  `information` request) in rows at the top of the session's central column.
+- **Notes**: "Feedback request" stays the name in specs, the API and code
+  ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+
+**GUI, TUI and RAW LLM views**
+
+- **Definition**: The three center views of a WebUI session page: GUI is the
+  activity feed (formerly "Activity"), TUI the agent's terminal (formerly
+  "Terminal"), RAW LLM the session's LLM traffic.
+- **Notes**: Chosen by the switch at the left of the Instructions Card's bottom
+  row ([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)).
 
 ## Identifiers
 

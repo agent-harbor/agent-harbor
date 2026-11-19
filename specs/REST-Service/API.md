@@ -5446,7 +5446,7 @@ sidebar's data in the Manager-conversation and branch-session scopes, are owned 
 ux-changes and built on the review record (`crates/ah-rest-server/src/review_record.rs`).
 Their shapes are specified with the sidebar
 ([Task-Details-Review-Sidebar.md → RS-AREQ10](../Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)),
-not here. Their AREQs category reads this ledger (`GET /api/v1/areqs`).
+not here. Their Requirements category (the AREQs) reads this ledger (`GET /api/v1/areqs`).
 
 #### TaskOrchestrationSDK
 

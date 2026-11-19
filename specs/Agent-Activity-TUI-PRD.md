@@ -248,9 +248,10 @@ once the answer arrives.
 session, `keys:toggle-changes-pane` shows the changes sidebar on the
 right, as the WebUI's
 ([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)
-own its content): the "Needs you" strip, then the AREQs, Spec Changes, Tests,
-Implementation Details and Code categories as tabs (`Tab` / `Shift+Tab`), in the
-scope of the session. On the AREQs tab, `keys:approve-areq`, `keys:reword-areq`
+own its content): the Requirements, Specs, Implementation Details, Tests and
+Code categories as tabs (`Tab` / `Shift+Tab`; renamed and reordered and the
+"Needs you" strip removed on 2026-11-18/19, RS-AREQ9 and RS-AREQ12), in the
+scope of the session. On the Requirements tab, `keys:approve-areq`, `keys:reword-areq`
 (in the Task Entry text area) and `keys:reject-areq` act on the selected
 proposed AREQ, and `keys:cycle-changes-grouping` cycles the grouping (per
 milestone, per commit) in a branch session; the keys are assigned in

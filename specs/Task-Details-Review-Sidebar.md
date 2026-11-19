@@ -21,8 +21,10 @@ last_updated: 2026-11-18
 ## Summary
 
 A reviewer of agent work needs its parts in a fixed order of importance:
-authoritative requirements and wide-blast-radius behavior changes first,
-general spec changes next, then the tests, the implementation and the code.
+authoritative requirements first, then the spec changes with the
+wide-blast-radius behavior changes at their top, then the implementation
+details, the tests and the code (the tab order of RS-AREQ9 as amended on
+2026-11-18/19).
 This spec splits the Task Details page's review sidebar into those views and
 defines the single review record that every surface prints. The sidebar's layout
 and the REST route are already defined in
@@ -39,15 +41,17 @@ requirement as a testable unit and name its parent.
 The Review Sidebar has four tabs in this order: **Spec Changes**, **Tests**,
 **Implementation Details**, **Code**. It opens on the first tab that has content.
 Parent: `FM-AREQ10`, [WebUI-PRD.md → Review Sidebar](WebUI-PRD.md#review-sidebar).
-☐ Superseded in part (operator, 2026-11-18): RS-AREQ9 adds **AREQs** as the first tab.
+☐ Superseded in part (operator, 2026-11-18): RS-AREQ9 adds **AREQs** as the first tab;
+since 2026-11-19 the tabs are **Requirements**, **Specs**, **Implementation
+Details**, **Tests**, **Code** (RS-AREQ9).
 
 ### RS-AREQ2: AREQ changes are pinned at the top of Spec Changes
 
 A block titled **AREQ Changes at a Glance** sits at the top of Spec Changes. It
 lists every added, modified or removed `<NS>-AREQ<n>` card in the task's spec
 files, each with its file and change kind. Parent: `FM-AREQ29`.
-☐ Superseded in part (operator, 2026-11-18): the cards move into the AREQs tab's
-"In this scope" block (RS-AREQ9).
+☐ Superseded in part (operator, 2026-11-18): the cards move into the
+Requirements tab's "In this scope" block (RS-AREQ9).
 
 ### RS-AREQ3: Wide-blast-radius changes sit directly below the AREQ block
 
@@ -118,8 +122,8 @@ Under the default `post-hoc-review` they land at once and the cards offer
 
 For an `ah implement` task, the tabs cover the milestones of its plan that were
 in progress or completed during the task, and a selector narrows them to one
-milestone. A task with no plan shows only **Code**, plus **Spec Changes**
-(with its extracted AREQ and wide-blast-radius cards) built from the diff's
+milestone. A task with no plan shows only **Code**, plus **Requirements** and **Specs**
+(with their extracted AREQ and wide-blast-radius cards) built from the diff's
 changed files, without milestone summaries. RS-AREQ10 adds the scopes of a
 Manager conversation and of a branch session. Parent: `FM-AREQ10`.
 
@@ -153,13 +157,15 @@ AREQs it lists come from the AREQ ledger
 
 ### RS-AREQ9: AREQs are a category of their own and come first
 
-The sidebar has these categories, as tabs (renamed and reordered on
-2026-11-18/19, see the amendment below) in this order: **AREQs**,
-**Spec Changes**, **Tests** (with the tests the changes add marked as added),
-**Implementation Details**, **Code** (the diffs). It replaces RS-AREQ1's four
-tabs and RS-AREQ2's pinned AREQ block: the AREQ cards move from the top of Spec
-Changes into the AREQs tab, and Spec Changes keeps the wide-blast-radius block
-of RS-AREQ3 at its top. The AREQs tab has three blocks:
+The sidebar has these categories, as tabs at its top level (renamed and
+reordered on 2026-11-18/19, see the amendment below), in this order:
+**Requirements** (the AREQs), **Specs** (the spec changes),
+**Implementation Details**, **Tests** (with the tests the changes add marked as
+added), **Code** (the session's current diff). There is no Files or Changes
+level above them. It replaces RS-AREQ1's four tabs and RS-AREQ2's pinned AREQ
+block: the AREQ cards move from the top of the spec changes into the
+Requirements tab, and Specs keeps the wide-blast-radius block of RS-AREQ3 at
+its top. The Requirements tab has three blocks:
 
 1. **Needs your approval**: every `proposed` AREQ the ledger tracks globally
    (those of repositories with a `latest` branch, FM-AREQ41), on every page, in
@@ -222,7 +228,7 @@ reference.").
   appear in the tabbar of the right sidebar as it prevents the tab bar for
   spanning the full width."). The Requirements, Specs, Tests and Code tabs all
   follow the grouping.
-- **Every page**: the AREQs tab's "Needs your approval" block is global
+- **Every page**: the Requirements tab's "Needs your approval" block is global
   (RS-AREQ9), so a proposal is approvable from any session; it is typically
   handled from the main Manager conversation.
 
@@ -257,7 +263,7 @@ switch between the inbox items." Neither sidebar lists feedback requests or
 approval requests. The open feedback requests of the shown session are rows at
 the top of the central column
 ([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)),
-and the inbox's Prev and Next reach them. Proposed AREQs stay in the
+and the inbox's navigation (Next in inbox, Alt+[ back) reaches them. Proposed AREQs stay in the
 Requirements tab's "Needs your approval" block (RS-AREQ9). Parent: `FM-AREQ9`,
 `FM-AREQ12`.
 
@@ -378,7 +384,7 @@ as we had in the past."
 
 The Tests and Implementation Details tabs read the milestone files through the
 shared milestone parser (`crates/ah-rest-server/src/milestone_parser.rs`). The
-Spec Changes tab reads the record. Wiring the parser into `ReviewRecord` is
+Requirements and Specs tabs read the record. Wiring the parser into `ReviewRecord` is
 RS2 in the milestone.
 
 ## Divergences recorded for the operator

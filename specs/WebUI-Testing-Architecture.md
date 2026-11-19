@@ -376,8 +376,10 @@ reads return), so a click or an edit behaves as it would in the product.
   branch names); everything a story shows comes from its stand-ins. The
   interactions this covers on the home and task-details pages include, at
   least: search completion, sub-tree collapse in the sidebar, the progress
-  popup's copy, answering a feedback request (success and failure), the media
-  lightbox, the halts count, the filters of each section, inbox Prev and Next,
+  popup's copy, answering a question (a feedback request; success and
+  failure), paging many questions, the full-screen view, the model dialog,
+  the halts and changes counts, the filters of each section, the inbox's Next
+  in inbox and Alt+[, every status-bar hint as a button,
   a comment on a selection and an inline AREQ edit
   ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page),
   [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) TDP-AREQ18 to
@@ -483,20 +485,21 @@ session ([ah-agent-record.md](ah-agent-record.md)) for the GUI feed and the
 TUI terminal, and the LLM proxy's traffic capture of the same run
 ([LLM-Request-Capture.md](LLM-Request-Capture.md)) for RAW LLM. The data is
 produced by running the repository's scenario files (`tests/scenarios/`)
-through the real recorder and proxy, and is checked in as fixtures. One just
-recipe regenerates all of them from the scenario files (default name
-`just webui-stand-in-recordings`; operator may revise), so a change to the
-recorder or the capture format is followed by regenerating, not by editing
-fixtures by hand. The stand-ins stay parametric (WTA-AREQ10): a story chooses
+through the real recorder and proxy, and is not committed: it is generated
+from the scenario files and cached locally (the later amendment below), and
+regenerating it is one recipe (`just record-webui-fixtures <name>`), so a
+change to the recorder or the capture format is followed by regenerating, not
+by editing fixtures by hand. Every story of a page with the three views serves
+a recording in all three. The stand-ins stay parametric (WTA-AREQ10): a story chooses
 which recording to replay, and the network profile of WTA-AREQ12 applies to
 the replay.
 
 - _Rationale:_ hand-written feed, terminal and traffic fixtures drift from
   what the product receives; replaying recordings shows the views exactly as
   real sessions make them.
-- _Observed:_ a test that every recording fixture names the scenario file
-  that produced it and that the stories of the three views load only such
-  fixtures.
+- _Observed:_ a test that every recording names the scenario file that
+  produced it and that the stories of the three views load only such
+  recordings.
 - ☐ Amended (operator, 2026-11-19, later), after the default task-details
   story showed nothing in TUI and RAW LLM: every story of a page with the
   three views serves a recording in all three, the default story included,
@@ -863,8 +866,8 @@ stories use them; the story-local task details layouts are deleted.
 - _Design:_ the target is the `Pages.stories.tsx` `TaskDetailsPage`
   composition, moved into `TaskDetailsPageView` (header row, left sidebar,
   center, right files panel, footer). Sub-ViewModels: `TaskDetailsHeaderVM`
-  (breadcrumbs, live agents, priority, health chips, inbox indicator, search,
-  menu), `TaskDetailsSidebarVM` (session list store, focus from the route,
+  (breadcrumbs, live agents, priority, search, menu; the health chips and the
+  inbox moved to the Instructions Card and the status bar on 2026-11-18/19), `TaskDetailsSidebarVM` (session list store, focus from the route,
   history query), `TaskDetailsCenterVM` (activity and terminal views, the
   instructions card, the strip, warm items), `TaskDetailsFilesVM` (diff,
   files, context files). Services: `sessions`, `timeline`, `files`, `terminal`
