@@ -1896,3 +1896,171 @@
       and stops at the canary on a fixture release whose gate fails.
     - A fixture release whose window excludes a host's build is not taken,
       and the hub says why.
+
+** Pin fast lane track (added 2026-11-19)
+
+   On 2026-11-19 the operator decided that pins get a CI fast lane like
+   infra's Terraform lane: "I think we should have a similar fast lane for
+   building pins. This would guarantee that CI jobs start immediately". The
+   operator also decided that the Agent Harbor CI must not push every
+   commit to Attic: "The agents branch is very busy and that's why we
+   designed the whole CI-free agents with promotions to dev and now even a
+   landing queue". Specs: Live-Upgrades.md LU-AREQ18 to LU-AREQ20 and
+   § Pin Fast Lane. The lane and prime-before-PR are decided. The script's
+   steps, the lane's parameters and the urgent hub path are ☐ Proposed
+   (agent-upgrades / pin-lane-spec, not the operator).
+
+   Pin 24 (infra #2422) is the motivating case: about 20 hours from cut to
+   deploy, most of it queuing and compiling (§ Pin Fast Lane, "Why").
+
+   #+begin_example
+   M17 (cut-pin: narHash, prime, push, PRs) ──┬── M19 (urgent hub path) ── (ring form after M13)
+   M18 (infra pin lane, dev-infra) ───────────┘
+   pin move adopted ── M18's actions-input recognition
+   #+end_example
+
+   | Milestone | Repo(s)                                  | Executor                                                       | Parallel         | Depends on                                        |
+   |-----------+------------------------------------------+----------------------------------------------------------------+------------------+---------------------------------------------------|
+   | LU-M17    | agent-harbor (scripts), dotfiles (guide) | agent-upgrades' worker; nixos-ci-bare-004, m3                  | yes              | none                                              |
+   | LU-M18    | metacraft-labs/infra                     | infra/dev-infra (request: LU-M18 below)                        | yes (beside M17) | none; its pin-move part waits for the adoption PR |
+   | LU-M19    | infra, agent-harbor                      | infra/dev-infra for the override; agent-upgrades for the drill | no               | LU-M17, LU-M18; the operator reads LU-AREQ20      |
+
+   LU-M17 can start now, and the next pin should use it, at least steps 2
+   and 3 run by hand. Pin 24's lesson is the prime that infra's comment
+   already expects of agent-upgrades.
+
+** LU-M17: The scripted bump: cut-pin
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session of agent-upgrades
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Spec: Live-Upgrades.md LU-AREQ19, § Pin Fast Lane, "The scripted bump".
+   The script lives in agent-harbor (=scripts/fleet-pin/=), because
+   agent-upgrades runs it. It builds infra's and the dotfiles' outputs with
+   their inputs overridden to the candidate, and changes nothing in either
+   repository except through the pull requests it opens.
+
+*** Deliverables
+    - [ ] =scripts/fleet-pin/cut-pin <rev> [--ring <r>] [--urgent-hub]=:
+      candidate checks; the =narHash= from =nix flake prefetch= under an
+      empty =XDG_CACHE_HOME= with the Nix that devops-modules' =setup-nix=
+      installs, on two hosts that must agree; the source tree pushed to
+      Attic.
+    - [ ] The prime. On nixos-ci-bare-004, infra =.#agent-harbor-pinned=
+      with =agent-harbor-fleet= overridden, through infra's
+      =scripts/agent-harbor-prime.sh= (gate wait, bounded jobs), and the
+      dotfiles =.#agentTools= with the home activation packages of a NixOS
+      host and of macbook-2012. On m3, the dotfiles =.#agentTools= and a
+      Mac's activation package, which carries the app bundle. Everything is
+      pushed with =bin/cache-push=, with a retry on Attic's 5xx.
+    - [ ] Verification before any pull request: a narinfo HTTP 200 for every
+      output, and a =nix build --dry-run= on a host that did not build
+      (nixos-ci-bare-003, m1-mini) showing only "will be fetched".
+    - [ ] The pull requests. infra's to =live= comes from a fresh
+      =repro branch= workspace, with =repro hooks ensure --vcs= after the dev
+      shell and never =--no-verify=; it carries the label
+      =agent-harbor-pin=, the prime's report and auto-merge (merge method).
+      The dotfiles bump has the same rev and =narHash=. After the pin move,
+      the actions-repository pull request comes first, then infra's and the
+      dotfiles' lock bumps of that input.
+    - [ ] State under =~/.local/state/fleet-pin/<rev>/=, so a re-run skips
+      the steps that passed.
+    - [ ] dotfiles =docs/agent-harbor-deployment.md= §§ 2, 3 and 8 point to
+      =cut-pin= and keep the manual steps as its explanation.
+
+*** Verification
+    - Before the script is used for a pin, a dry run against pin 24's rev
+      (=d46e96568b=) reproduces the lock's =narHash=
+      (=sha256-5SugyjEfEKF/qexkIW2reYyX3uagll7nxw/5r8wgFTQ==) and finds
+      every output in Attic, with nothing built.
+    - =cut_pin_refuses_to_open_a_pull_request_when_an_output_is_missing_from_attic=,
+      which fails first against a script without the step 3 check.
+    - =cut_pin_refuses_a_nar_hash_on_which_two_fresh_fetchers_disagree=, with a
+      fixture fetcher that drops the empty submodule directories, the
+      2026-11-05 trap.
+    - The next real pin. Its infra pull request's machine jobs substitute
+      every Agent Harbor path, and the log shows no =agent-harbor-cli= or
+      =agent-harbor-daemon= build.
+
+** LU-M18: infra's pin lane
+   :PROPERTIES:
+   :status: requested
+   :implementer: infra/dev-infra
+   :reviewer: infra/dev-infra's own review; agent-upgrades checks the first pin through it
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Spec: Live-Upgrades.md LU-AREQ18, § Pin Fast Lane, "Recognizing a pin
+   change", "The pin lane", "Fit with the pin move" and "Urgent hub-only
+   path" (its override before rings exist). infra/dev-infra owns this
+   milestone. agent-upgrades sent the request on 2026-11-19 (in the
+   agent-upgrades session's files: =~/ah/pin-lane-request.md= on
+   nixos-ci-bare-004). Modelled on =lib/infra-constants.nix= =terraformLane=.
+
+*** Deliverables (as requested; dev-infra may change the means)
+    - [ ] =pinLane= in =lib/infra-constants.nix=: the runner pools for
+      x86_64-linux and aarch64-darwin, an admission group scoped to =infra=,
+      the routing variables =PIN_LANE_RUNNER= and =PIN_LANE_RUNNER_DARWIN=,
+      and a test that no workflow names the lane.
+    - [ ] =ci-cd.yml= =changes= gains =pin_only=, computed from the diff
+      (§ "Recognizing a pin change"), with tests over fixture diffs.
+    - [ ] The scope: a =drvPath= diff of deployment targets and checks
+      between base and head, built through the same reusable matrix, so the
+      required checks keep their names; the same scope in the =live= deploy
+      gate.
+    - [ ] The precondition job: the =narHash= under an empty fetcher cache,
+      and every =agent-harbor-pinned= entry in Attic. It fails fast with
+      the remedy.
+    - [ ] Merge-on-green for =pin_only= pull requests (GitHub auto-merge,
+      merge method), and dev-infra's answer on whether a review is still
+      required.
+    - [ ] The hub-only package override for macbook-2012 that LU-M19 needs
+      before rings exist.
+    - [ ] After the pin move: =pin_only= for a =metacraft-actions= lock-only
+      change, with the check that =lib/agent-harbor-pin.nix= is that input's
+      only reader.
+
+*** Verification
+    - A replay of pin 24's change on the lane: the first job starts within
+      5 minutes, the scope lists the expected outputs and nothing else, and
+      the pull request merges by itself when green.
+    - A pull request that changes the pin and one other file is not
+      =pin_only=. It runs the normal matrix and does not auto-merge.
+    - With the variables unset, the same pull request runs on the shared
+      runners, as today.
+
+** LU-M19: Urgent hub-only path
+   :PROPERTIES:
+   :status: planned
+   :implementer: infra/dev-infra (the override); a worker of agent-upgrades (cut-pin --urgent-hub and the drill)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on: LU-M17, LU-M18
+   :END:
+
+   Spec: Live-Upgrades.md LU-AREQ20, § Pin Fast Lane, "Urgent hub-only
+   path", § Canary Rollout, "Pin files". The whole milestone is ☐ Proposed,
+   so it starts once the operator has read LU-AREQ20.
+
+*** Deliverables
+    - [ ] =cut-pin --urgent-hub=: the server-side skew pairs only, a
+      Linux-only prime, and a pull request that moves the hub alone, with
+      the operator's approval as a reference in the pull request and in the
+      rollout record.
+    - [ ] Before rings: infra's hub override on macbook-2012, accepted by
+      =agent-harbor-system-pin= only there and only with the reference.
+    - [ ] After LU-M12 and LU-M13: the ring-order check's =urgent-hub=
+      exception, and the rule that the next canary descends from the hub's
+      =rev=.
+
+*** Verification
+    - On the fleet end-to-end harness: the hub is moved alone to a fixture
+      commit and rolled back, and the clients of the stable pin keep working
+      throughout.
+    - The same move without an approval reference is refused, by the infra
+      check before rings and by the actions repository's ring check after.
