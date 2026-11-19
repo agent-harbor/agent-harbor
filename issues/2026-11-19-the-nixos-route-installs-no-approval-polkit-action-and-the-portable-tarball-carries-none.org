@@ -1,0 +1,48 @@
+#+TITLE: The NixOS route installs no approval polkit action, and the portable tarball the fork repackages carries none
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M2 deliverable "Through agent-harbor/nixpkgs's own process: … plus the approval polkit action …"; this repository's half is the portable-tarball polkit file)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents); agent-harbor/nixpkgs @ 114b90db26c (branch agent-harbor)
+  :area: agent-harbor =scripts/package-portable-linux-tarballs.sh= (and =verify-portable-linux-tarballs=); agent-harbor/nixpkgs =pkgs/by-name/ag/agent-harbor/package.nix=, =nixos/modules/services/misc/agent-harbor.nix=
+  :END:
+
+* Observed
+
+  - The native packages install the approval polkit action:
+    =packaging/nfpm/agent-harbor.yaml= and =agent-harbor-cli.yaml= map
+    =${POLKIT_DIR}/org.agentharbor.approval.policy= to
+    =/usr/share/polkit-1/actions/org.agentharbor.approval.policy=.
+  - =scripts/package-portable-linux-tarballs.sh= puts no polkit file in the
+    portable tarball. =grep -i polkit= in the script finds nothing at HEAD.
+  - The fork's package copies the tarball's =share/= and nothing else. Its
+    NixOS module (=nixos/modules/services/misc/agent-harbor.nix= at
+    114b90db26c) has no =polkit= setting. So a NixOS host that follows the
+    route the installer now prints gets no
+    =org.agentharbor.approval.policy=.
+
+* Expected
+
+  [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]]
+  APR-AREQ6 (approved): "Only the person can decide a request or drive its
+  surface, even on the agent's own host". The approval polkit action is how
+  the packaged install meets it on Linux, and the NixOS route, now the only
+  route for NixOS (operator decision of 2026-11-19), should install it too.
+
+* Plan
+
+  IS-M2's deliverable, in two halves:
+  - This repository: "the portable tarball carries
+    share/polkit-1/actions/org.agentharbor.approval.policy
+    (scripts/package-portable-linux-tarballs.sh, checked by
+    verify-portable-linux-tarballs)".
+  - agent-harbor/nixpkgs, through its own process: the package (or its
+    module) installs it, and nixosTests.agent-harbor checks it.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org=
+    (the same policy file, a different gap).
+  - =2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org=.

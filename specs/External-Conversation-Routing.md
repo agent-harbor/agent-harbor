@@ -1,7 +1,7 @@
 ---
 title: External Conversation Routing
 status: Draft
-last_updated: 2026-11-16
+last_updated: 2026-11-18
 ---
 
 # External Conversation Routing
@@ -1507,6 +1507,69 @@ order ranks what a stopped or working session waits on, by its prompt cache
 ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)),
 and a thread has no session waiting; the reminder it prepares is an approval
 request, which is such an item.
+
+<a id="the-conversation-kind-router"></a>
+
+## The conversation-kind router
+
+Decided (operator, 2026-11-18; the details below decided 2026-11-19). The operator: "By default the messages sent
+to the new conversation input box are first router through the simple cheap
+model that decides whether this is a manager conversation or a web chat (this is
+already specified I think, with the trigger words that can force a mode, etc)."
+
+No spec defined this router or its trigger words before 2026-11-18. The nearest
+existing rules are the launcher's explicit Task/Chat switch and its prompt
+sigils ([Slint-Tier1-Launcher-PRD.md → Prompt Sigils](Slint-Tier1-Launcher-PRD.md#prompt-sigils)),
+the voice leader keyword that sends speech to the Manager
+([Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword)),
+and this spec's group-chat commands (`/ask`, `/work`, `/status`;
+[Group attention model](#group-attention-model)), which decide whether to invoke,
+not where. This section owns the router; the WebUI and TUI input boxes that use it
+are [WebUI-PRD.md → WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)
+and [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
+
+### CKR-AREQ1: A cheap model sends a new conversation to the Manager or to web chat
+
+A message sent from a new-conversation input with **Send to: Auto** is
+classified by one call to a cheap model (`[router] model`, default the cheapest
+model of the user's default agent's provider, e.g. a Haiku- or Flash-class
+model): **Manager conversation** (anything about the workspace, its repositories,
+sessions, plans or the fleet, or that asks for work to be done) or **web chat**
+(a self-contained question for a web chat service, run as `ah ask` /
+[`ah chat`](CLI/chat.md#ah-chat) runs it). The call sees the message and a
+fixed list of the workspace's repository and active branch names, nothing else. It
+returns its choice within `[router] timeout` (2 seconds) or the message goes to
+the Manager. When the model is unsure, or the call fails, the message goes to a
+**Manager conversation**: the Manager can hand a pure question to web chat,
+while the reverse loses the workspace's context. The timeout, its value, this
+Manager fallback and the `[router]` keys are decided (operator, 2026-11-19). The choice and its reason are
+recorded on the new conversation and shown with it.
+
+### CKR-AREQ2: Trigger words force a mode
+
+A trigger word at the very start of the message skips the router. The operator
+said trigger words exist ("with the trigger words that can force a mode") but no
+spec named any; the words below were decided on 2026-11-19 (operator, Q16):
+
+| Trigger                                                                                                                  | Forces                                              | Removed from the message                 |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |
+| The Manager's name followed by a comma (the voice leader keyword, `[voice.desktop] leader`, e.g. `Vega,`), or `@manager` | Manager conversation                                | yes                                      |
+| A web chat service sigil, `@claude`, `@chatgpt`, `@gemini`, `@grok` (as in the launcher's Chat mode), or `@chat`         | Web chat (to that service, or the default services) | the sigil stays as the launcher keeps it |
+
+A trigger word is matched only as the first token, exactly, so a message that
+mentions `@claude` later is not forced. The Advanced Launch Task dialog's **Send
+to** choice ([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog))
+overrides both the router and the trigger words.
+
+### CKR-AREQ3: The router never decides anything but the destination
+
+The router picks a destination and nothing else: no workspace, account,
+profile, model or permission comes from its answer or from the message text,
+as for every conversation dispatch ([Conversation dispatch](#conversation-dispatch)).
+Its calls are counted against the user's usage like any request and are listed
+in the LLM request viewer. Chat networks keep their own routing (§ Two routing
+modes); the router serves the WebUI's and the TUI's new-conversation inputs, and
+the launcher when it adds an Auto mode.
 
 ## Planned Changes: Shared Processing Execution Profile
 

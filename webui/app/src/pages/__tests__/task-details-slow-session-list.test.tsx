@@ -18,7 +18,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/router';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -95,6 +95,10 @@ function mountWithHeldList() {
     release: () => releaseList({ items: [base.session, child], total: 2 }),
   };
 }
+
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('a slow session list', () => {
   it('plb_list_budget_the_page_renders_before_the_session_list_returns', async () => {

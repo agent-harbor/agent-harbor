@@ -5,9 +5,16 @@
 # Agent Harbor Installation Script
 #
 # The one install script. scripts/bundle-install-script.sh bundles this file,
-# install-nix.sh, install-native.sh and lib/common.sh into the single file
+# install-native.sh and lib/common.sh into the single file
 # served at https://install.agent-harbor.com, behind a POSIX sh entry; this
 # file's usage, parse_args and main are the bundle's dispatcher.
+#
+# The host decides the route: the native packages on Linux, the DMG on macOS,
+# and on NixOS nothing is installed and the configuration of the
+# agent-harbor/nixpkgs fork's NixOS module is printed. There is no Nix route:
+# it never installed the system services Agent Harbor needs, and was retired
+# (operator decision 2026-11-19; milestones/2026-11-19-Install-Script-and-Nix-Route,
+# IS-M2).
 #
 # Usage:
 #   curl -fsSL https://install.agent-harbor.com | sh
@@ -21,8 +28,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
-# shellcheck source=install-nix.sh
-source "${SCRIPT_DIR}/install-nix.sh"
 # shellcheck source=install-native.sh
 source "${SCRIPT_DIR}/install-native.sh"
 # <<< install-dev-only
@@ -31,9 +36,10 @@ source "${SCRIPT_DIR}/install-native.sh"
 # Configuration
 # ============================================================================
 
-# Installation mode: "nix", "native", "auto", or empty (prompt on a terminal,
-# else auto).
-INSTALL_MODE="${INSTALL_MODE:-}"
+# The retired Nix route's option the script was given (--nix, --with-agents,
+# --without-agents or INSTALL_MODE=nix), or empty. main refuses it with exit
+# status 2 before any change, naming the route this host takes.
+RETIRED_OPTION=""
 
 # ============================================================================
 # Banner
@@ -81,13 +87,12 @@ Usage:
   curl -fsSL https://install.agent-harbor.com | sh
   curl -fsSL https://install.agent-harbor.com | sh -s -- [OPTIONS]
 
+The host decides what is installed: on Linux the native packages, with the
+system package manager (APT, DNF/YUM, APK, Pacman); on macOS the DMG. On NixOS
+nothing is installed: the script prints how to enable the NixOS module of
+https://github.com/agent-harbor/nixpkgs.
+
 Options:
-  --native            Install with the system package manager (APT, DNF/YUM, APK, Pacman)
-                      or, on macOS, from the DMG
-  --nix               Install a Nix store path into the Nix profile
-  --auto              Native packages when available, else Nix (the default without a terminal)
-  --with-agents       Install AI coding agents without prompting (Nix only)
-  --without-agents    Skip AI coding agent installation (Nix only)
   --variant NAME      Package variant: agent-harbor (default), agent-harbor-cli, agent-harbor-fs
   --full, --cli-only, --fs-only
                       The same as --variant agent-harbor, agent-harbor-cli, agent-harbor-fs
@@ -99,9 +104,9 @@ Options:
   --no-color          Disable colored output
   --verbose, -v       Enable verbose debug output
   -h, --help          Show this help message
+  --native, --auto    Former installation methods; accepted, and change nothing
 
 Environment Variables:
-  INSTALL_MODE        nix, native or auto (if not set: prompt on a terminal, else auto)
   VERSION             Version to install (default: latest)
   PACKAGE_VARIANT     Package variant (default: agent-harbor)
   NO_CONFIRM          true: the same as --yes
@@ -121,7 +126,7 @@ Examples:
   curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 
   # FUSE filesystem only, no prompts (CI/automation)
-  curl -fsSL https://install.agent-harbor.com | sh -s -- --native --fs-only --yes
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --fs-only --yes
 
 EOF
 }
@@ -130,16 +135,13 @@ EOF
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-    --nix)
-      INSTALL_MODE="nix"
+    # The former method names: the host decides the route now.
+    --native | --auto)
       shift
       ;;
-    --native)
-      INSTALL_MODE="native"
-      shift
-      ;;
-    --auto)
-      INSTALL_MODE="auto"
+    # The retired Nix route's options, refused by main.
+    --nix | --with-agents | --without-agents)
+      RETIRED_OPTION="$1"
       shift
       ;;
     --variant)
@@ -190,14 +192,6 @@ parse_args() {
       NO_COLOR="true"
       shift
       ;;
-    --with-agents)
-      INSTALL_AGENTS="yes"
-      shift
-      ;;
-    --without-agents)
-      INSTALL_AGENTS="no"
-      shift
-      ;;
     --verbose | -v)
       VERBOSE="true"
       shift
@@ -222,71 +216,40 @@ require_known_variant() {
 }
 
 # ============================================================================
-# Backend selection logic
+# Retired Nix route
 # ============================================================================
 
-# prompt_install_method() is defined in lib/common.sh.
-
-# Install via Nix (install-nix.sh). Returns 0 on success, 1 on failure.
-try_nix_install() {
-  if [[ "$DRY_RUN" == "true" ]]; then
-    step "Dry run: the Nix route would install the embedded store path into the Nix profile"
-    printf '%s\n' "${STORE_PATH_x86_64_linux:-<no store path embedded>} (x86_64-linux)" \
-      "${STORE_PATH_aarch64_darwin:-<no store path embedded>} (aarch64-darwin)"
-    return 0
-  fi
-  if ! run_nix_install_internal; then
-    return 1
-  fi
-  info "Nix installation completed successfully"
-  return 0
+# read_install_mode: take the retired INSTALL_MODE=nix from the environment.
+# The former values native and auto are accepted and change nothing.
+read_install_mode() {
+  case "${INSTALL_MODE:-}" in
+  "" | native | auto) ;;
+  nix) [[ -n "$RETIRED_OPTION" ]] || RETIRED_OPTION="INSTALL_MODE=nix" ;;
+  *) die "Unknown INSTALL_MODE: ${INSTALL_MODE}" ;;
+  esac
 }
 
-# Install via the native package manager (install-native.sh). Returns 0 on
-# success, 1 on failure.
-try_native_install() {
-  info "Attempting native package installation..."
-  if ! run_native_install_internal; then
-    return 1
+# refuse_retired_option: when a retired option was given, stop with exit
+# status 2, saying why and naming the route this host takes. On NixOS that
+# route is the module configuration, printed before this is called.
+refuse_retired_option() {
+  [[ -n "$RETIRED_OPTION" ]] || return 0
+  local family route
+  family="$(detect_os)"
+  error "${RETIRED_OPTION} is no longer supported: the installer's Nix route never installed the system services Agent Harbor needs, and was retired. Nothing was installed."
+  if [[ "$family" == "nixos" ]]; then
+    printf '%s\n' "On NixOS, Agent Harbor comes from the NixOS module configuration printed above." >&2
+    exit 2
   fi
-  [[ "$DRY_RUN" == "true" ]] || info "Native installation completed successfully"
-  return 0
-}
-
-# Auto-detect: an existing Nix first, then native packages, then Nix.
-# Sets INSTALL_MODE to the route that installed.
-auto_install() {
-  info "Auto-detecting best installation method..."
-
-  # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
-  ensure_nix_profile_in_path
-
-  # 1. Existing Nix? Use it (developer fast path)
-  if check_nix_installed; then
-    info "Nix detected - using Nix install"
-    if try_nix_install; then
-      INSTALL_MODE="nix"
-      return 0
-    fi
-    warn "Nix install failed, trying native..."
+  if [[ "$family" == "darwin" ]]; then
+    route="On macOS the installer installs the Agent Harbor DMG"
   else
-    debug "Nix not found in PATH"
+    route="On $(describe_os) the installer installs the native packages, which bring the system services"
   fi
-
-  # 2. Prefer native packages (no Nix needed for users)
-  if try_native_install; then
-    INSTALL_MODE="native"
-    return 0
-  fi
-
-  # 3. Fallback to installing Nix
-  warn "Native packages not available, will install via Nix"
-  if try_nix_install; then
-    INSTALL_MODE="nix"
-    return 0
-  fi
-
-  die "Both installation methods failed"
+  printf '%s\n' "${route}; run the installer without ${RETIRED_OPTION}:" \
+    "  curl -fsSL https://install.agent-harbor.com | sh" \
+    "On NixOS, use the services.agent-harbor module of ${NIXPKGS_FORK_URL} instead." >&2
+  exit 2
 }
 
 # ============================================================================
@@ -295,6 +258,7 @@ auto_install() {
 
 main() {
   parse_args "$@"
+  read_install_mode
   setup_colors # --no-color is known only now
   require_known_variant
 
@@ -303,6 +267,15 @@ main() {
   # (errexit is off there), so this gate is the one that stops the script
   # (PKG-AREQ4, specs/Packaging.md).
   require_apple_silicon_on_macos
+
+  # NixOS: Agent Harbor comes from the fork's NixOS module, which sets up the
+  # system services; the script changes nothing and prints its configuration.
+  if [[ "$(detect_os)" == "nixos" ]]; then
+    print_nixos_module_configuration
+    refuse_retired_option
+    return 0
+  fi
+  refuse_retired_option
 
   # An existing installation is left as it is.
   check_existing_installation || return 0
@@ -315,37 +288,13 @@ main() {
     set -x
   fi
 
-  # No mode given: ask on a terminal, auto-detect without one (CI, piped).
-  if [[ -z "$INSTALL_MODE" ]]; then
-    if [[ "$NO_CONFIRM" != "true" && "$DRY_RUN" != "true" ]] && ! is_non_interactive; then
-      if ! prompt_install_method; then
-        die "Installation method selection failed"
-      fi
-    else
-      INSTALL_MODE="auto"
-    fi
-  fi
-
   local confirm_status="yes" dry_run_status=""
   [[ "$NO_CONFIRM" == "true" ]] && confirm_status="no"
   [[ "$DRY_RUN" == "true" ]] && dry_run_status=" | Dry run"
-  info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: ${confirm_status}${dry_run_status}"
+  info "Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: ${confirm_status}${dry_run_status}"
 
-  case "$INSTALL_MODE" in
-  nix) try_nix_install || die "Nix installation failed" ;;
-  native) try_native_install || die "Native installation failed" ;;
-  auto) auto_install ;;
-  *) die "Unknown install mode: $INSTALL_MODE" ;;
-  esac
-
-  if [[ "$INSTALL_MODE" == "nix" ]]; then
-    if [[ "$DRY_RUN" != "true" ]]; then
-      # Offer AI coding agent installation (Nix only)
-      prompt_agent_install || true
-      # A Nix profile may need a new shell before `ah` is on PATH.
-      verify_installation || true
-    fi
-    return 0
+  if ! run_native_install_internal; then
+    die "Native installation failed"
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
