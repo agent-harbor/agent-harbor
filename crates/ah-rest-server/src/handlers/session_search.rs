@@ -47,8 +47,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use ah_local_db::{
-    EncryptedChatHistoryStore, IndexedTurnKind, MatchTier, SessionIndexHit, SessionIndexQuery,
-    TeamContext, TenantContext,
+    IndexedTurnKind, MatchTier, SessionIndexHit, SessionIndexQuery, TeamContext, TenantContext,
 };
 use ah_rest_api_contract::{
     AgentHarborSessionHit, SESSION_SEARCH_DEFAULT_LIMIT, SESSION_SEARCH_LOCAL_NODE,
@@ -504,7 +503,7 @@ pub async fn session_excerpt(
 
 async fn excerpt_of(
     state: &AppState,
-    store: &EncryptedChatHistoryStore,
+    store: &session_index::IndexStore,
     org_id: &str,
     session_id: &str,
     query: &str,

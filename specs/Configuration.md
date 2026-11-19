@@ -3306,6 +3306,30 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
 
+### `[named-starting-points]` Section (server)
+
+Starts the REST server's named starting-point maintenance worker, which keeps the
+named starting points of enrolled workspaces prepared and current when they are
+defined or a member's tracked branch moves
+([Named-Starting-Points.md §"Preparation"](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"What triggers maintenance"). The server reads the section from its own TOML file
+(`ah-rest-server --config`; `TomlNamedStartingPointsConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) and refuses to start
+when a value is malformed. Without the section no worker runs.
+
+| Key                                          | Type          | Purpose                                                                                                                               | Default |
+| -------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `named-starting-points.state-dir`            | absolute path | The preparation state root (`<state-dir>/<organization>/`), on the filesystem the snapshots daemon captures baselines from. Required. | none    |
+| `named-starting-points.environment`          | identifier    | The execution environment the starting points are prepared for (the updater key's environment)                                        | `local` |
+| `named-starting-points.refresh-cadence-secs` | integer       | Seconds between passes when no workspace feed sweep wakes the worker (a pass also follows every sweep). Positive.                     | `900`   |
+
+```toml
+[named-starting-points]
+state-dir = "/zpool/agent-harbor/named-starting-points"
+```
+
+- A multi-tenant server does not start the worker, and logs why.
+
 ### `[usage-summary]` Section (server)
 
 Tunes the usage-summary stream
@@ -3615,6 +3639,12 @@ which today includes every task the REST server launches and every launch on a
 remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
 patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
+Separately, a session under a third-party grant (`third_party_no_store`) whose
+connectors declare credentials is refused on every launch path, whatever the
+`[secret-shielding]` settings, until the out-of-uid credential broker serves
+connector hosts (see
+[Department-SaaS-Connectors](Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials),
+item 3).
 
 #### Trust-tiered secret-shielding sources
 

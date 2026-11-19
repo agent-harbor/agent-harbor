@@ -7,20 +7,23 @@ the previous packaging approach.
 
 Starting with the M17/M18 release, Agent Harbor provides two types of Linux packages:
 
-| Package Type              | Size     | System Dependencies | Use Case                        |
-| ------------------------- | -------- | ------------------- | ------------------------------- |
-| **Lightweight** (default) | ~15-20MB | Yes (fuse3)         | Standard installations          |
-| **Nix bundler**           | ~77MB    | None                | Offline/air-gapped environments |
+| Package Type              | Size     | System Dependencies | Use Case                                                                        |
+| ------------------------- | -------- | ------------------- | ------------------------------------------------------------------------------- |
+| **Lightweight** (default) | ~15-20MB | Yes (fuse3)         | Standard installations                                                          |
+| **Nix bundler**           | ~23 MB   | None                | `agent-harbor-fs` only: `agent-harbor-fs-nix` (a release asset, not in APT/YUM) |
 
 ### Package Naming
 
 The package names have been updated to distinguish between the two types:
 
-| Component       | Lightweight (default) | Nix Bundler            |
-| --------------- | --------------------- | ---------------------- |
-| Full suite      | `agent-harbor`        | `agent-harbor-nix`     |
-| CLI tools       | `agent-harbor-cli`    | `agent-harbor-cli-nix` |
-| FUSE filesystem | `agent-harbor-fs`     | `agent-harbor-fs-nix`  |
+| Component       | Lightweight (default) |
+| --------------- | --------------------- |
+| Full suite      | `agent-harbor`        |
+| CLI tools       | `agent-harbor-cli`    |
+| FUSE filesystem | `agent-harbor-fs`     |
+
+Nix bundler: `agent-harbor-fs` only: `agent-harbor-fs-nix` (~23 MB, a release asset, not in
+APT/YUM).
 
 ## What Changed
 
@@ -57,15 +60,9 @@ The install script and APT/YUM repositories automatically install lightweight pa
 
 **No action required** - your next package update will install the lightweight version.
 
-To explicitly use Nix bundler packages:
-
-```bash
-# APT (Debian/Ubuntu)
-sudo apt install agent-harbor-nix
-
-# YUM/DNF (Fedora/RHEL)
-sudo dnf install agent-harbor-nix
-```
+The Nix bundler packages were never in the APT/YUM repositories under their `-nix` names
+(PKG-AREQ1), and the full-suite bundle is no longer built (2026-11-18). For an offline install,
+download the lightweight packages, or `agent-harbor-fs-nix_*` from the release.
 
 ### If You Used the Install Script
 
@@ -88,7 +85,7 @@ curl -fsSL https://install.agent-harbor.com | sh -s -- --nix
 Download the appropriate package variant from the GitHub releases:
 
 - **Lightweight**: `agent-harbor_<version>_amd64.deb` or `agent-harbor-<version>.x86_64.rpm`
-- **Nix bundler**: `agent-harbor-nix_<version>_amd64.deb` or `agent-harbor-nix-<version>.x86_64.rpm`
+- **Nix bundler** (`agent-harbor-fs` only): `agent-harbor-fs-nix_1.0_amd64.deb` or `agent-harbor-fs-nix-1.0-1.x86_64.rpm`
 
 ## Choosing Between Package Types
 
@@ -99,12 +96,11 @@ Download the appropriate package variant from the GitHub releases:
 - You prefer smaller package sizes
 - You want standard system package management
 
-### Use Nix Bundler Packages When
+### Nix Bundler Packages
 
-- You're in an offline or air-gapped environment
-- Your system doesn't have `fuse3` available
-- You need complete isolation from system libraries
-- You're deploying to constrained environments
+The Nix bundler packages were never in the APT/YUM repositories under their `-nix` names
+(PKG-AREQ1), and the full-suite bundle is no longer built (2026-11-18). For an offline install,
+download the lightweight packages, or `agent-harbor-fs-nix_*` from the release.
 
 ## Package Contents
 
@@ -160,11 +156,9 @@ just bundle-rpm              # Build agent-harbor .rpm
 just bundle-deb-all          # Build all .deb packages
 just bundle-rpm-all          # Build all .rpm packages
 
-# Nix bundler packages
-just bundle-deb-nix          # Build agent-harbor-nix .deb
-just bundle-rpm-nix          # Build agent-harbor-nix .rpm
-just bundle-deb-all-nix      # Build all -nix .deb packages
-just bundle-rpm-all-nix      # Build all -nix .rpm packages
+# Nix bundler packages (agent-harbor-fs only)
+just bundle-deb-fs-nix       # Build agent-harbor-fs-nix .deb
+just bundle-rpm-fs-nix       # Build agent-harbor-fs-nix .rpm
 ```
 
 ## Troubleshooting
@@ -187,20 +181,13 @@ sudo dnf install fuse3
 sudo dnf install agent-harbor
 ```
 
-**Alternatively, use the Nix bundler package:**
-
-```bash
-sudo apt install agent-harbor-nix  # or
-sudo dnf install agent-harbor-nix
-```
-
 ### Mixed Package Installation
 
 If you have both lightweight and Nix bundler packages installed, remove one:
 
 ```bash
-# Remove Nix bundler packages
-sudo apt remove agent-harbor-nix agent-harbor-cli-nix agent-harbor-fs-nix
+# Remove the Nix bundler package
+sudo apt remove agent-harbor-fs-nix
 
 # Or remove lightweight packages
 sudo apt remove agent-harbor agent-harbor-cli agent-harbor-fs

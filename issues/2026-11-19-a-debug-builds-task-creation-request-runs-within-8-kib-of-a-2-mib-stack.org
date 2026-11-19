@@ -1,0 +1,53 @@
+#+TITLE: A debug build's task-creation request runs within 8 KiB of a 2 MiB thread stack, so =e2e_starting_points_rest_workflow= overflows on unrelated growth
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= @ 7e5bed28770 (debug test build, nixos-ci-bare-003), and branch =nsp3b= based on it
+  :area: =crates/ah-rest-server= (=POST /api/v1/tasks=: =handlers::tasks::create_task= → =admission::admit_task_request= → =ah_execution_profiles::contract::resolve_contract= → =validate::profile_validator= → =jsonschema= compile), =crates/ah-rest-server/tests/e2e_starting_points_rest.rs=
+  :END:
+
+* Observed
+
+  =e2e_starting_points_rest_workflow= serves its REST server on the test
+  thread (a current-thread runtime), whose stack is libtest's 2 MiB default.
+  Its step 10 (=POST /api/v1/tasks= with =fromSnapshot=) compiles the
+  execution-profile JSON schema (=OnceLock= in
+  =ah_execution_profiles::validate::profile_validator=) on its first use, at
+  the bottom of about 380 frames of middleware and handler futures; the
+  compile recurses through =serde_json::Value::clone= and =jsonschema=.
+
+  Running the clean =agents= test binary directly with smaller test-thread
+  stacks (=RUST_MIN_STACK=):
+
+  | =RUST_MIN_STACK= | result |
+  |------------------+--------|
+  | 2097152 (default) | passes (about 2 s) |
+  | 2088960 (−8 KiB)  | SIGSEGV in =serde_json::Value::clone= (rc 134 standalone) |
+  | 2080768, 2064384, 2031616 | the same |
+
+  So the request runs within 8 KiB of the stack's end. Any growth of a type
+  the request's futures carry by value tips it over: branch =nsp3b= added one
+  field (=Option<NamedStartingPointsConfig>=, 64 bytes) to =ServerConfig=,
+  which =AppState= holds inline, and the test then overflowed at the default
+  stack and passed with 8 KiB more. Under nextest the overflow does not end
+  the process: it hangs until the 600 s timeout (a =tokio-rt-worker= thread
+  is left in =pause()=), so the failure reads as a timeout, not a crash.
+
+* Expected
+
+  A request path whose stack use is not within a few KiB of the thread
+  stack: production serves requests on tokio worker threads with the same
+  2 MiB default, so a debug server (developer builds, tests) is one small
+  change away from crashing on its first task creation. Candidates: compile
+  the profile and binding validators off the request path (at startup, or
+  on a blocking thread with its own stack), and/or move large by-value state
+  (=ServerConfig= inside =AppState=) behind an =Arc=.
+
+* Found while
+
+  Running =ah-rest-server='s =e2e_starting_points_rest= for the NSP3
+  maintenance trigger (branch =nsp3b=). That branch now boxes its new
+  configuration (=Option<Box<NamedStartingPointsConfig>>=) so =ServerConfig=
+  grows by a pointer, not 64 bytes; the margin itself is unchanged.
