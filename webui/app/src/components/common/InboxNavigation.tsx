@@ -39,6 +39,13 @@ import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 
+/** Whether the browser runs on macOS (its keys read ⌥, not Alt). */
+const onMac = () =>
+  typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
+
+/** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
+export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
+
 const buttonClass =
   'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
 
@@ -188,17 +195,18 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               class={button()}
               disabled={!inbox().canPrev()}
               onClick={() => inbox().prev()}
-              title="Previous visited item ([)"
+              title={`Previous visited item (${keyLabel('[')})`}
               aria-label="Previous inbox item"
-              aria-keyshortcuts="["
+              aria-keyshortcuts="Alt+["
               data-testid="inbox-prev"
             >
-              {/* In the status bar, the key as the footer shows its hints ("Ctrl+N New task"). */}
+              {/* In the status bar, the key before Prev and after Next, for
+                  symmetry: "⌥[ ‹ Prev 🔔 Next › ⌥]" (the operator, 2026-11-19). */}
               <Show when={props.compact} fallback="‹ Prev">
                 <span class="font-bold text-secondary" data-testid="inbox-prev-key">
-                  [
+                  {keyLabel('[')}
                 </span>{' '}
-                Prev
+                ‹ Prev
               </Show>
             </button>
             {statusLine('bar')}
@@ -213,16 +221,16 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               class={button()}
               disabled={!inbox().canNext()}
               onClick={() => inbox().next()}
-              title="Next item waiting for you (])"
+              title={`Next item waiting for you (${keyLabel(']')})`}
               aria-label="Next inbox item"
-              aria-keyshortcuts="]"
+              aria-keyshortcuts="Alt+]"
               data-testid="inbox-next"
             >
               <Show when={props.compact} fallback="Next ›">
+                Next ›{' '}
                 <span class="font-bold text-secondary" data-testid="inbox-next-key">
-                  ]
-                </span>{' '}
-                Next
+                  {keyLabel(']')}
+                </span>
               </Show>
             </button>
             <Show when={open()}>

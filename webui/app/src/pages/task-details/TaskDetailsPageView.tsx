@@ -46,7 +46,6 @@ import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-de
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { FeedbackBadge } from '../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
 import { SemanticSearchPanel } from '../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
@@ -374,7 +373,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     navigate,
     openedReadonlyFile,
     pendingBranchPoint,
-    pendingFeedbackCount,
     promptSubmissionState,
     recordedChanges,
     refetchSessionFsSnapshots,
@@ -434,7 +432,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     upgradeState,
     workspaceName,
     workspacePath,
-    branchName,
     agentName,
     breadcrumbProgress,
     progressMilestones,
@@ -1405,9 +1402,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
 
         {/* The page status bar: ONE line of what is informational about the
             focused session (operator, 2026-11-18). Left: its handle, upgrade
-            state and where it stands in the inbox, and the session and branch
-            selectors; right: its health (only when there is something to say),
-            feedback, cost and context. The agent is the chat's avatars, the
+            state and where it stands in the inbox, and the session and fork
+            selectors; right: its health (only when there is something to say).
+            No branch name and no feedback badge (the operator, 2026-11-19). The agent is the chat's avatars, the
             priority the breadcrumb's light and the editor the Open in IDE
             icon's own choice; the starting point is not shown ("technical
             information that's not that relevant"). Last, at the right end, the
@@ -1435,34 +1432,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <Show when={focusedSessionHandle()}>
                   {handle => <SessionHandleChip handle={handle()} />}
                 </Show>
-                {/* The session's git branch, as text to select and copy (the
-                    breadcrumb's copy-branch button is gone, operator 2026-11-19). */}
-                <Present when={branchName()}>
-                  {branch => (
-                    <span
-                      class="inline-flex min-w-0 max-w-56 flex-none select-text items-center gap-1 font-mono text-[11px] text-secondary"
-                      title={`Branch: ${branch()}`}
-                      data-testid="task-details-branch-name"
-                    >
-                      <svg
-                        class="h-3 w-3 flex-none text-muted"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                        aria-hidden="true"
-                      >
-                        <path
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          stroke-width="2"
-                          d="M6 3v12m0 0a3 3 0 103 3m-3-3a3 3 0 013 3m0 0h3a6 6 0 006-6V9m0 0a3 3 0 10-3-3 3 3 0 003 3z"
-                        />
-                      </svg>
-                      <span class="sr-only">Branch </span>
-                      <span class="min-w-0 truncate">{branch()}</span>
-                    </span>
-                  )}
-                </Present>
                 {/* Live Upgrades: the upgrade state and `reconnecting`, as the
                     session list shows them. */}
                 <SessionUpgradeBadges state={upgradeState()} class="text-[11px]" />
@@ -1531,16 +1500,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     chips={healthChips()!}
                     onActivate={handleHealthChipActivate}
                     hideEmpty
-                  />
-                </Show>
-                <Show when={pendingFeedbackCount() > 0}>
-                  <FeedbackBadge
-                    pendingCount={pendingFeedbackCount()}
-                    onClick={() =>
-                      setOpenFeedbackId(
-                        openFeedbackId() ? null : (focusedFeedbackRequests()[0]?.id ?? null),
-                      )
-                    }
                   />
                 </Show>
                 <ContextReconstructionHint

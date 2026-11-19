@@ -103,11 +103,12 @@ describe('the task details top bar', () => {
     expect(within(switcher).getByText('Create Workspace', { exact: false })).toBeTruthy();
     fireEvent.click(trigger);
 
-    // No copy-branch button: the branch is the status bar's text.
+    // No copy-branch button in the crumbs, and no branch in the status bar
+    // (the operator, 2026-11-19): the branch is the pie popup's.
     expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
-    const branch = await screen.findByTestId('task-details-branch-name');
-    expect(branch.textContent).toContain('feature/oauth2');
-    expect(screen.getByTestId('task-details-status-bar').contains(branch)).toBe(true);
+    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain(
+      'feature/oauth2',
+    );
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');

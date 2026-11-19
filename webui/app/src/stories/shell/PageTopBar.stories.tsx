@@ -323,10 +323,11 @@ function ConversationBar(): JSX.Element {
 }
 
 /**
- * The status bar the task page puts at the bottom: one line, informational
- * only, in the app frame's footer beside its keyboard hints (ONE row). Narrow
- * the window: the hints go first, then the session's chips, then its health
- * and cost; the inbox, with its `[` / `]` shortcuts, stays to the last.
+ * The status bar the task page puts at the bottom: ONE row of three groups in
+ * the app frame's footer: the New conversation hint and the session's chips at
+ * the left, the shortcuts in the middle, the session's health and the inbox
+ * (with its Alt+[ / Alt+] shortcuts) at the right. Narrow the window: the
+ * chips go first, then the shortcuts, then the hint; the inbox stays.
  */
 function StatusBar(): JSX.Element {
   return (
@@ -342,10 +343,8 @@ function StatusBar(): JSX.Element {
             end={
               <>
                 <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
-                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
                 <StatusBarDivider />
-                <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
-                <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
+                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
               </>
             }
             // The inbox's ‹ Prev, bell and Next › at the right end, over the

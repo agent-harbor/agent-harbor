@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The bottom of a page is ONE row (the operator, 2026-11-19: "the status bar
- * should be a single row"): the app frame's footer takes the page's status
- * bar beside its keyboard hints, and as the window narrows the hints and the
- * page's chips go before the inbox does.
+ * should be a single row") of three groups, as before the merge: the New
+ * conversation hint at the left, the shortcuts in the middle, the page's
+ * status bar (its chips and the inbox) at the right. As the window narrows
+ * the page's chips go first, then the shortcuts, then the hint; the inbox stays.
  */
 
 import { cleanup, render, screen } from '@solidjs/testing-library';
@@ -17,6 +18,7 @@ import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-detail
 import { StorybookProviders } from '../../../stories/MockProviders';
 import { FakeInboxProvider } from '../../../stories/fixtures/inbox';
 import { StatusBarInbox } from '../../common/InboxNavigation';
+import { inboxStepForKey } from '../../../contexts/InboxContext';
 import { AppFrame } from '../AppFrame';
 
 afterEach(cleanup);
@@ -55,28 +57,38 @@ function renderFrame(active: () => boolean = () => true) {
 }
 
 describe('the app frame and a page status bar', () => {
-  it('draws the page bar inside the footer, one row, the inbox at the right end', async () => {
+  it("draws the page bar as the footer's right group: hint, shortcuts, then chips and inbox", async () => {
     renderFrame();
     const footer = await screen.findByTestId('app-footer');
     const bar = await screen.findByTestId('the-status-bar');
     expect(footer.contains(bar)).toBe(true);
     expect(screen.getByTestId('page').contains(bar)).toBe(false);
     expect(footer.hasAttribute('data-page-bar')).toBe(true);
-    expect(footer.className).toContain('flex-nowrap');
     expect(footer.className).toContain('h-8');
-    // The hints lead, the inbox ends the row.
-    const hints = footer.querySelector('[aria-label="Actions"]')!;
-    expect(hints.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Three groups: the middle one centred between two equal sides.
+    expect(footer.className).toContain('grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]');
+    const left = screen.getByTestId('app-footer-left');
+    const middle = screen.getByTestId('app-footer-middle');
+    const right = screen.getByTestId('app-footer-right');
+    expect([...footer.children]).toEqual([left, middle, right]);
+    expect(left.textContent).toContain('New conversation');
+    // The session's chips are the left group's, after the hint.
+    expect(left.contains(screen.getByTestId('chip-start'))).toBe(true);
+    expect(middle.textContent).toContain('Navigate');
+    expect(right.contains(bar)).toBe(true);
     const trailing = screen.getByTestId('page-status-bar-trailing');
     expect(trailing.contains(screen.getByTestId('inbox'))).toBe(true);
   });
 
-  it('hides the hints first, then the chips, and never the inbox, as the window narrows', async () => {
+  it('hides the chips first, then the shortcuts, then the hint, and never the inbox', async () => {
     renderFrame();
-    const footer = await screen.findByTestId('app-footer');
-    expect(footer.querySelector('[aria-label="Actions"]')!.className).toContain('hidden xl:block');
-    expect(screen.getByTestId('page-status-bar-start').className).toContain('hidden lg:flex');
-    expect(screen.getByTestId('chip-end').parentElement!.className).toContain('hidden md:flex');
+    await screen.findByTestId('app-footer');
+    expect(screen.getByTestId('page-status-bar-start').className).toContain('hidden 2xl:flex');
+    expect(screen.getByTestId('chip-end').parentElement!.className).toContain('hidden xl:flex');
+    expect(screen.getByTestId('app-footer-middle').className).toContain('lg:flex');
+    expect(screen.getByTestId('app-footer-left').querySelector('button')!.className).toContain(
+      'hidden md:block',
+    );
     expect(screen.getByTestId('page-status-bar-trailing').className).not.toContain('hidden');
   });
 
@@ -91,14 +103,27 @@ describe('the app frame and a page status bar', () => {
 });
 
 describe("the status bar's inbox", () => {
-  it('shows the [ and ] shortcuts of Prev and Next, as the footer shows its hints', async () => {
+  it('shows Alt+[ before Prev and Alt+] after Next, for symmetry', async () => {
     renderFrame();
     const prev = await screen.findByTestId('inbox-prev');
     const next = screen.getByTestId('inbox-next');
-    expect(prev.textContent!.replace(/\s+/g, ' ').trim()).toBe('[ Prev');
-    expect(next.textContent!.replace(/\s+/g, ' ').trim()).toBe('] Next');
+    expect(prev.textContent!.replace(/\s+/g, ' ').trim()).toBe('Alt+[ ‹ Prev');
+    expect(next.textContent!.replace(/\s+/g, ' ').trim()).toBe('Next › Alt+]');
     expect(screen.getByTestId('inbox-prev-key').className).toContain('font-bold');
-    expect(prev.getAttribute('aria-keyshortcuts')).toBe('[');
-    expect(next.getAttribute('aria-keyshortcuts')).toBe(']');
+    expect(prev.getAttribute('aria-keyshortcuts')).toBe('Alt+[');
+    expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
+  });
+});
+
+describe('the inbox keys', () => {
+  it('are Alt+[ and Alt+] by the physical key, whatever character they type', () => {
+    const key = (code: string, mods: Partial<KeyboardEvent> = {}) =>
+      inboxStepForKey({ altKey: true, ctrlKey: false, metaKey: false, code, ...mods });
+    expect(key('BracketRight')).toBe('next');
+    expect(key('BracketLeft')).toBe('prev');
+    expect(key('BracketLeft', { altKey: false })).toBeNull();
+    expect(key('BracketLeft', { ctrlKey: true })).toBeNull();
+    expect(key('BracketLeft', { metaKey: true })).toBeNull();
+    expect(key('KeyA')).toBeNull();
   });
 });
