@@ -64,6 +64,19 @@ attach-viewer parts approved 2026-11-17.
 
 <a id="svsb-areq1"></a>
 
+> **One status row for both renderings (operator, 2026-11-19).** "the status
+> line is shared between our own agent activity and the third-party TUI (and we
+> have the shortcuts that switch between them). The TUI and WebUI should use
+> consistent workflows and terminology, so feel free to align the design of
+> the TUI to the latest changes to the WebUI." The Agent Activity view and the
+> agent's native TUI show the same row, from the same template and
+> SVSB-AREQ14 groups. Its leader caption `<leader> then key` is shown in both,
+> and only the switch affordance's destination differs. Where this document's
+> per-view templates or "Shown when" rules differ between the two, they are to
+> be aligned to this rule. The TUI follows the WebUI's workflows and terms:
+> Questions, Next in inbox, New conversation, All shortcuts, GUI/TUI/RAW LLM,
+> and the indicator order.
+
 ### SVSB-AREQ1: The changes segment follows the snapshot mode
 
 A session that runs with filesystem snapshots disabled (`--fs-snapshots
