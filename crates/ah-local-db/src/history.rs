@@ -40,10 +40,12 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
+pub(crate) mod fts_session_index;
 pub(crate) mod fts_sessions;
 pub mod fts_store;
 pub mod ingest_spool;
 pub mod migration;
+pub mod open;
 pub mod query;
 pub mod sessions;
 
@@ -53,7 +55,8 @@ pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
     history_database_path_beside,
 };
-pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary};
+pub use open::{HistoryBackend, open_history_backend};
+pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary, SessionIndexStore};
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so
 /// crates that depend on this one and not on `ah-domain-types` (`ah-bot-manager`,
@@ -758,10 +761,80 @@ fn check_adapter_page(page: &SyncPage) -> HistoryResult<()> {
     Ok(())
 }
 
+/// The sources summary of Agent Harbor's own sources (`llm-chat-history`,
+/// `session-history`) that `filter` names, counted from the plaintext
+/// classification columns of the stored sessions, newest first. Shared by
+/// the SDS8 and SDS3 stores, which keep the same columns.
+pub(crate) fn tally_own_rows(
+    rows: &[SessionIndexRow],
+    filter: &HistoryFilter,
+) -> BTreeMap<String, SourceTally<String>> {
+    let mut by_source: BTreeMap<String, SourceTally<String>> = BTreeMap::new();
+    for source in [LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE] {
+        if filter.sources.iter().any(|s| s == source) {
+            by_source.insert(source.to_string(), (0, BTreeMap::new(), None));
+        }
+    }
+    if by_source.is_empty() {
+        return by_source;
+    }
+    for row in rows {
+        let (source, partition) = classify_index_row(row);
+        let Some(entry) = by_source.get_mut(source) else {
+            continue;
+        };
+        if filter.partition.is_some() && filter.partition != partition {
+            continue;
+        }
+        entry.0 += 1;
+        if let Some(partition) = partition {
+            *entry.1.entry(partition).or_default() += 1;
+        }
+        let updated = crate::chat_history::normalize_chat_timestamp(&row.updated_at);
+        if entry.2.as_ref().is_none_or(|latest| *latest < updated) {
+            entry.2 = Some(updated);
+        }
+    }
+    by_source
+}
+
+/// Whether `filter` admits one of Agent Harbor's own sources.
+pub(crate) fn wants_own_sources(filter: &HistoryFilter) -> bool {
+    filter
+        .sources
+        .iter()
+        .any(|s| s == LLM_CHAT_HISTORY_SOURCE || s == SESSION_HISTORY_SOURCE)
+}
+
+/// The sources summary of `by_source`, the sources the model serves, in
+/// source order.
+pub(crate) fn sources_of(by_source: BTreeMap<String, SourceTally<String>>) -> HistorySources {
+    HistorySources {
+        sources: by_source
+            .into_iter()
+            .filter(|(source, _)| HISTORY_MODEL_SOURCES.contains(&source.as_str()))
+            .map(
+                |(source, (conversations, partitions, last_activity))| HistorySourceSummary {
+                    source,
+                    conversations,
+                    partitions: partitions
+                        .into_iter()
+                        .map(|(partition, conversations)| HistoryPartitionSummary {
+                            partition,
+                            conversations,
+                        })
+                        .collect(),
+                    last_activity,
+                },
+            )
+            .collect(),
+    }
+}
+
 /// What a source holds, as the sources listing counts it: the conversations,
 /// the conversations per partition (keyed by `K`: the partition, or its keyed
 /// tag), and the latest activity.
-type SourceTally<K> = (u64, BTreeMap<K, u64>, Option<String>);
+pub(crate) type SourceTally<K> = (u64, BTreeMap<K, u64>, Option<String>);
 
 /// Where a stored conversation lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -786,52 +859,14 @@ impl HistoryStore for EncryptedHistoryStore {
         // Counted from the plaintext classification columns (and, for the
         // adapter sources, the keyed partition tags): no content is decrypted
         // to list what a source holds.
-        let mut by_source: BTreeMap<String, SourceTally<String>> = BTreeMap::new();
-        for source in [LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE] {
-            if filter.sources.iter().any(|s| s == source) {
-                by_source.insert(source.to_string(), (0, BTreeMap::new(), None));
-            }
-        }
-        if !by_source.is_empty() {
-            for row in &self.store.session_index_rows().await? {
-                let (source, partition) = classify_index_row(row);
-                let Some(entry) = by_source.get_mut(source) else {
-                    continue;
-                };
-                if filter.partition.is_some() && filter.partition != partition {
-                    continue;
-                }
-                entry.0 += 1;
-                if let Some(partition) = partition {
-                    *entry.1.entry(partition).or_default() += 1;
-                }
-                let updated = crate::chat_history::normalize_chat_timestamp(&row.updated_at);
-                if entry.2.as_ref().is_none_or(|latest| *latest < updated) {
-                    entry.2 = Some(updated);
-                }
-            }
-        }
+        let rows = if wants_own_sources(filter) {
+            self.store.session_index_rows().await?
+        } else {
+            Vec::new()
+        };
+        let mut by_source = tally_own_rows(&rows, filter);
         by_source.extend(self.adapter_summaries(filter).await?);
-        Ok(HistorySources {
-            sources: by_source
-                .into_iter()
-                .filter(|(source, _)| HISTORY_MODEL_SOURCES.contains(&source.as_str()))
-                .map(
-                    |(source, (conversations, partitions, last_activity))| HistorySourceSummary {
-                        source,
-                        conversations,
-                        partitions: partitions
-                            .into_iter()
-                            .map(|(partition, conversations)| HistoryPartitionSummary {
-                                partition,
-                                conversations,
-                            })
-                            .collect(),
-                        last_activity,
-                    },
-                )
-                .collect(),
-        })
+        Ok(sources_of(by_source))
     }
 
     async fn conversations(

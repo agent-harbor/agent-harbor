@@ -1637,27 +1637,96 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     backfill the SDS3 store reports a summary where the SDS8 store reported
     none. This is the one observable difference the cutover will bring, and
     it is in `status` only.
-  - **Not moved: the coding-session index (open, needs a decision).** The
-    index (`session_index_*`, `replace_session_index_in_batches`) writes
-    its entries as `chat_sessions` rows per tenant on the caller's
-    connection, the request's signed tenant transaction, so that on hosted
-    PostgreSQL forced row-level security applies; and its backlog query
-    (`session_index_backlog_scoped`) joins `sessions` and `recordings_index`
-    in `daemon.sqlite` with the entries in one statement with its order and
-    limit. With the entries in `history.sqlite` that join spans two files.
-    Moving the SQLite side needs one of: attaching `history.sqlite` to the
-    caller's `daemon.sqlite` connection (which keys that connection with the
-    history key and changes the API's connection contract), a two-step
-    backlog (read every candidate session, then filter by the entries, which
-    drops the statement's limit and costs a scan of the recordings), or
-    keeping coding-session entries in `daemon.sqlite` and only the chat
-    records in `history.sqlite`. Each changes cost, contract or the
-    decision (1) of 2026-11-17, so it is left for a human. Until it is
-    decided, `migrate_history` must not drop `chat_sessions` (the entries
-    live there), so step 3 waits for it. `/api/v1/search/sessions`, the
-    session deletion and import paths and the coding-session reads of
-    `GET /api/v1/chat-history/sessions` therefore still meet the entries in
-    `daemon.sqlite`'s `chat_sessions` through the SDS8 store.
+  - **The coding-session index (decided 2026-11-18, fsa-mgr manager
+    decision, reversible: the two-step backlog).** The index's operations
+    (`prepare`, rebuilds in one transaction and in batches, live appends,
+    deletes, entries, covered sequences, the backlog, search, excerpts) are
+    one interface, `ah_local_db::history::SessionIndexStore`, which the SDS8
+    store and `Fts5HistoryStore` implement; the server reaches the index only
+    through it. In `history.sqlite` an entry is a `chat_sessions` record of
+    kind `coding` with its tenant (`org_id`, FSA5), and its tokens are
+    `chat_session_tokens` rows with the same tenant, in the clear inside the
+    encrypted file, built by the session index's own tokenizer and caps; the
+    rendering, ranking, excerpts and the append's merge are the SDS8
+    functions. Writes run in `history.sqlite` transactions, not in the
+    caller's tenant transaction; a caller that rolls back can therefore leave
+    an entry written or removed, which the backlog finds missing or stale
+    and the next catch-up rebuilds. **The backlog spans two files:** the
+    sessions and recordings are read from `daemon.sqlite` on the caller's
+    connection a keyset page at a time (ordered as the SDS8 statement orders
+    them: `started_at` descending then id, and recordings without a session row by id;
+    pages of the requested limit, at least 32), each page is checked against
+    the entries in `history.sqlite`, and the read stops when the result is
+    full. On PostgreSQL the index is unchanged (the SDS8 store on the
+    caller's connection). Deleting an entry without a history key (no index
+    store) falls back to the SDS8 statement on the caller's connection, as
+    before. `tests/sds3_session_index_seam.rs` runs both stores through the
+    same rebuilds, appends, deletes and two tenants and compares every read,
+    and checks the paged backlog against the SDS8 statement with more
+    sessions and recordings than a page.
+  - **Own sources are derived from the records in `history.sqlite` too.**
+    Keeping a conversation row in `conversations` for every coding entry
+    would re-index the whole entry (up to 16 MiB, through both FTS5
+    tokenizers) on every live append. So `Fts5HistoryStore` serves
+    `llm-chat-history` and `session-history` as the SDS8 store does: listed
+    from the records' classification columns, narrowed by their tokens, and
+    derived with `transcript_of`; `conversations` holds only the adapter
+    sources, and the migration copies only those there (own sources arrive
+    as records). This replaces the earlier note that each write keeps the
+    conversation in step.
+- **The cutover (SDS3 step 3, 2026-11-18).** `history::open_history_backend`
+  is the one place a server, the daemon or the CLI picks the store: over a
+  SQLite file the `history.sqlite` beside it, under the key derived from the
+  history master key, with the SDS8 store over `daemon.sqlite` as its sync
+  state; over PostgreSQL, and over an in-memory SQLite database, the SDS8
+  store itself. The REST routes (`/api/v1/chat-history/*`,
+  `/api/v1/history/*` with the adapters' sync, the session index and
+  `/api/v1/search/sessions`) and `ah chat-history` open through it.
+  - **The migration runs on the first open** (decision (4)): when
+    `daemon.sqlite` still holds a chat-session record, an adapter
+    conversation or a sync cursor, the opener takes
+    `<history.sqlite>.migrate.lock`, backs `daemon.sqlite` up
+    (`*.pre-sds3.bak`, once), copies (idempotent, paged), and drops the
+    legacy history tables and vacuums only after a completed copy. A failed
+    drop is logged and retried at the next open. Rows a process still
+    writes to the legacy tables (an older binary) are copied at the next
+    open; an update of a session already copied is not (skip by id).
+  - **The CLI becomes a history-key holder.** `ah chat-history` installs
+    the foreign-database helper and declares isolation before it opens the
+    store, as the daemon does, so its cookie checks run in `ah foreign-helper`.
+  - **One open per process.** The opener keeps each opened `history.sqlite`
+    for the life of the process, keyed by the file (path, device, inode) and
+    a digest of its key, so a server opens it once rather than on every
+    request, and a file replaced or deleted since, or a store under another
+    master key, is opened again. A cached store keeps no sync state: each
+    open attaches the request's own (its scope included) without running
+    the open-time merge, seeding and repair again, which ran when the
+    process first opened it (a crash between two commits ends the process,
+    so the next process repairs). The legacy check runs on every open, so
+    rows an older binary writes, or a drop that failed, are migrated at the
+    next open whether or not the store is cached.
+  - **What `status` reports of the first open.** The SDS8 store's open
+    still merges and seeds what `daemon.sqlite` holds before the migration
+    takes it over; the report `ah chat-history status` prints adds those
+    merges and seeds to the SDS3 store's own, and counts the conflicting
+    groups in `history.sqlite`, which now holds them.
+  - **The SDS3 store's own-source writes are records.**
+    `Fts5HistoryStore::upsert_transcript` writes an `llm-chat-history` or
+    `session-history` transcript as a chat-session record
+    (`request_of`, as a sync page of those sources is written), so the SDS12
+    coding-session writer (`ah_rest_server::coding_history`) stores what the
+    readers see; like the SDS8 store it now refuses a backfill provider's
+    chat without its account (Chat-History-Sync-State.md §4.4 invariant 1).
+    `has_conversation`, `conversation_count` and `conversation_ids` count
+    records too.
+  - **Seeding reads the sync state once.** The SDS3 store's open-time
+    seeding reads the set of linked sessions in one statement and reads a
+    record's source capture only for the sessions no sync row links, as the
+    SDS8 statement does.
+  - **Tests that inspected `daemon.sqlite`'s `chat_sessions`** read through
+    `crates/ah-cli/tests/common/history_db.rs`: `history.sqlite` under the
+    key derived from the device's master key file, with `daemon.sqlite`
+    attached, and the sealed-column names rewritten to the frames'.
 - **What the live cutover still needs (open, 2026-11-17).** The daemon
   does not open `history.sqlite` yet, and the migration does not run on
   upgrade, for three reasons found while wiring it:
