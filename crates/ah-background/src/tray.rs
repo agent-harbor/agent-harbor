@@ -7,6 +7,7 @@
 use std::sync::mpsc;
 
 use crate::{
+    shortcuts::ShortcutFailure,
     tray_activity::{
         FleetMenuRow, RenderOptions, TrayActivity, TrayAnimator, TraySettings, fleet_menu_section,
     },
@@ -509,6 +510,9 @@ pub enum TrayUpdate {
     Feedback(Vec<FeedbackEntry>),
     /// Always-on listening was switched on or off.
     Listening(ListeningMenu),
+    /// Global shortcuts that could not be registered; the menu lists each
+    /// as a disabled item with its reason.
+    ShortcutFailures(Vec<ShortcutFailure>),
 }
 
 /// The menu's always-on listening switch. Being checked in the menu is half
@@ -542,6 +546,8 @@ pub struct TrayMenuSections {
     pub fleet: Vec<FleetMenuRow>,
     /// Shown once the listener's state is known.
     pub listening: Option<ListeningMenu>,
+    /// Shortcuts that are not registered, listed as disabled items.
+    pub shortcut_failures: Vec<ShortcutFailure>,
 }
 
 /// What the tray shows, as a function of its inputs and the clock.
@@ -554,6 +560,7 @@ pub struct TrayModel {
     feedback: Vec<FeedbackEntry>,
     settings: TraySettings,
     listening: Option<ListeningMenu>,
+    shortcut_failures: Vec<ShortcutFailure>,
 }
 
 /// One frame for the platform tray.
@@ -573,6 +580,7 @@ impl TrayModel {
             animator: TrayAnimator::new(settings.animation_enabled),
             settings,
             listening: None,
+            shortcut_failures: Vec::new(),
             dark,
             // macOS draws status items at 18pt; 44px keeps them sharp on
             // Retina. Other trays take the spec's native 22px.
@@ -590,6 +598,7 @@ impl TrayModel {
             feedback: feedback_menu_section(&self.feedback),
             fleet: self.animator.activity().map(fleet_menu_section).unwrap_or_default(),
             listening: self.listening.clone(),
+            shortcut_failures: self.shortcut_failures.clone(),
         }
     }
 
@@ -603,6 +612,7 @@ impl TrayModel {
             TrayUpdate::DarkAppearance(dark) => self.dark = dark,
             TrayUpdate::Feedback(entries) => self.feedback = entries,
             TrayUpdate::Listening(listening) => self.listening = Some(listening),
+            TrayUpdate::ShortcutFailures(failures) => self.shortcut_failures = failures,
         }
     }
 
@@ -1035,6 +1045,13 @@ pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
         item(TRAY_MENU_NEW_TASK_ID, "New Task…", true),
         item(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true),
     ];
+    if !sections.shortcut_failures.is_empty() {
+        entries.push(TrayMenuEntry::Separator);
+        for failure in &sections.shortcut_failures {
+            // Disabled and without an id: it explains, it does nothing.
+            entries.push(item("", &failure.menu_label(), false));
+        }
+    }
     if let Some(listening) = &sections.listening {
         entries.push(TrayMenuEntry::Separator);
         entries.push(TrayMenuEntry::Item {

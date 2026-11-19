@@ -49,7 +49,7 @@
   | Linux host        | the Linux half of STL-M1, STL-M2, STL-M13, STL-M16, STL-M17 | tray and D-Bus: needs Xvfb, a session bus and a StatusNotifierWatcher test host           |
   | home-pc           | Linux host of last resort                        | x86_64-linux, but BPP-M2 is driven there; use it only when that campaign is idle          |
   | m3 console session | STL-M17 (macOS pass), STL-M13 live checks       | Q16: the operator's agreement is needed for EACH live run; ask the manager, who asks the operator; never start a GUI run unasked |
-  | Windows host      | STL-M20, STL-M21                                 | eli-pc (Windows 11, has a desktop) or win-ci-bare-001 (headless CI; no tray); the manager confirms the host before launch (~/dotfiles/docs/home-fleet.md) |
+  | win-ci-bare-001 | STL-M20, STL-M21 (non-visual parts) | Windows host named by the operator on 2026-11-19: a bare-metal Windows CI host, headless, nobody's desktop; checkout layout per ~/dotfiles/docs/home-fleet.md. It has no desktop session, so the tray, click and live checks of STL-M21 need a Windows desktop session that the manager names later. |
   | Linux desktop session | STL-M17 (Linux pass)                         | a Linux host with a real desktop session; chosen when STL-M17 starts, with the same per-run agreement |
 
   Rules for executors: =just= recipes must run through the dev shell. Unset
@@ -211,20 +211,62 @@
    exits before installing the tray (=lib.rs:2348-2359=). Decided (Q1, A): install the tray anyway, mark the failed shortcut disabled in the menu with the reason, write a diagnostic, keep the other shortcuts.
 
 *** Deliverables
-    - [ ] Tests first: a registrar that fails for one shortcut, for all, and for a permission error.
-    - [ ] Registration failures become a typed diagnostic per shortcut; the tray installs regardless.
-    - [ ] The tray menu shows each failed shortcut as a disabled item with its reason, a diagnostic is written, and the launcher stays reachable from the menu; the other shortcuts stay registered.
-    - [ ] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
+    - [x] Tests first: a registrar that fails for one shortcut, for all, and for a permission error. (=crates/ah-background/tests/stl_m2_shortcut_failure.rs=; the registrar seam =shortcuts::HotKeyRegistrar= did not exist, so the red run is against the seam carrying the old behaviour, the first refusal ends registration and nothing reaches the tray; recorded in ~/ah/fixes/tray-audit/stl-m2-evidence.md, outside the repo, on m3: 7 of 10 red, the 3 that passed are guards that cannot see the old abort.)
+    - [x] Registration failures become a typed diagnostic per shortcut; the tray installs regardless. (=shortcuts::ShortcutFailure= with a kind: conflict, permission denied, other; =run_until_quit= no longer returns on a registration error, and a missing hotkey manager fails all three shortcuts instead of ending the process. The native tray install after a failed registration was not run live, see STL-M17.)
+    - [x] The tray menu shows each failed shortcut as a disabled item with its reason, a diagnostic is written, and the launcher stays reachable from the menu; the other shortcuts stay registered. (Shown through the tray model and menu entries, which the native menu is built from; the native menu itself and the Wayland portal path were not run.)
+    - [x] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
 
 *** Verification
     - test_name: test_hotkey_registration_failure_keeps_tray_and_reports
       description: With a registrar that fails, the run loop continues, the tray model is installed and the failure is reported per shortcut.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the seam with the old abort-on-first-failure behaviour, green after the fix, red again with it restored; exercises the registration step of the run loop and the tray model, not the native tray; the Linux arm did not run here
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
       falsifying_mutation: Restoring the =?= on the registration call makes it fail.
 
     - test_name: test_hotkey_conflict_diagnostic_names_the_shortcut
       description: The diagnostic names the shortcut and the reason for a conflict and for a permission error.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored and with the diagnostic write removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_one_failed_shortcut_leaves_the_other_shortcuts_registered
+      description: A registrar that refuses one shortcut still has the other two registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_all_shortcuts_failing_still_yields_a_tray_with_each_failure
+      description: With every shortcut refused there is one diagnostic and one disabled menu item per shortcut, and the launcher entries and Quit remain.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_missing_hotkey_manager_fails_every_shortcut_with_its_reason
+      description: When the OS hotkey manager cannot be created, all three shortcuts fail with that reason and the tray model still lists them.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_permission_error_is_reported_as_a_permission_problem_not_a_conflict
+      description: A permission refusal is typed as permission denied, not as a conflict, and the other shortcuts stay registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_global_hotkey_errors_map_to_conflict_permission_and_other
+      description: The global-hotkey library's own error values map to conflict (already registered), permission denied (by error kind and by message) and other.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); new code, so there was no baseline; red when the error-kind mapping or the message mapping is removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_menu_shows_each_failed_shortcut_as_a_disabled_item_with_its_reason
+      description: Each failed shortcut is a disabled menu item without an action, naming the shortcut, the hotkey and the reason; a shortcut that registered is not listed.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red before the menu listed failures, green after, red again with the menu section removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_launcher_stays_reachable_from_the_menu_when_every_shortcut_failed
+      description: With every shortcut refused, New Task, New Chat and Quit are enabled and map to their actions.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); green on the old behaviour too (a guard on the menu, not on the abort); the native menu did not run here
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_no_failures_adds_nothing_to_the_menu
+      description: With no failure there are no diagnostics, no extra rows and all three shortcuts registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); green on the old behaviour too (a guard against listing healthy shortcuts)
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/lib.rs= =RegisteredLauncherShortcuts::new=, =run_until_quit=, the tray install timer.
@@ -836,7 +878,7 @@
    names a named-pipe control channel.
 
 *** Deliverables
-    - [ ] The host is confirmed by the manager (eli-pc or win-ci-bare-001) and recorded here.
+    - [x] Host: win-ci-bare-001, named by the operator on 2026-11-19 (headless CI host). Launch its driver with fleet-campaign when STL-M3 and STL-M2 have landed.
     - [ ] Tests first on the Windows host: the daemon's control channel over a named pipe, restricted to the user.
     - [ ] Tier 1 submits a launch over the named pipe, with =origin: launcher=, and reports success and failure as on macOS and Linux.
     - [ ] A hidden daemon start on Windows (the =setsid= equivalent) so =ensure_daemon_running= works.
@@ -871,7 +913,7 @@
     - [ ] A primary click opens the Fleet popup and a secondary click the menu, anchored above the taskbar (STL-M13's rules on Windows).
     - [ ] Login registration for the Background Process through the one "Start at startup" toggle, with crash relaunch (STL-M4's rules on Windows).
     - [ ] Residency of the release build measured as in STL-M16 against the 120 MiB budget; if over, report and let the operator choose.
-    - [ ] A live pass in a real Windows desktop session on a host with one; it needs the operator's agreement for each run, as in STL-M17.
+    - [ ] A live pass in a real Windows desktop session. win-ci-bare-001 has none, so this needs a host with one (to be named by the operator, with his agreement for each run, as in STL-M17); the other STL-M21 deliverables run on win-ci-bare-001 where a headless test can show them.
 
 *** Verification
     - test_name: test_windows_tray_click_mapping
