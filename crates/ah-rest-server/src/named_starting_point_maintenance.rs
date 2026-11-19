@@ -90,7 +90,7 @@ use ah_project_materializer::{
     Isolation, PreparerDirs, PreparerOptions, ProjectMaterializerClient,
     ProjectMaterializerPreparer,
 };
-use ah_session_view::{CowProvider, SessionViewStore, ZfsDaemonProvider};
+use ah_session_view::{CowProvider, SessionViewStore};
 use ah_starting_point::branch_maintenance::{BranchMaintenancePolicy, backoff_for_failure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,29 @@ pub const STATUS_FILE: &str = "maintenance-status.json";
 /// How long an instance lease of the snapshots provider lasts. The preparer
 /// creates no session instance (sessions do), so this bounds only a crashed
 /// preparation's leftovers, which the daemon's reaper then reclaims.
+#[cfg(unix)]
 const PROVIDER_LEASE_SECS: u64 = 3600;
+
+/// The copy-on-write provider preparation captures baselines with: ZFS
+/// through the snapshots daemon, whose resources `owner` (the deployment id)
+/// owns.
+#[cfg(unix)]
+fn copy_on_write_provider(owner: String) -> Option<Arc<dyn CowProvider>> {
+    Some(Arc::new(ah_session_view::ZfsDaemonProvider::new(
+        ah_fs_snapshots_daemon::client::DaemonClient::new(),
+        owner,
+        PROVIDER_LEASE_SECS,
+    )))
+}
+
+/// No copy-on-write provider: the snapshots daemon and its client are Unix
+/// only, so preparation takes the fallback path, materializing only the
+/// selected closure (`specs/Workspace-Repositories.md` § "Full workspace
+/// starting points and session views").
+#[cfg(not(unix))]
+fn copy_on_write_provider(_owner: String) -> Option<Arc<dyn CowProvider>> {
+    None
+}
 
 /// Why a pass ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,12 +693,7 @@ impl NamedStartingPointMaintenance {
                     .ok()
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| "ah-local".to_string());
-                let provider: Arc<dyn CowProvider> = Arc::new(ZfsDaemonProvider::new(
-                    ah_fs_snapshots_daemon::client::DaemonClient::new(),
-                    owner,
-                    PROVIDER_LEASE_SECS,
-                ));
-                let views = SessionViewStore::new(state.views_dir(), Some(provider))
+                let views = SessionViewStore::new(state.views_dir(), copy_on_write_provider(owner))
                     .map_err(|error| error.to_string())?;
                 let client = ProjectMaterializerClient::new(materializer)
                     .map_err(|error| format!("cannot use the plain Git materializer: {error}"))?;
