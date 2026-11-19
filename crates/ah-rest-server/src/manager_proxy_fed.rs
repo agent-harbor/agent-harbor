@@ -18,7 +18,8 @@
 //! one ([`ManagerLauncher`]), in the same fixed directory, `in_place`, on one
 //! account, with the agent-entry setting `managerFeed` naming S and how the
 //! launch joins it (start, resume, fork); the executor renders it as Claude
-//! Code's own `--session-id S`, `--resume S`, `--resume S --fork-session`.
+//! Code's own `--session-id S`, `--resume S`, `--resume S --fork-session
+//! --session-id F`, where F is a new conversation id for each fork.
 //! The starts and feeds are labelled [`FEED_ROLE`], so they are never inbox
 //! items, and each is ended once its turn is answered.
 //!
@@ -223,6 +224,15 @@ impl ProxyFedBaselineHost {
 
     /// The agent-entry settings of a launch that joins `baseline` as
     /// `kind`.
+    ///
+    /// A fork is named a conversation of its own, `F`, a new UUID for each
+    /// fork: Claude Code starts it with `--session-id F` beside
+    /// `--fork-session`, so it writes its transcript as `F.jsonl`, which its
+    /// recorder knows to follow before the fork starts
+    /// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant",
+    /// rule 4, the fork exception). Without that, the fork's transcript opens
+    /// with the baseline's copied history and its recorder follows nothing,
+    /// so the Manager never reads the fork's reply.
     fn settings(
         &self,
         baseline: &Baseline,
@@ -232,6 +242,8 @@ impl ProxyFedBaselineHost {
             conversation: baseline.conversation.clone(),
             launch: kind,
             state_dir: baseline.state_dir.clone(),
+            fork_conversation: (kind == ManagerFeedLaunchKind::Fork)
+                .then(|| uuid::Uuid::new_v4().hyphenated().to_string()),
         };
         let mut settings = serde_json::Map::new();
         settings.insert(SETTING_MANAGER_FEED.to_string(), launch.to_setting());

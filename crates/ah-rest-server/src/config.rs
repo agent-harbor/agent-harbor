@@ -1004,14 +1004,13 @@ pub struct ServerConfig {
     /// real GitHub.
     pub github_oauth_base_url: String,
 
-    /// GitHub-Channel M2: app-level webhook signing secret.  This is the
-    /// shared HMAC secret GitHub uses for the App's "Webhook secret"
-    /// config (distinct from per-install signing secrets, which live in
-    /// `install_metadata.signing_secret` and may diverge from this value
-    /// when individual installs rotate).  Used as the default seed when
-    /// the install-callback handler stores a per-install signing secret.
-    /// `None` falls back to a per-install secret that callers must
-    /// supply out of band.
+    /// GitHub-Channel M2: app-level webhook signing secret, the HMAC secret
+    /// configured in the GitHub App's "Webhook secret" field. GitHub signs
+    /// every installation's deliveries with it (`X-Hub-Signature-256`), and
+    /// `POST /api/v1/chat/github/webhook/{segment}` verifies it before reading
+    /// anything else, then resolves the install by the signed payload's
+    /// `installation.id` (operator decision 2026-11-18). `None` (or empty)
+    /// refuses every GitHub delivery with `401`.
     pub github_webhook_secret: Option<String>,
 
     /// GitHub-Channel M3: per-installation in-flight cap.  Defaults to

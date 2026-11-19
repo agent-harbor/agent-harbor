@@ -7,6 +7,7 @@
 use std::sync::mpsc;
 
 use crate::{
+    shortcuts::ShortcutFailure,
     tray_activity::{
         FleetMenuRow, RenderOptions, TrayActivity, TrayAnimator, TraySettings, fleet_menu_section,
     },
@@ -16,7 +17,6 @@ use crate::{
 #[cfg(feature = "tray")]
 use anyhow::Context;
 
-pub const TRAY_MENU_SHOW_ID: &str = "ah-background-show-window";
 pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-background-new-task";
 pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-background-new-chat";
 pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-background-open-app";
@@ -177,7 +177,7 @@ pub enum TrayInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
-    ShowWindow,
+    /// Toggle the launcher window (a primary click on the icon).
     ToggleWindow,
     /// Show the launcher in task mode.
     NewTask,
@@ -194,6 +194,13 @@ pub enum TrayAction {
     Quit,
 }
 
+/// Whether the primary click opens the menu. The menu bar convention on
+/// macOS is a menu on any click; elsewhere a primary click toggles the
+/// launcher and the secondary click opens the menu.
+pub const fn menu_opens_on_left_click() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// Map platform tray/menu events to launcher actions.
 pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
     match input {
@@ -202,7 +209,6 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
             state: TrayMouseButtonState::Up,
         } => Some(TrayAction::ToggleWindow),
         TrayInput::IconClick { .. } => None,
-        TrayInput::MenuItem { id } if id == TRAY_MENU_SHOW_ID => Some(TrayAction::ShowWindow),
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_TASK_ID => Some(TrayAction::NewTask),
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_CHAT_ID => Some(TrayAction::NewChat),
         TrayInput::MenuItem { id } if id == TRAY_MENU_OPEN_APP_ID => Some(TrayAction::OpenApp),
@@ -504,6 +510,9 @@ pub enum TrayUpdate {
     Feedback(Vec<FeedbackEntry>),
     /// Always-on listening was switched on or off.
     Listening(ListeningMenu),
+    /// Global shortcuts that could not be registered; the menu lists each
+    /// as a disabled item with its reason.
+    ShortcutFailures(Vec<ShortcutFailure>),
 }
 
 /// The menu's always-on listening switch. Being checked in the menu is half
@@ -537,6 +546,8 @@ pub struct TrayMenuSections {
     pub fleet: Vec<FleetMenuRow>,
     /// Shown once the listener's state is known.
     pub listening: Option<ListeningMenu>,
+    /// Shortcuts that are not registered, listed as disabled items.
+    pub shortcut_failures: Vec<ShortcutFailure>,
 }
 
 /// What the tray shows, as a function of its inputs and the clock.
@@ -549,6 +560,7 @@ pub struct TrayModel {
     feedback: Vec<FeedbackEntry>,
     settings: TraySettings,
     listening: Option<ListeningMenu>,
+    shortcut_failures: Vec<ShortcutFailure>,
 }
 
 /// One frame for the platform tray.
@@ -568,6 +580,7 @@ impl TrayModel {
             animator: TrayAnimator::new(settings.animation_enabled),
             settings,
             listening: None,
+            shortcut_failures: Vec::new(),
             dark,
             // macOS draws status items at 18pt; 44px keeps them sharp on
             // Retina. Other trays take the spec's native 22px.
@@ -585,6 +598,7 @@ impl TrayModel {
             feedback: feedback_menu_section(&self.feedback),
             fleet: self.animator.activity().map(fleet_menu_section).unwrap_or_default(),
             listening: self.listening.clone(),
+            shortcut_failures: self.shortcut_failures.clone(),
         }
     }
 
@@ -598,6 +612,7 @@ impl TrayModel {
             TrayUpdate::DarkAppearance(dark) => self.dark = dark,
             TrayUpdate::Feedback(entries) => self.feedback = entries,
             TrayUpdate::Listening(listening) => self.listening = Some(listening),
+            TrayUpdate::ShortcutFailures(failures) => self.shortcut_failures = failures,
         }
     }
 
@@ -930,7 +945,7 @@ fn build_tray_components(
 
     // The menu bar convention on macOS is a menu on any click; elsewhere a
     // left click toggles the launcher and a right click opens the menu.
-    let menu_on_left_click = cfg!(target_os = "macos");
+    let menu_on_left_click = menu_opens_on_left_click();
     let builder = TrayIconBuilder::new()
         .with_tooltip(initial.tooltip.as_str())
         .with_menu(Box::new(menu.clone()))
@@ -989,9 +1004,91 @@ fn build_tray_components(
     })
 }
 
+/// One entry of the tray menu, as data: what [`build_tray_menu`] turns into
+/// native items, and what tests read without a display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayMenuEntry {
+    Separator,
+    Item {
+        /// Empty for headings and disclaimer lines, which map to no action.
+        id: String,
+        label: String,
+        enabled: bool,
+        /// `Some` for a check item.
+        checked: Option<bool>,
+    },
+}
+
+/// The ids of the menu items whose selection maps to an action
+/// ([`action_for_tray_input`]), besides the rows that carry a payload
+/// ([`TRAY_MENU_OPEN_LINK_PREFIX`], [`TRAY_MENU_FLEET_PREFIX`]).
+pub const TRAY_MENU_ACTION_IDS: &[&str] = &[
+    TRAY_MENU_NEW_TASK_ID,
+    TRAY_MENU_NEW_CHAT_ID,
+    TRAY_MENU_OPEN_APP_ID,
+    TRAY_MENU_ACCOUNT_LIMITS_ID,
+    TRAY_MENU_QUIT_ID,
+    TRAY_MENU_ALWAYS_ON_ID,
+];
+
 /// The tray menu: the launcher's entry points, the feedback requests and
 /// fleet machines the daemon reports, then the app and Quit (the order of
 /// specs/Agent-Harbor-GUI.md "Tooltip + context menu").
+pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
+    let item = |id: &str, label: &str, enabled: bool| TrayMenuEntry::Item {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        enabled,
+        checked: None,
+    };
+    let mut entries = vec![
+        item(TRAY_MENU_NEW_TASK_ID, "New Task…", true),
+        item(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true),
+    ];
+    if !sections.shortcut_failures.is_empty() {
+        entries.push(TrayMenuEntry::Separator);
+        for failure in &sections.shortcut_failures {
+            // Disabled and without an id: it explains, it does nothing.
+            entries.push(item("", &failure.menu_label(), false));
+        }
+    }
+    if let Some(listening) = &sections.listening {
+        entries.push(TrayMenuEntry::Separator);
+        entries.push(TrayMenuEntry::Item {
+            id: TRAY_MENU_ALWAYS_ON_ID.to_owned(),
+            label: listening.label(),
+            enabled: !listening.managed,
+            checked: Some(listening.enabled),
+        });
+    }
+    if !sections.feedback.is_empty() {
+        entries.push(TrayMenuEntry::Separator);
+        for row in &sections.feedback {
+            let id = match &row.link {
+                Some(link) => format!("{TRAY_MENU_OPEN_LINK_PREFIX}{link}"),
+                None => String::new(),
+            };
+            entries.push(item(&id, &row.label, row.enabled));
+        }
+    }
+    if !sections.fleet.is_empty() {
+        entries.push(TrayMenuEntry::Separator);
+        for row in &sections.fleet {
+            let id = match &row.device_name {
+                Some(device) => format!("{TRAY_MENU_FLEET_PREFIX}{device}"),
+                None => String::new(),
+            };
+            entries.push(item(&id, &row.label, row.enabled));
+        }
+    }
+    entries.push(TrayMenuEntry::Separator);
+    entries.push(item(TRAY_MENU_ACCOUNT_LIMITS_ID, "Account limits", true));
+    entries.push(item(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true));
+    entries.push(TrayMenuEntry::Separator);
+    entries.push(item(TRAY_MENU_QUIT_ID, "Quit Agent Harbor", true));
+    entries
+}
+
 #[cfg(feature = "tray")]
 fn build_tray_menu(
     sections: &TrayMenuSections,
@@ -1012,80 +1109,33 @@ fn build_tray_menu(
         items.push(Box::new(item));
         Ok(())
     }
-    let separator = |menu: &Menu| {
-        menu.append(&PredefinedMenuItem::separator())
-            .context("failed to build ah-background tray menu")
-    };
-
-    push(
-        &menu,
-        &mut items,
-        MenuItem::with_id(TRAY_MENU_NEW_TASK_ID, "New Task…", true, None),
-    )?;
-    push(
-        &menu,
-        &mut items,
-        MenuItem::with_id(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true, None),
-    )?;
-    if let Some(listening) = &sections.listening {
-        separator(&menu)?;
-        push(
-            &menu,
-            &mut items,
-            CheckMenuItem::with_id(
-                TRAY_MENU_ALWAYS_ON_ID,
-                listening.label(),
-                !listening.managed,
-                listening.enabled,
-                None,
-            ),
-        )?;
-    }
-    if !sections.feedback.is_empty() {
-        separator(&menu)?;
-        for row in &sections.feedback {
-            let id = match &row.link {
-                Some(link) => format!("{TRAY_MENU_OPEN_LINK_PREFIX}{link}"),
-                None => String::new(),
-            };
-            push(
+    for entry in tray_menu_entries(sections) {
+        match entry {
+            TrayMenuEntry::Separator => menu
+                .append(&PredefinedMenuItem::separator())
+                .context("failed to build ah-background tray menu")?,
+            TrayMenuEntry::Item {
+                id,
+                label,
+                enabled,
+                checked: None,
+            } => push(
                 &menu,
                 &mut items,
-                MenuItem::with_id(id, &row.label, row.enabled, None),
-            )?;
-        }
-    }
-    if !sections.fleet.is_empty() {
-        separator(&menu)?;
-        for row in &sections.fleet {
-            let id = match &row.device_name {
-                Some(device) => format!("{TRAY_MENU_FLEET_PREFIX}{device}"),
-                None => String::new(),
-            };
-            push(
+                MenuItem::with_id(id, label, enabled, None),
+            )?,
+            TrayMenuEntry::Item {
+                id,
+                label,
+                enabled,
+                checked: Some(checked),
+            } => push(
                 &menu,
                 &mut items,
-                MenuItem::with_id(id, &row.label, row.enabled, None),
-            )?;
+                CheckMenuItem::with_id(id, label, enabled, checked, None),
+            )?,
         }
     }
-    separator(&menu)?;
-    push(
-        &menu,
-        &mut items,
-        MenuItem::with_id(TRAY_MENU_ACCOUNT_LIMITS_ID, "Account limits", true, None),
-    )?;
-    push(
-        &menu,
-        &mut items,
-        MenuItem::with_id(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true, None),
-    )?;
-    separator(&menu)?;
-    push(
-        &menu,
-        &mut items,
-        MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit Agent Harbor", true, None),
-    )?;
     Ok((menu, items))
 }
 

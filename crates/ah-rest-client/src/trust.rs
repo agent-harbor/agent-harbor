@@ -121,6 +121,13 @@ pub(crate) fn anchors_for(url: &Url) -> Vec<reqwest::Certificate> {
         .unwrap_or_default()
 }
 
+/// Whether a CA is registered for `server`'s origin (see
+/// [`register_server_ca_pem`]): such a server needs a client that trusts it,
+/// which a client shared by every server does not.
+pub fn has_server_ca(server: &str) -> bool {
+    Url::parse(server.trim()).is_ok_and(|url| !anchors_for(&url).is_empty())
+}
+
 /// A plain [`reqwest::ClientBuilder`] that trusts the anchors registered for
 /// `server`'s origin besides the system roots, for callers that talk to a
 /// server without going through [`crate::RestClient`] (the session exchange
@@ -152,6 +159,14 @@ mod tests {
             register_server_ca_file(["https://203.0.113.51"], Path::new("/nonexistent/ca.crt"))
                 .unwrap_err();
         assert!(error.contains("/nonexistent/ca.crt"), "{error}");
+    }
+
+    #[test]
+    fn a_server_without_a_registered_ca_reports_none() {
+        // The positive case (a registered CA) is covered end to end by
+        // `login_bootstrap_token_e2e`, which needs a real certificate.
+        assert!(!has_server_ca("https://203.0.113.52"));
+        assert!(!has_server_ca("hub-name"));
     }
 
     #[test]

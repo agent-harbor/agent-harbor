@@ -38,7 +38,7 @@ export interface SessionTimelineScrubberProps {
   timeline: SessionTimeline;
   /** Callback when a moment is clicked */
   onMomentClick?: (momentId: string) => void;
-  /** Callback when "Create Branch" is requested for a moment */
+  /** Callback when "Fork here" is requested for a moment */
   onCreateBranch?: (momentId: string) => void;
   /** Whether interactions are disabled */
   disabled?: boolean;
@@ -86,7 +86,7 @@ function timestampLabelClass(alignment: EdgeAlignment): string {
  * - Moment markers as dots on the bar (clickable)
  * - Current position indicator
  * - Hover preview with moment label and timestamp
- * - "Create Branch" on right-click / long-press
+ * - "Fork here" on right-click / long-press
  * - Total duration display
  */
 export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JSX.Element {
@@ -229,7 +229,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                       {formatMomentTime(moment.timestamp, startTime())}
                     </div>
                     <Show when={moment.isBranchPoint}>
-                      <div class="text-xs text-cyan-400 mt-1">Branch point</div>
+                      <div class="text-xs text-cyan-400 mt-1">Fork point</div>
                     </Show>
                     {/* Tooltip arrow */}
                     <div
@@ -254,7 +254,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                       onClick={() => handleCreateBranch(moment.id)}
                       class="text-xs font-medium text-cyan-400 hover:text-cyan-300 whitespace-nowrap transition-colors"
                     >
-                      Create Branch
+                      Fork here
                     </button>
                   </div>
                 </Show>

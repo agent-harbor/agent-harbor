@@ -455,7 +455,9 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
 
   return (
     <ActivityTimelineView
+      agentName={props.agentName}
       sessionId={props.sessionId}
+      leading={props.leading}
       timeline={timeline()}
       // A stopped or interrupted (dormant) session's question stays
       // answerable: answering resumes it (Agent-Question-Automation,

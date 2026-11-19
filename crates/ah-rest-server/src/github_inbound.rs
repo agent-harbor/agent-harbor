@@ -3,8 +3,9 @@
 
 //! GitHub inbound-event dispatcher.
 //!
-//! The `/api/v1/chat/github/webhook/{secret}` handler verifies the
-//! HMAC signature, dedups by `X-GitHub-Delivery`, parses the envelope
+//! The `/api/v1/chat/github/webhook/{segment}` handler verifies the App-level
+//! HMAC signature, resolves the install by `installation.id`, dedups by
+//! `X-GitHub-Delivery`, parses the envelope
 //! into a [`ParsedGitHubEvent`], then calls
 //! [`GitHubInboundDispatcher::dispatch`] to route the event.
 //!

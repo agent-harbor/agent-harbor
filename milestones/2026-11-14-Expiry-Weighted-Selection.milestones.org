@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item and the local launcher not reading the cap of 25 remain; a fresh session takes them). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it stays in_progress for its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4), neither of which the telemetry or the estimator can feed today. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-AREQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout.
-  :last_updated: 2026-11-17
-  :current_milestone: EWS8
+  :next_steps: Running since 2026-11-14. Manager: the window `management:selection-and-accounts` on m4 (session m4:claude:06bd36cf). State 2026-11-18: EWS1 to EWS4 are done. EWS5 is partially_completed (the WebUI item and the local launcher not reading the cap of 25 remain; a fresh session takes them). EWS8 (the 5-hour gate) steps 1 to 3 are on agents: step 3 (OD-40, an account with no binding window takes the configured cap) and the operator's shipped time constant of 0.5 d landed in 40862eae8bbd7cadee2e4bf11a9e654c3c7702c1; it is partially_completed: its two partial deliverables (windows of 24 hours or less other than the account-wide 5-hour one, and the burn rungs above rung 4) moved to EWS9, because neither the telemetry nor the estimator can feed them today. EWS9 (the proper solution, no time pressure) and the EWS5 remainder run as fresh sessions started 2026-11-18, on top of EWS8's landing commit 2c646422b00e710d220aaebf167cc42a1bb95ce9. EWS6 is partially_completed: its verification test, run on that tree on the branch ews6-areq7-verification-2, meets (b), (c) and (d) and misses (a) (0.195 against at least 0.9), so it stays off agents; EWS9 (MAS-AREQ9, approved 2026-11-17) or an operator decision on (a) is what can turn it green. EWS7 is the manager's and no longer waits for EWS9; agent-upgrades does the pin rollout.
+  :last_updated: 2026-11-18
+  :current_milestone: EWS9
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
   :END:
 
@@ -1395,7 +1395,7 @@
 
 ** EWS8: The 5-hour (binding-window) admission gate before the expiry boost
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on: EWS4
    :complexity: large
    :requires: os.linux
@@ -1415,10 +1415,11 @@
       gate reads the window that binds (=AL48-SEL=). — Step 1 (2026-11-15): the library
       is done (=crates/ah-credentials/src/admission.rs=, =admit=); the filter is not yet
       wired into selection (step 2). — Step 2 (2026-11-15): wired as stage 2 at both
-      sites. Remaining: both sites feed only the account-wide =rolling_5h= row, because the
+      sites. Moved to EWS9: windows of 24 hours or less other than the account-wide =rolling_5h=
+      row (a daily or per-minute window). Both sites feed only that row, because the
       account-limits telemetry holds no other window of 24 hours or less, so an account
-      bound by a daily or per-minute window is =Unavailable { NoBindingWindow }= and keeps
-      the shipped cap (Notes, review of 2026-11-16).
+      bound by a daily or per-minute window is =Unavailable { NoBindingWindow }= and, since
+      step 3, takes the configured cap (Notes, review of 2026-11-16).
     - [X] Availability and the cap (=OD-10=, =MAS-INV4=): with the gate unavailable (no
       capacity, a reading older than =telemetry-max-age=, no estimator level) the shipped
       per-account cap applies as today; with it available the fixed cap is replaced by
@@ -1460,7 +1461,8 @@
       (=refine_live_session=) are library functions, and the missing rungs are named in
       the Notes; feeding them to the gate at both sites is step 2. — Step 2 (2026-11-15):
       both sites feed rung 4 to the candidate and to every live session; no per-session
-      burn exists to feed yet.
+      burn exists to feed yet. Moved to EWS9: the rungs above rung 4 (a measured per-session
+      burn).
 
 *** Verification
     - test_name: test_admission_gate_worked_examples_and_soundness
@@ -2242,7 +2244,8 @@
    entry defines no behavior of its own. It builds on the gate EWS8 delivers (the admission library,
    =select_assignments_admitted=, the simulator's =place_admitted=) and on the evidence EWS8's
    investigation reports: which accounts report no 5-hour window, since when, and the grid with
-   those accounts gated on the weekly window. EWS9 starts from that table.
+   those accounts gated on the weekly window. EWS9 starts from that table, on the base of EWS8's landing commit =2c646422b00e710d220aaebf167cc42a1bb95ce9= on =agents=
+   (the admission library at both sites, the interim change of step 3 and the boost's time constant of 0.5 d).
 
 *** Deliverables
     - [ ] The weekly gate in the admission library of =crates/ah-credentials=: the gating window
@@ -2266,6 +2269,11 @@
       decides =OD-36= on them; =OD-40= is decided (25) and X15 may only show a reason to revisit it. The verification test of EWS6
       (=test_expiry_backtest_meets_the_areq7_measures=, branch =ews6-areq7-verification=) is rerun in
       this configuration with its thresholds unchanged.
+    - [ ] Windows of 24 hours or less other than the account-wide 5-hour one (a daily or per-minute
+      window) in the gate's inputs at both sites, where the telemetry can carry them (moved from
+      EWS8; the account-limits snapshot holds none today, so this includes extending it).
+    - [ ] Burn inputs above ladder rung 4: a measured per-session burn (rung 3 or better) fed to the
+      gate at both sites, the piece EWS8 step 2 named as missing (moved from EWS8).
 
 *** Verification
     - test_name: test_weekly_gate_window_is_derived
@@ -2312,6 +2320,8 @@
       vacuity_guard: at least 1 000 decisions with an absent candidate, 100 refusals and 100 admissions by the weekly gate
 
 *** Notes
+    - *Base and window.* EWS8's landing commit =2c646422b00e710d220aaebf167cc42a1bb95ce9= on =agents=. Launched 2026-11-18 as
+      =ews9@selection-and-accounts= on gpu-server-002, queue branch =ews9=.
     - *Executor.* A fresh session, launched by the manager after EWS8 lands (=selection-and-accounts=,
       m4): EWS9 is separable from EWS8's remaining work and a session near full context pays for
       its whole history on every turn (main-manager.md § 1b rule 2). A Linux host with room by

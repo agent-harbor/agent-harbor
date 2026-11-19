@@ -4264,6 +4264,13 @@ webui-storybook: webui-build-libs
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 
+# Measure how quickly stories populate under simulated network profiles
+# (WTA-AREQ12): opens each story against a running Storybook and prints the
+# readiness marks as JSON. Example:
+#   just webui-measure-readiness --story pages-home--default --profile slow-3g
+webui-measure-readiness *args:
+    cd webui/app && npx tsx scripts/measure-story-readiness.ts {{args}}
+
 # Capture Slint Tier-1 launcher screenshots for visual design review
 launcher-screenshot-stories output="target/visual-captures/launcher":
     ./scripts/capture-launcher-visuals.sh "{{output}}"
@@ -4774,6 +4781,12 @@ test-release-shell-tools:
 # Validate that collecting the Windows installers needs nothing beyond pwsh.
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
+
+# Validate that collecting the Electron Linux packages takes exactly each
+# architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
+# carries no architecture), and that the release verify job requires them.
+test-collect-electron-artifacts:
+    @python3 "{{root-dir}}/tests/collect_electron_artifacts_test.py"
 
 # Validate that Nix bundler packages never reach the APT/YUM input and that a
 # repository is only built from the release's own package files.
@@ -8413,14 +8426,22 @@ build-electron-linux-appimage: electron-build-webui build-cli-linux build-appima
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
-build-electron-linux-x64: electron-build-webui build-cli-linux-x64 build-appimage-toolset
+#
+# No Cargo build (BPP-M2m): electron-builder bundles
+# target/x86_64-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,
+# ah-mcp-connector,llm-api-proxy,oq} into the app's resources/cli/, and every one
+# of them is staged below from the portable musl-static Nix outputs (the same ones
+# shipped as /usr/bin/ah), so the bundled CLI is self-contained on any distro and
+# passes the unified package's M25 portability gate. A glibc `cargo build` of
+# them (`build-cli-linux-x64`, linked against the Nix glibc) was overwritten
+# unused, after 1 h 25 m and 2 h 30 m in the two jobs that ran it in release
+# dry run 44049785248. The
+# Background Process is staged alone from its portable Nix output. Build the
+# glibc binaries with `just build-cli-linux-x64` when you need them.
+build-electron-linux-x64: electron-build-webui build-appimage-toolset
     @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
-    # electron-builder bundles target/x86_64-unknown-linux-gnu/release/{ah,...} into
-    # the app's resources/cli/. Those are raw `cargo build` outputs linked against the
-    # Nix glibc (interpreter under /nix/store) and would fail the unified package's M25
-    # portability gate. Overwrite them with the portable musl-static binaries (the same
-    # ones shipped as /usr/bin/ah) so the bundled CLI is self-contained on any distro.
-    @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
+    bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64 --background-only
+    @echo "Staging the portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
@@ -8437,6 +8458,37 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64 build-appimag
 [positional-arguments]
 stage-electron-linux-portable-cli-x64 *args:
     @"{{root-dir}}/scripts/stage-electron-linux-portable-cli.sh" "$@"
+
+# The hand-over of the Electron Linux x64 app from the release job that builds
+# it to the Linux packages job (BPP-M2m; specs/Packaging.md § "WebUI embedding
+# and verification", Build contract; scripts/electron-linux-app-artifact.py).
+#
+# Record the release CLI derivations the app will carry. Run on a clean tree,
+# before `build-electron-linux-x64`: the release outputs refuse a dirty tree at
+# evaluation, and the Electron build rewrites a tracked file.
+record-electron-linux-x64-derivations output:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" derivations --output "{{output}}"
+
+# Pack electron-app/release/<version>/linux-unpacked as the electron-linux-x64-app
+# artifact (tar archive and manifest) in <output-dir>.
+pack-electron-linux-x64-app derivations output-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" pack --derivations "{{derivations}}" --output-dir "{{output-dir}}"
+
+# Check the electron-linux-x64-app artifact in <artifact-dir> against this
+# checkout (archive digest, commit, version, a fresh evaluation of the
+# derivations: clean tree, before any WebUI embed), then unpack the app at
+# electron-app/release/<version>/linux-unpacked.
+unpack-electron-linux-x64-app artifact-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}"
+
+# Refuse a unified agent-harbor .deb, .rpm, .apk or Arch package in <dist> whose
+# Electron tree is not the app the manifest describes.
+verify-unified-electron-app manifest dist="dist":
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" verify-unified --manifest "{{manifest}}" --dist "{{dist}}"
+
+# The hand-over's own tests (real tar, unpack and nfpm packages).
+test-electron-linux-app-artifact:
+    @python3 "{{root-dir}}/tests/electron_linux_app_artifact_test.py"
 
 # Build Electron for Linux arm64 (AppImage, .deb, .rpm)
 # The tools electron-builder 26 would otherwise download, which are dynamically

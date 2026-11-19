@@ -23,8 +23,11 @@ vi.mock('../../../lib/api', () => ({
     listSessions: () => Promise.resolve({ items: [] }),
   },
 }));
+vi.mock('@solidjs/router', () => ({
+  useSearchParams: () => [{}, () => undefined],
+}));
 vi.mock('../changes-slot', () => ({
-  createChangesSidebarSlot: () => ({ component: () => null, mocked: () => [] }),
+  createHomeChangesApi: () => ({ mocked: () => [] }),
 }));
 
 import { createLiveHomeServices } from '../live-services';

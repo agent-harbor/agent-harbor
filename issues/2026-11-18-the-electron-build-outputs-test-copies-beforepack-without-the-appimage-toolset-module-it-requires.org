@@ -1,0 +1,58 @@
+#+TITLE: The Electron build outputs test copies beforePack.cjs without the AppImage toolset module it requires
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 2aeafcdd2b7 (bg-packaging; =just test-electron-build-outputs --contract-only=, home-pc, inside the dev shell), found during BPP-M2m
+  :area: =tests/electron_build_outputs_test.py= (=before_pack_hook_refuses_incomplete_build=), =electron-app/build-resources/beforePack.cjs=, =electron-app/build-resources/appimage-toolset.cjs=
+  :END:
+
+* Observed
+
+  The case =before_pack_hook_refuses_incomplete_build= fails before it
+  reaches what it checks:
+
+  #+begin_example
+  Error: Cannot find module './appimage-toolset.cjs'
+  Require stack:
+  - /tmp/.../build-resources/beforePack.cjs
+  #+end_example
+
+  The case copies only =beforePack.cjs= and =check-build-outputs.mjs= into a
+  temporary layout and runs the hook there. Since 57fcf2dfbc3 (design D,
+  BPP-M2i) =beforePack.cjs= also requires =./appimage-toolset.cjs=, which the
+  case does not copy. The other four cases pass. The failure is the same on
+  2aeafcdd2b7 with no BPP-M2m change applied.
+
+* Expected
+
+  The case runs the real hook in a layout that has every module the hook
+  loads, and proves that it refuses a build missing an expected output
+  (=electron_build_outputs_test.py= header). On Linux the hook also refuses a
+  build without =APPIMAGE_TOOLS_PATH= (specs/Packaging.md § "The AppImage
+  runtime and the electron-builder toolset"), so the fix must give the case
+  a toolset or run it for a platform that needs none, without weakening
+  either refusal.
+
+* Evidence
+
+  =just test-electron-build-outputs --contract-only= inside the dev shell
+  (=nix develop=), on a scratch worktree of 2aeafcdd2b7 with no BPP-M2m
+  change: =PASS= for =check_refuses_each_missing_output=,
+  =expected_outputs_cover_what_the_main_process_loads=,
+  =build_scripts_do_not_mask_failure= and
+  =release_recipes_run_the_complete_build=; =FAIL
+  before_pack_hook_refuses_incomplete_build= with the =Cannot find module
+  './appimage-toolset.cjs'= error above. Reproduced independently by the
+  BPP-M2m reviewer on 2026-11-18. That 57fcf2dfbc3 introduced the =require=
+  is read from =git log -S appimage-toolset.cjs -- electron-app/build-resources/beforePack.cjs=,
+  not bisected.
+
+* Related
+
+  - BPP-M2i (design D) in
+    [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][the BPP milestones]],
+    which added the toolset module.
+  - specs/Packaging.md § "The AppImage runtime and the electron-builder
+    toolset".

@@ -420,7 +420,18 @@ function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
       ...(event.exit_code !== undefined ? { exitCode: event.exit_code } : {}),
       duration: 0, // Duration not provided in SSE events; could be calculated from timestamps
       // Extended properties from M0.3 event types
-      pipelineStages: event.pipeline_stages,
+      // The wire's snake_case stages, as RanCard reads them: each stage's
+      // command coloured by its own exit, the bytes on each pipe.
+      ...(event.pipeline_stages
+        ? {
+            pipelineStages: event.pipeline_stages.map(stage => ({
+              command: stage.command,
+              exitCode: stage.exit_code,
+              outputBytes: stage.output_bytes,
+              skipped: stage.skipped,
+            })),
+          }
+        : {}),
       outputMetrics: event.output_metrics,
     },
   };

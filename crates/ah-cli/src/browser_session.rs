@@ -539,6 +539,7 @@ pub(crate) async fn execute_in_daemon(
         viewport: viewport_size(target.viewport),
         include_body: options.include_body,
         acts_on_current_page: target.acts_on_current_page,
+        site_pack: options.session_site_pack.clone(),
     };
     match target.client.run(&request).await {
         Ok(outcome) => {

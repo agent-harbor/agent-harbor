@@ -82,6 +82,9 @@ members = [
   # ingest service. Pure by default; it must never depend on ah-credentials.
   "crates/ah-breakage-report",
   "crates/ah-browser-detect",
+  # The cache algebra backend contract, reference backends, artifact records
+  # and conformance suite (Named Starting Points, NSP2)
+  "crates/ah-cache-algebra",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-cloud-adapter-noop",
@@ -555,6 +558,7 @@ ah-badge-attribution = { path = "./crates/ah-badge-attribution" }
 ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
+ah-cache-algebra = { path = "./crates/ah-cache-algebra" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }

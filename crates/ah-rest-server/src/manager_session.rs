@@ -490,4 +490,51 @@ mod turn_tests {
         };
         assert!(turn_of(&host, "s").await.is_err());
     }
+
+    /// A Manager decision longer than the recorder's old 200-character bound
+    /// reaches the evaluation whole. The fork's reply is projected into its
+    /// session events by the recorder, as a native session's agent message
+    /// is (`ah_agents::session_watchers::recorder_ingest`), read back as the
+    /// evaluation reads it ([`reply_text`]), and its last JSON object is the
+    /// decision ([`ah_manager_agent::decision::ManagerAction::parse`]). With
+    /// the 200-character bound the JSON at the reply's end was cut off and
+    /// nothing parsed (`specs/AHR-Event-Fusion.md`, the bounded REST
+    /// representation).
+    #[tokio::test]
+    async fn a_long_manager_reply_is_parsed_whole() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+        use ah_manager_agent::decision::{ManagerAction, ManagerActionKind};
+
+        let message = format!("steer {}", "x".repeat(600));
+        let reply = format!(
+            "{} The leaf is on track. {}",
+            "Reasoning about the session. ".repeat(40),
+            serde_json::json!({"action": "continue", "message": message})
+        );
+        assert!(reply.chars().count() > 1_500, "longer than the old bound");
+        let native = SessionFileEvent::new(
+            "reply".to_string(),
+            SessionEntryType::AgentMessage {
+                content: reply,
+                is_thinking: false,
+            },
+            0,
+            ah_core::observed_events::AgentType::ClaudeCode,
+        );
+        let projected =
+            ah_agents::session_watchers::recorder_ingest::native_session_file_event_to_api_event(
+                &native,
+            )
+            .expect("an agent message is projected");
+        let host = Ended {
+            events: vec![projected, SessionEvent::status(SessionStatus::Completed, 2)],
+            status: SessionStatus::Completed,
+        };
+        let Turn::Replied(events) = turn_of(&host, "s").await.expect("replied") else {
+            panic!("a completed session with an answer replied");
+        };
+        let action = ManagerAction::parse(&reply_text(&events)).expect("the decision parses");
+        assert_eq!(action.action, ManagerActionKind::Continue);
+        assert_eq!(action.message.as_deref(), Some(message.as_str()));
+    }
 }

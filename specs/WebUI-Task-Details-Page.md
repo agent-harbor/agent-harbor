@@ -33,10 +33,24 @@ row for secondary chips and actions. The row of controls, left to right:
 | 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
 
 The info row (`task-details-header-info`) holds the agent badge, the health
-chips, the pending-feedback badge, the starting-point, maintenance and image
-cleanup chips, the session and branch selectors, Share, Open in IDE, export,
-the LLM traffic link and the status-row chips of [WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity) (cost, spending rate, runway and context, each opening its popup). It is a separate wrapping row, so a chip can never be
+chips, the pending-feedback badge, the session and branch selectors, Share,
+Open in IDE, export, the LLM traffic link and the status-row chips of [WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity) (cost, spending rate, runway and context, each opening its popup). It is a separate wrapping row, so a chip can never be
 painted over the breadcrumb, whatever the width.
+
+☐ Amended (operator, 2026-11-18): "The starting point is a timeline event."
+The starting-point, maintenance and image-cleanup chips are gone from the info
+row and the status bar. A session that started from a starting point opens its
+activity timeline (Rich Text) with a STARTED event, before its own events:
+"Started from _starting point_ · build _commit_ _state_ · image _artifact_",
+in the timeline's event-card style beside EDITED and RAN. Its expand control
+shows what the chips' tooltips carried (the selection, the artifact, the
+fallback reason, the build's repository, ref, message, commits and retries,
+the image cleanup's counts). The build (branch maintenance) is raised on the
+event only while it is in flight or failing, the image cleanup only while it
+is pending or failed. The page reads `GET
+/api/v1/starting-points/branch-maintenance/status` and `GET
+/api/v1/starting-points/gc/status` once per such session, never polled, and
+neither for a session that did not start from a starting point.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
 except `/tasks/<id>`, which supplies the header above. The row of controls is a
@@ -136,6 +150,19 @@ removed or recorded as a decision in the PRD.
 ✓ Implemented (see the adoption table below for how each is checked).
 
 In the Terminal view the Instructions Card is not rendered.
+
+☐ Amended (operator, 2026-11-19): the card keeps its bottom row in the
+Terminal view. The operator: "The Rich Text / Terminal / LLM Traffic toggle
+can be placed at the bottom of the instruction card. When I choose Terminal
+or LLM traffic, the bottom row stays, but the rest of the instruction input
+box disappears (the focus is moved to the terminal where its own input box
+will receive my input)." The bottom row is, left to right: the view switch,
+the spend indicator (its popup holds the choice of agents), flexible space,
+the context indicator, and in Rich Text only the composer's buttons (attach
+files, record a voice message, the launch options) and Go. The spend and
+context indicators and their popups are the status row's chips (WPAR-AREQ1,
+WPAR-AREQ2), moved here from the page status bar. The downloads moved to the
+Share popup's Download section; the view switch has no line of its own.
 
 - _Rationale:_ the operator: "When the terminal is displayed, the agent
   instructions card at the bottom of the screen doesn't need to be displayed

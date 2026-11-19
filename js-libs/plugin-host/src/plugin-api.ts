@@ -52,6 +52,13 @@ export type ContributionEventHandler = (event: ContributionEvent) => void | Prom
 // re-exported, to keep a single export site).
 import type { ProviderRef, RepoRef } from './services.js';
 import type { PanelSpan } from './panel-span.js';
+import type { PluginOptionValues } from './plugin-options.js';
+
+/**
+ * A handler a plugin registers to learn that its options changed (protocol 1.2).
+ * It receives the new resolved object, which is also `ctx.options` by then.
+ */
+export type OptionsChangedHandler = (options: PluginOptionValues) => void | Promise<void>;
 
 /**
  * A provider's `service/invoke` handler (X4/X5). Runs **in the provider's own
@@ -86,6 +93,24 @@ export type WebhookHandler = (event: string, payload: unknown) => void | Promise
 export interface PluginContext {
   readonly pluginId: string;
   readonly clock: FixedClock;
+  /**
+   * The plugin's settings (protocol 1.2; specs/Plugin-Framework.md § Plugin
+   * Options): a frozen object holding, for every option the manifest declares,
+   * the value configured for this worker's tenant under
+   * `extensions.<name>.options.<key>` or else the option's default. Keys with
+   * neither are absent and undeclared keys are never passed; a `duration`
+   * stays the string as written. A shared-tier worker sees the defaults only.
+   * The host replaces the object when the values change (see
+   * {@link onOptionsChanged}), so read it when needed rather than caching it.
+   */
+  readonly options: PluginOptionValues;
+  /**
+   * Register a handler the host calls, after replacing {@link options}, with the
+   * new object whenever a configuration change alters this worker's resolved
+   * options. The worker is not restarted: the plugin keeps its state and applies
+   * the change itself (a new poll interval, a new repository list).
+   */
+  onOptionsChanged(handler: OptionsChangedHandler): void;
   /** Register one panel contribution. Returns its fully-qualified id. */
   registerPanel(panel: PanelContribution): string;
   /** Push a static/streamed HTML frame to a contribution's WebUI box. */
@@ -255,8 +280,11 @@ export type WorkerToHost =
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
-  | { type: 'activate'; pluginId: string; clock: FixedClock }
+  | { type: 'activate'; pluginId: string; clock: FixedClock; options?: PluginOptionValues }
   | { type: 'event'; event: ContributionEvent }
+  // Protocol 1.2: the worker's resolved options changed (replaces `ctx.options`
+  // and runs the plugin's `onOptionsChanged` handlers).
+  | { type: 'optionsChanged'; options: PluginOptionValues }
   // X5:
   | { type: 'providersList'; queryId: string; providers: ProviderRef[] }
   | { type: 'serviceResponse'; callId: string; ok: boolean; value?: unknown; error?: string }

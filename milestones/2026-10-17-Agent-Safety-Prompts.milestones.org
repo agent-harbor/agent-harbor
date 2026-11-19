@@ -1701,16 +1701,17 @@
     and now the sweep.
 
 *** Outstanding Tasks
-    ONE thing, and it is not a step left half-done inside what S4 built.
-    **Three reasons S4's `:status:` is `partially_completed` and not
-    `completed`**, and a milestone may only claim `completed` when every linked
-    verification test is `passing`: the `find … -delete` deliverable is open
-    (item 2); the in-guest capstone the operator tied S4's completion to could
-    not be re-run on this host, for a disk shortfall stated with its numbers
-    below; and `the_spec_records_what_the_measurement_found` is `pending`
-    rather than `passing` --- its assertion holds now that the amendment is
-    landed, but it could not be BUILT here, because another session's
-    `platform/` checkout does not compile.
+    **Nothing is outstanding inside S4.** Every one of its 14 linked
+    verification tests is `passing`, which is what `:status: completed`
+    requires. The three things that stood between S4 and that status each have
+    an answer recorded above: the spec amendment is landed (item 1); the
+    `find … -delete` deliverable is measured and driven through the agent's own
+    Bash tool (item 2); and the in-guest capstone is green on home-pc, under
+    the full 64 GiB host-storage reserve, in the
+    `e2e_claude_safety_prompts_layered` entry. The related work that remains is
+    scoped as its own milestones: S6 for the branch/overlay write model and the
+    end-of-session review, S7 for Claude Code's in-process deletions on its own
+    tool path.
 
     **1. The spec amendment is LANDED.** The operator approved it 2026-11-16
     and it is on =agents=, with one operator decision folded into it as an
@@ -1883,8 +1884,9 @@
     =9b6bca1795a23af0= is
     =held: checkout /home/zahary/ah/lsm-b/agent-harbor-wt-lsm4=, whose
     =run-test-suite.sh= was running during this work --- and the operator has
-    confirmed the other is =fsa-mgr='s session archive. So the capstone was NOT forced and S4 stays
-    =partially_completed=. Teardown of the refused attempt was clean: no
+    confirmed the other is =fsa-mgr='s session archive. So the capstone was NOT forced on that host; it
+    ran green later on home-pc, recorded in the
+    =e2e_claude_safety_prompts_layered= entry above. Teardown of the refused attempt was clean: no
     libvirt domain was left (=virsh list --all= empty), the runtime directory
     was reclaimed to 20 KB, and no stray =ah-safety-*= or
     =~/.ah-safety-home-probe-*= directory remained.

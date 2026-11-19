@@ -11497,6 +11497,130 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    mod library_logs {
+        //! MACSB-AREQ3 (`specs/Sandboxing/Local-Sandboxing-on-macOS.md`):
+        //! `~/Library/Logs` stays readable and writable in the macOS default
+        //! sandbox, Agent Harbor's own logs there included.
+        use super::*;
+        use crate::test_env::{EnvSnapshot, TestUserProfile};
+
+        /// The profile `configure_macos_launcher` builds (the base of `ah
+        /// sandbox`'s approach 2 and of `ah <agent>`), with Agent Harbor's
+        /// hidden set denied as both arms deny it, lets the workload read
+        /// `agent-harbor.log`, append to it, create another log and a log
+        /// directory under `~/Library/Logs`; and neither hidden set names a
+        /// path there. Enforced by the kernel: the command runs under the
+        /// profile through `sandbox-exec`.
+        ///
+        /// The home is made beside this test binary, outside every location
+        /// the profile grants writes to on its own (`/tmp`, `/var/folders`,
+        /// `/dev`, the workspace), and the command also tries to write a
+        /// sibling of `Logs`: that write must fail, so the logs are writable
+        /// by their own grant, not by an accident of where the home is.
+        ///
+        /// Ablation: drop the `~/Library/Logs` allowance from
+        /// `configure_macos_launcher` and the append fails (exit 11).
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        #[serial_test::serial(env)]
+        fn the_default_profile_keeps_library_logs_read_write() {
+            let _env = EnvSnapshot::take();
+            let _profile = TestUserProfile::enter();
+            let beside_binary = std::env::current_exe()
+                .expect("test binary path")
+                .parent()
+                .expect("test binary directory")
+                .to_path_buf();
+            let home_root = tempfile::Builder::new()
+                .prefix("ah-library-logs-home-")
+                .tempdir_in(&beside_binary)
+                .expect("home beside the test binary");
+            let home = home_root.path().canonicalize().expect("canonical home");
+            for granted in [
+                "/tmp",
+                "/private/tmp",
+                "/var/folders",
+                "/private/var/folders",
+            ] {
+                assert!(
+                    !home.starts_with(granted),
+                    "the home {} is under {granted}, which the profile grants anyway",
+                    home.display()
+                );
+            }
+            let logs = home.join("Library").join("Logs");
+            let sibling = home.join("Library").join("Preferences");
+            std::fs::create_dir_all(&logs).expect("create Library/Logs");
+            std::fs::create_dir_all(&sibling).expect("create Library/Preferences");
+            std::fs::write(logs.join("agent-harbor.log"), "before\n").expect("seed the log");
+            let workspace = tempfile::tempdir().expect("workspace");
+            let workspace = workspace.path().canonicalize().expect("canonical workspace");
+            std::env::set_var("HOME", &home);
+
+            let hidden_by_ah_sandbox =
+                ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths();
+            let hidden_by_ah_agent = agent_harbor_hidden_state_paths(&[]);
+            for path in hidden_by_ah_sandbox.iter().chain(&hidden_by_ah_agent) {
+                assert!(
+                    !path.starts_with(&logs) && !logs.starts_with(path),
+                    "the hidden set names {}, which covers or is inside {}",
+                    path.display(),
+                    logs.display()
+                );
+            }
+
+            let script = r#"logs="$0"; other="$1"
+cat "$logs/agent-harbor.log" >/dev/null || exit 10
+printf 'appended\n' >> "$logs/agent-harbor.log" || exit 11
+printf 'nested\n' > "$logs/nested-ah.log" || exit 12
+mkdir -p "$logs/agent-harbor/worktree" || exit 13
+if printf x > "$other/probe" 2>/dev/null; then exit 20; fi
+exit 0"#;
+            let mut config = configure_macos_launcher(
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    script.to_owned(),
+                    logs.to_string_lossy().into_owned(),
+                    sibling.to_string_lossy().into_owned(),
+                ],
+                false,
+                Some(&workspace),
+                None,
+                &[],
+                ah_macos_launcher::MmapExecPolicy::Allow,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            for path in hidden_by_ah_sandbox.iter().chain(&hidden_by_ah_agent) {
+                config = config.deny_read(path.to_string_lossy().into_owned());
+            }
+            let output = ah_macos_launcher::stand_in_command(config)
+                .expect("the sandboxed command")
+                .output()
+                .expect("run the sandboxed command");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "the sandboxed command failed (10 read, 11 append, 12 create, 13 mkdir, \
+                 20 the control write outside Logs succeeded); stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(logs.join("agent-harbor.log")).expect("read the log"),
+                "before\nappended\n"
+            );
+            assert!(logs.join("nested-ah.log").is_file());
+            assert!(logs.join("agent-harbor").join("worktree").is_dir());
+            assert!(!sibling.join("probe").exists());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn create_exec_stub(dir: &Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 

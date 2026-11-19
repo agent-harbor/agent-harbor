@@ -63,13 +63,15 @@ function branch(
 }
 
 describe('sidebarTabs', () => {
-  it('orders AREQs, Spec Changes, Tests, Implementation Details, Code (RS-AREQ9)', () => {
-    expect(sidebarTabs({ keepImplementationDetails: true }).map(t => t.id)).toEqual([
-      'areqs',
-      'spec',
-      'tests',
-      'implementation',
-      'code',
+  it('orders AReqs, Specs, Implementation Details, Tests, Code (operator, 2026-11-19)', () => {
+    const tabs = sidebarTabs({ keepImplementationDetails: true });
+    expect(tabs.map(t => t.id)).toEqual(['areqs', 'spec', 'implementation', 'tests', 'code']);
+    expect(tabs.map(t => t.label)).toEqual([
+      'AReqs',
+      'Specs',
+      'Implementation Details',
+      'Tests',
+      'Code',
     ]);
   });
 
@@ -230,6 +232,11 @@ describe('chooseInitialTab (RS-AREQ13)', () => {
 
   it('falls back to AREQs when there is nothing at all', () => {
     expect(chooseInitialTab(none)).toBe('areqs');
+  });
+
+  it("falls back to the page's own Code view when it has one", () => {
+    expect(chooseInitialTab({ ...none, fallback: 'code' })).toBe('code');
+    expect(chooseInitialTab({ ...none, needsApproval: 1, fallback: 'code' })).toBe('areqs');
   });
 });
 

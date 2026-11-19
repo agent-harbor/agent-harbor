@@ -922,7 +922,11 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
   count. A feed whose turn was forwarded or refused leaves the entry unfed and the
   baseline unusable: the host starts a new one.
 - **Fork:** one launch per event, whose prompt is the event part (part 7), forking S
-  (`claude --resume S --fork-session`). It is the evaluation session, labelled
+  (`claude --resume S --fork-session --session-id F`). F is the fork's own
+  conversation, a new UUID the host picks for each fork. Claude Code writes the
+  fork's transcript as `F.jsonl`, and the fork's recorder follows that file from
+  the fork's own records (AHR-Event-Fusion.md rule 4, the fork exception;
+  operator, 2026-11-18). It is the evaluation session, labelled
   `ah.manager.role = evaluation`, so the scheduler sees it like a fresh spawn's.
 - Baseline and feed sessions carry `ah.manager.role = feed`. They are never inbox items
   and never evaluations, and each is ended once its turn is answered.
@@ -951,18 +955,24 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - ☐ Open: a fork is launched while spawns wait for one another, but the wait ends once
   its task exists, not once Claude Code has read S, so the next spawn's feed may append
   to S while that fork reads it.
-- ☐ Assumed, not yet shown: a fork's session events hold only its own turn, not the
+- ☐ Not yet shown live: a fork's session events hold only its own turn, not the
   baseline's fed turns its conversation was copied from (a fed turn's end would be
-  read as the evaluation's reply). The live end-to-end run checks it.
+  read as the evaluation's reply). The recorder forwards only the records of the
+  fork's transcript stamped at or after the fork's launch (AHR-Event-Fusion.md
+  rule 4, the fork exception). The live end-to-end run checks it.
 
 The host asks for these launches through the agent entry's `managerFeed` setting, which
 only the `manager` launch caller may set:
-`{ "conversation": S, "launch": "start" | "resume" | "fork", "stateDir": <path> }`. The
-executor renders it as the agent's own arguments (`-- --session-id S`, `-- --resume S`,
-`-- --resume S --fork-session`). The launcher hands the capture proxy the feed spec it
-describes: role `baseline` for a start or a resume, role `fork` for a fork. A passthrough
-`--session-id <uuid>` is the conversation the launcher pins. The launcher does not pin a
-second id over it.
+`{ "conversation": S, "launch": "start" | "resume" | "fork", "stateDir": <path> }`. A
+fork's setting also names its own conversation, `"forkConversation": F`. Only a fork may
+name one, and never S. The executor renders the setting as the agent's own arguments
+(`-- --session-id S`, `-- --resume S`, `-- --resume S --fork-session --session-id F`).
+A fork that names no F renders `-- --resume S --fork-session`, as before. The launcher
+hands the capture proxy the feed spec it describes: role `baseline` for a start or a
+resume, role `fork` for a fork, with F as the spec's `fork_conversation`. The launcher
+refuses a fork whose spec names F while its arguments fork under another id or none. A
+passthrough `--session-id <uuid>` is the conversation the launcher pins, a fork's F
+included. The launcher does not pin a second id over it.
 
 Task creation refuses the setting from any other caller. The launch itself also
 refuses it unless the session's execution contract was admitted for the caller

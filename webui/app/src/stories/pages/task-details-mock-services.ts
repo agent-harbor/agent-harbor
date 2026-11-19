@@ -21,9 +21,15 @@
  */
 
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
+import {
+  createBranchSessionFixture,
+  createMockChangesApi,
+  type MockChangesFixture,
+} from '../../components/changes-sidebar/changes-mock';
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
+  FeedbackResponseItem,
   MilestoneProgressResponse,
   Session,
   SessionEvent,
@@ -35,12 +41,12 @@ import type {
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
 import { ApiClientError } from '@agent-harbor/rest-client';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
-import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
-import { createSessionListStore } from '../../state/session-list-store';
+import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
-import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
@@ -54,7 +60,6 @@ import {
   mockFileDiffs,
   mockSession,
   mockStartingPointImageGcStatus,
-  mockTaskList,
 } from '../fixtures/task-details';
 
 /** Everything a story varies: the task, its sessions, its events and its neighbours. */
@@ -69,8 +74,6 @@ export interface TaskDetailsFixture {
   events: SessionEvent[];
   /** The unified diff of each modified file, by path. */
   fileDiffs: Record<string, string>;
-  /** The left sidebar's other sessions. */
-  sidebar: ChatHistorySessionItemDto[];
   /** Which centre view opens. */
   centerView: CenterView;
   /** Capabilities of the deployment. */
@@ -97,6 +100,14 @@ export interface TaskDetailsFixture {
   fileContents?: Record<string, string>;
   /** Files that are binary at the head: their type and bytes (the binary preview). */
   binaryFiles?: Record<string, { contentType: string; bytes: Uint8Array }>;
+  /** The right sidebar's data (the changes sidebar); none: the OAuth2 branch's. */
+  changes?: MockChangesFixture;
+  /**
+   * The task's feedback requests (`GET /api/v1/tasks/{id}/feedback`); the
+   * pending ones show as rows above the instructions card, and answering one
+   * (`respondToFeedback`) marks it answered. Absent: none.
+   */
+  feedback?: FeedbackResponseItem[];
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -325,21 +336,6 @@ export const LOCAL_CAPABILITIES: PlatformCapabilities = {
   pdfExport: false,
 };
 
-/** A sidebar item for a coding session, as the history API lists it. */
-function sidebarItem(id: string, title: string, createdAt: string): ChatHistorySessionItemDto {
-  return {
-    id,
-    sessionKind: 'coding',
-    provider: 'agent-harbor',
-    externalId: id,
-    title,
-    createdAt,
-    updatedAt: createdAt,
-    turnCount: 0,
-    encryptedAtRest: false,
-  };
-}
-
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
 const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
@@ -389,18 +385,42 @@ export function defaultTaskDetailsFixture(
     events: withBinaryFileEdit(mockEvents, sessionId),
     fileDiffs: { ...mockFileDiffs, [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF },
     binaryFiles: { [BINARY_FIXTURE_PATH]: { contentType: 'image/png', bytes: FIXTURE_PNG } },
-    sidebar: mockTaskList
-      .filter(entry => entry.sessionId !== sessionId)
-      .map(entry =>
-        sidebarItem(entry.sessionId ?? entry.prompt, entry.prompt, '2026-01-26T09:00:00Z'),
-      ),
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
     timeline: recentTimeline(sessionId),
     milestones: oauth2Milestones,
     terminalLines: terminalTranscript,
+    feedback: oauth2FeedbackRequests(sessionId),
+    // The spend and context indicators of the instructions card's bottom row.
+    usageSummaries: [planSessionSummary()],
     ...overrides,
   };
+}
+
+/** The OAuth2 session's open feedback requests: a choice and a question. */
+export function oauth2FeedbackRequests(sessionId: string): FeedbackResponseItem[] {
+  return [
+    {
+      id: 'fb-token-store',
+      taskId: 'task-oauth2',
+      sessionId,
+      type: 'options',
+      question: 'Where should the refresh tokens be stored?',
+      options: [
+        { id: 'redis', label: 'Redis, with a TTL per token' },
+        { id: 'postgres', label: 'Postgres, in the sessions table' },
+      ],
+      status: 'pending',
+    },
+    {
+      id: 'fb-rotation-window',
+      taskId: 'task-oauth2',
+      sessionId,
+      type: 'question',
+      question: 'How long may a rotated refresh token still be accepted?',
+      status: 'pending',
+    },
+  ] as FeedbackResponseItem[];
 }
 
 /** A promise that rejects with a message naming the call the fixture does not answer. */
@@ -436,6 +456,14 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
   let branchCount = 0;
   let shareCount = 0;
   const shares: ShareGrant[] = [];
+  // The feedback requests answered here.
+  const answered = new Map<string, unknown>();
+  const feedback = (): FeedbackResponseItem[] =>
+    (fixture.feedback ?? []).map(item =>
+      answered.has(item.id)
+        ? { ...item, status: 'answered', response: answered.get(item.id) }
+        : item,
+    );
   const now = () => new Date().toISOString();
   const momentSnapshot = (momentId: string | undefined) =>
     fixture.timeline?.moments.find(moment => moment.id === momentId)?.snapshotId ??
@@ -477,7 +505,10 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       footprint: { snapshotCount: 0, totalNominalBytes: 0 },
     }),
     getTaskMilestones: async () => fixture.milestones ?? { files: [] },
-    listFeedback: async () => ({ items: [] }),
+    listFeedback: async (_taskId: string, query?: { status?: string }) => {
+      const items = feedback().filter(item => !query?.status || item.status === query.status);
+      return { items, total: items.length };
+    },
     listSessionFiles: async () => ({ items: [] }),
     diffSessionFile: async (_id: string, path: string) => ({
       diff: fixture.fileDiffs[path] ?? '',
@@ -584,7 +615,7 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
         snapshot: snapshotRef(snapshotId),
       };
     },
-    // Create Branch: a new session from the moment, added to the task's sessions.
+    // Fork here: a new session from the moment, added to the task's sessions.
     branchSessionFromMoment: async (id: string, request: { momentId?: string; name?: string }) => {
       branchCount += 1;
       const snapshotId = momentSnapshot(request.momentId);
@@ -642,12 +673,10 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
         ts: now(),
       } as SessionEvent);
     },
-    respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => ({
-      id: feedbackId,
-      taskId,
-      status: 'answered',
-      response: body.response,
-    }),
+    respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => {
+      answered.set(feedbackId, body.response);
+      return { id: feedbackId, taskId, status: 'answered', response: body.response };
+    },
     reclaimSessionFsSnapshots: async (_id: string, request: { snapshotIds: string[] }) => ({
       deleted: request.snapshotIds,
       rejected: [],
@@ -793,13 +822,16 @@ export function createMockTaskDetailsServices(
     api: createMockApi(fixture, bus),
     events: bus.subscribe,
     history: {
-      facets: async () => emptyHistoryFacets(),
       detail: async () => ({ detail: null, stepUp: null }),
     },
-    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async () => ({
-      ok: true,
-      items: fixture.sidebar,
-    })),
+    // The left sidebar's stand-in, the very one the home page's stories inject.
+    sidebar: createStandInWorkspaceSidebarServices({
+      navigate: path => {
+        navigated.push(path);
+      },
+    }),
+    // The composer's microphone: a clip as long as the recording lasted.
+    voice: createStandInVoiceRecorder(),
     // The sessions terminal links may name; the fixture lists this task's own.
     terminalLinkDirectory: createSessionLinkDirectoryStore({
       listSessions: async () => [fixture.session],
@@ -829,5 +861,35 @@ export function createMockTaskDetailsServices(
     platform: { capabilities: () => fixture.capabilities },
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: createFakeWorkspaceSwitcher(),
+    // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
+    // (approve, reword, reject and comments change what later reads return).
+    changes: createMockChangesApi({
+      fixture:
+        fixture.changes ??
+        createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
+    }),
+  };
+}
+
+/**
+ * The composer's voice recorder stand-in: no microphone; a recording yields a
+ * clip as long as it lasted (at least a second), 16 kHz mono PCM16 sized.
+ */
+export function createStandInVoiceRecorder(now: () => number = Date.now): VoiceRecorder {
+  let clips = 0;
+  return {
+    start: async () => {
+      const started = now();
+      return {
+        stop: async () => {
+          const durationMs = Math.max(1000, now() - started);
+          return {
+            name: `voice-${++clips}.wav`,
+            sizeBytes: 44 + Math.round((durationMs / 1000) * 16_000) * 2,
+            durationMs,
+          };
+        },
+      };
+    },
   };
 }

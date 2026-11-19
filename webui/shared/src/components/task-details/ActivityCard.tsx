@@ -49,7 +49,8 @@ export type ActivityCardTypeLabel =
   | 'sub-agent'
   | 'delegation'
   | 'orchestration'
-  | 'llm-request';
+  | 'llm-request'
+  | 'started';
 
 /**
  * Props for the ActivityCard component.
@@ -68,7 +69,7 @@ export interface ActivityCardProps {
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
   /** Index in the timeline (used for alternating backgrounds) */
-  index?: number;
+  index?: number | undefined;
   /** Children content for the card body */
   children: JSX.Element;
   /** Callback when copy button is clicked */
@@ -112,6 +113,7 @@ function getCardIcon(type: ActivityCardTypeLabel): string {
     delegation: '📡',
     orchestration: '🎯',
     'llm-request': '🔮',
+    started: '⚑',
   };
   return icons[type] ?? '📝';
 }
@@ -140,6 +142,7 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     delegation: 'text-teal-400 border-teal-400/30',
     orchestration: 'text-amber-400 border-amber-400/30',
     'llm-request': 'text-sky-400 border-sky-400/30',
+    started: 'text-brand border-brand/30',
   };
   return colors[type] ?? 'text-secondary border-gray-400/30';
 }
@@ -232,7 +235,10 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               </>
             }
           >
-            <span class="min-w-0 text-xs font-semibold text-primary break-words">
+            <span
+              class="min-w-0 text-xs font-semibold text-primary break-words"
+              data-testid="card-sender"
+            >
               {props.senderName}
             </span>
             <Show when={props.actionLabel}>

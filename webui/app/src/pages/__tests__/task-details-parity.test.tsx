@@ -21,6 +21,7 @@
  * the page's children read.
  */
 
+import { AppFrame } from '../../components/layout/AppFrame';
 import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import type { JSX } from 'solid-js';
@@ -62,18 +63,24 @@ async function renderAtRoute(
   );
   // ...and the Manager hook's first read of the task's sessions arrived (the live-agents row).
   await screen.findByTestId('active-agents-row');
-  // ...and the modified files the events describe were listed with their diffs.
-  if (options.filesPanel) await screen.findAllByTestId('file-diff-header');
+  // ...and the right sidebar (the changes sidebar) read its scope and opened on what needs
+  // the operator (RS-AREQ13).
+  if (options.filesPanel) await screen.findAllByTestId('areqs-needs-approval');
+  // ...and the usage stream's frame reached the spend chip (no "$ —" left).
+  await waitFor(() => expect(screen.getByTestId('status-chip-cost').textContent).not.toBe('$ —'));
   return root;
 }
 
 function routePage(): JSX.Element {
   // The app gives the route an inbox (its InboxProvider); the stories give the fake one.
+  // The app frame, as the `(app)` layout gives it: the page's status bar is its footer's.
   return (
     <FakeInboxProvider>
-      <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
-        <TaskDetailsRoute />
-      </TaskDetailsServicesProvider>
+      <AppFrame>
+        <TaskDetailsServicesProvider services={createMockTaskDetailsServices(fixture)}>
+          <TaskDetailsRoute />
+        </TaskDetailsServicesProvider>
+      </AppFrame>
     </FakeInboxProvider>
   );
 }

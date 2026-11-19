@@ -765,6 +765,16 @@ preparation at three abort points (after the clone, after parking, after
 verification); a build without debug assertions contains no abort point and ignores
 the control variable.
 
+Publishing a baseline has two halves (`SessionViewStore::build_baseline`, which
+checks every repository's layout and commit and runs the recipe, and
+`publish_built_baseline`, which captures the built root and writes the baseline
+record last); only the first half's result reaches the second, so a baseline is
+never captured from a root whose recipe did not finish. The preparation of a named
+starting point runs its cache backend and records its artifacts between them, and
+adds four abort points of its own with the same control and the same release-build
+guarantee ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"Crash recovery").
+
 On a provider without same-filesystem copy-on-write clones, fall back to
 materializing only the selected closure into a fresh directory and report the
 slower path; never copy and then delete excluded repositories. The session reports

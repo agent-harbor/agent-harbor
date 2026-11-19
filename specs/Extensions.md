@@ -1030,8 +1030,11 @@ syntax is checked: a consumer that needs a floor (a schedule's one-minute
 precision) applies it. The schema-driven forms validate it as they validate
 `int`.
 
-☐ **`json`** (2026-11-11, operator decision recorded as
-[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2)) is the type for a
+🚧 **`json`** (2026-11-11, operator decision recorded as
+[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2); built 2026-11-17 for
+a plugin manifest's `options`, not yet for an Extension's `[[options]]`, so
+`ah extensions options --set` and the `${options.<key>}` refusal below are
+still to come) is the type for a
 structured value, such as the promotion monitor's campaign map (a table from a
 session description to its repositories). Its value is any JSON value, a TOML
 table or array in a configuration file, validated against the option's
@@ -1042,7 +1045,11 @@ no string form, so an Extension that interpolates it with `${options.<key>}`
 fails install-time validation, naming the option. The schema-driven forms edit
 it as text and validate it against `schema`.
 
-☐ **Options of UI plugins** (2026-11-11, the same decision). A
+🚧 **Options of UI plugins** (2026-11-11, the same decision; built 2026-11-17
+for a plugin installed on its own, see
+[Plugin-Framework → Plugin Options](Plugin-Framework.md#plugin-options); the
+merge into an enclosing Extension's schema under `[[ui_plugins]]` is not built
+yet). A
 [Plugin-Framework](Plugin-Framework.md) plugin declares its own options in its
 `ah-plugin.json` (`options`, with these fields and types except `secret-ref`)
 and the plugin host passes the resolved values to it
@@ -1177,6 +1184,135 @@ an installed pack, then a marketplace pack, before writing its own tool. A tool
 it writes is shaped as a site pack from the start, so promoting it later needs
 no rewrite.
 
+### The `[[site_packs]]` piece (SP1)
+
+Fixed by milestone SP1 (`milestones/2026-11-17-Site-Packs.milestones.org`);
+implemented in `crates/ah-extensions/src/site_pack.rs` (format, validation,
+hash, lookup), `crates/ah-rest-server/src/handlers/site_pack_approvals.rs`
+(the person's approval) and `crates/ah-cli/src/browser_site_pack.rs` (the
+gate `ah browser run-script --pack` runs).
+
+```toml
+# extension.toml
+[[site_packs]]
+name = "example-shop"            # lowercase letters, digits, '-'; unique in the Extension
+title = "Example Shop"           # optional display name
+class = "dealer-shop"            # a lowercase slug: dealer-shop, classifieds, hosting-console, bank-portal, ...
+domains = ["shop.example"]       # hosts the scripts may reach; each covers its subdomains
+login = "interactive"            # none | interactive | api-key
+terms_posture = "allows-reading" # allows-agents | allows-reading | forbids-agents
+terms_url = "https://shop.example/terms"   # optional
+# default_mode = "read-only"     # optional; absent = the mode terms_posture sets
+fixtures = ["fixtures/shop"]     # files or directories in the Extension; at least one
+health_check = { script = "search", url = "https://shop.example/" }
+
+[[site_packs.scripts]]
+name = "search"                  # run as `ah browser run-script --pack example-shop search`
+path = "scripts/search.js"
+description = "Search the catalog and capture the result listings."
+```
+
+**Validation on install.** `name`, `class`, `domains`, `login`,
+`terms_posture`, `fixtures`, `health_check` and `scripts` are required; a
+missing one fails the manifest parse with serde's "missing field" error naming it, and every
+other fault names the pack and the field (`site pack 'shop': domains must
+name at least one host`). Every install path runs it (`ah extensions
+add|install --from`, a Marketplace fetch, publishing, a built-in's
+discovery), and a refused pack leaves nothing in the store. `domains` are
+normalized like a profile's `siteModes` rule (no URL, port or wildcard; 1-64
+distinct hosts). `default_mode` may be stricter than the mode the terms
+posture sets (`allows-agents` → `agent`, `allows-reading` → `read-only`,
+`forbids-agents` → `operator-only`), never looser. `health_check.script`
+names one of the pack's scripts and `health_check.url` is an http(s) URL on a
+declared domain. Scripts and fixtures stay inside the Extension and are
+**payload**: captured with the manifest, so the Extension's content address
+(the complete-payload v2 framing) and its Marketplace signature cover them. A
+site pack is code-bearing, so its Extension is privileged.
+
+**The pack's version.** A person approves a **pack version**: its content
+hash, blake3 over the Extension's name and version, the pack's descriptor
+(canonical JSON, scripts list included) and the bytes of each script.
+Fixtures are test data the browser never runs, so they are left out. Any
+changed script or descriptor field, or a new Extension version, is a new hash.
+
+**Signed or approved.** `ah browser run-script --pack <pack> <script>` (or
+`--pack <extension>/<pack>`) finds the pack among the installed Extensions and, beneath them,
+the bundled ones (an unqualified name two Extensions declare is refused,
+naming both), and loads the bytes it will run through the payload capture.
+It runs the pack when the pack is **signed**:
+
+- bundled: a built-in Extension of the ah-lib chain trusted configuration
+  selects; or
+- installed from the Marketplace: its signature verified at install
+  (provenance `known-publisher`), and the bytes on disk still those that
+  verified (the recorded version identity equals the loaded one).
+
+Every other pack (a local `--from` install, which is how an organization's or
+a workspace's own pack enters the store, a hand-placed one, a Marketplace
+install whose bytes changed) runs only after a person approved its exact
+version. The approval is an approval request of
+[Interactive-Login-Requests APR-AREQ2](Interactive-Login-Requests.md), kept in
+the daemon's database: step kind `site_pack`, category `org.change`
+(below), `details` naming the pack, its hash, the Extension's version
+identity, the domains, scripts, default mode, terms posture and login
+method, and the Extension's directory as evidence. A person holding
+`org.change` decides it through
+`POST /api/v1/approval-requests/{id}/decision` or the inbox card; no agent
+can, and no session capability covers a `site_pack` step. Only the gate
+raises one: `POST /api/v1/approval-requests` refuses a `site_pack` step
+(`400`), so no caller words a card for a hash it chose. The gate raises a
+request when no request for that hash exists (or earlier ones expired, after 7
+days, or were withdrawn) and refuses the run with `SITE_PACK_UNAPPROVED`,
+naming the request; a pending request is reused, never duplicated; a rejected
+version stays refused without a new request (a changed pack is a new version
+and asks again). No session is parked on the request: the run has already
+been refused, and the agent runs the pack again once a person approved it.
+
+**Why `org.change`.** Approving a pack version admits code into what runs
+under the organization's logins. Of the
+[Organizational-Context](Organizational-Context.md) categories, that is the
+authority over the organization's own set, where its packs live (`.ah/org/`,
+SITE-AREQ1), and the organization's own pack would need the same grant to be
+changed there. It is deliberately not `publication.approve`: SITE-AREQ2
+reserves that grant for publishing a pack outward (milestone SP2), and one
+grant for both would let whoever may publish a pack also let its code run,
+and the reverse. No new category is added; the vocabulary of
+Organizational-Context stays closed. The approval-request handler accepts
+`org.change` for a `site_pack` step only, and a `site_pack` step with any
+other category is refused at decision time.
+
+**Credentialed profiles.** Every Agent Browser Profile counts as credentialed:
+profiles exist to keep a site's login, and Agent Harbor cannot tell from
+outside which cookies one holds. So the gate applies to every pack run.
+
+**Where the gate runs.** Outside every agent sandbox: in a person's
+`ah browser` at the terminal, or, for an agent session, in the daemon's
+browser host (`ah browser internal-run`), which loads the pack from the
+daemon's store and checks the daemon's database; the session only names the
+pack and the script (`BrowserRunRequest.site_pack`). A daemon that predates
+the field refuses it rather than running the pack unconfined.
+
+**Domains.** The run carries the pack's scope to the Electron automation host,
+which confines it to the declared domains in the same choke point that
+enforces the profile's site modes
+([Browser-Command.md § Site packs](Browser-Automation/Browser-Command.md#site-packs)).
+
+**Default mode.** Inside the pack's domains the operator's explicit site-mode
+rules hold; a declared domain the profile names no rule for gets the stricter
+of the profile's default and the pack's default mode (SITE-AREQ4). Writing
+the pack's default mode into a profile's `siteModes` when a pack is enabled is
+milestone SP4.
+
+**Audit.** Every gate decision (`run_allowed` with its basis: bundled,
+marketplace publisher, or the approving person; `run_refused` with its code)
+and every refused host (`domain_refused`) is appended to
+`<Extensions store>/site-pack-audit.jsonl` (`$AH_HOME/extensions/` when
+`AH_HOME` is set) and logged under the `ah_audit` tracing target.
+
+**Not in SP1.** Enablement of bundled packs (disabled until a person enables
+one) is SP4; promotion and publication are SP2; scheduled health checks are
+SP3.
+
 ## Extensions Marketplace
 
 The AH website gains an **Extensions Marketplace** to publish, browse, and
@@ -1213,8 +1349,9 @@ install Extensions. Design borrows the deferred adapter-marketplace framing
 
 An artifact consists only of `extension.toml`, every declared skill and readme,
 the complete trees of declared UI plugins (including code, assets, and empty
-directories), and Active Proxy nested manifests plus every referenced executable,
-resource and compatibility fixture. Unrelated root files are not published. The loader, publisher,
+directories), Active Proxy nested manifests plus every referenced executable,
+resource and compatibility fixture, and every site pack's scripts and fixtures
+(a fixture directory's complete tree). Unrelated root files are not published. The loader, publisher,
 verifier, and staging path share one bounded, immutable byte snapshot; none of
 these operations executes a plugin or install hook. Inspection of a UI manifest
 checks JSON and its nonempty string `id`; runtime compatibility remains a
@@ -1233,7 +1370,7 @@ overlap detection checks bounded ancestor prefixes and an ordered descendant
 range rather than comparing every declaration with every previous declaration.
 
 Skill-only bundles retain the original v1 content-address framing. Bundles with
-a readme, UI tree or Active Proxy part use the complete-payload v2 domain and sign all captured
+a readme, UI tree, Active Proxy part or site pack use the complete-payload v2 domain and sign all captured
 bytes, UI directories, and portable executable-file markers. A strict, bounded,
 generated `payload-metadata.toml` sidecar carries the canonical executable set
 across Windows and Unix; unknown, duplicate, out-of-payload, and non-file markers

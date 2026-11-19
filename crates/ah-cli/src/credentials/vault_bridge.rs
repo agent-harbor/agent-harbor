@@ -194,6 +194,46 @@ pub fn single_holder_not_materialized_reason() -> String {
     )
 }
 
+/// The code of an account envelope whose secret is a credential the vault
+/// records as retired or removed, which no device materializes
+/// ([`ah_credentials::vault_account::VaultSnapshot::inactive_carried_credential`]).
+pub const CREDENTIAL_NOT_ACTIVE: &str = "credential_not_active";
+
+/// The reason the secret of `credential` (whose effective state is `state`)
+/// is not materialized ([`CREDENTIAL_NOT_ACTIVE`]), naming the way back: a
+/// new credential minted into the account (Q85).
+pub fn credential_not_active_reason(
+    credential: &ah_credentials::vault_account::CredentialEntry,
+    state: ah_credentials::vault_account::EntryState,
+) -> String {
+    let agent = credential.account.agent.cli_arg();
+    format!(
+        "{CREDENTIAL_NOT_ACTIVE}: its credential {} is {} in the vault, and a retired or removed \
+         credential never becomes active again, so its secret is not written on this device; the \
+         account is listed with no credential. Mint a new one into it (`ah credentials mint \
+         --provider {agent} --account {}`)",
+        credential.credential.label,
+        state.as_str(),
+        credential.account.name
+    )
+}
+
+/// [`credential_not_active_reason`] for the live envelope `payload` when the
+/// secret it carries is a credential the vault (unlocked) retired or
+/// removed; `None` otherwise. Reads only that account's credential entries.
+pub fn inactive_carried_credential_reason(
+    vault: &mut Vault,
+    payload: &RegistryVaultPayload,
+) -> Result<Option<String>> {
+    if payload.tombstone || payload.credential.is_null() {
+        return Ok(None);
+    }
+    let snapshot = crate::credentials::vault_accounts::read_account_snapshot(vault, payload)?;
+    Ok(snapshot
+        .inactive_carried_credential(payload)
+        .map(|(credential, state)| credential_not_active_reason(credential, state)))
+}
+
 /// The reason `push` keeps a single-holder login that has a sealed copy from
 /// before decision Q59 ([`SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED`]).
 pub fn single_holder_not_resealed_reason() -> String {
@@ -777,7 +817,9 @@ fn pulled_tier(vault: &mut Vault, id: &str) -> String {
 /// object's ([`RegistryVaultPayload::to_account`]), and its credential is
 /// written to the key file first and the registry second. A deletion
 /// tombstone removes this device's copy, a holder tombstone retires local
-/// copies, a sealed copy of a single-holder login is refused (Q60), and an
+/// copies, a sealed copy of a single-holder login is refused (Q60), so is
+/// an envelope whose secret is a credential the vault retired or removed
+/// ([`CREDENTIAL_NOT_ACTIVE`]), and an
 /// existing local entry is reconciled by the freshness rules of
 /// [`materialize_into_registry`]. `previous` is the object's pre-pull
 /// snapshot, when the caller has one. Every outcome is in the returned
@@ -891,6 +933,17 @@ pub async fn register_account_object(
             single_holder_not_materialized_reason(),
             Vec::new(),
         );
+        return Ok(report);
+    }
+    // A live envelope whose secret is a credential the vault retired or
+    // removed (the account entry and its credential entries disagree:
+    // `VaultSnapshot::inactive_carried_credential`) is never materialized: a
+    // retired credential never becomes active again
+    // (`specs/Vault-Account-Credentials-Operations.md` § Retire and remove at
+    // both levels). The registry's view lists the account without a secret.
+    if let Some(reason) = inactive_carried_credential_reason(vault, &remote)? {
+        let tier = pulled_tier(vault, id);
+        report.refuse(label, tier, reason, Vec::new());
         return Ok(report);
     }
     if let Some(local) = &local {

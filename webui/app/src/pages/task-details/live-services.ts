@@ -8,84 +8,32 @@
  * `useTaskDetailsServices`; Storybook and tests provide a fake instead.
  */
 
+import { createBrowserVoiceRecorder } from '../../lib/voice/audio-capture';
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
 
 import { usePlatform } from '../../contexts/PlatformContext';
-import { isSignInRequired } from '../../lib/chat-history-access';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import { subscribeToSession } from '../../lib/sse-manager.js';
-import {
-  emptyHistoryFacets,
-  normalizeHistoryFacets,
-  type HistoryFacets,
-} from '@agent-harbor/webui-shared/lib/history-completion';
-import { createSessionListStore, type ListReadResult } from '../../state/session-list-store';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import {
   readCenterViewPreference,
   writeCenterViewPreference,
 } from '../../viewmodel/center-view-vm';
+import type { ChatHistorySessionDetailDto } from './history-types';
 import {
-  HistoryReadRefused,
-  type ChatHistorySessionDetailDto,
-  type ChatHistorySessionItemDto,
-  type ChatHistorySessionsResponseDto,
-} from './history-types';
+  createLiveWorkspaceSidebarServices,
+  routerUrlQuery,
+} from '../../components/sidebar/live-services';
 import type { TaskDetailsServices } from './services';
+import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
+import {
+  createLiveChangesApi,
+  withReviewRecordFallback,
+} from '../../components/changes-sidebar/changes-client';
+import { withMilestoneReviews } from '../../components/changes-sidebar/milestone-review';
 import type { StepUpRequirement } from '../../lib/data-access';
-
-/**
- * Lists sidebar sessions. `params` are the structured parameters of
- * `GET /api/v1/chat-history/sessions` (§7.1 of
- * `specs/Encrypted-Chat-History-Database.md`), as `historyQueryToRestParams`
- * maps them from the search box's query; no `kind` means both kinds.
- *
- * `signInRequired` is set when the daemon refused the request because this
- * WebUI has not signed in (SDS5), so the sidebar can say so instead of
- * showing an empty history. `stepUp` is set when the daemon asks for a
- * step-up before it serves more history (SDS6), so the page can prompt.
- */
-/**
- * The result of one history read for the sidebar's list store. Success carries
- * the items (an empty list is a real answer); a refusal or a transport error
- * carries the failure, so the store keeps the last good list.
- */
-async function readChatHistorySessions(
-  params: Record<string, string>,
-): Promise<ListReadResult<ChatHistorySessionItemDto>> {
-  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return { ok: true, items: [] };
-  }
-  try {
-    const search = new URLSearchParams(params);
-    const response = await window.fetch(`/api/v1/chat-history/sessions?${search.toString()}`);
-    if (!response) return { ok: false, error: new TypeError('No response') };
-    if (!response.ok) {
-      return {
-        ok: false,
-        error: new HistoryReadRefused(
-          response.status,
-          await isSignInRequired(response),
-          await stepUpRequirement(response),
-        ),
-      };
-    }
-    const data = (await response.json()) as ChatHistorySessionsResponseDto;
-    return { ok: true, items: Array.isArray(data?.items) ? data.items : [] };
-  } catch (error) {
-    return { ok: false, error };
-  }
-}
-
-/**
- * The sidebar's list, held for the whole app rather than per page (TDP-AREQ12,
- * TDP-AREQ14): a page that mounts finds the last list already here and paints
- * it on its first frame, instead of starting from empty and waiting for a read
- * that the next navigation may abort.
- */
-const sidebarSessionList = createSessionListStore(readChatHistorySessions);
 
 /**
  * The sessions terminal links may name (specs/WebUI-Terminal-Links.md
@@ -95,20 +43,6 @@ const sidebarSessionList = createSessionListStore(readChatHistorySessions);
 const terminalLinkDirectory = createSessionLinkDirectoryStore({
   listSessions: async () => (await apiClient.listSessions({ perPage: 200 })).items,
 });
-
-/** Completion and advanced-search values (`GET /api/v1/chat-history/facets`). */
-async function fetchChatHistoryFacets(): Promise<HistoryFacets> {
-  if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
-    return emptyHistoryFacets();
-  }
-  try {
-    const response = await window.fetch('/api/v1/chat-history/facets');
-    if (!response || !response.ok) return emptyHistoryFacets();
-    return normalizeHistoryFacets(await response.json());
-  } catch {
-    return emptyHistoryFacets();
-  }
-}
 
 /**
  * The transcript of `sessionId`, or `null`; `stepUp` is set when the daemon
@@ -143,9 +77,18 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
   return {
     api: apiClient,
     events: subscribeToSession,
-    history: { facets: fetchChatHistoryFacets, detail: fetchChatHistorySessionDetail },
-    sessionList: sidebarSessionList,
+    history: { detail: fetchChatHistorySessionDetail },
+    // The left sidebar, built as the home page builds it.
+    // Its history search is mirrored in `?q=`.
+    sidebar: createLiveWorkspaceSidebarServices(
+      path => navigate(path),
+      routerUrlQuery(
+        () => searchParams as Record<string, string | string[] | undefined>,
+        (next, options) => setSearchParams(next, options),
+      ),
+    ),
     terminalLinkDirectory,
+    voice: createBrowserVoiceRecorder(),
     preferences: {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),
@@ -172,5 +115,20 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
     },
     platform: { capabilities, signedInToHub: () => webSession() !== null },
     workspaceSwitcher: createLiveWorkspaceSwitcherServices(),
+    changes: createLiveTaskChangesApi(),
   };
+}
+
+/**
+ * The right sidebar's service (Task-Details-Review-Sidebar.md RS-AREQ9..14):
+ * the ledger and the branch's changes over REST (the review record when the
+ * session route answers 404), and the milestones the branch changes read
+ * through the session file route for the Tests and Implementation Details tabs.
+ */
+function createLiveTaskChangesApi(): ChangesApi {
+  return withMilestoneReviews(withReviewRecordFallback(createLiveChangesApi()), {
+    milestoneFiles: async sessionId =>
+      (await apiClient.getTaskMilestones(sessionId)).files.map(file => file.path),
+    read: async (sessionId, path) => (await apiClient.readSessionFile(sessionId, path)).blob.text(),
+  });
 }

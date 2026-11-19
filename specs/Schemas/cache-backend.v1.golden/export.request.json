@@ -1,0 +1,10 @@
+{
+  "protocol_version": 1,
+  "operation": "export",
+  "params": {
+    "artifacts": [
+      "cae1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "destination": "/tmp/ah-bundles/app.bundle"
+  }
+}
