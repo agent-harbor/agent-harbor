@@ -180,8 +180,9 @@ impl CredentialRenewal for StoredSessionRenewal {
     }
 }
 
-fn http_client() -> Result<reqwest::Client, RefreshFailure> {
-    reqwest::Client::builder()
+fn http_client(server: &str) -> Result<reqwest::Client, RefreshFailure> {
+    // Trusts the CA a hub pinned at first contact (`ca_cert_file`), if any.
+    ah_rest_client::trust::client_builder(server)
         .timeout(REFRESH_TIMEOUT)
         // The body carries the refresh token, and reqwest strips only the
         // `Authorization` header when a redirect changes host: never follow.
@@ -206,7 +207,7 @@ async fn oss_refresh(server: &str, refresh_token: &str) -> Result<RenewedPair, R
         expires_in: Option<i64>,
     }
     let url = endpoint(server, OSS_TOKEN_PATH)?;
-    let response = http_client()?
+    let response = http_client(server)?
         .post(url)
         .json(&serde_json::json!({
             "grant_type": "refresh_token",
@@ -247,7 +248,7 @@ async fn platform_refresh(
     refresh_token: &str,
 ) -> Result<RenewedPair, RefreshFailure> {
     let url = endpoint(server, crate::login::device_flow::REFRESH_PATH)?;
-    let response = http_client()?
+    let response = http_client(server)?
         .post(url)
         .json(&crate::login::device_flow::RefreshRequest {
             refresh_token: refresh_token.to_string(),

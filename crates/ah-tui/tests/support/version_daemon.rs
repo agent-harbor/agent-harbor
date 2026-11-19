@@ -41,6 +41,7 @@ pub fn hub_entry(url: &str) -> ServerEntry {
         api_key_file: None,
         user_id: None,
         enabled: true,
+        ca_cert_file: None,
     }
 }
 
