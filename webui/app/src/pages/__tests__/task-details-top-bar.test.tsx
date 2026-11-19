@@ -350,13 +350,22 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
 });
 
 describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
-  it('leads with the view switch and the spend, ends with the context, the composer buttons and Go', async () => {
+  it('leads with the view switch, centres the usage group, ends with the composer buttons and Go', async () => {
     renderPage();
     const row = await screen.findByTestId('instructions-bottom-row');
+    const tabs = within(row).getByTestId('center-view-tabs');
+    expect(
+      within(tabs)
+        .getAllByRole('tab')
+        .map(tab => tab.textContent),
+    ).toEqual(['GUI', 'TUI']);
+    expect(within(row).getByTestId('llm-traffic-link').textContent).toContain('RAW LLM');
+    const center = within(row).getByTestId('instructions-center');
     const order = [
-      within(row).getByTestId('center-view-tabs'),
-      await within(row).findByTestId('status-chip-cost'),
-      await within(row).findByTestId('status-chip-context'),
+      tabs,
+      within(center).getByTestId('usage-model'),
+      await within(center).findByTestId('status-chip-cost'),
+      await within(center).findByTestId('status-chip-context'),
       within(row).getByTestId('composer-attach'),
       within(row).getByTestId('composer-record'),
       within(row).getByTestId('submit-button'),
@@ -367,28 +376,102 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         `element ${i} precedes element ${i + 1}`,
       ).toBeTruthy();
     }
-    expect(within(row).getByTestId('instructions-leading').contains(order[1]!)).toBe(true);
-    expect(within(row).getByTestId('instructions-trailing').contains(order[2]!)).toBe(true);
-    // No view-switch line above the timeline; no chips left in the status bar.
-    expect(screen.queryByTestId('center-view-bar')).toBeNull();
+    // One rounded chip: model | spend | context pie; the rate is in the popup.
+    const group = within(center).getByTestId('usage-chip-group');
+    expect(group.className).toContain('rounded-full');
+    expect(within(group).queryByTestId('status-chip-rate')).toBeNull();
+    // The context is a pie; its figure is the tooltip.
+    const context = within(group).getByTestId('status-chip-context');
+    expect(within(context).getByTestId('context-pie')).toBeTruthy();
+    expect(context.getAttribute('title')).toMatch(/% ctx$/);
+    expect(context.textContent).toBe('');
+    // The group is dropped on a narrow card, the halts chip before it (container queries).
+    expect(center.className).toContain('hidden');
+    expect(center.className).toContain('@min-[540px]:flex');
+    expect(row.className).toContain('flex-nowrap');
+    // The halts prevented are the group's, not the status bar's.
+    const halts = await within(row).findByTestId('usage-halts');
+    expect(halts.className).toContain('@min-[680px]:flex');
+    expect(halts.textContent).toContain('2 halts prevented');
     expect(
       screen.getByTestId('task-details-status-bar').querySelector('[data-testid^="status-chip-"]'),
     ).toBeNull();
+    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain('halts');
   });
 
-  it('nests the choice of agents in the spend popup', async () => {
-    renderPage();
+  it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, models: { multiModelSpend: true } });
     const card = await screen.findByTestId('instructions-card');
-    // No agents dropdown in the card itself.
-    expect(within(card).queryByText('Agents')).toBeNull();
-    // The session's usage has arrived: the chip shows its cost, not "$ —".
     await waitFor(() =>
       expect(within(card).getByTestId('status-chip-cost').textContent).not.toBe('$ —'),
     );
     fireEvent.click(within(card).getByTestId('status-chip-cost'));
     const popup = await screen.findByTestId('cost-popup');
-    expect(within(popup).getByTestId('composer-agents')).toBeTruthy();
-    expect(within(popup).getByTestId('show-real-cost-checkbox')).toBeTruthy();
+    const rows = await within(popup).findAllByTestId('spend-by-model-row');
+    expect(rows.map(row => row.textContent)).toEqual([
+      expect.stringContaining('Opus 4.7'),
+      expect.stringContaining('Haiku 4.5'),
+      expect.stringContaining('Sonnet 4.6'),
+    ]);
+    expect(rows[1]!.textContent).toContain('Explore: token storage');
+    // The choice of agents left the spend popup for the model dialog.
+    expect(within(popup).queryByTestId('composer-agents')).toBeNull();
+  });
+
+  it("switches the model from the model's dialog; another agent asks to stop and resume first", async () => {
+    const holder: { switches?: string[] } = {};
+    renderPage(defaultTaskDetailsFixture(), services => {
+      holder.switches = (services.models as unknown as { switches: string[] }).switches;
+    });
+    const model = await screen.findByTestId('usage-model');
+    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    fireEvent.click(model);
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    // The session's agent software first, its models listed.
+    expect(
+      within(dialog).getByTestId('model-switch-agent-claude-code').getAttribute('aria-checked'),
+    ).toBe('true');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-sonnet-4-6'));
+    expect(within(dialog).getByTestId('model-switch-apply').textContent).toBe('Switch model');
+    fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
+    await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(holder.switches).toEqual(['model:claude-sonnet-4-6']);
+    await waitFor(() => expect(screen.getByTestId('usage-model').textContent).toBe('Sonnet 4.6'));
+
+    // Another agent software: a confirmation, then the stop-and-resume.
+    fireEvent.click(screen.getByTestId('usage-model'));
+    const again = await screen.findByTestId('model-switch-dialog');
+    fireEvent.click(within(again).getByTestId('model-switch-agent-codex'));
+    expect(within(again).getByTestId('model-switch-agent-note')).toBeTruthy();
+    fireEvent.click(within(again).getByTestId('model-switch-apply'));
+    const confirm = await within(again).findByTestId('model-switch-confirm');
+    expect(confirm.textContent).toContain('stopped');
+    expect(confirm.textContent).toContain('resumed under Codex');
+    expect(confirm.textContent).toContain('fidelity');
+    expect(holder.switches).toHaveLength(1);
+    fireEvent.click(within(again).getByTestId('model-switch-apply'));
+    await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(holder.switches).toEqual(['model:claude-sonnet-4-6', 'agent:codex/gpt-5.2-codex']);
+  });
+
+  it('keeps the model dialog open and says why when the switch fails', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused' } });
+    const model = await screen.findByTestId('usage-model');
+    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    fireEvent.click(model);
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-haiku-4-5'));
+    fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
+    const alert = await within(dialog).findByTestId('model-switch-error', undefined, {
+      timeout: 3000,
+    });
+    expect(alert.textContent).toContain('the agent refused');
+    expect(screen.getByTestId('usage-model').textContent).toBe('Opus 4.7');
   });
 
   it('attaches picked files and recorded voice clips as chips, and sends them with the message', async () => {

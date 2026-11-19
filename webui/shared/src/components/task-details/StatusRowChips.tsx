@@ -21,7 +21,16 @@
  * alternative.
  */
 
-import { Index, Show, createEffect, createSignal, onCleanup, untrack, type JSX } from 'solid-js';
+import {
+  Index,
+  Show,
+  createEffect,
+  createSignal,
+  onCleanup,
+  onMount,
+  untrack,
+  type JSX,
+} from 'solid-js';
 
 import type { BreakdownRow, ContextBreakdownView } from '../../viewmodel/context-breakdown-vm.js';
 import type {
@@ -68,6 +77,15 @@ export interface StatusRowChipsProps {
    * shows even before the session has a usage source (`$ —`).
    */
   costPopupExtra?: JSX.Element;
+  /**
+   * One rounded chip of segments (the instructions card's centre group, the
+   * operator 2026-11-19: "[model | $spent ◔]"): `leading` (the model's
+   * button), then the spend (the rate is in its popup) and the context as a
+   * small pie whose figure is its tooltip. Absent: separate chips.
+   */
+  grouped?: { leading?: JSX.Element };
+  /** A popup open from the start (a story's). */
+  initialOpen?: 'cost' | 'context';
 }
 
 type PopupKind = 'cost' | 'context';
@@ -385,16 +403,61 @@ const NO_SPEND_CHIP: StatusChip = {
   ariaLabel: 'Session cost: none yet. Open the cost popup and the choice of agents',
 };
 
+/** The context chip's pie: the part used as an arc, the figure in its tooltip. */
+function ContextPie(props: { fraction: number }) {
+  const r = 5.5;
+  const circumference = 2 * Math.PI * r;
+  const tone = () =>
+    props.fraction >= 0.9
+      ? 'text-status-error'
+      : props.fraction >= 0.7
+        ? 'text-status-warning'
+        : 'text-brand';
+  return (
+    <svg
+      class={`h-3.5 w-3.5 -rotate-90 ${tone()}`}
+      viewBox="0 0 14 14"
+      aria-hidden="true"
+      data-testid="context-pie"
+      data-fraction={props.fraction.toFixed(2)}
+    >
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        stroke-opacity="0.25"
+        stroke-width="2"
+      />
+      <circle
+        cx="7"
+        cy="7"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-dasharray={`${(props.fraction * circumference).toFixed(2)} ${circumference.toFixed(2)}`}
+      />
+    </svg>
+  );
+}
+
+const SEGMENT_CLASS =
+  'inline-flex h-full items-center gap-1 px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary';
+
 export function StatusRowChips(props: StatusRowChipsProps) {
   const id = `status-row-${++instanceCounter}`;
   const chips = (): StatusChip[] => {
-    const shown = props.chips.filter(chip =>
-      props.only === 'spend'
-        ? POPUP_OF_CHIP[chip.id] === 'cost'
-        : props.only === 'context'
-          ? POPUP_OF_CHIP[chip.id] === 'context'
-          : true,
-    );
+    const shown = props.chips
+      .filter(chip => (props.grouped && chip.id === 'rate' ? false : true))
+      .filter(chip =>
+        props.only === 'spend'
+          ? POPUP_OF_CHIP[chip.id] === 'cost'
+          : props.only === 'context'
+            ? POPUP_OF_CHIP[chip.id] === 'context'
+            : true,
+      );
     const spend = props.only !== 'context';
     if (spend && props.costPopupExtra && !shown.some(chip => chip.id === 'cost')) {
       return [NO_SPEND_CHIP, ...shown];
@@ -404,6 +467,18 @@ export function StatusRowChips(props: StatusRowChipsProps) {
   const popupId = (kind: PopupKind) => `${id}-${kind}-popup`;
 
   const [open, setOpen] = createSignal<{ kind: PopupKind; chip: StatusChipId } | null>(null);
+  // A story's popup opens once its chip is in the document.
+  let initialDone = false;
+  onMount(() =>
+    createEffect(() => {
+      const initial = props.initialOpen;
+      if (initialDone || !initial) return;
+      const chip = chips().find(c => POPUP_OF_CHIP[c.id] === initial);
+      if (!chip) return;
+      initialDone = true;
+      queueMicrotask(() => setOpen({ kind: initial, chip: chip.id }));
+    }),
+  );
   const [position, setPosition] = createSignal<PopupPosition>({
     top: 0,
     left: 0,
@@ -458,8 +533,10 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     window.addEventListener('resize', place);
     // The popup is in the document once this effect has run; focus its first control.
     queueMicrotask(() => {
-      const first = popupRef?.querySelector<HTMLElement>(FOCUSABLE);
-      (first ?? popupRef)?.focus();
+      // A popup closed (or re-rendered) meanwhile is not focused.
+      if (!popupRef?.isConnected) return;
+      const first = popupRef.querySelector<HTMLElement>(FOCUSABLE);
+      (first ?? popupRef).focus();
     });
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointerDown, true);
@@ -510,16 +587,17 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     setOpen({ kind: POPUP_OF_CHIP[chip.id], chip: chip.id });
   };
 
-  return (
+  const items = () => (
     <Index each={chips()}>
       {chip => (
         <>
           <button
             type="button"
             ref={element => chipRefs.set(chip().id, element)}
-            class={CHIP_CLASS}
+            class={props.grouped ? SEGMENT_CLASS : CHIP_CLASS}
             data-testid={`status-chip-${chip().id}`}
             aria-label={chip().ariaLabel}
+            title={props.grouped && chip().id === 'context' ? chip().text : undefined}
             aria-haspopup="dialog"
             aria-expanded={open()?.chip === chip().id}
             aria-controls={
@@ -527,7 +605,9 @@ export function StatusRowChips(props: StatusRowChipsProps) {
             }
             onClick={() => toggle(chip())}
           >
-            {chip().text}
+            <Show when={props.grouped && chip().id === 'context'} fallback={chip().text}>
+              <ContextPie fraction={chip().fraction ?? 0} />
+            </Show>
           </button>
           <Show when={open()?.chip === chip().id ? open() : null} keyed>
             {current => (
@@ -578,5 +658,18 @@ export function StatusRowChips(props: StatusRowChipsProps) {
         </>
       )}
     </Index>
+  );
+  return (
+    <Show when={props.grouped} fallback={items()}>
+      {grouped => (
+        <div
+          class="inline-flex h-6 min-w-0 flex-none items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-subtle bg-surface-hover/60"
+          data-testid="usage-chip-group"
+        >
+          <Show when={grouped().leading}>{grouped().leading}</Show>
+          <div class="inline-flex items-stretch">{items()}</div>
+        </div>
+      )}
+    </Show>
   );
 }

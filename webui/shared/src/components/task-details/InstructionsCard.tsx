@@ -106,6 +106,13 @@ export interface InstructionsCardProps {
   leading?: JSX.Element;
   /** Right-aligned just before the composer's buttons: the context indicator. */
   trailing?: JSX.Element;
+  /**
+   * The bottom row's centre: the task page's usage group (model, spend,
+   * context, halts; the operator 2026-11-19). It is dropped (a container
+   * query on the card) when the card is too narrow for it, so the row's other
+   * items keep their room and the row never wraps.
+   */
+  center?: JSX.Element;
   /** The composer's buttons before the options and Go: attach files, record a voice message. */
   composerControls?: JSX.Element;
   /** What is attached to the next message (chips), above the bottom row. */
@@ -230,7 +237,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   return (
     <div
       class={`
-        relative
+        @container relative
         ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
         font-mono text-[10px] leading-relaxed
         transition-all duration-200
@@ -332,19 +339,29 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
       </Show>
 
-      {/* Action bar — one row: [leading] [model selector] … [trailing] [composer] [GO]; when
-          the column is too narrow the right group wraps under it (right-aligned)
-          rather than being clipped, so Go stays reachable. */}
+      {/* Action bar — one row that never wraps: [leading] [centre] [right controls]. The
+          centre (the usage group) is dropped below a card width of 540 px and its
+          halts chip below 680 px (container queries), so the view switch, the
+          composer's buttons and Go keep their room at every width (the operator,
+          2026-11-19, measured at 360, 480 and 640 px). */}
       <div
-        class={`flex flex-wrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
+        class={`flex flex-nowrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
         data-testid="instructions-bottom-row"
       >
         <Show when={props.leading}>
           <div
-            class="flex min-w-0 max-w-full flex-none flex-wrap items-center gap-1.5"
+            class="flex min-w-0 flex-none flex-nowrap items-center gap-1.5"
             data-testid="instructions-leading"
           >
             {props.leading}
+          </div>
+        </Show>
+        <Show when={props.center}>
+          <div
+            class="hidden min-w-0 flex-1 items-center justify-center @min-[540px]:flex"
+            data-testid="instructions-center"
+          >
+            {props.center}
           </div>
         </Show>
         {/* Model selector (ModelsDropdown with arena modes) */}
@@ -361,7 +378,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
 
         {/* Right controls: save + context + options + GO/STOP */}
-        <div class="ml-auto flex items-center gap-1.5 flex-shrink-0">
+        <div
+          class={`flex items-center gap-1.5 flex-shrink-0 ${props.center ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
+        >
           <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
             <span
               class={`text-[9px] font-mono flex items-center gap-0.5 ${

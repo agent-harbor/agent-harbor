@@ -169,39 +169,29 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
 
   /**
    * The instructions card's bottom row, where the chips are drawn (operator,
-   * 2026-11-19): the spend (cost, rate) at its left, the context at its right.
+   * 2026-11-19): one group in its centre, "[model | $spent ◔]"; the rate is
+   * the cost popup's, the context a pie whose figure is its tooltip.
    */
   const chipRow = (page: Page) => page.getByTestId('instructions-bottom-row');
 
-  const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
-    page.getByTestId(`status-chip-${id}`);
+  const chip = (page: Page, id: 'cost' | 'context') => page.getByTestId(`status-chip-${id}`);
 
   test("shows cost, spending rate and context in the instructions card's bottom row in the status row order, with the Rust fixture figures", async ({
     page,
   }) => {
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
-    await expect(chip(page, 'context')).toHaveText('3% ctx');
-    await expect(chip(page, 'rate')).toHaveText(RATE);
+    await expect(chip(page, 'context')).toHaveAttribute('title', '3% ctx');
 
-    // They are the bottom row's: cost and rate at its left (with the view switch),
-    // the context at its right, in the status row's order.
+    // They are the bottom row's centre group, in the status row's order.
     const order = await chipRow(page).evaluate(row => {
-      const ids = [...row.querySelectorAll('[data-testid^="status-chip-"]')].map(
+      const center = row.querySelector('[data-testid="instructions-center"]');
+      return [...(center?.querySelectorAll('[data-testid^="status-chip-"]') ?? [])].map(
         element => element.getAttribute('data-testid') ?? '',
       );
-      const leading = row.querySelector('[data-testid="instructions-leading"]');
-      const trailing = row.querySelector('[data-testid="instructions-trailing"]');
-      const inside = (container: Element | null, id: string) =>
-        !!container?.querySelector(`[data-testid="status-chip-${id}"]`);
-      return {
-        ids,
-        placed: [inside(leading, 'cost'), inside(leading, 'rate'), inside(trailing, 'context')],
-      };
     });
-    expect(order.ids).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
-    expect(order.placed).toEqual([true, true, true]);
-    for (const id of ['cost', 'rate', 'context'] as const) {
+    expect(order).toEqual(['status-chip-cost', 'status-chip-context']);
+    for (const id of ['cost', 'context'] as const) {
       await expect(chip(page, id)).toHaveJSProperty('tagName', 'BUTTON');
     }
   });
@@ -250,17 +240,19 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(popup.getByTestId('cost-popup-breakdown-3')).toContainText('work-api$0.61');
   });
 
-  test('the rate chip opens the same cost popup', async ({ page }) => {
+  test('the spending rate is in the cost popup', async ({ page }) => {
     await openPage(page);
-    await expect(chip(page, 'rate')).toHaveText(RATE, { timeout: 20_000 });
-    await chip(page, 'rate').click();
-    await expect(page.getByTestId('cost-popup')).toBeVisible();
+    await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
+    await chip(page, 'cost').click();
+    await expect(
+      page.getByTestId('cost-popup').getByTestId('cost-popup-rate').locator('dd').first(),
+    ).toHaveText(RATE);
   });
 
   test('a pushed frame changes the chips without a reload', async ({ page }) => {
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
-    await expect(chip(page, 'context')).toHaveText('3% ctx');
+    await expect(chip(page, 'context')).toHaveAttribute('title', '3% ctx');
     const loadedAt = await page.evaluate(() => performance.timeOrigin);
 
     await context.pushEvents(sessionId, [planRecord(Date.now())]);
@@ -268,8 +260,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     // The new request is on a plan with no plan-cost estimate: the real figure is the
     // API-equivalent one, marked approximate; it is 10% of the window.
     await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 15_000 });
-    await expect(chip(page, 'context')).toHaveText('10% ctx');
-    await expect(chip(page, 'rate')).toHaveText(/^~\$\d+\.\d{2}\/h$/);
+    await expect(chip(page, 'context')).toHaveAttribute('title', '10% ctx');
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(loadedAt);
   });
 
@@ -280,15 +271,13 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await context.pushEvents(sessionId, [planRecord(Date.now())]);
     await openPage(page);
     await expect(chip(page, 'cost')).toHaveText('~$2.61', { timeout: 20_000 });
-    await expect(chip(page, 'rate')).toHaveText(/^~\$/);
 
     await chip(page, 'cost').click();
     const checkbox = page.getByTestId('show-real-cost-checkbox');
     await expect(checkbox).toBeChecked();
     await checkbox.uncheck();
-    // Both chips switch to the API-equivalent figure at once, with no ~.
+    // The chip switches to the API-equivalent figure at once, with no ~.
     await expect(chip(page, 'cost')).toHaveText('$2.61');
-    await expect(chip(page, 'rate')).toHaveText(/^\$\d+\.\d{2}\/h$/);
     // The alternative value is still shown in the popup, marked approximate.
     await expect(page.getByTestId('cost-popup-figure-real')).toContainText('~$2.61');
     await expect(page.getByTestId('cost-popup-figure-api-equivalent')).toContainText('$2.61');
@@ -306,7 +295,6 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       timeout: 30_000,
     });
     await expect(chip(page, 'cost')).toHaveText('$2.61', { timeout: 20_000 });
-    await expect(chip(page, 'rate')).toHaveText(/^\$\d+\.\d{2}\/h$/);
     await chip(page, 'cost').click();
     await expect(page.getByTestId('show-real-cost-checkbox')).not.toBeChecked();
 
@@ -356,7 +344,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
 
   test('the context popup shows the usage rows', async ({ page }) => {
     await openPage(page);
-    await expect(chip(page, 'context')).toHaveText('3% ctx', { timeout: 20_000 });
+    await expect(chip(page, 'context')).toHaveAttribute('title', '3% ctx', { timeout: 20_000 });
     await chip(page, 'context').click();
 
     const popup = page.getByTestId('context-popup');
@@ -436,7 +424,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       );
       // Vacuity guards: the three chips are among the measured boxes, with real size.
       const chipIds = boxes.map(box => box.id).filter(id => id.startsWith('status-chip-'));
-      expect(chipIds).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
+      expect(chipIds).toEqual(['status-chip-cost', 'status-chip-context']);
       for (let a = 0; a < boxes.length; a += 1) {
         for (let b = a + 1; b < boxes.length; b += 1) {
           const [one, two] = [boxes[a]!, boxes[b]!];

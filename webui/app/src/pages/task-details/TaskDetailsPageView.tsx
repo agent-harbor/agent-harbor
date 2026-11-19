@@ -8,7 +8,7 @@
  * route component.
  */
 
-import { ModelsDropdown } from '../../components/common/ModelsDropdown';
+import { ModelSwitchDialog } from '../../components/task-details/ModelSwitchDialog';
 import { formatAttachmentSize } from './composer-attachments';
 import { Present } from '../../lib/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
@@ -394,8 +394,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setRecordingHadNoTerminal,
     setOpenFeedbackId,
     composer,
-    composerModels,
-    setComposerModels,
+    modelSwitch,
+    usagePopup,
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
     setTaskListVisible,
@@ -475,7 +475,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <ChangesSidebar
             class="min-h-0 flex-1"
             api={changesApi}
-            active={() => props.vm.active()}
+            active={() => active()}
             scope={{ kind: 'branch', sessionId: focusedSessionId() ?? taskId() ?? '' }}
             {...(reviewTab ? { initialTab: reviewTab } : {})}
             onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
@@ -610,25 +610,26 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             role="tab"
             aria-selected={centerView() === 'activity'}
             data-testid="center-view-tab-activity"
-            title="Rich Text: the conversation and the agent's activity, rendered"
+            title="GUI: the conversation and the agent's activity, rendered"
             onClick={() => switchCenterView('activity')}
             class={`${CENTER_TAB_CLASS} ${
               centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
             }`}
           >
-            Rich Text
+            GUI
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={centerView() === 'terminal'}
             data-testid="center-view-tab-terminal"
+            title="TUI: the agent's own terminal interface"
             onClick={() => switchCenterView('terminal')}
             class={`${CENTER_TAB_CLASS} ${
               centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
             }`}
           >
-            Terminal
+            TUI
           </button>
         </div>
         {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
@@ -722,39 +723,98 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </Show>
     </div>
   );
-  // The spend (cost and rate) and context indicators of the bottom row, and their
-  // popups (upward), as the status bar had them; the spend popup holds the
-  // choice of agents (the operator, 2026-11-19).
-  const usageChips = (only: 'spend' | 'context') => (
-    <StatusRowChips
-      only={only}
-      chips={statusChips.chips()}
-      costPopup={statusChips.costPopup()}
-      contextPopup={statusChips.contextPopup()}
-      contextBreakdown={contextBreakdown.view()}
-      onContextOpen={contextBreakdown.open}
-      onContextRefresh={contextBreakdown.refresh}
-      onContextTick={contextBreakdown.tick}
-      onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
-      preferenceError={statusChips.state().preferenceError}
-      {...(only === 'spend'
-        ? {
-            costPopupExtra: (
-              <section aria-label="Agents" data-testid="composer-agents">
-                <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                  Agents
-                </h3>
-                <ModelsDropdown
-                  compact
-                  selectedModels={composerModels()}
-                  onSelectionChange={setComposerModels}
-                  placeholder="Agents"
-                />
-              </section>
-            ),
-          }
-        : {})}
-    />
+  // The bottom row's centre group (the operator, 2026-11-19): one rounded chip
+  // "[model | $spent ◔]" and "[N halts prevented]". The model opens the model
+  // dialog; the spend the cost popup, with the spend per model and the
+  // sub-agents'; the pie the context popup (its figure is its tooltip). The
+  // halts chip goes first when the card narrows, then the whole group.
+  const modelSegment = () => {
+    const name = () => modelSwitch.currentModel()?.name ?? agentName();
+    return (
+      <Show
+        when={modelSwitch.available()}
+        fallback={
+          <span
+            class="inline-flex items-center px-2 text-xs text-secondary"
+            data-testid="usage-model"
+          >
+            {name()}
+          </span>
+        }
+      >
+        <button
+          type="button"
+          class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
+          title={`Model: ${name()}. Change the session's model`}
+          aria-haspopup="dialog"
+          aria-expanded={modelSwitch.open()}
+          data-testid="usage-model"
+          onClick={() => void modelSwitch.openDialog()}
+        >
+          <span class="truncate">{name()}</span>
+        </button>
+      </Show>
+    );
+  };
+  const spendByModel = () => (
+    <Show when={modelSwitch.spend()}>
+      {rows => (
+        <section aria-label="Spend per model" data-testid="spend-by-model">
+          <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Per model, with the sub-agents
+          </h3>
+          <For each={rows()}>
+            {row => (
+              <div class="mb-1.5" data-testid="spend-by-model-row">
+                <div class="flex justify-between gap-3">
+                  <span class="text-heading">{row.model}</span>
+                  <span class="font-mono text-heading">{row.total}</span>
+                </div>
+                <For each={row.parts}>
+                  {part => (
+                    <div class="flex justify-between gap-3 pl-3 text-secondary">
+                      <span class="truncate">
+                        {part.subAgent ? '↳ ' : ''}
+                        {part.who}
+                      </span>
+                      <span class="font-mono">{part.cost}</span>
+                    </div>
+                  )}
+                </For>
+              </div>
+            )}
+          </For>
+        </section>
+      )}
+    </Show>
+  );
+  const usageGroup = () => (
+    <div class="flex min-w-0 items-center gap-1.5" data-testid="instructions-usage-group">
+      <StatusRowChips
+        grouped={{ leading: modelSegment() }}
+        chips={statusChips.chips()}
+        costPopup={statusChips.costPopup()}
+        contextPopup={statusChips.contextPopup()}
+        contextBreakdown={contextBreakdown.view()}
+        onContextOpen={contextBreakdown.open}
+        onContextRefresh={contextBreakdown.refresh}
+        onContextTick={contextBreakdown.tick}
+        onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
+        preferenceError={statusChips.state().preferenceError}
+        {...(modelSwitch.spend() ? { costPopupExtra: spendByModel() } : {})}
+        {...(usagePopup ? { initialOpen: usagePopup } : {})}
+      />
+      <Show when={healthChips() && healthChips()!.haltsPrevented.count > 0}>
+        <div class="hidden flex-none @min-[680px]:flex" data-testid="usage-halts">
+          <TaskHealthChips
+            chips={healthChips()!}
+            onActivate={handleHealthChipActivate}
+            only="halts"
+            hideEmpty
+          />
+        </div>
+      </Show>
+    </div>
   );
   // Attach files and record a voice message (the composer's buttons, Rich Text only).
   let filePicker: HTMLInputElement | undefined;
@@ -1441,13 +1501,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     submissionState={promptSubmissionState()}
                     showModelSelector={false}
                     collapsed={centerView() === 'terminal'}
-                    leading={
-                      <>
-                        {viewSwitch()}
-                        {usageChips('spend')}
-                      </>
-                    }
-                    trailing={usageChips('context')}
+                    leading={viewSwitch()}
+                    center={usageGroup()}
                     composerControls={composerControls()}
                     attachments={attachmentChips()}
                   />
@@ -1554,9 +1609,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     only when there is one. Halts deep-link to Session Analytics;
                     changes open the Snapshot Browser. */}
                 <Show when={healthChips()}>
+                  {/* The halts prevented are the instructions card's (the operator, 2026-11-19). */}
                   <TaskHealthChips
                     chips={healthChips()!}
                     onActivate={handleHealthChipActivate}
+                    only="changes"
                     hideEmpty
                   />
                 </Show>
@@ -1570,6 +1627,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             }
           />
         </Show>
+
+        <ModelSwitchDialog vm={modelSwitch} />
 
         {/* Session-Analytics M4: AgentHarborFS Snapshot Browser recorded-changes
             management surface, opened by the "changes recorded" chip. Reclaim

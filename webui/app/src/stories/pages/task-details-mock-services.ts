@@ -20,6 +20,7 @@
  * to each subscriber, as the SSE manager would deliver them.
  */
 
+import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import {
   createBranchSessionFixture,
@@ -112,6 +113,8 @@ export interface TaskDetailsFixture {
   clipboardRefuses?: boolean;
   /** Answering a feedback request fails with this message (the form says so). */
   feedbackRespondFails?: string;
+  /** The model service: a switch that fails, and the spend of several models. */
+  models?: { switchFails?: string; multiModelSpend?: boolean };
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -361,6 +364,26 @@ function withBinaryFileEdit(events: SessionEvent[], sessionId: string): SessionE
   return [...events.slice(0, last + 1), edit, ...events.slice(last + 1)];
 }
 
+/** The events with two prevented halts appended (the halts the proxy absorbed). */
+function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionEvent[] {
+  return [
+    ...events,
+    {
+      type: 'proxy_rate_limit_absorbed',
+      sessionId,
+      upstreamRequestId: 'req-ratelimit-1',
+      ts: '2026-01-26T10:24:10Z',
+    } as unknown as SessionEvent,
+    {
+      type: 'proxy_credential_rotated',
+      sessionId,
+      upstreamRequestId: 'req-rotate-1',
+      accountRotatedTo: 'acct-2',
+      ts: '2026-01-26T10:24:20Z',
+    } as unknown as SessionEvent,
+  ];
+}
+
 /** The default fixture: the OAuth2 task of the Storybook design, running. */
 export function defaultTaskDetailsFixture(
   overrides: Partial<TaskDetailsFixture> = {},
@@ -369,9 +392,16 @@ export function defaultTaskDetailsFixture(
   return {
     taskId: 'task-oauth2',
     // The checkout's path: the search (Ctrl+K) and Open in IDE need it.
+    // Its recent events carry two prevented halts (a rate limit absorbed, a
+    // credential rotated): the instructions card's "2 halts prevented"
+    // (specs/Prevented-Halts-Metric.md).
     session: {
       ...mockSession,
       workspace: { snapshotProvider: 'agentharborfs', mountPath: '/workspaces/core' },
+      recent_events: withPreventedHalts(
+        ((mockSession as { recent_events?: SessionEvent[] }).recent_events ?? []) as SessionEvent[],
+        sessionId,
+      ),
     } as Session,
     sessions: {
       task_id: 'task-oauth2',
@@ -817,6 +847,87 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
   };
 }
 
+/** The stand-in model service of the instructions card's centre group. */
+export function createStandInSessionModels(
+  options: { switchFails?: string; multiModelSpend?: boolean } = {},
+  delayMs = 300,
+): SessionModelsService & { switches: string[] } {
+  const switches: string[] = [];
+  const wait = () => new Promise(resolve => setTimeout(resolve, delayMs));
+  const agents: AgentSoftware[] = [
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      models: [
+        { id: 'claude-opus-4-7', name: 'Opus 4.7' },
+        { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6' },
+        { id: 'claude-haiku-4-5', name: 'Haiku 4.5' },
+      ],
+    },
+    {
+      id: 'codex',
+      name: 'Codex',
+      models: [
+        { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex' },
+        { id: 'gpt-5.2', name: 'GPT-5.2' },
+      ],
+    },
+    {
+      id: 'gemini-cli',
+      name: 'Gemini CLI',
+      models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+    },
+  ];
+  let current = { agentId: 'claude-code', modelId: 'claude-opus-4-7' };
+  const nameOf = (modelId: string) =>
+    agents.flatMap(a => a.models).find(m => m.id === modelId)?.name ?? modelId;
+  return {
+    switches,
+    catalog: async () => ({ current, agents }),
+    switchModel: async (_id, modelId) => {
+      await wait();
+      if (options.switchFails) throw new Error(options.switchFails);
+      switches.push(`model:${modelId}`);
+      current = { ...current, modelId };
+    },
+    switchAgent: async (_id, agentId, modelId) => {
+      await wait();
+      if (options.switchFails) throw new Error(options.switchFails);
+      switches.push(`agent:${agentId}/${modelId}`);
+      current = { agentId, modelId };
+    },
+    spendByModel: async () =>
+      options.multiModelSpend
+        ? [
+            {
+              model: nameOf(current.modelId),
+              total: '$0.32',
+              parts: [{ who: 'Main session', subAgent: false, cost: '$0.32' }],
+            },
+            {
+              model: 'Haiku 4.5',
+              total: '$0.06',
+              parts: [
+                { who: 'Explore: token storage', subAgent: true, cost: '$0.04' },
+                { who: 'Explore: revocation lists', subAgent: true, cost: '$0.02' },
+              ],
+            },
+            {
+              model: 'Sonnet 4.6',
+              total: '$0.03',
+              parts: [{ who: 'Review: rotation tests', subAgent: true, cost: '$0.03' }],
+            },
+          ]
+        : [
+            {
+              model: nameOf(current.modelId),
+              total: '$0.41',
+              parts: [{ who: 'Main session', subAgent: false, cost: '$0.41' }],
+            },
+          ],
+  };
+}
+
 /** A stand-in clipboard: keeps the copied texts, or refuses each copy. */
 export function createStandInClipboard(refuses = false): {
   writeText: (text: string) => Promise<void>;
@@ -852,6 +963,10 @@ export function createMockTaskDetailsServices(
     }),
     // The composer's microphone: a clip as long as the recording lasted.
     voice: createStandInVoiceRecorder(),
+    // The main session's model: a catalog of three agent programs, switches
+    // that succeed (or fail, `models.switchFails`) after a short wait, and the
+    // spend per model (several, with sub-agents, `models.multiModelSpend`).
+    models: createStandInSessionModels(fixture.models),
     // The clipboard: records what was copied (`copied`), or refuses.
     clipboard: createStandInClipboard(fixture.clipboardRefuses ?? false),
     // The sessions terminal links may name; the fixture lists this task's own.

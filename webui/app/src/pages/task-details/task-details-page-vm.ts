@@ -25,6 +25,7 @@ import {
   type Setter,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
+import { createModelSwitchVM, type ModelSwitchVMOptions } from './session-models';
 import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
@@ -331,6 +332,10 @@ export interface TaskDetailsPageOptions {
   progressOpen?: boolean;
   /** The feedback request whose form opens with the page (a story's). */
   openFeedbackId?: string;
+  /** The model dialog opens with the page, at a step (a story's). */
+  modelDialog?: ModelSwitchVMOptions;
+  /** The centre group's spend or context popup opens with the page (a story's). */
+  usagePopup?: 'cost' | 'context';
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -1256,6 +1261,25 @@ export function createTaskDetailsPageVM(
     if (branchCopyTimer) clearTimeout(branchCopyTimer);
   });
   const canCopyBranch = () => !!services.clipboard;
+
+  // The main session's model (the instructions card's centre group, the
+  // operator 2026-11-19): its dialog, and the spend per model with the
+  // sub-agents, over the injected model service.
+  const modelSwitch = createModelSwitchVM(
+    services.models,
+    () => focusedSessionId(),
+    options.modelDialog ?? {},
+  );
+  createEffect(
+    on(
+      () => focusedSessionId(),
+      id => {
+        if (!id || !services.models) return;
+        void modelSwitch.load();
+        void modelSwitch.loadSpend();
+      },
+    ),
+  );
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
@@ -2393,6 +2417,8 @@ export function createTaskDetailsPageVM(
     branchCopy,
     copyBranchName,
     canCopyBranch,
+    modelSwitch,
+    usagePopup: options.usagePopup,
     agentName,
     breadcrumbProgress,
     progressMilestones,

@@ -28,6 +28,7 @@ import type { ChatHistorySessionDetailDto } from './history-types';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
+import type { SessionModelsService } from './session-models';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -108,6 +109,14 @@ export interface TaskDetailsServices {
    * the copies and can refuse. Absent: no copy button.
    */
   clipboard?: ClipboardService;
+  /**
+   * The main session's model: the catalog of agent software and models, the
+   * live model switch, the stop-and-resume agent switch, and the spend per
+   * model with the sub-agents (the instructions card's centre group).
+   * Production: the REST routes; Storybook: the stand-in. Absent: the model
+   * shows as text only.
+   */
+  models?: SessionModelsService;
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

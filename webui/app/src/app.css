@@ -559,3 +559,15 @@ h3 {
 .shiki {
   background-color: transparent !important;
 }
+
+/* =============================================================================
+ * Popup surface
+ * =============================================================================
+ * The look of every popup, popover, menu and dropdown (group L refines it).
+ */
+.popup-surface {
+  border-radius: 0.5rem;
+  border: 1px solid var(--border-interactive);
+  background: var(--surface-elevated);
+  box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.55);
+}

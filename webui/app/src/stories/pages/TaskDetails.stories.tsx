@@ -104,6 +104,48 @@ export const PiePopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
 };
 
+/**
+ * The model dialog open from the instructions card's centre group: the
+ * models of the session's agent software, and the other agent programs.
+ */
+export const ModelDialog: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { modelDialog: { initialStep: 'choose' } }),
+};
+
+/** Another agent software chosen: the confirmation that the session stops and resumes. */
+export const ModelDialogAgentSwitch: Story = {
+  render: () =>
+    page(defaultTaskDetailsFixture(), {
+      modelDialog: {
+        initialStep: 'confirm',
+        initialChoice: { agentId: 'codex', modelId: 'gpt-5.2-codex' },
+      },
+    }),
+};
+
+/** The switch fails at the server: the dialog stays open and says why (press Switch model). */
+export const ModelSwitchFails: Story = {
+  render: () =>
+    page(
+      { ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused the model' } },
+      {
+        modelDialog: {
+          initialStep: 'choose',
+          initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
+        },
+      },
+    ),
+};
+
+/** The spend popup with several models: the main session's and the sub-agents'. */
+export const MultiModelSpend: Story = {
+  render: () =>
+    page(
+      { ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } },
+      { usagePopup: 'cost' },
+    ),
+};
+
 /** The session's feedback requests with the agent's rich content, collapsed at the top of the centre. */
 function richFeedbackFixture(fails?: string): TaskDetailsFixture {
   const base = defaultTaskDetailsFixture();
