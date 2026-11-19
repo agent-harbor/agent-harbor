@@ -1133,8 +1133,10 @@ async fn gitlab_merge_confirms_only_with_the_install_token() {
 /// * GitLab: the server registers each hook at `{install_id}/{secret}`, and
 ///   both must match: a wrong secret, another install's id (the GitHub one),
 ///   an unknown id or a non-numeric one is a 404 that writes nothing. The
-///   legacy one-segment URL, resolved by the routing secret alone, still
-///   serves single-database deployments.
+///   former one-segment URL `/api/v1/chat/gitlab/webhook/{secret}` is refused
+///   (404, nothing written) even with the install's valid routing secret and
+///   token: it is served on no deployment, a single-database one included
+///   (operator decision 2026-11-18).
 #[tokio::test(flavor = "multi_thread")]
 async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_url() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1259,6 +1261,7 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
             format!("{github_install_id}/{GITLAB_URL_SECRET}"),
         ),
         ("non-numeric id", format!("x{id}/{GITLAB_URL_SECRET}")),
+        ("former one-segment URL", GITLAB_URL_SECRET.to_string()),
     ] {
         assert_eq!(
             h.gitlab_at(&path, label, &gitlab_merge, &token).await,
@@ -1283,9 +1286,9 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
     let (status, verified, _) = h.request_row("github", 5).await;
     assert_eq!((status.as_str(), verified), ("merged", 1), "{}", log.hint());
     assert_eq!(
-        h.gitlab_at(GITLAB_URL_SECRET, "legacy-url", &gitlab_merge, &token).await,
+        h.gitlab("install-url", &gitlab_merge, &token).await,
         200,
-        "the legacy one-segment URL still resolves on a single-database deployment"
+        "the install's {{install_id}}/{{secret}} URL resolves"
     );
     let (status, verified, _) = h.request_row("gitlab", 9).await;
     assert_eq!((status.as_str(), verified), ("merged", 1), "{}", log.hint());

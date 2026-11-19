@@ -26,9 +26,11 @@
 //!
 //! - `network = "gitlab"`: the server registers each install's hook at
 //!   `POST /api/v1/chat/gitlab/webhook/{install_id}/{secret}`
-//!   ([`handle_install_webhook`]), resolved by both; the one-segment form is
-//!   the legacy URL, resolved by the routing secret alone on single-database
-//!   deployments.
+//!   ([`handle_install_webhook`]), resolved by both, and accepts GitLab
+//!   deliveries on no other URL: the one-segment form is refused with the
+//!   generic 404 on every deployment (operator decision 2026-11-18), so a
+//!   hook registered before the install id was in the URL must be
+//!   re-registered.
 //!
 //! The GitHub route and the GitLab two-segment route are exempt from the
 //! tenant middleware (a delivery carries no user credential), and on the
@@ -88,8 +90,11 @@ use std::sync::Arc;
 pub const CHAT_WEBHOOK_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Networks the unified webhook handler accepts.
+///
+/// `gitlab` is not one of them: GitLab deliveries arrive only on the
+/// per-install URL [`handle_install_webhook`] serves.
 const SUPPORTED_NETWORKS: &[&str] = &[
-    "telegram", "slack", "github", "gitlab", "linear", "email", "whatsapp", "zulip",
+    "telegram", "slack", "github", "linear", "email", "whatsapp", "zulip",
 ];
 
 /// `POST /api/v1/chat/{network}/webhook/{secret}`.
@@ -116,11 +121,6 @@ pub async fn handle_webhook(
         // App-level signature and resolved by its signed `installation.id`, so
         // the segment is not read.
         "github" => handle_github(state, headers, body).await,
-        // The legacy one-segment GitLab hook URL: resolved by the routing
-        // secret alone, so single-database deployments only (the hosted store
-        // refuses that lookup). The server registers new hooks at
-        // `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`.
-        "gitlab" => handle_gitlab(state, GitLabHookUrl::Secret(secret), headers, body).await,
         "linear" => handle_linear(state, secret, headers, body).await,
         "email" => handle_email(state, secret, headers, body).await,
         "whatsapp" => handle_whatsapp(state, secret, headers, body).await,
@@ -149,13 +149,7 @@ pub async fn handle_install_webhook(
     let Ok(install_id) = install_id.parse::<i64>() else {
         return generic_404();
     };
-    handle_gitlab(
-        state,
-        GitLabHookUrl::Install { install_id, secret },
-        headers,
-        body,
-    )
-    .await
+    handle_gitlab(state, install_id, secret, headers, body).await
 }
 
 /// The path of the GitLab-facing tenant-exempt webhook route:
@@ -183,16 +177,6 @@ pub fn is_gitlab_install_webhook_path(path: &str) -> bool {
 pub fn is_github_app_webhook_path(path: &str) -> bool {
     path.strip_prefix("/api/v1/chat/github/webhook/")
         .is_some_and(|segment| !segment.is_empty() && !segment.contains('/'))
-}
-
-/// How a GitLab delivery's URL names its install.
-enum GitLabHookUrl {
-    /// The legacy `/api/v1/chat/gitlab/webhook/{secret}`: the routing secret
-    /// alone (single-database deployments only).
-    Secret(String),
-    /// `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`: the install id and
-    /// its routing secret.
-    Install { install_id: i64, secret: String },
 }
 
 /// `GET /api/v1/chat/{network}/webhook/{secret}`.
@@ -1718,9 +1702,12 @@ async fn install_with_decrypted_tokens(
     out
 }
 
+/// A GitLab delivery to `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`
+/// (the only GitLab hook URL; see [`handle_install_webhook`]).
 async fn handle_gitlab(
     state: AppState,
-    hook_url: GitLabHookUrl,
+    install_id: i64,
+    secret: String,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1737,20 +1724,10 @@ async fn handle_gitlab(
             }
         };
 
-    // Step 2: resolve the install from the hook URL: by its install id and
+    // Step 2: resolve the install from the hook URL by its install id and
     // routing secret together (the URL the server registers; resolvable on
-    // the real-hosted plane through the id-keyed definer), or by the routing
-    // secret alone for a hook registered before the install id was in the
-    // URL (single-database deployments only; the hosted store refuses it).
-    let resolved = match &hook_url {
-        GitLabHookUrl::Install { install_id, secret } => {
-            state.chat_org_installs.find_for_gitlab_webhook(*install_id, secret).await
-        }
-        GitLabHookUrl::Secret(secret) => {
-            state.chat_org_installs.find_by_webhook_secret("gitlab", secret).await
-        }
-    };
-    let install = match resolved {
+    // the real-hosted plane through the id-keyed definer).
+    let install = match state.chat_org_installs.find_for_gitlab_webhook(install_id, &secret).await {
         Ok(Some(i)) => i,
         Ok(None) => return generic_404(),
         Err(err) => {

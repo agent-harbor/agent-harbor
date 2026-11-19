@@ -17644,7 +17644,7 @@ async fn seed_install_channel(seed: &AnyPool, org: &str, label: &str) -> String 
 ///   no install (404); one naming A's installation reaches A's install and
 ///   confirms the badge ledger's matching request on the badge service pool
 ///   (200). A GitLab delivery to B's `{install_id}/{secret}` URL confirms B's
-///   merge request; a wrong secret is a 404; the legacy one-segment GitLab URL
+///   merge request; a wrong secret is a 404; the former one-segment GitLab URL
 ///   is not exempt (401). No delivery changes an install.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
@@ -18115,7 +18115,7 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
         observed.push(format!("GitHub delivery, {label}: {}", status.as_u16()));
     }
     for (label, path) in [
-        ("legacy one-segment URL", gitlab_route_b.clone()),
+        ("former one-segment URL", gitlab_route_b.clone()),
         ("wrong secret", format!("{}/gl-route-b-wrong", gitlab_b.id)),
         (
             "B's install URL",
@@ -18208,7 +18208,7 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
             "GitHub delivery, no signature: 401".to_string(),
             "GitHub delivery, unknown installation: 404".to_string(),
             "GitHub delivery, A's installation: 200".to_string(),
-            "GitLab delivery, legacy one-segment URL: 401".to_string(),
+            "GitLab delivery, former one-segment URL: 401".to_string(),
             "GitLab delivery, wrong secret: 404".to_string(),
             "GitLab delivery, B's install URL: 200".to_string(),
             "alice's request: [(\"github\", true, true)]".to_string(),
