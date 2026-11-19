@@ -30,6 +30,23 @@ NIXPKGS_KEY="${NIXPKGS_KEY:-cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQF
 # Allow disabling colors
 NO_COLOR="${NO_COLOR:-false}"
 
+# Install options shared by the dispatcher (install/install.sh, which sets them
+# from its command line) and the backends. Each defaults from the environment.
+VERSION="${VERSION:-latest}"
+PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
+NO_CONFIRM="${NO_CONFIRM:-false}"
+# --dry-run: print every command that would change the system, change nothing.
+DRY_RUN="${DRY_RUN:-false}"
+SKIP_VERIFY="${SKIP_VERIFY:-false}"
+
+# The package variants the repositories publish (packaging/nfpm/*.yaml).
+# shellcheck disable=SC2034 # read by install/install.sh
+PACKAGE_VARIANTS="agent-harbor agent-harbor-cli agent-harbor-fs"
+
+# os-release(5) of the host. The tests point it at a fixture; nothing else
+# should set it.
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+
 # ============================================================================
 # Terminal colors
 # ============================================================================
@@ -102,10 +119,11 @@ is_non_interactive() {
     return 1
   fi
 
-  # Even with piped stdin (curl | bash), we might have a controlling terminal
-  # Check if /dev/tty is available for user interaction
-  if [[ -r /dev/tty ]] && [[ -c /dev/tty ]]; then
-    # We can read from the controlling terminal
+  # Even with piped stdin (curl | sh), we might have a controlling terminal.
+  # Open /dev/tty to find out: the device node exists and passes `-r` in every
+  # process, but opening it fails (ENXIO) without a controlling terminal, as in
+  # CI or a detached session (https://man7.org/linux/man-pages/man4/tty.4.html).
+  if (exec </dev/tty) 2>/dev/null; then
     return 1
   fi
 
@@ -313,28 +331,79 @@ detect_platform() {
   esac
 }
 
-# Detect OS/distribution ID
-detect_os() {
-  if [[ -f /etc/os-release ]]; then
+# os_release_field NAME: print field NAME of $OS_RELEASE_FILE (empty if absent).
+# The file is shell-compatible by definition (os-release(5)); it is sourced in
+# a subshell so its VERSION, NAME, ... never clobber the installer's variables.
+os_release_field() {
+  [[ -r "$OS_RELEASE_FILE" ]] || return 0
+  (
     # shellcheck source=/dev/null
-    source /etc/os-release
-    echo "$ID"
-  elif command -v uname >/dev/null 2>&1; then
-    uname -s | tr '[:upper:]' '[:lower:]'
+    . "$OS_RELEASE_FILE" >/dev/null 2>&1
+    eval "printf '%s' \"\${$1:-}\""
+  )
+}
+
+# linux_family_of_word WORD: the distribution family an os-release ID (or one
+# word of ID_LIKE) belongs to, or nothing.
+linux_family_of_word() {
+  case "$1" in
+  debian | ubuntu | linuxmint | pop | elementary | zorin | raspbian | kali) echo "debian" ;;
+  fedora) echo "fedora" ;;
+  rhel | centos | rocky | almalinux | ol | amzn | scientific) echo "rhel" ;;
+  arch | manjaro | endeavouros) echo "arch" ;;
+  alpine) echo "alpine" ;;
+  nixos) echo "nixos" ;;
+  # openSUSE's IDs are opensuse-leap and opensuse-tumbleweed; ID_LIKE says suse.
+  suse | sles | opensuse | opensuse-*) echo "suse" ;;
+  esac
+}
+
+# Detect the host, as `darwin` or a Linux distribution family: debian, fedora,
+# rhel, arch, alpine, nixos, suse, or `unknown`. A derivative distribution is
+# found through its ID, then each word of ID_LIKE, then the first package
+# manager on PATH, then the legacy /etc/*-release files (scripts/install.sh's
+# rules, kept when it was retired).
+detect_os() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "darwin"
+    return 0
+  fi
+  local word family
+  for word in $(os_release_field ID) $(os_release_field ID_LIKE); do
+    family="$(linux_family_of_word "$word")"
+    if [[ -n "$family" ]]; then
+      echo "$family"
+      return 0
+    fi
+  done
+  if has_cmd apt-get; then
+    echo "debian"
+  elif has_cmd dnf; then
+    echo "fedora"
+  elif has_cmd yum; then
+    echo "rhel"
+  elif has_cmd pacman; then
+    echo "arch"
+  elif has_cmd apk; then
+    echo "alpine"
+  elif [[ ! -r "$OS_RELEASE_FILE" && -f /etc/debian_version ]]; then
+    echo "debian"
+  elif [[ ! -r "$OS_RELEASE_FILE" && -f /etc/redhat-release ]]; then
+    echo "rhel"
+  elif [[ ! -r "$OS_RELEASE_FILE" && -f /etc/alpine-release ]]; then
+    echo "alpine"
   else
     echo "unknown"
   fi
 }
 
-# Detect OS version
-detect_os_version() {
-  if [[ -f /etc/os-release ]]; then
-    # shellcheck source=/dev/null
-    source /etc/os-release
-    echo "$VERSION_ID"
-  else
-    echo "unknown"
-  fi
+# The host's name for messages: PRETTY_NAME, else ID, else the kernel name.
+describe_os() {
+  local name
+  name="$(os_release_field PRETTY_NAME)"
+  [[ -n "$name" ]] || name="$(os_release_field ID)"
+  [[ -n "$name" ]] || name="$(uname -s)"
+  echo "$name"
 }
 
 # ============================================================================
@@ -537,6 +606,213 @@ install_agents() {
 }
 
 # ============================================================================
+# Install plans: one list of commands, shown, confirmed, then run
+# ============================================================================
+#
+# A backend describes its installation as a plan: a function that calls the
+# step functions below (as_root, write_root_file, fetch_into_root) in order.
+# The same function runs twice. With PLAN_MODE=print each step prints its
+# command: that is the confirmation preview, and all that --dry-run does. With
+# PLAN_MODE=exec each step runs it. What the user is shown is therefore exactly
+# what runs, and --dry-run covers every backend without a second copy of it.
+PLAN_MODE="exec"
+# The privilege prefix of a plan's commands: "sudo", or empty when root.
+SUDO=""
+
+# Characters that need no quoting when a command is displayed.
+DISPLAY_PLAIN_RE='^[A-Za-z0-9_./:=@%+,-]+$'
+
+# display_command ARGS...: print a command as a shell would read it.
+display_command() {
+  local out="" arg q="'"
+  for arg in "$@"; do
+    if [[ "$arg" =~ $DISPLAY_PLAIN_RE ]]; then
+      out="${out:+$out }${arg}"
+    else
+      out="${out:+$out }${q}${arg//$q/$q\\$q$q}${q}"
+    fi
+  done
+  printf '%s\n' "$out"
+}
+
+# as_root CMD ARGS...: a plan step run with $SUDO. A failure stops the
+# installer: later steps depend on it.
+as_root() {
+  if [[ "$PLAN_MODE" == "print" ]]; then
+    display_command ${SUDO:+"$SUDO"} "$@"
+    return 0
+  fi
+  # stdin is /dev/null: a plan step runs unattended (its confirmation came
+  # before), and whatever stdin the installer has (the here-document of
+  # install/posix-entry.sh, a caller's pipe) is not its input.
+  if ! ${SUDO:+"$SUDO"} "$@" </dev/null; then
+    die "Command failed: $(display_command ${SUDO:+"$SUDO"} "$@")"
+  fi
+}
+
+# write_root_file [--append] PATH CONTENT: a plan step that writes (or
+# appends) CONTENT and a newline to the root-owned file PATH.
+write_root_file() {
+  local append=""
+  if [[ "$1" == "--append" ]]; then
+    append="-a"
+    shift
+  fi
+  local path="$1" content="$2"
+  if [[ "$PLAN_MODE" == "print" ]]; then
+    printf "%s <<'EOF'\n%s\nEOF\n" "$(display_command ${SUDO:+"$SUDO"} tee ${append:+"$append"} "$path")" "$content"
+    return 0
+  fi
+  if ! printf '%s\n' "$content" | ${SUDO:+"$SUDO"} tee ${append:+"$append"} "$path" >/dev/null; then
+    die "Could not write ${path}"
+  fi
+}
+
+# fetch_into_root URL CMD ARGS...: a plan step that downloads URL and feeds it
+# to CMD run with $SUDO (a key dearmored or written into a root-owned path).
+fetch_into_root() {
+  local url="$1"
+  shift
+  if [[ "$PLAN_MODE" == "print" ]]; then
+    printf 'curl -fsSL %s | %s\n' "$url" "$(display_command ${SUDO:+"$SUDO"} "$@")"
+    return 0
+  fi
+  if ! fetch "$url" | ${SUDO:+"$SUDO"} "$@" >/dev/null; then
+    die "Could not fetch ${url} into: $(display_command "$@")"
+  fi
+}
+
+# run_install_plan NAME DESCRIPTION PLAN: preview PLAN, then run it once the
+# user confirms. Under --dry-run, print it and change nothing.
+run_install_plan() {
+  local name="$1" description="$2" plan="$3" preview
+  SUDO="$(maybe_sudo)"
+  if ! preview="$(PLAN_MODE=print "$plan")"; then
+    die "Could not prepare the ${name} installation"
+  fi
+  if [[ "$DRY_RUN" == "true" ]]; then
+    step "Dry run: the ${name} installation would run these commands"
+    printf '%s\n' "$preview"
+    return 0
+  fi
+  if ! confirm_package_manager_install "$name" "$description" "$preview"; then
+    warn "${name} installation declined"
+    return 1
+  fi
+  ensure_privileges
+  PLAN_MODE="exec"
+  "$plan"
+}
+
+# ============================================================================
+# Package managers and prerequisites
+# ============================================================================
+
+# detect_package_manager FAMILY: apt, dnf, yum, pacman, apk, macos or unknown.
+# The RHEL family uses dnf where it exists (RHEL 8 on) and yum before it.
+detect_package_manager() {
+  case "$1" in
+  debian) echo "apt" ;;
+  fedora | rhel)
+    if has_cmd dnf; then echo "dnf"; else echo "yum"; fi
+    ;;
+  arch) echo "pacman" ;;
+  alpine) echo "apk" ;;
+  darwin) echo "macos" ;;
+  *) echo "unknown" ;;
+  esac
+}
+
+# package_installed PM PACKAGE: whether the package manager PM has PACKAGE
+# installed. A read-only query.
+package_installed() {
+  case "$1" in
+  apt) [[ "$(dpkg-query -W -f='${Status}' "$2" 2>/dev/null || true)" == *"install ok installed"* ]] ;;
+  dnf | yum) rpm -q "$2" >/dev/null 2>&1 ;;
+  pacman) pacman -Q "$2" >/dev/null 2>&1 ;;
+  apk) apk info -e "$2" >/dev/null 2>&1 ;;
+  *) return 1 ;;
+  esac
+}
+
+# missing_prerequisites PM: the packages the installation needs that the host
+# lacks, space-separated: curl when neither curl nor wget is present, gnupg for
+# APT's key (unless SKIP_GPG_CHECK), and ca-certificates for HTTPS. Minimal
+# container images (debian, ubuntu, rockylinux) lack some of them.
+missing_prerequisites() {
+  local pm="$1" missing=""
+  if ! has_cmd curl && ! has_cmd wget; then
+    missing="curl"
+  fi
+  if [[ "$pm" == "apt" && "${SKIP_GPG_CHECK:-false}" != "true" ]] && ! has_cmd gpg; then
+    missing="${missing:+$missing }gnupg"
+  fi
+  if ! package_installed "$pm" ca-certificates; then
+    missing="${missing:+$missing }ca-certificates"
+  fi
+  printf '%s' "$missing"
+}
+
+# ============================================================================
+# Verification and unsupported hosts
+# ============================================================================
+
+# verify_commands FAMILY VARIANT: one command per line that proves the
+# installed variant works. The macOS app bundle links only `ah` onto PATH.
+verify_commands() {
+  if [[ "$1" == "darwin" ]]; then
+    echo "ah --version"
+    return 0
+  fi
+  case "$2" in
+  agent-harbor-fs) echo "agentharborfs-fuse --help" ;;
+  *) printf '%s\n' "ah --version" "oq --version" ;;
+  esac
+}
+
+# verify_variant FAMILY: run the variant's verify_commands; a failure fails the
+# installation. --dry-run prints them, --skip-verify skips them.
+verify_variant() {
+  local family="$1" cmd
+  if [[ "$SKIP_VERIFY" == "true" ]]; then
+    info "Skipping verification (--skip-verify)"
+    return 0
+  fi
+  if [[ "$DRY_RUN" == "true" ]]; then
+    step "Dry run: verification would run"
+    verify_commands "$family" "$PACKAGE_VARIANT"
+    return 0
+  fi
+  step "Verifying ${PACKAGE_VARIANT}"
+  # Each command's stdin is /dev/null, not the list this loop reads.
+  while IFS= read -r cmd; do
+    # shellcheck disable=SC2086 # each line is a command and its flag
+    if ! $cmd </dev/null >/dev/null 2>&1; then
+      error "Verification failed: '${cmd}' did not run."
+      error "If it is not on PATH yet, start a new shell and run it again."
+      return 1
+    fi
+    info "Verified: ${cmd}"
+  done < <(verify_commands "$family" "$PACKAGE_VARIANT")
+}
+
+# print_unsupported_routes REASON: stop, before any change, on a host the
+# native packages do not serve, and name the routes that do exist.
+print_unsupported_routes() {
+  error "$1"
+  cat >&2 <<'EOF'
+Nothing was installed. Agent Harbor is also available as:
+  - the portable Linux tarball (x86_64, no root needed):
+      https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz
+  - the Docker image:
+      docker pull ghcr.io/agent-harbor/agent-harbor
+  - on NixOS, the services.agent-harbor module of https://github.com/agent-harbor/nixpkgs
+Documentation: https://docs.agent-harbor.com/getting-started/installation
+EOF
+  exit 1
+}
+
+# ============================================================================
 # Package manager confirmation helpers
 # ============================================================================
 
@@ -610,24 +886,9 @@ prompt_install_method() {
   local native_available="no"
   local pkg_manager="unknown"
   case "$distro" in
-  debian | ubuntu | fedora | rhel | centos | rocky | almalinux | amzn | alpine | arch | manjaro | opensuse | darwin)
+  debian | fedora | rhel | alpine | arch | darwin)
     native_available="yes"
-    # detect_package_manager is defined in install-native.sh; guard in case
-    # we're running inside the bundled script where it may not exist yet.
-    if type -t detect_package_manager &>/dev/null; then
-      pkg_manager=$(detect_package_manager "$distro")
-    else
-      # Inline fallback matching install-native.sh logic
-      case "$distro" in
-      debian | ubuntu) pkg_manager="apt" ;;
-      fedora) pkg_manager="dnf" ;;
-      rhel | centos | rocky | almalinux | amzn) pkg_manager="yum" ;;
-      alpine) pkg_manager="apk" ;;
-      arch | manjaro) pkg_manager="pacman" ;;
-      opensuse) pkg_manager="zypper" ;;
-      darwin) pkg_manager="macos" ;;
-      esac
-    fi
+    pkg_manager=$(detect_package_manager "$distro")
     ;;
   esac
 

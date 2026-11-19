@@ -1013,7 +1013,14 @@ async fn run() -> Result<()> {
                 }
                 result
             }
-            AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
+            AgentCommands::Replay(args) => {
+                let mut args = args.clone();
+                // The replay viewer's version item and popup name this
+                // binary's version (`specs/Session-Viewer-Status-Bar.md`
+                // § Version popup, "In a replay").
+                args.ah_version = Some(ah_cli::long_version_string());
+                ah_tui::replay::execute(args).await
+            }
             AgentCommands::BranchPoints(args) => {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }

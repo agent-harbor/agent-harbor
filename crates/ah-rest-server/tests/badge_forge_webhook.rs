@@ -1991,3 +1991,361 @@ async fn opted_out_organization_sessions_are_recorded_and_count_once_opted_back_
     }
     assert_no_private_names(&log, "the server's log", &captured_text());
 }
+
+// ── merges observed in Git (git primary, webhooks optional) ──
+
+/// A clone of the bare repository `bare`, which stands for the forge's
+/// `owner/name` on GitHub, whose `origin` has the forge URL
+/// (`https://github.com/{owner}/{name}`), rewritten to `bare` by the clone's
+/// own `url.<bare>.insteadOf` for its fetches and pushes. The badge code
+/// reads `remote.origin.url` without that rewriting and never fetches, so the
+/// fingerprint is the forge repository's and nothing leaves the machine.
+fn clone_of_forge(root: &Path, bare: &Path, owner: &str, name: &str, clone_name: &str) -> PathBuf {
+    let url = format!("https://github.com/{owner}/{name}");
+    let clone = root.join(clone_name);
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().expect("utf8"),
+            clone.to_str().expect("utf8"),
+        ],
+    );
+    git(&clone, &["remote", "set-url", "origin", &url]);
+    let key = format!("url.{}.insteadOf", bare.display());
+    git(&clone, &["config", "--add", &key, &url]);
+    clone
+}
+
+/// Commit `contents` to `file` in `repo`; returns the commit id.
+fn commit_file(repo: &Path, file: &str, contents: &str, message: &str) -> String {
+    std::fs::write(repo.join(file), contents).expect("write");
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", message]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+/// Public-Telemetry-Badges M3 (git primary, operator direction 2026-11-19):
+/// a request merged on the forge counts as merged once a later session of
+/// its owner finalizes in a checkout that has fetched the merge, with no
+/// GitHub App, webhook or forge call involved. Over the real
+/// `DatabaseSessionStore` and its finalization (`update_session` to a
+/// terminal status runs `session_git::record_session`), the real
+/// materialization, and real repositories: a bare forge repository, the
+/// session's checkout and a maintainer's clone that merges the request with
+/// a merge commit.
+///
+/// The observation is a `SessionPullRequestMergeObserved` event of the
+/// finalizing session (evidence `ancestor`), carrying no private name; the
+/// rollup counts the request merged; `require_forge_verified_commits` then
+/// counts nothing (a merge seen in Git is not forge-verified) until a signed
+/// GitHub merge delivery confirms it. No private name reaches a badge row or
+/// the server's log.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_detected_merge_counts_without_any_forge_hook() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(dir.path(), "git_detected_merge");
+    let h = Harness::start().await;
+    let now = unix_now();
+    let root = dunce::canonicalize(dir.path()).expect("canonical root");
+
+    // The forge repository (one commit on main), the session's checkout and
+    // a maintainer's.
+    let bare = root.join("forge.git");
+    git(
+        &root,
+        &["init", "-q", "--bare", bare.to_str().expect("utf8")],
+    );
+    let clone = |name: &str| clone_of_forge(&root, &bare, "acme-private", "secret-widgets", name);
+    let seed = clone("seed");
+    commit_file(&seed, "lib.rs", "fn base() {}\n", "base");
+    git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+    let checkout = clone("checkout");
+    let maintainer = clone("maintainer");
+    // The work of an earlier session of alice's: request 42 opened at its
+    // head, recorded in that session's durable log.
+    git(
+        &checkout,
+        &["checkout", "-q", "-b", "feature/hidden-branch"],
+    );
+    commit_file(
+        &checkout,
+        "parser.rs",
+        "fn parse() {}\n",
+        "agent wrote the parser",
+    );
+    let head = commit_file(
+        &checkout,
+        "lib.rs",
+        "fn base() {}\nfn more() {}\n",
+        "agent extended the base",
+    );
+    git(
+        &checkout,
+        &["push", "-q", "origin", "feature/hidden-branch"],
+    );
+    let widgets = RepoFingerprints::of(&checkout, None).expect("fingerprints");
+    h.session(|id| {
+        vec![pull_request_event(
+            id,
+            &opened(&widgets, BadgeForgeKind::Github, 42, &head),
+            now - 900,
+        )]
+    })
+    .await;
+
+    // A later session of alice's runs in the checkout.
+    let template = h.store.create_session(&request()).await.expect("create").pop().expect("id");
+    let mut session = h.store.get_session(&template).await.expect("get").expect("session");
+    let session_id = uuid::Uuid::new_v4().to_string();
+    session.session.id = session_id.clone();
+    session.session.status = SessionStatus::Running;
+    session.session.workspace.snapshot_provider = "git".to_string();
+    session.session.workspace.mount_path = checkout.display().to_string();
+    session.session.workspace.host = None;
+    session.session.base_snapshot = None;
+    h.store
+        .insert_session(session.clone(), Some(h.task_id.clone()), None)
+        .await
+        .expect("insert the running session");
+    h.store.update_session(&session_id, &session).await.expect("running");
+
+    // Meanwhile the forge merges request 42 (a merge commit on main), and
+    // the session's checkout fetches it.
+    git(&maintainer, &["fetch", "-q", "origin"]);
+    git(
+        &maintainer,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge request 42",
+            "origin/feature/hidden-branch",
+        ],
+    );
+    git(&maintainer, &["push", "-q", "origin", "HEAD:main"]);
+    git(&checkout, &["fetch", "-q", "origin"]);
+
+    // Finalization observes the merge.
+    session.session.status = SessionStatus::Completed;
+    h.store.update_session(&session_id, &session).await.expect("completed");
+    // A repeated terminal write observes nothing again.
+    h.store.update_session(&session_id, &session).await.expect("completed again");
+    let events = h.store.get_session_events(&session_id).await.expect("events");
+    log.line(format!("finalizing session events: {events:#?}"));
+    let observed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::SessionPullRequestMergeObserved(e) => Some(e.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![ah_rest_api_contract::SessionPullRequestMergeObservedEvent {
+            session_id: session_id.as_bytes().to_vec(),
+            repo_fingerprint: widgets.repo.as_bytes().to_vec(),
+            forge_kind: BadgeForgeKind::Github,
+            pr_number: 42,
+            head_sha: head.as_bytes().to_vec(),
+            evidence: ah_rest_api_contract::BadgeMergeEvidence::Ancestor,
+            timestamp: observed.first().map_or(0, |e| e.timestamp),
+        }],
+        "one observation, once; {}",
+        log.hint()
+    );
+    let observed_at = observed[0].timestamp;
+    assert!(observed_at >= now, "observed at finalization");
+    for event in &events {
+        if matches!(event, SessionEvent::SessionPullRequestMergeObserved(_)) {
+            let json = serde_json::to_string(event).expect("json");
+            assert_no_private_names(&log, "the merge observation", &json);
+        }
+    }
+
+    // The rollup counts it merged (evaluated in a later 5-minute bucket, so
+    // the window holds the observation time).
+    let later = observed_at + 600;
+    let counters = |rollup: &ah_analytics::UserBadgeRollup| {
+        let git = &rollup.window(BadgeWindow::Days7).git;
+        (git.pull_requests_opened, git.pull_requests_merged)
+    };
+    assert_eq!(
+        counters(&h.rollup(later).await),
+        (1, 1),
+        "merged without any forge hook; {}",
+        log.hint()
+    );
+    let i64_at = i64::try_from(observed_at).expect("time");
+    assert_eq!(
+        h.request_row("github", 42).await,
+        ("merged".to_string(), 0, Some(i64_at)),
+        "merged at the observation, not forge-verified"
+    );
+
+    // A merge seen in Git is not a forge verification.
+    let strict = TelemetryBadgeConfig {
+        require_forge_verified_commits: true,
+        ..TelemetryBadgeConfig::default()
+    };
+    save_telemetry_badge_config(&h.state.db, ALICE, &strict)
+        .await
+        .expect("save strict");
+    assert_eq!(
+        counters(&h.rollup(later).await),
+        (0, 0),
+        "nothing is forge-verified yet"
+    );
+
+    // The optional webhook path still verifies it.
+    let merge = github_pull_request(
+        "closed",
+        true,
+        42,
+        &head,
+        "acme-private",
+        "secret-widgets",
+        now - 700,
+    );
+    assert_eq!(
+        h.github_signed("merge-42", "pull_request", &merge).await,
+        200
+    );
+    assert_eq!(
+        counters(&h.rollup(later).await),
+        (1, 1),
+        "forge-verified now; {}",
+        log.hint()
+    );
+    assert_eq!(
+        h.request_row("github", 42).await,
+        (
+            "merged".to_string(),
+            1,
+            Some(i64::try_from(now - 700).expect("time"))
+        ),
+        "the earlier forge merge time"
+    );
+
+    for (table, rows) in h.snapshot().await.badge_tables() {
+        assert_no_private_names(&log, table, &rows.join("\n"));
+    }
+    assert_no_private_names(&log, "the server's log", &captured_text());
+}
+
+/// Merge observations uploaded as recording frames reach the ledger at
+/// ingest (§2 "Ledger timing"), update-only: a later session's observation of
+/// the merge of a request an earlier session's frames opened marks that row
+/// merged (not forge-verified); retransmitting the frames changes nothing;
+/// an observation of a request no frame opened inserts nothing, and one of
+/// another head changes nothing. Within one batch the observation is written
+/// after the request it marks.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_observation_frames_fold_at_recording_ingest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(dir.path(), "merge_observation_frames");
+    let h = Harness::start().await;
+    let now = unix_now();
+    let at = now - 3_600;
+    let (widgets, head) = repository(
+        dir.path(),
+        "widgets",
+        "git@github.com:Acme-Private/Secret-Widgets.git",
+    );
+    let observe = |session: &str, number: u64, head: &str, at: u64| {
+        SessionEvent::SessionPullRequestMergeObserved(
+            ah_rest_api_contract::SessionPullRequestMergeObservedEvent {
+                session_id: session.as_bytes().to_vec(),
+                repo_fingerprint: widgets.repo.as_bytes().to_vec(),
+                forge_kind: BadgeForgeKind::Github,
+                pr_number: number,
+                head_sha: head.as_bytes().to_vec(),
+                evidence: ah_rest_api_contract::BadgeMergeEvidence::CombinedPatchId,
+                timestamp: at,
+            },
+        )
+    };
+
+    // The opening session's frames.
+    let opener = h.session_of(&h.task_id).await;
+    let opening = vec![pull_request_event(
+        &opener,
+        &opened(&widgets, BadgeForgeKind::Github, 42, &head),
+        at,
+    )];
+    assert_eq!(h.append(&opener, 1, &opening).await, 200, "{}", log.hint());
+    assert_eq!(
+        h.request_row("github", 42).await,
+        ("opened".to_string(), 0, None)
+    );
+
+    // A later session observed request 42 merged, another head of 42, and
+    // request 44, which no frame opened.
+    let observer = h.session_of(&h.task_id).await;
+    let observations = vec![
+        observe(&observer, 44, &head, at + 100),
+        observe(&observer, 42, &"e".repeat(40), at + 100),
+        observe(&observer, 42, &head, at + 200),
+    ];
+    assert_eq!(
+        h.append(&observer, 1, &observations).await,
+        200,
+        "{}",
+        log.hint()
+    );
+    let after = h.snapshot().await;
+    log.line(format!("after the observations: {after:#?}"));
+    assert_eq!(
+        after.rows("badge_attributed_prs"),
+        1,
+        "nothing inserted; {}",
+        log.hint()
+    );
+    assert_eq!(
+        h.request_row("github", 42).await,
+        (
+            "merged".to_string(),
+            0,
+            Some(i64::try_from(at + 200).expect("time"))
+        ),
+        "merged at the observation, not forge-verified; {}",
+        log.hint()
+    );
+
+    // Retransmitting both sessions' frames changes nothing.
+    assert_eq!(h.append(&opener, 1, &opening).await, 200);
+    assert_eq!(h.append(&observer, 1, &observations).await, 200);
+    assert_eq!(
+        h.snapshot().await.badge_tables(),
+        after.badge_tables(),
+        "retransmission is a no-op"
+    );
+
+    // One session opening request 7 and observing its merge in one batch.
+    let both = h.session_of(&h.task_id).await;
+    let batch = vec![
+        observe(&both, 7, &head, at + 300),
+        pull_request_event(
+            &both,
+            &opened(&widgets, BadgeForgeKind::Github, 7, &head),
+            at,
+        ),
+    ];
+    assert_eq!(h.append(&both, 1, &batch).await, 200, "{}", log.hint());
+    assert_eq!(
+        h.request_row("github", 7).await,
+        (
+            "merged".to_string(),
+            0,
+            Some(i64::try_from(at + 300).expect("time"))
+        ),
+        "the observation is written after the request it marks"
+    );
+
+    for (table, rows) in h.snapshot().await.badge_tables() {
+        assert_no_private_names(&log, table, &rows.join("\n"));
+    }
+    assert_no_private_names(&log, "the server's log", &captured_text());
+}
