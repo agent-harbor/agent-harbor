@@ -1219,6 +1219,18 @@
           "ah-fs-snapshots-daemon"
         ];
         doCheck = false; # Skip tests for faster builds
+        # Ship the FUSE host helper *beside* the daemon. The daemon resolves
+        # `agentharborfs-fuse-host` relative to its own `current_exe()`
+        # (`fuse_manager::locate_host_bin`), which on Linux is the real binary
+        # behind `/proc/self/exe` even when the daemon is reached through a
+        # `symlinkJoin` bundle — so the host has to live in this derivation's
+        # own `bin/`, not merely be symlinked next to the daemon in a bundle.
+        # Without it a packaged / fleet daemon can never launch the host
+        # (issue 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-...).
+        postInstall = pkgs.lib.optionalString isLinux ''
+          install -m 0755 ${agentharborfs-fuse-host-binary}/bin/agentharborfs-fuse-host \
+            "$out/bin/agentharborfs-fuse-host"
+        '';
         meta = with pkgs.lib; {
           description = "Agent Harbor Filesystem Snapshot Daemon";
           license = licenses.mit;
@@ -1358,6 +1370,48 @@
           license = licenses.agpl3Only;
           mainProgram = "agentharborfs-fuse";
           # Only available on Linux (FUSE) and potentially macOS (macFUSE)
+          platforms = platforms.linux ++ platforms.darwin;
+        };
+      };
+
+      # Build the `agentharborfs-fuse-host` binary from the workspace. This is
+      # the FUSE *host* process the `ah-fs-snapshots-daemon` spawns on demand to
+      # serve a branch (distinct from the `agentharborfs-fuse` CLI above). It is
+      # a separate binary in its own package, and FUSE support is opt-in via the
+      # `fuse` feature (its `default = []`), so the feature is enabled here
+      # exactly as `just`/`scripts` build it (`--features fuse`). Mirrors
+      # `agentharborfs-fuse-binary`'s inputs.
+      #
+      # It MUST ship beside `ah-fs-snapshots-daemon` (see the daemon's
+      # `postInstall`): the daemon resolves the host relative to its own
+      # `current_exe()` and never through the ambient `PATH`, so a packaged /
+      # fleet daemon that did not carry this binary could never launch the FUSE
+      # host (issue
+      # 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-never-launches-the-host-...).
+      agentharborfs-fuse-host-binary = workspaceRustPlatform.buildRustPackage rec {
+        pname = "agentharborfs-fuse-host";
+        version = "0.1.0";
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ]
+        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        cargoBuildFlags = [
+          "--package"
+          "agentharborfs-fuse-host"
+          "--bin"
+          "agentharborfs-fuse-host"
+          "--features"
+          "fuse"
+        ];
+        doCheck = false; # Skip tests for faster builds
+        meta = with pkgs.lib; {
+          description = "AgentHarborFS FUSE host helper spawned by ah-fs-snapshots-daemon";
+          license = licenses.agpl3Only;
+          mainProgram = "agentharborfs-fuse-host";
           platforms = platforms.linux ++ platforms.darwin;
         };
       };
