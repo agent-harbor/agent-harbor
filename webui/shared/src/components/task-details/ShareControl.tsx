@@ -106,8 +106,14 @@ export interface ShareControlProps {
   writeClipboard?: (text: string) => Promise<void>;
   /** Draw the trigger as a 28 px icon button (the page top bar); the label goes to its tooltip. */
   compact?: boolean;
-  /** With `compact`: 24 px, as the breadcrumb's small icons (the copy-branch button). */
+  /** With `compact`: 24 px, as the breadcrumb's small icons (share, open in IDE). */
   small?: boolean;
+  /**
+   * The Download section at the end of the popup: the page's downloads of
+   * what it shows (the conversation as Markdown / HTML / PDF, the terminal's
+   * text). Absent: none.
+   */
+  downloads?: JSX.Element;
 }
 
 // =============================================================================
@@ -855,6 +861,20 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 </Show>
               </div>
             </Show>
+          </Show>
+          {/* The downloads of what the centre shows (the operator, 2026-11-19: "The
+              download buttons are nested under the share popup"). */}
+          <Show when={props.downloads}>
+            <section
+              class="mt-3 border-t border-bdr-subtle pt-2"
+              aria-label="Download"
+              data-testid="share-downloads"
+            >
+              <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                Download
+              </div>
+              <div class="flex flex-wrap items-center gap-1">{props.downloads}</div>
+            </section>
           </Show>
         </div>
       </Show>

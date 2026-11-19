@@ -54,6 +54,8 @@ export const mockSession: Session = {
   agent: {
     type: 'claude-code',
     version: 'latest',
+    // The feed's sender of the agent's rows: "Opus 4.7" (the April design).
+    settings: { model: 'claude-opus-4-7' },
   },
   links: {
     self: `/api/v1/sessions/${SESSION_ID}`,

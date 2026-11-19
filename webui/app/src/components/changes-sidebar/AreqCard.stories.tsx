@@ -44,7 +44,9 @@ function card(areq: Areq, extra: Partial<AreqCardProps> = {}): JSX.Element {
           onComment={async (a, selection, comment) =>
             console.log('comment', a.key, selection, comment)
           }
-          onOpenConversation={id => console.log('open conversation', id)}
+          onSendComment={async (a, text) => {
+            await api.sendToManager?.({ conversationId: a.conversationId ?? null, text });
+          }}
           {...extra}
         />
       </div>
@@ -85,6 +87,22 @@ export const RangeCommentOpen: Story = {
         quote: 'waits on an approval for more than three days',
         where: 'text',
         comment: 'Three days is too long: raise it after one working day.',
+      },
+    }),
+};
+
+/**
+ * The Comment button's composer, on a quote selected before the click: sent
+ * to the Manager as `Regarding "<quote>": <comment>`. With nothing selected
+ * the comment is about the whole AREQ.
+ */
+export const CommentOnSelection: Story = {
+  render: () =>
+    card(byKey(PROPOSED), {
+      initialExpanded: true,
+      initialCommentDraft: {
+        quote: 'more than three days',
+        comment: 'One working day is enough.',
       },
     }),
 };

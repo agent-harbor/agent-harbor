@@ -126,15 +126,18 @@ test.describe('The Terminal view of a real session', () => {
   test('tdp_areq4_terminal_fills_to_footer', async ({ page }) => {
     const session = await openSession(page, 'tdp_areq4_terminal_fills_to_footer');
     try {
-      // The Instructions Card is gone from the Terminal view (hidden and inert), so
-      // the terminal takes the freed height down to the footer.
+      // The Instructions Card collapses to its bottom row in the Terminal view
+      // (operator, 2026-11-19), so the terminal takes the freed height down to it.
       await expect(page.locator('[data-testid="instructions-card-host"]')).toHaveAttribute(
-        'inert',
+        'data-collapsed',
         '',
       );
       const gap = await page.evaluate(() => {
         const host = document.querySelector<HTMLElement>('[data-testid="center-view-terminal"]')!;
-        const footer = document.querySelector<HTMLElement>('footer')!;
+        // The collapsed card's bottom row is right under the terminal.
+        const footer = document.querySelector<HTMLElement>(
+          '[data-testid="instructions-card-host"]',
+        )!;
         const panel = document.querySelector<HTMLElement>('[data-testid="terminal-panel"]')!;
         return {
           hostBottom: host.getBoundingClientRect().bottom,
@@ -147,7 +150,7 @@ test.describe('The Terminal view of a real session', () => {
       // for the borders between them), and nothing sits between them.
       expect(
         Math.abs(gap.footerTop - gap.hostBottom),
-        'host bottom edge reaches the footer',
+        'host bottom edge reaches the collapsed card',
       ).toBeLessThanOrEqual(2);
       expect(gap.panelBottom, 'the panel is inside its host').toBeLessThanOrEqual(
         gap.hostBottom + 1,
