@@ -224,7 +224,7 @@ export function AccountMenu(props: AccountMenuProps) {
       {/* Dropdown */}
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
-        <div class="absolute left-0 top-full z-50 mt-1 w-64 rounded-lg border border-bdr bg-surface-page shadow-lg shadow-black/30 overflow-hidden">
+        <div class="popup-surface absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden">
           {/* User info (platform mode) */}
           <Show when={!isLocal() && props.data.user}>
             <div class="px-3 py-2 border-b border-white/[0.1]">

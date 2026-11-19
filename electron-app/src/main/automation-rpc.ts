@@ -167,6 +167,7 @@ import {
   type EgressRefusal,
   type SessionNetwork,
 } from './browser-automation/egress-proxy';
+import { AGENT_WEBRTC_IP_HANDLING_POLICY, TunnelTickets } from './browser-automation/side-channels';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -1139,6 +1140,11 @@ export class AutomationRpcServer {
   private readonly sessionNetwork: SessionNetwork | null = daemonHostedSessionNetwork(process.env);
   /** Each profile session's egress proxy, installed once (`ensureEgressProxy`). */
   private readonly egressProxies = new Map<Session, Promise<EgressProxy>>();
+  /**
+   * Each profile session's tunnel tickets (`browser-automation/side-channels.ts`):
+   * issued by the session's request gate, read by its egress proxy.
+   */
+  private readonly tunnelTickets = new Map<Session, TunnelTickets>();
   /** This host's DevTools port, once read (`devToolsPort`). */
   private knownDevToolsPort: number | null = null;
   /** The ports of the egress proxies, which no proxy admits. */
@@ -1202,14 +1208,17 @@ export class AutomationRpcServer {
       ['setupBrowserClose', params => this.runSetupCall(() => this.setupBrowsers.close(params))],
     ]);
 
-    if (this.sessionNetwork !== null && typeof app.on === 'function') {
-      // A browser the daemon hosts for an agent session sends no WebRTC UDP
-      // of its own: only what goes through the session's proxy, which is the
-      // egress proxy (`ensureEgressProxy`), so ICE candidates cannot reach
-      // local addresses around it.
+    if (typeof app.on === 'function') {
+      // No page of this host sends WebRTC UDP: no STUN, no TURN over UDP, no
+      // UDP to a peer, in any frame or realm, whatever the profile's modes or
+      // a site pack's domains (`browser-automation/side-channels.ts`). Its
+      // TCP goes through the session's proxy when the session has one
+      // (`ensureEgressProxy`), which opens no tunnel a web request did not.
+      // Every webContents: the automation host is its own process, which
+      // hosts no person's Agent Harbor window.
       // https://www.electronjs.org/docs/latest/api/web-contents#contentssetwebrtciphandlingpolicypolicy
       app.on('web-contents-created', (_event, contents) => {
-        contents.setWebRTCIPHandlingPolicy?.('disable_non_proxied_udp');
+        contents.setWebRTCIPHandlingPolicy?.(AGENT_WEBRTC_IP_HANDLING_POLICY);
       });
     }
   }
@@ -1245,7 +1254,9 @@ export class AutomationRpcServer {
       siteModes = undefined;
     }
     return {
-      network: this.sessionNetwork ?? 'none',
+      // A person's own `ah browser` keeps the machine's network; its proxy
+      // is there for the tunnel check only (`ensureEgressProxy`).
+      network: this.sessionNetwork ?? 'host',
       allowsLocal: host => {
         if (siteModes === undefined) return false;
         const authority = host.includes(':') ? `[${host}]` : host;
@@ -1266,26 +1277,53 @@ export class AutomationRpcServer {
     };
   }
 
+  /** The tunnel tickets of `profileSession` (`browser-automation/side-channels.ts`). */
+  private ticketsFor(profileSession: Session): TunnelTickets {
+    let tickets = this.tunnelTickets.get(profileSession);
+    if (tickets === undefined) {
+      tickets = new TunnelTickets();
+      this.tunnelTickets.set(profileSession, tickets);
+    }
+    return tickets;
+  }
+
   /**
-   * Route every request of `profileSession` through its own egress proxy when
-   * the daemon hosts this browser for an agent session; nothing otherwise.
-   * Awaited before the session's first window exists, so no request of an
-   * agent-driven instance leaves around it.
+   * Route `profileSession` through its own egress proxy, once. Awaited
+   * before the session's first window exists (or, for a site pack's run,
+   * before the pack's script starts), so nothing of an agent-driven
+   * instance leaves around it.
+   *
+   * - When the daemon hosts this browser for an agent session: always, for
+   *   every request (the session's network, `egress-proxy.ts`).
+   * - Otherwise (a person's `ah browser`): only when `sideChannelGate`, i.e.
+   *   the instance has site modes to escape or runs a site pack, and only
+   *   for HTTPS, which is how Chromium proxies a WebRTC peer connection's TCP
+   *   (`browser-automation/side-channels.ts`). Plain HTTP keeps connecting
+   *   directly (a WebSocket may tunnel through the proxy; its request gate
+   *   issued it a ticket); the proxy admits every destination the machine
+   *   reaches, but no tunnel a web request did not open.
    *
    * `proxyRules` without a scheme prefix names the proxy for every URL
-   * scheme (WebSockets included); `<-loopback>` removes Chromium's implicit
-   * bypass of `localhost` and loopback literals, which would otherwise
-   * connect to this machine directly.
+   * scheme (WebSockets included), `https=` for HTTPS only; `<-loopback>`
+   * removes Chromium's implicit bypass of `localhost` and loopback literals,
+   * which would otherwise connect to this machine directly.
    * https://www.electronjs.org/docs/latest/api/session#sessetproxyconfig
    * https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md#Implicit-bypass-rules
+   * https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md#Proxy-rules
    */
-  private async ensureEgressProxy(profileSession: Session, profileRoot: string): Promise<void> {
-    if (this.sessionNetwork === null) return;
+  private async ensureEgressProxy(
+    profileSession: Session,
+    profileRoot: string,
+    sideChannelGate = false,
+  ): Promise<void> {
+    if (this.sessionNetwork === null && !sideChannelGate) return;
     let pending = this.egressProxies.get(profileSession);
     if (pending === undefined) {
+      const tickets = this.ticketsFor(profileSession);
       pending = (async () => {
         const proxy = new EgressProxy({
           policy: this.egressPolicy(profileRoot),
+          admitsTunnel: (host, port) => tickets.tunnelRefusal(host, port),
           resolve: systemResolver,
           onRefused: refusal => this.recordEgressRefusal(profileSession, refusal),
         });
@@ -1294,7 +1332,10 @@ export class AutomationRpcServer {
         try {
           await profileSession.setProxy({
             mode: 'fixed_servers',
-            proxyRules: `http://127.0.0.1:${port}`,
+            proxyRules:
+              this.sessionNetwork !== null
+                ? `http://127.0.0.1:${port}`
+                : `https=http://127.0.0.1:${port}`,
             proxyBypassRules: '<-loopback>',
           });
         } catch (error) {
@@ -2692,8 +2733,14 @@ export class AutomationRpcServer {
       ? electronSession.defaultSession
       : electronSession.fromPath(electronSessionProfilePath);
     // A daemon-hosted browser's network is the agent session's
-    // (`browser-automation/egress-proxy.ts`): in place before any window.
-    await this.ensureEgressProxy(profileSession, profileRoot);
+    // (`browser-automation/egress-proxy.ts`), and a profile with site modes
+    // gets the side-channel gate (`browser-automation/side-channels.ts`):
+    // in place before any window.
+    await this.ensureEgressProxy(
+      profileSession,
+      profileRoot,
+      sitePolicy !== undefined && !isUnrestrictedSitePolicy(sitePolicy),
+    );
     const defaultProfilePath = resolveManagedExistingDirectoryChild(
       chromiumProfilePath,
       chromiumProfilePath,
@@ -3008,6 +3055,12 @@ export class AutomationRpcServer {
         // a durable instance may have left it there), so the pack's script
         // cannot read it.
         instance.sitePackPolicy = sitePackPolicy(instance.sitePolicy, request.options.sitePack);
+        // No tunnel outlives the confinement's start: a host the profile
+        // allowed before the run is not one for the pack's pages, and a peer
+        // connection of the pack's pages opens none
+        // (`browser-automation/side-channels.ts`).
+        this.ticketsFor(instance.electronSession).clear();
+        await this.ensureEgressProxy(instance.electronSession, instance.profile, true);
         await this.leaveSitesOutsidePack(instance);
       }
       enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
@@ -3265,6 +3318,9 @@ export class AutomationRpcServer {
         callback({ cancel: true });
         return;
       }
+      // Admitted: its connection may be a tunnel through the session's
+      // proxy (`browser-automation/side-channels.ts`).
+      this.ticketsFor(instance.electronSession).issue(details.url);
       if (details.url.startsWith('ws:') || details.url.startsWith('wss:')) {
         // WebSockets are only policed; the network log keeps to HTTP(S).
         callback({});

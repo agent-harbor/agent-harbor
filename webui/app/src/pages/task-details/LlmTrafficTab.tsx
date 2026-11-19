@@ -63,7 +63,8 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           title="The session's LLM traffic (opens the traffic page)"
           data-testid="llm-traffic-link"
         >
-          LLM Traffic
+          {/* "RAW LLM" (the operator, 2026-11-19: GUI | TUI | RAW LLM). */}
+          RAW LLM
           <OpensPageIcon />
         </a>
       }
@@ -90,7 +91,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           }
         }}
       >
-        LLM Traffic
+        RAW LLM
         <span
           id={tooltipId()}
           role="tooltip"
