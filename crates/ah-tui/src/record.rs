@@ -13024,6 +13024,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         ) {
             switchable.set_context_source(source);
         }
+        // The runway segment and the account popup (SVSB-AREQ7): the hub of
+        // a remote-proxy launch serves the session's account. A local
+        // capture has no hub, so the row shows no runway and the popup is not
+        // offered.
+        if let Some(source) = args
+            .remote_usage
+            .as_ref()
+            .zip(args.session_id.as_deref())
+            .and_then(|(feed, session_id)| feed.0.account_source(session_id.to_string()))
+        {
+            switchable.set_account_source(source);
+        }
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -13245,6 +13257,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // also the loop's heartbeat while nothing else happens.
     let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
     relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // The runway segment's countdown and the hub's account limits
+    // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
+    // the row when an answer arrived or the countdown's minute changed.
+    let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -15297,6 +15315,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    _ = account_tick.tick(), if viewer_setup.is_some() => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.tick_account();
+                        }
+                    }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.
                     _ = async {
@@ -15560,12 +15583,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
-        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
-        // flags are taken (`|`, not `||`), so neither is left set.
-        needs_redraw |= viewer_setup
-            .as_ref()
-            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), a hub's version
+        // for the version popup (SVSB-AREQ12) or the hub's account data for
+        // the runway segment and the account popup (SVSB-AREQ7): redraw what
+        // shows it. All the flags are taken (`|`, not `||`), so none is left
+        // set.
+        needs_redraw |= viewer_setup.as_ref().is_some_and(|(s, _, _)| {
+            s.context_breakdown_changed() | s.version_popup_changed() | s.account_changed()
+        });
 
         if needs_redraw {
             frame_pacer.request();
@@ -17674,6 +17699,7 @@ mod esc_action_tests {
         let available = crate::live_keys::LiveCommandAvailability {
             inbox: false,
             recorded_changes: true,
+            account_popup: false,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()

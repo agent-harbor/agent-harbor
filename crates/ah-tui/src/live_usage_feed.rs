@@ -58,6 +58,20 @@ pub trait RemoteUsageSource: Send + Sync {
     {
         None
     }
+
+    /// Where the viewer reads `session_id`'s account from (`specs/Session-
+    /// Viewer-Status-Bar.md` SVSB-AREQ7): `GET /api/v1/account-limits`, whose
+    /// accounts carry the fleet's runway (AL-AREQ13), and `GET
+    /// /api/v1/account-picker?sessionId=…` for the alternates, with the same
+    /// hub address and credential this feed reads with. `None` when this
+    /// source cannot ask (the viewer then shows no runway and offers no
+    /// account popup).
+    fn account_source(
+        &self,
+        _session_id: String,
+    ) -> Option<std::sync::Arc<dyn crate::view_model::account_popup::AccountSource>> {
+        None
+    }
 }
 
 /// A [`RemoteUsageSource`] the launcher hands the recorder
