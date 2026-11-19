@@ -76,7 +76,9 @@ impl GuestTransport for RecordingGuest {
                 serving: true,
                 recording_token_expires_at: None,
             }),
-            GuestRequest::RefreshRecordingToken(_) | GuestRequest::Shutdown => GuestReply::Ack,
+            GuestRequest::RefreshRecordingToken(_)
+            | GuestRequest::Shutdown
+            | GuestRequest::ApplyStartingPoint { .. } => GuestReply::Ack,
         })
     }
 
@@ -1442,4 +1444,104 @@ async fn concurrent_launches_of_one_session_provision_one_guest() {
         vec![SESSION.to_string()]
     );
     assert_eq!(seen.lock().unwrap().bundles.len(), 1, "primed once");
+}
+
+/// Batch K2c-2, finished-guest capacity: a host at its maximum suspends its
+/// least recently used finished guest to admit a new session (a suspended
+/// guest does not count toward `max-guests`), a call for a suspended
+/// session resumes it (suspending another finished guest to make room), the
+/// idle sweep suspends a finished guest that has had no call, and ending a
+/// suspended session destroys its guest. A guest's session is never ended by
+/// any of this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_host_suspends_its_least_recently_used_finished_guest() {
+    let mut log = FailureLog::new("guest-sessions", "capacity-suspend");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let (one, two) = ("capacity-one", "capacity-two");
+    let workspace_one = provisioner.layout(one).workspaces().join("repo");
+    let workspace_two = provisioner.layout(two).workspaces().join("repo");
+    let dir_one = provisioner.guest_dir(one);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig {
+        max_guests: 1,
+        // Every finished guest is idle enough; the sweep runs only when the
+        // test calls it.
+        suspend_idle: Some(Duration::ZERO),
+        ..GuestRuntimeConfig::default()
+    });
+    options.provisioner = Some(Arc::new(provisioner));
+    options.transports = Arc::new(RecordingFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    options.deadline_sweep_interval = Duration::from_secs(3600);
+    let guest_router = GuestSessionServices::start(options).await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+
+    // One's run finished; at the maximum of one guest, two's launch
+    // suspends one's guest rather than being refused.
+    launch(&services, one, &workspace_one).await;
+    launch(&services, two, &workspace_two).await;
+    log.note(&format!(
+        "after two's launch: live {:?} suspended {:?}",
+        guest_router.live_sessions().await,
+        guest_router.suspended_sessions().await
+    ));
+    assert_eq!(guest_router.live_sessions().await, vec![two.to_string()]);
+    assert_eq!(
+        guest_router.suspended_sessions().await,
+        vec![one.to_string()]
+    );
+    let handle = std::fs::read_to_string(dir_one.join("handle.json")).expect("one's handle");
+    assert!(
+        handle.contains("\"suspended\": true"),
+        "the suspension is persisted: {handle}"
+    );
+
+    // A call for one resumes it, suspending two (finished) to make room.
+    let diff = dispatch(
+        &services,
+        PullRpcRequest::GetSessionDiff {
+            session_id: one.to_string(),
+        },
+    )
+    .await;
+    log.note(&format!("one's diff after its suspension: {diff:?}"));
+    assert!(
+        matches!(&diff, PullRpcResponse::Error(e) if e.code == "served_by_the_guest" && e.message == "get_session_diff"),
+        "the call reached one's resumed guest: {diff:?}; log: {}",
+        log.path().display()
+    );
+    assert_eq!(guest_router.live_sessions().await, vec![one.to_string()]);
+    assert_eq!(
+        guest_router.suspended_sessions().await,
+        vec![two.to_string()]
+    );
+
+    // The idle sweep suspends a finished guest with no call.
+    assert_eq!(guest_router.suspend_idle_once().await, 1);
+    assert!(guest_router.live_sessions().await.is_empty());
+    assert_eq!(
+        guest_router.suspended_sessions().await,
+        vec![one.to_string(), two.to_string()]
+    );
+
+    // Ending a suspended session destroys its guest.
+    assert_eq!(
+        dispatch(
+            &services,
+            PullRpcRequest::EndSession {
+                session_id: one.to_string()
+            }
+        )
+        .await,
+        PullRpcResponse::Ack
+    );
+    assert!(!dir_one.exists(), "the suspended guest's directory is gone");
+    assert_eq!(
+        guest_router.suspended_sessions().await,
+        vec![two.to_string()]
+    );
 }

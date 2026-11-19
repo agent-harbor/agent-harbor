@@ -13,7 +13,8 @@
 //!   NixOS module's `services.agent-harbor.enrollment-daemon.sessionRuntime`
 //!   sets that variable for the unit.
 //! - `[enrollment.guest]`: `image`, `cpus`, `memory-mb`, `disk-gb`,
-//!   `max-guests`, `max-session-lifetime-secs`.
+//!   `max-guests`, `max-session-lifetime-secs`, and (Batch K2c-2) `guests-dir`,
+//!   `ssh-user`, `boot-timeout-secs` and `suspend-idle-secs`.
 //!
 //! Read from the host's own layers (system, user, environment), never a
 //! workspace's. Any value other than `host` or `guest` is a configuration
@@ -43,6 +44,20 @@ pub const DEFAULT_RECORDING_REFRESH_INTERVAL: Duration = Duration::from_secs(40 
 
 /// The default number of guests one host runs at once.
 pub const DEFAULT_MAX_GUESTS: usize = 4;
+
+/// The account the host reaches a guest as by default: the guest's root,
+/// which owns the runner's directories (`/run/ah-guest`, `/var/lib/ah/guest`).
+/// The guest is the isolation boundary (D1, D2); its root holds nothing of
+/// the host's.
+pub const DEFAULT_GUEST_SSH_USER: &str = "root";
+
+/// How long a new or resumed guest may take to answer over SSH.
+pub const DEFAULT_GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a finished session's guest may sit idle before it is suspended
+/// to disk (Batch K2c-2): it then stops counting toward `max-guests` and is
+/// resumed when a call for its session arrives.
+pub const DEFAULT_SUSPEND_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// Where sessions run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +89,19 @@ pub struct GuestRuntimeConfig {
     pub max_guests: usize,
     pub max_session_lifetime: Duration,
     pub recording_refresh_interval: Duration,
+    /// Where the guests' VM directories live on the host (controller data:
+    /// each guest's overlay, keys, cloud-init seed and suspended memory).
+    /// `None`: `guests/` beside the daemon's database.
+    pub guests_dir: Option<std::path::PathBuf>,
+    /// The account the host reaches its guests as.
+    pub ssh_user: String,
+    /// How long a new or resumed guest may take to answer over SSH.
+    pub boot_timeout: Duration,
+    /// How long a finished session's guest may sit idle before it is
+    /// suspended to disk; `None` (`suspend-idle-secs = 0`) never suspends
+    /// one for idleness (a host at its maximum still suspends its
+    /// least recently used finished guest to admit a new session).
+    pub suspend_idle: Option<Duration>,
 }
 
 impl Default for GuestRuntimeConfig {
@@ -86,6 +114,10 @@ impl Default for GuestRuntimeConfig {
             max_guests: DEFAULT_MAX_GUESTS,
             max_session_lifetime: DEFAULT_GUEST_LIFETIME,
             recording_refresh_interval: DEFAULT_RECORDING_REFRESH_INTERVAL,
+            guests_dir: None,
+            ssh_user: DEFAULT_GUEST_SSH_USER.to_string(),
+            boot_timeout: DEFAULT_GUEST_BOOT_TIMEOUT,
+            suspend_idle: Some(DEFAULT_SUSPEND_IDLE),
         }
     }
 }
@@ -153,6 +185,26 @@ pub fn guest_runtime_config_from(config: &serde_json::Value) -> GuestRuntimeConf
     }
     if let Some(secs) = number("max-session-lifetime-secs").filter(|secs| *secs > 0) {
         out.max_session_lifetime = Duration::from_secs(secs);
+    }
+    out.guests_dir = guest
+        .get("guests-dir")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(user) = guest
+        .get("ssh-user")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+    {
+        out.ssh_user = user.to_string();
+    }
+    if let Some(secs) = number("boot-timeout-secs").filter(|secs| *secs > 0) {
+        out.boot_timeout = Duration::from_secs(secs);
+    }
+    if let Some(secs) = number("suspend-idle-secs") {
+        out.suspend_idle = (secs > 0).then(|| Duration::from_secs(secs));
     }
     out
 }
@@ -290,9 +342,24 @@ mod tests {
         assert_eq!(config.memory_mb, Some(4096));
         assert_eq!(config.max_guests, DEFAULT_MAX_GUESTS);
         assert_eq!(config.max_session_lifetime, Duration::from_secs(3600));
+        assert_eq!(config.ssh_user, DEFAULT_GUEST_SSH_USER);
+        assert_eq!(config.suspend_idle, Some(DEFAULT_SUSPEND_IDLE));
         assert_eq!(
             guest_runtime_config_from(&json!({})),
             GuestRuntimeConfig::default()
         );
+        let config = guest_runtime_config_from(&json!({"enrollment": {"guest": {
+            "guests-dir": "/var/lib/ah/guests",
+            "ssh-user": "ah",
+            "boot-timeout-secs": 90,
+            "suspend-idle-secs": 0,
+        }}}));
+        assert_eq!(
+            config.guests_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/ah/guests"))
+        );
+        assert_eq!(config.ssh_user, "ah");
+        assert_eq!(config.boot_timeout, Duration::from_secs(90));
+        assert_eq!(config.suspend_idle, None, "0 never suspends for idleness");
     }
 }

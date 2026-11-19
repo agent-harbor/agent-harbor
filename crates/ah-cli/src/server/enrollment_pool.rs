@@ -1907,7 +1907,10 @@ async fn guest_session_router(
     if let Some(router) = routers.get(name) {
         return router.clone();
     }
+    let (provisioner, _) =
+        crate::server::guest_sessions::production_runtime(runtime, &config).await;
     let mut options = GuestSessionOptions::without_runtime(config);
+    options.provisioner = provisioner;
     options.server_url = Some(entry.remote_server.clone());
     options.recording_tokens = Some(Arc::new(
         crate::server::recording_credentials::FleetRecordingCredentials::new(live),

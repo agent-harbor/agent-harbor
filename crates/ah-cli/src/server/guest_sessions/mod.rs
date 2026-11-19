@@ -45,6 +45,13 @@
 //! (D5, [`GuestSessionServices::sweep_deadlines_once`]). An idle-linger timer
 //! is not the mechanism.
 //!
+//! **A finished session's guest can be suspended** (Batch K2c-2): once its
+//! run has ended and it has had no call for `suspend-idle-secs`, or when the
+//! host is at its maximum and a new session needs the room, it is suspended
+//! to disk ([`provisioner::GuestProvisioner::suspend`]) and stops counting
+//! toward `max-guests`; the next call for its session resumes it. Its
+//! session is not ended: only `EndSession` or the deadline ends it.
+//!
 //! **No shared filesystem between guests (D9).** Each guest is its own
 //! machine: nothing here assumes two sessions on one host see each other's
 //! files. The server's task-state sync (`hosted_task_state_sync`) still
@@ -53,9 +60,12 @@
 
 pub mod config;
 pub mod provisioner;
+#[cfg(target_os = "linux")]
+pub mod qemu;
 pub mod transport;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -182,6 +192,73 @@ pub fn apply_session_runtime_to_hello(
     features.push(session_end);
 }
 
+/// This host's guest runtime: its provisioner and whether it is ready
+/// (Batch K2c-2), decided once per daemon process like the runtime itself
+/// ([`config::configured`]), so every connection's `Hello` and the router
+/// agree.
+///
+/// - A host-mode host has none (`None`, unprobed).
+/// - A misconfigured host has no provisioner and is not ready.
+/// - A guest-mode Linux host uses the QEMU/KVM provisioner (`qemu`) with
+///   its VM directories under `[enrollment.guest] guests-dir` (default
+///   `guests/` beside the daemon's database), probed now: `/dev/kvm`, the
+///   image, `qemu`, `pasta` and a cloud-init seed tool.
+/// - Any other host has no guest runtime yet.
+pub async fn production_runtime(
+    runtime: &config::SessionRuntime,
+    config: &GuestRuntimeConfig,
+) -> (Option<Arc<dyn GuestProvisioner>>, Option<GuestReadiness>) {
+    type Decided = (Option<Arc<dyn GuestProvisioner>>, Option<GuestReadiness>);
+    static DECIDED: tokio::sync::OnceCell<Decided> = tokio::sync::OnceCell::const_new();
+    DECIDED
+        .get_or_init(|| async { decide_runtime(runtime, config).await })
+        .await
+        .clone()
+}
+
+/// [`production_runtime`]'s one decision, uncached.
+pub async fn decide_runtime(
+    runtime: &config::SessionRuntime,
+    config: &GuestRuntimeConfig,
+) -> (Option<Arc<dyn GuestProvisioner>>, Option<GuestReadiness>) {
+    match runtime {
+        config::SessionRuntime::Host => (None, None),
+        config::SessionRuntime::Misconfigured(reason) => {
+            (None, Some(GuestReadiness::Unavailable(reason.clone())))
+        }
+        config::SessionRuntime::Guest => {
+            #[cfg(target_os = "linux")]
+            {
+                let default_guests_dir = ah_server::recorder::default_daemon_db_path()
+                    .parent()
+                    .map(|parent| parent.join("guests"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("guests"));
+                let provisioner: Arc<dyn GuestProvisioner> =
+                    Arc::new(qemu::QemuGuestProvisioner::new(
+                        qemu::QemuGuestOptions::from_config(config, default_guests_dir),
+                    ));
+                let readiness = match provisioner.probe().await {
+                    Ok(()) => GuestReadiness::Ready,
+                    Err(reason) => GuestReadiness::Unavailable(reason),
+                };
+                (Some(provisioner), Some(readiness))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = config;
+                (
+                    None,
+                    Some(GuestReadiness::Unavailable(
+                        "this host's operating system has no guest runtime (QEMU/KVM guests run \
+                         on Linux)"
+                            .to_string(),
+                    )),
+                )
+            }
+        }
+    }
+}
+
 /// Where a session's guest starts from.
 pub trait StartingPointSource: Send + Sync {
     /// The starting point of `session_id`, whose agent runs in `cwd`.
@@ -270,6 +347,28 @@ struct GuestEntry {
     handle: GuestHandle,
     transport: Arc<dyn GuestTransport>,
     refresher: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When a call for its session last started or ended (Unix seconds).
+    last_activity: AtomicI64,
+    /// Whether the session's agent run has ended (its `ExecuteAgent` was
+    /// answered): only a finished session's guest is ever suspended, so a
+    /// running agent never loses its connections.
+    finished: AtomicBool,
+}
+
+impl GuestEntry {
+    fn new(handle: GuestHandle, transport: Arc<dyn GuestTransport>, finished: bool) -> Self {
+        Self {
+            handle,
+            transport,
+            refresher: std::sync::Mutex::new(None),
+            last_activity: AtomicI64::new(chrono::Utc::now().timestamp()),
+            finished: AtomicBool::new(finished),
+        }
+    }
+
+    fn touch(&self) {
+        self.last_activity.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+    }
 }
 
 impl Drop for GuestEntry {
@@ -295,13 +394,14 @@ pub struct GuestSessionOptions {
     pub host: Arc<dyn LocalServices>,
     /// The Extras bundle the host daemon would give an agent it ran itself.
     pub extras_bundle_base64: Option<String>,
-    /// How often guests past their deadline are looked for.
+    /// How often guests past their deadline (and finished guests idle past
+    /// `suspend-idle-secs`) are looked for.
     pub deadline_sweep_interval: Duration,
 }
 
 impl GuestSessionOptions {
-    /// Options with no provisioner: the K2c-1 production shape (the QEMU/KVM
-    /// provisioner is Batch K2c-2), which refuses every session.
+    /// Options with no provisioner, which refuse every session until one is
+    /// set (production sets the QEMU/KVM one, [`production_runtime`]).
     pub fn without_runtime(config: GuestRuntimeConfig) -> Self {
         Self {
             provisioner: None,
@@ -324,7 +424,11 @@ impl GuestSessionOptions {
 pub struct GuestSessionServices {
     options: GuestSessionOptions,
     readiness: GuestReadiness,
+    /// The live guests. Lock order: `guests` before `suspended`.
     guests: tokio::sync::Mutex<HashMap<String, Arc<GuestEntry>>>,
+    /// The guests suspended to disk (Batch K2c-2), by session; a call for one
+    /// resumes it.
+    suspended: tokio::sync::Mutex<HashMap<String, GuestHandle>>,
     /// Per-session launch locks ([`Self::launch_lock`]).
     launches: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -337,9 +441,7 @@ impl GuestSessionServices {
         let readiness = match (&options.misconfigured, &options.provisioner) {
             (Some(reason), _) => GuestReadiness::Unavailable(reason.clone()),
             (None, None) => GuestReadiness::Unavailable(
-                "no guest provisioner is available on this host (the QEMU/KVM guest runtime \
-                 arrives with Batch K2c-2)"
-                    .to_string(),
+                "no guest provisioner is available on this host".to_string(),
             ),
             (None, Some(provisioner)) => match provisioner.probe().await {
                 Ok(()) => GuestReadiness::Ready,
@@ -358,6 +460,7 @@ impl GuestSessionServices {
             options,
             readiness,
             guests: tokio::sync::Mutex::new(HashMap::new()),
+            suspended: tokio::sync::Mutex::new(HashMap::new()),
             launches: std::sync::Mutex::new(HashMap::new()),
         });
         router.adopt_or_reap().await;
@@ -375,6 +478,13 @@ impl GuestSessionServices {
     /// The sessions whose guests are live.
     pub async fn live_sessions(&self) -> Vec<String> {
         let mut sessions: Vec<String> = self.guests.lock().await.keys().cloned().collect();
+        sessions.sort();
+        sessions
+    }
+
+    /// The sessions whose guests are suspended to disk.
+    pub async fn suspended_sessions(&self) -> Vec<String> {
+        let mut sessions: Vec<String> = self.suspended.lock().await.keys().cloned().collect();
         sessions.sort();
         sessions
     }
@@ -400,6 +510,15 @@ impl GuestSessionServices {
         };
         let now = chrono::Utc::now().timestamp();
         for handle in provisioner.list().await {
+            if handle.suspended {
+                if handle.deadline_unix > now {
+                    info!(component = "guest-sessions", session_id = %handle.session_id, "re-adopted a session's suspended guest after a restart");
+                    self.suspended.lock().await.insert(handle.session_id.clone(), handle);
+                } else if let Err(error) = provisioner.teardown(&handle).await {
+                    warn!(component = "guest-sessions", session_id = %handle.session_id, %error, "could not destroy a leftover suspended guest");
+                }
+                continue;
+            }
             let transport = self.options.transports.transport_for(&handle);
             let serving = if handle.deadline_unix > now {
                 matches!(
@@ -412,11 +531,9 @@ impl GuestSessionServices {
             };
             if serving {
                 info!(component = "guest-sessions", session_id = %handle.session_id, "re-adopted a session's guest after a restart");
-                let entry = Arc::new(GuestEntry {
-                    handle,
-                    transport,
-                    refresher: std::sync::Mutex::new(None),
-                });
+                // Whether its run ended, the previous daemon knew: it is
+                // never suspended for idleness (conservative), only ended.
+                let entry = Arc::new(GuestEntry::new(handle, transport, false));
                 // How old the guest's token is, the previous daemon knew: a
                 // fresh one goes in now rather than an interval from now.
                 self.start_refresher(&entry, true);
@@ -442,7 +559,25 @@ impl GuestSessionServices {
         // so its guest is not left behind the teardown.
         let launch = self.launch_lock(session_id);
         let _launching = launch.lock().await;
-        let Some(entry) = self.guests.lock().await.remove(session_id) else {
+        // Taken out of the map first, so no lock is held while it is destroyed.
+        let live = self.guests.lock().await.remove(session_id);
+        let Some(entry) = live else {
+            let suspended = self.suspended.lock().await.remove(session_id);
+            let Some(handle) = suspended else {
+                return Ok(());
+            };
+            info!(
+                component = "guest-sessions",
+                session_id, reason, "tearing down the session's suspended guest"
+            );
+            if let Some(provisioner) = self.options.provisioner.as_ref() {
+                if let Err(error) = provisioner.teardown(&handle).await {
+                    self.suspended.lock().await.entry(session_id.to_string()).or_insert(handle);
+                    return Err(PullRpcError::internal(format!(
+                        "destroying the suspended guest: {error}"
+                    )));
+                }
+            }
             return Ok(());
         };
         info!(
@@ -483,10 +618,11 @@ impl GuestSessionServices {
             .clone()
     }
 
-    /// Destroy every guest past its deadline (D5, the backstop of D8).
+    /// Destroy every guest past its deadline (D5, the backstop of D8), live or
+    /// suspended.
     pub async fn sweep_deadlines_once(&self) -> usize {
         let now = chrono::Utc::now().timestamp();
-        let expired: Vec<String> = self
+        let mut expired: Vec<String> = self
             .guests
             .lock()
             .await
@@ -494,12 +630,203 @@ impl GuestSessionServices {
             .filter(|entry| entry.handle.deadline_unix <= now)
             .map(|entry| entry.handle.session_id.clone())
             .collect();
+        expired.extend(
+            self.suspended
+                .lock()
+                .await
+                .values()
+                .filter(|handle| handle.deadline_unix <= now)
+                .map(|handle| handle.session_id.clone()),
+        );
         for session_id in &expired {
             if let Err(error) = self.teardown_session(session_id, "its deadline passed").await {
                 warn!(component = "guest-sessions", session_id = %session_id, error = %error.message, "could not destroy a guest past its deadline");
             }
         }
         expired.len()
+    }
+
+    /// Suspend every finished session's guest that has had no call for
+    /// `suspend-idle-secs` (Batch K2c-2). Answers how many were suspended.
+    pub async fn suspend_idle_once(&self) -> usize {
+        let Some(idle) = self.options.config.suspend_idle else {
+            return 0;
+        };
+        let idle = i64::try_from(idle.as_secs()).unwrap_or(i64::MAX);
+        let now = chrono::Utc::now().timestamp();
+        let candidates: Vec<String> = self
+            .guests
+            .lock()
+            .await
+            .values()
+            .filter(|entry| {
+                entry.finished.load(Ordering::Relaxed)
+                    && now.saturating_sub(entry.last_activity.load(Ordering::Relaxed)) >= idle
+            })
+            .map(|entry| entry.handle.session_id.clone())
+            .collect();
+        let mut suspended = 0;
+        for session_id in candidates {
+            match self.suspend_guest(&session_id).await {
+                Ok(true) => suspended += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(component = "guest-sessions", session_id = %session_id, %error, "could not suspend an idle finished guest; it stays live");
+                }
+            }
+        }
+        suspended
+    }
+
+    /// Suspend `session_id`'s guest to disk if it is live, its run has
+    /// ended, and no call is using it. `Ok(false)` when it is not eligible
+    /// (or its launch lock is busy); `Err` when the provisioner failed, in
+    /// which case the guest stays live.
+    pub async fn suspend_guest(&self, session_id: &str) -> Result<bool, String> {
+        let Some(provisioner) = self.options.provisioner.clone() else {
+            return Ok(false);
+        };
+        let launch = self.launch_lock(session_id);
+        let Ok(_launching) = launch.try_lock() else {
+            return Ok(false);
+        };
+        let entry = {
+            let mut guests = self.guests.lock().await;
+            let Some(entry) = guests.get(session_id) else {
+                return Ok(false);
+            };
+            // Only the map holds a guest no call is using (a call holds its
+            // own reference for as long as it runs).
+            if !entry.finished.load(Ordering::Relaxed) || Arc::strong_count(entry) > 1 {
+                return Ok(false);
+            }
+            let Some(entry) = guests.remove(session_id) else {
+                return Ok(false);
+            };
+            // Seen as suspended from now on: a call that arrives meanwhile
+            // waits on the launch lock, then resumes it.
+            self.suspended.lock().await.insert(session_id.to_string(), entry.handle.clone());
+            entry
+        };
+        if let Some(task) = entry.refresher.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            task.abort();
+        }
+        entry.transport.close().await;
+        info!(
+            component = "guest-sessions",
+            session_id, "suspending a finished session's guest to disk"
+        );
+        match provisioner.suspend(&entry.handle).await {
+            Ok(handle) => {
+                self.suspended.lock().await.insert(session_id.to_string(), handle);
+                Ok(true)
+            }
+            Err(error) => {
+                self.suspended.lock().await.remove(session_id);
+                self.start_refresher(&entry, true);
+                self.guests.lock().await.insert(session_id.to_string(), entry);
+                Err(error)
+            }
+        }
+    }
+
+    /// Make room for one more live guest beside `for_session`: when the host
+    /// is at its maximum, suspend its least recently used finished guest.
+    /// Answers whether there is room.
+    async fn make_room(&self, for_session: &str) -> bool {
+        loop {
+            let (live, candidates) = {
+                let guests = self.guests.lock().await;
+                let mut candidates: Vec<(i64, String)> = guests
+                    .values()
+                    .filter(|entry| {
+                        entry.handle.session_id != for_session
+                            && entry.finished.load(Ordering::Relaxed)
+                    })
+                    .map(|entry| {
+                        (
+                            entry.last_activity.load(Ordering::Relaxed),
+                            entry.handle.session_id.clone(),
+                        )
+                    })
+                    .collect();
+                candidates.sort();
+                (guests.len(), candidates)
+            };
+            if live < self.options.config.max_guests {
+                return true;
+            }
+            let mut freed = false;
+            for (_, candidate) in candidates {
+                match self.suspend_guest(&candidate).await {
+                    Ok(true) => {
+                        freed = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(component = "guest-sessions", session_id = %candidate, %error, "could not suspend a finished guest to make room");
+                    }
+                }
+            }
+            if !freed {
+                return false;
+            }
+        }
+    }
+
+    /// Resume `session_id`'s suspended guest and put it back on the books.
+    async fn resume_guest(&self, session_id: &str) -> Result<Arc<GuestEntry>, PullRpcError> {
+        let provisioner = self.provisioner()?.clone();
+        let launch = self.launch_lock(session_id);
+        let _launching = launch.lock().await;
+        if let Some(existing) = self.guests.lock().await.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        let Some(handle) = self.suspended.lock().await.get(session_id).cloned() else {
+            return Err(not_found(session_id));
+        };
+        if !self.make_room(session_id).await {
+            return Err(guest_runtime_unavailable(format!(
+                "this host already runs its maximum of {} guests, none of them a finished \
+                 session's, and cannot resume the guest of session '{session_id}'",
+                self.options.config.max_guests
+            )));
+        }
+        info!(
+            component = "guest-sessions",
+            session_id, "resuming a session's suspended guest"
+        );
+        let handle = provisioner.resume(&handle).await?;
+        let transport = self.options.transports.transport_for(&handle);
+        let entry = Arc::new(GuestEntry::new(handle, transport, true));
+        // A guest resumed from its saved memory still runs its runner; one
+        // that had to boot again (a provisioner that cannot keep memory) gets
+        // a bundle without credentials (its run is over) and a new runner.
+        let serving = matches!(
+            entry.transport.call(&GuestRequest::Status, GUEST_CALL_TIMEOUT).await,
+            Ok(GuestReply::Status(status))
+                if status.serving && status.session_id.as_deref() == Some(session_id)
+        );
+        if !serving {
+            if let Err(refused) = self.prime_resumed(&entry, session_id).await {
+                // Back to suspended: its disk is all it has.
+                entry.transport.close().await;
+                match provisioner.suspend(&entry.handle).await {
+                    Ok(handle) => {
+                        self.suspended.lock().await.insert(session_id.to_string(), handle);
+                    }
+                    Err(error) => {
+                        warn!(component = "guest-sessions", session_id, %error, "a resumed guest that could not be primed could not be suspended again");
+                    }
+                }
+                return Err(refused);
+            }
+        }
+        self.suspended.lock().await.remove(session_id);
+        self.start_refresher(&entry, true);
+        self.guests.lock().await.insert(session_id.to_string(), entry.clone());
+        Ok(entry)
     }
 
     /// Push a fresh recording-upload token into `entry`'s guest every
@@ -556,14 +883,17 @@ impl GuestSessionServices {
         *entry.refresher.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
     }
 
+    /// The session's live guest, resuming it when it is suspended.
     async fn entry(&self, session_id: &str) -> Result<Arc<GuestEntry>, PullRpcError> {
         self.provisioner()?;
-        self.guests.lock().await.get(session_id).cloned().ok_or_else(|| {
-            guest_session_not_found(format!(
-                "session '{session_id}' has no guest on this host (never launched here, ended, \
-                 or past its deadline); nothing is served on the host in its place"
-            ))
-        })
+        if let Some(entry) = self.guests.lock().await.get(session_id).cloned() {
+            entry.touch();
+            return Ok(entry);
+        }
+        if self.suspended.lock().await.contains_key(session_id) {
+            return self.resume_guest(session_id).await;
+        }
+        Err(not_found(session_id))
     }
 
     /// Forward one session-scoped request to its session's guest.
@@ -573,7 +903,9 @@ impl GuestSessionServices {
         request: PullRpcRequest,
     ) -> Result<PullRpcResponse, PullRpcError> {
         let entry = self.entry(session_id).await?;
-        call_rpc(&entry, request, GUEST_CALL_TIMEOUT).await
+        let outcome = call_rpc(&entry, request, GUEST_CALL_TIMEOUT).await;
+        entry.touch();
+        outcome
     }
 
     /// Create, check and prime `session_id`'s guest.
@@ -583,14 +915,20 @@ impl GuestSessionServices {
         request: &ExecuteAgentRequest<'_>,
     ) -> Result<Arc<GuestEntry>, PullRpcError> {
         let provisioner = self.provisioner()?.clone();
+        if self.suspended.lock().await.contains_key(session_id) {
+            return self.resume_guest(session_id).await;
+        }
         let launch = self.launch_lock(session_id);
         let _launching = launch.lock().await;
         if let Some(existing) = self.guests.lock().await.get(session_id).cloned() {
             return Ok(existing);
         }
-        if self.guests.lock().await.len() >= self.options.config.max_guests {
+        // A host at its maximum first suspends its least recently used
+        // finished guest; with none, the launch is refused.
+        if !self.make_room(session_id).await {
             return Err(guest_runtime_unavailable(format!(
-                "this host already runs its maximum of {} guests",
+                "this host already runs its maximum of {} guests, none of them a finished \
+                 session's that could be suspended",
                 self.options.config.max_guests
             )));
         }
@@ -609,11 +947,7 @@ impl GuestSessionServices {
             })
             .await?;
         let transport = self.options.transports.transport_for(&handle);
-        let entry = Arc::new(GuestEntry {
-            handle,
-            transport,
-            refresher: std::sync::Mutex::new(None),
-        });
+        let entry = Arc::new(GuestEntry::new(handle, transport, false));
         match self.prime(&entry, session_id, request).await {
             Ok(()) => {}
             Err(refused) => {
@@ -627,13 +961,9 @@ impl GuestSessionServices {
         Ok(entry)
     }
 
-    /// The handshake, the bundle and the runner.
-    async fn prime(
-        &self,
-        entry: &GuestEntry,
-        session_id: &str,
-        request: &ExecuteAgentRequest<'_>,
-    ) -> Result<(), PullRpcError> {
+    /// The protocol-version handshake: the first exchange with a new (or
+    /// re-booted) guest, before any credential goes in.
+    async fn handshake(&self, entry: &GuestEntry) -> Result<(), PullRpcError> {
         match entry
             .transport
             .call(
@@ -645,14 +975,44 @@ impl GuestSessionServices {
             .await
             .map_err(transport::GuestTransportError::into_pull_rpc_error)?
         {
-            GuestReply::Hello { protocol, .. } => check_protocol(protocol)?,
-            GuestReply::Refused(refused) => return Err(refused),
-            other => {
-                return Err(PullRpcError::internal(format!(
-                    "the guest answered the handshake with {other:?}"
-                )));
-            }
+            GuestReply::Hello { protocol, .. } => check_protocol(protocol),
+            GuestReply::Refused(refused) => Err(refused),
+            other => Err(PullRpcError::internal(format!(
+                "the guest answered the handshake with {other:?}"
+            ))),
         }
+    }
+
+    /// The handshake, the bundle and the runner.
+    async fn prime(
+        &self,
+        entry: &GuestEntry,
+        session_id: &str,
+        request: &ExecuteAgentRequest<'_>,
+    ) -> Result<(), PullRpcError> {
+        self.handshake(entry).await?;
+        let mut bundle = self.bundle(entry, session_id).await;
+        bundle.credential_env = request.credential_env.to_vec();
+        bundle.credential_files = request.credential_files.to_vec();
+        self.install_and_start(entry, &bundle).await
+    }
+
+    /// Prime a resumed guest whose runner does not serve (it booted again):
+    /// the handshake, a bundle without credentials (its run is over: only
+    /// its post-run surfaces are served), and a new runner.
+    async fn prime_resumed(
+        &self,
+        entry: &GuestEntry,
+        session_id: &str,
+    ) -> Result<(), PullRpcError> {
+        self.handshake(entry).await?;
+        let bundle = self.bundle(entry, session_id).await;
+        self.install_and_start(entry, &bundle).await
+    }
+
+    /// The session's bundle with no credentials: the deadline, the hub's URL,
+    /// a fresh recording-upload token, and the Extras bundle.
+    async fn bundle(&self, entry: &GuestEntry, session_id: &str) -> SessionBundle {
         let recording_token = match self.options.recording_tokens.as_ref() {
             Some(issuer) => match issuer.issue(session_id).await {
                 Ok(token) => Some(token),
@@ -663,20 +1023,28 @@ impl GuestSessionServices {
             },
             None => None,
         };
-        let bundle = SessionBundle {
+        SessionBundle {
             protocol: GUEST_PROTOCOL_VERSION,
             session_id: session_id.to_string(),
             deadline_unix: entry.handle.deadline_unix,
             server_url: self.options.server_url.clone(),
             recording_token,
-            credential_env: request.credential_env.to_vec(),
-            credential_files: request.credential_files.to_vec(),
+            credential_env: Vec::new(),
+            credential_files: Vec::new(),
             extras_bundle_base64: self.options.extras_bundle_base64.clone(),
-        };
+        }
+    }
+
+    /// Install `bundle` and start the runner.
+    async fn install_and_start(
+        &self,
+        entry: &GuestEntry,
+        bundle: &SessionBundle,
+    ) -> Result<(), PullRpcError> {
         expect_ack(
             entry
                 .transport
-                .install_bundle(&bundle)
+                .install_bundle(bundle)
                 .await
                 .map_err(transport::GuestTransportError::into_pull_rpc_error)?,
             "installing the session bundle",
@@ -753,6 +1121,7 @@ async fn sweep_deadlines(router: Weak<GuestSessionServices>, interval: Duration)
             return;
         };
         router.sweep_deadlines_once().await;
+        router.suspend_idle_once().await;
     }
 }
 
@@ -768,6 +1137,14 @@ macro_rules! expect_response {
             ))),
         }
     };
+}
+
+/// The refusal for a session with no guest here.
+fn not_found(session_id: &str) -> PullRpcError {
+    guest_session_not_found(format!(
+        "session '{session_id}' has no guest on this host (never launched here, ended, or past \
+         its deadline); nothing is served on the host in its place"
+    ))
 }
 
 fn unsupported(verb: &str) -> PullRpcError {
@@ -954,6 +1331,7 @@ impl LocalServices for GuestSessionServices {
             .ok_or_else(|| PullRpcError::bad_request("a guest session needs its session id"))?
             .to_string();
         let entry = self.launch_guest(&session_id, &request).await?;
+        entry.touch();
         // The credentials are in the bundle; the request carries none.
         let forwarded = PullRpcRequest::ExecuteAgent {
             session_id: Some(session_id.clone()),
@@ -1003,6 +1381,12 @@ impl LocalServices for GuestSessionServices {
                     remaining(&entry),
                 )
                 .await;
+        }
+        entry.touch();
+        // The guest answered: the run is over (it exited, or was refused), so
+        // the guest may now be suspended once idle. An unanswered run is not.
+        if outcome.is_ok() {
+            entry.finished.store(true, Ordering::Relaxed);
         }
         match outcome.map_err(transport::GuestTransportError::into_pull_rpc_error)? {
             GuestReply::Rpc(PullRpcResponse::AgentExited(exit)) => Ok(exit),

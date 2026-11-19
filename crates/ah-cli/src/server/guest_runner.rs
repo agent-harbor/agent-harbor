@@ -136,6 +136,79 @@ pub fn hello_reply() -> GuestReply {
     }
 }
 
+/// Apply a session's starting-point delta (D10, Batch K2c-2) to the
+/// repository at `workspace_path`, inside the guest: `delta` is an
+/// `ah_workspace_delta::WorkspaceDelta`, applied through `ah-repo`.
+///
+/// The runner applies it as the account the host reaches the guest as (its
+/// root by default), while the session's agent runs as the workspace's owner
+/// (it never runs as root): whatever the delta created or rewrote is handed
+/// to the owner of `workspace_path`, so the agent can change it.
+///
+/// # Errors
+///
+/// The delta is unreadable, `workspace_path` is not a repository, or a layer
+/// does not apply cleanly (`bad_request` for what the host sent, `internal`
+/// for what the guest failed at).
+pub fn apply_starting_point(
+    workspace_path: &Path,
+    delta: &serde_json::Value,
+) -> Result<(), PullRpcError> {
+    let delta: ah_workspace_delta::WorkspaceDelta =
+        serde_json::from_value(delta.clone()).map_err(|error| {
+            PullRpcError::bad_request(format!("the starting-point delta is unreadable: {error}"))
+        })?;
+    let repo = ah_repo::VcsRepo::new(workspace_path).map_err(|error| {
+        PullRpcError::internal(format!(
+            "the guest's workspace '{}' is not a repository: {error}",
+            workspace_path.display()
+        ))
+    })?;
+    let applied = ah_workspace_delta::apply_delta(&repo, &delta)
+        .map_err(|error| PullRpcError::internal(format!("applying the delta: {error}")))?;
+    if !applied.success {
+        return Err(PullRpcError::internal(
+            "the starting-point delta did not apply cleanly",
+        ));
+    }
+    #[cfg(unix)]
+    give_to_workspace_owner(workspace_path).map_err(|error| {
+        PullRpcError::internal(format!(
+            "handing the delta's files to the workspace's owner: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Hand every entry below `workspace_path` that this process created (owned
+/// by its uid, while the workspace is not) to the workspace's owner. Never
+/// follows a link.
+#[cfg(unix)]
+fn give_to_workspace_owner(workspace_path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let owner = std::fs::symlink_metadata(workspace_path)?;
+    let me = nix::unistd::geteuid().as_raw();
+    // Only root can hand a file to another account; a runner that is not
+    // root wrote nothing the owner cannot already change.
+    if me != 0 || owner.uid() == me {
+        return Ok(());
+    }
+    fn walk(dir: &Path, me: u32, uid: u32, gid: u32) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.uid() == me {
+                std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
+            }
+            if meta.file_type().is_dir() {
+                walk(&path, me, uid, gid)?;
+            }
+        }
+        Ok(())
+    }
+    walk(workspace_path, me, owner.uid(), owner.gid())
+}
+
 /// Read the bundle installed below `root`.
 pub fn read_bundle(root: &Path) -> Result<SessionBundle, PullRpcError> {
     let raw = std::fs::read(root.join(BUNDLE_FILE)).map_err(|error| {
@@ -401,6 +474,13 @@ mod unix {
         };
         let reply = match &request {
             GuestRequest::Hello { .. } => hello_reply(),
+            GuestRequest::ApplyStartingPoint {
+                workspace_path,
+                delta,
+            } => match super::apply_starting_point(Path::new(workspace_path), delta) {
+                Ok(()) => GuestReply::Ack,
+                Err(refused) => GuestReply::Refused(refused),
+            },
             _ => match UnixStream::connect(root.join(SOCKET_FILE)).await {
                 Ok(mut stream) => match exchange(&mut stream, &request).await {
                     Ok(reply) => reply,
@@ -523,6 +603,13 @@ mod unix {
                     recording_token_expires_at: self.recording.expires_at(),
                 }),
                 GuestRequest::Shutdown => GuestReply::Ack,
+                GuestRequest::ApplyStartingPoint {
+                    workspace_path,
+                    delta,
+                } => match super::apply_starting_point(Path::new(&workspace_path), &delta) {
+                    Ok(()) => GuestReply::Ack,
+                    Err(refused) => GuestReply::Refused(refused),
+                },
             }
         }
 

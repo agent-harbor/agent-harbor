@@ -15,12 +15,17 @@
 //! `ah-workspace-delta`) applied inside the guest. Nothing is mounted from the
 //! host.
 //!
-//! In Batch K2c-1 the only provisioner is the test double
-//! [`FakeGuestProvisioner`], which materializes the starting point (a
-//! directory standing in for the image, then the delta) into the guest's own
-//! directory. Booting real images (the QEMU/KVM provisioner, its pinned host
-//! key injected through cloud-init, `pasta` networking per D7) is Batch
-//! K2c-2; building the images is K2d.
+//! Two provisioners exist:
+//!
+//! - the QEMU/KVM provisioner (`super::qemu`, Linux only, Batch K2c-2): a
+//!   QCOW2 overlay on the starting point's image, the guest's host key
+//!   pre-generated and injected through cloud-init, `pasta` networking per
+//!   D7, no shared filesystem, no serial console, and suspend to disk;
+//! - the test double [`FakeGuestProvisioner`], which materializes the
+//!   starting point (a directory standing in for the image, then the delta)
+//!   into the guest's own directory.
+//!
+//! Building the images is K2d.
 //!
 //! # The per-guest key (D2)
 //!
@@ -140,6 +145,11 @@ pub struct GuestHandle {
     pub guest_dir: PathBuf,
     pub deadline_unix: i64,
     pub endpoint: GuestEndpoint,
+    /// Whether the guest is suspended to disk (Batch K2c-2): stopped, its
+    /// memory and disk kept in its VM directory, resumed on demand. A
+    /// suspended guest does not count toward the host's `max-guests`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
 }
 
 impl GuestHandle {
@@ -180,6 +190,25 @@ pub trait GuestProvisioner: Send + Sync {
 
     /// The guests this provisioner finds on the host (after a restart).
     async fn list(&self) -> Vec<GuestHandle>;
+
+    /// Suspend a running guest to disk (Batch K2c-2, a finished session's
+    /// idle guest): stop it, keep its state in its VM directory, and answer
+    /// its handle marked `suspended` (persisted). The default cannot.
+    async fn suspend(&self, handle: &GuestHandle) -> Result<GuestHandle, String> {
+        Err(format!(
+            "this host's guest provisioner cannot suspend the guest of session '{}'",
+            handle.session_id
+        ))
+    }
+
+    /// Resume a suspended guest and answer its new handle (persisted), once it
+    /// answers again. The default cannot.
+    async fn resume(&self, handle: &GuestHandle) -> Result<GuestHandle, PullRpcError> {
+        Err(PullRpcError::internal(format!(
+            "this host's guest provisioner cannot resume the guest of session '{}'",
+            handle.session_id
+        )))
+    }
 }
 
 /// The name a session's guest is known by (its VM directory, its host-key
@@ -469,6 +498,7 @@ impl GuestProvisioner for FakeGuestProvisioner {
             guest_dir,
             deadline_unix: spec.deadline_unix,
             endpoint,
+            suspended: false,
         };
         persist_handle(&handle).map_err(PullRpcError::internal)?;
         Ok(handle)
@@ -493,6 +523,59 @@ impl GuestProvisioner for FakeGuestProvisioner {
 
     async fn list(&self) -> Vec<GuestHandle> {
         persisted_handles(&self.guests_dir)
+    }
+
+    /// A fake guest "suspends" by stopping: its SSH server and its runner are
+    /// stopped, its disk (`fs/`) is kept. Its runner's memory is lost, as a
+    /// cold boot would lose it; the router re-primes a resumed guest whose
+    /// runner does not serve.
+    async fn suspend(&self, handle: &GuestHandle) -> Result<GuestHandle, String> {
+        if let GuestEndpoint::Ssh(endpoint) = &handle.endpoint {
+            endpoint.target().stop_control_master().await;
+        }
+        if let Some(boot) = self.boot.as_ref() {
+            boot.halt(&handle.session_id);
+        }
+        let layout = LocalGuestLayout::new(handle.guest_dir.join("fs"));
+        stop_runner_by_pid_file(&layout.root().join(crate::server::guest_runner::PID_FILE));
+        let _ = std::fs::remove_file(layout.root().join(crate::server::guest_runner::SOCKET_FILE));
+        let suspended = GuestHandle {
+            suspended: true,
+            ..handle.clone()
+        };
+        persist_handle(&suspended)?;
+        Ok(suspended)
+    }
+
+    async fn resume(&self, handle: &GuestHandle) -> Result<GuestHandle, PullRpcError> {
+        let mut resumed = GuestHandle {
+            suspended: false,
+            ..handle.clone()
+        };
+        if let (Some(boot), GuestEndpoint::Ssh(endpoint)) =
+            (self.boot.as_ref(), &mut resumed.endpoint)
+        {
+            let keys = GuestKeys {
+                identity_file: endpoint.identity_file.clone(),
+                authorized_key: std::fs::read_to_string(
+                    endpoint.identity_file.with_extension("pub"),
+                )
+                .map_err(|error| {
+                    PullRpcError::internal(format!("reading the guest's key: {error}"))
+                })?,
+                known_hosts_file: endpoint.known_hosts_file.clone(),
+                guest_host_key: None,
+            };
+            let booted = boot
+                .boot(&handle.session_id, keys.authorized_key.trim())
+                .map_err(PullRpcError::internal)?;
+            keys.pin_host_key(&endpoint.host_key_alias, &booted.host_public_key)
+                .map_err(PullRpcError::internal)?;
+            endpoint.host = booted.host;
+            endpoint.port = booted.port;
+        }
+        persist_handle(&resumed).map_err(PullRpcError::internal)?;
+        Ok(resumed)
     }
 }
 
