@@ -1340,6 +1340,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 setOpenFeedbackId(null);
                               }
                             }}
+                            onCancel={() => setOpenFeedbackId(null)}
                           />
                         </Show>
                       </>

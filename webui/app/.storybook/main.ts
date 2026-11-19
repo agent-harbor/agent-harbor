@@ -169,7 +169,24 @@ const config: StorybookConfig = {
     config.plugins.push(ahRecordingPlugin());
     return config;
   },
-  staticDirs: ['../public'],
+  // A content directory's URL serves its `index.html`, as the REST route does
+  // (`…/feedback/{id}/content/`); the static server below lists no index.
+  experimental_devServer: app =>
+    app.use((req, _res, next) => {
+      const [path, query] = (req.url ?? '').split('?');
+      if (path?.startsWith('/feedback-content/') && path.endsWith('/')) {
+        req.url = `${path}index.html${query === undefined ? '' : `?${query}`}`;
+      }
+      next();
+    }),
+  staticDirs: [
+    '../public',
+    // The stand-in feedback requests' content directories (specs/Agent-Feedback.md
+    // § Content directory), served as files the way the REST route serves
+    // `.../feedback/{id}/content/{path}`: the agent's pages load in the
+    // sandboxed iframe and their attachments resolve by relative path.
+    { from: '../src/stories/fixtures/feedback-content', to: '/feedback-content' },
+  ],
 };
 
 export default config;

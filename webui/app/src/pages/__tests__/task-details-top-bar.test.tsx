@@ -752,15 +752,16 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     const buttons = within(form).getAllByTestId('feedback-attachment-fullscreen');
     expect(buttons).toHaveLength(2);
     fireEvent.click(buttons[1]!);
-    const box = await screen.findByTestId('image-lightbox');
-    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('2 / 2');
+    const box = await screen.findByTestId('feedback-fullscreen');
+    expect(within(box).getByTestId('feedback-fullscreen-position').textContent).toBe('2 / 2');
     fireEvent.keyDown(document, { key: 'ArrowRight' });
-    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('1 / 2');
-    expect(within(box).getByTestId('image-lightbox-image').getAttribute('alt')).toBe(
+    expect(within(box).getByTestId('feedback-fullscreen-position').textContent).toBe('1 / 2');
+    expect(within(box).getByTestId('feedback-fullscreen-caption').textContent).toBe(
       'Mockup A: passkey first',
     );
+    expect(within(box).getByTestId('feedback-fullscreen-option').textContent).toBe('Passkey first');
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByTestId('image-lightbox')).toBeNull();
+    expect(screen.queryByTestId('feedback-fullscreen')).toBeNull();
     // The request's form stays open behind it.
     expect(screen.getByTestId('feedback-request-form-fb-signin-mockup')).toBeTruthy();
   });

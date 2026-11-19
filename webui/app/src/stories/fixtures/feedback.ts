@@ -196,3 +196,106 @@ export function manyFeedbackRequests(
     };
   }) as FeedbackResponseItem[];
 }
+
+/**
+ * Where the stand-in content directories are served (Storybook's static
+ * `feedback-content/`, standing in for `GET …/feedback/{id}/content/{path}`).
+ */
+const CONTENT_ROOT = '/feedback-content';
+
+/**
+ * The richer agent-written questions (Agent-Feedback.md § WebUI presentation;
+ * TDP-AREQ22 amended 2026-11-19, later), each backed by a real content
+ * directory under `fixtures/feedback-content/<id>/` and rendered in the
+ * sandboxed iframe under the spec's CSP and postMessage protocol:
+ * - an interactive `custom_form` that plots cost and throughput against a
+ *   memory-budget slider and posts its JSON;
+ * - a variant comparison: three rendered designs to choose from and annotate;
+ * - a confirmation carrying a diff and a dependency diagram;
+ * - a notice (`information`) with a short video.
+ */
+export function richQuestionExamples(
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  const base = { taskId, sessionId, status: 'pending', createdAt: STAMP, updatedAt: STAMP };
+  const content = (id: string) => ({ self: '', content: `${CONTENT_ROOT}/${id}/` });
+  const layout = (id: 'a' | 'b' | 'c', label: string, description: string) => ({
+    id,
+    label,
+    description,
+    attachments: [
+      {
+        id: `layout-${id}`,
+        type: 'url',
+        src: `previews/layout-${id}/index.html`,
+        caption: `Layout ${id.toUpperCase()}: ${label.toLowerCase()}`,
+        width: 1280,
+        height: 800,
+      },
+    ],
+  });
+  return [
+    {
+      ...base,
+      id: 'fb-memory-plot',
+      type: 'custom_form',
+      question: 'How much memory may the indexer use?',
+      links: content('fb-memory-plot'),
+    },
+    {
+      ...base,
+      id: 'fb-layout-variants',
+      type: 'options',
+      question: 'Which layout should the indexer dashboard use?',
+      options: [
+        layout('a', 'A sidebar', 'Navigation in a dark sidebar; the numbers above the jobs.'),
+        layout('b', 'A top bar', 'Navigation across the top; the jobs beside the numbers.'),
+        layout('c', 'Cards', 'No navigation; every job is a card.'),
+      ],
+      links: content('fb-layout-variants'),
+    },
+    {
+      ...base,
+      id: 'fb-migration-confirm',
+      type: 'confirmation',
+      question: 'Run migration 0042 (token families) on staging?',
+      attachments: [
+        {
+          id: 'migration-diff',
+          type: 'url',
+          src: 'previews/diff/index.html',
+          caption: 'The diff: the new table and the reuse check',
+          width: 960,
+          height: 640,
+        },
+        {
+          id: 'migration-dependencies',
+          type: 'image',
+          src: 'assets/dependencies.svg',
+          caption: 'What depends on the new table',
+          width: 960,
+          height: 480,
+        },
+      ],
+      links: content('fb-migration-confirm'),
+    },
+    {
+      ...base,
+      id: 'fb-release-demo',
+      type: 'information',
+      question: 'The dashboard now shows the indexing progress live.',
+      attachments: [
+        {
+          id: 'release-demo',
+          type: 'video',
+          src: 'assets/demo.webm',
+          caption: 'A four-second recording of the progress bar',
+          width: 480,
+          height: 270,
+        },
+      ],
+      links: content('fb-release-demo'),
+    },
+  ] as unknown as FeedbackResponseItem[];
+}

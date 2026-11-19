@@ -11,7 +11,7 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { FeedbackResponseItem, InboxItem } from '@agent-harbor/rest-client';
 
-import { manyFeedbackRequests } from '../fixtures/feedback';
+import { manyFeedbackRequests, richQuestionExamples } from '../fixtures/feedback';
 import { AppFrame } from '../../components/layout/AppFrame';
 import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-page-vm';
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
@@ -83,4 +83,38 @@ export const TwelveQuestions: Story = { render: () => page(manyQuestionsFixture(
 /** The 7th of twelve open: the strip shows its page (7–9) and the form takes the rest of the column. */
 export const TwelveQuestionsSeventhOpen: Story = {
   render: () => page(manyQuestionsFixture(), { openFeedbackId: 'fb-many-7' }),
+};
+
+/** The session's richer agent-written questions, each backed by its content directory. */
+function richQuestionsFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return { ...base, feedback: richQuestionExamples(base.session.id) };
+}
+
+/**
+ * An interactive `custom_form`: cost and throughput plotted against a memory
+ * budget; the slider redraws the plot and "Use this budget" posts the JSON
+ * answer. "Full screen" opens the same form, still live, and it submits from there.
+ */
+export const QuestionPlotForm: Story = {
+  render: () => page(richQuestionsFixture(), { openFeedbackId: 'fb-memory-plot' }),
+};
+
+/**
+ * A variant comparison: three rendered dashboard designs to choose from and
+ * annotate. "Compare side by side" shows them at one scale full screen, where
+ * a candidate can be chosen.
+ */
+export const QuestionLayoutVariants: Story = {
+  render: () => page(richQuestionsFixture(), { openFeedbackId: 'fb-layout-variants' }),
+};
+
+/** A confirmation carrying the diff (a rendered page) and a dependency diagram (SVG). */
+export const QuestionMigrationConfirmation: Story = {
+  render: () => page(richQuestionsFixture(), { openFeedbackId: 'fb-migration-confirm' }),
+};
+
+/** A notice (`information`) with a short recording (a 3 KB WebM). */
+export const QuestionVideoNotice: Story = {
+  render: () => page(richQuestionsFixture(), { openFeedbackId: 'fb-release-demo' }),
 };
