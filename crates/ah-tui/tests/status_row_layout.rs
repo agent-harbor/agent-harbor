@@ -90,9 +90,10 @@ const CONTEXT: &str = "30% ctx";
 /// rate, long idle (the request completed at the epoch's first millisecond).
 const COST: &str = "$0.18";
 const RATE: &str = "$0.00/h";
-const CAPTION: &str = "Ctrl+6 to execute AH commands";
-const CAPTION_SHORT: &str = "Ctrl+6 AH commands";
-const CAPTION_KEY: &str = "Ctrl+6";
+const CAPTION: &str = "Ctrl+6 then key";
+const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
+/// The model of the fixture's request (the `model` widget, SVSB-AREQ14).
+const MODEL: &str = "claude-sonnet-4-5";
 
 /// The terminal-mode double of the switch: the live recorder never changes
 /// modes, and these tests never toggle.
@@ -261,18 +262,25 @@ fn status_row(session: &mut SwitchableSession, width: u16) -> String {
     (0..width).map(|x| buffer[(x, HEIGHT - 1)].symbol()).collect()
 }
 
-/// The row a view draws: `inset` blank columns, the left group, the spacer
-/// that right-aligns the right group, the right group and `inset` blank
-/// columns. Groups are written out literally by each test.
-fn expected_row(width: u16, inset: usize, left: &str, right: &str) -> String {
-    let used = 2 * inset + left.width() + right.width();
-    let spacer = usize::from(width).checked_sub(used).unwrap_or_else(|| {
-        panic!("the expected groups do not fit {width} columns: {left:?} {right:?}")
-    });
+/// The row a view draws (§ Layout, SVSB-AREQ14): `inset` blank columns, the
+/// left group, the centre group centred in the free room between the left
+/// and the right group, the right group and `inset` blank columns. Groups
+/// are written out literally by each test; an empty group takes no room.
+fn expected_row(width: u16, inset: usize, left: &str, centre: &str, right: &str) -> String {
+    let width = usize::from(width);
+    let left_end = inset + left.width();
+    let right_start = width
+        .checked_sub(inset + right.width())
+        .unwrap_or_else(|| panic!("the right group does not fit {width} columns: {right:?}"));
+    let free = right_start
+        .checked_sub(left_end + centre.width())
+        .unwrap_or_else(|| panic!("the groups do not fit {width} columns"));
+    let before = free / 2;
     format!(
-        "{pad}{left}{gap}{right}{pad}",
+        "{pad}{left}{}{centre}{}{right}{pad}",
+        " ".repeat(before),
+        " ".repeat(free - before),
         pad = " ".repeat(inset),
-        gap = " ".repeat(spacer)
     )
 }
 
@@ -285,12 +293,23 @@ fn sep(a: &str, b: &str) -> String {
     format!("{a} \u{2022} {b}")
 }
 
-/// The cost, the spending rate and `N% ctx` followed by `left` (§ Layout:
-/// `{cost} {cost-rate} {context} {halts} {changes}`, the WebUI instructions
-/// card's order).
-fn with_cost(left: &str) -> String {
-    sep(&sep(&sep(COST, RATE), CONTEXT), left)
+/// The indicators (the centre group, SVSB-AREQ14) in the WebUI's order: the
+/// model, the cost, the spending rate and `N% ctx`, followed by `rest` (the
+/// halts and the changes).
+fn indicators(rest: &str) -> String {
+    sep(&sep(&sep(&sep(MODEL, COST), RATE), CONTEXT), rest)
 }
+
+/// The live recorder's global shortcuts without an inbox source: New
+/// conversation and All shortcuts by their post-leader keys (SVSB-AREQ14).
+const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
+const HELP: &str = "? All shortcuts";
+/// The live recorder's switch affordance by its post-leader key, docked
+/// before the caption (SVSB-AREQ1).
+fn live_right(switch: &str, caption: &str) -> String {
+    format!("{switch}  {caption}")
+}
+const LIVE_SWITCH: &str = "t Switch to AH TUI";
 
 /// The agents of the matrix and their gutters (§ Gutters).
 const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentSoftware::Codex, 1)];
@@ -299,23 +318,22 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 // The native live recorder at 80, 120 and 202 columns
 // ---------------------------------------------------------------------------
 
-/// The native live recorder's row, `{inbox} {cost} {cost-rate} {context}
-/// {halts} {changes} {spacer} {leader}`, for Claude Code (gutter 2) and
-/// Codex (gutter 1), with snapshots on and off, at 80, 120 and 202 columns:
-/// exact rows.
+/// The native live recorder's row, `{inbox} {next} {new} {help} {spacer}
+/// {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared}
+/// {spacer} {tools} {leader}`, for Claude Code (gutter 2) and Codex
+/// (gutter 1), with snapshots on and off, at 80, 120 and 202 columns: exact
+/// rows.
 ///
-/// With snapshots the full row needs 113 columns for Claude Code and 111 for
-/// Codex, so 120 and 202 show it whole; 80 shortens the caption (step 1) and,
-/// that not being enough, takes the halts and changes' compact forms (step 3),
-/// keeping the cost and the rate. Without snapshots there is no changes
-/// segment (SVSB-AREQ1): the full row needs 80 columns for Claude Code and 78
-/// for Codex, so 80 shows it whole. No row has a scroll position
-/// (SVSB-AREQ2) or a switch affordance (SVSB-AREQ4).
+/// 202 columns show the three groups whole, the switch affordance named by
+/// its post-leader key (both views show the same row, SVSB-AREQ1). At 120
+/// the labels shorten (the caption, the switch, the halts and the changes)
+/// and, with snapshots, New conversation (tier 3) drops; at 80 the switch
+/// and All shortcuts (tier 2) drop too, and the caption with them, the last
+/// leader command gone: the indicators are kept before any shortcut. Without snapshots there is no changes segment (SVSB-AREQ1). No
+/// row has a scroll position (SVSB-AREQ2).
 #[test]
 fn native_live_row_at_80_120_and_202_columns() {
     let mut log = TestLog::new("native_live_row_at_80_120_and_202_columns");
-    let full_right = CAPTION.to_string();
-    let short_right = CAPTION_SHORT.to_string();
     for (agent, inset) in AGENTS {
         for snapshots in [FsSnapshotMode::Enabled, FsSnapshotMode::Disabled] {
             let on = snapshots == FsSnapshotMode::Enabled;
@@ -324,31 +342,53 @@ fn native_live_row_at_80_120_and_202_columns() {
                 let row = status_row(&mut session, width);
                 log.line(format!("{agent:?} {snapshots:?} {width}: {row:?}"));
                 let expected = match (on, width) {
-                    (true, 80) => expected_row(
+                    (true, 202) => expected_row(
                         width,
                         inset,
-                        &with_cost(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
-                        &short_right,
+                        LIVE_SHORTCUTS,
+                        &indicators(&sep(HALTS, CHANGES)),
+                        &live_right(LIVE_SWITCH, CAPTION),
                     ),
-                    (true, _) => {
-                        expected_row(width, inset, &with_cost(&sep(HALTS, CHANGES)), &full_right)
-                    }
-                    (false, _) => expected_row(width, inset, &with_cost(HALTS), &full_right),
+                    (true, 120) => expected_row(
+                        width,
+                        inset,
+                        HELP,
+                        &indicators(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
+                        &live_right("AH TUI", CAPTION_SHORT),
+                    ),
+                    (true, _) => expected_row(
+                        width,
+                        inset,
+                        "",
+                        &indicators(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
+                        "",
+                    ),
+                    (false, 202) => expected_row(
+                        width,
+                        inset,
+                        LIVE_SHORTCUTS,
+                        &indicators(HALTS),
+                        &live_right(LIVE_SWITCH, CAPTION),
+                    ),
+                    (false, 120) => expected_row(
+                        width,
+                        inset,
+                        LIVE_SHORTCUTS,
+                        &indicators(HALTS_COMPACT),
+                        &live_right("AH TUI", CAPTION_SHORT),
+                    ),
+                    (false, _) => expected_row(width, inset, "", &indicators(HALTS_COMPACT), ""),
                 };
                 assert_eq!(row, expected, "{agent:?}, {snapshots:?}, {width} columns");
 
                 // The vacuity guards: what the spec removed from this row is
-                // absent although its conditions hold (the content scrolls,
-                // the session has a native view to switch from) ...
+                // absent although its conditions hold (the content scrolls) ...
                 assert!(
                     session.native().recording_terminal_state.borrow().total_output_lines()
                         > usize::from(HEIGHT),
                     "the content is scrollable"
                 );
-                assert!(session.has_native_view());
-                for gone in ["\u{2195}", "Switch to AH TUI", "AH TUI"] {
-                    assert!(!row.contains(gone), "`{gone}` in {row:?}");
-                }
+                assert!(!row.contains('\u{2195}'), "{row:?}");
                 // ... and the changes segment follows the snapshot mode.
                 assert_eq!(row.contains(" changes"), on, "{snapshots:?}: {row:?}");
             }
@@ -371,130 +411,94 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
         let first = cells.iter().position(|c| *c != ' ').expect("a drawn row");
         let last = cells.iter().rposition(|c| *c != ' ').expect("a drawn row");
         assert_eq!(first, inset, "{agent:?}: the first glyph's column: {row:?}");
-        assert_eq!(cells[first], '$', "{agent:?}: the row starts with the cost");
+        assert!(
+            row[first..].starts_with(LIVE_SHORTCUTS),
+            "{agent:?}: the row starts with the global shortcuts: {row:?}"
+        );
         assert_eq!(
             last,
             202 - 1 - inset,
             "{agent:?}: the last glyph's column: {row:?}"
         );
-        assert!(row.trim_end().ends_with(CAPTION), "{row:?}");
+        assert!(
+            row.trim_end().ends_with(&live_right(LIVE_SWITCH, CAPTION)),
+            "{row:?}"
+        );
     }
 }
 
 /// § "When the row is too narrow", walked one column at a time from 202 down
-/// to 1 for a Claude Code session: every width shows exactly the forms its
-/// range calls for, in the order the spec gives up segments — the caption's
-/// short form, the halts and changes' compact forms, the changes without its
-/// disk size, the caption's key-only form, the spending rate (step 7), then
-/// the changes, the halts, the cost (step 11) and `N% ctx` dropping, and
-/// nothing on a row too narrow for the caption.
+/// to 1 for a Claude Code session: the labels shorten first (the caption,
+/// the switch, the halts and changes, the changes' disk size); then New
+/// conversation (tier 3) drops, then the switch and All shortcuts (tier 2,
+/// contextual first) and the caption with the last of them; then
+/// the indicators in their order (the spending rate, the changes, the halts,
+/// the model, the cost) and `N% ctx` last. Each, once gone, stays gone, and
+/// the gutters hold at every width.
 #[test]
 fn native_live_row_narrows_in_the_specified_order() {
     let mut log = TestLog::new("native_live_row_narrows_in_the_specified_order");
-    let row_of = |left: String, right: &str| words(&format!("{left} {right}"));
-    let with_snapshots: Vec<(u16, u16, String)> = vec![
-        (110, 202, row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION)),
-        (
-            99,
-            109,
-            row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION_SHORT),
-        ),
-        (
-            80,
-            98,
-            row_of(
-                with_cost(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
-                CAPTION_SHORT,
-            ),
-        ),
-        (
-            71,
-            79,
-            row_of(
-                with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
-                CAPTION_SHORT,
-            ),
-        ),
-        (
-            59,
-            70,
-            row_of(with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)), CAPTION_KEY),
-        ),
-        // 7. The spending rate.
-        (
-            49,
-            58,
-            row_of(
-                sep(&sep(&sep(COST, CONTEXT), HALTS_COMPACT), CHANGES_NO_DISK),
-                CAPTION_KEY,
-            ),
-        ),
-        // 10. The changes, then the halts.
-        (
-            37,
-            48,
-            row_of(sep(&sep(COST, CONTEXT), HALTS_COMPACT), CAPTION_KEY),
-        ),
-        (27, 36, row_of(sep(COST, CONTEXT), CAPTION_KEY)),
-        // 11. The cost; 12. `N% ctx`.
-        (19, 26, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
-        (10, 18, CAPTION_KEY.to_string()),
-        (1, 9, String::new()),
-    ];
-    let without_snapshots: Vec<(u16, u16, String)> = vec![
-        (80, 202, row_of(with_cost(HALTS), CAPTION)),
-        (69, 79, row_of(with_cost(HALTS), CAPTION_SHORT)),
-        (59, 68, row_of(with_cost(HALTS_COMPACT), CAPTION_SHORT)),
-        (47, 58, row_of(with_cost(HALTS_COMPACT), CAPTION_KEY)),
-        (
-            37,
-            46,
-            row_of(sep(&sep(COST, CONTEXT), HALTS_COMPACT), CAPTION_KEY),
-        ),
-        (27, 36, row_of(sep(COST, CONTEXT), CAPTION_KEY)),
-        (19, 26, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
-        (10, 18, CAPTION_KEY.to_string()),
-        (1, 9, String::new()),
-    ];
-    for (snapshots, ranges) in [
-        (FsSnapshotMode::Enabled, with_snapshots),
-        (FsSnapshotMode::Disabled, without_snapshots),
-    ] {
-        for (low, high, expected) in ranges {
-            for width in low..=high {
+    for snapshots in [FsSnapshotMode::Enabled, FsSnapshotMode::Disabled] {
+        let rows: Vec<(u16, String)> = (1..=202u16)
+            .map(|width| {
                 let mut session = live_session(width, AgentSoftware::Claude, snapshots);
                 let row = status_row(&mut session, width);
                 log.line(format!("{snapshots:?} {width}: {row:?}"));
-                assert_eq!(words(&row), expected, "{snapshots:?}, {width} columns");
-                // The gutters hold at every width: two blank columns after
-                // the last glyph and, when the left group is shown, before
-                // its first.
-                if expected.starts_with(|c: char| c == '$' || c.is_ascii_digit()) {
+                // The gutters stay blank at every width.
+                if width >= 4 {
                     assert!(
-                        row.starts_with("  ") && !row[2..].starts_with(' '),
-                        "{snapshots:?}, {width}: the left gutter is two columns: {row:?}"
+                        row.starts_with("  ") && row.ends_with("  "),
+                        "{snapshots:?}, {width}: the gutters: {row:?}"
                     );
                 }
-                if !expected.is_empty() {
-                    assert!(
-                        row.ends_with(&format!("{CAPTION_KEY}  "))
-                            || row.ends_with(&format!("{CAPTION_SHORT}  "))
-                            || row.ends_with(&format!("{CAPTION}  ")),
-                        "{snapshots:?}, {width}: the right gutter is two columns: {row:?}"
-                    );
-                }
-            }
+                (width, words(&row))
+            })
+            .collect();
+        // The width below which `needle` is gone: one less than the
+        // narrowest width that shows it.
+        let gone_below = |needle: &str| -> u16 {
+            rows.iter()
+                .filter(|(_, row)| row.contains(needle))
+                .map(|(width, _)| *width)
+                .min()
+                .unwrap_or_else(|| panic!("{snapshots:?}: `{needle}` is never shown"))
+                - 1
+        };
+        let mut needles = vec![CAPTION, LIVE_SWITCH, HALTS];
+        if snapshots == FsSnapshotMode::Enabled {
+            needles.extend(["\u{00B7} 412 MB"]);
         }
+        needles.extend(["New conversation", "AH TUI", "All shortcuts", RATE]);
+        if snapshots == FsSnapshotMode::Enabled {
+            needles.push(CHANGES_NO_DISK);
+        }
+        needles.extend([HALTS_COMPACT, MODEL, COST, CONTEXT]);
+        let order: Vec<(u16, &str)> = needles.iter().map(|n| (gone_below(n), *n)).collect();
+        assert!(
+            order.windows(2).all(|pair| pair[0].0 > pair[1].0),
+            "{snapshots:?}: {order:?}"
+        );
+        // The caption goes with All shortcuts, the last leader command.
+        assert_eq!(
+            gone_below(CAPTION_SHORT),
+            gone_below("All shortcuts"),
+            "{snapshots:?}"
+        );
+        assert_eq!(rows[0].1, "", "a row of one column shows nothing");
     }
 }
 
 // ---------------------------------------------------------------------------
-// Where the spec keeps what the live row drops
+// The post-record viewer and the Agent Activity view
 // ---------------------------------------------------------------------------
 
-/// The post-record viewer keeps its switch affordance (SVSB-AREQ4), docked
-/// after `N% ctx` by two spaces, in the gutter of the session's agent
-/// (§ Gutters); its changes segment follows the snapshot mode too.
+/// The post-record viewer's row, `{help} {spacer} {model} … {spacer} {tools}
+/// {switch} {leader}`: All shortcuts by its own key (the viewer has no
+/// leader), the indicators centred and the switch affordance right, in the
+/// gutter of the session's agent (§ Gutters). At 120 columns the switch and
+/// the halts and changes take their short forms; at 80, without snapshots,
+/// the switch (tier 2, contextual) drops before All shortcuts (tier 2,
+/// global).
 #[test]
 fn post_record_viewer_row_keeps_the_switch_affordance() {
     let mut log = TestLog::new("post_record_viewer_row_keeps_the_switch_affordance");
@@ -504,16 +508,24 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
                 post_record_session(width, agent, FsSnapshotMode::Enabled, ActiveUi::Native);
             let row = status_row(&mut session, width);
             log.line(format!("{agent:?} {width}: {row:?}"));
-            assert_eq!(
-                row,
+            let expected = if width == 202 {
                 expected_row(
                     width,
                     inset,
-                    &with_cost(&sep(HALTS, CHANGES)),
-                    "F4 Switch to AH TUI"
-                ),
-                "{agent:?}, {width} columns"
-            );
+                    HELP,
+                    &indicators(&sep(HALTS, CHANGES)),
+                    "F4 Switch to AH TUI",
+                )
+            } else {
+                expected_row(
+                    width,
+                    inset,
+                    HELP,
+                    &indicators(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
+                    "AH TUI",
+                )
+            };
+            assert_eq!(row, expected, "{agent:?}, {width} columns");
         }
         let mut session =
             post_record_session(80, agent, FsSnapshotMode::Disabled, ActiveUi::Native);
@@ -521,7 +533,7 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
         log.line(format!("{agent:?} 80, no snapshots: {row:?}"));
         assert_eq!(
             row,
-            expected_row(80, inset, &with_cost(HALTS), "F4 Switch to AH TUI"),
+            expected_row(80, inset, HELP, &indicators(HALTS_COMPACT), ""),
             "{agent:?}, without snapshots"
         );
     }
@@ -533,23 +545,32 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
 fn activity_view_row_keeps_the_switch_affordance_and_the_default_gutter() {
     let mut log =
         TestLog::new("activity_view_row_keeps_the_switch_affordance_and_the_default_gutter");
-    let mut session = post_record_session(
-        120,
-        AgentSoftware::Claude,
-        FsSnapshotMode::Enabled,
-        ActiveUi::Activity,
-    );
-    let row = status_row(&mut session, 120);
-    log.line(format!("{row:?}"));
-    assert_eq!(
-        row,
-        expected_row(
+    for (width, centre, switch) in [
+        (
+            202u16,
+            indicators(&sep(HALTS, CHANGES)),
+            "F4 Switch to Claude TUI",
+        ),
+        (
             120,
-            1,
-            &with_cost(&sep(HALTS, CHANGES)),
-            "F4 Switch to Claude TUI"
-        )
-    );
+            indicators(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
+            "Claude TUI",
+        ),
+    ] {
+        let mut session = post_record_session(
+            width,
+            AgentSoftware::Claude,
+            FsSnapshotMode::Enabled,
+            ActiveUi::Activity,
+        );
+        let row = status_row(&mut session, width);
+        log.line(format!("{width}: {row:?}"));
+        assert_eq!(
+            row,
+            expected_row(width, 1, HELP, &centre, switch),
+            "{width}"
+        );
+    }
 }
 
 /// The live recorder's leader-mode row still names the switch

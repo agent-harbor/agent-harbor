@@ -144,6 +144,80 @@ export AH_SANDBOX_ALLOW_NETWORK="true"
 | `ui`                   | Default UI (tui/webui)                   | tui     |
 | `log-level`            | Log verbosity                            | info    |
 
+### Multiplexer Navigation
+
+Next in inbox (`Alt+]`) in the session TUI brings the next waiting
+session's own pane to the front when the TUI runs inside a terminal
+multiplexer, and this window keeps showing its session. Agent Harbor first
+looks for a local pane marked with the session (`@ah_attach_session` on
+tmux). A pane it cannot see — on another host, or on another tmux server
+behind nested clients — is focused by a command you configure. Only when no
+pane can be focused does the window switch to following the next session.
+
+```toml
+[multiplexer.navigation]
+# Run to focus a session's pane the multiplexer backend cannot focus itself.
+# An argv array, never passed to a shell.
+focus-command = ["ah-focus-pane", "{host}", "{window_id}", "{pane}"]
+# Optional: run to find the pane when Agent Harbor has no complete record of
+# it. It prints one JSON object with any of "host", "multiplexer",
+# "mux_session", "window", "window_id" and "pane".
+locate-command = ["ah-locate-pane", "{session_id}"]
+# Seconds before either command is abandoned (default 5, at most 60).
+command-timeout = 5
+```
+
+| Placeholder                      | Value                                                  |
+| -------------------------------- | ------------------------------------------------------ |
+| `{session_id}`, `{session_name}` | the session's id and name                              |
+| `{host}`                         | the host the session runs on                           |
+| `{multiplexer}`, `{mux_session}` | the multiplexer and its session, as recorded at launch |
+| `{window}`, `{window_id}`        | the window's name and id, as recorded at launch        |
+| `{pane}`                         | the pane's id, as recorded at launch                   |
+| `{local_host}`                   | the machine the session TUI runs on                    |
+
+An argument whose placeholder has no value is left out, never passed empty.
+Exit status 0 means the pane is in front; any other status, or a timeout,
+lets the window follow the session instead, and the command's last line of
+stderr is shown in the status row. A command that runs past
+`command-timeout` is killed.
+
+Because they run programs, these keys are read from the system and user
+files and the environment only; a repository's `.agents/config.toml` that
+sets them is refused. The environment form takes the arrays as JSON:
+
+```bash
+export AH_MULTIPLEXER_NAVIGATION_FOCUS_COMMAND='["ah-focus-pane", "{host}", "{window_id}", "{pane}"]'
+export AH_MULTIPLEXER_NAVIGATION_COMMAND_TIMEOUT=5
+```
+
+#### Example: a bastion host with nested tmux servers
+
+Each host runs its own tmux server, and a bastion host nests a client of
+every host's server in its own sessions. Focusing a session's pane then
+means selecting the host's window and pane over ssh (and, if you need it,
+the bastion window that shows that host). A small script does it; save it
+on your `PATH` as `ah-focus-pane` and make it executable:
+
+```bash
+#!/bin/sh
+# ah-focus-pane HOST WINDOW_ID PANE: focus a pane on another host's tmux server.
+set -eu
+host="$1" window_id="$2" pane="$3"
+# Select the window and the pane on the host's own server: one tmux command
+# list. ssh hands its arguments to the host's shell as one line, so the `;`
+# that separates tmux commands is passed escaped (`\;`) and reaches tmux.
+ssh "$host" tmux select-window -t "$window_id" '\;' select-pane -t "$pane"
+```
+
+```toml
+[multiplexer.navigation]
+focus-command = ["ah-focus-pane", "{host}", "{window_id}", "{pane}"]
+```
+
+Agent Harbor ships no such script and assumes no host names or layout; the
+script is yours to adapt to how your bastion arranges its windows.
+
 ### Browser-Backed AI Queries
 
 These keys control whether `ah ask` and `ah research` may recover from an

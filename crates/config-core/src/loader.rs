@@ -185,10 +185,18 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
         .parse::<toml::Value>()
         .map_err(|error| vec![crate::LayerFault::from_toml_error(content, &error)])?;
     let mut json = toml_to_json(toml);
+    // `[multiplexer.navigation]` moves out of the root key `multiplexer`
+    // before `[general] multiplexer` (the multiplexer choice) is hoisted to it.
+    let navigation_faults = ah_config_types::multiplexer_navigation::normalize_layer(&mut json);
     flatten_general_section(&mut json);
     unwrap_legacy_default_agents_table(&mut json);
 
-    let mut faults = retired_key_faults(&json);
+    let mut faults: Vec<crate::LayerFault> = navigation_faults
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
+        .collect();
+    faults.extend(multiplexer_navigation_faults(&json, scope));
+    faults.extend(retired_key_faults(&json));
     faults.extend(reserved_extension_name_faults(&json));
     faults.extend(status_bar_template_faults(&json));
     faults.extend(schema_faults(&json));
@@ -258,6 +266,26 @@ fn collect_leaf_paths(value: &J, prefix: String, out: &mut Vec<String>) {
 /// that does not say why, or configure nothing at all.
 pub fn reserved_extension_name_faults(json: &J) -> Vec<crate::LayerFault> {
     ah_config_types::extensions::reserved_name_faults(json)
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
+        .collect()
+}
+
+/// Faults for `[multiplexer.navigation]`
+/// (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External
+/// focus commands): its commands run programs, so a repository's or a
+/// workspace's layer that sets them is refused, naming each key.
+pub fn multiplexer_navigation_faults(json: &J, scope: crate::Scope) -> Vec<crate::LayerFault> {
+    use ah_config_types::multiplexer_navigation::{LayerKind, layer_faults};
+    let kind = match scope {
+        crate::Scope::Repo
+        | crate::Scope::RepoUser
+        | crate::Scope::DbRepo
+        | crate::Scope::WorkspaceFile
+        | crate::Scope::DbWorkspace => LayerKind::RepositoryOrWorkspace,
+        _ => LayerKind::Host,
+    };
+    layer_faults(json, kind)
         .into_iter()
         .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect()
