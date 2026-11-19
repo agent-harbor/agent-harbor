@@ -386,11 +386,20 @@ function ResizeHandle(props: {
 function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   let root: HTMLDivElement | undefined;
   const [left, setLeft] = createSignal(288);
-  const [right, setRight] = createSignal(384);
+  // The right sidebar's width as dragged; until then an even split of the room
+  // the left sidebar leaves between the centre and it, so the changes
+  // sidebar's tab bar fits one row (the operator, 2026-11-19).
+  const [rightDragged, setRight] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   // The shell's own width, followed as the window (or the Storybook canvas) resizes.
   const [rootWidth, setRootWidth] = createSignal(1440);
   const width = () => rootWidth();
+  const right = () =>
+    rightDragged() ??
+    Math.max(
+      MIN_SIDEBAR,
+      Math.floor((width() - (props.layout.isTaskListVisible ? left() : 0)) / 2),
+    );
   onMount(() => {
     if (!root) return;
     setRootWidth(root.clientWidth || 1440);
@@ -424,6 +433,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // Once widened, the rest of the drag is ignored and leaves the widening's
     // animation running (a drag turns transitions off).
     if (props.expanded) return;
+    // A drag of either sidebar ends the even split: the right one keeps the
+    // width it is drawn at from then on.
+    if (rightDragged() === null) setRight(fitted().right);
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
@@ -433,7 +445,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       props.onExpandedChange?.(side);
       return;
     }
-    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+    const next = clamp(raw, otherWidth(side));
+    if (side === 'left') setLeft(next);
+    else setRight(next);
   };
   const dragEnd = () => {
     raw = undefined;
