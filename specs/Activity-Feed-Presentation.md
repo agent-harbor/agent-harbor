@@ -144,14 +144,53 @@ the operator may revise).
 
 The operator names Claude Code and Grok's CLI as the best current
 presentations. The implementation studies both and adopts their patterns
-where they fit these rules. The study's findings are recorded in this section
-when it is done. Expected patterns:
+where they fit these rules. The study (2026-11-19: Claude Code 2.1 and its
+docs, and the open-source Grok CLI's rendering code) found:
 
-- one line per tool call, with a short result line under it (`⎿  …`);
-- long output cut to its first lines, with `… +N lines` that expands;
-- a running tool shows a live spinner and an elapsed time;
-- thinking is collapsed to one line;
-- consecutive reads are one line.
+- **Claude Code** is the model to follow:
+  - **Tool calls.** Each call is a header, `⏺ Bash(cargo test)`, with one
+    result line under it (`⎿  Read 120 lines`, `⎿  Found 3 files`). The
+    bullet's color carries the state: running, done or failed.
+  - **Long output.** It is cut to its first lines and ends with
+    `… +N lines (ctrl+o to expand)`, so the hint sits on the cut itself.
+  - **Runs.** A run of reads, searches or MCP calls is one line:
+    `Read 3 files, searched for 2 patterns`.
+  - **Failures.** A failure has its own row: a red bullet and `⎿  Error: …`.
+  - **Thinking.** It is a one-line stub. The full text is in the transcript.
+  - **Sub-agents.** A sub-agent's row shows its latest step live
+    (`+N more tool uses`), then one line when it is done:
+    `Done (12 tool uses · 30k tokens · 1m 2s)`.
+  - **Running state.** The turn has one spinner line, with the elapsed
+    time, the tokens and `esc to interrupt`.
+  - **Two verbosity controls.** The `verbose` setting (or `viewMode`)
+    shows full output inline. `ctrl+o` opens a transcript of every call
+    in full, with timestamps.
+  - **Flat output.** `--ax-screen-reader` and reduced motion give flat,
+    still output.
+- **Grok CLI** is plainer:
+  - **Tool calls.** Each call is one muted line, `→ Read src/a.ts`, with no
+    result line.
+  - **Clamps.** Diffs stop at 20 rows and logs at 15, with
+    `… N more lines`. Only user messages expand (`ctrl+e`).
+  - **What it lacks.** It has no coalescing, shows no reasoning, does not
+    mark failures on the tool row, and has no verbosity control.
+  - **Sub-agents.** It is good at these: `Explore: <task>` with a spinner
+    while running, and one nested `→ <current activity>` line under it.
+
+**Adopted.** Both UIs take these patterns:
+
+- a header per call, with one `⎿` result line, and the state in the
+  bullet's color;
+- clamps that end in `… +N lines` and name the expand key or click;
+- runs of reads and searches coalesced into one line (AFP-AREQ3);
+- a failure on its own red row (AFP-AREQ3);
+- thinking as a one-line stub;
+- a sub-agent row that shows its latest step live and ends in a `Done (…)`
+  summary;
+- one spinner line for the turn, with the elapsed time;
+- both a level knob (AFP-AREQ4) and a full view: verbosity 3, or the
+  RAW LLM view;
+- a reduced-motion mode.
 
 ## AFP-AREQ6: Recorded sessions are the test data
 
