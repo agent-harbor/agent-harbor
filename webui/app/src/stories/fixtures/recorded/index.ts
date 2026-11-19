@@ -13,6 +13,8 @@ import codexAllEvents from 'ah-recording:codex_all_events';
 import claudeCodeAllEvents from 'ah-recording:claude_code_all_events';
 import webuiFeedCoverage from 'ah-recording:webui_feed_coverage';
 
+import type { SessionEvent } from '@agent-harbor/rest-client';
+
 import type { RecordedFixture } from './types';
 
 export type {
@@ -52,4 +54,44 @@ export function recordedFileDiffs(recorded: RecordedFixture): Record<string, str
     diffs[event.file_path] = event.diff_preview ?? '';
   }
   return diffs;
+}
+
+/** The recording's text, without its escape sequences (the TUI view's .txt download). */
+export function recordedTerminalLines(recorded: RecordedFixture): string[] {
+  const text = recorded.ptyFrames
+    .map(frame => (frame.type === 'terminal' ? new TextDecoder().decode(base64(frame.data)) : ''))
+    .join('');
+  return (
+    text
+      // eslint-disable-next-line no-control-regex -- the recording's escape sequences
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]/g, '')
+      .split(/\r?\n/)
+      .map(line => line.replace(/\r/g, ''))
+  );
+}
+
+function base64(data: string): Uint8Array {
+  return Uint8Array.from(atob(data), c => c.charCodeAt(0));
+}
+
+/** Epoch milliseconds of a wire (`timestamp`) or feed (`ts`) event. */
+function eventTime(event: SessionEvent): number {
+  const { timestamp, ts } = event as { timestamp?: unknown; ts?: unknown };
+  if (typeof timestamp === 'number') return timestamp;
+  return typeof ts === 'string' ? Date.parse(ts) : 0;
+}
+
+/**
+ * The run's wire events with its file edits (`file_edit` and `diff`, from the
+ * normalized feed) in time order: what a session the daemon manages streams,
+ * so the modified-files list (the Code category) has the run's files.
+ */
+export function recordedEventsWithFileEdits(recorded: RecordedFixture): SessionEvent[] {
+  const edits = recorded.feedEvents.filter(
+    event => event.type === 'file_edit' || event.type === 'diff',
+  );
+  return [...recorded.wireEvents, ...edits]
+    .map((event, order) => ({ event, order, at: eventTime(event) }))
+    .sort((a, b) => a.at - b.at || a.order - b.order)
+    .map(({ event }) => event);
 }

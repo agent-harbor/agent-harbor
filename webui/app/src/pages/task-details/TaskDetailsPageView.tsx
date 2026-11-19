@@ -336,6 +336,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     capabilities,
     centerView,
     createTerminalEventSource,
+    createTerminalSocket,
     rawLlm,
     rawLlmOpened,
     clientMounted,
@@ -1496,6 +1497,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           {...(createTerminalEventSource
                             ? { createEventSource: createTerminalEventSource }
                             : {})}
+                          {...(createTerminalSocket ? { createSocket: createTerminalSocket } : {})}
                           readOnly={terminalReadOnly()}
                           {...(terminalWatchOnly() && !terminalEnded()
                             ? {

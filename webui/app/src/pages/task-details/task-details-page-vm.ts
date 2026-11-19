@@ -2461,6 +2461,10 @@ export function createTaskDetailsPageVM(
     createTerminalEventSource: services.terminal
       ? (url: string) => services.terminal!.createEventSource(url)
       : undefined,
+    /** Opens the live terminal's socket; absent: the browser's `WebSocket`. */
+    createTerminalSocket: services.terminal?.createSocket
+      ? (url: string) => services.terminal!.createSocket!(url)
+      : undefined,
     terminalViewLayout,
     terminalWatchOnly,
     terminalWsUrl,

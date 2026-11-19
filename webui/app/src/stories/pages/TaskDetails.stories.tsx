@@ -37,6 +37,7 @@ import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-
 import {
   CLAUDE_CODE_ALL_EVENTS,
   CODEX_ALL_EVENTS,
+  DEFAULT_RECORDING,
   WEBUI_FEED_COVERAGE,
 } from '../fixtures/recorded';
 
@@ -101,8 +102,19 @@ function agentsFixture(count: number): TaskDetailsFixture {
 /** A Manager, an implementation agent and two reviewers running. */
 const manyAgentsFixture = () => agentsFixture(4);
 
-/** The task details page as the operator reviews it: header, left sidebar, activity, files. */
-export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
+/**
+ * The task details page as the operator reviews it: header, left sidebar,
+ * activity, files. The GUI, TUI and RAW LLM views serve a recorded run
+ * (`codex_all_events` by default; the Scenario control picks another).
+ */
+export const Default: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+};
 
 /**
  * The top bar pie's popup open under the pie: the [Milestones | Sessions]
@@ -224,8 +236,13 @@ export const StreamingFeed: Story = {
  * focus goes to the terminal, whose own input box takes the typing (the
  * operator, 2026-11-19).
  */
-export const TerminalView: Story = {
-  render: () => page(defaultTaskDetailsFixture({ centerView: 'terminal' })),
+export const TerminalView: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({ centerView: 'terminal' }, recording))}
+    </RecordedScenario>
+  ),
 };
 
 /** The left sidebar collapsed (the left sidebar toggle). */

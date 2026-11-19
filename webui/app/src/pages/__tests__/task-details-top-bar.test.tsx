@@ -19,6 +19,7 @@ import { richFeedbackRequests } from '../../stories/fixtures/feedback';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
+import type { SessionEvent } from '@agent-harbor/rest-client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -81,6 +82,10 @@ function renderPage(
   ));
   return { navigated, history, vm: () => vm! };
 }
+
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('the task details top bar', () => {
   it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
@@ -319,7 +324,7 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
     // The feed's rows (the starting point leads them, outside the rows).
     const cards = [
       ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
-    ];
+    ].filter(card => !card.parentElement?.closest('[data-testid="activity-card"]'));
     const senders = cards.map(
       card => card.querySelector('[data-testid="card-sender"]')?.textContent,
     );
@@ -330,13 +335,38 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
         expect(card.querySelector('[data-testid="card-sender"]')?.textContent).toBe('Opus 4.7');
       }
     }
-    // Alternating tint, as in c09a6c019.
+    // Alternating tint (as in c09a6c019): by the card's index in the
+    // timeline, which also counts the rows drawn without an activity card, so
+    // over a recorded run both kinds of row show.
     const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
-    expect(tinted.slice(0, 4)).toEqual([true, false, true, false]);
+    expect(tinted).toContain(true);
+    expect(tinted).toContain(false);
   });
 
   it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
-    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    // The recorded runs carry no per-stage byte counts (the command tracer is
+    // off in a bare recording): the pipeline is this test's own event.
+    const base = defaultTaskDetailsFixture();
+    renderPage({
+      ...base,
+      centerView: 'activity',
+      events: [
+        {
+          type: 'tool_execution',
+          sessionId: base.session.id,
+          tool_name: 'bash',
+          tool_args: { command: "cat src/auth/oauth2.ts | grep -n 'async' | head -5" },
+          tool_output: '4:export async function authenticate(config: AuthConfig) {',
+          exit_code: 0,
+          pipeline_stages: [
+            { command: 'cat', exit_code: 0, output_bytes: 1240, skipped: false },
+            { command: 'grep', exit_code: 0, output_bytes: 186, skipped: false },
+            { command: 'head', exit_code: 0, output_bytes: 186, skipped: false },
+          ],
+          ts: '2026-01-26T10:24:10Z',
+        } as SessionEvent,
+      ],
+    });
     const feed = await screen.findByTestId('activity-timeline-scroll-container');
     const pipeline = await waitFor(() => {
       const found = within(feed)
@@ -921,8 +951,12 @@ describe('the Terminal view download', () => {
       reader.onload = () => resolve(String(reader.result));
       reader.readAsText(blobs[0]!);
     });
-    expect(text).toContain('$ npx vitest run tests/auth.test.ts');
-    expect(text.endsWith('Tests  12 passed (12)\n')).toBe(true);
+    // The recorded run's terminal, as text (the default recording's lines).
+    const lines = defaultTaskDetailsFixture().terminalLines ?? [];
+    expect(lines.join('').trim()).not.toBe('');
+    const last = [...lines].reverse().find(line => line.trim() !== '')!;
+    expect(text).toContain(lines.find(line => line.trim() !== '')!);
+    expect(text.trimEnd().endsWith(last.trimEnd())).toBe(true);
   });
 
   it('says so when the terminal recorded no text', async () => {
