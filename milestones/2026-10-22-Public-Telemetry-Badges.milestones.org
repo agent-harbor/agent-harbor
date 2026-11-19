@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 completed 2026-11-18. M3: the pre-tenant webhook resolution is implemented as decided (GitHub by the App-signed installation.id, GitLab by the per-install hook URL); the three follow-up points are approved 2026-11-18 by operator (relayed by fm-mgr) and implemented and reviewed on badges-launchers (c7160173e6, 1b574b201e; not yet landed): an installation several organizations link is processed once per install with the rows deciding, the hosted 200 after the badge confirmation stays, the one-segment GitLab URL is removed everywhere. Operator direction 2026-11-19: badges move to git-primary merge detection with forge webhooks optional; M3's finalization-time detection is implemented in the working tree (event SessionPullRequestMergeObserved, update-only ledger rule; its detailed spec wording is approval: pending), and a periodic detector over a shared repository fetcher is a future milestone; the GitHub App settings surface and the hosted conversation stores moved out to the chat-integration area. External steps: the GitHub App pull_request subscription; re-registering existing GitLab hooks to the per-install URL. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge)
+  :next_steps: M5 completed 2026-11-18. M3: the pre-tenant webhook resolution is implemented as decided (GitHub by the App-signed installation.id, GitLab by the per-install hook URL); the three follow-up points are approved 2026-11-18 by operator (relayed by fm-mgr) and implemented and reviewed on badges-launchers (c7160173e6, 1b574b201e; not yet landed): an installation several organizations link is processed once per install with the rows deciding, the hosted 200 after the badge confirmation stays, the one-segment GitLab URL is removed everywhere. Operator direction 2026-11-19: badges move to git-primary merge detection with forge webhooks optional; M3's finalization-time detection is implemented in the working tree (event SessionPullRequestMergeObserved, update-only ledger rule; its detailed spec wording is approval: pending), and the periodic detector over the shared repository fetcher is M6 (planned, after RSF-M1 of milestones/2026-11-19-Repository-State-Fetcher.milestones.org; the fetcher's design, the target-branch rule for it and the session-less observation route approved 2026-11-19 by operator, relayed by fm-mgr); the GitHub App settings surface and the hosted conversation stores moved out to the chat-integration area. External steps: the GitHub App pull_request subscription; re-registering existing GitLab hooks to the per-install URL. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge)
   :last_updated: 2026-11-19
   :current_milestone: M5
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Record session-attributed Git commits, pull requests, diffstat LOC, workspace inventory, and deep-research briefs inside .ahr session streams; never scrape general non-Agent-Harbor GitHub activity; deduplicate commits and PRs per user across sessions in ah-local-db and ah-analytics; optionally confirm PR merge status via forge webhooks only for commits/PRs already attributed to Agent Harbor sessions; enforce default-off per-category privacy opt-in; serve deterministic 880x232 dark/light SVG cards at GET /badges/users/:handle/telemetry.svg with ETag and stale-while-revalidate caching; expose CLI (ah profile badge) and WebUI badge configuration.
-  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
   :END:
 
   Every metric on a user's telemetry badge must originate exclusively from work
@@ -433,7 +433,7 @@
    :complexity: medium
    :END:
 
-   Operator direction 2026-11-19 (approved 2026-11-19 by operator, relayed by fm-mgr): git primary, webhooks optional. A request counts as merged when a session's checkout shows it on the repository's default branch, observed at session finalization as an ordinary update-only observation in the request ledger; forge webhooks stay as the optional path that marks a row =forge_verified=. A shared periodic repository fetcher, and a periodic merge detector consuming it, are a separate future badges milestone that depends on the Repository-State-Fetcher plan (pending the operator's go); this milestone detects merges only at finalization, from the checkout as the session left it.
+   Operator direction 2026-11-19 (approved 2026-11-19 by operator, relayed by fm-mgr): git primary, webhooks optional. A request counts as merged when a session's checkout shows it on the request's target branch, or on the repository's default branch when the target is unknown (operator decision 2026-11-19, below), observed at session finalization as an ordinary update-only observation in the request ledger; forge webhooks stay as the optional path that marks a row =forge_verified=. A shared periodic repository fetcher, and a periodic merge detector consuming it, are M6, which depends on the Repository-State-Fetcher plan (RSF-M1; approved 2026-11-19 by operator, relayed by fm-mgr); this milestone detects merges only at finalization, from the checkout as the session left it.
 
 *** Deliverables
     - [X] Git-detected merges at session finalization (primary path): =ah_badge_attribution::merge= (=deciding_commit=, =merge_evidence=, =merge_observations=) checks each of the session owner's open requests against the default branch of the remote its fingerprint names (=refs/remotes/<remote>/HEAD=, never a local branch, nothing fetched) by ancestry, per-commit patch ids or the combined patch id; =session_git::record_session= runs it for the call that wins the finalization, under the same skip rules as the commit attribution, and records a =SessionPullRequestMergeObserved= event per merged request.
@@ -953,3 +953,69 @@
     - [X] Review re-run (2026-11-17, after fast-forwarding to =origin/agents= =b5947acfbe=, same flags): ah-rest-client 3/3, ah-cli 12/12, ah-rest-server 12/12, =cli_doc_flag_parity= 2/3 (ah session attach row only), clippy on the four packages clean, webui-shared vitest 28/28, webui-app vitest 16/16.
     - [X] Run the written Playwright e2e =webui/e2e-tests/tests/telemetry-badge-settings.spec.ts=: the review found it matched no project's =testMatch=, so it never ran; added to =browser-tests= in =webui/e2e-tests/playwright.config.ts=, then =just webui-test tests/telemetry-badge-settings.spec.ts= 1/1 passed (2026-11-17).
     - [X] Operator approval of the Spec Changes entry above: approved 2026-11-17 by operator (relayed by fm-mgr), all five amendments.
+
+** M6: Periodic git merge detection from the repository state fetcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :external_prereqs: RSF-M1
+   :complexity: medium
+   :END:
+
+   Operator decisions of 2026-11-19 (approved 2026-11-19 by operator, relayed
+   by fm-mgr): the repository state fetcher's design
+   ([[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]],
+   plan [[file:2026-11-19-Repository-State-Fetcher.milestones.org][2026-11-19-Repository-State-Fetcher]]);
+   the merge target is the request's target (base) branch recorded from
+   =gh pr create --base=, with the default branch as the fallback, through the
+   same =deciding_commit= M3's finalization detection uses; an observation with
+   no session is applied by the daemon to its own ledger through the update-only
+   rule and sent to a remote (hosted) ledger with a new authenticated route
+   =POST /api/v1/user/badge-observations=, scoped to the caller's own rows and
+   carrying only blinded fields. This milestone needs the fetcher (RSF-M1) and
+   M3's shared merge rule; it does not need the workspace feed's move (RSF-M2).
+
+*** Deliverables
+    - [ ] =ah_badge_attribution::merge::deciding_commit= takes the source of branch tips: a checkout's remote-tracking refs (M3's finalization, behaviour unchanged) or the fetcher's model of the remote (the recorded base branch's tip when the remote has that branch, else its default branch's tip), so both detectors decide by one function.
+    - [ ] A fetcher consumer in the daemon (and a single-tenant server): candidates are the open requests of the owners of this machine's sessions, from the same stored session events fold M3 uses (=open_badge_requests=), with their latest head and latest recorded base; mapped to remotes by =repo_fingerprint= of the canonical form; interest registered and each candidate's head kept (copied from the session's checkout when the remote lacks it); judged on a =RemoteChanged= of the deciding branch, at start and when a candidate is added, by M3's checks (=merge_evidence=) in the fetcher's mirror with the checkout as a transient alternate; blinded patch ids cached per (remote, commit); interest and keep released when merged or after 90 days.
+    - [ ] Session-less merge observation (=repo_fingerprint=, =forge_kind=, =pr_number=, =head_sha=, =evidence=, =timestamp=) applied to the local ledger through =BadgeLedgerStore::record_merge_observation=, for the candidate's owner.
+    - [ ] =POST /api/v1/user/badge-observations=: user credential only (recording and SDK tokens refused), body limits and validation, the update-only rule on the caller's own rows only, 204 whatever matched, rollup dropped on a change, badge service pool on the real-hosted plane; the daemon delivers to the server the user's sessions upload their recordings to, retried on failure; contract type, client call and =public-repo/api/openapi.json=.
+
+*** Verification
+    - test_name: periodic_detection_observes_merge_rebase_and_squash
+      file: crates/ah-rest-server/tests/badge_periodic_merge_detection.rs
+      description: A session opens requests 1, 2 and 3 in a checkout of a local bare remote (reached through an insteadOf forge URL); on the remote, 1 is merged with a merge commit, 2 rebased onto the default branch, 3 squashed; after one fetcher round each ledger row is merged with evidence ancestor, patch_ids and combined_patch_id and the round's time, and the badge rollup counts three merged requests; nothing else changed.
+      status: pending
+    - test_name: periodic_detection_decides_by_the_recorded_target_branch
+      file: crates/ah-rest-server/tests/badge_periodic_merge_detection.rs
+      description: The remote's default branch is stable and the request was created with gh pr create --base dev (a recorded SessionPullRequestBaseBranch). A merge into dev is observed at the round after the push to dev, before any promotion to stable; a request with no recorded base, merged into dev, is observed only once stable contains it; a recorded base the remote does not have falls back to the default branch. The finalization check and the detector return the same deciding commit for the same tips (one deciding_commit).
+      status: pending
+    - test_name: periodic_detection_survives_head_branch_deletion_and_forks
+      file: crates/ah-rest-server/tests/badge_periodic_merge_detection.rs
+      description: A request whose head branch is deleted on merge, and one pushed only to a fork remote, are still judged merged (head kept from the session's checkout).
+      status: pending
+    - test_name: periodic_detection_is_update_only_and_idempotent
+      file: crates/ah-rest-server/tests/badge_periodic_merge_detection.rs
+      description: A default-branch commit matching no request, a request not in the ledger and a request of another user change nothing; repeating the round, a later finalization observation and a later webhook keep the earliest merge time and count once.
+      status: pending
+    - test_name: periodic_detection_sends_only_blinded_fields
+      file: crates/ah-rest-server/tests/badge_periodic_merge_detection.rs
+      description: With the ledger on another in-process server, the daemon's request to POST /api/v1/user/badge-observations carries only repo_fingerprint, forge_kind, pr_number, head_sha, evidence and timestamp; no URL, branch name, remote name or patch text; it is retried after a refused delivery.
+      status: pending
+    - test_name: badge_observations_route_changes_only_the_callers_rows
+      file: crates/ah-rest-server/tests/badge_observations_route.rs
+      description: Alice's observation of a request both Alice and Bob have rows for marks only Alice's row merged; one for a request Alice has no row of inserts nothing; a future timestamp is taken as the receipt time; a repeat changes nothing; the answer is 204 in every case. A recording token and an SDK token are 403; an oversized body, 257 observations, a malformed fingerprint or head, and an unknown field are 400 and write nothing. Single-database and real-hosted (badge service pool).
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Core Invariant item 3 (new clause on the periodic detector); §1 item 5 "Merges observed in Git" (new bullet "Periodic detection"); §2 item 2 (new bullet "Session-less merge observations"); § "Privacy & Redaction Rules" item 4 (the base-branch sentence); § "HTTP Endpoints & Caching Contract" (new item 4, =POST /api/v1/user/badge-observations=)
+      summary: The periodic detector: the daemon (and a single-tenant server) runs M3's checks as a consumer of the repository state fetcher, over the same open requests folded from the owners' stored session events, deciding by the same deciding_commit rule (recorded target branch, else the default branch) read from the fetcher's model instead of a checkout, in the fetcher's mirror. Its observation belongs to no session: it carries SessionPullRequestMergeObserved's fields without session_id, is applied to the daemon's own ledger through the update-only rule for the candidate's owner, and is sent to a ledger on another server (hosted, or where the user's recordings are uploaded) with POST /api/v1/user/badge-observations under the user's credential. The route: user credentials only (recording and SDK tokens 403), at most 256 observations and 64 KiB, validated fields, unknown fields 400, the update-only rule on the caller's own rows only, a future timestamp clamped to receipt, 204 whatever matched, rollup dropped on a change, badge service pool on the real-hosted plane, logs carry only the count. The base branch name stays private and is never sent.
+      commits: uncommitted (working tree)
+      approval: the periodic detector over the shared fetcher, the merge target (target branch, default branch fallback, the one deciding_commit) and the session-less observation (option (a): own ledger through the update-only rule; the new authenticated route POST /api/v1/user/badge-observations, caller's own rows only, blinded fields only) approved 2026-11-19 by operator (relayed by fm-mgr). Wording: pending operator review, for what the decisions did not state: the route's caller rule (user credentials only, recording and SDK tokens refused), its limits (256 observations, 64 KiB), the 204 answer whatever matched, the future-timestamp clamp, the delivery target (the server the user's recordings are uploaded to) and retry, the observation's timestamp being the confirming round's time, and the candidates coming only from the stored session events fold (not from a server's ledger rows, as the draft had it; the M3 implementation notes rule the ledger out as a candidate source and a hosted ledger holds no URL to fetch from).
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
