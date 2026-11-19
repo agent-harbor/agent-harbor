@@ -19,6 +19,7 @@
 
 #![cfg(windows)]
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -2175,5 +2176,165 @@ fn test_daemon_windows_a_created_file_is_made_by_the_forwarded_open() {
              wrote, against one a CREATE_NEW open created and wrote on the same volume"
         );
         assert!(!path.exists(), "{name}: the branch's, not the host's");
+    }
+}
+
+// ── Overlay-backed cache: a long backstore path (2026-10-14) ──────────────
+//
+// agent-harbor-pm `issues/2026-10-14-overlay-cache-creates-fail-object-name-not-found-when-the-session-is-on-c.md`:
+// `sandbox_backstore_lifecycle_windows` (`ah-cli`) passed with its fixtures
+// on `D:` and failed with `STATUS_OBJECT_NAME_NOT_FOUND` (shim side) /
+// `ENOENT` (daemon side) with them on `C:`. Root cause, confirmed by
+// inspection and a standalone `CreateFileW` probe — NOT actually a
+// drive-letter-specific code path:
+//
+// `FsCore::overlay_cache_upper_path` (spec § 5.2 row 2) builds the session
+// copy of an overlay-backed cache object by nesting the object's ENTIRE
+// original absolute path a second time under the session backstore root,
+// so an otherwise unremarkable host path doubles in length. `windows_fd_open`
+// then opens that backstore path with a raw `CreateFileW` call — needed
+// because it hands the shim a real, duplicable `HANDLE` the way `std::fs`
+// cannot — built from a plain `encode_wide()` with no `\\?\`
+// extended-length prefix. Unlike `std::fs` (which adds that prefix
+// automatically via `maybe_verbatim` once a path needs it), a raw
+// `CreateFileW` call enforces the classic 260-UTF-16-unit `MAX_PATH`
+// without it. A deep/long host temp root pushed the doubled path across
+// that ceiling; `CreateFileW` failed `ERROR_PATH_NOT_FOUND`, which
+// `create_file_error_errno` maps to `ENOENT`, which the shim's
+// `posix_errno_to_ntstatus` maps to `STATUS_OBJECT_NAME_NOT_FOUND` — the
+// observed symptom. The `C:` repro merely happened to force a long enough
+// temp root; the `D:` default happened to be short enough to stay under
+// the ceiling. The mechanism is the resulting path's LENGTH, not its drive
+// letter.
+//
+// Fixed by `agentharborfs_core::win_host_object::long_path_wide`, which
+// `windows_fd_open`'s `CreateFileW` call (and every other raw Win32 file-API
+// call in `win_host_object.rs`) now uses in place of a bare `encode_wide()`:
+// it adds the `\\?\` prefix once the path is long enough to need it.
+//
+// This test reproduces the exact failure deterministically on ANY host,
+// drive, or ambient temp-directory depth: it pads the overlay cache path
+// with two 100-character directory components so the backstore's doubled
+// nesting crosses 260 UTF-16 units regardless of where the OS temp
+// directory happens to live. Proved to fail without the fix by reverting
+// `long_path_wide` to a bare `encode_wide()` (the pre-fix form) locally and
+// re-running: the daemon then returns `Response::Error(code=2)` for this
+// exact request instead of a usable `FdOpenWindows` handle.
+#[test]
+fn test_daemon_windows_fd_open_overlay_cache_create_survives_a_long_backstore_path() {
+    const TEST: &str = "test_daemon_windows_fd_open_overlay_cache_create_survives_a_long_backstore_path";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+
+    let lower = tempfile::tempdir().expect("create lower (workspace) tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let cache = tempfile::tempdir().expect("create overlay cache tempdir");
+
+    // Pad the cache path with two long components so the backstore's
+    // doubled nesting (see module doc above) crosses `MAX_PATH` (260
+    // UTF-16 units) regardless of where the OS temp directory lives or
+    // which drive this test happens to run on. 150 + 150 + "upper.txt" (9)
+    // + 2 separators = 311 characters of suffix ALONE, comfortably past
+    // 260 even with an empty ambient prefix (observed 2026-11-19: a
+    // 100+100 pad landed the full path at 254 chars on this host's own
+    // temp root — just short of the ceiling the test exists to cross).
+    let pad_a = "p".repeat(150);
+    let pad_b = "q".repeat(150);
+    let deep_dir = cache.path().join(&pad_a).join(&pad_b);
+    std::fs::create_dir_all(&deep_dir).expect("create padded cache subdirectory");
+    let target = deep_dir.join("upper.txt");
+    assert!(
+        target.as_os_str().len() >= 260,
+        "test precondition: the padded cache path itself must already be at \
+         least as long as MAX_PATH so the doubled backstore path certainly \
+         crosses it; got {} chars: {}",
+        target.as_os_str().len(),
+        target.display()
+    );
+
+    let overlay_arg = cache.path().as_os_str();
+    let (_daemon, pipe_path) = match start_daemon_with(
+        &daemon_bin,
+        lower.path(),
+        backstore.path(),
+        &[OsStr::new("--overlay-path"), overlay_arg],
+        &[],
+    ) {
+        Some(d) => d,
+        None => {
+            skip(
+                TEST,
+                "agentharborfs-daemon failed to start within the timeout",
+            );
+            return;
+        }
+    };
+
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+
+    // Mirrors `cmd.exe`'s `echo text> <overlay-cache-file>` from the
+    // original repro (`ah-cli`'s `sandbox_backstore_lifecycle_windows.rs`):
+    // create-or-truncate, write-only.
+    let flags = o::O_WRONLY | o::O_CREAT | o::O_TRUNC;
+    let response = send_fd_open(&mut stream, &target.to_string_lossy(), flags, 0o644)
+        .expect("FdOpen request should round-trip");
+
+    match response {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, .. }) => {
+            assert!(
+                handle != 0,
+                "daemon returned a NULL HANDLE for the overlay-cache create"
+            );
+            let win_handle = handle as windows_sys::Win32::Foundation::HANDLE;
+            let payload = b"written\n";
+            write_handle(win_handle, payload);
+            // SAFETY: the daemon duplicated the HANDLE into this process; closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(win_handle) };
+
+            assert!(
+                !target.exists(),
+                "an overlay-cache write must never land in the host cache \
+                 directory (spec § 5.2 row 2); found it at {}",
+                target.display()
+            );
+            let found = walk_dir(backstore.path())
+                .expect("walk backstore")
+                .into_iter()
+                .find(|p| p.file_name() == Some(OsStr::new("upper.txt")));
+            let Some(found) = found else {
+                panic!(
+                    "expected the overlay-cache write to materialize `upper.txt` \
+                     somewhere under the backstore {}; it did not",
+                    backstore.path().display()
+                );
+            };
+            let bytes = std::fs::read(&found).expect("read the materialized backstore file");
+            assert_eq!(
+                bytes, payload,
+                "the materialized backstore file's content must match what was \
+                 written through the forwarded HANDLE"
+            );
+        }
+        Response::Error(e) => panic!(
+            "expected FdOpenWindows for the overlay-cache create, daemon \
+             returned Error: code={:?} msg={}. This is the regression \
+             (agent-harbor-pm issues/2026-10-14-overlay-cache-creates-fail-\
+             object-name-not-found-when-the-session-is-on-c.md): the raw \
+             CreateFileW call in `windows_fd_open` enforced MAX_PATH without \
+             the `\\\\?\\` extended-length prefix, and the overlay-cache \
+             backstore path (which nests the full original path a second \
+             time under the backstore root) crossed it.",
+            e.code,
+            String::from_utf8_lossy(&e.error)
+        ),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
     }
 }
