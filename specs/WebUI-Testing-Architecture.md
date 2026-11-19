@@ -506,6 +506,26 @@ the replay.
   fixtures are regenerated, never when a story renders, so moving between
   stories runs nothing expensive. _Observed:_ a test that renders each such
   story and finds content in GUI, TUI and RAW LLM.
+- ☐ Amended (operator, 2026-11-19, later): "sometimes a story might want to
+  demonstrate a specific thing happening in a session, but then the right
+  design is to create a scenario file that demonstrates the thing and to wire
+  the story to use the json export. Ideally, the conversions to json won't
+  have to be committed as they just duplicate what's in the scenario file. A
+  local caching mechanism can ensure they are created once."
+  - A story that shows a particular thing happening in a session gets its own
+    scenario file under `tests/scenarios/webui-state/`. The story names the
+    scenario, never hand-written events.
+  - The JSON exports are not committed. A Vite plugin, shared by Storybook and
+    Vitest, resolves an import of a scenario's recording. On a cache miss it
+    runs the recorder pipeline once (`just record-webui-fixtures <name>`). The
+    result is cached under `target/webui-recordings/`, keyed by a hash of the
+    scenario file, the exporter and the versions of `ah` and the agent CLI.
+    Later renders and story switches only read the cache.
+  - Where the recorder's tools (`ah`, the agent CLI) are missing, the import
+    fails with a message naming the recipe and the missing tool. It never
+    falls back to stale or hand-written data.
+  - _Observed:_ a test that a second resolution of the same scenario runs
+    nothing, and that editing the scenario changes the cache key.
 
 ## Storybook Testing Layer
 
