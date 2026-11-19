@@ -943,17 +943,52 @@ indicators in the middle" / "No, I meant that they should be dropped".
   [WebUI-PRD.md → LLM Request Viewer](WebUI-PRD.md#llm-request-viewer)). In TUI
   and RAW LLM the card collapses to its bottom row; in TUI the terminal takes
   the focus.
-- **The central indicator group**, centered in the row: the spend indicator(s)
-  (the cost and spending rate of
-  [WebUI-PRD.md → WPAR-AREQ1](WebUI-PRD.md#wpar-areq1)), the context indicator
-  drawn as a small pie whose figure is only in its tooltip
-  ([WPAR-AREQ2](WebUI-PRD.md#wpar-areq2)), and "N halts prevented"
-  ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)), its count served
-  by an injected service (a stand-in in Storybook). Clicking the spend or the
-  context indicator opens the popup the TUI session viewer opens for it
-  ([Session-Viewer-Status-Bar.md → Cost popup, Context breakdown](Session-Viewer-Status-Bar.md#popups)),
-  anchored to it with the WUI-AREQ2 look; the spend popup also holds the choice
-  of agents.
+- **The central indicator group**, centered in the row, is two chips with
+  the WebUI's usual rounded chip border (amended, operator, 2026-11-19: "The
+  money spend indicator should name the model outside of the popup as well I
+  think. Chips like [model name | prices context] [N halts prevented] (if there
+  is space) with the typical rounded borders that we use."):
+  `[ <model> | <spend> <context pie> ]` and `[ N halts prevented ]`.
+  - **The model name** is the main session's current model. Clicking it opens
+    the **model selection dialog** (below).
+  - **The spend** is the cost and spending rate of
+    [WebUI-PRD.md → WPAR-AREQ1](WebUI-PRD.md#wpar-areq1). Clicking it opens
+    the spend popup, the TUI session viewer's cost popup
+    ([Session-Viewer-Status-Bar.md → Popups](Session-Viewer-Status-Bar.md#popups)).
+    It breaks the spend down per model, including the sub-agents', since a
+    sub-agent may use a different model than the main session ("When I click
+    on the money spent, the shown dialog will still show me the spend of
+    sub-agents per model since sub-agents may use a different model").
+  - **The context pie** is the context indicator drawn as a small pie whose
+    figure is only in its tooltip ([WPAR-AREQ2](WebUI-PRD.md#wpar-areq2)).
+    Clicking it opens the context breakdown popup.
+  - **N halts prevented**
+    ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)), its count served
+    by an injected service, is shown only when the row has room for it. It is
+    the first thing dropped as the card narrows.
+  - Every popup and the dialog are anchored to their chip with the WUI-AREQ2
+    look, and are served by injected services with Storybook stand-ins. The
+    stand-ins cover: the model catalog per agent software, a model switch, an
+    agent switch with its confirmation, a refused switch, and per-model spend
+    with sub-agents.
+- **The model selection dialog** changes the model of the **main** session.
+  The operator: "By default the model selection dialog makes it easier to
+  switch the model without switching the agent software, but agent harbor also
+  allow the switching of the agent software by getting a confirmation from the
+  user that the session will be stopped and resumed and some tool history
+  fidelity might be lost."
+  - By default it lists the models the session's current agent software
+    offers. Choosing one switches the model in place
+    ([Agent-Session-Supervision.md → 7.5 In-place agent/model transition](Agent-Session-Supervision.md#75-in-place-agentmodel-transition)),
+    without stopping the session.
+  - A secondary choice switches the agent software, with a model of that
+    agent. Before it acts, the dialog asks for confirmation, stating that the
+    session will be stopped and resumed under the other agent, and that some
+    tool-history fidelity may be lost. This is the restart-backed profile
+    transition of § 7.5, whose fidelity preflight supplies what the
+    confirmation says. A refused or failed switch is shown in the dialog, and
+    the session keeps its model and agent.
+  - The choice of agents is in this dialog, not in the spend popup.
 - **The composer buttons** (GUI only), at the right edge just before **Go**:
   attach files, record a voice message, and the launch options.
 - **Squeezed, the group is dropped.** When the card is too narrow for the whole
@@ -963,8 +998,11 @@ indicators in the middle" / "No, I meant that they should be dropped".
 - _Observed by:_ a component test of the labels and of the collapse in TUI and
   RAW LLM; a Playwright test at card widths of about 360, 480 and 640 px and
   full width that the row is one line, nothing is clipped and the group is
-  hidden exactly when it would not fit; a story whose stand-in serves the halts
-  count and the popups.
+  hidden exactly when it would not fit, the halts chip first; a component test
+  that the model dialog switches the model in place and asks for confirmation
+  before switching the agent software; stories whose stand-ins serve the halts
+  count, the popups, per-model spend with sub-agents, and the model dialog's
+  states.
 
 ### TDP-AREQ25: The feed follows new content only while it is at the bottom
 
