@@ -558,4 +558,49 @@ impl<T: ClaimTransport, P: CredentialPresenter> ClaimAuthority<T, P> {
         }
         Ok(report)
     }
+
+    /// The claim owner's view of which members of `agent`'s accounts
+    /// `names` are in use: the members a live (`open`, `unknown` or
+    /// `assigned`) claim names. This is the input of the pool's admission
+    /// hook ([`crate::pool_admission::PoolMemberUse`], milestone M27.2), so
+    /// the hook reads the assignment state where it lives, with the claim
+    /// owner (Q122). A site without the authority is refused: a device never
+    /// decides from its own view which members are free.
+    pub async fn members_in_use(
+        &self,
+        agent: &str,
+        names: &[&str],
+    ) -> Result<PoolUseSnapshot, ClaimError> {
+        self.require_authority()?;
+        let mut snapshot = PoolUseSnapshot::default();
+        for name in names {
+            let account_id = format!("{agent}:{name}");
+            let live: std::collections::HashSet<String> = self
+                .store()
+                .claims_of_account(&self.org_id, &account_id)
+                .await?
+                .into_iter()
+                .filter(|claim| claim.state != PoolClaimState::Released)
+                .map(|claim| claim.member_id)
+                .collect();
+            if !live.is_empty() {
+                snapshot.in_use.insert((*name).to_string(), live);
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+/// The members in use per account name, as the claim owner read them at one
+/// moment ([`ClaimAuthority::members_in_use`]). It is what a selection
+/// passes to the pool's admission hook.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolUseSnapshot {
+    in_use: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl crate::pool_admission::PoolMemberUse for PoolUseSnapshot {
+    fn members_in_use(&self, account: &str) -> std::collections::HashSet<String> {
+        self.in_use.get(account).cloned().unwrap_or_default()
+    }
 }

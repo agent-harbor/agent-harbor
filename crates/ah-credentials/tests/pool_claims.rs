@@ -41,9 +41,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ah_credentials::pool_claim::{
-    Assignment, CLAIM_ALREADY_OPEN, CLAIM_OUTCOME_UNKNOWN, ClaimAuthority, ClaimError,
-    ClaimRefusal, ClaimRequest, ClaimSite, ClaimTransport, CredentialPresenter, LookupOutcome,
-    POOL_NO_USABLE_MEMBER, PoolCandidate, SendOutcome,
+    Assignment, CLAIM_ALREADY_OPEN, CLAIM_AUTHORITY_REQUIRED, CLAIM_OUTCOME_UNKNOWN,
+    ClaimAuthority, ClaimError, ClaimRefusal, ClaimRequest, ClaimSite, ClaimTransport,
+    CredentialPresenter, LookupOutcome, POOL_NO_USABLE_MEMBER, PoolCandidate, SendOutcome,
 };
 use ah_credentials::test_utils::TestLog;
 use ah_local_db::{
@@ -793,6 +793,75 @@ async fn crash_after_claim_is_reconciled() {
 // M27.4
 // ---------------------------------------------------------------------------
 
+/// M27.4 `device_without_claim_authority_cannot_assign` (Q122): a device
+/// configured with another site as the claim owner, and one configured with
+/// no claim owner at all, are refused `claim_authority_required` for a claim,
+/// a release, a clear and a reconcile. Nothing is stored, sent or presented,
+/// so no local assignment exists; the claim owner on the same database then
+/// assigns normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_without_claim_authority_cannot_assign() {
+    let _log = TestLog::new("device_without_claim_authority_cannot_assign");
+    for backend in BACKENDS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(backend, dir.path()).await;
+        let org = fresh_org();
+        let account = "codex:authority";
+        let pool = members(&["c-000000000001"]);
+        for site in [
+            ClaimSite {
+                site_id: "laptop".into(),
+                claim_owner: Some(OWNER.into()),
+            },
+            ClaimSite {
+                site_id: "laptop".into(),
+                claim_owner: None,
+            },
+        ] {
+            let transport = Arc::new(FakeTransport::default());
+            let presenter = Arc::new(FakePresenter::default());
+            let device = authority(&db, &org, site.clone(), &transport, &presenter);
+            let refused = device.claim(account, &pool, "laptop").await;
+            assert_eq!(
+                refusal(&refused),
+                Some(&ClaimRefusal::NoClaimAuthority {
+                    owner: site.claim_owner.clone()
+                }),
+                "{backend:?} {site:?}"
+            );
+            assert_eq!(refusal(&refused).unwrap().code(), CLAIM_AUTHORITY_REQUIRED);
+            for other in [
+                device.release("any").await.map(|_| ()),
+                device.clear("any").await.map(|_| ()),
+                device.reconcile(0).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        other.as_ref().err().and_then(ClaimError::refusal),
+                        Some(ClaimRefusal::NoClaimAuthority { .. })
+                    ),
+                    "{backend:?}: {other:?}"
+                );
+            }
+            assert!(transport.sent().is_empty(), "nothing was sent");
+            assert!(
+                presenter.presented.lock().unwrap().is_empty(),
+                "nothing was presented"
+            );
+            assert!(
+                claims_of(&db, &org, account).await.is_empty(),
+                "nothing was stored"
+            );
+        }
+
+        let transport = Arc::new(FakeTransport::default());
+        let presenter = Arc::new(FakePresenter::default());
+        let owner = authority(&db, &org, owner_site(), &transport, &presenter);
+        owner.claim(account, &pool, "laptop").await.expect("the claim owner assigns");
+        assert_eq!(claims_of(&db, &org, account).await.len(), 1);
+    }
+}
+
 /// Q124: with no usable, unassigned member the claim fails with each
 /// skipped member's reason, and is never answered with a reusable credential
 /// (Q126: there is none to fall back to, a reusable credential is never a
@@ -836,5 +905,102 @@ async fn a_claim_with_no_usable_member_names_each_skipped_member() {
             sent_before,
             "nothing sent for an unusable pool"
         );
+    }
+}
+
+/// The claim owner's view feeds the pool's admission hook (M27.2 on M27.4,
+/// Q120 and Q122): an account whose tried member is unusable, with one other
+/// member, is kept admissible while that member is free; once a claim
+/// assigns the member, the owner's view names it in use and the hook holds
+/// the account (reason `member_in_use`); released, the account is kept
+/// again. A device without the authority cannot read the view at all. Not
+/// one of M27's named tests; it pins the link between the two halves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_reads_members_in_use_from_the_claim_owner() {
+    use ah_credentials::pool_admission::PoolMemberUse;
+    use ah_credentials::pool_admission::{
+        HoldCause, MemberSkip, PoolVerdict, apply_pool_admission,
+    };
+    use ah_credentials::vault_account::{CredentialReuse, EntryState, LocalCredential};
+    use ah_credentials::{Account, AgentSoftware, HolderRecord};
+
+    let _log = TestLog::new("admission_reads_members_in_use_from_the_claim_owner");
+    let holder: HolderRecord = serde_json::from_value(serde_json::json!({
+        "device": "dev-b",
+        "since": "2026-11-01T00:00:00Z",
+    }))
+    .expect("a holder record");
+    let member = |id: &str, primary: bool| LocalCredential {
+        id: id.to_string(),
+        label: id.to_string(),
+        kind: CredentialReuse::NonReusable,
+        state: EntryState::Active,
+        in_vault: true,
+        primary,
+        holder: Some(holder.clone()),
+        ..LocalCredential::default()
+    };
+    let mut account = Account::new("work".to_string(), AgentSoftware::Codex);
+    account.credentials = vec![
+        member("c-000000000001", true),
+        member("c-000000000002", false),
+    ];
+    let accounts = [account];
+    let holds = BTreeMap::from([("work".to_string(), HoldCause::TriedMember)]);
+
+    for backend in BACKENDS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(backend, dir.path()).await;
+        let org = fresh_org();
+        let transport = Arc::new(FakeTransport::default());
+        let presenter = Arc::new(FakePresenter::default());
+        let owner = authority(&db, &org, owner_site(), &transport, &presenter);
+        let admit = |view: &dyn PoolMemberUse| {
+            apply_pool_admission(&accounts, &holds, &|name| view.members_in_use(name))
+        };
+
+        let free = owner.members_in_use("codex", &["work"]).await.expect("the owner's view");
+        assert_eq!(
+            admit(&free).kept_member("work"),
+            Some("c-000000000002"),
+            "{backend:?}"
+        );
+
+        let assignment = owner
+            .claim("codex:work", &members(&["c-000000000002"]), "pc-1")
+            .await
+            .expect("the claim owner assigns the free member");
+        let busy = owner.members_in_use("codex", &["work"]).await.expect("the owner's view");
+        assert_eq!(
+            busy.members_in_use("work"),
+            ["c-000000000002".to_string()].into_iter().collect(),
+            "{backend:?}"
+        );
+        let held = admit(&busy);
+        assert!(held.held.contains("work"), "{backend:?}");
+        assert!(matches!(
+            &held.verdicts["work"],
+            PoolVerdict::Held { skipped } if skipped.iter().any(|m| m.member_id == "c-000000000002"
+                && m.reason == MemberSkip::InUse)
+        ));
+
+        assert!(owner.release(&assignment.redeem_request_id).await.expect("release"));
+        let released = owner.members_in_use("codex", &["work"]).await.expect("the owner's view");
+        assert_eq!(admit(&released).kept_member("work"), Some("c-000000000002"));
+
+        let device = authority(
+            &db,
+            &org,
+            ClaimSite {
+                site_id: "laptop".into(),
+                claim_owner: Some(OWNER.into()),
+            },
+            &transport,
+            &presenter,
+        );
+        assert!(matches!(
+            device.members_in_use("codex", &["work"]).await,
+            Err(ClaimError::Refused(ClaimRefusal::NoClaimAuthority { .. }))
+        ));
     }
 }
