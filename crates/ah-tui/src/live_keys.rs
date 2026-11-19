@@ -82,8 +82,11 @@ const fn mnemonic(operation: KeyboardOperation, follower: KeyboardOperation) -> 
 /// which cancels leader mode; and the popups of the status row: the context
 /// breakdown (`keys:show-context-breakdown`, `c`,
 /// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3) and the session cost
-/// (`keys:show-cost-breakdown`, `$`, SVSB-AREQ6) with its checkbox; and the
-/// version popup the leader-mode row's version item opens
+/// (`keys:show-cost-breakdown`, `$`, SVSB-AREQ6) with its checkbox; the
+/// account popup the runway segment opens (`keys:show-account-popup`, `a`,
+/// SVSB-AREQ7), offered while the session has a hub to read the account from
+/// ([`LiveCommandAvailability::account_popup`]); and the version popup the
+/// leader-mode row's version item opens
 /// (`keys:show-version-popup`, `v`, SVSB-AREQ12). A
 /// follower is resolved against this table only, so a command missing here
 /// is unreachable in the live recorder.
@@ -123,6 +126,10 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     ),
     command(KeyboardOperation::ToggleRealCost),
     mnemonic(
+        KeyboardOperation::ShowAccountPopup,
+        KeyboardOperation::ShowAccountPopup,
+    ),
+    mnemonic(
         KeyboardOperation::ShowVersionPopup,
         KeyboardOperation::ShowVersionPopup,
     ),
@@ -158,6 +165,13 @@ const LEADER_ROW: &[LeaderRowItem] = &[
     LeaderRowItem {
         operation: KeyboardOperation::ShowCostBreakdown,
         label: "Cost",
+        paired_with: None,
+    },
+    // Listed only while the account popup is offered
+    // ([`leader_followers_offering`]).
+    LeaderRowItem {
+        operation: KeyboardOperation::ShowAccountPopup,
+        label: "Account",
         paired_with: None,
     },
     LeaderRowItem {
@@ -293,11 +307,24 @@ pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<Str
 /// The leader-mode status row, as separate items in display order:
 /// `h All commands`, then each [`LEADER_ROW`] command with its follower key,
 /// then `Esc Cancel` (LRK-AREQ5). A command without a binding is left out.
+/// The row of a session with no hub to read its account from, which lists no
+/// `a Account` ([`leader_followers_offering`]).
 pub fn leader_followers(keymap: &KeymapConfig) -> Vec<String> {
+    leader_followers_offering(keymap, false)
+}
+
+/// [`leader_followers`] for a session whose account popup is offered
+/// (`account_popup`): `a Account` follows `$ Cost`
+/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode, "while the account
+/// popup is offered").
+pub fn leader_followers_offering(keymap: &KeymapConfig, account_popup: bool) -> Vec<String> {
     let palette_key = primary_key_label(keymap, KeyboardOperation::OpenCommandPalette)
         .unwrap_or_else(|| "?".to_string());
     let mut items = vec![format!("{palette_key} All commands")];
     for item in LEADER_ROW {
+        if item.operation == KeyboardOperation::ShowAccountPopup && !account_popup {
+            continue;
+        }
         let Some(mut key) = command_key_label(keymap, item.operation) else {
             continue;
         };
@@ -389,12 +416,17 @@ pub struct LiveCommandAvailability {
     /// The session takes filesystem snapshots: `keys:show-recorded-changes`
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
     pub recorded_changes: bool,
+    /// The session has a hub to read its account from, so the runway
+    /// segment's popup exists: `keys:show-account-popup`
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ7).
+    pub account_popup: bool,
 }
 
 impl LiveCommandAvailability {
     /// Whether `operation` is offered.
     pub fn offers(self, operation: KeyboardOperation) -> bool {
         match operation {
+            KeyboardOperation::ShowAccountPopup => self.account_popup,
             KeyboardOperation::ShowRecordedChanges => self.recorded_changes,
             KeyboardOperation::InboxNext | KeyboardOperation::InboxPrev => self.inbox,
             _ => true,
@@ -625,6 +657,62 @@ mod tests {
         );
     }
 
+    /// `a Account` follows `$ Cost` exactly while the account popup is
+    /// offered, with the resolved key of an override, and the palette lists
+    /// "Show the session's account" with the leader exactly then
+    /// (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
+    #[test]
+    fn the_account_follower_is_listed_while_the_popup_is_offered() {
+        let keymap = KeymapConfig::default();
+        let offered = leader_followers_offering(&keymap, true);
+        assert_eq!(
+            offered,
+            vec![
+                "h All commands",
+                "t Switch to AH TUI",
+                "c Context",
+                "$ Cost",
+                "a Account",
+                "F10 Close session",
+                "F6 Views",
+                "PgUp/PgDn Scroll",
+                "Esc Cancel",
+            ]
+        );
+        assert!(!leader_followers_offering(&keymap, false).iter().any(|f| f.ends_with("Account")));
+        let rebound = KeymapConfig {
+            show_account_popup: Some(vec![
+                crate::settings::KeyBinding::from_string("Ctrl+A")
+                    .expect("parse")
+                    .to_matcher()
+                    .expect("matcher"),
+            ]),
+            ..KeymapConfig::default()
+        };
+        assert!(
+            leader_followers_offering(&rebound, true).iter().any(|f| f == "Ctrl+A Account"),
+            "an override is named as the keymap writes it"
+        );
+        let without = LiveCommandAvailability {
+            account_popup: false,
+            ..ALL
+        };
+        assert!(
+            palette_entries(&keymap, without, LeaderForm::Plain)
+                .iter()
+                .all(|e| e.operation != KeyboardOperation::ShowAccountPopup),
+            "not offered, not listed"
+        );
+        let entry = palette_entries(&keymap, ALL, LeaderForm::Plain)
+            .into_iter()
+            .find(|e| e.operation == KeyboardOperation::ShowAccountPopup)
+            .expect("offered, listed");
+        assert_eq!(
+            (entry.name.as_str(), entry.keys.as_str()),
+            ("Show the session's account", "Ctrl+6 a")
+        );
+    }
+
     /// LRK-AREQ2: the caption names the form the operator types in each host:
     /// `Ctrl+Shift+6` where the terminal takes `Ctrl+6` for itself
     /// (Terminal.app, Zed, VS Code and Cursor off macOS), `Ctrl+6` elsewhere,
@@ -688,11 +776,13 @@ mod tests {
     const ALL: LiveCommandAvailability = LiveCommandAvailability {
         inbox: true,
         recorded_changes: true,
+        account_popup: true,
     };
     /// A session that takes snapshots, without an inbox.
     const NO_INBOX: LiveCommandAvailability = LiveCommandAvailability {
         inbox: false,
         recorded_changes: true,
+        account_popup: true,
     };
 
     /// The palette lists every command once, and the inbox commands only while
@@ -721,6 +811,7 @@ mod tests {
         assert_eq!(keys_of(KeyboardOperation::ShowContextBreakdown), "Ctrl+6 c");
         assert_eq!(keys_of(KeyboardOperation::ShowCostBreakdown), "Ctrl+6 $");
         assert_eq!(keys_of(KeyboardOperation::ShowVersionPopup), "Ctrl+6 v");
+        assert_eq!(keys_of(KeyboardOperation::ShowAccountPopup), "Ctrl+6 a");
         assert_eq!(
             keys_of(KeyboardOperation::ToggleAgentActivityUi),
             "Ctrl+6 t"
@@ -749,6 +840,7 @@ mod tests {
         let no_snapshots = LiveCommandAvailability {
             inbox: false,
             recorded_changes: false,
+            account_popup: true,
         };
         assert!(!lists_it(no_snapshots));
         assert_eq!(

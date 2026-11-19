@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (IS-M2 deliverable "Through agent-harbor/nixpkgs's own process: … plus the approval polkit action …"; this repository's half is the portable-tarball polkit file)
+  :status: open (IS-M2 deliverable "Through agent-harbor/nixpkgs's own process: … plus the approval polkit action …"; this repository's half landed on agents in IS-M2's feature commit (see Progress); the fork half waits for the first release that contains it)
   :recorded: 2026-11-19
   :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents); agent-harbor/nixpkgs @ 114b90db26c (branch agent-harbor)
   :area: agent-harbor =scripts/package-portable-linux-tarballs.sh= (and =verify-portable-linux-tarballs=); agent-harbor/nixpkgs =pkgs/by-name/ag/agent-harbor/package.nix=, =nixos/modules/services/misc/agent-harbor.nix=
@@ -40,9 +40,34 @@
   - agent-harbor/nixpkgs, through its own process: the package (or its
     module) installs it, and nixosTests.agent-harbor checks it.
 
+* Progress
+
+  - 2026-11-19, this repository's half: =scripts/package-portable-linux-tarballs.sh=
+    installs =share/polkit-1/actions/org.agentharbor.approval.policy= from
+    =packaging/linux/polkit/=, with modes 0755 (directories) and 0644 (file)
+    set explicitly against the runners' umask.
+    =scripts/verify-portable-linux-tarball-contents.sh= checks it is present,
+    byte-identical to the source and readable by polkitd; the release runs it
+    on both architectures (=just verify-portable-linux-tarballs=, and
+    =just verify-portable-linux-tarball-contents= in the aarch64 job), and
+    =tests/portable-linux-tarball-contents-test= (ci.yml) runs the real
+    packager under umask 066 and rejects a tarball without the action, with
+    an edited one, or with an unreadable file or unlistable directory.
+    Landed on agents in the IS-M2 feature commit named in the milestone.
+  - 2026-11-19, the fork half: committed on the fork's topic branch
+    =agent-harbor-oq-polkit= (57035d15a0ce0, not on =agent-harbor=). The
+    package requires the action on Linux, and =nixosTests.agent-harbor=
+    checks it with =pkaction= (passing on the implementer's run). It cannot
+    build against v0.6.17, so it lands with the bump to the first release
+    whose tarball carries the action.
+  - Still open: whether the fork's module enables polkit, an operator
+    decision (=2026-11-19-the-forks-nixos-module-does-not-enable-polkit-which-the-approval-action-needs.org=).
+
 * Related
 
   - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
   - =2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org=
     (the same policy file, a different gap).
   - =2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org=.
+  - =2026-11-19-the-forks-nixos-module-does-not-enable-polkit-which-the-approval-action-needs.org=.
+  - =2026-11-19-the-portable-linux-tarball-carries-owner-only-modes-from-the-release-runners-umask.org= (the modes this change did not set).

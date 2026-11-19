@@ -132,8 +132,9 @@ pub enum WidgetKind {
     Cost,
     /// `$4.20/h` / `~$4.20/h` (SVSB-AREQ10).
     CostRate,
-    /// `⟳ 1h40m` (SVSB-AREQ7). A template may name it; no view supplies
-    /// the widget yet, so it takes no space.
+    /// `⟳ 1h40m` / `⟳ resets 2h` (SVSB-AREQ7), while the hub serves the
+    /// session's account a runway or a reset; a view with no hub source
+    /// supplies none, and the widget takes no space.
     Runway,
     /// `shared · N`. A template may name it; no view supplies the widget
     /// yet, so it takes no space.
@@ -560,6 +561,33 @@ impl<K> StatusWidget<K> {
                 theme,
                 hit,
             )],
+        }
+    }
+
+    /// The runway `⟳ 1h40m` or `⟳ resets 2h` (SVSB-AREQ7), as the hub served
+    /// it and [`crate::view_model::account_popup::runway_segment`] worded it,
+    /// in the text color, the warning color under 30 minutes and the error
+    /// color while the account is limited (§ Colors); a click on it opens the
+    /// account popup. It has the one form: its compact label is the same.
+    pub fn runway(
+        segment: &crate::view_model::account_popup::RunwaySegment,
+        theme: &Theme,
+        hit: K,
+    ) -> Self {
+        use crate::view_model::account_popup::RunwayTone;
+        let color = match segment.tone {
+            RunwayTone::Normal => theme.text,
+            RunwayTone::Warning => theme.warning,
+            RunwayTone::Error => theme.error,
+        };
+        Self {
+            kind: WidgetKind::Runway,
+            name: None,
+            forms: vec![vec![Piece::new(
+                segment.text.clone(),
+                Style::default().fg(color),
+                Some(hit),
+            )]],
         }
     }
 

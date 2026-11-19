@@ -4730,6 +4730,12 @@ test-attic-workflow-contract:
 test-package-store-symlinks:
     @"{{root-dir}}/tests/package-store-symlink-test"
 
+# Validate that the portable Linux tarball carries the polkit policy, oq,
+# ah-mcp-connector and llm-api-proxy, and that verify-portable-linux-tarballs
+# rejects one without.
+test-portable-linux-tarball-contents:
+    @"{{root-dir}}/tests/portable-linux-tarball-contents-test"
+
 # Validate the Windows WebUI release check's launch, fail-fast and diagnostics.
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
@@ -7599,10 +7605,19 @@ run-loop-driver *args:
 package-portable-linux-tarballs version arch="x86_64":
     ./scripts/package-portable-linux-tarballs.sh {{version}} {{arch}}
 
-# Verify the portable + static Linux tarballs have no /nix/store deps (M25).
+# Verify the portable + static Linux tarballs have no /nix/store deps (M25),
+# and that the portable one carries what its repackagers rely on (oq,
+# ah-mcp-connector and llm-api-proxy beside ah, the approval polkit action;
+# IS-M2).
 verify-portable-linux-tarballs version arch="x86_64":
     ./scripts/verify-package-deps.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
+    ./scripts/verify-portable-linux-tarball-contents.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
     ./scripts/verify-package-deps.sh --check-static agent-harbor-static-{{version}}-{{arch}}-linux.tar.gz
+
+# The contents check alone, for the aarch64 release job, which builds no static
+# tarball for verify-portable-linux-tarballs to check (IS-M2).
+verify-portable-linux-tarball-contents version arch="x86_64":
+    ./scripts/verify-portable-linux-tarball-contents.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
 
 # Collect the Nix-bundler Linux packages into dist/ (release pipeline).
 collect-linux-artifacts:
@@ -8196,6 +8211,13 @@ build-portable-oq:
 build-portable-ah-mcp-connector:
     {{nix}} build .#ah-mcp-connector-portable -o result-ah-mcp-connector-portable
     @echo "Portable ah-mcp-connector binary built: result-ah-mcp-connector-portable/bin/ah-mcp-connector"
+
+# The capture proxy (static musl, the build the native packages ship) for the
+# portable tarball: `ah agent start` looks for it beside its own executable,
+# and the agent-harbor/nixpkgs package installs it from there (IS-M2).
+build-portable-llm-api-proxy:
+    {{nix}} build .#llm-api-proxy-portable -o result-llm-api-proxy-portable
+    @echo "Portable llm-api-proxy binary built: result-llm-api-proxy-portable/bin/llm-api-proxy"
 
 # The shipped connector server is a production build: it refuses the test-only
 # `fixture` connector and lists no test connector (decision S).
