@@ -996,8 +996,10 @@ fn native_status_row(
         theme,
         SessionViewerMouseAction::ContributedWidget,
     ));
+    let layout = view_model.status_template().layout();
     StatusRow::from_template(gutter, template, available)
-        .with_drop_order(view_model.status_template().layout().drop_order().as_deref())
+        .with_drop_order(layout.drop_order().as_deref())
+        .with_tiers(layout.tiers.as_ref())
 }
 
 /// The leader-mode status row of the live recorder and of the `.ahr` replay

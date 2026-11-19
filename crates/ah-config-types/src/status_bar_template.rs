@@ -67,6 +67,37 @@ pub const TEMPLATE_KEYS: &[&str] = &[
 /// The key of `[tui.status-bar]` that holds the drop order.
 pub const DROP_ORDER_KEY: &str = "drop-order";
 
+/// The key of `[tui.status-bar]` that overrides the shortcut widgets' tiers
+/// (SVSB-AREQ14).
+pub const TIERS_KEY: &str = "tiers";
+
+/// The built-in shortcut widgets, the ones with a tier (SVSB-AREQ14): the
+/// global `inbox`, `next`, `new` and `help`, the contextual `tools`,
+/// `switch` and `leader`, and `acp`, which takes the switch's place.
+pub const SHORTCUT_WIDGETS: &[&str] = &[
+    "inbox", "next", "new", "help", "tools", "switch", "acp", "leader",
+];
+
+/// The tiers a shortcut widget may have: 1 (dropped last) to 3 (dropped
+/// first).
+pub const TIERS: std::ops::RangeInclusive<u8> = 1..=3;
+
+/// The tier `tiers = { <name> = <tier> }` gives the widget `name`, when the
+/// entry is valid: `name` a built-in shortcut widget or a contributed one
+/// (which becomes a shortcut), `tier` 1 to 3.
+pub fn parse_tier_entry(name: &str, tier: i64) -> Result<u8, String> {
+    if !SHORTCUT_WIDGETS.contains(&name) && !is_contributed_name(name) {
+        return Err(format!(
+            "`{name}` is not a shortcut widget (one of {}, or a contributed widget)",
+            SHORTCUT_WIDGETS.join(", ")
+        ));
+    }
+    u8::try_from(tier)
+        .ok()
+        .filter(|tier| TIERS.contains(tier))
+        .ok_or_else(|| format!("the tier of `{name}` is {tier}, not 1, 2 or 3"))
+}
+
 /// One entry of a parsed template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateEntry {
@@ -214,10 +245,10 @@ pub fn parse_drop_order_name(name: &str) -> Result<TemplateEntry, TemplateError>
     }
 }
 
-/// The faults of the `[tui.status-bar]` template and drop-order keys of one
-/// configuration layer `json`, as `(dotted key, problem)` pairs: each
-/// template that does not parse, and each drop-order entry that names no
-/// widget. Values of the wrong type are the schema's to report.
+/// The faults of the `[tui.status-bar]` template, tier and drop-order keys
+/// of one configuration layer `json`, as `(dotted key, problem)` pairs: each
+/// template that does not parse, each tier that names no shortcut widget or
+/// is not 1 to 3, and each drop-order entry that names no widget. Values of the wrong type are the schema's to report.
 ///
 /// The problem quotes the offending widget name: SVSB-AREQ8 requires the
 /// error to name it, and a widget name is not a secret.
@@ -237,6 +268,19 @@ pub fn layer_faults(json: &serde_json::Value) -> Vec<(String, String)> {
                     format!("tui.status-bar.{key}"),
                     format!("the template is rejected: {error}"),
                 ));
+            }
+        }
+    }
+    if let Some(tiers) = section.get(TIERS_KEY).and_then(serde_json::Value::as_object) {
+        for (name, tier) in tiers {
+            // A tier of the wrong type is the schema's to report.
+            if let Some(tier) = tier.as_i64() {
+                if let Err(problem) = parse_tier_entry(name, tier) {
+                    faults.push((
+                        format!("tui.status-bar.{TIERS_KEY}.{name}"),
+                        format!("the tier is rejected: {problem}"),
+                    ));
+                }
             }
         }
     }
@@ -340,6 +384,26 @@ mod tests {
         for name in ["ci", "a.", ".b", "a..b", "a.b c", "a/b.c"] {
             assert!(!is_contributed_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_tier_names_a_shortcut_widget_and_is_one_to_three() {
+        assert_eq!(parse_tier_entry("tools", 2), Ok(2));
+        assert_eq!(parse_tier_entry("repo-stats.ci", 3), Ok(3));
+        assert!(
+            parse_tier_entry("cost", 1).is_err(),
+            "an indicator has no tier"
+        );
+        assert!(parse_tier_entry("help", 0).is_err());
+        assert!(parse_tier_entry("help", 4).is_err());
+        let json = serde_json::json!({
+            "tui": { "status-bar": { "tiers": { "tools": 2, "context": 1, "next": 9 } } }
+        });
+        let keys: Vec<String> = layer_faults(&json).into_iter().map(|(key, _)| key).collect();
+        assert_eq!(
+            keys,
+            ["tui.status-bar.tiers.context", "tui.status-bar.tiers.next"]
+        );
     }
 
     #[test]

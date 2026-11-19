@@ -471,3 +471,114 @@ fn a_drop_order_override_at_80_and_120_columns() {
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 200), full);
     assert_eq!(deploy_row(&table, 200), full);
 }
+
+// ---------------------------------------------------------------------------
+// The tiers (SVSB-AREQ14, `tui.status-bar.tiers`)
+// ---------------------------------------------------------------------------
+
+const BELL: &str = "\u{1f514} 3";
+const NEXT: &str = "Alt+] Next in inbox";
+const NEW: &str = "Ctrl+N New conversation";
+const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
+const CHANGES_COMPACT_NO_DISK: &str = "5 changes";
+
+/// The live recorder's row at `width` with an inbox of 3 and `table`, as the
+/// cells show it: the bell's second cell is a blank.
+fn live_row_with_inbox(table: &str, width: u16) -> String {
+    let mut vm = native(SessionViewerMode::LiveRecording, width, layout(table));
+    vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
+        &ah_tui::settings::Settings::default().keymap(),
+        ah_tui::live_keys::LeaderForm::Plain,
+        Some(3),
+    );
+    row(&mut vm, width).0
+}
+
+/// [`laid_out3`] as the cells show it: the bell is two columns wide, its
+/// second cell a blank symbol of its own.
+fn cells3(width: u16, left: &[&str], centre: &[&str], right: &str) -> String {
+    laid_out3(width, &left.join(DOT), &centre.join(DOT), right).replace('\u{1f514}', "\u{1f514} ")
+}
+
+/// Each tier in its turn, the default tiers (SVSB-AREQ14): at 200 columns
+/// the three groups are whole; at 120 the labels have shortened and New
+/// conversation (tier 3) has dropped; at 80 All shortcuts (tier 2) has
+/// dropped too, and the caption with it, the last leader command gone. The
+/// tier-1 shortcuts (the bell, Next in inbox) and every indicator stay; the
+/// indicators are centred in the free room at each width.
+#[test]
+fn each_tier_drops_in_its_turn_at_80_120_and_200_columns() {
+    let centre_full = [COST, RATE, CONTEXT, HALTS, CHANGES];
+    let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
+    assert_eq!(
+        live_row_with_inbox("", 200),
+        cells3(200, &[BELL, NEXT, NEW, HELP], &centre_full, CAPTION),
+        "tiers 1, 2 and 3"
+    );
+    assert_eq!(
+        live_row_with_inbox("", 120),
+        cells3(120, &[BELL, NEXT, HELP], &centre_compact, CAPTION_SHORT),
+        "tier 3 dropped"
+    );
+    assert_eq!(
+        live_row_with_inbox("", 80),
+        cells3(80, &[BELL, NEXT], &centre_compact, ""),
+        "tiers 3 and 2 dropped, the caption with the last leader command"
+    );
+}
+
+/// `tiers = { help = 3, new = 2 }` swaps the two: at 120 All shortcuts
+/// drops and New conversation stays; at 80 both are gone as by default, and
+/// at 200 nothing drops.
+#[test]
+fn a_tier_override_changes_which_shortcut_drops_first() {
+    let table = "tiers = { help = 3, new = 2 }";
+    let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
+    assert_eq!(
+        live_row_with_inbox(table, 200),
+        cells3(
+            200,
+            &[BELL, NEXT, NEW, HELP],
+            &[COST, RATE, CONTEXT, HALTS, CHANGES],
+            CAPTION
+        )
+    );
+    assert_eq!(
+        live_row_with_inbox(table, 120),
+        cells3(120, &[BELL, NEXT, NEW], &centre_compact, CAPTION_SHORT),
+        "All shortcuts, now tier 3, drops before New conversation"
+    );
+    assert_eq!(
+        live_row_with_inbox(table, 80),
+        cells3(80, &[BELL, NEXT], &centre_compact, "")
+    );
+}
+
+/// `drop-order` wins over the tiers for the widgets it lists: with
+/// `drop-order = ["help"]` All shortcuts drops after every unlisted widget,
+/// so at 80 columns the spending rate, the changes and the halts go before
+/// it, and the caption stays with it.
+#[test]
+fn the_drop_order_wins_over_the_tiers() {
+    let table = "tiers = { help = 3 }\ndrop-order = [\"help\"]";
+    assert_eq!(
+        live_row_with_inbox(table, 80),
+        cells3(80, &[BELL, NEXT, HELP], &[COST, CONTEXT], CAPTION_SHORT)
+    );
+}
+
+/// The tiers are read from the user file; an entry that names no shortcut
+/// widget or is not 1 to 3 is left out (`ah config` reports it).
+#[test]
+fn the_tiers_are_read_from_the_user_file() {
+    let layout = layout("tiers = { tools = 2, help = 3, cost = 1, next = 7, \"ops.deploy\" = 3 }");
+    let tiers = layout.tiers.expect("tiers");
+    assert_eq!(
+        tiers.into_iter().collect::<Vec<_>>(),
+        [
+            ("help".to_string(), 3),
+            ("ops.deploy".to_string(), 3),
+            ("tools".to_string(), 2)
+        ]
+    );
+}

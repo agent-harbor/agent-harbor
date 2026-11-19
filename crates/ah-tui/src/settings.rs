@@ -2743,7 +2743,7 @@ pub fn status_bar_gutter_setting(
         .and_then(parse_status_bar_gutter)
 }
 
-/// The status row's templates and drop order, read from the **user**
+/// The status row's templates, drop order and tiers, read from the **user**
 /// configuration file alone like the other `tui.status-bar` keys
 /// ([`status_bar_cost_settings`]). A value of the wrong type is left out
 /// (the schema reports it); a template that does not parse is kept, so the
@@ -2767,6 +2767,20 @@ pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::
             .and_then(toml::Value::as_array)
             .map(|names| {
                 names.iter().filter_map(toml::Value::as_str).map(str::to_string).collect()
+            }),
+        tiers: section
+            .and_then(|section| section.get("tiers"))
+            .and_then(toml::Value::as_table)
+            .map(|table| {
+                table
+                    .iter()
+                    .filter_map(|(name, tier)| {
+                        let tier = tier.as_integer()?;
+                        ah_config_types::status_bar_template::parse_tier_entry(name, tier)
+                            .ok()
+                            .map(|tier| (name.clone(), tier))
+                    })
+                    .collect()
             }),
     }
 }

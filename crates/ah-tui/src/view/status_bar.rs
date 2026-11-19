@@ -193,6 +193,30 @@ impl WidgetKind {
         })
     }
 
+    /// The name a template gives the widget; `None` for a contributed one,
+    /// which has its own.
+    pub fn name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Inbox => "inbox",
+            Self::Next => "next",
+            Self::New => "new",
+            Self::Help => "help",
+            Self::Model => "model",
+            Self::Halts => "halts",
+            Self::Changes => "changes",
+            Self::Cost => "cost",
+            Self::CostRate => "cost-rate",
+            Self::Runway => "runway",
+            Self::Shared => "shared",
+            Self::Context => "context",
+            Self::Tools => "tools",
+            Self::Switch => "switch",
+            Self::Acp => "acp",
+            Self::Leader => "leader",
+            Self::Contributed => return None,
+        })
+    }
+
     /// Docked widgets are set off from their neighbours by two spaces instead
     /// of `•` (§ Layout).
     fn is_docked(self) -> bool {
@@ -314,6 +338,11 @@ pub struct StatusBarLayout {
     pub template_post_record: Option<String>,
     pub template_activity: Option<String>,
     pub drop_order: Option<Vec<String>>,
+    /// `tui.status-bar.tiers`: the shortcut widgets' tiers that override
+    /// their defaults (SVSB-AREQ14), by widget name; only valid entries (a
+    /// shortcut widget or a contributed one, 1 to 3; `ah config` reports the
+    /// rest).
+    pub tiers: Option<std::collections::BTreeMap<String, u8>>,
 }
 
 impl StatusBarLayout {
@@ -985,6 +1014,8 @@ pub struct StatusRow<K> {
     /// `tui.status-bar.drop-order`: replaces steps 7 to 12 for the widgets
     /// it lists.
     pub drop_order: Option<Vec<TemplateEntry>>,
+    /// `tui.status-bar.tiers`: tier overrides by widget name (SVSB-AREQ14).
+    pub tiers: Option<std::collections::BTreeMap<String, u8>>,
 }
 
 impl<K> StatusRow<K> {
@@ -1020,6 +1051,7 @@ impl<K> StatusRow<K> {
             widgets,
             spacers: [first, second],
             drop_order: None,
+            tiers: None,
         }
     }
 
@@ -1060,12 +1092,20 @@ impl<K> StatusRow<K> {
             spacers: [first, second],
             widgets,
             drop_order: None,
+            tiers: None,
         }
     }
 
     /// The row with `tui.status-bar.drop-order` (`None`: the default order).
     pub fn with_drop_order(mut self, drop_order: Option<&[TemplateEntry]>) -> Self {
         self.drop_order = drop_order.map(<[TemplateEntry]>::to_vec);
+        self
+    }
+
+    /// The row with `tui.status-bar.tiers` (`None`: every widget's default
+    /// tier).
+    pub fn with_tiers(mut self, tiers: Option<&std::collections::BTreeMap<String, u8>>) -> Self {
+        self.tiers = tiers.cloned();
         self
     }
 
@@ -1080,10 +1120,14 @@ impl<K> StatusRow<K> {
         }
     }
 
-    /// The tier of the widget at `index` (SVSB-AREQ14); `None` for an
-    /// indicator.
+    /// The tier of the widget at `index` (SVSB-AREQ14): its
+    /// `tui.status-bar.tiers` entry, else its default; `None` for an
+    /// indicator. A contributed widget given a tier is a shortcut.
     fn tier(&self, index: usize) -> Option<u8> {
-        self.widgets[index].kind.default_tier()
+        let widget = &self.widgets[index];
+        let name = widget.name().or(widget.kind.name());
+        name.and_then(|name| self.tiers.as_ref()?.get(name).copied())
+            .or(widget.kind.default_tier())
     }
 
     /// The row's three groups as `(widgets, plan)` slices.
@@ -1512,6 +1556,7 @@ pub fn fitted_left_group_spans<K: Clone>(
         spacers: [widgets.len(); 2],
         widgets,
         drop_order: None,
+        tiers: None,
     };
     let plan = plan_row(&row, max_width);
     let mut spans = Vec::new();
