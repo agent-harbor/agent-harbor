@@ -2704,9 +2704,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     `SIGTERM` or `SIGHUP` it settles the row `interrupted` when the agent
     exits or 1 s after the signal, whichever comes first, because whoever
     sent it may follow up with `SIGKILL` (the recorder's supervisor gives its
-    tree 2 s). A `SIGTERM` is a reboot's or a logout's as far as the launch
-    can tell, and a `SIGHUP` a lost terminal: nobody decided the session
-    stops, and it can be resumed
+    tree 5 s, below). A `SIGTERM` is a reboot's or a logout's as far as the
+    launch can tell, and a `SIGHUP` a lost terminal: nobody decided the
+    session stops, and it can be resumed
     ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
     decision 1). It kills an agent that is still running 10 s after the
     signal. After `SIGINT` the run is `stopped` only if the agent then exits
@@ -2742,6 +2742,17 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     `128 + N`, and the recorder reports a non-zero code as
     `Process exited with non-zero status: N` and exits 1 itself, unless the
     recorder was asked to stop the run (REC-AREQ1, below).
+  - **The recorder's supervisor gives the tree 5 s.** A stop the recorder
+    makes (a `SIGTERM` or `SIGHUP` it received, or `ah session stop`) is sent
+    to every process of the recorded tree, and whatever still runs 5 s later
+    is killed (`ah_proc_contain::command_supervisor::GRACE`). The 5 s cover
+    the agent's own clean-up and then the launch's settlement and exit:
+    settling records the session's Git end before it writes the row, which
+    runs several `git` processes. With the 2 s it was before (until
+    2026-11-19), a launch on a loaded macOS host (load average 50 on 16
+    cores) was killed while it ran them, behind an agent that took 0.8 s to
+    exit: the Git end was lost and the recorder reported 137, not the
+    agent's code.
   - **The agent dies with the launch.** On Linux the agent is spawned with
     `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
     exited, so killing the launch outright (`SIGKILL`) kills the agent, as
@@ -2808,12 +2819,13 @@ whatever the launch exited with, and no spec said what it exits with.
 
 - **The code is the stop signal's, not the agent's.** An agent may trap the
   signal and exit with a code of its own, 0 included, or be killed by the
-  supervisor's `SIGKILL` when its 2 s grace runs out; neither says why the run
-  ended. The first signal of the request decides: a `SIGTERM` that the task
-  manager escalates to `SIGKILL` is still 143. Today a `SIGINT` from the task
-  manager is the dashboard's Stop button, which the recorder types into the
-  agent's terminal as Ctrl-C rather than stopping the run, so it does not
-  reach this rule.
+  supervisor's `SIGKILL` when its grace runs out (2 s when this was decided,
+  5 s since 2026-11-19: "The recorder's supervisor gives the tree 5 s",
+  above); neither says why the run ended. The first signal of the request
+  decides: a `SIGTERM` that the task manager escalates to `SIGKILL` is
+  still 143. Today a `SIGINT` from the task manager is the dashboard's Stop
+  button, which the recorder types into the agent's terminal as Ctrl-C
+  rather than stopping the run, so it does not reach this rule.
 - **An exit is still required.** A recorder that never saw its agent exit
   reports `Process did not exit cleanly` (exit 1), as before; a person who
   closed the recorder (`Esc` after the agent exited) still ends it with 0.
