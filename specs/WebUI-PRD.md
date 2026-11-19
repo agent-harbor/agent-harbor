@@ -2777,11 +2777,15 @@ for the available functionality and the quality of the design are." (Earlier,
 2026-11-18: "it may be worth doing some visual design iteration campaigns
 because we've lost a bit of the attractiveness of the design.") A visual design
 iteration campaign covering the whole WebUI is planned, after the operator's
-2026-11-19 batch lands, run as
-[Design-First-Product-Development.md](Design-First-Product-Development.md)
-describes, with design briefs (see
-[WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md)) and specs
-detailed enough to define the expected functionality and design quality. The
+2026-11-19 batch lands. Its goal is to improve the current design by fixing
+its imperfections, not to redesign it (operator, 2026-11-19: "The goal of the
+campaign would be to improve the current design by fixing imperfections in
+it"; there is no Figma reference). It runs the screenshot-and-review loop of
+[ah-lib/guides/Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md),
+reviewing related stories together in review groups for consistency, against
+design briefs (see [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md))
+and specs detailed enough to define the expected functionality and design
+quality. It is tracked from the ux-home session, not as a milestones plan. The
 campaign itself is not specified here.
 
 #### Task Card Design
