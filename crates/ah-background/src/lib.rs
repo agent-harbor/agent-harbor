@@ -37,15 +37,18 @@ use futures::StreamExt;
 #[cfg(target_os = "linux")]
 use global_hotkey::hotkey::{Code, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use shortcuts::{HotKeyRegistrar, ShortcutKind, UnavailableRegistrar, register_startup_shortcuts};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-mod activity_feed;
+#[doc(hidden)]
+pub mod activity_feed;
 mod always_on;
 mod animation;
 mod audio;
 pub mod autostart;
 mod mentions;
 mod notifications;
+pub mod shortcuts;
 pub mod tray;
 pub mod tray_activity;
 pub mod tray_feedback;
@@ -80,9 +83,8 @@ pub use autostart::{
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
-    TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState, TrayIconImage, TrayInput,
-    TrayMouseButton, TrayMouseButtonState, action_for_tray_input, render_constellation_icon,
-    render_tray_icon,
+    TRAY_MENU_QUIT_ID, TrayAction, TrayAudioState, TrayIconImage, TrayInput, TrayMouseButton,
+    TrayMouseButtonState, action_for_tray_input, render_constellation_icon, render_tray_icon,
 };
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
@@ -1280,6 +1282,13 @@ impl LauncherController {
         self.ui.get_launcher_font_family().to_string()
     }
 
+    /// How many times a launcher window was placed on this thread (the
+    /// first show of each window, never a later one).
+    #[doc(hidden)]
+    pub fn launcher_placements_for_test(&self) -> u32 {
+        LAUNCHER_PLACEMENTS.with(std::cell::Cell::get)
+    }
+
     #[doc(hidden)]
     pub fn launcher_mode_for_test(&self) -> LauncherMode {
         lock_view_model(&self.view_model).launcher_mode()
@@ -1644,6 +1653,11 @@ impl LauncherController {
 /// grows downward with its content, so it starts high, like other launchers.
 const LAUNCHER_TOP_FRACTION: f64 = 0.2;
 
+thread_local! {
+    /// How many times this thread placed a launcher window; read by tests.
+    static LAUNCHER_PLACEMENTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Center the composer horizontally and pin its top edge near the top of the
 /// monitor, so growing content (autocomplete, panels) has room below.
 /// Wayland compositors ignore client positioning; there the compositor
@@ -1824,9 +1838,39 @@ fn session_launch_result_to_submission_result(result: TaskLaunchResult) -> Resul
 
 #[cfg(unix)]
 async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
-    let pid_file_path = tier1_daemon_pid_file_path();
-    let control_sock_path = tier1_daemon_control_socket_path();
-    let ah_bin = env::var_os("AH_BACKGROUND_AH_BIN").unwrap_or_else(|| OsString::from("ah"));
+    let config = DaemonSubmitConfig {
+        pid_file_path: tier1_daemon_pid_file_path(),
+        control_sock_path: tier1_daemon_control_socket_path(),
+        ah_bin: env::var_os("AH_BACKGROUND_AH_BIN").unwrap_or_else(|| OsString::from("ah")),
+    };
+    submit_task_to_daemon_with(&config, params, build_tier1_session_launcher).await
+}
+
+/// Where the on-demand daemon spawn looks for and starts the daemon.
+#[cfg(unix)]
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct DaemonSubmitConfig {
+    pub pid_file_path: PathBuf,
+    pub control_sock_path: PathBuf,
+    /// The `ah` executable the spawn runs.
+    pub ah_bin: OsString,
+}
+
+/// Submit `params` through the real `ensure_daemon_running` (which spawns the
+/// hidden `ah daemon serve --daemon-child` when no daemon runs) and the
+/// control-socket RPC. `build_launcher` makes the terminal-multiplexer side,
+/// which tests replace.
+#[cfg(unix)]
+#[doc(hidden)]
+pub async fn submit_task_to_daemon_with(
+    config: &DaemonSubmitConfig,
+    params: TaskLaunchParams,
+    build_launcher: impl FnOnce() -> Result<Box<dyn Tier1SessionLauncher>, String>,
+) -> Result<(), String> {
+    let pid_file_path = config.pid_file_path.clone();
+    let control_sock_path = config.control_sock_path.clone();
+    let ah_bin = config.ah_bin.clone();
     let log_file = pid_file_path.with_extension("log");
     let mut spawn_env: Vec<(OsString, OsString)> = env::vars_os().collect();
     spawn_env.push((
@@ -1865,7 +1909,7 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
     let task_manager = ah_server::rpc::client::RpcTaskManager::connect(stream)
         .await
         .map_err(|err| format!("connecting RpcTaskManager to daemon control socket: {err}"))?;
-    let session_launcher = build_tier1_session_launcher()?;
+    let session_launcher = build_launcher()?;
     submit_task_via_session_launcher(&*task_manager, session_launcher.as_ref(), params).await
 }
 
@@ -2078,8 +2122,12 @@ fn apply_launcher_animation_effect(
                 return Err(err).context("failed to show launcher window");
             }
             configure_launcher_visuals(ui);
-            if configure_native_window && !ui.get_window_placed() {
-                place_launcher_window(ui.window());
+            // Placed once: later shows keep wherever the user dragged it.
+            if !ui.get_window_placed() {
+                if configure_native_window {
+                    place_launcher_window(ui.window());
+                }
+                LAUNCHER_PLACEMENTS.with(|count| count.set(count.get() + 1));
                 ui.set_window_placed(true);
             }
             if configure_native_window {
@@ -2270,6 +2318,12 @@ fn select_resident_launcher_backend() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the tray records the feedback requests it has announced: next to the
+/// daemon's PID file.
+fn tier1_announced_feedback_path() -> PathBuf {
+    tier1_daemon_pid_file_path().with_file_name("ah-background-announced-feedback.json")
+}
+
 /// Where the resident launcher records that an instance is running: next
 /// to the daemon's PID file, or `AH_BACKGROUND_INSTANCE_LOCK`.
 fn tier1_instance_lock_path() -> PathBuf {
@@ -2356,7 +2410,8 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
             animation: controller.animation_state(),
             audio_controller,
         },
-    )?;
+        &tray_update_tx,
+    );
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
     let _tray_action_thread = spawn_tray_action_dispatcher(
@@ -2382,16 +2437,20 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     notifications::install(open_clicked_link);
     // Feedback requests delivered to the tray channel: listed in the menu and
     // announced with a notification.
-    let _feedback_feed =
-        activity_feed::spawn_feedback_feed(tier1_daemon_pid_file_path(), tray_update_tx, |entry| {
+    let _feedback_feed = activity_feed::spawn_feedback_feed(
+        tier1_daemon_pid_file_path(),
+        tier1_announced_feedback_path(),
+        tray_update_tx,
+        |entry| {
             let notification = tray_feedback::feedback_notification(entry, "Click to open it.");
             notifications::post(
                 &notification.title,
                 &notification.body,
                 Some(entry.link.clone()),
             );
-        })
-        .context("failed to start the tray feedback feed")?;
+        },
+    )
+    .context("failed to start the tray feedback feed")?;
 
     // Status items only appear when created after the application has
     // finished launching, so the tray is installed from inside the loop.
@@ -3154,7 +3213,6 @@ fn apply_launcher_action(
     action: TrayAction,
 ) -> anyhow::Result<()> {
     match action {
-        TrayAction::ShowWindow => show_launcher(ui, visible, animation, true),
         TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation, true),
         TrayAction::NewTask | TrayAction::NewChat => {
             let mode = if action == TrayAction::NewTask {
@@ -4141,7 +4199,8 @@ impl RegisteredLauncherShortcuts {
         chat_hotkey: HotKey,
         hold_to_talk_hotkey: HotKey,
         context: LauncherShortcutContext,
-    ) -> anyhow::Result<Self> {
+        tray_updates: &mpsc::Sender<tray::TrayUpdate>,
+    ) -> Self {
         #[cfg(target_os = "linux")]
         if env::var_os("WAYLAND_DISPLAY").is_some() {
             match LinuxPortalLauncherHotKeys::new(
@@ -4150,7 +4209,7 @@ impl RegisteredLauncherShortcuts {
                 hold_to_talk_hotkey,
                 context.clone(),
             ) {
-                Ok(portal) => return Ok(Self::Portal(portal)),
+                Ok(portal) => return Self::Portal(portal),
                 Err(err) => {
                     write_diagnostic(format_args!(
                         "ah-background wayland global shortcuts portal unavailable: {err:#}; falling back to global-hotkey"
@@ -4159,16 +4218,20 @@ impl RegisteredLauncherShortcuts {
             }
         }
 
-        RegisteredLauncherHotKeys::new(coding_hotkey, chat_hotkey, hold_to_talk_hotkey, context)
-            .map(Self::Global)
+        Self::Global(RegisteredLauncherHotKeys::new(
+            coding_hotkey,
+            chat_hotkey,
+            hold_to_talk_hotkey,
+            context,
+            tray_updates,
+        ))
     }
 }
 
 struct RegisteredLauncherHotKeys {
-    manager: GlobalHotKeyManager,
-    coding_hotkey: HotKey,
-    chat_hotkey: HotKey,
-    hold_to_talk_hotkey: HotKey,
+    registrar: Box<dyn HotKeyRegistrar>,
+    /// The shortcuts the registrar accepted; the others are in the tray menu.
+    registered: Vec<HotKey>,
 }
 
 impl RegisteredLauncherHotKeys {
@@ -4177,18 +4240,26 @@ impl RegisteredLauncherHotKeys {
         chat_hotkey: HotKey,
         hold_to_talk_hotkey: HotKey,
         context: LauncherShortcutContext,
-    ) -> anyhow::Result<Self> {
-        let manager =
-            GlobalHotKeyManager::new().context("failed to create global hotkey manager")?;
-        manager
-            .register(coding_hotkey)
-            .with_context(|| format!("failed to register coding hotkey {coding_hotkey}"))?;
-        manager
-            .register(chat_hotkey)
-            .with_context(|| format!("failed to register web chat hotkey {chat_hotkey}"))?;
-        manager.register(hold_to_talk_hotkey).with_context(|| {
-            format!("failed to register hold-to-talk hotkey {hold_to_talk_hotkey}")
-        })?;
+        tray_updates: &mpsc::Sender<tray::TrayUpdate>,
+    ) -> Self {
+        // A shortcut that cannot be registered degrades: the failure goes to
+        // the tray menu and the diagnostic stream, and the launcher runs on.
+        let registrar: Box<dyn HotKeyRegistrar> = match GlobalHotKeyManager::new() {
+            Ok(manager) => Box::new(manager),
+            Err(err) => Box::new(UnavailableRegistrar {
+                reason: format!("failed to create global hotkey manager: {err}"),
+            }),
+        };
+        let outcome = register_startup_shortcuts(
+            registrar.as_ref(),
+            &[
+                (ShortcutKind::Coding, coding_hotkey),
+                (ShortcutKind::WebChat, chat_hotkey),
+                (ShortcutKind::HoldToTalk, hold_to_talk_hotkey),
+            ],
+            tray_updates,
+            &mut |line| write_diagnostic(format_args!("{line}")),
+        );
 
         let coding_hotkey_id = coding_hotkey.id();
         let chat_hotkey_id = chat_hotkey.id();
@@ -4250,21 +4321,19 @@ impl RegisteredLauncherHotKeys {
             }
         }));
 
-        Ok(Self {
-            manager,
-            coding_hotkey,
-            chat_hotkey,
-            hold_to_talk_hotkey,
-        })
+        Self {
+            registrar,
+            registered: outcome.registered.into_iter().map(|(_, hotkey)| hotkey).collect(),
+        }
     }
 }
 
 impl Drop for RegisteredLauncherHotKeys {
     fn drop(&mut self) {
         GlobalHotKeyEvent::set_event_handler::<fn(GlobalHotKeyEvent)>(None);
-        let _ = self.manager.unregister(self.coding_hotkey);
-        let _ = self.manager.unregister(self.chat_hotkey);
-        let _ = self.manager.unregister(self.hold_to_talk_hotkey);
+        for hotkey in &self.registered {
+            self.registrar.unregister(*hotkey);
+        }
     }
 }
 

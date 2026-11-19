@@ -35,6 +35,8 @@ import { CodeBlock } from '../../common/CodeBlock/index.js';
  * Props for the TaskCompletedCard component.
  */
 export interface TaskCompletedCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** The summary text content (may contain markdown) */
   summary: string;
   /** Timestamp string for display */
@@ -262,6 +264,7 @@ export function TaskCompletedCard(props: TaskCompletedCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
       type="completed"
       title="Task Completed"
       timestamp={props.timestamp}

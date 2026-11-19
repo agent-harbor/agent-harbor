@@ -83,6 +83,8 @@ export interface StatusChip {
   text: string;
   /** The accessible name: what the chip shows and what a click opens. */
   ariaLabel: string;
+  /** The context chip's part used, 0 to 1 (its pie). */
+  fraction?: number;
 }
 
 /** The two figures a summary carries. */
@@ -156,6 +158,7 @@ export function statusChips(
       id: 'context',
       text: `${percent}% ctx`,
       ariaLabel: `Context ${percent}% used, open the context usage`,
+      fraction: Math.min(1, Math.max(0, percent / 100)),
     },
   ];
 }

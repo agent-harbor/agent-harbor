@@ -188,6 +188,7 @@ The workspace contains **199 crates** under `crates/` (its members there, as `ca
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
 - `ah-background` — **Bin** the Background Process (Tier 1, formerly `ah-tier1`): always-running per-user process that owns the tray icon (animated activity icon, feedback requests, fleet machines), the global launcher and hold-to-talk shortcuts, the Slint composer launcher (Task/Chat modes, `@`/`/` sigil autocomplete), voice dictation and always-on listening, and feedback notifications. Ships inside the GUI on macOS as `Agent Harbor Background Process.app` (`crates/ah-background/macos/`); the GUI starts it. See [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) and [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
+- `ah-bundled-oq` — No code: its one dependency keeps `org-query-cli`, the CLI package of the `oq` that every package bundles beside `ah`, in `Cargo.lock`, so Nix builds that `oq` from the workspace lock under the shared Cargo registry policy (operator decision 2026-11-19, [Packaging.md § Package Components](Packaging.md)).
 
 #### 2. Core domain, configuration, and shared types
 

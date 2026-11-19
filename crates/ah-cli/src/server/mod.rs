@@ -85,6 +85,7 @@ pub mod safety_controller;
 pub mod set_password;
 
 pub mod bootstrap_token;
+pub mod tls_internal;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -234,6 +235,11 @@ pub enum ServerCommands {
     /// (`ah login --server <url> --bootstrap-token <token>`).
     #[command(name = "bootstrap-token")]
     BootstrapToken(bootstrap_token::BootstrapTokenArgs),
+    /// Create or renew the hub's internal TLS root CA and server certificate
+    /// (`tls_mode = "internal-ca"`) and print the root's SHA-256 SPKI
+    /// fingerprint, the `_fp_` suffix of the bootstrap token.
+    #[command(name = "tls-internal")]
+    TlsInternal(tls_internal::TlsInternalArgs),
 }
 
 impl ServerArgs {
@@ -291,6 +297,7 @@ impl ServerArgs {
             Some(ServerCommands::Footprint(args)) => args.run().await,
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
+            Some(ServerCommands::TlsInternal(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

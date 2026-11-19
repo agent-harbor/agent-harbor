@@ -1,7 +1,7 @@
 ---
 title: SSH Remote Sessions
 status: Draft
-last_updated: 2026-11-18
+last_updated: 2026-11-19
 ---
 
 <!-- cspell:ignore agentharborfs interpose conpty StreamLocal openpty SCM dyld pwrite pread lseek thrussh ahr cmdtrace connectx -->
@@ -637,6 +637,29 @@ AF_UNIX or loopback-TCP endpoint that OpenSSH-for-Windows can forward.
   clock, so the policy bounds abandoned sessions without limiting active ones.
   Direct standalone `ah-remote-session-daemon` operators may omit
   `--idle-timeout` or pass `0` only when an external supervisor owns teardown.
+- **Session hold.** A session is active while its owner holds it, not only
+  while a command or FS operation is in flight: an agent that is still starting,
+  or that thinks for minutes before its first routed command, has no connection
+  of its own. `RemoteSession::open` therefore takes a **session hold** — one FS
+  connection through the forwarded socket that completes the FD-less remote
+  handshake and then sends nothing — before it returns, and keeps it until
+  `close()`, drop, or `release_hold()`. The idle clock thus measures the time
+  since the owner went away (closed, dropped, crashed, or lost its transport,
+  each of which closes the hold), never the time since the last command. A hold
+  that cannot be established means the FS forward does not reach the daemon, so
+  `open` tears the session down and fails. `ensure_connected()` treats a missing
+  or broken hold as unhealthy: over a healthy transport it re-takes the hold on
+  the existing forwards (so connections in flight through them survive), and
+  otherwise it re-takes it after re-opening the forwards. The hold's handshake
+  reports a reserved process id that no kernel assigns, not the local pid: the
+  overlay backend keys its per-process state by handshake pid, and those pids
+  name remote processes, which a local pid could collide with. An owner that
+  hands the session to processes it does not track (the detached
+  `ah task --remote` launcher, §9) calls `release_hold()` first, so the idle
+  timeout still bounds the remote side; until agent-exit supervision owns that
+  session, a detached agent with no FS or command traffic for the whole timeout
+  loses its daemon. The hold is taken on Unix clients only; on a Windows client,
+  whose forward is not yet reachable from `std` (M6), it is a no-op.
 
 ## 8. Performance
 
@@ -661,8 +684,9 @@ local AgentHarborFS) is part of the hardening milestone.
   with `EIO`. Transport loss does not signal the detached remote daemon to exit.
   `RemoteSession::ensure_connected()` performs bounded reconnect using
   `ah-remote-exec` retry/backoff while the daemon remains alive; if the session
-  is abandoned, closing the forwarded connections lets the mandatory managed
-  idle timeout expire and trigger daemon cleanup.
+  is abandoned, closing the forwarded connections (the session hold among
+  them, §7) lets the mandatory managed idle timeout expire and trigger daemon
+  cleanup.
 - **Daemon crash on remote:** detected via channel EOF; same handling as SSH
   drop. An external reaper may remove crash residue on the next connection; the
   daemon cannot run its own teardown after an unhandled process crash.

@@ -42,7 +42,7 @@ import type {
 } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
 import type { WorkspaceSidebarVM } from './workspace-sidebar-vm';
-import { activeSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
+import { countSessions, forestHas, initiativeSessions, sessionsProgress } from './workspace-tree';
 
 /** The colour a campaign's or an initiative's state gives its pie. */
 const STATE_TONE: Record<string, ProgressDotTone> = {
@@ -110,6 +110,8 @@ function Row(props: {
   node: 'conversation' | 'initiative' | 'campaign' | 'session' | 'history';
   id: string;
   title: string;
+  /** The title's tooltip, when it says more than the title (default: the title). */
+  tooltip?: string;
   depth?: number;
   selected?: boolean;
   /** A collapsed row whose hidden sessions hold the selection. */
@@ -148,7 +150,7 @@ function Row(props: {
           class={`min-w-0 flex-1 cursor-pointer truncate text-left text-xs after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-1 focus-visible:after:ring-brand/50 ${
             props.mono ? 'font-mono' : ''
           } ${props.bold ? 'font-semibold' : ''} ${props.selected ? 'text-primary' : 'text-secondary'}`}
-          title={props.title}
+          title={props.tooltip ?? props.title}
           aria-current={props.selected ? 'page' : undefined}
           data-row-title
           onClick={() => props.onOpen()}
@@ -193,20 +195,20 @@ function ProgressPie(props: {
   );
 }
 
-/** The count of active sessions under a row, which shows or hides them. */
-function ActiveCount(props: { count: number; open: boolean; onToggle: () => void }) {
+/**
+ * The number of sub-sessions under a row (every session of its sub-tree),
+ * drawn when there is more than one; a click collapses or expands the whole
+ * sub-tree (the operator, 2026-11-19).
+ */
+function SubSessionCount(props: { count: number; open: boolean; onToggle: () => void }) {
   return (
     <button
       type="button"
-      class={`relative z-10 flex h-4 min-w-4 flex-none cursor-pointer items-center justify-center rounded-full border px-1 font-mono text-[10px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50 ${
-        props.open
-          ? 'border-brand/40 bg-brand/15 text-brand'
-          : 'border-bdr-subtle bg-surface-hover text-secondary hover:text-heading'
-      }`}
+      class="relative z-10 flex h-4 min-w-4 flex-none cursor-pointer items-center justify-center rounded-full border border-bdr-subtle bg-surface-hover px-1 font-mono text-[10px] leading-none text-secondary transition-colors hover:text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/50"
       aria-expanded={props.open}
-      aria-label={`${props.count} active sessions`}
-      title={props.open ? 'Hide the nested sessions' : 'Show the nested sessions'}
-      data-testid="sidebar-active-count"
+      aria-label={`${props.count} sub-session${props.count === 1 ? '' : 's'}`}
+      title={props.open ? 'Collapse the sub-tree' : 'Expand the sub-tree'}
+      data-testid="sidebar-subsession-count"
       onClick={event => {
         event.stopPropagation();
         props.onToggle();
@@ -232,16 +234,6 @@ function Badge(props: { count: number; label: string }) {
   );
 }
 
-function AgentTag(props: { agent: string | undefined }) {
-  return (
-    <Show when={props.agent}>
-      <span class="flex-none rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[9px] font-medium tracking-wide text-muted uppercase">
-        {props.agent}
-      </span>
-    </Show>
-  );
-}
-
 /** Placeholder rows while the tree's reads are pending. */
 function LoadingRows() {
   return (
@@ -262,67 +254,75 @@ function GroupHeading(props: { title: string }) {
 }
 
 /**
- * The sessions nested under a row: the whole indented tree once its count pill
- * is pressed; the one active session alone when only one is active; else none.
+ * Whether a row's sub-tree is shown: the count, which toggles it, is drawn
+ * only when more than one session is under the row (WHOME-AREQ8: "when the
+ * row has more than one active session under it"), so a lone sub-session is
+ * always shown, as before 2026-11-19's batch.
  */
+function subtreeShown(vm: WorkspaceSidebarVM, key: string, count: number): boolean {
+  return count <= 1 || vm.isExpanded(key);
+}
+
+/** The sessions under a row, each with its own sub-tree, unless the row is collapsed. */
 function Nested(props: {
   expandKey: string;
   sessions: SessionNode[];
   depth: number;
   vm: WorkspaceSidebarVM;
 }): JSX.Element {
-  const active = () => activeSessions(props.sessions);
   return (
-    <Switch>
-      <Match when={active().length > 1 && props.vm.isExpanded(props.expandKey)}>
-        <For each={props.sessions}>
-          {node => <SessionRow node={node} depth={props.depth} vm={props.vm} inTree />}
-        </For>
-      </Match>
-      <Match when={active().length === 1 && active()[0]}>
-        {node => <SessionRow node={node()} depth={props.depth} vm={props.vm} />}
-      </Match>
-    </Switch>
+    <Show when={subtreeShown(props.vm, props.expandKey, countSessions(props.sessions))}>
+      <For each={props.sessions}>
+        {node => <SessionRow node={node} depth={props.depth} vm={props.vm} />}
+      </For>
+    </Show>
+  );
+}
+
+/** Whether a collapsed row's hidden sub-tree holds the selection. */
+function holdsHidden(vm: WorkspaceSidebarVM, key: string, sessions: SessionNode[]): boolean {
+  return (
+    !subtreeShown(vm, key, countSessions(sessions)) && forestHas(sessions, vm.selectedSessionId())
   );
 }
 
 /**
- * Whether a row's nested sessions hold the selection where the sidebar does
- * not show it (collapsed, or below the one active session shown).
- */
-function holdsHidden(vm: WorkspaceSidebarVM, key: string, sessions: SessionNode[]): boolean {
-  const selected = vm.selectedSessionId();
-  if (!forestHas(sessions, selected)) return false;
-  const active = activeSessions(sessions);
-  if (active.length > 1) return !vm.isExpanded(key);
-  return !(active.length === 1 && forestHas([active[0]!], selected));
-}
-
-/**
- * A session row. Inside a tree a count pill opened (`inTree`) every descendant
- * shows, indented; elsewhere the row has its own pill.
+ * A session row: its pie, its title and the number of its sub-sessions (the
+ * operator, 2026-11-19: a row shows only these). Its handle (WSID-AREQ1) is
+ * in the title's tooltip.
  */
 function SessionRow(props: {
   node: SessionNode;
   depth: number;
   vm: WorkspaceSidebarVM;
-  inTree?: boolean;
 }): JSX.Element {
   const vm = props.vm;
-  const active = () => activeSessions(props.node.children);
+  const count = () => countSessions(props.node.children);
   const label = () => (props.node.kind === 'observed' ? 'Observed sub-agent' : props.node.status);
+  const tooltip = () => {
+    const handle = props.node.handle;
+    if (!handle) return props.node.title;
+    return `${props.node.title}\n${handle.text}${
+      handle.superseded ? ' (this session no longer holds the handle)' : ''
+    }`;
+  };
   return (
     <>
       <Row
         node="session"
         id={props.node.id}
         title={props.node.title}
+        tooltip={tooltip()}
         depth={props.depth}
         mono
         selected={props.node.id === vm.selectedSessionId()}
-        holdsSelection={!props.inTree && holdsHidden(vm, props.node.id, props.node.children)}
+        holdsSelection={holdsHidden(vm, props.node.id, props.node.children)}
         class={props.node.kind === 'observed' ? 'italic' : ''}
-        attrs={{ 'data-kind': props.node.kind ?? 'session', 'data-status': props.node.status }}
+        attrs={{
+          'data-kind': props.node.kind ?? 'session',
+          'data-status': props.node.status,
+          'data-handle': props.node.handle?.text,
+        }}
         leading={
           <Show
             when={props.node.progress && props.node.progress.total > 0 && props.node.progress}
@@ -347,57 +347,22 @@ function SessionRow(props: {
           </Show>
         }
         trailing={
-          <>
-            <Show when={props.node.kind === 'fork'}>
-              <span class="flex-none text-[9px] text-muted uppercase">fork</span>
-            </Show>
-            <AgentTag agent={props.node.agent} />
-            <Badge count={props.node.inbox} label="Waiting on you" />
-            <Show when={!props.inTree && active().length > 1}>
-              <ActiveCount
-                count={active().length}
-                open={vm.isExpanded(props.node.id)}
-                onToggle={() => vm.toggleExpanded(props.node.id)}
-              />
-            </Show>
-          </>
-        }
-        second={
-          <Show when={props.node.handle}>
-            {handle => (
-              <div
-                class={`mt-0.5 ml-4 truncate font-mono text-[10px] text-muted ${
-                  handle().superseded ? 'line-through opacity-70' : ''
-                }`}
-                title={
-                  handle().superseded
-                    ? `${handle().text} (this session no longer holds the handle)`
-                    : handle().text
-                }
-                data-testid={`sidebar-handle-${props.node.id}`}
-              >
-                {handle().text}
-              </div>
-            )}
+          <Show when={count() > 1}>
+            <SubSessionCount
+              count={count()}
+              open={vm.isExpanded(props.node.id)}
+              onToggle={() => vm.toggleExpanded(props.node.id)}
+            />
           </Show>
         }
         onOpen={() => vm.openSession(props.node.id)}
       />
-      <Show
-        when={props.inTree}
-        fallback={
-          <Nested
-            expandKey={props.node.id}
-            sessions={props.node.children}
-            depth={props.depth + 1}
-            vm={vm}
-          />
-        }
-      >
-        <For each={props.node.children}>
-          {child => <SessionRow node={child} depth={props.depth + 1} vm={vm} inTree />}
-        </For>
-      </Show>
+      <Nested
+        expandKey={props.node.id}
+        sessions={props.node.children}
+        depth={props.depth + 1}
+        vm={vm}
+      />
     </>
   );
 }
@@ -418,7 +383,7 @@ function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }):
     event.stopPropagation();
     vm.openSession(props.node.id);
   };
-  const active = () => activeSessions(props.node.children);
+  const count = () => countSessions(props.node.children);
   return (
     <div
       class="min-w-0"
@@ -435,14 +400,14 @@ function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }):
         onCancel={() => vm.cancelSession(props.node.id)}
         notify={(kind, text) => vm.notify(kind, text)}
       />
-      <Show when={active().length > 1}>
+      <Show when={count() > 1}>
         <div class="mt-1 flex items-center gap-2 px-3 text-[10px] text-muted">
-          <ActiveCount
-            count={active().length}
+          <SubSessionCount
+            count={count()}
             open={vm.isExpanded(props.node.id)}
             onToggle={() => vm.toggleExpanded(props.node.id)}
           />
-          active sub-sessions
+          sub-sessions
         </div>
       </Show>
       <Nested expandKey={props.node.id} sessions={props.node.children} depth={1} vm={vm} />
@@ -500,7 +465,7 @@ function CampaignRow(props: {
 }) {
   const vm = props.vm;
   const key = () => `${props.initiative.id}/${props.campaign.id}`;
-  const active = () => activeSessions(props.campaign.sessions);
+  const count = () => countSessions(props.campaign.sessions);
   return (
     <>
       <Row
@@ -523,18 +488,13 @@ function CampaignRow(props: {
           />
         }
         trailing={
-          <>
-            <span class="flex-none font-mono text-[10px] text-muted">
-              {props.campaign.completed}/{props.campaign.total}
-            </span>
-            <Show when={active().length > 1}>
-              <ActiveCount
-                count={active().length}
-                open={vm.isExpanded(key())}
-                onToggle={() => vm.toggleExpanded(key())}
-              />
-            </Show>
-          </>
+          <Show when={count() > 1}>
+            <SubSessionCount
+              count={count()}
+              open={vm.isExpanded(key())}
+              onToggle={() => vm.toggleExpanded(key())}
+            />
+          </Show>
         }
         onOpen={() => vm.openProgress({ kind: 'campaign', campaign: props.campaign })}
       />
@@ -544,38 +504,46 @@ function CampaignRow(props: {
 }
 
 /**
- * One row of Active branches (`InitiativeNode`): a branch with its plans (the
- * plans' title, the branch name as a muted second line, a pie per campaign),
- * a branch with sessions and no plan (titled by its name, a pie only when a
- * session reports progress), or the sessions of a working directory with no
- * known branch. Its live sessions no campaign names nest under it, with the
- * count pill, as a campaign's do.
+ * One row of Active branches (`InitiativeNode`): a plan (titled by its branch,
+ * the plan in the tooltip, a pie per campaign under it), a branch with
+ * sessions and no plan (titled by its name, a pie only when a session reports
+ * progress), or the sessions of a working directory with no known branch.
+ * The row shows only its pie, its title and the number of sub-sessions under
+ * it (the operator, 2026-11-19, restoring the look before 2026-11-19's batch
+ * without its numbers); the count collapses or expands the whole sub-tree,
+ * campaigns included.
  */
 function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }) {
   const vm = props.vm;
   const kind = () => props.node.kind ?? 'plan';
   const sessions = () => props.node.sessions ?? [];
-  const sessionsKey = () => `${props.node.id}/sessions`;
-  // A lone session shows itself (with its own pill for its sub-sessions);
-  // several are counted by the row's pill.
-  const lone = () => (sessions().length === 1 ? sessions()[0] : undefined);
-  const active = () => (lone() ? [] : activeSessions(sessions()));
+  const subtreeKey = () => `${props.node.id}/sessions`;
+  const count = () => countSessions(initiativeSessions(props.node));
   const hasPlan = () => props.node.campaigns.length > 0;
+  // The branch, repo-qualified when ambiguous, titles the row (the operator,
+  // 2026-11-18: "let the top level item be an actual branch name"; WHOME-AREQ2);
+  // a plan's title goes to the tooltip. A plan whose campaigns name no one
+  // branch keeps its title.
+  const branch = () => props.node.branchLabel ?? props.node.branch;
+  const planBranch = () => (kind() === 'plan' ? branch() : undefined);
+  const title = () => planBranch() ?? props.node.title;
+  const tooltip = () =>
+    planBranch() ? `${planBranch()}\nPlan: ${props.node.title}` : props.node.title;
   const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
   const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
   // A plan-less branch draws a pie only when a session under it reports progress.
   const sessionProgress = () => (hasPlan() ? null : sessionsProgress(sessions()));
   // Waiting while a session under it waits on the operator, else its own state.
   const state = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
-  const holds = () =>
-    forestHas(initiativeSessions(props.node), vm.selectedSessionId()) &&
-    (hasPlan() || (!lone() && holdsHidden(vm, sessionsKey(), sessions())));
+  // In cards the sessions are cards of their own beside the block.
+  const open = () => subtreeShown(vm, subtreeKey(), count());
+  const holds = () => !open() && forestHas(initiativeSessions(props.node), vm.selectedSessionId());
   const pie = (p: { completed: number; total: number }) => (
     <ProgressPie
       tone={stateTone(state())}
       completed={p.completed}
       total={p.total}
-      label={`${props.node.title} (${state()})`}
+      label={`${title()} (${state()})`}
       testId="initiative-progress-dot"
       onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
     />
@@ -587,15 +555,17 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
         data-block="initiative"
         data-kind={kind()}
         data-id={props.node.id}
+        data-branch={branch()}
         data-testid={vm.cards() ? 'sidebar-card' : undefined}
         data-card={vm.cards() ? 'initiative' : undefined}
       >
         <Row
           node="initiative"
           id={props.node.id}
-          title={props.node.title}
+          title={title()}
+          tooltip={tooltip()}
           bold={kind() !== 'workdir'}
-          mono={kind() === 'branch'}
+          mono={kind() === 'branch' || planBranch() !== undefined}
           class={kind() === 'workdir' ? '[&_[data-row-title]]:text-muted' : ''}
           holdsSelection={holds()}
           attrs={{ 'data-state': props.node.state, 'data-kind': kind() }}
@@ -620,55 +590,22 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
             </Show>
           }
           trailing={
-            <>
-              <Show when={props.node.undeliveredAreqs > 0}>
-                <span
-                  class="flex-none text-[9px] text-muted"
-                  title="Approved AREQs of this branch's plans not shipped yet"
-                  data-testid="initiative-undelivered"
-                >
-                  {props.node.undeliveredAreqs} undelivered
-                </span>
-              </Show>
-              <Show when={hasPlan()}>
-                <span class="flex-none font-mono text-[10px] text-muted">
-                  {completed()}/{total()}
-                </span>
-              </Show>
-              <Badge count={props.node.inbox} label="Sessions waiting on you" />
-              <Show when={active().length > 1}>
-                <ActiveCount
-                  count={active().length}
-                  open={vm.isExpanded(sessionsKey())}
-                  onToggle={() => vm.toggleExpanded(sessionsKey())}
-                />
-              </Show>
-            </>
-          }
-          second={
-            <Show when={kind() === 'plan' && (props.node.branchLabel ?? props.node.branch)}>
-              {branch => (
-                <div
-                  class="truncate pl-[1.125rem] font-mono text-[10px] text-muted"
-                  title={`Branch ${branch()}`}
-                  data-testid="branch-name"
-                >
-                  {branch()}
-                </div>
-              )}
+            <Show when={count() > 1}>
+              <SubSessionCount
+                count={count()}
+                open={open()}
+                onToggle={() => vm.toggleExpanded(subtreeKey())}
+              />
             </Show>
           }
           onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
         />
-        <For each={props.node.campaigns}>
-          {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
-        </For>
-        <Show when={!vm.cards()}>
-          <Show
-            when={lone()}
-            fallback={<Nested expandKey={sessionsKey()} sessions={sessions()} depth={1} vm={vm} />}
-          >
-            {node => <SessionRow node={node()} depth={1} vm={vm} />}
+        <Show when={open()}>
+          <For each={props.node.campaigns}>
+            {campaign => <CampaignRow initiative={props.node} campaign={campaign} vm={vm} />}
+          </For>
+          <Show when={!vm.cards()}>
+            <For each={sessions()}>{node => <SessionRow node={node} depth={1} vm={vm} />}</For>
           </Show>
         </Show>
       </div>
@@ -900,7 +837,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             value={vm.query()}
             onChange={value => vm.setQuery(value)}
             facets={vm.facets()}
-            placeholder="Search history…"
+            placeholder="Filter branches… Type ? for help"
           />
         </div>
 

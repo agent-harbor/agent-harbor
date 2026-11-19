@@ -2422,10 +2422,13 @@ async fn webui_credentials_reach_data_endpoints_and_a_sandboxed_peer_gets_none()
 /// the sandboxed peer of
 /// [`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`]: the
 /// daemon's control socket to ask. Unset, the helper does nothing.
+#[cfg(target_os = "linux")]
 const MINT_PEER_SOCKET_ENV: &str = "AH_TEST_WEBUI_MINT_PEER_SOCKET";
 /// The daemon's PID, whose `/proc` entry the peer reports on.
+#[cfg(target_os = "linux")]
 const MINT_PEER_DAEMON_PID_ENV: &str = "AH_TEST_WEBUI_MINT_PEER_DAEMON_PID";
 /// The prefix of each line the peer reports.
+#[cfg(target_os = "linux")]
 const MINT_PEER_LINE: &str = "MINT-PEER ";
 
 /// Not a test of its own: the peer that

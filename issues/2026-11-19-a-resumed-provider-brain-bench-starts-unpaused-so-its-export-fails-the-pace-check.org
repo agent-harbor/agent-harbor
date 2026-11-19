@@ -1,0 +1,65 @@
+#+TITLE: A resumed provider brain bench starts unpaused, so its export fails the pace check
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by this commit; see Resolution
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/latency/brain_bench.py= (=bench_runs=), with the pace check of =check_brain_results.py= (=check_pace=) landed on 2026-11-19
+  :area: voice PoC latency bench (=brain_bench.py --browser chatgpt|grok=)
+  :END:
+
+* Expected
+
+  The operator's requirement (Q12, 2026-11-19): "The results checker must
+  enforce the 60-180 s pace between provider conversations, test first, so an
+  export with no pauses fails." The latency README ("Brain on the browser voice
+  paths") says the bench waits a random 60-180 s before every conversation
+  after the first. A bench resumed on the same =--stamp= (after it stopped
+  with exit 5 for the provider's usage limit, or on any rerun) is still the
+  same export, so its conversations after the export's first should be paced
+  too, and its export should pass =check_brain_results.py --browser <svc>=.
+
+* Observed
+
+  Not run against a provider; found by reading the code while landing the
+  checker's pace check. =bench_runs= counts conversations in a local
+  (=conversations = 0=) per invocation, so the first conversation of a
+  resumed bench records =paused_s= 0.0. =check_pace= orders the export's
+  conversations by =load_before.at= across the accepted runs and the
+  rejected attempts, and requires every one after the first to have paused
+  60-180 s. A provider export that was resumed therefore fails with
+  "<run>: paused 0 s before conversation N of M; each after the first must
+  pause 60-180 s", although in real time that conversation came hours after
+  the previous one (the limit's reset).
+
+* Proposed fix (as recorded)
+
+  In =brain_bench.bench_runs=, pause before the first conversation of a
+  resumed bench too (when =accepted_runs= or =last_attempt= shows earlier
+  conversations of the stamp), with a test in =tests/test_brain_browser.py=
+  next to =test_a_provider_bench_is_paced_like_a_person_by_default=. Not
+  done in the checker landing: it changes the bench, beyond that task.
+
+* Resolution
+
+  =brain_bench.bench_runs= starts its conversation count at the number of
+  conversations the stamp already has in the cache
+  (=stamp_conversations=: its runs and its rejected attempts, the records
+  =export= reads and =check_pace= orders), instead of at 0. A bench resumed
+  on the same =--stamp= therefore pauses within its pace before its first
+  conversation and records the pause; a fresh stamp's first conversation is
+  still unpaused, whatever other stamps the cache holds. The count is taken
+  from the files rather than from =accepted_runs= and =last_attempt=: the
+  first leaves out a run accepted before the bench recognised a refusal,
+  and the second sees only the runs in this invocation's plan, while
+  =check_pace= sees every conversation of the export.
+
+  The test =test_a_resumed_provider_bench_paces_its_first_conversation= in
+  =PoC/voice-mode/latency/tests/test_brain_browser.py= stops a grok bench
+  with the provider's usage limit (after an accepted run and the rejected
+  attempt, or after the rejected attempt alone), resumes it on the same
+  stamp, and requires the resumed first conversation to pause 60-180 s and
+  the export's pacing records from both invocations to pass =check_pace=;
+  then it starts a fresh stamp in the same cache and requires no pause
+  before its first conversation. It failed before the fix and fails again
+  with the fix reverted.

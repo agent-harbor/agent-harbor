@@ -765,10 +765,15 @@ m1-mini, per provider, 2 questions × 3 runs, in a `.noindex` checkout, from
 the desktop session's tmux (Claude Code and the managed profile are the
 operator's; the brain pinned to the stored account `account-B`). The
 conversations are paced like a person's (approved by the operator,
-2026-11-18): before every conversation after the first the bench waits a
-random 60–180 s (`--pace MIN-MAX`, the default for a provider; 0–0 for
+2026-11-18): before every conversation after the stamp's first (a bench
+resumed on the same `--stamp` pauses before its own first too) the bench
+waits a random 60–180 s (`--pace MIN-MAX`, the default for a provider; 0–0 for
 `local-test`), then the load guard's wait; the export records the range
-(`pace`) and each run's pause (`paused_s`), and the checker requires them:
+(`pace`) and each run's pause (`paused_s`), and the checker requires them.
+For a provider it also enforces the pace (the operator, 2026-11-19): the
+range must lie within 60–180 s, and every conversation after the bench's
+first, rejected attempts included, must have paused within it, so an export
+with no pauses fails; `local-test` is exempt:
 
 ```bash
 AH_BIN=<ah built from cc0707bb2f or later> AH_COMMIT=<its commit> AH_ACP_ACCOUNT=account-B \

@@ -14,11 +14,18 @@
  * expandable to the campaign's sessions and their sub-sessions, forks and
  * observed sub-agents (FM-AREQ20), and the branch's other sessions. A branch
  * with sessions and no plan is titled by its name. A session with no known
- * branch goes under its working directory ("~/ah (no branch)"). Branches with
- * a session waiting on the operator come first, then the most recently active.
+ * branch goes under its working directory ("~/ah (no branch)").
+ *
+ * The rows' order follows the inbox (the operator, 2026-11-19: "The ordering
+ * should roughly follow the inbox priorities if possible"): the most urgent
+ * inbox priority of a session waiting under the row (the effective priority
+ * that orders `GET /api/v1/inbox` and the InboxContext), then the number of
+ * sessions waiting, then the branch's name, a stable key, never the latest
+ * activity ("I don't want constant fights between which branch has the latest
+ * activity"). {@link calmBranchOrder} keeps that order calm between reads.
  */
 
-import type { Session } from '@agent-harbor/rest-client';
+import type { Session, SessionPriority } from '@agent-harbor/rest-client';
 
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 
@@ -92,6 +99,13 @@ export interface InitiativeNode {
   sessions?: SessionNode[];
   /** The most recent activity of a session under it (ISO 8601; absent: none known). */
   lastActivityAt?: string;
+  /**
+   * The most urgent inbox priority of a session waiting under it (absent:
+   * none waits): what orders the rows.
+   */
+  inboxPriority?: SessionPriority;
+  /** How many sessions under it wait on the operator (inbox items). */
+  waiting?: number;
 }
 
 export interface HomeTree {
@@ -134,6 +148,11 @@ function toConversationNode(c: ConversationSummary): ConversationNode {
   };
 }
 
+/** A forest's sessions, depth first. */
+function flatten(nodes: SessionNode[]): SessionNode[] {
+  return nodes.flatMap(n => [n, ...flatten(n.children)]);
+}
+
 function sumInbox(nodes: SessionNode[]): number {
   return nodes.reduce((n, s) => n + s.inbox + sumInbox(s.children), 0);
 }
@@ -174,10 +193,104 @@ function initiativeBranch(i: Initiative): { repo: string; branch: string } | nul
 const sameBranch = (a: { repo: string; branch: string }, b: { repo: string; branch: string }) =>
   a.branch === b.branch && (!a.repo || !b.repo || a.repo === b.repo);
 
+/** The inbox's levels, most urgent first; a row with none waiting comes after them all. */
+const PRIORITY_RANK: Record<SessionPriority, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
+
+/** A row's priority class: its inbox priority's rank, or 4 when nothing waits under it. */
+export function branchPriorityClass(row: Pick<InitiativeNode, 'inboxPriority'>): number {
+  return row.inboxPriority ? PRIORITY_RANK[row.inboxPriority] : 4;
+}
+
+/** The name a row sorts by: its branch as shown, else its title. */
+const branchSortName = (row: InitiativeNode) => row.branchLabel ?? row.branch ?? row.title;
+
+/**
+ * The Active branches' order: the inbox priority class, then the number of
+ * sessions waiting (more first), then branches before working directories,
+ * then the branch's name.
+ */
+export function compareBranchRows(a: InitiativeNode, b: InitiativeNode): number {
+  return (
+    branchPriorityClass(a) - branchPriorityClass(b) ||
+    (b.waiting ?? 0) - (a.waiting ?? 0) ||
+    // Branches before the working directories with no known branch.
+    Number(a.kind === 'workdir') - Number(b.kind === 'workdir') ||
+    branchSortName(a).localeCompare(branchSortName(b)) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+/** How long the Active branches keep their order while no row's priority class changes. */
+export const BRANCH_RESORT_MS = 60_000;
+
+/** What {@link calmBranchOrder} remembers between two builds of the tree. */
+export interface BranchOrderState {
+  /** The rows' ids, in the order shown. */
+  order: string[];
+  /** When the rows were last sorted (ms). */
+  sortedAt: number;
+  /** Each row's priority class when last seen. */
+  classes: ReadonlyMap<string, number>;
+}
+
+/**
+ * The order to show `rows` (sorted by {@link compareBranchRows}) in, calmly
+ * (the operator, 2026-11-19: "The reordering of branch rows should be slow"):
+ * the previous order is kept until {@link BRANCH_RESORT_MS} have passed since
+ * the last sort, or a row's priority class changes (a session starts waiting,
+ * or its priority changes), and only then re-sorted. Meanwhile a new row goes
+ * in at its sorted place among the kept ones, and a row that is gone leaves.
+ * Pure: `previous` is the last call's state.
+ */
+export function calmBranchOrder(
+  rows: readonly InitiativeNode[],
+  previous: BranchOrderState | null,
+  now: number,
+): { rows: InitiativeNode[]; state: BranchOrderState } {
+  const sorted = [...rows].sort(compareBranchRows);
+  const classes = new Map(rows.map(r => [r.id, branchPriorityClass(r)]));
+  const classChanged =
+    previous !== null &&
+    rows.some(r => {
+      const before = previous.classes.get(r.id);
+      return before !== undefined && before !== classes.get(r.id);
+    });
+  let order: string[];
+  let sortedAt: number;
+  if (previous === null || classChanged || now - previous.sortedAt >= BRANCH_RESORT_MS) {
+    order = sorted.map(r => r.id);
+    sortedAt = now;
+  } else {
+    const present = new Set(rows.map(r => r.id));
+    order = previous.order.filter(id => present.has(id));
+    const kept = new Set(order);
+    const rank = new Map(sorted.map((r, i) => [r.id, i]));
+    for (const row of sorted) {
+      if (kept.has(row.id)) continue;
+      // Before the first kept row that sorts after it.
+      const at = order.findIndex(id => rank.get(id)! > rank.get(row.id)!);
+      order.splice(at < 0 ? order.length : at, 0, row.id);
+      kept.add(row.id);
+    }
+    sortedAt = previous.sortedAt;
+  }
+  const byId = new Map(rows.map(r => [r.id, r]));
+  return {
+    rows: order.map(id => byId.get(id)!),
+    state: { order, sortedAt, classes },
+  };
+}
+
 export function buildHomeTree(input: {
   conversations: ConversationSummary[];
   initiatives: Initiative[];
   sessions: TreeSession[];
+  /**
+   * The inbox priority (the effective one, which orders the inbox) of a
+   * session waiting on the operator; absent or `undefined`: a session whose
+   * badge counts waiting requests is taken at `normal`.
+   */
+  inboxPriority?: (sessionId: string) => SessionPriority | undefined;
 }): HomeTree {
   const conversations = input.conversations
     .filter(c => c.state !== 'hidden')
@@ -325,18 +438,19 @@ export function buildHomeTree(input: {
       return a > l ? a : l;
     }, '');
     if (latest) row.lastActivityAt = latest;
+    // The sessions waiting under it, and the most urgent of their inbox priorities.
+    let waiting = 0;
+    let best: SessionPriority | undefined;
+    for (const session of forests.flatMap(f => flatten(f))) {
+      const level = input.inboxPriority?.(session.id) ?? (session.inbox > 0 ? 'normal' : undefined);
+      if (!level) continue;
+      waiting += 1;
+      if (!best || PRIORITY_RANK[level] < PRIORITY_RANK[best]) best = level;
+    }
+    row.waiting = waiting;
+    if (best) row.inboxPriority = best;
   }
-  // Waiting on the operator first, then the most recently active (stable:
-  // rows with no known activity keep the server's order).
-  const initiatives = rows
-    .map((row, index) => ({ row, index }))
-    .sort(
-      (a, b) =>
-        Number(b.row.inbox > 0) - Number(a.row.inbox > 0) ||
-        (b.row.lastActivityAt ?? '').localeCompare(a.row.lastActivityAt ?? '') ||
-        a.index - b.index,
-    )
-    .map(entry => entry.row);
+  const initiatives = [...rows].sort(compareBranchRows);
 
   return {
     conversations: {

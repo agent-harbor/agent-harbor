@@ -4164,6 +4164,22 @@ impl AgentLaunch {
             resume_native_session: matches!(agent, AgentSoftware::Claude)
                 .then(|| ah_agents::passthrough_args::claude_in_place_resume_id(&self.extra_args))
                 .flatten(),
+            // A Claude Code launch that forks a session under an id it names
+            // (`-- --resume S --fork-session --session-id F`, as the
+            // Manager's proxy-fed baseline forks) writes `F.jsonl`, which
+            // opens with S's copied history: the recorder follows it from
+            // the fork's own records only when it is told F
+            // (`specs/AHR-Event-Fusion.md`, rule 4, the fork exception).
+            fork_native_session: matches!(agent, AgentSoftware::Claude)
+                .then(|| ah_agents::passthrough_args::claude_fork_session_id(&self.extra_args))
+                .flatten(),
+            fork_native_origin: matches!(agent, AgentSoftware::Claude)
+                .then(|| {
+                    ah_agents::passthrough_args::claude_fork_session_id(&self.extra_args).and(
+                        ah_agents::passthrough_args::claude_continued_session_id(&self.extra_args),
+                    )
+                })
+                .flatten(),
             process_timeouts_mode: None,
             rows: None,
             headless,
@@ -8855,6 +8871,7 @@ from-env = ["DATABASE_URL"]
         let spec = ah_domain_types::manager_feed::ManagerFeedSpec {
             role: ah_domain_types::manager_feed::ManagerFeedRole::Baseline,
             baseline_conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".into(),
+            fork_conversation: None,
             state_dir: "/var/lib/ah/feed/conv".into(),
             fork_margin_blocks: 5,
             never_warm: false,

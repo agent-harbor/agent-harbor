@@ -205,8 +205,72 @@ impl Drop for Handle {
     }
 }
 
+/// `path` encoded as a NUL-terminated UTF-16 string for a raw Win32 file
+/// API call (`CreateFileW`, `GetFileAttributesW`, `SetFileAttributesW`, …),
+/// adding the `\\?\` extended-length prefix when (and only when) the path is
+/// long enough to need it.
+///
+/// `std::fs` does this automatically
+/// (`std::sys::windows::path::maybe_verbatim`): Win32 file APIs enforce
+/// `MAX_PATH` (260 UTF-16 code units, including the terminating NUL) UNLESS
+/// the path carries the `\\?\` prefix, which bypasses that limit (and the
+/// drive-relative / `.` / `..` / 8.3-alias resolution that goes with it —
+/// see
+/// <https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation>).
+/// Every call in this module goes straight to the Win32 API (it needs a raw
+/// `HANDLE`, or a one-shot query, outside of `std::fs`'s abstractions), so
+/// none of them get that for free.
+///
+/// This matters in particular for an **overlay-backed cache** object's
+/// backstore path (`FsCore::overlay_cache_upper_path`), which nests the
+/// cache file's ENTIRE original absolute path a second time under the
+/// session backstore root (see that function's doc comment) — pushing an
+/// otherwise unremarkable host path past 260 UTF-16 units on a sufficiently
+/// deep or long-named temp root. Unprefixed, the Win32 call then failed
+/// `ERROR_PATH_NOT_FOUND` (`CreateFileW`) or simply reported the object
+/// missing (`GetFileAttributesW`), which — for `CreateFileW` via
+/// `agentharborfs-daemon`'s `windows_fd_open` — is mapped to `ENOENT` and
+/// then to `STATUS_OBJECT_NAME_NOT_FOUND`: indistinguishable, from the
+/// sandboxed process's point of view, from "this file genuinely doesn't
+/// exist", even though the path is perfectly valid and NTFS/ReFS support it
+/// fine once asked the right way. Not specific to any drive letter: purely
+/// a function of the resulting path's length. agent-harbor-pm
+/// `issues/2026-10-14-overlay-cache-creates-fail-object-name-not-found-when-the-session-is-on-c.md`.
+///
+/// Below the threshold the path is passed through unprefixed, preserving
+/// the host-faithful handling of a trailing dot/space in the final
+/// component (verbatim paths take such a component literally instead of
+/// stripping it, per the same Microsoft Learn article) for the overwhelming
+/// majority of opens, which never come close to the limit.
+pub fn long_path_wide(path: &Path) -> Vec<u16> {
+    // The practical ceiling Win32 enforces without the verbatim prefix is
+    // 260 UTF-16 code units INCLUDING the terminating NUL (`MAX_PATH`);
+    // anything at or above that must opt into `\\?\`.
+    const MAX_PATH_UNITS: usize = 260;
+    let plain: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if plain.len() + 1 < MAX_PATH_UNITS {
+        let mut out = plain;
+        out.push(0);
+        return out;
+    }
+    let spelled = path.to_string_lossy();
+    if spelled.starts_with(r"\\?\") || spelled.starts_with(r"\\.\") {
+        // Already verbatim/device-namespaced: nothing to add.
+        let mut out = plain;
+        out.push(0);
+        return out;
+    }
+    let prefixed = match spelled.strip_prefix(r"\\") {
+        // UNC: `\\server\share\...` -> `\\?\UNC\server\share\...`.
+        Some(rest) => format!(r"\\?\UNC\{rest}"),
+        // Drive-absolute: `C:\...` -> `\\?\C:\...`.
+        None => format!(r"\\?\{spelled}"),
+    };
+    prefixed.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    long_path_wide(path)
 }
 
 /// Open `path` itself (a link is not followed) for metadata queries, as

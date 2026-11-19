@@ -134,6 +134,12 @@
           rev = "e6c2c57710ef913763614c1070a932de73ea91ab";
           hash = "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=";
         };
+        # The oq CLI package, from the same repository and revision as
+        # `org-query` (crates/ah-bundled-oq), so the same source hash.
+        "org-query-cli-0.1.0" = {
+          rev = "e6c2c57710ef913763614c1070a932de73ea91ab";
+          hash = "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=";
+        };
         "tokio-1.52.3" = {
           rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
           hash = "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=";
@@ -210,18 +216,20 @@
       # packages run as a subprocess (`js-libs/milestones-file`,
       # `packages/workflow-sdk/src/manager-journal.ts`; operator decision
       # 2026-11-08, ah-lib/specs/Milestones-Files.md § "Declarative
-      # Org-Document Schema & oq"). It is built from the SAME source the Rust
-      # side links as `org-query`: the URL and revision come from that crate's
-      # Cargo.lock entry and the source hash from `gitDeps` above (already
-      # checked against the lock), so the CLI and the crate cannot drift apart:
-      # a pin move is the Cargo.lock change, the `gitDeps` source hash and the
-      # `cargoHash` below.
+      # Org-Document Schema & oq").
       #
-      # `cargoHash` vendors oq's own Cargo.lock (registry crates only) without
-      # import-from-derivation. When the pin moves and this hash is not
-      # updated, cargoSetupHook refuses the build because the vendored
-      # Cargo.lock differs from the source's, so a stale hash cannot silently
-      # build the previous dependency set.
+      # Both builds below are ordinary workspace Rust packages (operator
+      # decision 2026-11-19): the workspace source, the workspace lock
+      # policy (`workspaceCargoLock`) and the shared registry policy, so
+      # tests/cargo_registry_contract.py inventories them like every other
+      # consumer. `cargo build --package org-query-cli --bin oq` builds the
+      # CLI package's binary on the workspace source (without the WebUI
+      # bundle, which oq does not embed: `rustWorkspaceSourceWithoutWebui`)
+      # from this workspace's Cargo.lock, where
+      # crates/ah-bundled-oq keeps it at the revision `ah` links as
+      # `org-query`; `gitDeps` above holds the source hash of that revision,
+      # checked against the lock. A pin move is the Cargo.lock change and the
+      # two `gitDeps` revisions and hashes, nothing else.
       #
       # Every packaged `ah` runtime ships this `oq` beside the `ah` executable
       # (operator decision 2026-11-15): `ahPostInstall` installs it into
@@ -235,85 +243,81 @@
       # (the Windows and cargo-built payloads), and refused in the same cases:
       # anything but one git-sourced `org-query` entry whose requested `?rev=` is
       # the resolved full commit `#<rev>` is an evaluation error, never a guess.
-      oqLockEntry =
+      # The CLI package must come from that same source, so the binary and the
+      # library `ah` links cannot drift apart.
+      oqLockEntries =
         let
-          entries = lib.filter (
-            package: package.name == "org-query" && lib.hasPrefix "git+" (package.source or "")
-          ) (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
-          entry =
+          lockPackages = (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+          gitEntry =
+            name:
+            let
+              entries = lib.filter (
+                package: package.name == name && lib.hasPrefix "git+" (package.source or "")
+              ) lockPackages;
+            in
             if lib.length entries == 1 then
               lib.head entries
             else
-              throw "nix/packages.nix: Cargo.lock must have exactly one git-sourced org-query entry, found ${toString (lib.length entries)}";
-          resolved = lib.last (lib.splitString "#" entry.source);
-          pinned = builtins.match "git\\+[^?#]+\\?rev=([0-9a-f]{40})#([0-9a-f]{40})" entry.source;
+              throw "nix/packages.nix: Cargo.lock must have exactly one git-sourced ${name} entry, found ${toString (lib.length entries)}";
+          library = gitEntry "org-query";
+          cli = gitEntry "org-query-cli";
+          resolved = lib.last (lib.splitString "#" library.source);
+          pinned = builtins.match "git\\+[^?#]+\\?rev=([0-9a-f]{40})#([0-9a-f]{40})" library.source;
         in
         if
-          pinned != null && lib.elemAt pinned 0 == lib.elemAt pinned 1 && lib.elemAt pinned 1 == resolved
+          !(pinned != null && lib.elemAt pinned 0 == lib.elemAt pinned 1 && lib.elemAt pinned 1 == resolved)
         then
-          entry
+          throw "nix/packages.nix: org-query is not pinned to one full commit revision: ${library.source}"
+        else if cli.source != library.source || cli.version != library.version then
+          throw "nix/packages.nix: Cargo.lock has org-query-cli ${cli.version} from ${cli.source}, not org-query's ${library.version} from ${library.source}"
         else
-          throw "nix/packages.nix: org-query is not pinned to one full commit revision: ${entry.source}";
-      oqSource = pkgs.fetchgit {
-        # `git+<url>?rev=<rev>#<rev>`
-        url = lib.removePrefix "git+" (lib.head (lib.splitString "?" oqLockEntry.source));
-        rev = lockGitRevs."org-query-${oqLockEntry.version}";
-        inherit (gitDeps."org-query-${oqLockEntry.version}") hash;
+          { inherit library cli; };
+      oqLockEntry = oqLockEntries.library;
+      oqBuildFlags = [
+        "--package"
+        "org-query-cli"
+        "--bin"
+        "oq"
+      ];
+      oqMeta = {
+        description = "Query, edit and validate Org documents (jq for Org)";
+        homepage = "https://github.com/agent-harbor/oq";
+        license = lib.licenses.asl20;
+        mainProgram = "oq";
       };
-      mkOq =
-        {
-          rustPlatform,
-          pname ? "oq",
-          extraAttrs ? { },
-        }:
-        rustPlatform.buildRustPackage (
-          {
-            inherit pname;
-            inherit (oqLockEntry) version;
-            src = oqSource;
-            # oq's own Cargo.lock lists registry crates only, so the vendored
-            # set (and this hash) is the same for every platform and linkage.
-            cargoHash = "sha256-JsXkoTBZZtbwLUQp/gBBprz7mG9NCO01dndXLn5XfQw=";
-            # The CLI package is `org-query-cli`; its binary is `oq`.
-            cargoBuildFlags = [
-              "-p"
-              "org-query-cli"
-            ];
-            # oq's own suite runs in its repository's CI; here it would only
-            # re-test a reviewed, published revision on every dev-shell build.
-            doCheck = false;
-            meta = {
-              description = "Query, edit and validate Org documents (jq for Org)";
-              homepage = "https://github.com/agent-harbor/oq";
-              license = lib.licenses.asl20;
-              mainProgram = "oq";
-            };
-          }
-          // extraAttrs
-        );
-      oq = mkOq { rustPlatform = workspaceRustPlatform; };
+      oq = workspaceRustPlatform.buildRustPackage {
+        pname = "oq";
+        inherit (oqLockEntries.cli) version;
+        src = rustWorkspaceSourceWithoutWebui;
+        cargoLock = workspaceCargoLock;
+        cargoBuildFlags = oqBuildFlags;
+        # oq's own suite runs in its repository's CI; here it would only
+        # re-test a reviewed, published revision on every dev-shell build.
+        doCheck = false;
+        passthru.orgQuerySource = oqLockEntries.cli.source;
+        meta = oqMeta;
+      };
       # The same pinned `oq`, linked fully statically against musl, for the
       # packages that run on a stock (non-Nix) Linux: the nfpm packages
       # (scripts/build-lightweight-packages.sh) and the Electron Linux CLI
       # payload (scripts/stage-electron-linux-portable-cli.sh). oq is pure
       # Rust, so no static C libraries are needed. Built for this host's
       # architecture, like `llm-api-proxy-musl`.
-      oq-musl = mkOq {
-        rustPlatform = workspaceStaticRustPlatform;
+      oq-musl = workspaceStaticRustPlatform.buildRustPackage {
         pname = "oq-musl";
-        extraAttrs = {
-          CARGO_BUILD_TARGET = muslRustTarget;
-          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
-          meta = {
-            description = "Query, edit and validate Org documents (musl static build)";
-            homepage = "https://github.com/agent-harbor/oq";
-            license = lib.licenses.asl20;
-            mainProgram = "oq";
-            platforms = [
-              "x86_64-linux"
-              "aarch64-linux"
-            ];
-          };
+        inherit (oqLockEntries.cli) version;
+        src = rustWorkspaceSourceWithoutWebui;
+        cargoLock = workspaceCargoLock;
+        cargoBuildFlags = oqBuildFlags;
+        doCheck = false;
+        CARGO_BUILD_TARGET = muslRustTarget;
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+        meta = oqMeta // {
+          description = "Query, edit and validate Org documents (musl static build)";
+          platforms = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
         };
       };
       # `oq` links no Agent Harbor crate, so it has no build channel
@@ -583,7 +587,11 @@
       # submodule directory. The root flake source can omit submodule contents,
       # but production packages still need these path dependencies when
       # compiling ah-cli via ah-rest-server.
-      rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } ''
+      # The workspace source without the WebUI bundle: the platform crates
+      # overlaid as below, nothing else. `oq` builds from it (it embeds no
+      # WebUI), so it does not depend on the WebUI build; every other Rust
+      # package takes `rustWorkspaceSource`, which adds the bundle.
+      rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal "ah-rust-workspace-src-no-webui" { } ''
               cp -a ${rustWorkspaceFilesetSource} "$out"
               chmod -R u+w "$out"
               mkdir -p "$out/platform/crates"
@@ -632,14 +640,18 @@
                   '  "crates/ah-rest-server",
         "platform/crates/ah-admin-api",'
               fi
+      '';
+      rustWorkspaceSource = pkgs.runCommandLocal "ah-rust-workspace-src" { } ''
+        cp -a ${rustWorkspaceSourceWithoutWebui} "$out"
+        chmod -R u+w "$out"
 
-              # Overlay the WebUI CSR bundle at the exact path rust-embed reads
-              # (webui/app/dist/client). `webuiClientDir` is either the git-tracked
-              # tree (CI fast path) or the hermetic Nix build (from-source path), so
-              # every rust derivation that uses this source embeds the WebUI.
-              mkdir -p "$out/webui/app/dist/client"
-              cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"
-              chmod -R u+w "$out/webui/app/dist/client"
+        # Overlay the WebUI CSR bundle at the exact path rust-embed reads
+        # (webui/app/dist/client). `webuiClientDir` is either the git-tracked
+        # tree (CI fast path) or the hermetic Nix build (from-source path), so
+        # every rust derivation that uses this source embeds the WebUI.
+        mkdir -p "$out/webui/app/dist/client"
+        cp -a ${webuiClientDir}/. "$out/webui/app/dist/client/"
+        chmod -R u+w "$out/webui/app/dist/client"
       '';
 
       # The scheduled cleanup of the shared cargo-target root (#692;
@@ -3368,7 +3380,7 @@
                 text app.cliPortable.buildCommand
               ))
             ) [ darwinApp ];
-            oqPinned = darwinPackages.oq.src.rev == (lib.last (lib.splitString "#" oqLockEntry.source));
+            oqPinned = darwinPackages.oq.orgQuerySource == oqLockEntry.source;
           in
           assert lib.assertMsg recordsSameBuildCli
             "the aarch64-darwin app does not record ${expectedSameBuildCli} (packages.aarch64-darwin.ah of this revision) as its same-build CLI (--same-build-cli in nix/macos-app.nix)";

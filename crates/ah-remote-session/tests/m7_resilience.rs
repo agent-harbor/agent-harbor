@@ -527,3 +527,151 @@ async fn remote_session_no_orphans_after_kill() {
          remote_artifacts_gone={remote_artifacts_gone} (sockets and deployed binary removed)"
     );
 }
+
+/// Poll the remote daemon's liveness through an independent SSH connection.
+async fn daemon_is_alive(probe: &SshRemoteExecutor, daemon_pid: u32) -> bool {
+    probe
+        .exec(
+            &format!("kill -0 {daemon_pid} 2>/dev/null && echo alive || echo dead"),
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|out| out.stdout_trimmed() == "alive")
+        .unwrap_or(false)
+}
+
+/// A managed session that is open but idle — its agent still starting, or a
+/// loaded host delaying the first routed command — must not lose its daemon to
+/// the idle timeout (SSH-Remote-Sessions §7 "Managed timeout policy"; the
+/// regression behind the remote agent matrix's `Connection refused` cells).
+///
+/// The session is opened with a 2 s idle timeout and then left with no FS or
+/// command-exec traffic for three times that long. Before the session hold the
+/// daemon idled out in that window and the first command found its socket
+/// refused. Now the command still runs through the daemon and lands on the
+/// remote disk. Releasing the hold restores the bound: with nothing connected
+/// the daemon reclaims itself within the timeout.
+///
+/// @tag ah-remote-session ssh-remote-sessions m7 loopback layer2 lifecycle idle-timeout
+/// @spec specs/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_session_outlives_idle_timeout_until_its_first_command() {
+    let mut log = TestLog::new("held_session_outlives_idle_timeout_until_its_first_command");
+    use_short_socket_tmpdir();
+    let sshd = LocalSshd::start().expect("local sshd fixture");
+    let daemon = require_daemon();
+    let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
+        .await
+        .expect("probe executor");
+
+    let workdir = tempfile::Builder::new()
+        .prefix("ah-m7-hold-")
+        .tempdir_in("/tmp")
+        .expect("create remote workdir");
+    let workdir_path = workdir.path().canonicalize().expect("canonical workdir");
+
+    const IDLE_TIMEOUT_SECS: u64 = 2;
+    let mut session = RemoteSession::open(RemoteSessionConfig {
+        host: sshd.remote_host(),
+        ssh_config: sshd.ssh_config(),
+        daemon_binary: daemon,
+        fs_shim_binary: None,
+        idle_timeout_secs: Some(IDLE_TIMEOUT_SECS),
+        mode: ServerMode::InPlace,
+        workdir: Some(workdir_path.display().to_string()),
+        provision_source: Default::default(),
+        command_exec_nonce: None,
+    })
+    .await
+    .expect("open remote session");
+    let daemon_pid = session.daemon_pid();
+    let local_cmd = session.local_command_exec_socket().to_path_buf();
+    log.record(format!(
+        "opened pid={daemon_pid} workdir={} local_cmd={}",
+        workdir_path.display(),
+        local_cmd.display()
+    ));
+    assert!(
+        session.holds_daemon(),
+        "an open managed session must hold the daemon's idle clock"
+    );
+
+    // The delayed first command: no traffic at all for 3x the idle timeout.
+    tokio::time::sleep(Duration::from_secs(3 * IDLE_TIMEOUT_SECS)).await;
+    let alive_after_wait = daemon_is_alive(&probe, daemon_pid).await;
+    log.record(format!("daemon alive after idle wait: {alive_after_wait}"));
+    assert!(
+        alive_after_wait,
+        "the daemon idled out while its session was still open"
+    );
+    assert!(session.holds_daemon(), "the hold must still be connected");
+
+    // The first routed command reaches the daemon and runs on the remote disk.
+    let marker = workdir_path.join("held-marker");
+    let mut stream = UnixStream::connect(&local_cmd).await.expect("connect command-exec");
+    {
+        let req = SpawnRequest::new(
+            "sh",
+            &["-c".to_string(), "printf held > held-marker".to_string()],
+            &[],
+            None,
+            80,
+            24,
+        );
+        let (mut rd, mut wr) = stream.split();
+        req.write_to(&mut wr).await.expect("send SpawnRequest");
+        let ack = SpawnAck::read_from(&mut rd).await.expect("read SpawnAck");
+        log.record(format!(
+            "spawn ack ok={} error={:?}",
+            ack.ok,
+            ack.error_str()
+        ));
+        assert!(ack.ok, "remote spawn must succeed: {}", ack.error_str());
+    }
+    let marker_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < marker_deadline && !marker.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let contents = fs::read_to_string(&marker).unwrap_or_default();
+    log.record(format!("marker contents: {contents:?}"));
+    assert_eq!(
+        contents, "held",
+        "the first command must run through the daemon"
+    );
+    drop(stream);
+
+    // Releasing the hold restores the bound: nothing is connected, so the
+    // daemon reclaims itself after the idle timeout.
+    session.release_hold();
+    assert!(
+        !session.holds_daemon(),
+        "a released session no longer holds the daemon"
+    );
+
+    // Over a healthy transport `ensure_connected` retakes a missing hold on the
+    // existing forwards (the local socket paths do not change), then the hold
+    // is released again for the reclaim check below.
+    session.ensure_connected().await.expect("retake the session hold");
+    assert!(
+        session.holds_daemon(),
+        "ensure_connected must retake a released hold"
+    );
+    session.release_hold();
+
+    let mut daemon_gone = false;
+    let gone_deadline = Instant::now() + Duration::from_secs(IDLE_TIMEOUT_SECS + 15);
+    while Instant::now() < gone_deadline {
+        if !daemon_is_alive(&probe, daemon_pid).await {
+            daemon_gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    log.record(format!("daemon gone after release: {daemon_gone}"));
+    assert!(
+        daemon_gone,
+        "with the hold released and no connection open, the idle timeout must reclaim the daemon"
+    );
+
+    let _ = session.close().await;
+}

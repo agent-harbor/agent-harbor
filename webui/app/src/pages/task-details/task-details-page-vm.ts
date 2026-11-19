@@ -8,6 +8,9 @@
  * mechanically from the route component so behaviour is unchanged.
  */
 
+import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
+import { attachmentsNote, createComposerAttachments } from './composer-attachments';
+import { agentDisplayName } from '../../viewmodel/agent-display-name';
 import type { StepUpRequirement } from '../../lib/data-access';
 import {
   createSignal,
@@ -22,6 +25,8 @@ import {
   type Setter,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
+import { createModelSwitchVM, type ModelSwitchVMOptions } from './session-models';
+import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
@@ -88,7 +93,6 @@ import type {
   AgentHarborFsBranchDiffResponse,
   SessionDiffResponse,
   SessionFileMetadata,
-  SemanticSearchStatusResponse,
   Session,
   SessionEvent,
   SnapshotDiffFileStat,
@@ -324,6 +328,14 @@ export interface TaskDetailsPageOptions {
   filesListPinned?: boolean;
   /** The right sidebar's category to open on instead of what needs the operator (a story's). */
   reviewTab?: SidebarTabId;
+  /** The top bar pie's popup (the milestones and the sessions) opens with the page (a story's). */
+  progressOpen?: boolean;
+  /** The feedback request whose form opens with the page (a story's). */
+  openFeedbackId?: string;
+  /** The model dialog opens with the page, at a step (a story's). */
+  modelDialog?: ModelSwitchVMOptions;
+  /** The centre group's spend or context popup opens with the page (a story's). */
+  usagePopup?: 'cost' | 'context';
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -376,8 +388,22 @@ export function createTaskDetailsPageVM(
   const browserTaskId = createMemo(() => (clientMounted() ? taskId() : undefined));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
-  const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
-  const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
+  /**
+   * The open feedback request whose form is open above the instructions card
+   * (the operator, 2026-11-19: the changes sidebar's "Needs you" strip gives
+   * way to rows in the centre column); null: none.
+   */
+  const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(
+    options.openFeedbackId ?? null,
+  );
+  /** The composer's attachments: picked files and recorded voice clips. */
+  const composer = createComposerAttachments(services.voice);
+  /**
+   * The agents the composer's messages go to, chosen in the spend popup (the
+   * operator, 2026-11-19: "The choice of agents is nested inside the popup menu
+   * for the money spend").
+   */
+  const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
   const [isTaskListVisible, setTaskListVisible] =
     options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
   // The files sidebar is per session and lives in the store the viewer owns, above
@@ -408,8 +434,6 @@ export function createTaskDetailsPageVM(
   >('idle');
   const [exportingFormat, setExportingFormat] = createSignal<PageExportFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
-  const [semanticIndexStatus, setSemanticIndexStatus] =
-    createSignal<SemanticSearchStatusResponse | null>(null);
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
   const [streamTerminalSessionId, setStreamTerminalSessionId] = createSignal<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
@@ -1071,7 +1095,7 @@ export function createTaskDetailsPageVM(
       })),
     }));
   });
-  const [showTaskProgress, setShowTaskProgress] = createSignal(false);
+  const [showTaskProgress, setShowTaskProgress] = createSignal(options.progressOpen ?? false);
 
   // Fetch pending feedback from the REST API
   const [feedbackData, { refetch: refetchFeedback }] = createResource(
@@ -1213,20 +1237,51 @@ export function createTaskDetailsPageVM(
   const workspaceName = createMemo(() =>
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
-  /** The session's branch, for the breadcrumb's copy button (the April design). */
+  /** The session's branch, which the status bar shows (selectable, to copy). */
   const branchName = createMemo(() => task()?.vcs?.branch ?? null);
-  const [branchCopied, setBranchCopied] = createSignal(false);
+  // The pie popup's copy-branch button (the operator, 2026-11-19), over the
+  // injected clipboard; its outcome shows for a moment.
+  const [branchCopy, setBranchCopy] = createSignal<'idle' | 'copied' | 'failed'>('idle');
+  let branchCopyTimer: ReturnType<typeof setTimeout> | undefined;
   const copyBranchName = async () => {
     const branch = branchName();
-    if (!branch || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    if (!branch || !services.clipboard) return;
+    let outcome: 'copied' | 'failed';
     try {
-      await navigator.clipboard.writeText(branch);
-      setBranchCopied(true);
-      setTimeout(() => setBranchCopied(false), 1500);
+      await services.clipboard.writeText(branch);
+      outcome = 'copied';
     } catch {
-      // The clipboard refused (no permission): nothing to undo.
+      outcome = 'failed';
     }
+    setBranchCopy(outcome);
+    if (branchCopyTimer) clearTimeout(branchCopyTimer);
+    branchCopyTimer = setTimeout(() => setBranchCopy('idle'), 1500);
   };
+  onCleanup(() => {
+    if (branchCopyTimer) clearTimeout(branchCopyTimer);
+  });
+  const canCopyBranch = () => !!services.clipboard;
+
+  // The main session's model (the instructions card's centre group, the
+  // operator 2026-11-19): its dialog, and the spend per model with the
+  // sub-agents, over the injected model service.
+  const modelSwitch = createModelSwitchVM(
+    services.models,
+    () => focusedSessionId(),
+    options.modelDialog ?? {},
+  );
+  createEffect(
+    on(
+      () => focusedSessionId(),
+      id => {
+        if (!id || !services.models) return;
+        void modelSwitch.load();
+        void modelSwitch.loadSpend();
+      },
+    ),
+  );
+  /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
+  const agentName = createMemo(() => agentDisplayName(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
@@ -1281,16 +1336,6 @@ export function createTaskDetailsPageVM(
     // event, so the card (and whether its details are open) stays.
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
-
-  // Fetch semantic index status when workspace path is available
-  createEffect(() => {
-    const wp = workspacePath();
-    if (!wp) return;
-    services.api
-      .getSemanticSearchStatus(wp)
-      .then(s => setSemanticIndexStatus(s))
-      .catch(() => setSemanticIndexStatus(null));
-  });
 
   /**
    * Parse a unified diff string into a map of file path -> diff content.
@@ -1519,6 +1564,14 @@ export function createTaskDetailsPageVM(
 
   const pendingFeedbackCount = createMemo(() => settledList(pendingFeedbackItems).length);
 
+  /** The focused session's open feedback requests (a request naming no session is the task's). */
+  const focusedFeedbackRequests = createMemo((): FeedbackResponseItem[] => {
+    const focused = focusedSessionId();
+    return pendingFeedbackItems().filter(
+      item => !item.sessionId || !focused || item.sessionId === focused,
+    );
+  });
+
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();
     if (!currentTask || currentTask.id !== focusedSessionId()) return [];
@@ -1617,20 +1670,36 @@ export function createTaskDetailsPageVM(
     return services.api.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
   };
 
-  const handleFeedbackRespond = async (feedbackId: string, response: unknown) => {
+  // Why the last answer to a feedback request was not recorded (shown in its
+  // form, which stays open so the answer can be sent again).
+  const [feedbackError, setFeedbackError] = createSignal<{ id: string; message: string } | null>(
+    null,
+  );
+  /** Sends an answer; true once the server recorded it. */
+  const handleFeedbackRespond = async (feedbackId: string, response: unknown): Promise<boolean> => {
     const id = taskScopedId();
-    if (!id) return;
+    if (!id) return false;
     try {
       await services.api.respondToFeedback(id, feedbackId, { response });
+      setFeedbackError(null);
       refetchFeedback();
+      return true;
     } catch (error) {
-      console.error('Failed to respond to feedback:', error);
+      setFeedbackError({
+        id: feedbackId,
+        message: describeApiError(error, 'The answer was not recorded'),
+      });
+      return false;
     }
   };
 
-  const handleSubmitPrompt = async (text: string) => {
+  const handleSubmitPrompt = async (typed: string) => {
     const sessionId = focusedSessionId();
     if (!sessionId) return;
+    // The composer's attachments ride along as a named line (the prompt route
+    // takes text only), and leave the composer once the message is sent.
+    const note = attachmentsNote(composer.attachments());
+    const text = note ? `${typed}\n\n${note}` : typed;
 
     setPromptSubmissionState('submitting');
     try {
@@ -1644,6 +1713,7 @@ export function createTaskDetailsPageVM(
         setSelectedSessionId(response.id);
         setSelectedBranchId(response.branchId);
         setPendingBranchPoint(null);
+        composer.clear();
         refetchTaskSessions();
         refetchSessionTimeline();
         setPromptSubmissionState('confirmed');
@@ -1652,6 +1722,7 @@ export function createTaskDetailsPageVM(
       }
 
       const response = await services.api.promptSession(sessionId, text);
+      if (response.accepted) composer.clear();
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
     } catch (error) {
@@ -2092,6 +2163,28 @@ export function createTaskDetailsPageVM(
     api: services.api,
   });
 
+  /**
+   * The top bar search's completions (the operator, 2026-11-19: a dropdown
+   * under the box, not a modal): the workspace's semantic index, through the
+   * injected API (the stand-in's index over the fixture in Storybook).
+   */
+  const searchCompletions = async (query: string): Promise<SearchCompletion[]> => {
+    const path = workspacePath();
+    if (!path) return [];
+    const response = await services.api.semanticSearch({ workspacePath: path, query, limit: 8 });
+    return response.results.map(result => ({
+      id: result.document.id,
+      title: result.document.title ?? result.document.sourcePath,
+      detail: result.snippet
+        ? `${result.document.sourcePath} · ${result.snippet}`
+        : result.document.sourcePath,
+      kind: result.document.docType,
+    }));
+  };
+  /** Opens a completion: its file, as a link to it would. */
+  const openSearchCompletion = (completion: SearchCompletion) =>
+    handleOpenFileLink({ path: completion.id });
+
   // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
   // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
   // answers lives as long as the page. Paths resolve in the focused session's
@@ -2208,11 +2301,14 @@ export function createTaskDetailsPageVM(
     handleBranchSelection,
     handleConversationExport,
     handleFeedbackRespond,
+    feedbackError,
     handleFileClick,
     handleHealthChipActivate,
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    searchCompletions,
+    openSearchCompletion,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -2250,7 +2346,6 @@ export function createTaskDetailsPageVM(
     scrubberTimeline,
     searchQuery,
     selectedBranchId,
-    semanticIndexStatus,
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
     sessionFootprint,
@@ -2274,8 +2369,10 @@ export function createTaskDetailsPageVM(
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
     setSearchQuery,
-    setShowFeedbackPanel,
-    setShowSemanticSearch,
+    setOpenFeedbackId,
+    composer,
+    composerModels,
+    setComposerModels,
     setShowSnapshotBrowser,
     setStatusFilter,
     setStreamTerminalSessionId,
@@ -2283,8 +2380,8 @@ export function createTaskDetailsPageVM(
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
-    showFeedbackPanel,
-    showSemanticSearch,
+    openFeedbackId,
+    focusedFeedbackRequests,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -2317,8 +2414,12 @@ export function createTaskDetailsPageVM(
     workspaceName,
     workspacePath,
     branchName,
-    branchCopied,
+    branchCopy,
     copyBranchName,
+    canCopyBranch,
+    modelSwitch,
+    usagePopup: options.usagePopup,
+    agentName,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
