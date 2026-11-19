@@ -23,6 +23,35 @@ const HEATMAP_RAMP: [char; 5] = [' ', '░', '▒', '▓', '█'];
 /// screen (X7c): one row for the container's tab strip plus content rows.
 const PLUGIN_PANEL_HEIGHT: u16 = 7;
 
+/// Split the screen's inner area (inside its border) into its rows: the scope
+/// tabs, a spacer and the metric sections, and, behind `experimental.plugins`,
+/// the plugin panel band and the host status bar below them.
+fn screen_chunks(inner: Rect, has_plugins: bool) -> std::rc::Rc<[Rect]> {
+    if has_plugins {
+        // Behind `experimental.plugins`: reserve a bottom band for the plugin
+        // panel container plus a one-row host-managed status bar for the slot.
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),                   // scope tabs
+                Constraint::Length(1),                   // spacer
+                Constraint::Min(1),                      // metric sections
+                Constraint::Length(PLUGIN_PANEL_HEIGHT), // plugin panel container
+                Constraint::Length(1),                   // host status bar (slot)
+            ])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // scope tabs
+                Constraint::Length(1), // spacer
+                Constraint::Min(1),    // metric sections
+            ])
+            .split(inner)
+    }
+}
+
 /// Render the Analytics screen into `area`.
 ///
 /// Takes `&mut` because, when `experimental.plugins` is on, the plugin panel
@@ -47,30 +76,7 @@ pub fn render_analytics_screen(
     frame.render_widget(block, area);
 
     let has_plugins = view_model.plugin_surface().is_some();
-
-    let chunks = if has_plugins {
-        // Behind `experimental.plugins`: reserve a bottom band for the plugin
-        // panel container plus a one-row host-managed status bar for the slot.
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),                   // scope tabs
-                Constraint::Length(1),                   // spacer
-                Constraint::Min(1),                      // metric sections
-                Constraint::Length(PLUGIN_PANEL_HEIGHT), // plugin panel container
-                Constraint::Length(1),                   // host status bar (slot)
-            ])
-            .split(inner)
-    } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // scope tabs
-                Constraint::Length(1), // spacer
-                Constraint::Min(1),    // metric sections
-            ])
-            .split(inner)
-    };
+    let chunks = screen_chunks(inner, has_plugins);
 
     render_scope_tabs(frame, view_model, chunks[0], theme);
     render_sections(frame, view_model.current_view(), chunks[2], theme);
