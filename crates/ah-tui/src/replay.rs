@@ -15,7 +15,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 /// Replay a recorded agent session
 #[derive(Parser, Debug, Clone)]
@@ -68,6 +67,16 @@ pub struct ReplayArgs {
     /// (`specs/ah-agent-record.md` §3).
     #[arg(long, value_enum, hide = true)]
     pub gutter: Option<CliGutterPosition>,
+
+    /// The version line of the `ah` binary that runs this replay, as
+    /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
+    /// `long_version_string`): the viewer's version item and its version
+    /// popup's `This machine` row show it
+    /// (`specs/Session-Viewer-Status-Bar.md` § Version popup, "In a
+    /// replay"). Set in process by that binary, as for `RecordArgs`, never a
+    /// flag; `None` reads `unknown`.
+    #[arg(skip)]
+    pub ah_version: Option<String>,
 }
 
 /// Execute the replay command
@@ -86,7 +95,7 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         print_metadata(&ahr_path).await?;
     } else if args.viewer {
         // Interactive viewer mode: load recording into live viewer
-        run_viewer_mode(&ahr_path).await?;
+        run_viewer_mode(&ahr_path, args.ah_version.as_deref()).await?;
     } else if args.fast {
         // Fast-forward replay: immediately show final state
         let until_ts_ns = args.at.as_deref().map(parse_moment_ns).transpose()?;
@@ -214,56 +223,29 @@ pub fn write_final_state(
     Ok(())
 }
 
-/// Run the viewer in interactive mode for testing
-async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
-    // First replay the recording to get the final terminal state
-    let replay_result =
-        replay_ahr_file(ahr_path).context("Failed to replay recording for viewer")?;
-
-    // Create a TerminalState and replay all events to get the final state
-    let terminal_state = Arc::new(Mutex::new(ah_recorder::TerminalState::new_with_scrollback(
-        replay_result.initial_rows,
-        replay_result.initial_cols,
-        REPLAY_SCROLLBACK_LINES,
-    )));
-
-    // Replay all events through the TerminalState
-    {
-        let mut ts = terminal_state.lock().unwrap();
-        for event in &replay_result.events {
-            match event {
-                ah_recorder::AhrEvent::Data { data, .. } => {
-                    ts.process_data(data);
-                }
-                ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
-                    ts.resize(*cols, *rows);
-                }
-                ah_recorder::AhrEvent::Snapshot { .. }
-                | ah_recorder::AhrEvent::AgentEvent { .. } => {
-                    // Snapshots and agent events don't affect the terminal display
-                }
-            }
-        }
-    }
-
+/// The replay viewer's view model and configuration for a replayed
+/// recording: the recording's terminal at its recorded size, every data
+/// record, resize and snapshot replayed in order, so the snapshots sit at
+/// their positions.
+pub fn replay_view_model(
+    replay_result: &ah_recorder::ReplayResult,
+) -> (
+    crate::view_model::session_viewer_model::SessionViewerViewModel,
+    ViewerConfig,
+) {
     // Create viewer configuration (viewer gets full terminal size, display area calculated internally)
     let config = ViewerConfig {
-        terminal_cols: replay_result.initial_cols as u16,
-        terminal_rows: replay_result.initial_rows as u16,
+        terminal_cols: replay_result.initial_cols,
+        terminal_rows: replay_result.initial_rows,
         scrollback: 1000,
         is_replay_mode: true,
     };
 
-    // Create TerminalState and replay all events to build accurate state,
-    // at the recorded terminal size
     let mut recording_state = ah_recorder::TerminalState::new_with_scrollback(
         replay_result.initial_rows,
         replay_result.initial_cols,
         REPLAY_SCROLLBACK_LINES,
     );
-
-    // Replay all data events and snapshots in chronological order
-    // This builds the correct terminal state with accurate snapshot positioning
     for event in &replay_result.events {
         match event {
             ah_recorder::AhrEvent::Data { data, .. } => {
@@ -282,10 +264,103 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
     }
 
     let recording_terminal_state = std::rc::Rc::new(std::cell::RefCell::new(recording_state));
-
-    // Create session viewer view model with recording terminal state
     let view_model =
         build_session_viewer_view_model(recording_terminal_state, &config, None, &Theme::default());
+    (view_model, config)
+}
+
+/// Give `viewer` what the recording `events` and the `ah` binary that runs
+/// the replay supply besides the terminal:
+///
+/// - the usage source (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3): the
+///   recording's usage records, with the lineage of a resumed conversation
+///   from the local daemon's store, partial when that is out of reach
+///   (LRC-AREQ2); `N% ctx`, the cost and the spending rate follow them, and
+///   a recording without usage records shows none;
+/// - `settings`: the user's `tui.status-bar` settings and `[tui.keymap]`, the
+///   leader's binding among them (LRK-AREQ9);
+/// - the version popup's sources (§ Version popup, "In a replay"): the local
+///   version `ah_version` (`ah --version`'s line after `ah `), this machine's
+///   daemon for the hubs, and the agent the recording's `session_metadata`
+///   event names ([`recorded_agent`]).
+pub async fn configure_replay_viewer(
+    viewer: &mut crate::viewer::ReplayViewer,
+    events: &[ah_recorder::AhrEvent],
+    settings: &crate::settings::Settings,
+    ah_version: Option<&str>,
+) {
+    let usage = recording_usage_with_lineage(events).await;
+    viewer.set_session_usage_with_settings(usage, settings);
+    let agent = recorded_agent(events);
+    viewer.set_version_sources(crate::view_model::version_popup::VersionSources {
+        local: ah_version.map(crate::view_model::version_popup::LocalVersion::from_version_line),
+        daemon_pid_file: None,
+        agent_software: agent.software,
+        agent_version: agent.version,
+        agent_pending: false,
+        replay: true,
+    });
+}
+
+/// The agent a recording's `session_metadata` event names: the software of
+/// its `agent.agent.software` and the version of its `agent.agent.version`
+/// (the launcher's `--version` probe, written by the recorder's
+/// `session_metadata_event`). The last such event holds. A recording without
+/// the event, or whose event does not parse, names neither; a stand-in
+/// version is kept here and read as `unknown` by the popup
+/// (`ah_rest_api_contract::reported_agent_detail`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordedAgent {
+    pub software: Option<ah_domain_types::AgentSoftware>,
+    pub version: Option<String>,
+}
+
+/// See [`RecordedAgent`].
+pub fn recorded_agent(events: &[ah_recorder::AhrEvent]) -> RecordedAgent {
+    use ah_rest_api_contract::SessionEvent;
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<SessionEvent>(payload).ok()
+            }
+            _ => None,
+        })
+        .filter_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                Some(orchestration.payload)
+            }
+            _ => None,
+        })
+        // The last event holds: search from the end, so only the events
+        // after the last `session_metadata` are decoded.
+        .next_back()
+        .map(|payload| {
+            let metadata = payload
+                .as_deref()
+                .and_then(|payload| serde_json::from_slice::<serde_json::Value>(payload).ok());
+            let build = metadata.as_ref().map(|metadata| &metadata["agent"]["agent"]);
+            RecordedAgent {
+                software: build.and_then(|build| {
+                    serde_json::from_value::<ah_domain_types::AgentSoftware>(
+                        build["software"].clone(),
+                    )
+                    .ok()
+                }),
+                version: build.and_then(|build| build["version"].as_str()).map(str::to_string),
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Run the viewer in interactive mode: the `.ahr` replay viewer over the
+/// recording at `ahr_path`, whose version item and popup name `ah_version`.
+async fn run_viewer_mode(ahr_path: &PathBuf, ah_version: Option<&str>) -> Result<()> {
+    let replay_result =
+        replay_ahr_file(ahr_path).context("Failed to replay recording for viewer")?;
+    let (view_model, config) = replay_view_model(&replay_result);
 
     // Create local task manager for instruction-based task creation
     let task_manager = ah_tui_multiplexer::create_session_viewer_task_manager()
@@ -296,20 +371,15 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
     let mut event_loop =
         ViewerEventLoop::new(view_model, config.clone(), task_manager, Theme::default())
             .context("Failed to create viewer event loop")?;
-    // The recording's usage records are the view's usage source
-    // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3): `N% ctx` is the last
-    // main request of the recording (LLM-Request-Capture.md LRC-AREQ3), and
-    // it opens the breakdown popup; the cost and spending rate are the
-    // recording's requests' (LRC-AREQ2) and open the cost popup. A recording
-    // without usage records shows none of them.
-    // The cost segments follow the user's `tui.status-bar` settings.
-    // The lineage of a resumed conversation: its earlier sessions from the
-    // local daemon's store, partial when that is out of reach (LRC-AREQ2).
-    let usage = recording_usage_with_lineage(&replay_result.events).await;
-    event_loop.set_session_usage_with_settings(
-        usage,
+    let viewer = event_loop.viewer_mut();
+    viewer.set_leader_form(crate::live_keys::LeaderForm::detect());
+    configure_replay_viewer(
+        viewer,
+        &replay_result.events,
         &crate::settings::Settings::from_config().unwrap_or_default(),
-    );
+        ah_version,
+    )
+    .await;
 
     // Run the viewer event loop
     event_loop.run().await?;

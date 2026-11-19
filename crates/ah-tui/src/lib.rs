@@ -124,7 +124,9 @@ pub use view_model::{
     ViewModel,
     phase_to_status_text,
 };
-pub use viewer::{ViewerConfig, ViewerContextBreakdown, ViewerEventLoop};
+pub use viewer::{
+    ReplayKeyOutcome, ReplayViewer, ViewerConfig, ViewerContextBreakdown, ViewerEventLoop,
+};
 
 use ratatui::{Terminal, backend::TestBackend};
 
