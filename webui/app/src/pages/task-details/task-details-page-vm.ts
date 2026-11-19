@@ -945,10 +945,20 @@ export function createTaskDetailsPageVM(
   createEffect(() => {
     if (centerView() === 'raw-llm') setRawLlmOpened(true);
   });
+  const rawLlmState = createMemoryTrafficStateStore();
+  // A selected exchange belongs to its session: another focused session
+  // starts on its own newest exchange, its filters kept.
+  createEffect(
+    on(
+      focusedSessionId,
+      () => rawLlmState.write({ filter: rawLlmState.read().filter, selected: undefined }),
+      { defer: true },
+    ),
+  );
   const rawLlm = createLlmTrafficPageVM(
     llmTraffic,
     () => (rawLlmOpened() ? (focusedSessionId() ?? '') : ''),
-    createMemoryTrafficStateStore(),
+    rawLlmState,
   );
 
   const taskDetailsResolving = createMemo(() =>

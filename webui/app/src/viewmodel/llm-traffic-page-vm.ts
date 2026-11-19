@@ -50,7 +50,7 @@ export interface TrafficStateStore {
   write(next: TrafficUrlState, options?: { replace?: boolean }): void;
 }
 
-/** A store in memory (the RAW LLM view: a switch away and back keeps nothing). */
+/** A store in memory (the RAW LLM view: kept while the viewer switches views, not in the URL). */
 export function createMemoryTrafficStateStore(): TrafficStateStore {
   const [state, setState] = createSignal<TrafficUrlState>({
     filter: EMPTY_FILTER,
