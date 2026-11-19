@@ -73,6 +73,7 @@ async fn spawn_export_server(
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
     let state = AppState {
         context_asks: Default::default(),
+        account_switches: Default::default(),
         onboarding: None,
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,

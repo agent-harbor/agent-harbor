@@ -14417,12 +14417,6 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
-                // The host serves only `balanced`: an unserved strategy is
-                // refused before a capture session is opened, not run as it.
-                super::remote_llm_proxy::refuse_unserved_strategy(
-                    self.accounts_strategy,
-                    self.account.as_deref(),
-                )?;
                 // The proxy host resolves the bare name for the launched
                 // agent, so a label of an account that cannot serve it is
                 // refused here, naming both agents, instead of binding a
@@ -14452,6 +14446,9 @@ impl AgentStartArgs {
                         .with_session_context(llm_policy, hint)
                         .with_continued_native_session(continued)
                         .with_manager_feed(self.manager_feed.clone())
+                        // ASTR-AREQ1: the proxy host chooses the account, so
+                        // the strategy of the launch travels to it.
+                        .with_selection_strategy(self.accounts_strategy, self.account.as_deref())
                         .with_prefix_normalization(self.prefix_normalization.clone()),
                     self.session_id.as_deref(),
                     self.account.as_deref(),
