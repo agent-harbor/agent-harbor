@@ -771,9 +771,9 @@ impl SwitchableSession {
     ///
     /// Its native view routes keys through [`Self::handle_live_key`]: every
     /// key is the agent's unless it follows the leader (§6.0.5), so the native
-    /// status row names the leader and shows no switch affordance: the leader
-    /// and the palette reach the switch (`specs/Session-Viewer-Status-Bar.md`
-    /// SVSB-AREQ4).
+    /// status row names the leader, and its switch affordance names the
+    /// switch's post-leader key; both views show the same row
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
     pub fn for_live_recording(
         native: SessionViewerViewModel,
         activity: AgentSessionViewModel,
@@ -1101,11 +1101,22 @@ impl SwitchableSession {
     /// same propagation path as `show_switch_affordance`).
     fn refresh_switch_labels(&mut self) {
         let key = self.toggle_key_hint();
-        // The live recorder's native view draws no affordance (SVSB-AREQ4):
-        // there the toggle is a follower of the leader. The post-record
-        // viewer's and the Activity view's affordances name the bare key.
+        // The post-record viewer's and the Activity view's affordances name
+        // the bare key.
         let agent = self.agent_display_name.as_deref();
-        self.native.switch_affordance_label = switch_label_to_activity(key.as_deref());
+        // The live recorder's native view shows the switch too (SVSB-AREQ1:
+        // both views show the same row), by its post-leader key: there every
+        // bare key is the agent's.
+        let native_key = if self.live {
+            crate::live_keys::command_key_label(
+                &self.settings.keymap(),
+                KeyboardOperation::ToggleAgentActivityUi,
+            )
+        } else {
+            key.clone()
+        };
+        self.native.switch_after_leader = self.live;
+        self.native.switch_affordance_label = switch_label_to_activity(native_key.as_deref());
         self.native.switch_affordance_short = switch_label_to_activity_short();
         self.activity
             .set_switch_affordance_label(switch_label_to_native(key.as_deref(), agent));

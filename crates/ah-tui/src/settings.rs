@@ -543,15 +543,15 @@ impl KeyboardOperation {
             KeyboardOperation::ShowVersionPopup => "Show the Agent Harbor versions",
             KeyboardOperation::ToggleRealCost => "Show real cost",
             KeyboardOperation::ToggleAgentActivityUi => {
-                "Switch between native and Agent Activity UI"
+                "Switch between the agent's TUI and the AH TUI"
             }
             KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
             KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
             KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
             KeyboardOperation::OpenCommandPalette => "Show all commands",
             KeyboardOperation::SwitchToAhTui => "Switch to the AH TUI",
-            KeyboardOperation::InboxNext => "Show the next inbox item's session",
-            KeyboardOperation::InboxPrev => "Show the previous inbox item's session",
+            KeyboardOperation::InboxNext => "Next in inbox",
+            KeyboardOperation::InboxPrev => "Previous in inbox",
             KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
             KeyboardOperation::ScrollUpThreeLines => "Scroll the session view up three lines",
             KeyboardOperation::ScrollDownThreeLines => "Scroll the session view down three lines",

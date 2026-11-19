@@ -304,6 +304,12 @@ fn indicators(rest: &str) -> String {
 /// conversation and All shortcuts by their post-leader keys (SVSB-AREQ14).
 const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
 const HELP: &str = "? All shortcuts";
+/// The live recorder's switch affordance by its post-leader key, docked
+/// before the caption (SVSB-AREQ1).
+fn live_right(switch: &str, caption: &str) -> String {
+    format!("{switch}  {caption}")
+}
+const LIVE_SWITCH: &str = "t Switch to AH TUI";
 
 /// The agents of the matrix and their gutters (§ Gutters).
 const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentSoftware::Codex, 1)];
@@ -318,11 +324,12 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 /// (gutter 1), with snapshots on and off, at 80, 120 and 202 columns: exact
 /// rows.
 ///
-/// 202 columns show the three groups whole. At 120 the labels shorten (the
-/// caption, the halts and the changes) and, with snapshots, New conversation
-/// (tier 3) drops; at 80 All shortcuts (tier 2) drops too, and the caption
-/// with it, the last leader command gone: the indicators are kept before any
-/// shortcut. Without snapshots there is no changes segment (SVSB-AREQ1). No
+/// 202 columns show the three groups whole, the switch affordance named by
+/// its post-leader key (both views show the same row, SVSB-AREQ1). At 120
+/// the labels shorten (the caption, the switch, the halts and the changes)
+/// and, with snapshots, New conversation (tier 3) drops; at 80 the switch
+/// and All shortcuts (tier 2) drop too, and the caption with them, the last
+/// leader command gone: the indicators are kept before any shortcut. Without snapshots there is no changes segment (SVSB-AREQ1). No
 /// row has a scroll position (SVSB-AREQ2).
 #[test]
 fn native_live_row_at_80_120_and_202_columns() {
@@ -340,14 +347,14 @@ fn native_live_row_at_80_120_and_202_columns() {
                         inset,
                         LIVE_SHORTCUTS,
                         &indicators(&sep(HALTS, CHANGES)),
-                        CAPTION,
+                        &live_right(LIVE_SWITCH, CAPTION),
                     ),
                     (true, 120) => expected_row(
                         width,
                         inset,
                         HELP,
                         &indicators(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
-                        CAPTION_SHORT,
+                        &live_right("AH TUI", CAPTION_SHORT),
                     ),
                     (true, _) => expected_row(
                         width,
@@ -356,16 +363,19 @@ fn native_live_row_at_80_120_and_202_columns() {
                         &indicators(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
                         "",
                     ),
-                    (false, 202) => {
-                        expected_row(width, inset, LIVE_SHORTCUTS, &indicators(HALTS), CAPTION)
-                    }
-                    // Codex's narrower gutter leaves room for the full halts.
+                    (false, 202) => expected_row(
+                        width,
+                        inset,
+                        LIVE_SHORTCUTS,
+                        &indicators(HALTS),
+                        &live_right(LIVE_SWITCH, CAPTION),
+                    ),
                     (false, 120) => expected_row(
                         width,
                         inset,
                         LIVE_SHORTCUTS,
-                        &indicators(if inset == 2 { HALTS_COMPACT } else { HALTS }),
-                        CAPTION_SHORT,
+                        &indicators(HALTS_COMPACT),
+                        &live_right("AH TUI", CAPTION_SHORT),
                     ),
                     (false, _) => expected_row(width, inset, "", &indicators(HALTS_COMPACT), ""),
                 };
@@ -410,14 +420,18 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
             202 - 1 - inset,
             "{agent:?}: the last glyph's column: {row:?}"
         );
-        assert!(row.trim_end().ends_with(CAPTION), "{row:?}");
+        assert!(
+            row.trim_end().ends_with(&live_right(LIVE_SWITCH, CAPTION)),
+            "{row:?}"
+        );
     }
 }
 
 /// § "When the row is too narrow", walked one column at a time from 202 down
 /// to 1 for a Claude Code session: the labels shorten first (the caption,
-/// the halts and changes, the changes' disk size); then New conversation
-/// (tier 3) drops, then All shortcuts (tier 2) and the caption with it; then
+/// the switch, the halts and changes, the changes' disk size); then New
+/// conversation (tier 3) drops, then the switch and All shortcuts (tier 2,
+/// contextual first) and the caption with the last of them; then
 /// the indicators in their order (the spending rate, the changes, the halts,
 /// the model, the cost) and `N% ctx` last. Each, once gone, stays gone, and
 /// the gutters hold at every width.
@@ -450,11 +464,11 @@ fn native_live_row_narrows_in_the_specified_order() {
                 .unwrap_or_else(|| panic!("{snapshots:?}: `{needle}` is never shown"))
                 - 1
         };
-        let mut needles = vec![CAPTION, HALTS];
+        let mut needles = vec![CAPTION, LIVE_SWITCH, HALTS];
         if snapshots == FsSnapshotMode::Enabled {
             needles.extend(["\u{00B7} 412 MB"]);
         }
-        needles.extend(["New conversation", "All shortcuts", RATE]);
+        needles.extend(["New conversation", "AH TUI", "All shortcuts", RATE]);
         if snapshots == FsSnapshotMode::Enabled {
             needles.push(CHANGES_NO_DISK);
         }

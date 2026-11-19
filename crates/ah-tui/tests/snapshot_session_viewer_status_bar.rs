@@ -139,14 +139,16 @@ const NARROW_WIDTH: u16 = 60;
 const NARROW_HEIGHT: u16 = 24;
 
 /// Give `vm` the live recorder's native status row as
-/// `SwitchableSession::for_live_recording` sets it up: the leader caption in
-/// its three forms (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5) and no
-/// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4), even
-/// though the session has a native view to switch from.
+/// `SwitchableSession::for_live_recording` sets it up: the shortcut widgets
+/// by their post-leader keys, the switch affordance among them, and the
+/// leader caption (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ14).
 fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     let keymap = ah_tui::settings::Settings::default().keymap();
     vm.show_switch_affordance = true;
-    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("F4"));
+    // The switch by its post-leader key (SVSB-AREQ1).
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("t"));
+    vm.switch_after_leader = true;
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
     vm.live_status = Some(LiveStatusRow::default());
     vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
@@ -184,8 +186,8 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "? All shortcuts 3 halts \u{2022} 5 changes Ctrl+6 \u{2026}",
-        "All shortcuts, compact health labels and the compact caption"
+        words, "? All shortcuts 3 halts \u{2022} 5 changes AH TUI Ctrl+6 \u{2026}",
+        "All shortcuts, compact health labels, the short switch and the compact caption"
     );
     assert!(
         row.ends_with("Ctrl+6 \u{2026}"),

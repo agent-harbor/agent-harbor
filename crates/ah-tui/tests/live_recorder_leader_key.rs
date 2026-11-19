@@ -444,9 +444,11 @@ fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
 // LRK-AREQ5: the status row names the leader
 // ---------------------------------------------------------------------------
 
-/// The native row ends with `Ctrl+6 then key` and shows no
-/// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4); leader
-/// mode lists the followers in order, the switch among them.
+/// The native row ends with `Ctrl+6 then key`, after the switch affordance
+/// named by its post-leader key (`t Switch to AH TUI`: both views of the live
+/// recorder show the same row, `specs/Session-Viewer-Status-Bar.md`
+/// SVSB-AREQ1); leader mode lists the followers in order, the switch among
+/// them.
 #[test]
 fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let mut log =
@@ -460,7 +462,10 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
         idle.ends_with("Ctrl+6 then key"),
         "the native row ends with the leader caption: {idle:?}"
     );
-    assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
+    assert!(
+        idle.ends_with("t Switch to AH TUI  Ctrl+6 then key"),
+        "{idle:?}"
+    );
     assert!(!idle.contains("F10 Close session"), "{idle:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
@@ -580,13 +585,13 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
     );
 
     // Typing narrows the list, case-insensitively, to names holding every word.
-    type_text(&mut log, &mut session, &mut sw, "ACTIVITY");
+    type_text(&mut log, &mut session, &mut sw, "TUI");
     let palette = session.palette().unwrap();
-    assert_eq!(palette.query(), "ACTIVITY");
+    assert_eq!(palette.query(), "TUI");
     let narrowed: Vec<_> = palette.entries().into_iter().cloned().collect();
     log.line(format!("narrowed: {narrowed:#?}"));
     assert!(!narrowed.is_empty() && narrowed.len() < all.len());
-    assert!(narrowed.iter().all(|e| e.name.to_lowercase().contains("activity")));
+    assert!(narrowed.iter().all(|e| e.name.to_lowercase().contains("tui")));
     assert_eq!(
         palette.selected().map(|e| e.operation),
         Some(KeyboardOperation::ToggleAgentActivityUi),
@@ -594,10 +599,7 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
     );
     let screen = render(&mut session);
     log.line(format!("palette narrowed:\n{screen}"));
-    assert!(
-        screen.contains("ACTIVITY"),
-        "the search field shows the query"
-    );
+    assert!(screen.contains("TUI"), "the search field shows the query");
     assert!(
         !screen.contains(&close.name),
         "close session is filtered out"
@@ -605,7 +607,7 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
 
     // Backspace edits the search.
     press(&mut log, &mut session, &mut sw, key(KeyCode::Backspace));
-    assert_eq!(session.palette().unwrap().query(), "ACTIVIT");
+    assert_eq!(session.palette().unwrap().query(), "TU");
 
     // Enter runs the toggle and closes the palette.
     let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
@@ -901,7 +903,7 @@ fn busy_live_session() -> SwitchableSession {
 /// `specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow"
 /// (SVSB-AREQ14): the caption shortens to `<leader> …` before any indicator
 /// takes a compact form, and is shown exactly while a leader command (New
-/// conversation, All shortcuts) is: it drops with the last of them and does
+/// conversation, All shortcuts, the switch by its post-leader key) is: it drops with the last of them and does
 /// not come back. The exact rows are pinned by `status_row_layout.rs`.
 #[test]
 fn lrk_status_row_keeps_every_indicator_at_160_columns() {
@@ -931,7 +933,9 @@ fn lrk_status_row_keeps_every_indicator_at_160_columns() {
             );
         }
         saw_short_caption |= short_caption;
-        let leader_command = row.contains("New conversation") || row.contains("All shortcuts");
+        let leader_command = row.contains("New conversation")
+            || row.contains("All shortcuts")
+            || row.contains("AH TUI");
         assert_eq!(
             full_caption || short_caption,
             leader_command,

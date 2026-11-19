@@ -264,9 +264,11 @@ impl StatusView {
     /// recorded), then the contextual shortcuts.
     pub fn default_template_text(self) -> &'static str {
         match self {
+            // The live recorder's two views show the same row (SVSB-AREQ1):
+            // only the switch affordance's destination differs.
             Self::NativeLive => {
                 "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} \
-                 {context} {halts} {changes} {shared} {spacer} {tools} {leader}"
+                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}"
             }
             // The `.ahr` replay viewer is laid out from this template too: it
             // supplies the leader caption where the post-record viewer
@@ -277,7 +279,7 @@ impl StatusView {
             }
             Self::Activity => {
                 "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} \
-                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp}"
+                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}"
             }
         }
     }
@@ -658,6 +660,14 @@ impl<K> StatusWidget<K> {
                 Some(hit),
             )]],
         }
+    }
+
+    /// The widget, its keys typed after the leader when `after_leader`: it
+    /// is then one of the leader commands the caption is shown for
+    /// (SVSB-AREQ14).
+    pub fn after_leader(mut self, after_leader: bool) -> Self {
+        self.needs_leader = after_leader;
+        self
     }
 
     /// The switch affordance `full`, then its short form `short`

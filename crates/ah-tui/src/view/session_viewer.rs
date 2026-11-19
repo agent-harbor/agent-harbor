@@ -979,7 +979,8 @@ fn native_status_row(
                     SessionViewerMouseAction::SwitchUi,
                 )
             })
-            .flatten(),
+            .flatten()
+            .map(|switch| switch.after_leader(view_model.switch_after_leader)),
     ];
     available.extend(shortcut_widgets(
         &view_model.status_shortcuts,

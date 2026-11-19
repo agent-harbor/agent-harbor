@@ -486,10 +486,20 @@ pub fn palette_entries(
         .chain(inbox)
         .map(|(operation, keys)| PaletteEntry {
             operation,
-            name: operation.english_description().to_string(),
+            name: palette_name(operation).to_string(),
             keys,
         })
         .collect()
+}
+
+/// A command's name in the palette: the `?` help's, with the WebUI's term
+/// where the session viewer names the command differently from the
+/// dashboard (SVSB-AREQ1): drafting a new task is New conversation here.
+fn palette_name(operation: KeyboardOperation) -> &'static str {
+    match operation {
+        KeyboardOperation::DraftNewTask => crate::view::status_bar::NEW_LABEL,
+        other => other.english_description(),
+    }
 }
 
 /// The command palette's state: the search typed so far and the selection

@@ -964,8 +964,8 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
     session.render(&mut terminal).unwrap();
     let native = buffer_string(&terminal);
     assert!(
-        !native.contains("Switch to AH TUI") && !native.contains("AH TUI"),
-        "the live native row shows no switch affordance (SVSB-AREQ4):\n{native}"
+        native.contains("t Switch to AH TUI"),
+        "the live native row shows the switch by its post-leader key (SVSB-AREQ1):\n{native}"
     );
     assert!(
         native.contains("Ctrl+6 then key") && !native.contains("F10 Close session"),
@@ -1014,7 +1014,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         back.contains("HIDDEN-OUTPUT"),
         "PTY output produced while hidden is shown after flipping back:\n{back}"
     );
-    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+6 then key"));
+    assert!(back.contains("t Switch to AH TUI") && back.contains("Ctrl+6 then key"));
 
     // Neither flip reconfigured the terminal: the live recorder never enters the
     // alternate screen or captures the mouse.
@@ -1059,8 +1059,8 @@ fn live_record_session_honours_toggle_key_override() {
     // the leader-mode row
     // (`live_recorder_leader_key::lrk_status_row_follows_a_leader_override`).
     assert!(
-        !native.contains("Switch to AH TUI"),
-        "the native row shows no switch affordance:\n{native}"
+        native.contains("t Switch to AH TUI"),
+        "the native row names the switch by its post-leader key:\n{native}"
     );
     assert!(
         !session.key_resolves_toggle(f4()),
@@ -1097,7 +1097,7 @@ fn live_record_session_status_row_names_the_leader() {
             row.ends_with(caption) && row.contains("% ctx") && row.contains("$0.00/h"),
             "width {width}: the status row ends with the leader caption: {row:?}"
         );
-        for gone in ["Switch to AH TUI", "AH TUI ", "F10 Close session"] {
+        for gone in ["F4 Switch to AH TUI", "F10 Close session"] {
             assert!(
                 !row.contains(gone),
                 "width {width}: `{gone}` is gone: {row:?}"
