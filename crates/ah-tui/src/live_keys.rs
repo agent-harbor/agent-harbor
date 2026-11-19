@@ -42,10 +42,25 @@ impl InboxStep {
 /// `‹ N ›` segment (LRK-AREQ7). Nothing attaches one in production yet:
 /// `ah inbox` is still Proposed.
 pub trait InboxSource: Send {
-    /// The number of items in the inbox: the `N` of `‹ N ›`.
+    /// The number of items in the inbox: the `N` of `🔔 N`.
     fn count(&self) -> usize;
-    /// Show the next / previous item's session.
+    /// Take one step through the inbox and show the item's session in this
+    /// window (`specs/Agent-Activity-TUI-PRD.md` § "What Next does to the
+    /// screen", step 2).
     fn step(&mut self, step: InboxStep);
+    /// The session the next `step` lands on, with where its own pane is as
+    /// far as the source knows, so that a pane showing it can be brought to
+    /// the front instead; `None` when the source cannot say (the step then
+    /// shows the item here).
+    fn target(&self, _step: InboxStep) -> Option<crate::external_focus::NavigationTarget> {
+        None
+    }
+    /// Take one step through the inbox without showing the item here: its
+    /// own pane was brought to the front (the 2026-11-19 amendment: the
+    /// window keeps its session).
+    fn advance(&mut self, step: InboxStep) {
+        let _ = step;
+    }
 }
 
 /// One Agent Harbor command of the live recorder.

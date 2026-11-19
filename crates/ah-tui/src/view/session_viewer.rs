@@ -899,6 +899,8 @@ fn render_status_bar(
         view_model.relay_notice.as_deref(),
         view_model.moment_notice(),
         template_notice.as_deref(),
+        // A focus command's failure (§ External focus commands).
+        view_model.navigation_notice.as_deref(),
     ]
     .into_iter()
     .flatten()

@@ -674,6 +674,12 @@ pub struct SessionViewerViewModel {
     /// `None` hides both.
     pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
 
+    /// What the status row says about the last inbox step whose focus
+    /// command failed (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
+    /// § External focus commands), in the relay notice's place; `None` once
+    /// a step focuses a pane.
+    pub navigation_notice: Option<String>,
+
     /// The session's current model for the `model` widget (SVSB-AREQ14),
     /// set like [`Self::footer_cost`]; `None` hides it.
     pub footer_model: Option<String>,
@@ -823,6 +829,7 @@ impl SessionViewerViewModel {
             footer_context_percent: None,
             footer_cost: None,
             footer_model: None,
+            navigation_notice: None,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
                 crate::live_keys::primary_key_label(
                     &crate::Settings::default().keymap(),

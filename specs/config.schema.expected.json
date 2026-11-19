@@ -1510,6 +1510,49 @@
         "null"
       ]
     },
+    "multiplexer-navigation": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[multiplexer.navigation]`, read into this key when its layer loads (`ah_config_types::multiplexer_navigation::normalize_layer`): the user's commands that focus a session's pane the multiplexer backend cannot reach. See `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External focus commands.",
+      "properties": {
+        "command-timeout": {
+          "description": "Seconds before either command is abandoned (default 5).",
+          "format": "uint64",
+          "maximum": 60.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "focus-command": {
+          "description": "Run to focus a session's pane that the backend cannot focus itself: an argv array, never passed to a shell. Each element may contain the placeholders `{session_id}`, `{session_name}`, `{host}`, `{multiplexer}`, `{mux_session}`, `{window}`, `{window_id}`, `{pane}` and `{local_host}`; an element whose placeholder has no value is dropped. Exit status 0 means the pane is in front.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "locate-command": {
+          "description": "Run to find a session's pane when Agent Harbor has no complete record of it: prints one JSON object with any of `host`, `multiplexer`, `mux_session`, `window`, `window_id` and `pane`.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "plugin-host": {
       "additionalProperties": false,
       "default": null,

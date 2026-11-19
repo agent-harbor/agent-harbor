@@ -1801,8 +1801,14 @@ pub fn render_agent_session(
         );
         // The live recorder's relay notice, while its relay is degraded,
         // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
-        let notices: Vec<&str> =
-            [vm.relay_notice(), template_notice.as_deref()].into_iter().flatten().collect();
+        let notices: Vec<&str> = [
+            vm.relay_notice(),
+            template_notice.as_deref(),
+            vm.navigation_notice(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let footer_area = if notices.is_empty() {
             footer_area
         } else {

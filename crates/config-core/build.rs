@@ -24,6 +24,12 @@ mod schema_gate;
 #[path = "../ah-config-types/src/plugin_host.rs"]
 mod plugin_host;
 
+// `[multiplexer.navigation]` is included from its one declaration too, so its
+// bounds cannot drift from the runtime type's.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/multiplexer_navigation.rs"]
+mod multiplexer_navigation;
+
 // `tui.status-bar.gutter` is included from its one declaration too, so its
 // bounds cannot drift from the runtime type's (see the file's header).
 #[allow(dead_code)]
@@ -981,6 +987,14 @@ mod schema {
         // generated snapshot's table with the runtime `SchemaRoot`'s.
         #[serde(default, rename = "plugin-host")]
         pub plugin_host: Option<super::plugin_host::PluginHostPolicyConfig>,
+        /// `[multiplexer.navigation]`, read into this key when its layer loads
+        /// (`ah_config_types::multiplexer_navigation::normalize_layer`): the
+        /// user's commands that focus a session's pane the multiplexer backend
+        /// cannot reach. See
+        /// `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External
+        /// focus commands.
+        #[serde(default, rename = "multiplexer-navigation")]
+        pub multiplexer_navigation: Option<super::multiplexer_navigation::MultiplexerNavigation>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
@@ -1038,6 +1052,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

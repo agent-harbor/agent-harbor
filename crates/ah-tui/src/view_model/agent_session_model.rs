@@ -283,6 +283,9 @@ pub struct AgentSessionViewModel {
     /// (SVSB-AREQ14): `? All shortcuts` alone outside the live recorder,
     /// whose switchable session sets the same widgets as its native view's.
     status_shortcuts: crate::view::status_bar::StatusShortcuts,
+    /// What the status row says about the last inbox step whose focus
+    /// command failed (§ External focus commands).
+    navigation_notice: Option<String>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -416,6 +419,7 @@ impl AgentSessionViewModel {
             contributed_widgets: Default::default(),
             show_shortcut_help: false,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(None),
+            navigation_notice: None,
         }
     }
 
@@ -496,6 +500,16 @@ impl AgentSessionViewModel {
     /// The shortcut widgets the status row offers (SVSB-AREQ14).
     pub fn status_shortcuts(&self) -> &crate::view::status_bar::StatusShortcuts {
         &self.status_shortcuts
+    }
+
+    /// The notice of the last inbox step whose focus command failed.
+    pub fn navigation_notice(&self) -> Option<&str> {
+        self.navigation_notice.as_deref()
+    }
+
+    /// Set (or clear) the notice of the last inbox step.
+    pub fn set_navigation_notice(&mut self, notice: Option<String>) {
+        self.navigation_notice = notice;
     }
 
     /// Set the shortcut widgets the status row offers (SVSB-AREQ14).

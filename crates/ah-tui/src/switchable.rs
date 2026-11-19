@@ -558,6 +558,11 @@ pub struct SwitchableSession {
     status_widgets: crate::status_widgets::StatusWidgetHost,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
+    /// What brings an inbox item's own pane to the front before Next
+    /// follows it in this window (`specs/Agent-Activity-TUI-PRD.md` § "What
+    /// Next does to the screen", the 2026-11-19 amendment); `None`: every
+    /// step follows here.
+    navigator: Option<crate::external_focus::PaneNavigator>,
 
     // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
     /// The cursor the most recent [`Self::render`] decided.
@@ -736,6 +741,7 @@ impl SwitchableSession {
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             inbox: None,
+            navigator: None,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
         };
@@ -2529,14 +2535,46 @@ impl SwitchableSession {
 
     /// Take one inbox step on the attached source; without one the step is
     /// not offered and nothing happens.
+    ///
+    /// Under a navigator (an external multiplexer, the user's focus
+    /// commands) the step first brings the item's own pane to the front:
+    /// then this window keeps its session. It follows the item here only
+    /// when no pane could be focused, and a command's failure is said in the
+    /// status row (§ External focus commands).
     fn step_inbox(&mut self, step: InboxStep) -> LiveKeyOutcome {
-        match self.inbox.as_mut() {
-            Some(inbox) => {
-                inbox.step(step);
-                LiveKeyOutcome::Inbox(step)
+        let Some(inbox) = self.inbox.as_mut() else {
+            return LiveKeyOutcome::Consumed;
+        };
+        let target = self.navigator.as_ref().and_then(|_| inbox.target(step));
+        if let (Some(navigator), Some(target)) = (self.navigator.as_ref(), target) {
+            match navigator.focus(&target) {
+                crate::external_focus::FocusOutcome::Focused => {
+                    inbox.advance(step);
+                    self.set_navigation_notice(None);
+                    return LiveKeyOutcome::Inbox(step);
+                }
+                crate::external_focus::FocusOutcome::NotFocused { notice } => {
+                    self.set_navigation_notice(notice);
+                }
             }
-            None => LiveKeyOutcome::Consumed,
         }
+        if let Some(inbox) = self.inbox.as_mut() {
+            inbox.step(step);
+        }
+        LiveKeyOutcome::Inbox(step)
+    }
+
+    /// Bring inbox items' own panes to the front before following them here
+    /// (§ External focus commands); `None` follows every item here.
+    pub fn set_pane_navigator(&mut self, navigator: Option<crate::external_focus::PaneNavigator>) {
+        self.navigator = navigator;
+    }
+
+    /// The status-row notice of the last navigation step, if its focus
+    /// command failed.
+    fn set_navigation_notice(&mut self, notice: Option<String>) {
+        self.native.navigation_notice = notice.clone();
+        self.activity.set_navigation_notice(notice);
     }
 
     /// The inbox step `key` is bound to, while an inbox source is attached.
