@@ -95,7 +95,7 @@ pub const REQUIREMENT_TEST_MANIFEST: &[RequirementTestMapping] = &[
         1,
         "test_session_supervision_start_intent_precedes_spawn"
     ),
-    planned!(
+    passing!(
         "ASS-14.2",
         "specs/Agent-Session-Supervision.md",
         "14",
