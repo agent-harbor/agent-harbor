@@ -11,12 +11,12 @@
 
 set -euo pipefail
 
-# Get the directory where this script is located
+# >>> install-dev-only: the bundler (scripts/bundle-install-script.sh) drops
+# this block, because the bundle already holds lib/common.sh.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Source common utilities
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+# <<< install-dev-only
 
 # ============================================================================
 # Configuration
@@ -83,7 +83,7 @@ run_nix_install_internal() {
   return 0
 }
 
-# Standalone entry point (when script is executed directly)
+# >>> install-dev-only: the standalone entry point; the bundle's is install.sh's main.
 main() {
   # Check if already installed (skips install if true)
   check_existing_installation || return 0
@@ -98,7 +98,7 @@ main() {
   return 0
 }
 
-# Run if executed directly (not sourced)
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   main "$@"
 fi
+# <<< install-dev-only
