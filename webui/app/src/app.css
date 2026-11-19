@@ -263,11 +263,13 @@
 /* Scrollbars that show only while the pointer is over their area (the
    operator, 2026-11-19), for every scroll area inside the element that has
    the class: the shell's sidebars and centre column. Keyboard focus inside an
-   area shows its bar too. */
+   area shows its bar too, and so does a drag of the bar that leaves the area
+   (`data-scrollbar-active`, set by trackScrollbarActivity). */
 .scrollbars-autohide,
 .scrollbars-autohide * {
   scrollbar-color: transparent transparent;
 }
+.scrollbars-autohide [data-scrollbar-active],
 .scrollbars-autohide:hover,
 .scrollbars-autohide *:hover,
 .scrollbars-autohide:focus-within,

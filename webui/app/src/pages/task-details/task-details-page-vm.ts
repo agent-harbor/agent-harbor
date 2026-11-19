@@ -1688,11 +1688,15 @@ export function createTaskDetailsPageVM(
     return services.api.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
   };
 
-  // Why the last answer to a feedback request was not recorded (shown in its
-  // form, which stays open so the answer can be sent again).
-  const [feedbackError, setFeedbackError] = createSignal<{ id: string; message: string } | null>(
-    null,
-  );
+  // Why the last answer to a feedback request was not recorded, with the
+  // answer itself: shown on the request's row and in its form, which stays
+  // open, and sent again by the row's Retry.
+  const [feedbackError, setFeedbackError] = createSignal<{
+    id: string;
+    message: string;
+    response: unknown;
+  } | null>(null);
+  const [feedbackRetrying, setFeedbackRetrying] = createSignal<string | null>(null);
   /** Sends an answer; true once the server recorded it. */
   const handleFeedbackRespond = async (feedbackId: string, response: unknown): Promise<boolean> => {
     const id = taskScopedId();
@@ -1706,8 +1710,20 @@ export function createTaskDetailsPageVM(
       setFeedbackError({
         id: feedbackId,
         message: describeApiError(error, 'The answer was not recorded'),
+        response,
       });
       return false;
+    }
+  };
+  /** Sends the answer that was not recorded again (the row's Retry). */
+  const retryFeedbackRespond = async (feedbackId: string): Promise<boolean> => {
+    const failed = feedbackError();
+    if (!failed || failed.id !== feedbackId || feedbackRetrying()) return false;
+    setFeedbackRetrying(feedbackId);
+    try {
+      return await handleFeedbackRespond(feedbackId, failed.response);
+    } finally {
+      setFeedbackRetrying(null);
     }
   };
 
@@ -2320,6 +2336,8 @@ export function createTaskDetailsPageVM(
     handleConversationExport,
     handleFeedbackRespond,
     feedbackError,
+    feedbackRetrying,
+    retryFeedbackRespond,
     handleFileClick,
     handleHealthChipActivate,
     handleLoadFullFile,

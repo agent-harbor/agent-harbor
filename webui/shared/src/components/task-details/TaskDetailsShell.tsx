@@ -13,6 +13,7 @@
 import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
+import { trackScrollbarActivity } from '../../lib/scrollbar-activity.js';
 
 export interface TaskDetailsShellProps {
   layout: TaskDetailsLayoutVM;
@@ -405,6 +406,8 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
+    // A dragged quiet scrollbar stays shown when the pointer leaves its area.
+    onCleanup(trackScrollbarActivity(root));
     setRootWidth(root.clientWidth || 1440);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
@@ -548,6 +551,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
 function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
+      ref={element => onMount(() => onCleanup(trackScrollbarActivity(element)))}
       class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-section ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >

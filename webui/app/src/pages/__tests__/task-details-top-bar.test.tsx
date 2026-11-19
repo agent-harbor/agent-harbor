@@ -581,6 +581,29 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     expect(screen.getByTestId('feedback-request-fb-rotation-window')).toBeTruthy();
   });
 
+  it('shows a failed answer on its row, and Retry sends it again', async () => {
+    renderPage({
+      ...defaultTaskDetailsFixture(),
+      feedbackRespondFails: 'the hub is unreachable',
+      feedbackRespondFailsTimes: 1,
+    });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-window'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    const rowError = await screen.findByTestId('feedback-request-row-error-fb-rotation-window');
+    expect(rowError.textContent).toContain('the hub is unreachable');
+    // Closing the form keeps the error on the row.
+    fireEvent.click(screen.getByTestId('feedback-request-fb-rotation-window'));
+    expect(screen.getByTestId('feedback-request-row-error-fb-rotation-window')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('feedback-request-retry-fb-rotation-window'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
+    );
+  });
+
   it("opens a request's mockups full screen: arrows move between them, Escape closes", async () => {
     const base = defaultTaskDetailsFixture();
     renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });

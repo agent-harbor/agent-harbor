@@ -118,6 +118,8 @@ export interface TaskDetailsFixture {
   clipboardRefuses?: boolean;
   /** Answering a feedback request fails with this message (the form says so). */
   feedbackRespondFails?: string;
+  /** How many answers fail before one is recorded (the row's Retry). Absent: every one. */
+  feedbackRespondFailsTimes?: number;
   /**
    * The agent keeps working: a new thinking event every `streamMs` (the
    * centre's follow-the-bottom, the operator 2026-11-19). Absent: no stream.
@@ -514,8 +516,9 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
   let branchCount = 0;
   let shareCount = 0;
   const shares: ShareGrant[] = [];
-  // The feedback requests answered here.
+  // The feedback requests answered here, and the answers that failed so far.
   const answered = new Map<string, unknown>();
+  let feedbackFailures = 0;
   const feedback = (): FeedbackResponseItem[] =>
     (fixture.feedback ?? []).map(item =>
       answered.has(item.id)
@@ -725,7 +728,14 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       } as SessionEvent);
     },
     respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => {
-      if (fixture.feedbackRespondFails) throw new Error(fixture.feedbackRespondFails);
+      if (
+        fixture.feedbackRespondFails &&
+        (fixture.feedbackRespondFailsTimes === undefined ||
+          feedbackFailures < fixture.feedbackRespondFailsTimes)
+      ) {
+        feedbackFailures += 1;
+        throw new Error(fixture.feedbackRespondFails);
+      }
       answered.set(feedbackId, body.response);
       return { id: feedbackId, taskId, status: 'answered', response: body.response };
     },

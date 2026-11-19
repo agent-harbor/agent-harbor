@@ -166,7 +166,8 @@ function richFeedbackFixture(fails?: string): TaskDetailsFixture {
   return {
     ...base,
     feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
-    ...(fails ? { feedbackRespondFails: fails } : {}),
+    // The first answer fails; the row's Retry then records it.
+    ...(fails ? { feedbackRespondFails: fails, feedbackRespondFailsTimes: 1 } : {}),
   };
 }
 
@@ -189,7 +190,10 @@ export const FeedbackScreenshots: Story = {
   render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-dashboard-shots' }),
 };
 
-/** Answering fails at the server: the form stays open and says why. */
+/**
+ * Answering fails at the server: the form stays open and says why, and so
+ * does the request's row, with Retry (the stand-in records the second try).
+ */
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),

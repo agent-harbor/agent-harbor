@@ -22,6 +22,7 @@
 
 import {
   Show,
+  children,
   createContext,
   onCleanup,
   onMount,
@@ -93,39 +94,48 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
       {props.start}
     </div>
   );
-  const bar = (inFooter: boolean) => (
-    <div
-      class={`flex min-w-0 items-center gap-3 overflow-x-auto overflow-y-hidden text-[11px] [scrollbar-width:none] ${
-        inFooter
-          ? 'h-full flex-1 justify-end'
-          : 'h-8 flex-none border-t border-bdr-subtle bg-surface-section px-2 sm:px-3'
-      } ${props.class ?? ''}`}
-      role="group"
-      aria-label={props.label ?? 'Status'}
-      data-testid={props.testId ?? 'page-status-bar'}
-      data-in-footer={inFooter ? '' : undefined}
-    >
-      {/* As the window narrows the session's chips go first, then its health,
+  const bar = (inFooter: boolean) => {
+    // `end` and the inbox are built once per bar (read by the group's `Show`
+    // and again by their own would build their JSX twice).
+    const end = children(() => props.end);
+    const trailing = children(() => props.trailing);
+    return (
+      <div
+        class={`flex min-w-0 items-center gap-3 overflow-x-auto overflow-y-hidden text-[11px] [scrollbar-width:none] ${
+          inFooter
+            ? 'h-full flex-1 justify-end'
+            : 'h-8 flex-none border-t border-bdr-subtle bg-surface-section px-2 sm:px-3'
+        } ${props.class ?? ''}`}
+        role="group"
+        aria-label={props.label ?? 'Status'}
+        data-testid={props.testId ?? 'page-status-bar'}
+        data-in-footer={inFooter ? '' : undefined}
+      >
+        {/* As the window narrows the session's chips go first, then its health,
           and the inbox stays to the last; in the footer the keyboard shortcuts
           outlast the chips (the operator, 2026-11-19). In the footer the
           session's chips are its left group's. */}
-      <Show when={!(inFooter && startInLeft())}>{startGroup(inFooter)}</Show>
-      <Show when={props.end || props.trailing}>
-        <div class="ml-auto flex flex-none items-center gap-1.5" data-testid="page-status-bar-end">
-          <Show when={props.end}>
-            <div class={`flex-none items-center gap-1.5 ${inFooter ? 'hidden xl:flex' : 'flex'}`}>
-              {props.end}
-            </div>
-          </Show>
-          <Show when={props.trailing}>
-            <div class="flex flex-none items-center" data-testid="page-status-bar-trailing">
-              {props.trailing}
-            </div>
-          </Show>
-        </div>
-      </Show>
-    </div>
-  );
+        <Show when={!(inFooter && startInLeft())}>{startGroup(inFooter)}</Show>
+        <Show when={end() || trailing()}>
+          <div
+            class="ml-auto flex flex-none items-center gap-1.5"
+            data-testid="page-status-bar-end"
+          >
+            <Show when={end()}>
+              <div class={`flex-none items-center gap-1.5 ${inFooter ? 'hidden xl:flex' : 'flex'}`}>
+                {end()}
+              </div>
+            </Show>
+            <Show when={trailing()}>
+              <div class="flex flex-none items-center" data-testid="page-status-bar-trailing">
+                {trailing()}
+              </div>
+            </Show>
+          </div>
+        </Show>
+      </div>
+    );
+  };
   if (!slot) return bar(false);
   const InFooter = () => {
     onMount(() => onCleanup(slot.register()));
