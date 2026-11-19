@@ -187,7 +187,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
         <div
           ref={panel}
           id={panelId}
-          class="absolute left-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-bdr-subtle bg-surface-page py-1 shadow-lg"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1.5rem)] overflow-y-auto py-1"
           data-testid="nav-hamburger-menu-panel"
           onKeyDown={onPanelKeyDown}
         >

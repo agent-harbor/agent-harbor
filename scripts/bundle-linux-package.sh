@@ -104,47 +104,35 @@ fi
 
 # Additional binaries that should be symlinked in /usr/bin
 # The NixOS bundler only creates a symlink for mainProgram (ah)
-# We need to add symlinks for these important binaries
-ADDITIONAL_CLI_BINARIES="ah-fs-snapshots-daemon codex codex-acp claude-code-acp"
+# We need to add symlinks for these important binaries.
+# `oq` is the bundled Org query CLI, on PATH in every native Linux package
+# (operator decisions 2026-11-17 and 2026-11-19, specs/Packaging.md § Package
+# Components); `ah` itself runs the copy beside it through AH_OQ_BIN.
+ADDITIONAL_CLI_BINARIES="ah-fs-snapshots-daemon oq codex codex-acp claude-code-acp"
 
-# Post-process deb package to add additional /usr/bin symlinks
-# The NixOS bundler only symlinks the mainProgram, but we need all CLI tools accessible
-add_deb_symlinks() {
-  local deb_file="$1"
+# Link each of the binaries named in $2 next to the bundler's `ah` link in the
+# unpacked package tree $1. The bundler links only the mainProgram (`ah`), at
+# /bin/ah (nix-utils' buildFakeSingleDeb/RPM package `nix` and `bin`), or at
+# /usr/bin/ah in other versions; the store path that link points into is
+# where the other binaries are. A binary the package does not carry gets a
+# warning and no link. Returns 1 when the tree has no `ah` link to anchor on.
+link_extra_binaries() {
+  local root="$1"
   local binaries="$2"
-  local temp_dir
-
-  temp_dir=$(mktemp -d -p "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" deb_symlinks.XXXXXX 2>/dev/null || mktemp -d)
-  trap "rm -rf '${temp_dir}'" EXIT
-
-  echo "  Adding symlinks for: ${binaries}"
-
-  # Extract the deb package
-  if ! dpkg-deb -R "${deb_file}" "${temp_dir}/pkg"; then
-    echo "  Warning: dpkg-deb -R failed on ${deb_file}, skipping symlink addition"
-    rm -rf "${temp_dir}"
-    trap - EXIT
-    return 1
-  fi
-
-  # Find the main binary symlink to get the store path
-  # The bundler may create symlinks in /bin or /usr/bin depending on version
   local ah_link=""
   local bin_dir=""
 
-  if [[ -L "${temp_dir}/pkg/bin/ah" ]]; then
-    ah_link=$(readlink "${temp_dir}/pkg/bin/ah")
-    bin_dir="${temp_dir}/pkg/bin"
-  elif [[ -L "${temp_dir}/pkg/usr/bin/ah" ]]; then
-    ah_link=$(readlink "${temp_dir}/pkg/usr/bin/ah")
-    bin_dir="${temp_dir}/pkg/usr/bin"
+  if [[ -L "${root}/bin/ah" ]]; then
+    ah_link=$(readlink "${root}/bin/ah")
+    bin_dir="${root}/bin"
+  elif [[ -L "${root}/usr/bin/ah" ]]; then
+    ah_link=$(readlink "${root}/usr/bin/ah")
+    bin_dir="${root}/usr/bin"
   fi
 
   if [[ -z "${ah_link}" ]]; then
     echo "  Warning: Could not find ah symlink in /bin or /usr/bin, skipping"
-    rm -rf "${temp_dir}"
-    trap - EXIT
-    return 0
+    return 1
   fi
 
   # Extract the store path (e.g., /nix/store/xxx-agent-harbor-cli)
@@ -154,40 +142,122 @@ add_deb_symlinks() {
   echo "  Store path: ${store_path}"
   echo "  Bin dir: ${bin_dir}"
 
-  # Add symlinks for additional binaries
+  local bin target
   for bin in ${binaries}; do
-    local target="${store_path}/bin/${bin}"
+    target="${store_path}/bin/${bin}"
     # Check if the binary exists in the extracted package (in the nix store)
-    if [[ -e "${temp_dir}/pkg${target}" ]] || [[ -L "${temp_dir}/pkg${target}" ]]; then
+    if [[ -e "${root}${target}" ]] || [[ -L "${root}${target}" ]]; then
       ln -sf "${target}" "${bin_dir}/${bin}"
       echo "    Added: ${bin} -> ${target}"
     else
       echo "    Warning: ${target} not found in package, skipping"
     fi
   done
+}
+
+# A scratch directory for repacking a package, removed on exit. The bundled
+# store paths are extracted read-only, so they are made writable first.
+make_repack_dir() {
+  local prefix="$1"
+  mktemp -d -p "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" "${prefix}.XXXXXX" 2>/dev/null || mktemp -d
+}
+remove_repack_dir() {
+  chmod -R u+w "$1" 2>/dev/null || true
+  rm -rf "$1"
+}
+
+# Post-process deb package to add additional /usr/bin symlinks
+# The NixOS bundler only symlinks the mainProgram, but we need all CLI tools accessible
+add_deb_symlinks() {
+  local deb_file="$1"
+  local binaries="$2"
+  local temp_dir
+
+  temp_dir=$(make_repack_dir deb_symlinks)
+  trap "remove_repack_dir '${temp_dir}'" EXIT
+
+  echo "  Adding symlinks for: ${binaries}"
+
+  # Extract the deb package
+  if ! dpkg-deb -R "${deb_file}" "${temp_dir}/pkg"; then
+    echo "  Warning: dpkg-deb -R failed on ${deb_file}, skipping symlink addition"
+    remove_repack_dir "${temp_dir}"
+    trap - EXIT
+    return 1
+  fi
+
+  if ! link_extra_binaries "${temp_dir}/pkg" "${binaries}"; then
+    remove_repack_dir "${temp_dir}"
+    trap - EXIT
+    return 0
+  fi
 
   # Repack the deb
   if ! dpkg-deb -b "${temp_dir}/pkg" "${deb_file}.new"; then
     echo "  Warning: dpkg-deb -b failed to repack ${deb_file}, skipping"
-    rm -rf "${temp_dir}"
+    remove_repack_dir "${temp_dir}"
     trap - EXIT
     return 1
   fi
   mv "${deb_file}.new" "${deb_file}"
 
   trap - EXIT
-  rm -rf "${temp_dir}"
+  remove_repack_dir "${temp_dir}"
 }
 
-# Post-process rpm package to add additional /usr/bin symlinks
+# Post-process rpm package to add additional /usr/bin symlinks.
+# The bundler builds the .rpm with `fpm -s dir -t rpm --name <name> -v
+# <version> nix bin` and no scripts (nix-utils' buildFakeSingleRPM), so it is
+# rebuilt the same way: unpack it (rpm2cpio + cpio), add the links, and run fpm
+# on the same top-level directories with the package's own name, version,
+# release and architecture.
 add_rpm_symlinks() {
   local rpm_file="$1"
   local binaries="$2"
+  local temp_dir fields name version release arch
 
-  # RPM post-processing is more complex, would need rpm2cpio + cpio + rpmbuild
-  # For now, print a note
-  echo "  Note: RPM symlink addition not yet implemented"
-  echo "  Binaries available via: /nix/store/<hash>-agent-harbor-cli/bin/<binary>"
+  rpm_file=$(realpath "${rpm_file}")
+  temp_dir=$(make_repack_dir rpm_symlinks)
+  trap "remove_repack_dir '${temp_dir}'" EXIT
+
+  echo "  Adding symlinks for: ${binaries}"
+
+  if ! fields=$(rpm -qp --queryformat '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' "${rpm_file}"); then
+    echo "  Warning: rpm -qp failed on ${rpm_file}, skipping symlink addition"
+    remove_repack_dir "${temp_dir}"
+    trap - EXIT
+    return 1
+  fi
+  read -r name version release arch <<<"${fields}"
+
+  mkdir -p "${temp_dir}/pkg"
+  if ! (cd "${temp_dir}/pkg" && rpm2cpio "${rpm_file}" | cpio -idm --quiet); then
+    echo "  Warning: rpm2cpio/cpio failed on ${rpm_file}, skipping symlink addition"
+    remove_repack_dir "${temp_dir}"
+    trap - EXIT
+    return 1
+  fi
+
+  if ! link_extra_binaries "${temp_dir}/pkg" "${binaries}"; then
+    remove_repack_dir "${temp_dir}"
+    trap - EXIT
+    return 0
+  fi
+
+  local entries=()
+  mapfile -t entries < <(cd "${temp_dir}/pkg" && ls -A)
+  if ! (cd "${temp_dir}/pkg" && fpm -s dir -t rpm --name "${name}" --version "${version}" \
+    --iteration "${release}" --architecture "${arch}" --package "${temp_dir}/repacked.rpm" \
+    "${entries[@]}" >/dev/null); then
+    echo "  Warning: fpm failed to repack ${rpm_file}, skipping"
+    remove_repack_dir "${temp_dir}"
+    trap - EXIT
+    return 1
+  fi
+  mv -f "${temp_dir}/repacked.rpm" "${rpm_file}"
+
+  trap - EXIT
+  remove_repack_dir "${temp_dir}"
 }
 
 # Helper function to bundle a single package
@@ -243,8 +313,21 @@ bundle_package() {
         fi
         ;;
       rpm)
-        add_rpm_symlinks "${pkg_copy}" "${ADDITIONAL_CLI_BINARIES}"
-        rm -f "${pkg_copy}"
+        if command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1 &&
+          command -v fpm >/dev/null 2>&1; then
+          if add_rpm_symlinks "${pkg_copy}" "${ADDITIONAL_CLI_BINARIES}"; then
+            # Replace the original symlink with the modified package
+            rm -f "${output}"
+            mkdir -p "${output}"
+            mv "${pkg_copy}" "${output}/$(basename "${pkg_file}")"
+          else
+            echo "  Warning: add_rpm_symlinks failed, keeping original package"
+            rm -f "${pkg_copy}"
+          fi
+        else
+          echo "  Note: rpm2cpio, cpio or fpm not available, skipping symlink addition"
+          rm -f "${pkg_copy}"
+        fi
         ;;
       esac
     fi

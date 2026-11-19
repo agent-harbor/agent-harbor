@@ -28,9 +28,11 @@ export function AppFrame(props: AppFrameProps): JSX.Element {
   // (the operator, 2026-11-19: "the status bar should be a single row"; the
   // footer's hints and the page's bar used to be two rows).
   const [element, setElement] = createSignal<HTMLElement | null>(null);
+  const [startElement, setStartElement] = createSignal<HTMLElement | null>(null);
   const [pageBars, setPageBars] = createSignal(0);
   const slot: StatusBarSlot = {
     element,
+    startElement,
     register: () => {
       setPageBars(n => n + 1);
       return () => setPageBars(n => n - 1);
@@ -43,7 +45,7 @@ export function AppFrame(props: AppFrameProps): JSX.Element {
         <main id="main" class="min-h-0 flex-1 overflow-hidden">
           {props.children}
         </main>
-        <Footer slotRef={setElement} pageBar={pageBars() > 0} />
+        <Footer slotRef={setElement} startSlotRef={setStartElement} pageBar={pageBars() > 0} />
       </div>
     </StatusBarSlotContext.Provider>
   );

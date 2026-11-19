@@ -21,6 +21,7 @@ import {
   PageTopBar,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { createStandInSearch } from '../fixtures/search';
 import {
   PageStatusBar,
   STATUS_BAR_CHIP_CLASS,
@@ -171,7 +172,14 @@ function Sides(props: { sidebars: Sidebars }): JSX.Element {
  * title (its ▾ lists the task's sessions), the live agents, a divider, share
  * and IDE as small icons; search on the right; the strip.
  */
-function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number }): JSX.Element {
+function TaskPageBar(props: {
+  edgePlacement?: 'top' | 'bottom';
+  agents?: number;
+  /** A query typed into the search, its completions open. */
+  searchQuery?: string;
+  /** The search service fails with this message. */
+  searchFails?: string;
+}): JSX.Element {
   const [focused, setFocused] = createSignal<string>(LIVE_AGENTS[0]!.id);
   const [managerOpen, setManagerOpen] = createSignal(false);
   const sidebars = createSidebars({ left: true, right: true });
@@ -196,7 +204,7 @@ function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number 
                 aria-label="2 of 5 milestones. Open the milestones and sessions"
                 onClick={() => setLast('Milestones and sessions')}
               >
-                <ProgressDot tone="running" fraction={0.4} size={12} />
+                <ProgressDot tone="running" fraction={0.4} size={10} />
               </button>
               <PriorityLight
                 compact
@@ -263,7 +271,13 @@ function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number 
         }
         actions={
           <>
-            <TopBarSearch onOpen={() => setLast('Search opened')} />
+            <TopBarSearch
+              complete={createStandInSearch(
+                props.searchFails ? { failing: props.searchFails } : {},
+              )}
+              onSelect={completion => setLast(`Opened ${completion.title}`)}
+              {...(props.searchQuery ? { initialQuery: props.searchQuery } : {})}
+            />
           </>
         }
         right={<TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} />}
@@ -313,7 +327,12 @@ function ConversationBar(): JSX.Element {
             <span class="truncate font-medium text-brand">Manager · Plan the Q1 roadmap</span>
           </nav>
         }
-        actions={<TopBarSearch onOpen={() => setLast('Search opened')} />}
+        actions={
+          <TopBarSearch
+            complete={createStandInSearch()}
+            onSelect={completion => setLast(`Opened ${completion.title}`)}
+          />
+        }
         right={
           <TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} label="Toggle changes" />
         }
@@ -323,10 +342,11 @@ function ConversationBar(): JSX.Element {
 }
 
 /**
- * The status bar the task page puts at the bottom: one line, informational
- * only, in the app frame's footer beside its keyboard hints (ONE row). Narrow
- * the window: the hints go first, then the session's chips, then its health
- * and cost; the inbox, with its `[` / `]` shortcuts, stays to the last.
+ * The status bar the task page puts at the bottom: ONE row of three groups in
+ * the app frame's footer: the New conversation hint and the session's chips at
+ * the left, the shortcuts in the middle, the session's health and the inbox
+ * (with its Alt+[ / Alt+] shortcuts) at the right. Narrow the window: the
+ * chips go first, then the shortcuts, then the hint; the inbox stays.
  */
 function StatusBar(): JSX.Element {
   return (
@@ -342,10 +362,8 @@ function StatusBar(): JSX.Element {
             end={
               <>
                 <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
-                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
                 <StatusBarDivider />
-                <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
-                <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
+                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
               </>
             }
             // The inbox's ‹ Prev, bell and Next › at the right end, over the
@@ -379,6 +397,19 @@ export const TaskPageSixAgents: Story = { render: () => <TaskPageBar agents={6} 
 /** The strip back under the row (`edgePlacement="bottom"`), the earlier layout. */
 export const TaskPageStripBelow: Story = {
   render: () => <TaskPageBar edgePlacement="bottom" />,
+};
+
+/**
+ * The search with "auth" typed in: its completions drop down under the box
+ * (the stand-in search service). Arrows move, Enter opens, Escape closes.
+ */
+export const SearchCompletions: Story = {
+  render: () => <TaskPageBar searchQuery="auth" />,
+};
+
+/** The search service failing: the dropdown says why. */
+export const SearchFails: Story = {
+  render: () => <TaskPageBar searchQuery="auth" searchFails="the index is rebuilding" />,
 };
 
 /** A minimal configuration: a Manager conversation on the home page. */

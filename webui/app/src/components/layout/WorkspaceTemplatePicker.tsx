@@ -111,7 +111,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
         aria-modal="true"
         aria-labelledby="template-picker-title"
         tabindex="-1"
-        class="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-bdr-subtle bg-surface-page shadow-2xl"
+        class="popup-surface flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl"
         data-testid="template-picker"
       >
         <header class="flex items-center justify-between border-b border-bdr-subtle px-4 py-3">

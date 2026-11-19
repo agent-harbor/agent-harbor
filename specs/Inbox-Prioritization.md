@@ -663,8 +663,10 @@ Instead, the header carries two buttons immediately beside the notifications ico
 The notifications icon keeps its counter and the two urgency levels. Answering an
 item on its page does not navigate on its own; the operator presses **Next** when
 ready, so a page is never replaced while being read (the [Stability](#stability)
-rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
-dashboard gets the same two actions.
+rule). Keyboard: in the WebUI, Alt+] for Next and Alt+[ for Prev (⌥] and ⌥[ on
+macOS), matched on the physical key and working in text fields too (operator,
+2026-11-19; the bare `]`and`[` until then); the status bar shows them before
+Prev and after Next. The TUI dashboard gets the same two actions.
 
 **Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
@@ -1018,8 +1020,8 @@ test and its harness.
   responses on the server's OpenAPI schema; a TUI golden snapshot.
 - **Navigation.** Playwright against the mock server: Next opens the top item's
   task-details page focused on its question card, or the feedback request screen;
-  Prev walks visit history; answering does not navigate; `[` and `]` work outside
-  text fields; no modal exists.
+  Prev walks visit history; answering does not navigate; Alt+[ and Alt+] work,
+  in text fields too; no modal exists.
 - **Familiarity.** Unit tests of the interaction rules (message, attach, dwell
   threshold) with a test clock; a REST test that an item entering the inbox for an
   unfamiliar session with a stale summary schedules exactly one refresh and a

@@ -137,9 +137,14 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const [tab, setTab] = createSignal<SidebarTabId | undefined>(props.initialTab);
   const [userPickedTab, setUserPickedTab] = createSignal(props.initialTab !== undefined);
   const [grouping, setGrouping] = createSignal<BranchGrouping>(DEFAULT_BRANCH_GROUPING);
-  // The filter box's text (the operator, 2026-11-19: "a filter control at the top of
-  // the sidebars"); it narrows every category.
-  const [filter, setFilter] = createSignal(props.initialFilter ?? '');
+  // The filter box's text, one per category (the operator, 2026-11-19: the
+  // filter sits under the tab bar, as filters may be section-specific); a
+  // category without its own starts from `initialFilter`.
+  const [filters, setFilters] = createSignal<Partial<Record<SidebarTabId, string>>>({});
+  const filterFor = (id: SidebarTabId) => filters()[id] ?? props.initialFilter ?? '';
+  const currentTab = () => tab() ?? 'areqs';
+  const filter = () => filterFor(currentTab());
+  const setFilter = (text: string) => setFilters(prev => ({ ...prev, [currentTab()]: text }));
   const [undeliveredOpen, setUndeliveredOpen] = createSignal(
     props.initialUndeliveredOpen ?? !UNDELIVERED_COLLAPSED_BY_DEFAULT,
   );
@@ -148,17 +153,20 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
-  const ledger = createMemo(() => splitAreqs(filterAreqs(areqs, filter())));
-  const groups = createMemo<ScopeGroup[]>(() => {
+  const ledgerFor = (text: string) => splitAreqs(filterAreqs(areqs, text));
+  const groupsFor = (text: string): ScopeGroup[] => {
     const data = scopeData();
     return data
       ? filterScopeGroups(
           scopeGroups(data, grouping()),
-          filter(),
+          text,
           data.kind === 'branch' ? data.branch.branch : undefined,
         )
       : [];
-  });
+  };
+  const milestonesFor = (text: string) => filterMilestones(milestones(), text);
+  const ledger = createMemo(() => ledgerFor(filter()));
+  const groups = createMemo<ScopeGroup[]>(() => groupsFor(filter()));
   // The filter box's language: the left sidebar's, over the changes' keys and
   // the values this scope has (completion of `#`, `@`, `!` and `key:`).
   const filterLanguage = createMemo(() => {
@@ -172,7 +180,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       ]),
     );
   });
-  const shownMilestones = createMemo(() => filterMilestones(milestones(), filter()));
+  const shownMilestones = createMemo(() => milestonesFor(filter()));
 
   // Refreshes can overlap (the timer, an action, a scope change); only the newest may apply.
   let refreshSeq = 0;
@@ -250,8 +258,6 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     }
   });
 
-  const currentTab = () => tab() ?? 'areqs';
-
   async function sendToManager(input: ManagerCommentInput): Promise<void> {
     const send = props.api.sendToManager?.bind(props.api) ?? sendToManagerFallback;
     const result = await send(input);
@@ -310,49 +316,33 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         )}
       </Show>
 
-      {/* The filter box at the top, as the left sidebar's history search (the same
-          component); grouping is in its advanced panel. What waits on the operator is
-          the task page's centre column's, above the instructions card. */}
-      <div class="border-b border-bdr-subtle p-2">
-        <HistorySearch
-          language={filterLanguage()}
-          value={filter()}
-          onChange={setFilter}
-          facets={NO_FACETS}
-          placeholder="Filter: #branch @agent !status path: …"
-          inputLabel="Filter the changes"
-          advancedLabel="Filter options"
-          testId="changes-filter"
-          inputTestId="changes-filter-input"
-          toggleTestId="changes-filter-advanced-toggle"
-          advancedPanel={panelId => (
-            <ChangesFilterPanel
-              id={panelId}
-              scope={props.scope.kind}
-              grouping={grouping()}
-              onGrouping={setGrouping}
-              filter={filter()}
-              onFilter={setFilter}
-              values={filterLanguage().candidates}
-              onClear={() => setFilter('')}
-            />
-          )}
-        />
-      </div>
-
-      <div class="border-b border-bdr px-2 pt-1">
+      {/* The tab bar's height puts the filter box below it at the height of the
+          left sidebar's (under its New Conversation button), so the two line up
+          (the operator, 2026-11-19). */}
+      <div
+        class="flex min-h-[42px] items-end border-b border-bdr px-2"
+        data-testid="changes-tab-bar"
+      >
         <div role="tablist" class="flex w-full flex-wrap gap-x-1" aria-label="Changes">
           <For each={tabs}>
             {t => {
-              const count = () =>
-                tabCount(t.id, ledger().needsApproval.length, groups(), shownMilestones());
+              // Each category counts under its own filter.
+              const count = createMemo(() => {
+                const text = filterFor(t.id);
+                return tabCount(
+                  t.id,
+                  ledgerFor(text).needsApproval.length,
+                  groupsFor(text),
+                  milestonesFor(text),
+                );
+              });
               return (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={currentTab() === t.id}
                   data-testid={`changes-tab-${t.id}`}
-                  class={`flex-auto border-b-2 px-2 py-1 text-center text-xs whitespace-nowrap ${
+                  class={`flex-auto border-b-2 px-1.5 py-1 text-center text-xs whitespace-nowrap ${
                     currentTab() === t.id
                       ? 'border-brand font-medium text-heading'
                       : 'border-transparent text-secondary hover:text-heading'
@@ -373,6 +363,38 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
             }}
           </For>
         </div>
+      </div>
+
+      {/* The filter box under the tab bar, the current category's own (the
+          operator, 2026-11-19), as the left sidebar's history search (the same
+          component); grouping is in its advanced panel. What waits on the
+          operator is the task page's centre column's, above the instructions
+          card. */}
+      <div class="border-b border-bdr-subtle p-2">
+        <HistorySearch
+          language={filterLanguage()}
+          value={filter()}
+          onChange={setFilter}
+          facets={NO_FACETS}
+          placeholder={filterPlaceholder(currentTab())}
+          inputLabel="Filter the changes"
+          advancedLabel="Filter options"
+          testId="changes-filter"
+          inputTestId="changes-filter-input"
+          toggleTestId="changes-filter-advanced-toggle"
+          advancedPanel={panelId => (
+            <ChangesFilterPanel
+              id={panelId}
+              scope={props.scope.kind}
+              grouping={grouping()}
+              onGrouping={setGrouping}
+              filter={filter()}
+              onFilter={setFilter}
+              values={filterLanguage().candidates}
+              onClear={() => setFilter('')}
+            />
+          )}
+        />
       </div>
 
       {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
@@ -440,6 +462,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       </div>
     </aside>
   );
+}
+
+/** The filter box's placeholder for a category: "Filter requirements… Type ? for help". */
+function filterPlaceholder(tab: SidebarTabId): string {
+  const what: Record<SidebarTabId, string> = {
+    areqs: 'requirements',
+    spec: 'specs',
+    implementation: 'implementation details',
+    tests: 'tests',
+    code: 'code',
+  };
+  return `Filter ${what[tab]}… Type ? for help`;
 }
 
 function tabCount(

@@ -331,24 +331,13 @@ export function InboxProvider(props: { children: JSX.Element }) {
 
   onMount(() => {
     const interval = Effect.runSync(clock.setInterval(() => setTick(readNow()), 1000));
-    // `[` and `]` walk the inbox when no text field has focus.
-    const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      // One step per press: a held key does not race through the inbox.
-      if (event.repeat || isTextEntry(event.target)) return;
-      if (event.key === ']') {
-        event.preventDefault();
-        go(navigator.next());
-      } else if (event.key === '[') {
-        event.preventDefault();
-        go(navigator.prev());
-      }
-    };
-    window.addEventListener('keydown', onKey);
+    const stopKeys = listenForInboxKeys(step =>
+      go(step === 'next' ? navigator.next() : navigator.prev()),
+    );
     onCleanup(() => {
       Effect.runSync(clock.clearInterval(interval));
       disposed = true;
-      window.removeEventListener('keydown', onKey);
+      stopKeys();
       if (nextChangeTimer) clearTimeout(nextChangeTimer);
     });
   });
@@ -453,6 +442,41 @@ export function useInbox(): InboxContextValue | undefined {
 }
 
 /** Whether `target` takes typed text (the keys must not steal from it). */
+/**
+ * The inbox step a key press asks for: Alt+] Next and Alt+[ Prev, by the
+ * physical key (BracketRight, BracketLeft), so Option+] works on macOS. Any
+ * other modifier, or another key: none.
+ */
+export function inboxStepForKey(
+  event: Pick<KeyboardEvent, 'altKey' | 'ctrlKey' | 'metaKey' | 'code'>,
+): 'next' | 'prev' | null {
+  if (!event.altKey || event.ctrlKey || event.metaKey) return null;
+  if (event.code === 'BracketRight') return 'next';
+  if (event.code === 'BracketLeft') return 'prev';
+  return null;
+}
+
+/**
+ * Alt+[ and Alt+] walk the inbox, in a text field too (the operator,
+ * 2026-11-19): matched on the physical key (`event.code`), as on macOS
+ * Option+[ types a quote character, not `[`. A keydown on the window gets the
+ * presses that bubble up from inputs; the default (the character the field
+ * would type) is prevented. One step per press: a held key does not race
+ * through the inbox. The inbox provider and the stories' stand-in inbox both
+ * listen through this. Returns the detach.
+ */
+export function listenForInboxKeys(step: (step: 'next' | 'prev') => void): () => void {
+  const onKey = (event: KeyboardEvent) => {
+    const which = inboxStepForKey(event);
+    if (!which || event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    step(which);
+  };
+  window.addEventListener('keydown', onKey);
+  return () => window.removeEventListener('keydown', onKey);
+}
+
 export function isTextEntry(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;

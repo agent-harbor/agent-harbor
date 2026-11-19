@@ -10,7 +10,8 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { For, Show, createEffect, on, type JSX } from 'solid-js';
+import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
+import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
@@ -123,26 +124,23 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
 
 export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   const vm = props.vm;
-  let scroller: HTMLDivElement | undefined;
   let input: HTMLTextAreaElement | undefined;
 
-  // Follow new turns only while the reader is at the bottom: a refresh that
-  // brings nothing new, or a reader scrolled up to an older turn, is left alone.
-  let atBottom = true;
-  const onScroll = () => {
-    if (scroller)
-      atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  };
+  // Follow new turns only while the reader is stuck to the bottom (the shared
+  // createStickToBottom, the operator 2026-11-19): a scroll up by the reader
+  // stops it at once, the very bottom resumes it, and new turns alone never
+  // stop it.
+  const stick = createStickToBottom();
   createEffect(
     on(
       () => vm.turns().length,
       (count, previous) => {
-        if (scroller && (previous === undefined || count > previous) && atBottom)
-          scroller.scrollTop = scroller.scrollHeight;
+        if (previous === undefined || count > previous) stick.contentChanged();
       },
     ),
   );
-  createEffect(on(vm.conversationId, () => (atBottom = true)));
+  // A conversation opens at its latest turn.
+  createEffect(on(vm.conversationId, () => stick.resume()));
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
   });
@@ -286,8 +284,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
 
             <div
-              ref={scroller}
-              onScroll={onScroll}
+              ref={element => onCleanup(stick.attach(element))}
               class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>

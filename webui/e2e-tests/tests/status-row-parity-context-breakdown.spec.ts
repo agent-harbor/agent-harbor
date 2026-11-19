@@ -258,7 +258,7 @@ test.describe('The context popup breakdown rows (WPAR-AREQ2)', () => {
   const chip = (page: Page) => page.getByTestId('status-chip-context');
 
   async function openContextPopup(page: Page) {
-    await expect(chip(page)).toHaveText('3% ctx', { timeout: 20_000 });
+    await expect(chip(page)).toHaveAttribute('title', '3% ctx', { timeout: 20_000 });
     await chip(page).click();
     const popup = page.getByTestId('context-popup');
     await expect(popup).toBeVisible();
@@ -280,7 +280,7 @@ test.describe('The context popup breakdown rows (WPAR-AREQ2)', () => {
     });
     await openPage(page);
     // Nothing asks before the popup opens.
-    await expect(chip(page)).toHaveText('3% ctx', { timeout: 20_000 });
+    await expect(chip(page)).toHaveAttribute('title', '3% ctx', { timeout: 20_000 });
     await page.waitForTimeout(1_000);
     expect(asks).toEqual([]);
 
@@ -379,7 +379,7 @@ test.describe('The context popup breakdown rows (WPAR-AREQ2)', () => {
     await context.pushEvents(sessionId, [
       usageEvent('req_plan', 'main', 'claude-opus-5-5', [0, 0, 0, 0, 100_000], Date.now() - 10_000),
     ]);
-    await expect(chip(page)).toHaveText('10% ctx', { timeout: 15_000 });
+    await expect(chip(page)).toHaveAttribute('title', '10% ctx', { timeout: 15_000 });
     await expect(popup.getByTestId('context-breakdown-stale')).toHaveText(
       'stale: a newer request finished; press Refresh',
     );
@@ -455,7 +455,7 @@ test.describe('The context popup breakdown rows (WPAR-AREQ2)', () => {
     await context.pushEvents(sessionId, [
       usageEvent('req_plan', 'main', 'claude-opus-5-5', [0, 0, 0, 0, 100_000], Date.now() - 10_000),
     ]);
-    await expect(chip(page)).toHaveText('10% ctx', { timeout: 15_000 });
+    await expect(chip(page)).toHaveAttribute('title', '10% ctx', { timeout: 15_000 });
     await popup.getByTestId('context-breakdown-refresh').click();
     await expect(popup.getByTestId('context-breakdown-error')).toHaveText('not available');
     await expect(page.locator('body')).not.toContainText('src/foo.rs');

@@ -893,6 +893,14 @@ impl DaemonServer {
             "AH filesystem snapshots daemon started. Press Ctrl+C to stop."
         );
 
+        // Reap AgentHarborFS FUSE residue a previous daemon's host left behind
+        // (dead `ENOTCONN` mounts and non-terminal runtime status): the
+        // supervisor's own cleanup cannot run once its daemon is gone, so a
+        // startup sweep is the only thing that clears an orphaned mount before
+        // it accumulates across restarts. Only provably dead, unowned mounts
+        // are touched (see `fuse_manager::reap_stale_agentharborfs_mounts`).
+        crate::fuse_manager::reap_stale_agentharborfs_mounts().await;
+
         // Idle-exit clock. Check a few times per period, so the daemon exits
         // within about a quarter period of becoming eligible.
         let idle_exit_after = self.idle_exit_after;

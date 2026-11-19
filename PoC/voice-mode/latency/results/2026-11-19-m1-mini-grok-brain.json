@@ -1,0 +1,4942 @@
+{
+ "schema": "voice-poc.latency.brain.v1",
+ "stamp": "20261119-m1-grok-brain",
+ "host": "m1-mini",
+ "workspace": "/Users/zahary/ah/dev",
+ "utterances": {
+  "branch": "Which branch is the platform repo on?",
+  "repos": "Which repositories are in this workspace?"
+ },
+ "variants": {
+  "late": {
+   "brain_early": false,
+   "prefetch_facts": false
+  },
+  "early": {
+   "brain_early": true,
+   "prefetch_facts": false
+  },
+  "early-facts": {
+   "brain_early": true,
+   "prefetch_facts": true
+  }
+ },
+ "partials_secs": 0.5,
+ "repeat": 3,
+ "threshold": {
+  "load_fraction": null,
+  "memory_pressure": null,
+  "feed_lag_max": null,
+  "server_load_fraction": null,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1,
+  "mode": "m1-mini-everyday",
+  "host": "m1-mini",
+  "stop_memory_pressure": "critical"
+ },
+ "host_mode": "m1-mini",
+ "load_control": null,
+ "cloud": null,
+ "browser": "grok",
+ "max_load": 16.0,
+ "pace": [
+  60.0,
+  180.0
+ ],
+ "cases": [
+  [
+   "early-facts",
+   "branch"
+  ],
+  [
+   "early-facts",
+   "repos"
+  ]
+ ],
+ "brain_route": "ah-acp-server",
+ "brain_agent_argv": [
+  "--ah-acp-server"
+ ],
+ "ah_build": {
+  "bin": "/Users/zahary/vmp-m11c.noindex/gcroots/ah/bin/ah",
+  "version": "ah 0.6.17-dev (channel dev, checkout 449337be5a0f)",
+  "commit": "f54f288fe2",
+  "adapter": "claude-code-acp"
+ },
+ "runs": [
+  {
+   "name": "20261119-m1-grok-brain-brain-early-facts-branch-r1",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 1,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795047617.741,
+    "loadavg": [
+     5.08,
+     5.29,
+     6.07
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 40,
+    "swap_used_mb": 10507.9
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795047676.492,
+    "loadavg": [
+     7.34,
+     6.19,
+     6.38
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 36,
+    "swap_used_mb": 10978.7
+   },
+   "server_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795047617.756
+   },
+   "server_after": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795047676.511
+   },
+   "talker_health_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795047617.756
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 0.0,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 6.325679063796997,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-2806-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795047641.738554,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-2806-1",
+       "t": 1795047641.7387
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795047644.8068,
+       "tool": "Find",
+       "kind": "search",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795047651.3397,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795047652.9987,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795047653.3351,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "id": "browser-2806-1",
+       "t": 1795047654.8885,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "browser-2806-1",
+       "t": 1795047654.8886,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 13.15,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795047641.7499,
+        "what": "prompt_sent",
+        "chars": 2329
+       },
+       {
+        "t": 1795047643.116645,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047644.806786,
+        "what": "tool_call",
+        "id": "toolu_01QBemniPY25TSUQdVtLuTH2",
+        "title": "Find",
+        "kind": "search",
+        "status": "pending"
+       },
+       {
+        "t": 1795047644.817771,
+        "what": "tool_update",
+        "id": "toolu_01QBemniPY25TSUQdVtLuTH2",
+        "status": null,
+        "title": "Find `platform/.git/HEAD`"
+       },
+       {
+        "t": 1795047644.838546,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047651.2099159,
+        "what": "tool_update",
+        "id": "toolu_01QBemniPY25TSUQdVtLuTH2",
+        "status": null,
+        "title": null
+       },
+       {
+        "t": 1795047651.339703,
+        "what": "tool_update",
+        "id": "toolu_01QBemniPY25TSUQdVtLuTH2",
+        "status": "completed",
+        "title": null
+       },
+       {
+        "t": 1795047652.3732748,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047652.998684,
+        "what": "tool_call",
+        "id": "toolu_0135L8rSLHNzgqkax6nK31WW",
+        "title": "Read File",
+        "kind": "read",
+        "status": "pending"
+       },
+       {
+        "t": 1795047653.2578402,
+        "what": "tool_update",
+        "id": "toolu_0135L8rSLHNzgqkax6nK31WW",
+        "status": null,
+        "title": "Read platform/.git/HEAD"
+       },
+       {
+        "t": 1795047653.2669199,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047653.2786932,
+        "what": "tool_update",
+        "id": "toolu_0135L8rSLHNzgqkax6nK31WW",
+        "status": null,
+        "title": null
+       },
+       {
+        "t": 1795047653.3350651,
+        "what": "tool_update",
+        "id": "toolu_0135L8rSLHNzgqkax6nK31WW",
+        "status": "completed",
+        "title": null
+       },
+       {
+        "t": 1795047654.503797,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047654.503891,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795047654.6314182,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795047654.654955,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795047654.710332,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795047654.759017,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795047654.766725,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047654.886871,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047654.888282,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 6,
+         "outputTokens": 259,
+         "cachedReadTokens": 64094,
+         "cachedWriteTokens": 1139,
+         "totalTokens": 65498
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795047641.8409998,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T00:20:41.841Z",
+        "prompt_length": "2329"
+       }
+      },
+      {
+       "t": 1795047641.8470001,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:20:41.847Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795047641.911,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:20:41.911Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "62"
+       }
+      },
+      {
+       "t": 1795047644.833,
+       "name": "tool_decision",
+       "attrs": {
+        "event.name": "tool_decision",
+        "event.timestamp": "2026-11-19T00:20:44.833Z",
+        "decision": "accept",
+        "source": "config",
+        "tool_name": "Glob"
+       }
+      },
+      {
+       "t": 1795047644.84,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:20:44.840Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 142,
+        "cache_read_tokens": 20758,
+        "cache_creation_tokens": 823,
+        "duration_ms": 2884,
+        "ttft_ms": 1114,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795047651.202,
+       "name": "tool_result",
+       "attrs": {
+        "event.name": "tool_result",
+        "event.timestamp": "2026-11-19T00:20:51.201Z",
+        "tool_name": "Glob",
+        "success": "true",
+        "duration_ms": "6366"
+       }
+      },
+      {
+       "t": 1795047651.202,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:20:51.202Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Glob",
+        "num_hooks": "3"
+       }
+      },
+      {
+       "t": 1795047651.323,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:20:51.323Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Glob",
+        "num_hooks": "3",
+        "num_success": "3",
+        "total_duration_ms": "120"
+       }
+      },
+      {
+       "t": 1795047653.263,
+       "name": "tool_decision",
+       "attrs": {
+        "event.name": "tool_decision",
+        "event.timestamp": "2026-11-19T00:20:53.263Z",
+        "decision": "accept",
+        "source": "config",
+        "tool_name": "Read"
+       }
+      },
+      {
+       "t": 1795047653.268,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:20:53.268Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 97,
+        "cache_read_tokens": 21581,
+        "cache_creation_tokens": 174,
+        "duration_ms": 1903,
+        "ttft_ms": 1007,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795047653.276,
+       "name": "tool_result",
+       "attrs": {
+        "event.name": "tool_result",
+        "event.timestamp": "2026-11-19T00:20:53.276Z",
+        "tool_name": "Read",
+        "success": "true",
+        "duration_ms": "12"
+       }
+      },
+      {
+       "t": 1795047653.277,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:20:53.277Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3"
+       }
+      },
+      {
+       "t": 1795047653.332,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:20:53.332Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3",
+        "num_success": "3",
+        "total_duration_ms": "55"
+       }
+      },
+      {
+       "t": 1795047654.769,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:20:54.769Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 20,
+        "cache_read_tokens": 21755,
+        "cache_creation_tokens": 142,
+        "duration_ms": 1422,
+        "ttft_ms": 1155,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795047654.769,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T00:20:54.769Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795047654.7740002,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:20:54.774Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795047654.88,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:20:54.880Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "105"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 13.138,
+      "first_update": 1.367,
+      "first_text": 12.754,
+      "last_update_to_result": 0.001,
+      "acp_updates": 20,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [
+       {
+        "title": "Find `platform/.git/HEAD`",
+        "kind": "search",
+        "status": "completed",
+        "secs": 6.533
+       },
+       {
+        "title": "Read platform/.git/HEAD",
+        "kind": "read",
+        "status": "completed",
+        "secs": 0.336
+       }
+      ],
+      "tool_secs": 6.869,
+      "otel_tools": [
+       {
+        "name": "Glob",
+        "secs": 6.366,
+        "success": "true"
+       },
+       {
+        "name": "Read",
+        "secs": 0.012,
+        "success": "true"
+       }
+      ],
+      "model_calls": [
+       {
+        "secs": 2.884,
+        "ttft": 1.114,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20758,
+        "cache_creation_tokens": 823,
+        "output_tokens": 142
+       },
+       {
+        "secs": 1.903,
+        "ttft": 1.007,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 21581,
+        "cache_creation_tokens": 174,
+        "output_tokens": 97
+       },
+       {
+        "secs": 1.422,
+        "ttft": 1.155,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 21755,
+        "cache_creation_tokens": 142,
+        "output_tokens": 20
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.062
+       },
+       {
+        "event": "PostToolUse",
+        "hooks": "3",
+        "secs": 0.12
+       },
+       {
+        "event": "PostToolUse",
+        "hooks": "3",
+        "secs": 0.055
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.105
+       }
+      ],
+      "hook_secs": 0.167,
+      "model_secs": 6.209,
+      "model_ttft_secs": 3.276,
+      "tool_secs_outside_model": 6.567,
+      "other_secs": 0.196,
+      "before_first_model_call": 0.206
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-2806-1",
+     "sent": 1795047640.024909,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795047641.739296,
+       "server_t": 1795047641.7387
+      },
+      {
+       "event": "working",
+       "t": 1795047644.807255,
+       "server_t": 1795047644.8068,
+       "tool": "Find",
+       "kind": "search",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795047651.34061,
+       "server_t": 1795047651.3397,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "working",
+       "t": 1795047652.999478,
+       "server_t": 1795047652.9987,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795047653.3353548,
+       "server_t": 1795047653.3351,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "t": 1795047654.8928509,
+       "server_t": 1795047654.8885,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1795047654.893054,
+       "server_t": 1795047654.8886,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1795047641.739261,
+     "first_note": 1795047654.8928509,
+     "done": 1795047654.89871,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 13.15
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795047639.959,
+    "transcript": "Which branch is the platform repo on?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 1.16,
+     "reply_first_audible": 1.16,
+     "reply_last_audible": 21.94,
+     "brain_sent": 0.0659,
+     "brain_first_event": 1.7803,
+     "brain_first_note": 14.9339,
+     "brain_done": 14.9397,
+     "note_injected": 22.553,
+     "note_sent": 30.128,
+     "note_audible": 31.041,
+     "note_last_audible": 34.201
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-grok"
+   },
+   "browser": {
+    "service": "grok",
+    "rc": 0,
+    "live_true_end": 1795047639.9587,
+    "typed": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.22,
+     "stages": {
+      "mic_opened": 1795047636.224,
+      "input_onset": 1795047637.739,
+      "true_speech_end": 1795047639.959,
+      "input_last_audible": 1795047639.959,
+      "reply_first_audible": 1795047641.119,
+      "reply_last_audible": 1795047661.899
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 1.16,
+      "reply_last_audible": 21.94,
+      "note_injected": 22.553,
+      "note_sent": 30.128,
+      "note_first_audible": 31.041,
+      "note_last_audible": 34.201
+     },
+     "reply_audible_s": 20.78,
+     "reply_match": null,
+     "reply_sources": [
+      "webaudio",
+      "webaudio",
+      "webaudio"
+     ],
+     "transcript": {
+      "user": "You[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "assistant": "GrokThe platform repo is on the agents branch. Nice to finally have that pinned down."
+     },
+     "controls_verification": {
+      "status": "verified",
+      "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns and the side-channel check, installed Chrome, end-user posture)",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 219,
+      "host_audio_processes": [],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-grok-brain-brain-early-facts-branch-r1.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "worklet",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795047654.9,
+      "reply_started_at": 1795047641.1185,
+      "quiet_since": 1795047661.8985,
+      "injected_at": 1795047662.511,
+      "sent_at": 1795047670.086,
+      "first_audible": 1795047670.999,
+      "last_audible": 1795047674.159,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+       "composer": "textarea[aria-label^=\"Ask, create images\"]",
+       "typing_started_at": 1795047667.546,
+       "sent_at": 1795047670.086,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": true,
+       "answered_audibly": true,
+       "answered_in_text": true,
+       "transcript_shown": true,
+       "transcript_unknown_reason": null,
+       "assistant_after": "GrokThe platform repo is on the agents branch. Nice to finally have that pinned down.",
+       "waited_s": 4.071,
+       "text_boxes": [
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": "Ask, create images, or build anything\u2026",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": true,
+         "rect": {
+          "x": 438,
+          "y": 675,
+          "width": 618,
+          "height": 24
+         }
+        },
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": null,
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 723,
+          "y": 0,
+          "width": 557,
+          "height": 0
+         }
+        },
+        {
+         "tag": "input",
+         "role": null,
+         "ariaLabel": "Cookie list search",
+         "placeholder": "Search\u2026",
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": [
+        "click on the composer failed: \u001b[2m      - <div class=\"grok-6s0dn4 grok-mk71hd grok-z6ij2k grok-78zum5 grok-kc23lt grok-5yr21d grok-13a6bvl\">\u2026</div> from <div class=\"grok-6s0dn4 grok-78zum5 grok-16jq8hp grok-vuarnc grok-euugli\">\u2026</div> subtree intercepts pointer events\u001b[22m; focused instead"
+       ]
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 14.934,
+    "first_note": 14.9339,
+    "answered": true,
+    "sent": 0.066,
+    "accepted": 1.78,
+    "brain_done": 14.94,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.066,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-2806-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.066,
+      "done": 14.94,
+      "first_note": 14.934
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 13.138,
+     "first_update": 1.367,
+     "first_text": 12.754,
+     "last_update_to_result": 0.001,
+     "acp_updates": 20,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [
+      {
+       "title": "Find `platform/.git/HEAD`",
+       "kind": "search",
+       "status": "completed",
+       "secs": 6.533
+      },
+      {
+       "title": "Read platform/.git/HEAD",
+       "kind": "read",
+       "status": "completed",
+       "secs": 0.336
+      }
+     ],
+     "tool_secs": 6.869,
+     "otel_tools": [
+      {
+       "name": "Glob",
+       "secs": 6.366,
+       "success": "true"
+      },
+      {
+       "name": "Read",
+       "secs": 0.012,
+       "success": "true"
+      }
+     ],
+     "model_calls": [
+      {
+       "secs": 2.884,
+       "ttft": 1.114,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20758,
+       "cache_creation_tokens": 823,
+       "output_tokens": 142
+      },
+      {
+       "secs": 1.903,
+       "ttft": 1.007,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 21581,
+       "cache_creation_tokens": 174,
+       "output_tokens": 97
+      },
+      {
+       "secs": 1.422,
+       "ttft": 1.155,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 21755,
+       "cache_creation_tokens": 142,
+       "output_tokens": 20
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.062
+      },
+      {
+       "event": "PostToolUse",
+       "hooks": "3",
+       "secs": 0.12
+      },
+      {
+       "event": "PostToolUse",
+       "hooks": "3",
+       "secs": 0.055
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.105
+      }
+     ],
+     "hook_secs": 0.167,
+     "model_secs": 6.209,
+     "model_ttft_secs": 3.276,
+     "tool_secs_outside_model": 6.567,
+     "other_secs": 0.196,
+     "before_first_model_call": 0.206
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-grok-brain-brain-early-facts-branch-r2",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 2,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795048059.88,
+    "loadavg": [
+     4.24,
+     5.58,
+     6.03
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 47,
+    "swap_used_mb": 10810.6
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795048097.612,
+    "loadavg": [
+     5.46,
+     5.73,
+     6.06
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 38,
+    "swap_used_mb": 10859.5
+   },
+   "server_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048059.905
+   },
+   "server_after": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048097.633
+   },
+   "talker_health_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048059.905
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 166.3,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 4.680607080459595,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-2806-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795048077.3817742,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-2806-1",
+       "t": 1795048077.3818
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795048080.0252,
+       "tool": "Terminal",
+       "kind": "execute",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795048080.7165,
+       "tool": null,
+       "status": "failed"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795048082.4959,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795048082.6995,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "id": "browser-2806-1",
+       "t": 1795048084.0545,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "browser-2806-1",
+       "t": 1795048084.0545,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 6.673,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795048077.390205,
+        "what": "prompt_sent",
+        "chars": 2329
+       },
+       {
+        "t": 1795048078.558126,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048080.0248709,
+        "what": "tool_call",
+        "id": "toolu_01UaFvKSeGmHZV9eSngLGBwW",
+        "title": "Terminal",
+        "kind": "execute",
+        "status": "pending"
+       },
+       {
+        "t": 1795048080.7163148,
+        "what": "tool_update",
+        "id": "toolu_01UaFvKSeGmHZV9eSngLGBwW",
+        "status": null,
+        "title": "cd /Users/zahary/ah/dev/platform && git branch --show-current"
+       },
+       {
+        "t": 1795048080.716474,
+        "what": "tool_update",
+        "id": "toolu_01UaFvKSeGmHZV9eSngLGBwW",
+        "status": "failed",
+        "title": null
+       },
+       {
+        "t": 1795048080.717091,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048081.84153,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048082.495859,
+        "what": "tool_call",
+        "id": "toolu_01CPddLaqunDELeDfzA1hRnw",
+        "title": "Read File",
+        "kind": "read",
+        "status": "pending"
+       },
+       {
+        "t": 1795048082.621158,
+        "what": "tool_update",
+        "id": "toolu_01CPddLaqunDELeDfzA1hRnw",
+        "status": null,
+        "title": "Read platform/.git/HEAD"
+       },
+       {
+        "t": 1795048082.6339872,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048082.645141,
+        "what": "tool_update",
+        "id": "toolu_01CPddLaqunDELeDfzA1hRnw",
+        "status": null,
+        "title": null
+       },
+       {
+        "t": 1795048082.699532,
+        "what": "tool_update",
+        "id": "toolu_01CPddLaqunDELeDfzA1hRnw",
+        "status": "completed",
+        "title": null
+       },
+       {
+        "t": 1795048083.700146,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048083.700288,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795048083.8511481,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795048083.8845272,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795048083.925452,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795048083.96517,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795048083.976846,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048084.054344,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048084.054467,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 6,
+         "outputTokens": 286,
+         "cachedReadTokens": 64427,
+         "cachedWriteTokens": 1210,
+         "totalTokens": 65929
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795048077.412,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T00:27:57.412Z",
+        "prompt_length": "2329"
+       }
+      },
+      {
+       "t": 1795048077.4129999,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:27:57.413Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048077.468,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:27:57.468Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "55"
+       }
+      },
+      {
+       "t": 1795048080.717,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:28:00.717Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 176,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 817,
+        "duration_ms": 3234,
+        "ttft_ms": 1073,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048082.631,
+       "name": "tool_decision",
+       "attrs": {
+        "event.name": "tool_decision",
+        "event.timestamp": "2026-11-19T00:28:02.631Z",
+        "decision": "accept",
+        "source": "config",
+        "tool_name": "Read"
+       }
+      },
+      {
+       "t": 1795048082.6339998,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:28:02.634Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 90,
+        "cache_read_tokens": 21662,
+        "cache_creation_tokens": 258,
+        "duration_ms": 1909,
+        "ttft_ms": 1116,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048082.64,
+       "name": "tool_result",
+       "attrs": {
+        "event.name": "tool_result",
+        "event.timestamp": "2026-11-19T00:28:02.640Z",
+        "tool_name": "Read",
+        "success": "true",
+        "duration_ms": "8"
+       }
+      },
+      {
+       "t": 1795048082.64,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:28:02.640Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3"
+       }
+      },
+      {
+       "t": 1795048082.696,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:28:02.696Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3",
+        "num_success": "3",
+        "total_duration_ms": "55"
+       }
+      },
+      {
+       "t": 1795048083.977,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:28:03.977Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 20,
+        "cache_read_tokens": 21920,
+        "cache_creation_tokens": 135,
+        "duration_ms": 1268,
+        "ttft_ms": 990,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048083.977,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T00:28:03.977Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795048083.978,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:28:03.978Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048084.051,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:28:04.051Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "73"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 6.664,
+      "first_update": 1.168,
+      "first_text": 6.31,
+      "last_update_to_result": 0.0,
+      "acp_updates": 19,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [
+       {
+        "title": "cd /Users/zahary/ah/dev/platform && git branch --show-current",
+        "kind": "execute",
+        "status": "failed",
+        "secs": 0.692
+       },
+       {
+        "title": "Read platform/.git/HEAD",
+        "kind": "read",
+        "status": "completed",
+        "secs": 0.204
+       }
+      ],
+      "tool_secs": 0.895,
+      "otel_tools": [
+       {
+        "name": "Read",
+        "secs": 0.008,
+        "success": "true"
+       }
+      ],
+      "model_calls": [
+       {
+        "secs": 3.234,
+        "ttft": 1.073,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 817,
+        "output_tokens": 176
+       },
+       {
+        "secs": 1.909,
+        "ttft": 1.116,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 21662,
+        "cache_creation_tokens": 258,
+        "output_tokens": 90
+       },
+       {
+        "secs": 1.268,
+        "ttft": 0.99,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 21920,
+        "cache_creation_tokens": 135,
+        "output_tokens": 20
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.055
+       },
+       {
+        "event": "PostToolUse",
+        "hooks": "3",
+        "secs": 0.055
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.073
+       }
+      ],
+      "hook_secs": 0.128,
+      "model_secs": 6.411,
+      "model_ttft_secs": 3.179,
+      "tool_secs_outside_model": 0.066,
+      "other_secs": 0.06,
+      "before_first_model_call": 0.093
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-2806-1",
+     "sent": 1795048077.373909,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795048077.382737,
+       "server_t": 1795048077.3818
+      },
+      {
+       "event": "working",
+       "t": 1795048080.025629,
+       "server_t": 1795048080.0252,
+       "tool": "Terminal",
+       "kind": "execute",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795048080.7168262,
+       "server_t": 1795048080.7165,
+       "tool": null,
+       "status": "failed"
+      },
+      {
+       "event": "working",
+       "t": 1795048082.496177,
+       "server_t": 1795048082.4959,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795048082.6998022,
+       "server_t": 1795048082.6995,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "t": 1795048084.0548081,
+       "server_t": 1795048084.0545,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1795048084.0548239,
+       "server_t": 1795048084.0545,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1795048077.382659,
+     "first_note": 1795048084.0548081,
+     "done": 1795048084.055737,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 6.673
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795048077.37,
+    "transcript": "Which branch is the platform repo on?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 1.16,
+     "reply_first_audible": 1.16,
+     "reply_last_audible": 4.88,
+     "brain_sent": 0.0039,
+     "brain_first_event": 0.0127,
+     "brain_first_note": 6.6848,
+     "brain_done": 6.6857,
+     "note_injected": 6.696,
+     "note_sent": 14.211,
+     "note_audible": 14.86,
+     "note_last_audible": 18.2
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-grok"
+   },
+   "browser": {
+    "service": "grok",
+    "rc": 0,
+    "live_true_end": 1795048077.3698,
+    "typed": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.22,
+     "stages": {
+      "mic_opened": 1795048073.655,
+      "input_onset": 1795048075.15,
+      "true_speech_end": 1795048077.37,
+      "input_last_audible": 1795048077.37,
+      "reply_first_audible": 1795048078.53,
+      "reply_last_audible": 1795048082.25
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 1.16,
+      "reply_last_audible": 4.88,
+      "note_injected": 6.696,
+      "note_sent": 14.211,
+      "note_first_audible": 14.86,
+      "note_last_audible": 18.2
+     },
+     "reply_audible_s": 3.72,
+     "reply_match": null,
+     "reply_sources": [
+      "webaudio",
+      "webaudio",
+      "webaudio"
+     ],
+     "transcript": {
+      "user": "You[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "assistant": "GrokIt's on the agents branch. Want me to check what's different from main?"
+     },
+     "controls_verification": {
+      "status": "verified",
+      "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns and the side-channel check, installed Chrome, end-user posture)",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 133,
+      "host_audio_processes": [
+       "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd",
+       "/usr/sbin/systemsoundserverd"
+      ],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-grok-brain-brain-early-facts-branch-r2.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "worklet",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795048084.056,
+      "reply_started_at": 1795048078.5297,
+      "quiet_since": 1795048082.2497,
+      "injected_at": 1795048084.066,
+      "sent_at": 1795048091.581,
+      "first_audible": 1795048092.23,
+      "last_audible": 1795048095.57,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+       "composer": "textarea[aria-label^=\"Ask, create images\"]",
+       "typing_started_at": 1795048089.092,
+       "sent_at": 1795048091.581,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": true,
+       "answered_audibly": true,
+       "answered_in_text": true,
+       "transcript_shown": true,
+       "transcript_unknown_reason": null,
+       "assistant_after": "GrokIt's on the agents branch. Want me to check what's different from main?",
+       "waited_s": 4.026,
+       "text_boxes": [
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": "Ask, create images, or build anything\u2026",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": true,
+         "rect": {
+          "x": 438,
+          "y": 675,
+          "width": 618,
+          "height": 24
+         }
+        },
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": null,
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 723,
+          "y": 0,
+          "width": 557,
+          "height": 0
+         }
+        },
+        {
+         "tag": "input",
+         "role": null,
+         "ariaLabel": "Cookie list search",
+         "placeholder": "Search\u2026",
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": [
+        "click on the composer failed: \u001b[2m      - <div class=\"grok-6s0dn4 grok-mk71hd grok-z6ij2k grok-78zum5 grok-kc23lt grok-5yr21d grok-13a6bvl\">\u2026</div> from <div class=\"grok-6s0dn4 grok-78zum5 grok-16jq8hp grok-vuarnc grok-euugli\">\u2026</div> subtree intercepts pointer events\u001b[22m; focused instead"
+       ]
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 6.685,
+    "first_note": 6.6848,
+    "answered": true,
+    "sent": 0.004,
+    "accepted": 0.013,
+    "brain_done": 6.686,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.004,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-2806-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.004,
+      "done": 6.686,
+      "first_note": 6.685
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 6.664,
+     "first_update": 1.168,
+     "first_text": 6.31,
+     "last_update_to_result": 0.0,
+     "acp_updates": 19,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [
+      {
+       "title": "cd /Users/zahary/ah/dev/platform && git branch --show-current",
+       "kind": "execute",
+       "status": "failed",
+       "secs": 0.692
+      },
+      {
+       "title": "Read platform/.git/HEAD",
+       "kind": "read",
+       "status": "completed",
+       "secs": 0.204
+      }
+     ],
+     "tool_secs": 0.895,
+     "otel_tools": [
+      {
+       "name": "Read",
+       "secs": 0.008,
+       "success": "true"
+      }
+     ],
+     "model_calls": [
+      {
+       "secs": 3.234,
+       "ttft": 1.073,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 817,
+       "output_tokens": 176
+      },
+      {
+       "secs": 1.909,
+       "ttft": 1.116,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 21662,
+       "cache_creation_tokens": 258,
+       "output_tokens": 90
+      },
+      {
+       "secs": 1.268,
+       "ttft": 0.99,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 21920,
+       "cache_creation_tokens": 135,
+       "output_tokens": 20
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.055
+      },
+      {
+       "event": "PostToolUse",
+       "hooks": "3",
+       "secs": 0.055
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.073
+      }
+     ],
+     "hook_secs": 0.128,
+     "model_secs": 6.411,
+     "model_ttft_secs": 3.179,
+     "tool_secs_outside_model": 0.066,
+     "other_secs": 0.06,
+     "before_first_model_call": 0.093
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-grok-brain-brain-early-facts-branch-r3",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 3,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795048454.63,
+    "loadavg": [
+     6.75,
+     6.91,
+     6.57
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 46,
+    "swap_used_mb": 10917.7
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795048494.871,
+    "loadavg": [
+     6.74,
+     6.95,
+     6.6
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 40,
+    "swap_used_mb": 10693.5
+   },
+   "server_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048454.661
+   },
+   "server_after": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048494.89
+   },
+   "talker_health_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048454.661
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 164.7,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 7.9608659744262695,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-2806-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795048475.688787,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-2806-1",
+       "t": 1795048475.6888
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795048479.5077,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "id": "browser-2806-1",
+       "t": 1795048479.8811,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "id": "browser-2806-1",
+       "t": 1795048481.1866,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "browser-2806-1",
+       "t": 1795048481.1867,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 5.498,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795048475.696995,
+        "what": "prompt_sent",
+        "chars": 2329
+       },
+       {
+        "t": 1795048476.78806,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048479.507686,
+        "what": "tool_call",
+        "id": "toolu_017GVuENetcPhMFppwWSXpSi",
+        "title": "Read File",
+        "kind": "read",
+        "status": "pending"
+       },
+       {
+        "t": 1795048479.8039649,
+        "what": "tool_update",
+        "id": "toolu_017GVuENetcPhMFppwWSXpSi",
+        "status": null,
+        "title": "Read platform/.git/HEAD"
+       },
+       {
+        "t": 1795048479.81965,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048479.831361,
+        "what": "tool_update",
+        "id": "toolu_017GVuENetcPhMFppwWSXpSi",
+        "status": null,
+        "title": null
+       },
+       {
+        "t": 1795048479.881046,
+        "what": "tool_update",
+        "id": "toolu_017GVuENetcPhMFppwWSXpSi",
+        "status": "completed",
+        "title": null
+       },
+       {
+        "t": 1795048480.846733,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048480.846866,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795048481.001031,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795048481.0011232,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795048481.054718,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795048481.102787,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795048481.107628,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048481.186508,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048481.186574,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 4,
+         "outputTokens": 259,
+         "cachedReadTokens": 42507,
+         "cachedWriteTokens": 1101,
+         "totalTokens": 43871
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795048475.7180002,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T00:34:35.718Z",
+        "prompt_length": "2329"
+       }
+      },
+      {
+       "t": 1795048475.72,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:34:35.720Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048475.775,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:34:35.775Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "55"
+       }
+      },
+      {
+       "t": 1795048479.8140001,
+       "name": "tool_decision",
+       "attrs": {
+        "event.name": "tool_decision",
+        "event.timestamp": "2026-11-19T00:34:39.814Z",
+        "decision": "accept",
+        "source": "config",
+        "tool_name": "Read"
+       }
+      },
+      {
+       "t": 1795048479.8209999,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:34:39.821Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 239,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 817,
+        "duration_ms": 4032,
+        "ttft_ms": 997,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048479.826,
+       "name": "tool_result",
+       "attrs": {
+        "event.name": "tool_result",
+        "event.timestamp": "2026-11-19T00:34:39.826Z",
+        "tool_name": "Read",
+        "success": "true",
+        "duration_ms": "10"
+       }
+      },
+      {
+       "t": 1795048479.826,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:34:39.826Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3"
+       }
+      },
+      {
+       "t": 1795048479.8769999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:34:39.877Z",
+        "hook_event": "PostToolUse",
+        "hook_name": "PostToolUse:Read",
+        "num_hooks": "3",
+        "num_success": "3",
+        "total_duration_ms": "50"
+       }
+      },
+      {
+       "t": 1795048481.108,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:34:41.108Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 20,
+        "cache_read_tokens": 21662,
+        "cache_creation_tokens": 284,
+        "duration_ms": 1219,
+        "ttft_ms": 956,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048481.108,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T00:34:41.108Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795048481.109,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:34:41.109Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048481.183,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:34:41.183Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "73"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 5.49,
+      "first_update": 1.091,
+      "first_text": 5.15,
+      "last_update_to_result": 0.0,
+      "acp_updates": 14,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [
+       {
+        "title": "Read platform/.git/HEAD",
+        "kind": "read",
+        "status": "completed",
+        "secs": 0.373
+       }
+      ],
+      "tool_secs": 0.373,
+      "otel_tools": [
+       {
+        "name": "Read",
+        "secs": 0.01,
+        "success": "true"
+       }
+      ],
+      "model_calls": [
+       {
+        "secs": 4.032,
+        "ttft": 0.997,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 817,
+        "output_tokens": 239
+       },
+       {
+        "secs": 1.219,
+        "ttft": 0.956,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 21662,
+        "cache_creation_tokens": 284,
+        "output_tokens": 20
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.055
+       },
+       {
+        "event": "PostToolUse",
+        "hooks": "3",
+        "secs": 0.05
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.073
+       }
+      ],
+      "hook_secs": 0.128,
+      "model_secs": 5.251,
+      "model_ttft_secs": 1.953,
+      "tool_secs_outside_model": 0.06,
+      "other_secs": 0.051,
+      "before_first_model_call": 0.092
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-2806-1",
+     "sent": 1795048475.676069,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795048475.689714,
+       "server_t": 1795048475.6888
+      },
+      {
+       "event": "working",
+       "t": 1795048479.5081909,
+       "server_t": 1795048479.5077,
+       "tool": "Read File",
+       "kind": "read",
+       "status": "started"
+      },
+      {
+       "event": "working",
+       "t": 1795048479.881547,
+       "server_t": 1795048479.8811,
+       "tool": null,
+       "status": "completed"
+      },
+      {
+       "event": "note",
+       "t": 1795048481.186917,
+       "server_t": 1795048481.1866,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1795048481.186948,
+       "server_t": 1795048481.1867,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1795048475.689641,
+     "first_note": 1795048481.186917,
+     "done": 1795048481.1879182,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 5.498
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795048475.673,
+    "transcript": "Which branch is the platform repo on?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 1.18,
+     "reply_first_audible": 1.18,
+     "reply_last_audible": 5.06,
+     "brain_sent": 0.0031,
+     "brain_first_event": 0.0166,
+     "brain_first_note": 5.5139,
+     "brain_done": 5.5149,
+     "note_injected": 5.681,
+     "note_sent": 13.164,
+     "note_audible": 13.82,
+     "note_last_audible": 17.2
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-grok"
+   },
+   "browser": {
+    "service": "grok",
+    "rc": 0,
+    "live_true_end": 1795048475.6728,
+    "typed": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.22,
+     "stages": {
+      "mic_opened": 1795048471.958,
+      "input_onset": 1795048473.453,
+      "true_speech_end": 1795048475.673,
+      "input_last_audible": 1795048475.673,
+      "reply_first_audible": 1795048476.853,
+      "reply_last_audible": 1795048480.733
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 1.18,
+      "reply_last_audible": 5.06,
+      "note_injected": 5.681,
+      "note_sent": 13.164,
+      "note_first_audible": 13.82,
+      "note_last_audible": 17.2
+     },
+     "reply_audible_s": 3.88,
+     "reply_match": null,
+     "reply_sources": [
+      "webaudio",
+      "webaudio",
+      "webaudio"
+     ],
+     "transcript": {
+      "user": "You[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "assistant": "GrokThe platform repo is on the agents branch. Want me to dig into what's changed on it lately?"
+     },
+     "controls_verification": {
+      "status": "verified",
+      "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns and the side-channel check, installed Chrome, end-user posture)",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 131,
+      "host_audio_processes": [],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-grok-brain-brain-early-facts-branch-r3.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "worklet",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795048481.188,
+      "reply_started_at": 1795048476.8527,
+      "quiet_since": 1795048480.7326999,
+      "injected_at": 1795048481.354,
+      "sent_at": 1795048488.837,
+      "first_audible": 1795048489.493,
+      "last_audible": 1795048492.873,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] The platform repo is on the agents branch. (Tell the user this now, briefly and in your own words.)",
+       "composer": "textarea[aria-label^=\"Ask, create images\"]",
+       "typing_started_at": 1795048486.378,
+       "sent_at": 1795048488.837,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": true,
+       "answered_audibly": true,
+       "answered_in_text": true,
+       "transcript_shown": true,
+       "transcript_unknown_reason": null,
+       "assistant_after": "GrokThe platform repo is on the agents branch. Want me to dig into what's changed on it lately?",
+       "waited_s": 4.028,
+       "text_boxes": [
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": "Ask, create images, or build anything\u2026",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": true,
+         "rect": {
+          "x": 438,
+          "y": 675,
+          "width": 618,
+          "height": 24
+         }
+        },
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": null,
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 723,
+          "y": 0,
+          "width": 557,
+          "height": 0
+         }
+        },
+        {
+         "tag": "input",
+         "role": null,
+         "ariaLabel": "Cookie list search",
+         "placeholder": "Search\u2026",
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": [
+        "click on the composer failed: \u001b[2m      - <div class=\"grok-6s0dn4 grok-mk71hd grok-z6ij2k grok-78zum5 grok-kc23lt grok-5yr21d grok-13a6bvl\">\u2026</div> from <div class=\"grok-6s0dn4 grok-78zum5 grok-16jq8hp grok-vuarnc grok-euugli\">\u2026</div> subtree intercepts pointer events\u001b[22m; focused instead"
+       ]
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 5.514,
+    "first_note": 5.5139,
+    "answered": true,
+    "sent": 0.003,
+    "accepted": 0.017,
+    "brain_done": 5.515,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.003,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-2806-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.003,
+      "done": 5.515,
+      "first_note": 5.514
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 5.49,
+     "first_update": 1.091,
+     "first_text": 5.15,
+     "last_update_to_result": 0.0,
+     "acp_updates": 14,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [
+      {
+       "title": "Read platform/.git/HEAD",
+       "kind": "read",
+       "status": "completed",
+       "secs": 0.373
+      }
+     ],
+     "tool_secs": 0.373,
+     "otel_tools": [
+      {
+       "name": "Read",
+       "secs": 0.01,
+       "success": "true"
+      }
+     ],
+     "model_calls": [
+      {
+       "secs": 4.032,
+       "ttft": 0.997,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 817,
+       "output_tokens": 239
+      },
+      {
+       "secs": 1.219,
+       "ttft": 0.956,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 21662,
+       "cache_creation_tokens": 284,
+       "output_tokens": 20
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.055
+      },
+      {
+       "event": "PostToolUse",
+       "hooks": "3",
+       "secs": 0.05
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.073
+      }
+     ],
+     "hook_secs": 0.128,
+     "model_secs": 5.251,
+     "model_ttft_secs": 1.953,
+     "tool_secs_outside_model": 0.06,
+     "other_secs": 0.051,
+     "before_first_model_call": 0.092
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-grok-brain-brain-early-facts-repos-r1",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 1,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795047835.319,
+    "loadavg": [
+     4.25,
+     5.2,
+     5.93
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 45,
+    "swap_used_mb": 10714.7
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795047893.555,
+    "loadavg": [
+     10.31,
+     6.79,
+     6.47
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 10938.6
+   },
+   "server_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795047835.349
+   },
+   "server_after": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795047893.572
+   },
+   "talker_health_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795047835.349
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 158.8,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 4.898228883743286,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-2806-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795047856.2581031,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-2806-1",
+       "t": 1795047856.2582
+      },
+      {
+       "event": "note",
+       "id": "browser-2806-1",
+       "t": 1795047859.8936,
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "id": "browser-2806-1",
+       "t": 1795047859.8937,
+       "status": "completed",
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+       "raw": "NOTE: There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+       "elapsed": 3.636,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+     "raw": "NOTE: There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795047856.265789,
+        "what": "prompt_sent",
+        "chars": 2333
+       },
+       {
+        "t": 1795047857.640429,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047858.417517,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1795047858.777662,
+        "what": "text",
+        "chars": 20
+       },
+       {
+        "t": 1795047858.778358,
+        "what": "text",
+        "chars": 22
+       },
+       {
+        "t": 1795047858.77845,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795047858.778498,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795047858.7785091,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1795047858.77852,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795047858.833518,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1795047858.900479,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795047858.948603,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795047859.008995,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795047859.066845,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795047859.133888,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1795047859.8013592,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795047859.801389,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795047859.801434,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795047859.801486,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795047859.8014998,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795047859.8015318,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795047859.801561,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795047859.8114119,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047859.893516,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795047859.8935711,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 132,
+         "cachedReadTokens": 20839,
+         "cachedWriteTokens": 823,
+         "totalTokens": 21796
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795047856.3049998,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T00:24:16.305Z",
+        "prompt_length": "2333"
+       }
+      },
+      {
+       "t": 1795047856.3059998,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:24:16.306Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795047856.3569999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:24:16.357Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "51"
+       }
+      },
+      {
+       "t": 1795047859.812,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:24:19.812Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 132,
+        "cache_read_tokens": 20839,
+        "cache_creation_tokens": 823,
+        "duration_ms": 3442,
+        "ttft_ms": 1266,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795047859.812,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T00:24:19.812Z",
+        "response_length": 231,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795047859.813,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:24:19.813Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795047859.888,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:24:19.888Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "75"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.628,
+      "first_update": 1.375,
+      "first_text": 2.152,
+      "last_update_to_result": 0.0,
+      "acp_updates": 23,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 3.442,
+        "ttft": 1.266,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20839,
+        "cache_creation_tokens": 823,
+        "output_tokens": 132
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.051
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.075
+       }
+      ],
+      "hook_secs": 0.126,
+      "model_secs": 3.442,
+      "model_ttft_secs": 1.266,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.06,
+      "before_first_model_call": 0.104
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-2806-1",
+     "sent": 1795047856.250301,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795047856.25905,
+       "server_t": 1795047856.2582
+      },
+      {
+       "event": "note",
+       "t": 1795047859.8939798,
+       "server_t": 1795047859.8936,
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "t": 1795047859.893995,
+       "server_t": 1795047859.8937,
+       "status": "completed",
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose."
+      }
+     ],
+     "first": 1795047856.2589812,
+     "first_note": 1795047859.8939798,
+     "done": 1795047859.89449,
+     "status": "completed",
+     "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+     "server_elapsed": 3.636
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795047856.244,
+    "transcript": "Which repositories are in this workspace?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 1.88,
+     "reply_first_audible": 1.88,
+     "reply_last_audible": 18.98,
+     "brain_sent": 0.0063,
+     "brain_first_event": 0.015,
+     "brain_first_note": 3.65,
+     "brain_done": 3.6505,
+     "note_injected": 19.598,
+     "note_sent": 31.022,
+     "note_audible": 31.76,
+     "note_last_audible": 35.06
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-grok"
+   },
+   "browser": {
+    "service": "grok",
+    "rc": 0,
+    "live_true_end": 1795047856.2452002,
+    "typed": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.3,
+     "stages": {
+      "mic_opened": 1795047852.45,
+      "input_onset": 1795047853.944,
+      "true_speech_end": 1795047856.244,
+      "input_last_audible": 1795047856.244,
+      "reply_first_audible": 1795047858.124,
+      "reply_last_audible": 1795047875.224
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 1.88,
+      "reply_last_audible": 18.98,
+      "note_injected": 19.598,
+      "note_sent": 31.022,
+      "note_first_audible": 31.76,
+      "note_last_audible": 35.06
+     },
+     "reply_audible_s": 17.1,
+     "reply_match": null,
+     "reply_sources": [
+      "webaudio",
+      "webaudio",
+      "webaudio"
+     ],
+     "transcript": {
+      "user": "You[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+      "assistant": "GrokYou've got twenty-one repositories in here. The main ones are agent-harbor, platform, infra, reprobuild, and four more reprobuild-related repos, plus reproos, nixpkgs, and nix-darwin. There's also seven third-party agent tools mixed in \u2014 aider, codex, goose among them. Want me to dig into any of them?"
+     },
+     "controls_verification": {
+      "status": "verified",
+      "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns and the side-channel check, installed Chrome, end-user posture)",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 229,
+      "host_audio_processes": [
+       "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd",
+       "/usr/sbin/systemsoundserverd"
+      ],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-grok-brain-brain-early-facts-repos-r1.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "worklet",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795047859.895,
+      "reply_started_at": 1795047858.1251001,
+      "quiet_since": 1795047875.2249002,
+      "injected_at": 1795047875.842,
+      "sent_at": 1795047887.266,
+      "first_audible": 1795047888.004,
+      "last_audible": 1795047891.304,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+       "composer": "textarea[aria-label^=\"Ask, create images\"]",
+       "typing_started_at": 1795047880.871,
+       "sent_at": 1795047887.266,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": true,
+       "answered_audibly": true,
+       "answered_in_text": true,
+       "transcript_shown": true,
+       "transcript_unknown_reason": null,
+       "assistant_after": "GrokYou've got twenty-one repositories in here. The main ones are agent-harbor, platform, infra, reprobuild, and four more reprobuild-related repos, plus reproos, nixpkgs, and nix-darwin. There's also seven third-party agent tools mixed in \u2014 aider, codex, goose among them. Want me to dig into any of them?",
+       "waited_s": 4.055,
+       "text_boxes": [
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": "Ask, create images, or build anything\u2026",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": true,
+         "rect": {
+          "x": 438,
+          "y": 675,
+          "width": 618,
+          "height": 24
+         }
+        },
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": null,
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 723,
+          "y": 0,
+          "width": 557,
+          "height": 0
+         }
+        },
+        {
+         "tag": "input",
+         "role": null,
+         "ariaLabel": "Cookie list search",
+         "placeholder": "Search\u2026",
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": [
+        "click on the composer failed: \u001b[2m      - <div class=\"grok-6s0dn4 grok-mk71hd grok-z6ij2k grok-78zum5 grok-kc23lt grok-5yr21d grok-13a6bvl\">\u2026</div> from <div class=\"grok-6s0dn4 grok-78zum5 grok-16jq8hp grok-vuarnc grok-euugli\">\u2026</div> subtree intercepts pointer events\u001b[22m; focused instead"
+       ]
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 3.65,
+    "first_note": 3.65,
+    "answered": true,
+    "sent": 0.006,
+    "accepted": 0.015,
+    "brain_done": 3.65,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.006,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-2806-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+      "sent": 0.006,
+      "done": 3.65,
+      "first_note": 3.65
+     }
+    ],
+    "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and four more reprobuild-related repos, reproos, nixpkgs, nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 3.628,
+     "first_update": 1.375,
+     "first_text": 2.152,
+     "last_update_to_result": 0.0,
+     "acp_updates": 23,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 3.442,
+       "ttft": 1.266,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20839,
+       "cache_creation_tokens": 823,
+       "output_tokens": 132
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.051
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.075
+      }
+     ],
+     "hook_secs": 0.126,
+     "model_secs": 3.442,
+     "model_ttft_secs": 1.266,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.06,
+     "before_first_model_call": 0.104
+    }
+   }
+  },
+  {
+   "name": "20261119-m1-grok-brain-brain-early-facts-repos-r2",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 2,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795048235.14,
+    "loadavg": [
+     5.58,
+     5.89,
+     6.09
+    ],
+    "ncpu": 10,
+    "memory_pressure": "normal",
+    "memory_free_pct": 44,
+    "swap_used_mb": 10731.5
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795048289.906,
+    "loadavg": [
+     13.86,
+     7.75,
+     6.75
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 38,
+    "swap_used_mb": 10997.7
+   },
+   "server_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048235.165
+   },
+   "server_after": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048289.921
+   },
+   "talker_health_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048235.165
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 137.5,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 4.495616912841797,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-2806-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795048251.991328,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-2806-1",
+       "t": 1795048251.9914
+      },
+      {
+       "event": "note",
+       "id": "browser-2806-1",
+       "t": 1795048255.2687,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "id": "browser-2806-1",
+       "t": 1795048255.2687,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+       "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+       "elapsed": 3.277,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+     "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795048252.0015512,
+        "what": "prompt_sent",
+        "chars": 2333
+       },
+       {
+        "t": 1795048253.034963,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048253.946353,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795048254.2515159,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795048254.253515,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795048254.253862,
+        "what": "text",
+        "chars": 19
+       },
+       {
+        "t": 1795048254.254009,
+        "what": "text",
+        "chars": 19
+       },
+       {
+        "t": 1795048254.254178,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795048254.3038988,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795048254.362974,
+        "what": "text",
+        "chars": 17
+       },
+       {
+        "t": 1795048254.417695,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795048254.4770539,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1795048254.534254,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795048254.5955682,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795048254.654541,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795048255.144047,
+        "what": "text",
+        "chars": 18
+       },
+       {
+        "t": 1795048255.144187,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795048255.144216,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795048255.144222,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1795048255.144236,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795048255.1442711,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795048255.144381,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795048255.1638,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048255.268202,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048255.268335,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 153,
+         "cachedReadTokens": 20764,
+         "cachedWriteTokens": 817,
+         "totalTokens": 21736
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795048252.016,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T00:30:52.016Z",
+        "prompt_length": "2333"
+       }
+      },
+      {
+       "t": 1795048252.017,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:30:52.017Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048252.073,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:30:52.073Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "56"
+       }
+      },
+      {
+       "t": 1795048255.174,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:30:55.174Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 153,
+        "cache_read_tokens": 20764,
+        "cache_creation_tokens": 817,
+        "duration_ms": 3091,
+        "ttft_ms": 951,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048255.175,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T00:30:55.175Z",
+        "response_length": 260,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795048255.178,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:30:55.178Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048255.2649999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:30:55.265Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "86"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.267,
+      "first_update": 1.033,
+      "first_text": 1.945,
+      "last_update_to_result": 0.0,
+      "acp_updates": 23,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 3.091,
+        "ttft": 0.951,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20764,
+        "cache_creation_tokens": 817,
+        "output_tokens": 153
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.056
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.086
+       }
+      ],
+      "hook_secs": 0.142,
+      "model_secs": 3.091,
+      "model_ttft_secs": 0.951,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.034,
+      "before_first_model_call": 0.081
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-2806-1",
+     "sent": 1795048251.98258,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795048251.994103,
+       "server_t": 1795048251.9914
+      },
+      {
+       "event": "note",
+       "t": 1795048255.2732868,
+       "server_t": 1795048255.2687,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "t": 1795048255.273373,
+       "server_t": 1795048255.2687,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose."
+      }
+     ],
+     "first": 1795048251.993849,
+     "first_note": 1795048255.2732868,
+     "done": 1795048255.278358,
+     "status": "completed",
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+     "server_elapsed": 3.277
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795048251.975,
+    "transcript": "Which repositories are in this workspace?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0,
+     "audible_playback": 2.78,
+     "reply_first_audible": 2.78,
+     "reply_last_audible": 16.96,
+     "brain_sent": 0.0076,
+     "brain_first_event": 0.0188,
+     "brain_first_note": 3.2983,
+     "brain_done": 3.3034,
+     "note_injected": 17.583,
+     "note_sent": 29.774,
+     "note_audible": 30.64,
+     "note_last_audible": 33.8
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-grok"
+   },
+   "browser": {
+    "service": "grok",
+    "rc": 0,
+    "live_true_end": 1795048251.9761999,
+    "typed": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.3,
+     "stages": {
+      "mic_opened": 1795048248.191,
+      "input_onset": 1795048249.675,
+      "true_speech_end": 1795048251.975,
+      "input_last_audible": 1795048251.975,
+      "reply_first_audible": 1795048254.755,
+      "reply_last_audible": 1795048268.935
+     },
+     "from_true_end": {
+      "input_last_audible": 0,
+      "reply_first_audible": 2.78,
+      "reply_last_audible": 16.96,
+      "note_injected": 17.583,
+      "note_sent": 29.774,
+      "note_first_audible": 30.64,
+      "note_last_audible": 33.8
+     },
+     "reply_audible_s": 14.18,
+     "reply_match": null,
+     "reply_sources": [
+      "webaudio",
+      "webaudio",
+      "webaudio"
+     ],
+     "transcript": {
+      "user": "You[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+      "assistant": "GrokThere are twenty-one repositories in the workspace. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, and seven third-party agent tools including aider, codex, and goose. Want me to dig into any of them?"
+     },
+     "controls_verification": {
+      "status": "verified",
+      "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns and the side-channel check, installed Chrome, end-user posture)",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 214,
+      "host_audio_processes": [
+       "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd",
+       "/usr/sbin/systemsoundserverd"
+      ],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-grok-brain-brain-early-facts-repos-r2.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "worklet",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795048255.279,
+      "reply_started_at": 1795048254.7561998,
+      "quiet_since": 1795048268.9360998,
+      "injected_at": 1795048269.558,
+      "sent_at": 1795048281.749,
+      "first_audible": 1795048282.615,
+      "last_audible": 1795048285.775,
+      "audible_while_typing": false,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+       "composer": "textarea[aria-label^=\"Ask, create images\"]",
+       "typing_started_at": 1795048274.594,
+       "sent_at": 1795048281.749,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": true,
+       "answered_audibly": true,
+       "answered_in_text": true,
+       "transcript_shown": true,
+       "transcript_unknown_reason": null,
+       "assistant_after": "GrokThere are twenty-one repositories in the workspace. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, and seven third-party agent tools including aider, codex, and goose. Want me to dig into any of them?",
+       "waited_s": 4.052,
+       "text_boxes": [
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": "Ask, create images, or build anything\u2026",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": true,
+         "rect": {
+          "x": 438,
+          "y": 675,
+          "width": 618,
+          "height": 24
+         }
+        },
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": null,
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 723,
+          "y": 0,
+          "width": 557,
+          "height": 0
+         }
+        },
+        {
+         "tag": "input",
+         "role": null,
+         "ariaLabel": "Cookie list search",
+         "placeholder": "Search\u2026",
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": [
+        "click on the composer failed: \u001b[2m      - <div role=\"dialog\" tabindex=\"-1\" data-cookie-banner=\"true\" aria-label=\"Cookie notice\" aria-describedby=\"cookie-banner-desc\" class=\"border-primary/12 pointer-events-auto fixed z-[2147483647] outline-none left-0 right-0 bottom-0 sm:left-auto sm:right-4 sm:bottom-4 sm:w-[min(33rem,calc(100vw-2rem))] rounded-t-xl sm:rounded-2xl bg-[var(--cookie-consent-surface)] border px-4 pt-3.5 shadow-lg pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:pb-3.5\">\u2026</div> from <div>\u2026</div> subtree intercepts pointer events\u001b[22m; focused instead"
+       ]
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 3.298,
+    "first_note": 3.2983,
+    "answered": true,
+    "sent": 0.008,
+    "accepted": 0.019,
+    "brain_done": 3.303,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.008,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-2806-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+      "sent": 0.008,
+      "done": 3.303,
+      "first_note": 3.298
+     }
+    ],
+    "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild and its packages, reproos, the metacraft manifests and guidelines, nixpkgs and nix-darwin, plus seven third-party agent tools like aider, codex and goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 3.267,
+     "first_update": 1.033,
+     "first_text": 1.945,
+     "last_update_to_result": 0.0,
+     "acp_updates": 23,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 3.091,
+       "ttft": 0.951,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20764,
+       "cache_creation_tokens": 817,
+       "output_tokens": 153
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.056
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.086
+      }
+     ],
+     "hook_secs": 0.142,
+     "model_secs": 3.091,
+     "model_ttft_secs": 0.951,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.034,
+     "before_first_model_call": 0.081
+    }
+   }
+  }
+ ],
+ "rejected": [
+  {
+   "name": "20261119-m1-grok-brain-brain-early-facts-repos-r3-a1",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 3,
+   "accepted": false,
+   "rejected": [
+    "the page played audio while the note was typed: its answer cannot be told from the reply"
+   ],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1795048571.998,
+    "loadavg": [
+     5.95,
+     6.69,
+     6.54
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 45,
+    "swap_used_mb": 10605.5
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1795048612.13,
+    "loadavg": [
+     6.24,
+     6.68,
+     6.54
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 10831.2
+   },
+   "server_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048572.03
+   },
+   "server_after": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048612.147
+   },
+   "talker_health_before": {
+    "cloud": "browser-grok",
+    "host": "grok.com",
+    "at": 1795048572.03
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "paused_s": 77.1,
+   "talker_clients_max": null,
+   "feed_lag_max": null,
+   "rc": 0,
+   "brain_start_secs": 5.723167181015015,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "browser-2806-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1795048591.020672,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "browser-2806-1",
+       "t": 1795048591.0209
+      },
+      {
+       "event": "note",
+       "id": "browser-2806-1",
+       "t": 1795048594.1845,
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "id": "browser-2806-1",
+       "t": 1795048594.1845,
+       "status": "completed",
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+       "raw": "NOTE: There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+       "elapsed": 3.164,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+     "raw": "NOTE: There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1795048591.0304089,
+        "what": "prompt_sent",
+        "chars": 2333
+       },
+       {
+        "t": 1795048592.2492712,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048592.674769,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795048593.03467,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1795048593.03528,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795048593.0353222,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1795048593.0353339,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795048593.035458,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1795048593.035479,
+        "what": "text",
+        "chars": 6
+       },
+       {
+        "t": 1795048593.091439,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1795048593.14748,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1795048593.2055511,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1795048593.26026,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1795048593.318272,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1795048593.376245,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795048594.0752761,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1795048594.075306,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1795048594.075378,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1795048594.075401,
+        "what": "text",
+        "chars": 6
+       },
+       {
+        "t": 1795048594.075441,
+        "what": "text",
+        "chars": 29
+       },
+       {
+        "t": 1795048594.075511,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1795048594.075527,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1795048594.07554,
+        "what": "text",
+        "chars": 6
+       },
+       {
+        "t": 1795048594.075843,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1795048594.096867,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048594.184324,
+        "what": "usage_update"
+       },
+       {
+        "t": 1795048594.1844091,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 111,
+         "cachedReadTokens": 20764,
+         "cachedWriteTokens": 817,
+         "totalTokens": 21694
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1795048591.066,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-19T00:36:31.066Z",
+        "prompt_length": "2333"
+       }
+      },
+      {
+       "t": 1795048591.0670002,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:36:31.067Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048591.127,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:36:31.127Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "60"
+       }
+      },
+      {
+       "t": 1795048594.097,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-19T00:36:34.097Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 111,
+        "cache_read_tokens": 20764,
+        "cache_creation_tokens": 817,
+        "duration_ms": 2960,
+        "ttft_ms": 1106,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1795048594.097,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-19T00:36:34.097Z",
+        "response_length": 226,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1795048594.1,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-19T00:36:34.100Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1795048594.18,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-19T00:36:34.180Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "80"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.154,
+      "first_update": 1.219,
+      "first_text": 1.644,
+      "last_update_to_result": 0.0,
+      "acp_updates": 25,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.96,
+        "ttft": 1.106,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20764,
+        "cache_creation_tokens": 817,
+        "output_tokens": 111
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.06
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.08
+       }
+      ],
+      "hook_secs": 0.14,
+      "model_secs": 2.96,
+      "model_ttft_secs": 1.106,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.054,
+      "before_first_model_call": 0.107
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "browser-2806-1",
+     "sent": 1795048591.0129862,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1795048591.024113,
+       "server_t": 1795048591.0209
+      },
+      {
+       "event": "note",
+       "t": 1795048594.185191,
+       "server_t": 1795048594.1845,
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "t": 1795048594.185229,
+       "server_t": 1795048594.1845,
+       "status": "completed",
+       "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose."
+      }
+     ],
+     "first": 1795048591.02403,
+     "first_note": 1795048594.185191,
+     "done": 1795048594.186066,
+     "status": "completed",
+     "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+     "server_elapsed": 3.164
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "true_speech_end": 1795048591.008,
+    "transcript": "Which repositories are in this workspace?",
+    "early": null,
+    "from_true_end": {
+     "input_last_audible": 0.02,
+     "audible_playback": 2.1,
+     "reply_first_audible": 2.1,
+     "reply_last_audible": 3.06,
+     "brain_sent": 0.005,
+     "brain_first_event": 0.016,
+     "brain_first_note": 3.1772,
+     "brain_done": 3.1781,
+     "note_injected": 3.664,
+     "note_sent": 14.992,
+     "note_audible": 15,
+     "note_last_audible": 18.98
+    }
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "browser-grok"
+   },
+   "browser": {
+    "service": "grok",
+    "rc": 0,
+    "live_true_end": 1795048591.0078,
+    "typed": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+    "brain_error": null,
+    "turn": {
+     "ok": true,
+     "problems": [],
+     "login": "authenticated",
+     "profile_source": {
+      "kind": "managed",
+      "store": "root"
+     },
+     "speech_s": 2.3,
+     "stages": {
+      "mic_opened": 1795048587.232,
+      "input_onset": 1795048588.708,
+      "true_speech_end": 1795048591.008,
+      "input_last_audible": 1795048591.028,
+      "reply_first_audible": 1795048593.108,
+      "reply_last_audible": 1795048594.068
+     },
+     "from_true_end": {
+      "input_last_audible": 0.02,
+      "reply_first_audible": 2.1,
+      "reply_last_audible": 3.06,
+      "note_injected": 3.664,
+      "note_sent": 14.992,
+      "note_first_audible": 15,
+      "note_last_audible": 18.98
+     },
+     "reply_audible_s": 0.96,
+     "reply_match": null,
+     "reply_sources": [
+      "webaudio",
+      "webaudio",
+      "webaudio"
+     ],
+     "transcript": {
+      "user": "You[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+      "assistant": "GrokThere are twenty-one repositories in the workspace. The main ones are agent-harbor, platform, infra, reprobuild with a handful of side repos, plus nixpkgs and nix-darwin. There's also around seven third-party agent checkouts like aider, codex, and goose."
+     },
+     "controls_verification": {
+      "status": "verified",
+      "source": "adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com (VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns and the side-channel check, installed Chrome, end-user posture)",
+      "observedAt": "2026-11-17"
+     },
+     "evidence": {
+      "microphone_labels": [
+       "Fake Default Audio Input"
+      ],
+      "no_real_audio_device": true,
+      "audio_processes_available": true,
+      "audio_process_samples": 140,
+      "host_audio_processes": [
+       "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd",
+       "/usr/sbin/systemsoundserverd"
+      ],
+      "args": [
+       "--password-store=basic",
+       "--no-first-run",
+       "--no-default-browser-check",
+       "--use-mock-keychain",
+       "--disable-blink-features=AutomationControlled",
+       "--window-position=-32000,-32000",
+       "--window-size=1280,800",
+       "--use-fake-ui-for-media-stream",
+       "--use-fake-device-for-media-stream",
+       "--use-file-for-fake-audio-capture=/Users/zahary/vmp-m11c.noindex/ah/cache.noindex/latency/results/runs/20261119-m1-grok-brain-brain-early-facts-repos-r3.browser/fed.wav%noloop",
+       "--mute-audio",
+       "--disable-audio-output",
+       "--autoplay-policy=no-user-gesture-required"
+      ],
+      "recorder": "worklet",
+      "headless": false,
+      "browser": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "posture": "end-user",
+      "window": "offscreen"
+     },
+     "brain_note": {
+      "text": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+      "grace_ms": 600,
+      "ready_at": 1795048594.186,
+      "reply_started_at": 1795048593.1078,
+      "quiet_since": 1795048594.0678,
+      "injected_at": 1795048594.672,
+      "sent_at": 1795048606,
+      "first_audible": 1795048606.008,
+      "last_audible": 1795048609.988,
+      "audible_while_typing": true,
+      "not_typed": null,
+      "side_channel": {
+       "text": "[from the agent] There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose. (Tell the user this now, briefly and in your own words.)",
+       "composer": "textarea[aria-label^=\"Ask, create images\"]",
+       "typing_started_at": 1795048599.696,
+       "sent_at": 1795048606,
+       "voice_active_before": true,
+       "voice_active_after": true,
+       "in_conversation": true,
+       "answered_audibly": true,
+       "answered_in_text": true,
+       "transcript_shown": true,
+       "transcript_unknown_reason": null,
+       "assistant_after": "GrokThere are twenty-one repositories in the workspace. The main ones are agent-harbor, platform, infra, reprobuild with a handful of side repos, plus nixpkgs and nix-darwin. There's also around seven third-party agent checkouts like aider, codex, and goose.",
+       "waited_s": 4.03,
+       "text_boxes": [
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": "Ask, create images, or build anything\u2026",
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": true,
+         "rect": {
+          "x": 438,
+          "y": 675,
+          "width": 618,
+          "height": 24
+         }
+        },
+        {
+         "tag": "textarea",
+         "role": null,
+         "ariaLabel": null,
+         "placeholder": null,
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 723,
+          "y": 0,
+          "width": 557,
+          "height": 0
+         }
+        },
+        {
+         "tag": "input",
+         "role": null,
+         "ariaLabel": "Cookie list search",
+         "placeholder": "Search\u2026",
+         "testId": null,
+         "contentEditable": false,
+         "visible": false,
+         "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 0,
+          "height": 0
+         }
+        }
+       ],
+       "text_boxes_during_reply": null,
+       "problems": [
+        "click on the composer failed: \u001b[2m      - <div class=\"grok-6s0dn4 grok-mk71hd grok-z6ij2k grok-78zum5 grok-kc23lt grok-5yr21d grok-13a6bvl\">\u2026</div> from <div class=\"grok-6s0dn4 grok-78zum5 grok-16jq8hp grok-vuarnc grok-euugli\">\u2026</div> subtree intercepts pointer events\u001b[22m; focused instead"
+       ]
+      }
+     }
+    }
+   },
+   "measured": {
+    "first_useful": 3.177,
+    "first_note": 3.1772,
+    "answered": true,
+    "sent": 0.005,
+    "accepted": 0.016,
+    "brain_done": 3.178,
+    "stt_final": null,
+    "sent_early": true,
+    "early_sent": 0.005,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "browser-2806-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+      "sent": 0.005,
+      "done": 3.178,
+      "first_note": 3.177
+     }
+    ],
+    "note": "There are twenty-one repositories here, including agent-harbor, platform, infra, reprobuild and several reprobuild side repos, nixpkgs, nix-darwin, and about seven third-party agent checkouts like aider, codex and goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": null,
+    "breakdown": {
+     "wall": 3.154,
+     "first_update": 1.219,
+     "first_text": 1.644,
+     "last_update_to_result": 0.0,
+     "acp_updates": 25,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.96,
+       "ttft": 1.106,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20764,
+       "cache_creation_tokens": 817,
+       "output_tokens": 111
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.06
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.08
+      }
+     ],
+     "hook_secs": 0.14,
+     "model_secs": 2.96,
+     "model_ttft_secs": 1.106,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.054,
+     "before_first_model_call": 0.107
+    }
+   }
+  }
+ ],
+ "summary": [
+  {
+   "variant": "early-facts",
+   "utt": "branch",
+   "runs": 3,
+   "answered": 3,
+   "first_useful_median": 6.685,
+   "first_useful_iqr": [
+    6.099,
+    10.809
+   ],
+   "first_note_median": 6.685,
+   "sent_median": 0.004,
+   "accepted_median": 0.017,
+   "wall_median": 6.664,
+   "model_median": 6.209,
+   "model_ttft_median": 3.179,
+   "tools_median": 0.066,
+   "other_median": 0.06,
+   "hooks_median": 0.128,
+   "before_first_model_call_median": 0.093,
+   "model_calls_median": 3,
+   "tool_calls_median": 2
+  },
+  {
+   "variant": "early-facts",
+   "utt": "repos",
+   "runs": 2,
+   "answered": 2,
+   "first_useful_median": 3.474,
+   "first_useful_iqr": [
+    3.386,
+    3.562
+   ],
+   "first_note_median": 3.474,
+   "sent_median": 0.007,
+   "accepted_median": 0.017,
+   "wall_median": 3.447,
+   "model_median": 3.267,
+   "model_ttft_median": 1.109,
+   "tools_median": 0.0,
+   "other_median": 0.047,
+   "hooks_median": 0.134,
+   "before_first_model_call_median": 0.092,
+   "model_calls_median": 1.0,
+   "tool_calls_median": 0.0
+  }
+ ],
+ "spoken": [
+  {
+   "variant": "early-facts",
+   "utt": "branch",
+   "runs": 3,
+   "first_audible_median": 1.16,
+   "note_injected_median": 6.696,
+   "note_audible_median": 14.86,
+   "note_audible_iqr": [
+    14.34,
+    22.95
+   ],
+   "spoken": 3
+  },
+  {
+   "variant": "early-facts",
+   "utt": "repos",
+   "runs": 2,
+   "first_audible_median": 2.33,
+   "note_injected_median": 18.59,
+   "note_audible_median": 31.2,
+   "note_audible_iqr": [
+    30.92,
+    31.48
+   ],
+   "spoken": 2
+  }
+ ],
+ "browser_path": {
+  "service": "grok",
+  "talker": "browser-grok",
+  "kind": "measurement",
+  "question": "the question's words (UTTERANCES), sent to the brain at the true end of speech",
+  "note_template": "[from the agent] {note}\n(Tell the user this now, briefly and in your own words.)",
+  "note_grace_secs": 0.6,
+  "ask_tolerance_secs": 0.1
+ }
+}

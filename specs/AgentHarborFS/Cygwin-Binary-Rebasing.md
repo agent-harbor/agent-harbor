@@ -205,11 +205,21 @@ just winfsp-rebase-check
 
 Both wrappers live under `scripts/`:
 
-- `scripts/winfsp-rebaseall.bat` — kills leftover Cygwin processes,
+- `scripts/winfsp-rebaseall.bat` — lists, and (with confirmation) kills,
+  any process that actually has a module loaded from the target Git-Bash
+  install's `usr\bin` (`scripts/winfsp-rebaseall-kill-scope.ps1`; not a
+  bare `taskkill /IM bash.exe`-style name match, which used to reach
+  every such process on the machine, not just the ones blocking this
+  install's rebase — agent-harbor-pm
+  `issues/2026-10-29-winfsp-rebaseall-taskkills-msys-processes-host-wide.md`),
   invokes `/usr/bin/rebaseall -v` through `dash.exe` (the rebase
   driver requires a non-Cygwin parent shell), and prints the
   before/after ImageBase. Returns non-zero with a diagnostic if any
-  Cygwin process is still alive.
+  Cygwin process is still alive. Pass `/y` (or `just winfsp-rebaseall /y`)
+  to confirm the kill non-interactively; a match left over from a
+  _different_ concurrent session on this host using the same install must
+  still be confirmed, since it genuinely has to exit for `rebaseall` to
+  succeed.
 - `scripts/winfsp-rebase-check.sh` — reads the PE optional-header
   `ImageBase` of the active `msys-2.0.dll` directly with `od` (no
   dependency on `/usr/bin/rebase`) and compares it to the documented

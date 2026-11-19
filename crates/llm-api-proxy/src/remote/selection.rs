@@ -353,10 +353,9 @@ impl SelectionSettings {
     /// The scored selection's weights under these settings, before any
     /// agent's overdue-boost override ([`Self::weights_for`]).
     pub fn weights(&self) -> PolicyWeights {
-        PolicyWeights {
-            max_concurrent_per_account: self.max_concurrent_per_account.max(1),
-            ..PolicyWeights::default()
-        }
+        // The one shared conversion of the configured cap (`MAS-INV7`): the
+        // local launcher builds its base weights through it too.
+        PolicyWeights::with_configured_cap(Some(self.max_concurrent_per_account))
     }
 
     /// The scored selection's weights for sessions of `agent`: [`Self::weights`]

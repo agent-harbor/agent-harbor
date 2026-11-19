@@ -52,3 +52,15 @@
   PostgreSQL (class R, keyed on =org_id=, as =chat_org_installs= was) and
   running the management events through the =*_in_org= store calls is a
   scope decision for the operator; the badge confirmation does not need it.
+
+* Ownership (2026-11-19)
+
+  Not part of Public-Telemetry-Badges M3: by the operator's decision of
+  2026-11-19 (relayed by fm-mgr) the badges move to git-primary merge
+  detection and forge webhooks become optional for them, and the port of the
+  GitHub and GitLab conversation stores to hosted PostgreSQL belongs to the
+  chat-integration area
+  ([[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]).
+  Until it is ported, a verified hosted delivery is answered 200 after the
+  badge confirmation with nothing else processed, as the operator approved on
+  2026-11-18.
