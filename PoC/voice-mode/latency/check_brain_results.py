@@ -368,7 +368,8 @@ def conversation_start(r: dict) -> float | None:
 def check_pace(doc: dict, browser: str) -> list[str]:
     """A browser export's pacing (brain_bench.py --browser): its range
     (`pace`) and each conversation's pause (`paused_s`), which the bench
-    takes before every conversation after its first (0.0 for the first).
+    takes before every conversation after the stamp's first, a resumed
+    bench's first included (0.0 for the stamp's first).
 
     A provider's (the operator, Q12, 2026-11-19: "The results checker must
     enforce the 60-180 s pace between provider conversations, test first, so

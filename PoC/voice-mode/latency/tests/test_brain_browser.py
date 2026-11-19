@@ -389,6 +389,100 @@ def test_a_provider_bench_is_paced_like_a_person_by_default(tmp_path, monkeypatc
             brain_bench.parse_pace(bad)
 
 
+def provider_bench(tmp_path, monkeypatch, limited=()):
+    """brain_bench.main as a --browser grok bench, with run_one, the host wait
+    and the sleep as stand-ins (as in the test above). The stand-in writes
+    each conversation's record where the real run_one does (runs/<name>.json,
+    the bench record's paused_s and load_before, its start one conversation
+    later each time), so that a later invocation resumes from them and
+    brain_bench.reject moves a rejected attempt as it does a real one. A
+    conversation in `limited` (by name and attempt) meets the provider's usage
+    limit, so the bench stops with EXIT_PROVIDER_LIMIT. Returns a function
+    that runs one invocation on a stamp and returns its exit code and its
+    conversations, [(name, paused)], with what was slept."""
+    out = tmp_path / "out"
+    monkeypatch.setattr(bench, "BENCH_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(bench, "make_wav", lambda path, text: None)
+    monkeypatch.setattr(bench, "wait_until_idle", lambda args, talker, threshold: (dict(M1), {}, {}))
+    monkeypatch.setattr(bench, "wait_for_talker", tripwire("the gpu talker's probe"))
+    started, calls, slept = [], [], []
+    monkeypatch.setattr(brain_bench.time, "sleep", slept.append)
+
+    def run_one(name, variant, utt, k, args, env, threshold, ready, paused=None):
+        attempt = brain_bench.last_attempt(args.out, name) + 1
+        limit = ({"request": "r1", "message": LIMIT, "kind": "limit"} if (name, attempt) in limited else None)
+        record = {"variant": variant, "utt": utt, "repeat": k, "accepted": not limit, "paused_s": paused,
+                  "rejected": ["the provider's usage limit"] if limit else [], "limit": limit, "expected": None,
+                  "load_before": dict(ready[0], at=1000.0 + 300.0 * len(started))}
+        started.append(name)
+        calls.append((name, paused))
+        (args.out / "runs").mkdir(parents=True, exist_ok=True)
+        data = {"bench": record, "brain_trace": []}
+        (args.out / "runs" / f"{name}.json").write_text(json.dumps(data))
+        return None, data
+
+    monkeypatch.setattr(brain_bench, "run_one", run_one)
+
+    def invocation(stamp):
+        calls.clear()
+        slept.clear()
+        monkeypatch.setattr(sys, "argv", ["brain_bench.py", "--host-mode", "m1-mini", "--browser", "grok",
+                                          "--browser-profile", "p", "--variants", "early-facts", "--repeat", "1",
+                                          "--stamp", stamp, "--out", str(out)])
+        return brain_bench.main(), list(calls), list(slept)
+
+    return out, invocation
+
+
+def exported_pacing(out, stamp):
+    """`stamp`'s pacing records as brain_bench.export writes them: every
+    accepted run (runs/) and rejected attempt (runs/rejected/) of the stamp,
+    from both invocations, with the fields check_pace reads (run_line copies
+    them from the bench record)."""
+    def records(folder):
+        return [{"name": p.stem, "paused_s": b["paused_s"], "load_before": b["load_before"]}
+                for p in sorted(folder.glob(f"{stamp}-brain-*.json"))
+                for b in [json.loads(p.read_text())["bench"]]]
+    return {"pace": list(brain_bench.PROVIDER_PACE), "runs": records(out / "runs"),
+            "rejected": records(out / "runs" / "rejected")}
+
+
+# A bench stopped by the provider's usage limit (exit 5) and resumed on the
+# same --stamp, after the limit has reset: after an accepted run and the
+# rejected attempt that met the limit, or after that attempt alone.
+RESUMED = {"an accepted run and a rejected attempt": ("t-brain-early-facts-repos-r1", 1),
+           "a rejected attempt only": ("t-brain-early-facts-branch-r1", 1)}
+
+
+@pytest.mark.parametrize("earlier", RESUMED)
+def test_a_resumed_provider_bench_paces_its_first_conversation(tmp_path, monkeypatch, capsys, earlier):
+    """A provider bench resumed on a stamp with earlier conversations pauses
+    within PROVIDER_PACE before its first conversation too, and records it,
+    so the export built from both invocations passes the checker's pace check
+    (the issue "a resumed provider brain bench starts unpaused, so its export
+    fails the pace check"). A fresh stamp's first conversation is still
+    unpaused, although other stamps' conversations are in the same cache."""
+    lo, hi = brain_bench.PROVIDER_PACE
+    out, invocation = provider_bench(tmp_path, monkeypatch, limited={RESUMED[earlier]})
+    rc, first, slept = invocation("t")
+    assert rc == brain_bench.EXIT_PROVIDER_LIMIT, capsys.readouterr().out
+    assert first[0][1] == 0.0 and slept == [p for _, p in first[1:]], (first, slept)
+
+    rc, resumed, slept = invocation("t")
+    assert rc == 0, capsys.readouterr().out
+    assert resumed[0][0] == RESUMED[earlier][0], resumed
+    pauses = [p for _, p in resumed]
+    assert all(lo <= p <= hi for p in pauses) and slept == pauses, (resumed, slept)
+    doc = exported_pacing(out, "t")
+    assert len(doc["runs"]) + len(doc["rejected"]) == len(first) + len(resumed), doc
+    assert checker.check_pace(doc, "grok") == [], doc
+
+    # A fresh stamp in the same cache: its first conversation is not paused.
+    rc, fresh, slept = invocation("u")
+    assert rc == 0, capsys.readouterr().out
+    assert fresh[0][1] == 0.0 and slept == [p for _, p in fresh[1:]], (fresh, slept)
+    assert checker.check_pace(exported_pacing(out, "u"), "grok") == []
+
 # The checker's pacing rule (Q12, 2026-11-19, the operator: "The results
 # checker must enforce the 60-180 s pace between provider conversations, test
 # first, so an export with no pauses fails"). These build only the records the
