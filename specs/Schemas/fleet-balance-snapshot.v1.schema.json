@@ -1,0 +1,569 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-harbor.com/fleet-balance-snapshot.v1.schema.json",
+  "title": "Fleet Balance Snapshot, version 1",
+  "description": "The body of GET /api/v1/fleet/balance and the data of the balance SSE event (specs/Fleet-Balance/Balance-Model.md, Interfaces, Snapshot shape). Every supply is in sustainable sessions over the horizon. Proposed 2026-11-19 and awaiting the operator's approval with the rest of Balance-Model.md: sample_interval_seconds, total, the fleet block, pool labels, the initiatives and issues kinds of waiting_on_operator, the + spelling of two-resource states, the perishable fields, and the detail arrays (Balance-Model.md, Snapshot additions). The tray header's numbers and its degraded suffix are not part of this document: they stay on the tray feed (GET /api/v1/metrics/tokens). GET /api/v1/fleet/balance?detail=accounts,executors adds the optional accounts and executors arrays; without detail they are absent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "at",
+    "horizon_hours",
+    "sample_interval_seconds",
+    "pools",
+    "total",
+    "perishable",
+    "fleet"
+  ],
+  "properties": {
+    "at": {
+      "description": "When the snapshot was computed (RFC 3339, UTC, Z suffix).",
+      "$ref": "#/$defs/date_time_utc"
+    },
+    "horizon_hours": {
+      "description": "The balance horizon H (fleet.balance.horizon) in hours.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "sample_interval_seconds": {
+      "description": "fleet.balance.sample-interval in seconds (default 300). The popup shows the snapshot's age when it is older than one interval, and the balance event fires at most once per interval while the state holds.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "pools": {
+      "description": "Every capacity pool that has ready work or executors, plus the pool any, which is always present: the popup's headline reads it.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/pool_balance"
+      },
+      "contains": {
+        "type": "object",
+        "required": [
+          "pool"
+        ],
+        "properties": {
+          "pool": {
+            "const": "any"
+          }
+        }
+      }
+    },
+    "total": {
+      "description": "The fleet total. Supplies are sums over the pools (an executor's spare capacity is split across pools, so each counts once); throughput is the sum of each pool's throughput, because work is not fungible across pools; unknown.accounts is fleet-wide, not a sum. The total has no state: the popup's headline reads the pool any.",
+      "$ref": "#/$defs/total_balance"
+    },
+    "perishable": {
+      "description": "Perishable surplus (Balance-Model.md, Perishable surplus): every quota_resetting_unused entry, largest session_hours first, then every rented_compute_idling entry, largest idle_hours first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/perishable_surplus"
+      }
+    },
+    "fleet": {
+      "$ref": "#/$defs/fleet"
+    },
+    "accounts": {
+      "description": "Present only with ?detail=accounts (never in the balance event): one row per account in rotation with its sustainable sessions, I_account (Balance-Model.md, Inference supply).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/account_row"
+      }
+    },
+    "executors": {
+      "description": "Present only with ?detail=executors (never in the balance event): one row per executor, its compute supply over every pool (Balance-Model.md, Compute supply).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/executor_row"
+      }
+    }
+  },
+  "$defs": {
+    "sessions": {
+      "description": "A supply in sustainable sessions. Fractional values occur (inference is a ratio of remaining quota to burn).",
+      "type": "number",
+      "minimum": 0
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "state": {
+      "description": "Balance-Model.md, Binding resource and state. A single resource names the binding resource. Two binding resources are joined by + in alphabetical order. The reported state is the one that has held for fleet.balance.window.",
+      "type": "string",
+      "enum": [
+        "balanced",
+        "inference",
+        "compute",
+        "backlog",
+        "backlog+compute",
+        "backlog+inference",
+        "compute+inference",
+        "unknown"
+      ]
+    },
+    "pool_balance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pool",
+        "label",
+        "compute",
+        "inference",
+        "backlog",
+        "throughput",
+        "waiting_on_operator",
+        "unknown",
+        "state",
+        "deficit_sessions"
+      ],
+      "properties": {
+        "pool": {
+          "description": "The pool's identifier: any, or a name the server derives deterministically from the class's normalized set of required features, so it is the same on every server and across restarts. History (?pool=), the deficit condition key and multi-server aggregation key on it. Opaque: clients compare and link with it and do not parse it.",
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "description": "The pool's name for display (Any, macOS).",
+          "type": "string",
+          "minLength": 1
+        },
+        "compute": {
+          "$ref": "#/$defs/sessions"
+        },
+        "inference": {
+          "$ref": "#/$defs/sessions"
+        },
+        "backlog": {
+          "$ref": "#/$defs/sessions"
+        },
+        "throughput": {
+          "description": "min(compute, inference, backlog).",
+          "$ref": "#/$defs/sessions"
+        },
+        "waiting_on_operator": {
+          "$ref": "#/$defs/waiting_on_operator"
+        },
+        "unknown": {
+          "description": "Inputs the model could not judge; listed here and never counted as zero supply. executors counts the executors that satisfy the pool whose host-room verdict is unknown, offline ones included. accounts is fleet-wide (inference is fleet-wide): the same in every pool and in the total.",
+          "$ref": "#/$defs/unknown"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "deficit_sessions": {
+          "description": "Balance-Model.md, Deficits: the supply of the next resource to bind minus throughput, so throughput + deficit_sessions is the throughput the next resource allows. Computed for the reported state's binding resource(s) from the current supplies and floored at 0. Null exactly when the state is balanced or unknown.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "balanced",
+              "unknown"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "deficit_sessions": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "deficit_sessions": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "waiting_on_operator": {
+      "description": "Work that waits on the operator and is not in the backlog supply (Balance-Model.md, Backlog supply), by kind.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "specs",
+        "plans",
+        "initiatives",
+        "inbox",
+        "issues"
+      ],
+      "properties": {
+        "specs": {
+          "description": "Specs awaiting approval.",
+          "$ref": "#/$defs/count"
+        },
+        "plans": {
+          "description": "Plans awaiting review.",
+          "$ref": "#/$defs/count"
+        },
+        "initiatives": {
+          "description": "Initiatives without a manager.",
+          "$ref": "#/$defs/count"
+        },
+        "inbox": {
+          "description": "Sessions blocked in the inbox.",
+          "$ref": "#/$defs/count"
+        },
+        "issues": {
+          "description": "Provisional issues that await a decision.",
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "perishable_surplus": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "account",
+            "window",
+            "session_hours",
+            "resets_at"
+          ],
+          "properties": {
+            "kind": {
+              "const": "quota_resetting_unused"
+            },
+            "account": {
+              "type": "string",
+              "minLength": 1
+            },
+            "window": {
+              "description": "The limit window whose quota resets (the window kind of the account limits store, such as five_hour or weekly).",
+              "type": "string",
+              "minLength": 1
+            },
+            "session_hours": {
+              "description": "The projected unused fraction at reset divided by burn_per_session_w.",
+              "type": "number",
+              "minimum": 0
+            },
+            "resets_at": {
+              "$ref": "#/$defs/date_time_utc"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "executor",
+            "ownership",
+            "idle_hours",
+            "auto_stop_at"
+          ],
+          "properties": {
+            "kind": {
+              "const": "rented_compute_idling"
+            },
+            "executor": {
+              "type": "string",
+              "minLength": 1
+            },
+            "ownership": {
+              "enum": [
+                "managed",
+                "cloud"
+              ]
+            },
+            "idle_hours": {
+              "description": "Hours run with no session in the last fleet.balance.window, projected to the auto-stop.",
+              "type": "number",
+              "minimum": 0
+            },
+            "auto_stop_at": {
+              "description": "The executor's auto-stop, or null when it has none.",
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/date_time_utc"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "fleet": {
+      "description": "The Fleet popup's three rows (Fleet-Popup.md, Layout, Fleet). Proposed 2026-11-19.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "machines",
+        "accounts",
+        "work"
+      ],
+      "properties": {
+        "machines": {
+          "$ref": "#/$defs/machines"
+        },
+        "accounts": {
+          "$ref": "#/$defs/accounts"
+        },
+        "work": {
+          "$ref": "#/$defs/work"
+        }
+      }
+    },
+    "machines": {
+      "description": "Executors by host-room verdict (Fleet-Capacity.md, Signal 1). offline and unknown together are Signal 1's unknown verdict: offline is the part with no heartbeat within the liveness window, which the popup draws hollow; unknown is the rest. Each executor is counted once.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "room",
+        "ok",
+        "full",
+        "unknown",
+        "offline",
+        "executors"
+      ],
+      "properties": {
+        "room": {
+          "$ref": "#/$defs/count"
+        },
+        "ok": {
+          "$ref": "#/$defs/count"
+        },
+        "full": {
+          "$ref": "#/$defs/count"
+        },
+        "unknown": {
+          "$ref": "#/$defs/count"
+        },
+        "offline": {
+          "$ref": "#/$defs/count"
+        },
+        "executors": {
+          "description": "Every executor by name when there are six or fewer in all (online and offline), else null.",
+          "oneOf": [
+            {
+              "type": "array",
+              "maxItems": 6,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "status"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "status": {
+                    "enum": [
+                      "room",
+                      "ok",
+                      "full",
+                      "unknown",
+                      "offline"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "accounts": {
+      "description": "Accounts as the selection policy sees them (Credentials-Management.md, Multi-Account Selection Policy; Fleet-Capacity.md, Signal 2).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "in_rotation",
+        "exhausted",
+        "soonest_reset_at",
+        "needs_login"
+      ],
+      "properties": {
+        "in_rotation": {
+          "description": "Accounts the selection policy may pick, exhausted ones included.",
+          "$ref": "#/$defs/count"
+        },
+        "exhausted": {
+          "description": "Accounts in rotation whose verdict is exhausted.",
+          "$ref": "#/$defs/count"
+        },
+        "soonest_reset_at": {
+          "description": "The soonest reset among the exhausted accounts; null when none is exhausted or no exhausted account reports its reset.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/date_time_utc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_login": {
+          "description": "Accounts that are signed out (Credentials-Management.md, Multi-Account Selection Policy, rule 6). They are not in rotation.",
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "work": {
+      "description": "Fleet-wide work counts, each unit counted once across pools.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "running",
+        "ready",
+        "waiting_on_operator"
+      ],
+      "properties": {
+        "running": {
+          "description": "running_work: live implementation, fix and hunting sessions, excluding sessions blocked in the inbox.",
+          "$ref": "#/$defs/count"
+        },
+        "ready": {
+          "description": "ready_work: ready milestones and ready issues.",
+          "$ref": "#/$defs/count"
+        },
+        "waiting_on_operator": {
+          "description": "The sum of total.waiting_on_operator's kinds; the popup's on you. A session blocked in the inbox counts here and not in running.",
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "date_time_utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "total_balance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compute",
+        "inference",
+        "backlog",
+        "throughput",
+        "waiting_on_operator",
+        "unknown"
+      ],
+      "properties": {
+        "compute": {
+          "$ref": "#/$defs/sessions"
+        },
+        "inference": {
+          "$ref": "#/$defs/sessions"
+        },
+        "backlog": {
+          "$ref": "#/$defs/sessions"
+        },
+        "throughput": {
+          "$ref": "#/$defs/sessions"
+        },
+        "waiting_on_operator": {
+          "$ref": "#/$defs/waiting_on_operator"
+        },
+        "unknown": {
+          "description": "executors counts each executor whose host-room verdict is unknown once, offline ones included; accounts is the fleet-wide count every pool carries, not a sum.",
+          "$ref": "#/$defs/unknown"
+        }
+      }
+    },
+    "unknown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executors",
+        "accounts"
+      ],
+      "properties": {
+        "executors": {
+          "$ref": "#/$defs/count"
+        },
+        "accounts": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "account_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "sessions",
+        "verdict"
+      ],
+      "properties": {
+        "account": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sessions": {
+          "description": "I_account: sustainable sessions this account supplies; 0 for exhausted and unknown accounts.",
+          "$ref": "#/$defs/sessions"
+        },
+        "verdict": {
+          "description": "Fleet-Capacity.md, Signal 2.",
+          "enum": [
+            "surplus",
+            "ok",
+            "exhausted",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "executor_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executor",
+        "sessions",
+        "verdict",
+        "ownership"
+      ],
+      "properties": {
+        "executor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sessions": {
+          "description": "C_executor: running sessions plus spare sessions; 0 for an unknown or offline executor.",
+          "$ref": "#/$defs/sessions"
+        },
+        "verdict": {
+          "description": "Host-room verdict with offline split out: the same values as fleet.machines.executors[].status.",
+          "enum": [
+            "room",
+            "ok",
+            "full",
+            "unknown",
+            "offline"
+          ]
+        },
+        "ownership": {
+          "enum": [
+            "owned",
+            "managed",
+            "cloud"
+          ]
+        }
+      }
+    }
+  }
+}
