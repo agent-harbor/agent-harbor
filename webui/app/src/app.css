@@ -79,6 +79,12 @@
   --scrollbar-thumb: #2d3a54;
   --scrollbar-thumb-hover: #475c85;
   --scrollbar-thumb-active: #8ff5ff;
+
+  /* The measure of prose (the sidebar's requirement, spec and implementation
+     cards): about 66 characters a line, inside the 45 to 75 of Bringhurst's
+     The Elements of Typographic Style (WCAG 1.4.8 asks for at most 80). In
+     `ch`, so it follows the text's font size. Not for code or diffs. */
+  --measure-prose: 56ch;
 }
 
 /* =============================================================================
@@ -614,5 +620,30 @@ h3 {
     border: 1px solid var(--border-popup);
     background-color: var(--surface-popup);
     box-shadow: var(--shadow-popup);
+  }
+}
+
+/* =============================================================================
+ * Prose cards
+ * =============================================================================
+ * The sidebar's prose cards (requirements, spec changes, implementation
+ * details) at a reading measure (--measure-prose): a card is as wide as its
+ * 12 px text's measure plus its padding, and fills the column when the column
+ * is narrower. The grid's font size is the cards' text size so that `ch` is
+ * the cards' character width; every card sets its own text sizes.
+ */
+@layer components {
+  .prose-card-grid {
+    --prose-card-width: calc(var(--measure-prose) + 1.5rem);
+    display: grid;
+    gap: 0.5rem;
+    font-size: 0.75rem;
+    grid-template-columns: repeat(
+      auto-fill,
+      minmax(min(100%, var(--prose-card-width)), var(--prose-card-width))
+    );
+  }
+  .prose-measure {
+    max-width: var(--measure-prose);
   }
 }

@@ -532,7 +532,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
     <Show when={rows().length > 0}>
       <section data-testid="spec-summaries" aria-label="Spec changes">
         <SectionHeading count={rows().length}>Spec changes</SectionHeading>
-        <ul class={CARD_GRID}>
+        <ul class={PROSE_CARD_GRID}>
           <For each={rows()}>
             {({ group, summary }) => (
               <li
@@ -550,7 +550,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                   </Show>
                   <span class="flex-none text-[10px] text-muted">{group.label}</span>
                 </div>
-                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <p class="prose-measure mt-0.5 text-xs text-secondary">{summary.summary}</p>
                 <Show when={summary.areqs.length > 0}>
                   <div class="mt-1 flex flex-wrap gap-1">
                     <For each={summary.areqs}>
@@ -654,7 +654,7 @@ function ImplementationByMilestone(props: {
     <Show when={described().length > 0}>
       <section data-testid="implementation-by-milestone" aria-label="Implementation details">
         <SectionHeading count={described().length}>Implementation details</SectionHeading>
-        <div class={CARD_GRID}>
+        <div class={PROSE_CARD_GRID}>
           <For each={described()}>
             {m => (
               <article
@@ -667,7 +667,7 @@ function ImplementationByMilestone(props: {
                   <span class="flex-none text-[10px] text-muted">{m.status}</span>
                 </h4>
                 <Show when={m.implementationDetails}>
-                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                  <div class="prose-measure whitespace-pre-wrap text-xs leading-relaxed text-secondary">
                     {m.implementationDetails}
                   </div>
                 </Show>
@@ -787,6 +787,8 @@ function ChangesFilterPanel(props: {
 }
 
 const CARD_GRID = 'grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
+/** The prose cards' grid: each card at the reading measure (--measure-prose in app.css). */
+const PROSE_CARD_GRID = 'prose-card-grid';
 
 function SectionHeading(props: { children: JSX.Element; count: number }): JSX.Element {
   return (
@@ -837,7 +839,7 @@ function AreqsTab(props: {
           when={props.ledger.needsApproval.length > 0}
           fallback={<p class="text-xs text-muted">No AREQ is waiting for your approval.</p>}
         >
-          <div class={CARD_GRID}>
+          <div class={PROSE_CARD_GRID}>
             <For each={props.ledger.needsApproval}>{card}</For>
           </div>
         </Show>
@@ -914,7 +916,7 @@ function AreqsTab(props: {
                         : g.key}
                     <span class="ml-1">{g.items.length}</span>
                   </h4>
-                  <div class={CARD_GRID}>
+                  <div class={PROSE_CARD_GRID}>
                     <For each={g.items}>{card}</For>
                   </div>
                 </div>
