@@ -75,7 +75,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// async loop in [`wait_for_readiness`].
 ///
 /// This is NOT a shortening of the readiness budget: the loop keeps re-issuing
-/// slices until [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`] (or whatever deadline the
+/// slices until [`daemon_discovery_timeout`] (or whatever deadline the
 /// caller set) is reached, and a readiness signal still wakes the wait
 /// immediately. It bounds only how long an ABANDONED wait can keep a
 /// `spawn_blocking` thread — and therefore Tokio runtime shutdown, and
@@ -99,7 +99,72 @@ const READINESS_WAIT_SLICE: Duration = Duration::from_millis(250);
 /// the machine is busy — the worst time to fail. The daemon's own readiness
 /// budget is on the same order, so callers should wait at least this long
 /// before concluding the daemon is actually broken.
+///
+/// Callers use [`daemon_discovery_timeout`], which honours the
+/// [`DAEMON_DISCOVERY_TIMEOUT_ENV`] override; this is its default.
 pub const DEFAULT_DAEMON_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Environment variable that overrides [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`]
+/// for every cross-process daemon discovery wait in this process, in the
+/// configuration duration syntax (`45s`, `30m`, `2h`, `1d`, or a bare number
+/// of seconds; [`ah_config_types::duration::parse_config_duration`]).
+///
+/// It exists for hosts where a daemon's cold start is slow by an order of
+/// magnitude for a known reason, such as a harness that runs `ah` under a
+/// recorder or tracer (`specs/Auto-Daemonization.md` § "Startup: what the PID
+/// file waits for"). It is an environment variable rather than a
+/// configuration key because the waits it bounds run before, or without, a
+/// loaded configuration (auto-spawn, the recorder, the daemon's own instance
+/// lock), and because a spawned daemon must inherit it.
+pub const DAEMON_DISCOVERY_TIMEOUT_ENV: &str = "AH_DAEMON_DISCOVERY_TIMEOUT";
+
+/// The effective budget for a cross-process wait on the daemon (discovery,
+/// auto-spawn readiness, the daemon's sockets, the instance lock):
+/// [`DAEMON_DISCOVERY_TIMEOUT_ENV`] when it holds a valid non-zero duration,
+/// otherwise [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`].
+///
+/// The variable is read once per process, so every wait in it uses the same
+/// budget and a malformed value is reported once.
+pub fn daemon_discovery_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        daemon_discovery_timeout_from(std::env::var(DAEMON_DISCOVERY_TIMEOUT_ENV).ok().as_deref())
+    })
+}
+
+/// [`daemon_discovery_timeout`] for a given raw value of
+/// [`DAEMON_DISCOVERY_TIMEOUT_ENV`] (`None` when it is unset).
+///
+/// An empty value counts as unset. A malformed or zero value is logged and
+/// ignored: a typo must not turn every discovery wait into an immediate
+/// failure, which is what a zero budget would be.
+fn daemon_discovery_timeout_from(raw: Option<&str>) -> Duration {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+    };
+    match ah_config_types::duration::parse_config_duration(raw) {
+        Ok(timeout) if !timeout.is_zero() => timeout,
+        Ok(_) => {
+            warn!(
+                name = DAEMON_DISCOVERY_TIMEOUT_ENV,
+                raw,
+                default = ?DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                "ignoring a zero daemon discovery timeout; using the default"
+            );
+            DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        }
+        Err(error) => {
+            warn!(
+                name = DAEMON_DISCOVERY_TIMEOUT_ENV,
+                raw,
+                %error,
+                default = ?DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                "ignoring a malformed daemon discovery timeout; using the default"
+            );
+            DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+        }
+    }
+}
 
 /// Inputs for [`ensure_daemon_running`].
 ///
@@ -144,7 +209,7 @@ impl EnsureDaemonOptions {
             spawn_env: Vec::new(),
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
-            overall_timeout: DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+            overall_timeout: daemon_discovery_timeout(),
         }
     }
 }
@@ -1214,6 +1279,57 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `AH_DAEMON_DISCOVERY_TIMEOUT` takes the configuration duration syntax
+    /// (`specs/Configuration.md`): a bare number is seconds, `s`/`m`/`h`/`d`
+    /// are units. A recorder slows a daemon's cold start by an order of
+    /// magnitude (a hub recorded under MCR took about 20 minutes to listen),
+    /// so the harness that records it must be able to raise every
+    /// cross-process discovery wait at once.
+    #[test]
+    fn daemon_discovery_timeout_override_accepts_the_config_duration_syntax() {
+        assert_eq!(
+            daemon_discovery_timeout_from(Some("45m")),
+            Duration::from_secs(45 * 60)
+        );
+        assert_eq!(
+            daemon_discovery_timeout_from(Some("1800")),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            daemon_discovery_timeout_from(Some(" 2h ")),
+            Duration::from_secs(2 * 60 * 60)
+        );
+    }
+
+    /// Unset, empty, malformed and zero values keep the 120 s default: a typo
+    /// must not turn every discovery wait into an immediate failure.
+    #[test]
+    fn daemon_discovery_timeout_override_falls_back_to_the_default() {
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("ten minutes"),
+            Some("1.5h"),
+            Some("0"),
+        ] {
+            assert_eq!(
+                daemon_discovery_timeout_from(raw),
+                DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                "{raw:?} should keep the default"
+            );
+        }
+        assert_eq!(DEFAULT_DAEMON_DISCOVERY_TIMEOUT, Duration::from_secs(120));
+    }
+
+    /// The options every discovery caller starts from carry the effective
+    /// budget, not the compiled-in default.
+    #[test]
+    fn ensure_daemon_options_use_the_effective_discovery_timeout() {
+        let opts = EnsureDaemonOptions::new(PathBuf::from("server.pid"), PathBuf::from("ctl.sock"));
+        assert_eq!(opts.overall_timeout, daemon_discovery_timeout());
+    }
 
     /// `observe_daemon_start` tells a running daemon (instance lock held), a
     /// daemon being started (spawn lock held), neither (once the lock files

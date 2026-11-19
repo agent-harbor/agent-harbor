@@ -1224,7 +1224,7 @@ fn local_daemon_ensure_options_with(
         spawn_env,
         expected_version: Some(payload_version),
         version_match,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 
@@ -1655,7 +1655,7 @@ mod tests {
         assert_eq!(opts.spawn_args, expected_args);
         assert_eq!(
             opts.overall_timeout,
-            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::daemon_discovery_timeout()
         );
         assert!(opts.expected_version.is_some());
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
