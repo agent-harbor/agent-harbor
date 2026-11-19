@@ -25,7 +25,6 @@ import { createStandInSearch } from '../fixtures/search';
 import {
   PageStatusBar,
   STATUS_BAR_CHIP_CLASS,
-  StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { ProgressDot } from '../../components/task-details/ProgressDot';
@@ -42,7 +41,7 @@ import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
 import { AppFrame } from '../../components/layout/AppFrame';
-import { FakeInboxProvider } from '../fixtures/inbox';
+import { FakeInboxProvider, storyInboxItems } from '../fixtures/inbox';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
@@ -344,14 +343,16 @@ function ConversationBar(): JSX.Element {
 /**
  * The status bar the task page puts at the bottom: ONE row of three groups in
  * the app frame's footer: the New conversation hint and the session's chips at
- * the left, the shortcuts in the middle, the session's health and the inbox
- * (with its Alt+[ / Alt+] shortcuts) at the right. Narrow the window: the
+ * the left, the shortcuts in the middle, and the inbox (with its Alt+[ / Alt+]
+ * shortcuts) at the right. Narrow the window: the
  * chips go first, then the shortcuts, then the hint; the inbox stays.
  */
-function StatusBar(): JSX.Element {
+function StatusBar(props: { items?: number }): JSX.Element {
   return (
     <StorybookProviders>
-      <FakeInboxProvider>
+      <FakeInboxProvider
+        {...(props.items === undefined ? {} : { items: storyInboxItems(props.items) })}
+      >
         <AppFrame>
           <PageStatusBar
             start={
@@ -359,15 +360,10 @@ function StatusBar(): JSX.Element {
                 <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
               </>
             }
-            end={
-              <>
-                <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
-                <StatusBarDivider />
-                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
-              </>
-            }
-            // The inbox's ‹ Prev, bell and Next › at the right end, over the
-            // stand-in inbox: the bell's list opens upward.
+            // The right group is the inbox's alone (the operator, 2026-11-19):
+            // "Your input needed: [bell N] [Prev] [Next]" with Alt+[ and Alt+],
+            // over the stand-in inbox; the bell's list opens upward. The
+            // changes recorded are the instructions card's.
             trailing={<StatusBarInbox />}
           />
         </AppFrame>
@@ -417,3 +413,21 @@ export const Conversation: Story = { render: () => <ConversationBar /> };
 
 /** The page status bar, with the chips the task page moves into it. */
 export const StatusBarRow: Story = { name: 'Status bar', render: () => <StatusBar /> };
+
+/** Nothing waits: "No input needed", the bell without a number, Prev and Next disabled. */
+export const StatusBarNoInput: Story = {
+  name: 'Status bar, no input needed',
+  render: () => <StatusBar items={0} />,
+};
+
+/** One item waits: "Your input needed:", the bell with 1. */
+export const StatusBarOneItem: Story = {
+  name: 'Status bar, one item',
+  render: () => <StatusBar items={1} />,
+};
+
+/** Twelve items wait: the two-digit number stays inside the bell's button. */
+export const StatusBarTwelveItems: Story = {
+  name: 'Status bar, twelve items',
+  render: () => <StatusBar items={12} />,
+};

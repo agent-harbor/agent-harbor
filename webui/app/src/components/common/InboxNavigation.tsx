@@ -76,7 +76,8 @@ export function readStatusText(
     : { kind: 'loading', text };
 }
 
-const compactButtonClass = `h-5 rounded-md px-1 font-mono text-[11px] leading-none disabled:opacity-40 ${barIconToneClass()}`;
+/** The status bar's Prev and Next: visible buttons (the operator, 2026-11-19), the bar's 12 px text. */
+const compactButtonClass = `h-5 rounded-md border border-bdr-interactive bg-surface-hover px-1.5 text-xs leading-none disabled:opacity-40 ${barIconToneClass()}`;
 
 /** The gap between the status bar and the list opened above it, and the list's margin from the viewport's edges. */
 const LIST_GAP_PX = 4;
@@ -182,56 +183,88 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
             )}
           </Show>
         );
+        const waiting = () => inbox().items().length;
+        // In the status bar Prev and Next have nothing to walk while nothing waits.
+        const idle = () => props.compact === true && waiting() === 0;
+        const prevButton = () => (
+          <button
+            type="button"
+            class={button()}
+            disabled={idle() || !inbox().canPrev()}
+            onClick={() => inbox().prev()}
+            title={`Previous visited item (${keyLabel('[')})`}
+            aria-label="Previous inbox item"
+            aria-keyshortcuts="Alt+["
+            data-testid="inbox-prev"
+          >
+            {props.compact ? 'Prev' : '‹ Prev'}
+          </button>
+        );
+        const nextButton = () => (
+          <button
+            type="button"
+            class={button()}
+            disabled={idle() || !inbox().canNext()}
+            onClick={() => inbox().next()}
+            title={`Next item waiting for you (${keyLabel(']')})`}
+            aria-label="Next inbox item"
+            aria-keyshortcuts="Alt+]"
+            data-testid="inbox-next"
+          >
+            {props.compact ? 'Next' : 'Next ›'}
+          </button>
+        );
+        const bell = () => (
+          <InputRequiredIndicator
+            blockedCount={stopped()}
+            feedbackCount={feedback()}
+            onActivate={toggle}
+            {...(props.compact ? { compact: true } : {})}
+          />
+        );
         return (
           <div
-            class="relative flex items-center gap-0.5"
+            class={`relative flex items-center ${props.compact ? 'gap-1.5 text-xs' : 'gap-0.5'}`}
             data-testid="inbox-navigation"
             data-placement={above() ? 'above' : 'below'}
             ref={root}
           >
-            <button
-              type="button"
-              class={button()}
-              disabled={!inbox().canPrev()}
-              onClick={() => inbox().prev()}
-              title={`Previous visited item (${keyLabel('[')})`}
-              aria-label="Previous inbox item"
-              aria-keyshortcuts="Alt+["
-              data-testid="inbox-prev"
+            <Show
+              when={props.compact}
+              fallback={
+                <>
+                  {prevButton()}
+                  {statusLine('bar')}
+                  {bell()}
+                  {nextButton()}
+                </>
+              }
             >
-              {/* In the status bar, the key before Prev and after Next, for
-                  symmetry: "⌥[ ‹ Prev 🔔 Next › ⌥]" (the operator, 2026-11-19). */}
-              <Show when={props.compact} fallback="‹ Prev">
-                <span class="font-bold text-secondary" data-testid="inbox-prev-key">
-                  {keyLabel('[')}
-                </span>{' '}
-                ‹ Prev
-              </Show>
-            </button>
-            {statusLine('bar')}
-            <InputRequiredIndicator
-              blockedCount={stopped()}
-              feedbackCount={feedback()}
-              onActivate={toggle}
-              {...(props.compact ? { compact: true } : {})}
-            />
-            <button
-              type="button"
-              class={button()}
-              disabled={!inbox().canNext()}
-              onClick={() => inbox().next()}
-              title={`Next item waiting for you (${keyLabel(']')})`}
-              aria-label="Next inbox item"
-              aria-keyshortcuts="Alt+]"
-              data-testid="inbox-next"
-            >
-              <Show when={props.compact} fallback="Next ›">
-                Next ›{' '}
-                <span class="font-bold text-secondary" data-testid="inbox-next-key">
-                  {keyLabel(']')}
+              {/* The status bar's group (the operator, 2026-11-19): "Your input
+                  needed: [bell with number] [Prev] [Next]", the keys before Prev
+                  and after Next; "No input needed" when nothing waits. */}
+              <Show when={!status() || waiting() > 0}>
+                <span class="whitespace-nowrap text-secondary" data-testid="inbox-label">
+                  {waiting() > 0 ? 'Your input needed:' : 'No input needed'}
                 </span>
               </Show>
-            </button>
+              {statusLine('bar')}
+              {bell()}
+              <span
+                class="whitespace-nowrap font-mono font-bold text-secondary"
+                data-testid="inbox-prev-key"
+              >
+                {keyLabel('[')}
+              </span>
+              {prevButton()}
+              {nextButton()}
+              <span
+                class="whitespace-nowrap font-mono font-bold text-secondary"
+                data-testid="inbox-next-key"
+              >
+                {keyLabel(']')}
+              </span>
+            </Show>
             <Show when={open()}>
               <div
                 class={

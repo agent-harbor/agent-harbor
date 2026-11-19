@@ -16,7 +16,7 @@ import { createSignal } from 'solid-js';
 
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { StorybookProviders } from '../../../stories/MockProviders';
-import { FakeInboxProvider } from '../../../stories/fixtures/inbox';
+import { FakeInboxProvider, storyInboxItems } from '../../../stories/fixtures/inbox';
 import { StatusBarInbox } from '../../common/InboxNavigation';
 import { inboxStepForKey } from '../../../contexts/InboxContext';
 import { AppFrame } from '../AppFrame';
@@ -103,15 +103,58 @@ describe('the app frame and a page status bar', () => {
 });
 
 describe("the status bar's inbox", () => {
-  it('shows Alt+[ before Prev and Alt+] after Next, for symmetry', async () => {
+  it('reads "Your input needed: [bell N] Alt+[ [Prev] [Next] Alt+]" (the operator, 2026-11-19)', async () => {
     renderFrame();
-    const prev = await screen.findByTestId('inbox-prev');
+    const group = await screen.findByTestId('inbox-navigation');
+    const parts = [...group.querySelectorAll('[data-testid]')]
+      .map(el => el.getAttribute('data-testid'))
+      .filter(id =>
+        [
+          'inbox-label',
+          'input-required-trigger',
+          'inbox-prev-key',
+          'inbox-prev',
+          'inbox-next',
+          'inbox-next-key',
+        ].includes(id!),
+      );
+    expect(parts).toEqual([
+      'inbox-label',
+      'input-required-trigger',
+      'inbox-prev-key',
+      'inbox-prev',
+      'inbox-next',
+      'inbox-next-key',
+    ]);
+    expect(screen.getByTestId('inbox-label').textContent).toBe('Your input needed:');
+    expect(screen.getByTestId('input-required-count').textContent).toBe('2');
+    const prev = screen.getByTestId('inbox-prev');
     const next = screen.getByTestId('inbox-next');
-    expect(prev.textContent!.replace(/\s+/g, ' ').trim()).toBe('Alt+[ ‹ Prev');
-    expect(next.textContent!.replace(/\s+/g, ' ').trim()).toBe('Next › Alt+]');
+    expect(prev.textContent!.trim()).toBe('Prev');
+    expect(next.textContent!.trim()).toBe('Next');
+    // Visible buttons.
+    expect(prev.className.split(/\s+/)).toContain('border');
+    expect(next.className.split(/\s+/)).toContain('border');
+    expect(screen.getByTestId('inbox-prev-key').textContent).toBe('Alt+[');
+    expect(screen.getByTestId('inbox-next-key').textContent).toBe('Alt+]');
     expect(screen.getByTestId('inbox-prev-key').className).toContain('font-bold');
     expect(prev.getAttribute('aria-keyshortcuts')).toBe('Alt+[');
     expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
+  });
+
+  it("the bell's number sits inside its button, never over a neighbour", async () => {
+    renderFrame();
+    const count = await screen.findByTestId('input-required-count');
+    expect(screen.getByTestId('input-required-trigger').contains(count)).toBe(true);
+    expect(count.className.split(/\s+/)).not.toContain('absolute');
+  });
+
+  it("the shortcut groups and the inbox group use the bar's base size, 12 px", async () => {
+    renderFrame();
+    const footer = await screen.findByTestId('app-footer');
+    expect(footer.className.split(/\s+/)).toContain('text-xs');
+    expect(footer.className).not.toContain('text-[9px]');
+    expect(screen.getByTestId('inbox-navigation').className.split(/\s+/)).toContain('text-xs');
   });
 
   it("walks the stories' stand-in inbox with Alt+] and Alt+[ from a text field", async () => {
@@ -151,6 +194,47 @@ describe("the status bar's inbox", () => {
     } finally {
       field.remove();
     }
+  });
+});
+
+describe("the status bar's inbox by how many items wait", () => {
+  const renderInbox = (count: number) => {
+    const history = createMemoryHistory();
+    history.set({ value: '/' });
+    render(() => (
+      <StorybookProviders>
+        <MemoryRouter history={history}>
+          <Route
+            path="/"
+            component={() => (
+              <FakeInboxProvider items={storyInboxItems(count)}>
+                <StatusBarInbox />
+              </FakeInboxProvider>
+            )}
+          />
+        </MemoryRouter>
+      </StorybookProviders>
+    ));
+  };
+
+  it('none: "No input needed", the bell without a number, Prev and Next disabled', async () => {
+    renderInbox(0);
+    expect((await screen.findByTestId('inbox-label')).textContent).toBe('No input needed');
+    expect(screen.queryByTestId('input-required-count')).toBeNull();
+    expect((screen.getByTestId('inbox-prev') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('inbox-next') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('one: "Your input needed:" and 1; Next walks to it', async () => {
+    renderInbox(1);
+    expect((await screen.findByTestId('inbox-label')).textContent).toBe('Your input needed:');
+    expect(screen.getByTestId('input-required-count').textContent).toBe('1');
+    expect((screen.getByTestId('inbox-next') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('twelve: the number is 12', async () => {
+    renderInbox(12);
+    expect((await screen.findByTestId('input-required-count')).textContent).toBe('12');
   });
 });
 

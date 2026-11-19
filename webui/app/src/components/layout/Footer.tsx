@@ -5,7 +5,8 @@
  * Footer — Keyboard shortcuts bar matching agent-harbor.com style.
  *
  * Design matches the footer from the TaskManager demo:
- * - Compact text-[9px] monospace font
+ * - Monospace text at the status bar's base size, 12 px (the operator, 2026-11-19: the
+ *   9 px shortcuts were too small), as the inbox group
  * - Simple inline layout with bold key names
  * - Terminal-style dark background
  *
@@ -158,7 +159,7 @@ export const Footer = (props: FooterProps = {}) => {
     <footer
       class={`
         grid h-8 min-w-0 flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-4
-        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-[9px] text-muted sm:px-4
+        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-xs text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
@@ -179,7 +180,7 @@ export const Footer = (props: FooterProps = {}) => {
         <button
           onClick={() => void handleNewDraft()}
           class={`
-            flex-none cursor-pointer whitespace-nowrap font-mono text-[9px] text-muted transition-colors
+            flex-none cursor-pointer whitespace-nowrap font-mono text-xs text-muted transition-colors
             hover:text-brand
             focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${props.pageBar ? 'hidden md:block' : ''}
