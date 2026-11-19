@@ -117,8 +117,8 @@ DESCRIPTION
   vault objects. Runs the M2 provider login adapter (Codex, Grok, Gemini, Copilot, Cursor) over a
   CDP-driven tab: it types into the sign-in pages as a person would, follows the redirects, and
   reads the pages and cookies the adapter's contract names. The browser is launched with the login
-  posture (AutomationControlled off, no --enable-automation, a user agent without HeadlessChrome /
-  Electron tokens, login hosts outside any proxy). Only your own accounts, on this workstation, with
+  posture (AutomationControlled off, no --enable-automation, a user agent and client hints of a
+  regular browser, login hosts outside any proxy). Only your own accounts, on this workstation, with
   you present. Behaviour: [Credential-Automation.md § Product Path](../Credential-Automation.md#product-path-ah-credentials-login-m2).
 
   The page contracts are those of the hermetic vendor fixtures: a real vendor whose pages differ

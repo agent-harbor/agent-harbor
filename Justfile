@@ -624,9 +624,6 @@ test-nix-install-list:
 test-nix-install-pr-build-context:
     {{root-dir}}/tests/nix-install-test/test-pr-build-context.sh
 
-# Regression test: ensure native install backends include tmux installation
-test-nix-install-native-tmux:
-    {{root-dir}}/tests/nix-install-test/test-native-installer-tmux.sh
 
 # Build the reusable Docker image used by the Home Manager switch-flow test.
 prepare-nix-home-manager-switch-base:
@@ -2283,7 +2280,7 @@ test-prepared-incus-snapshot-recipe:
 test-portable-linux-tarball-upgrade:
     @./tests/portable-linux-upgrade/run-portable-tarball-upgrade-test.sh
 
-# Run the Linux-only portable/AppImage evidence-bundle gate over fresh Docker proofs.
+# Run the Linux-only portable evidence-bundle gate over a fresh Docker proof.
 test-portable-linux-evidence-gate:
     @./tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh
 
@@ -2308,18 +2305,6 @@ test-package-activation-release-gate-self-test:
 # Run the Linux-verifiable package/prepared harness log hygiene gate.
 test-package-test-log-hygiene:
     @./tests/package-test-log-hygiene/run-package-test-log-hygiene-test.sh
-
-# Run the Linux-only AppImage side-by-side activation proof.
-test-appimage-linux-upgrade:
-    @./tests/appimage-linux-upgrade/run-appimage-upgrade-test.sh
-
-# Run the Linux-only AppImage rollback fault-injection proof.
-test-appimage-linux-rollback-upgrade:
-    @./tests/appimage-linux-upgrade/run-appimage-rollback-upgrade-test.sh
-
-# Run the Linux-only AppImage post-takeover publication-failure rollback proof.
-test-appimage-linux-post-takeover-rollback-upgrade:
-    @./tests/appimage-linux-upgrade/run-appimage-post-takeover-rollback-upgrade-test.sh
 
 # Download and validate local voice model caches.
 voice-models *args:
@@ -4808,9 +4793,37 @@ test-collect-electron-artifacts:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the release bundles only agent-harbor-fs with the Nix bundler
+# and that its 2 GiB asset guard fails instead of moving a file (BPP-M2n).
+test-nix-bundler-release-outputs:
+    @python3 -I "{{root-dir}}/tests/nix_bundler_release_outputs_test.py"
+
+# Validate that the retired Linux AppImage activation channel has no launcher,
+# proof, recipe, bundler or gate family left (BPP-M2n).
+test-appimage-activation-channel-retired:
+    @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
+
+# The served install script runs under dash, busybox sh and bash (`curl | sh`),
+# and installs bash on Alpine when it is missing. Needs the dev shell (dash, busybox).
+test-install-script-posix-entry:
+    @"{{root-dir}}/tests/install-script-posix-entry-test"
+
+# The bundle's dispatcher, usage and options are install/install.sh's own.
+test-install-script-one-dispatcher:
+    @"{{root-dir}}/tests/install-script-one-dispatcher-test"
+
+# CI and the recipes run the served installer; scripts/install.sh is retired.
+test-install-script-ci-contract:
+    @"{{root-dir}}/tests/install-script-ci-contract-test"
+
+# The native route: derivative distributions, prerequisites, repository lines,
+# refusals, --dry-run and per-variant verification, on faked hosts.
+test-install-script-native-routes:
+    @"{{root-dir}}/tests/install-script-native-routes-test"
 
 # Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
 test-stage-homebrew-cask:
@@ -4829,8 +4842,9 @@ test-build-oq-from-cargo-lock:
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
 
-# Validate that the Nix-bundler .deb and .rpm link each bundled CLI, oq
-# included, beside their `ah` link.
+# Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
+# executables beside the bundler's own link, and that the whole agent-harbor
+# package is refused.
 test-bundle-linux-package:
     @python3 "{{root-dir}}/tests/bundle_linux_package_test.py"
 
@@ -6048,6 +6062,16 @@ test-mock-agent-integration:
 # Replay mock-agent session recordings (shows menu)
 replay-mock-agent-sessions:
     tests/tools/mock-agent/replay-recording.sh
+
+# Record REAL session data for the WebUI task page's Storybook stand-ins
+# (GUI activity feed, TUI terminal replay, RAW LLM traffic) by running scenario
+# files through `ah agent record` with the real codex/claude CLI on the mock
+# LLM. Uses the prebuilt `ah` and its `llm-api-proxy`; no cargo build, no
+# provider credentials. Output: webui/app/src/stories/fixtures/recorded/<name>/
+# (see its README.md). With no names, records every fixture.
+[doc('Regenerate recorded WebUI fixtures: just record-webui-fixtures [name...]')]
+record-webui-fixtures *names:
+    scripts/record-webui-fixtures.sh {{names}}
 
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:
@@ -7543,8 +7567,8 @@ run-loop-driver *args:
 #    - Declare proper system package dependencies (fuse3)
 #    - Recommended for standard distribution
 #
-# 2. Nix bundler packages: `bundle-deb-nix`, `bundle-rpm-nix`
-#    - Built with NixOS/bundlers (~77MB)
+# 2. Nix bundler packages: `bundle-deb-fs-nix`, `bundle-rpm-fs-nix` (agent-harbor-fs only)
+#    - Built with NixOS/bundlers (~23 MB)
 #    - Fully self-contained with Nix store closure
 #    - No external dependencies required
 #    - Use for offline/air-gapped environments
@@ -7558,7 +7582,7 @@ run-loop-driver *args:
 #
 # Package naming after M18:
 #   - agent-harbor_*.deb     (lightweight, default)
-#   - agent-harbor-nix_*.deb (Nix bundler, self-contained)
+#   - agent-harbor-fs-nix_*.deb (Nix bundler, self-contained)
 
 # Package portable + musl-static Linux CLI tarballs (release pipeline).
 package-portable-linux-tarballs version arch="x86_64":
@@ -7569,7 +7593,7 @@ verify-portable-linux-tarballs version arch="x86_64":
     ./scripts/verify-package-deps.sh agent-harbor-portable-{{version}}-{{arch}}-linux.tar.gz
     ./scripts/verify-package-deps.sh --check-static agent-harbor-static-{{version}}-{{arch}}-linux.tar.gz
 
-# Collect the Nix-bundler Linux packages (+ AppImage) into dist/ (release pipeline).
+# Collect the Nix-bundler Linux packages into dist/ (release pipeline).
 collect-linux-artifacts:
     ./scripts/collect-linux-artifacts.sh
 
@@ -7689,7 +7713,7 @@ bundle-ai-tools-all:
     ./scripts/build-lightweight-packages.sh apk agent-harbor-ai-tools
 
 # ============================================================================
-# Nix Bundler Packages (self-contained, ~77MB)
+# Nix Bundler Packages (agent-harbor-fs only, self-contained, ~23 MB)
 # ============================================================================
 # These targets produce fully self-contained packages using NixOS/bundlers.
 # The packages include the entire Nix store closure, making them larger but
@@ -7700,43 +7724,16 @@ bundle-ai-tools-all:
 #
 # Bundler functions are re-exported in nix/packages.nix.
 
-# Bundle the agent-harbor package as a .deb file (Nix bundler, self-contained)
-bundle-deb-nix:
-    ./scripts/bundle-linux-package.sh deb
-
-# Bundle the agent-harbor-fs package as a .deb file (Nix bundler)
+# Bundle the agent-harbor-fs package as a .deb file (Nix bundler). The release
+# bundles no other package with the Nix bundler: the agent-harbor .deb/.rpm and
+# AppImage recipes were removed in BPP-M2n (specs/Packaging.md, "1. Nix Bundler
+# Packages").
 bundle-deb-fs-nix:
     ./scripts/bundle-linux-package.sh deb agent-harbor-fs
-
-# Bundle the agent-harbor-cli package as a .deb file (Nix bundler)
-bundle-deb-cli-nix:
-    ./scripts/bundle-linux-package.sh deb agent-harbor-cli
-
-# Bundle all split packages as .deb files (Nix bundler)
-# Produces: agent-harbor-fs-nix.deb, agent-harbor-cli-nix.deb, agent-harbor-nix.deb
-bundle-deb-all-nix:
-    ./scripts/bundle-linux-package.sh deb all
-
-# Bundle the agent-harbor package as an .rpm file (Nix bundler, self-contained)
-bundle-rpm-nix:
-    ./scripts/bundle-linux-package.sh rpm
 
 # Bundle the agent-harbor-fs package as an .rpm file (Nix bundler)
 bundle-rpm-fs-nix:
     ./scripts/bundle-linux-package.sh rpm agent-harbor-fs
-
-# Bundle the agent-harbor-cli package as an .rpm file (Nix bundler)
-bundle-rpm-cli-nix:
-    ./scripts/bundle-linux-package.sh rpm agent-harbor-cli
-
-# Bundle all split packages as .rpm files (Nix bundler)
-# Produces: agent-harbor-fs-nix.rpm, agent-harbor-cli-nix.rpm, agent-harbor-nix.rpm
-bundle-rpm-all-nix:
-    ./scripts/bundle-linux-package.sh rpm all
-
-# Bundle the agent-harbor package as an AppImage (Linux only)
-bundle-appimage:
-    ./scripts/bundle-linux-package.sh appimage
 
 # Verify a .deb package installs correctly in a Debian-based container
 # Usage: just verify-deb <path-to-deb> [distro]
@@ -7759,11 +7756,6 @@ verify-deb-all-distros path:
 # Usage: just verify-rpm-all-distros <path-to-rpm>
 verify-rpm-all-distros path:
     ./scripts/verify-rpm-all-distros.sh "{{path}}"
-
-# Verify an AppImage runs correctly in an Ubuntu container
-# Usage: just verify-appimage <path-to-appimage>
-verify-appimage path:
-    ./scripts/verify-appimage.sh "{{path}}"
 
 # Verify an Arch Linux package installs correctly in an Arch container
 # Usage: just verify-arch <path-to-pkg.tar.zst>
@@ -7898,37 +7890,15 @@ upload-repos-dry-run:
 # ============================================================================
 # Install Script (curl | sh installer)
 # ============================================================================
-# The install script provides a one-liner installation experience:
+# The install script (install/, bundled by scripts/bundle-install-script.sh)
+# provides a one-liner installation experience:
 #   curl -fsSL https://install.agent-harbor.com | sh
 #
 # It detects the OS/distro and configures the appropriate package repository.
 
-# Run install script in dry-run mode to test detection
-test-install-script-dry-run:
-    ./scripts/install.sh --dry-run
-
-# Verify the install script works correctly
-# Runs syntax checks and optional container tests
-verify-install-script *args="":
-    ./scripts/verify-install-script.sh {{args}}
-
-# Verify install script syntax only (no container tests)
-verify-install-script-syntax:
-    ./scripts/verify-install-script.sh --syntax-only
-
-# Verify install script in Ubuntu container only
-verify-install-script-ubuntu *args="":
-    ./scripts/verify-install-script.sh --ubuntu-only {{args}}
-
-# Verify install script in Fedora container only
-verify-install-script-fedora *args="":
-    ./scripts/verify-install-script.sh --fedora-only {{args}}
-
-# Verify install script with local repository
-# Usage: just verify-install-script-local dist/apt-repo  (for APT)
-# Usage: just verify-install-script-local dist/yum-repo  (for YUM)
-verify-install-script-local repo:
-    ./scripts/verify-install-script.sh --local-repo "{{repo}}"
+# Install-script tests: see test-install-script-posix-entry, -one-dispatcher,
+# -native-routes and -ci-contract (no packages needed), and the end-to-end
+# recipes below.
 
 # ============================================================================
 # Install Script E2E Testing (M19)

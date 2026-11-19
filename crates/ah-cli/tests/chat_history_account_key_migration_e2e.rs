@@ -1330,7 +1330,12 @@ fn e2e_account_key_migration_procedure_migrates_a_store_written_by_ah() {
         )
         .await
         .expect("open the store");
-        let session = store
+        // The store the CLI reads: `history.sqlite` (SDS3).
+        let backend = ah_local_db::history::open_history_backend(store)
+            .await
+            .expect("open the history store");
+        let session = backend
+            .sessions()
             .get_session("chatgpt:p-wrong:conv-r1")
             .await
             .expect("read")

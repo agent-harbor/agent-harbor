@@ -1,0 +1,53 @@
+#+TITLE: The replay viewer opens with its instruction overlay focused, so its leader does nothing until Esc closes it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 5440a1907d (status-bar, Status-Row-And-Cost-Meter M15b working tree)
+  :area: crates/ah-tui/src/view_model/session_viewer_model.rs (SessionViewerViewModel::new), crates/ah-tui/src/viewer.rs (ReplayViewer)
+  :END:
+
+* Observed
+
+  =ah agent replay --viewer= builds its view model in
+  =SessionViewerMode::SessionReview=, and =SessionViewerViewModel::new= opens
+  the instruction overlay (the task entry) in that mode, with the focus on it
+  (=task_entry_visible = true=, =SessionViewerFocusState::TaskEntry=). The
+  overlay takes every key, so when the viewer opens:
+
+  - the leader (=Ctrl+6=) enters no leader mode, although the status row's
+    caption says =Ctrl+6 to execute AH commands=: the overlay takes it, as
+    LRK-AREQ9's focus rule says it does;
+  - the bare keys =q=, =/=, =[=, =]= are typed into the overlay;
+  - the first =Esc= closes the overlay and arms the exit confirmation at once
+    (=handle_dismiss_overlay= goes on to arm it after closing the overlay).
+
+  Only after =Esc= and one more key does the leader work. A click on the
+  caption enters leader mode at any time.
+
+* Expected
+
+  Not specified. ah-agent-record.md §6.0.5 LRK-AREQ9 lists =i= among the
+  replay viewer's bare keys ("=i= opens the instruction overlay") and says the
+  overlay takes the leader while it has the focus, which reads as an overlay
+  the viewer opens on =i=, not one it opens with. Proposed: the replay viewer
+  opens with the overlay closed and the focus on the recording, so its leader
+  and bare keys act at once; or, if the overlay is meant to open with the
+  viewer, the leader acts over it (the overlay has no use for =Ctrl+6=). Either
+  needs the operator's decision; M15b implements the focus rule as written.
+
+* Evidence
+
+  - =crates/ah-tui/src/view_model/session_viewer_model.rs=,
+    =SessionViewerViewModel::new=: =SessionViewerMode::SessionReview => true,
+    // Shown by default in review mode=.
+  - =crates/ah-tui/tests/replay_viewer_leader.rs=,
+    =the_overlays_take_the_leader=: the leader enters no leader mode in a
+    freshly opened replay viewer; the other tests close the overlay with =Esc=
+    first.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M15b)
+  - specs/ah-agent-record.md §6.0.5 LRK-AREQ9

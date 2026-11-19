@@ -12,6 +12,7 @@ pub use ah_extensions;
 
 pub mod account_limits;
 pub mod account_limits_facts;
+pub mod account_switch_asks;
 pub mod acp;
 pub mod acp_bridge;
 pub mod acp_bridge_terminals;
@@ -132,6 +133,7 @@ pub mod mock_control_store;
 pub mod mock_dependencies;
 pub mod mock_spend_ledger;
 pub mod models;
+pub mod named_starting_point_maintenance;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;

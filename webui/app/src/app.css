@@ -24,6 +24,10 @@
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one background of the page's sections: top bar, sidebars, centre
+     column and status bar (the operator, 2026-11-19: "consistent background
+     color with very subtle borders"), the centre column's colour. */
+  --surface-section: #111a2e;
 
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
@@ -89,6 +93,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-section: #ffffff;
 
   /* Text */
   --text-primary: #111827;
@@ -147,6 +152,7 @@
   --color-surface-page: var(--surface-page);
   --color-surface-card: var(--surface-card);
   --color-surface-overlay: var(--surface-overlay);
+  --color-surface-section: var(--surface-section);
   --color-surface-hover: var(--surface-hover);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
@@ -160,6 +166,26 @@
   --color-text-heading: var(--text-heading);
   --color-text-inverse: var(--text-inverse);
   --color-text-ghost: var(--text-ghost);
+
+  /* The short colour names most of the WebUI's markup uses (`text-muted`,
+     `text-secondary`, `text-primary`, `text-heading`, `placeholder-muted`,
+     `bg-secondary`, `border-muted`, …). Without them Tailwind 4 generated no
+     CSS for those classes and the text fell back to its inherited colour.
+     Each is the token its name says. */
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --color-heading: var(--text-heading);
+  --color-inverse: var(--text-inverse);
+  --color-on-brand: var(--text-inverse);
+  --color-danger: var(--status-error);
+  --color-warning: var(--status-warning);
+  --color-accent: var(--brand-primary);
+  --color-brand-subtle: color-mix(in oklab, var(--brand-primary) 15%, transparent);
+  --color-default: var(--border-default);
+  --color-subtle: var(--border-subtle);
+  --color-surface: var(--surface-card);
+  --color-surface-muted: var(--surface-inset);
 
   /* Border colors: use 'bdr-*' prefix to avoid Tailwind 4 collision with 'border-default' */
   --color-bdr: var(--border-default);
@@ -234,11 +260,13 @@
 /* Scrollbars that show only while the pointer is over their area (the
    operator, 2026-11-19), for every scroll area inside the element that has
    the class: the shell's sidebars and centre column. Keyboard focus inside an
-   area shows its bar too. */
+   area shows its bar too, and so does a drag of the bar that leaves the area
+   (`data-scrollbar-active`, set by trackScrollbarActivity). */
 .scrollbars-autohide,
 .scrollbars-autohide * {
   scrollbar-color: transparent transparent;
 }
+.scrollbars-autohide [data-scrollbar-active],
 .scrollbars-autohide:hover,
 .scrollbars-autohide *:hover,
 .scrollbars-autohide:focus-within,

@@ -107,14 +107,18 @@ fn chat_transcript(id: &str, marker: &str) -> ConversationTranscript {
         conversation: Conversation {
             id: id.to_string(),
             source: LLM_CHAT_HISTORY_SOURCE.to_string(),
-            partition: Some("chatgpt:fixture.ada@example.invalid".to_string()),
-            platform: "chatgpt".to_string(),
+            // A provider without accounts: a backfill provider's chat must
+            // carry its account key (Chat-History-Sync-State.md §4.4
+            // invariant 1), which this store enforces as the SDS8 store does
+            // since its own sources are chat-session records (SDS3 step 2).
+            partition: Some("local:fixture.ada@example.invalid".to_string()),
+            platform: "local".to_string(),
             platform_conversation_id: Some(id.to_string()),
             unit: ConversationUnit::BoundedThread,
             title: "weekend plans".to_string(),
             participants: vec![
                 "fixture.ada@example.invalid".to_string(),
-                "chatgpt".to_string(),
+                "local".to_string(),
             ],
             first_activity: Some("2026-10-25T08:00:00.000Z".to_string()),
             last_activity: Some("2026-10-25T09:00:00.000Z".to_string()),
@@ -123,7 +127,7 @@ fn chat_transcript(id: &str, marker: &str) -> ConversationTranscript {
         },
         messages: vec![HistoryMessage {
             message: InboundMessage {
-                channel_type: "chatgpt".to_string(),
+                channel_type: "local".to_string(),
                 platform_message_id: "0".to_string(),
                 platform_chat_id: id.to_string(),
                 platform_user_id: "fixture.ada@example.invalid".to_string(),

@@ -557,6 +557,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::SessionPullRequestMergeObserved(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // A usage record (LRC-AREQ1) restates the usage of the `LlmRequest` the

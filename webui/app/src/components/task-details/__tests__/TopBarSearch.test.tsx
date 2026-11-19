@@ -59,6 +59,21 @@ describe('TopBarSearch', () => {
     expect(screen.queryByTestId('top-bar-search-results')).toBeNull();
   });
 
+  it('closes on Tab, letting the focus move on, and when the box loses the focus', async () => {
+    const { input, type } = setup();
+    type('auth');
+    await waitFor(() => expect(screen.getAllByTestId('top-bar-search-result').length).toBe(4));
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    input.dispatchEvent(tab);
+    expect(tab.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId('top-bar-search-results')).toBeNull();
+
+    type('oauth2');
+    await screen.findByTestId('top-bar-search-results');
+    fireEvent.blur(input);
+    expect(screen.queryByTestId('top-bar-search-results')).toBeNull();
+  });
+
   it('says when nothing matches, and when the service fails', async () => {
     const { type } = setup();
     type('zebra');

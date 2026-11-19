@@ -1,0 +1,87 @@
+#+TITLE: The release never checks oq in the packages it ships, and never installs from the Arch and Alpine repositories
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited steps read the same on both)
+  :area: =.github/workflows/release.yml= (=verify-linux-packages=, =build-and-upload-repos=); =scripts/verify-apt-repo.sh=, =scripts/verify-yum-repo.sh=, =scripts/verify-{deb,rpm,arch,alpine}-install.sh=
+  :END:
+
+* Observed
+
+  What the release installs and runs before it publishes the Linux packages:
+
+  - =verify-linux-packages= installs only =agent-harbor-fs= (=.deb= on
+    Ubuntu 24.04, =.rpm= on Fedora 40), "self-contained (no inter-package
+    dependencies)". That package has neither =ah= nor =oq=.
+  - =build-and-upload-repos= runs =scripts/verify-apt-repo.sh --skip-gui= and
+    =scripts/verify-yum-repo.sh --skip-gui=. Each installs =agent-harbor= from
+    the freshly built repository and checks only =ah --version= (non-empty
+    output).
+  - The Arch and Alpine repositories are built (=build-arch-repo-unsigned=,
+    =build-alpine-repo-unsigned=) and uploaded. Nothing installs from them.
+    =scripts/verify-arch-install.sh= and =verify-alpine-install.sh= exist, but
+    only =ci.yml= calls them, on the =agent-harbor-fs= package file, not on a
+    repository.
+  - =grep -cw oq= is 0 in =verify-deb-install.sh=, =verify-rpm-install.sh=,
+    =verify-arch-install.sh= and =verify-alpine-install.sh=. In
+    =verify-apt-repo.sh= and =verify-yum-repo.sh= the only version check is
+    =ah --version=.
+  - =public-channels-gate= reads each repository's index (APT =Packages=,
+    YUM =primary.xml=, Arch =.db.tar.gz=, =APKINDEX=) for the version. It
+    installs nothing.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Package Components": the
+    =agent-harbor= and =agent-harbor-cli= nFPM packages, in all four formats,
+    install =/usr/bin/oq= (operator decision 2026-11-17).
+  - PKG-AREQ1: "a user who installs through it gets that version", for every
+    channel in § "Public Release Channels", including 6 (Arch) and 7
+    (Alpine).
+  - PKG-AREQ3: "A release is not complete while a public channel lags".
+
+  The spec does not say that the release must install from each repository.
+  Not specified. Proposed: before upload, the release installs
+  =agent-harbor-cli= (and =agent-harbor=) from each of the four built
+  repositories and runs =ah --version= and =oq --version=.
+
+* Impact
+
+  - A release can publish a package without a working =oq= on PATH, or an
+    Arch or Alpine repository that pacman or apk cannot install from, and
+    still pass. This has already happened for Arch: pacman cannot sync the
+    live repository at all (see Related), and the release did not notice.
+  - On YUM, a check that =/usr/bin/oq= belongs to the nFPM package would also
+    have caught the same-name electron-builder package (see Related).
+
+* Suggested direction (test first)
+
+  - *Test first:* extend the release workflow contract
+    (=tests/release-linux-repo-packages-test=, already in =ci.yml='s =lint=
+    job) so that it requires the steps and checks below and fails on
+    today's workflow.
+  - =verify-apt-repo.sh= and =verify-yum-repo.sh=:
+    - run =oq --version= after =ah --version=;
+    - check that =/usr/bin/oq= and =/usr/bin/ah= belong to the nFPM package
+      (=dpkg -S=, =rpm -qf=).
+  - =build-and-upload-repos=: install =agent-harbor-cli= from the built Arch
+    and Alpine repositories (=verify-arch-install.sh= and
+    =verify-alpine-install.sh= pointed at the repositories, or repository
+    variants of them) and run =ah --version= and =oq --version=.
+  - Run against v0.6.17's YUM input, the new YUM check can fail because of
+    the duplicate =agent-harbor= package. That is intended.
+  - The Arch and Alpine repositories are unsigned today, so the install step
+    has to opt out of signature checks (=SigLevel = Never=,
+    =--allow-untrusted=) until signing is decided. Whether and how to sign
+    them is an open operator decision, tracked in the 2026-11-12 issue.
+
+* Related
+
+  - =2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org=
+  - =2026-11-19-the-arch-repository-serves-no-agent-harbor-db-so-pacman-cannot-sync-it-and-the-channel-probe-does-not-notice.org=
+  - =2026-11-19-no-ci-workflow-runs-the-existing-oq-packaging-tests.org=
+  - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
+  - =2026-10-23-verify-linux-packages-downloads-the-whole-11-gb-artifact-to-check-three-files.org=
+    (the same job, a different defect).

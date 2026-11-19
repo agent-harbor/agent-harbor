@@ -1633,9 +1633,38 @@ picker offers one **Auto** entry per strategy
   accepted as an alias of `balanced` and echoed as `balanced`. Both together,
   or a `strategy` the proxy host does not serve, is `400` (`unknown_strategy`
   lists the names it serves, `balanced`, `highest-limit` and `round-robin`).
-  `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted", "message" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+  - A body of `{}` or no body at all is the default switch (`balanced`). The
+    `400` bodies are `{ "error": "unknown_strategy" | "target_and_strategy" |
+"invalid_request", "message", "strategies": [...] }`; `strategies` lists the
+    names the proxy host serves, `balanced`, `highest-limit` and `round-robin`.
+    A `target_account` is a bare account name of the proxy host's registry
+    (1-64 letters and digits, with single `-` or `_` between them), not an
+    `<agent>:<name>` label.
+  - `[status:proposed]` `target_not_permitted` also answers a target that is limited or unhealthy,
+    that the proxy host does not hold, or that already is the session's
+    account; `no_alternate` answers a strategy that finds no permitted account
+    other than the session's own that is not limited.
+  - `[status:proposed]` The proxy performs the switch, so the route answers only for a session a
+    remote proxy of the caller's organization serves (the hub holds its
+    capture session from the proxy's usage records). `404` for a session that
+    does not exist or that the caller may not act on (never told apart), `401`
+    with no credential, `503 holder_unreachable` when no proxy is polling for
+    the session, when the proxy no longer holds its capture session, or when
+    the session is served by this host's own capture (local MITM) which has no
+    remote proxy to switch, `504 holder_timeout` when the proxy does not
+    answer in 60 seconds, `502 holder_error` for an answer the hub's checks
+    refuse, and `429` (`Retry-After`) when another switch of the session is in
+    progress. The hub records the switch as the session event
+    `SessionAccountSwitched` (reason `operator`) and in the session's account
+    lineage once the proxy has performed it.
+  - The proxy reaches the hub, not the other way: it long-polls `GET
+/api/v1/llm-proxy/switch-requests[?wait=0..30]` and answers each switch on
+    `POST /api/v1/llm-proxy/switch-requests/{id}` with its service token
+    (scope `llm-usage:write`, the token its usage feed uses), as for
+    [the context breakdown's asks](#context-breakdown).
 
 #### Account Picker Items
 
@@ -4513,12 +4542,11 @@ ApiKey scheme is not accepted in multi-tenant mode (so no API key has a
 document) and an SDK token is refused. The user id is encoded into a single
 file name that cannot leave the preferences root and cannot collide with
 another user's (lowercase hex of its UTF-8 bytes, or the SHA-256 of an id
-longer than 100 bytes); an empty user id is refused. The store neither copies
-nor deletes the organization-level files of the earlier layout
-(`<root>/<org>/preferences.json`): they are left untouched and unread, and a
-user without a document starts from an empty one
-([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)
-for the open question of migrating them).
+longer than 100 bytes); an empty user id is refused. A user with no
+preferences document of their own starts from empty preferences (approved by
+the operator on 2026-11-17). The organization-level files of the earlier
+layout (`<root>/<org>/preferences.json`) are neither migrated nor read: the
+store leaves them untouched.
 PUT requests use merge semantics: only the fields present in the request body
 are updated.
 
@@ -7882,7 +7910,20 @@ weekly?: {state, at_ms}}`: when each account-wide window runs out at the
   report is left out), computed beside `pacing` from the same inputs and
   optional on the wire in the same way
   ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
-  "The ETA to a limit"). From milestone AL48 an `anthropic` account also
+  "The ETA to a limit"). Every account also carries `runway {rolling_5h?:
+{state, at_ms, rate_pct_per_hour}, weekly?: {…}, binding}` (AL-AREQ13): how
+  long until each account-wide window needs rotating at the rate the whole
+  fleet is using it now. `rate_pct_per_hour` is the fleet's burn rate of the
+  window over the last 30 minutes (percentage points of the window per hour,
+  `0` for `idle`, `null` while `unknown`), read from every device's merged
+  observations (`account_limit_observations`); `state` and `at_ms` read as
+  the ETA's; `binding` is `rolling_5h` or `weekly`, the window with the
+  earliest `exhausts_at`, else `null`. The server computes it
+  (`ah_account_limits::runways_with`) and clients render what is served, with
+  no rate rule of their own; it is optional on the wire and is in the list,
+  the one-account route and the SSE `snapshot`
+  ([Account-Limits-Dashboard.md § Runway](../Account-Limits-Dashboard.md#al-areq13)).
+  From milestone AL48 an `anthropic` account also
   carries `five_hour_limit {state, reason?, verified, evidence?}` (`state` is
   `present`, `absent` or `unknown`) and `plan {tier, label, raw_tier?}`
   (`tier` is `pro`, `max`, `ultra` or `unknown`), both optional on the wire

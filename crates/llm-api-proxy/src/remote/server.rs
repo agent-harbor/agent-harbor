@@ -938,6 +938,17 @@ impl RemoteProxyServer {
         self.shared.accounts.context.set(holder).is_ok()
     }
 
+    /// Perform the operator's account switches the hub queues for this proxy
+    /// (`super::switch_asks`, `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Operator-initiated switch): poll `source` and answer on it. The task
+    /// owns what it reads, so it outlives a call to [`Self::run`].
+    pub fn start_switch_poller(
+        &self,
+        source: Arc<dyn super::switch_asks::SwitchAskSource>,
+    ) -> tokio::task::JoinHandle<()> {
+        super::switch_asks::SwitchAskPoller::start(Arc::clone(&self.shared.accounts), source)
+    }
+
     /// The liveness check of the context breakdown poller: whether a capture
     /// session (held in memory here) is closed or past its limits, so the
     /// poller answers `session_ended` for it. Owns what it reads, so it
@@ -1428,7 +1439,9 @@ impl Refusal {
 
     fn capture_session(error: &CaptureSessionError) -> Self {
         let (status, reason) = match error {
-            CaptureSessionError::InvalidRequest(_) => (400, "Bad Request"),
+            CaptureSessionError::InvalidRequest(_) | CaptureSessionError::UnknownStrategy(_) => {
+                (400, "Bad Request")
+            }
             CaptureSessionError::Rejected | CaptureSessionError::Expired => (403, "Forbidden"),
             CaptureSessionError::Storage(_) => (503, "Service Unavailable"),
         };

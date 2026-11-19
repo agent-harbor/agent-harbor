@@ -524,8 +524,10 @@ pub fn anchor_index_of<A: OpensStatusPopup>(
 /// widgets' host `widgets`, the version popup from the view's version model
 /// `versions` (and `usage`, for the model). Every viewer that hosts the
 /// popups builds their content here, so each popup has the same content in
-/// every view. A view without a version model (the replay viewer, which
-/// cannot open the popup yet) gets the rows of a model with no sources.
+/// every view; the attach viewer, which draws no ratatui frame, builds the
+/// version popup's the same way and writes its cells
+/// (`crates/ah-cli/src/attach_chrome.rs`). A view without a version model
+/// gets the rows of a model with no sources.
 pub fn status_popup_content(
     kind: &StatusPopupKind,
     usage: &crate::view_model::context_breakdown::SessionUsage,

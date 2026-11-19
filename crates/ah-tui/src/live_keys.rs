@@ -310,6 +310,47 @@ pub fn leader_followers(keymap: &KeymapConfig) -> Vec<String> {
     items
 }
 
+/// The `.ahr` replay viewer's followers (`specs/ah-agent-record.md` §6.0.5
+/// LRK-AREQ9): the only commands its leader reaches, the popups of its status
+/// row. Any other key after the leader is discarded there.
+pub const REPLAY_FOLLOWERS: [KeyboardOperation; 3] = [
+    KeyboardOperation::ShowContextBreakdown,
+    KeyboardOperation::ShowCostBreakdown,
+    KeyboardOperation::ShowVersionPopup,
+];
+
+/// The replay viewer's leader-mode row items before `Esc Cancel`, in display
+/// order (`specs/Session-Viewer-Status-Bar.md` § Leader mode, the replay
+/// row). The version popup's follower is not listed: the version item at the
+/// row's right end is its entry.
+const REPLAY_LEADER_ROW: [(KeyboardOperation, &str); 2] = [
+    (KeyboardOperation::ShowContextBreakdown, "Context"),
+    (KeyboardOperation::ShowCostBreakdown, "Cost"),
+];
+
+/// The replay viewer's leader-mode row, as separate items in display order:
+/// `c Context`, `$ Cost`, `Esc Cancel`, each named by its resolved follower
+/// key. A follower without a binding is left out.
+pub fn replay_leader_followers(keymap: &KeymapConfig) -> Vec<String> {
+    REPLAY_LEADER_ROW
+        .iter()
+        .filter_map(|(operation, label)| {
+            primary_key_label(keymap, *operation).map(|key| format!("{key} {label}"))
+        })
+        .chain(std::iter::once("Esc Cancel".to_string()))
+        .collect()
+}
+
+/// The replay viewer's follower `key` names after the leader: one of
+/// [`REPLAY_FOLLOWERS`], matched with or without Shift as every follower is
+/// (LRK-AREQ2); `None` for any other key, which leader mode discards.
+pub fn replay_follower_for(
+    keymap: &KeymapConfig,
+    key: &ratatui::crossterm::event::KeyEvent,
+) -> Option<KeyboardOperation> {
+    REPLAY_FOLLOWERS.into_iter().find(|operation| keymap.matches(*operation, key))
+}
+
 /// The leader-mode row's version item in its two forms, widest first
 /// (`specs/Session-Viewer-Status-Bar.md` § The version item):
 /// `Agent Harbor <version>`, then `<version>` alone. `version` is the local

@@ -157,6 +157,12 @@ pub struct QueuedDelivery {
     pub event_type: String,
     /// Raw webhook body bytes.  Re-parsed at sweep time.
     pub body: Vec<u8>,
+    /// The `chat_org_installs` id the delivery was queued for. A forge
+    /// installation several organizations link is processed once per install
+    /// (External-Conversation-Routing.md "Webhook receivers"), so the sweeper
+    /// re-dispatches each queued copy through its own install. `None` (a
+    /// delivery queued without one) falls back to the installation's install.
+    pub install_id: Option<i64>,
 }
 
 /// Shared pause-state for all GitHub installs handled by this AH
@@ -331,6 +337,7 @@ mod tests {
                 delivery_id: "d1".to_string(),
                 event_type: "issue_comment".to_string(),
                 body: b"{}".to_vec(),
+                install_id: Some(3),
             },
         );
         assert_eq!(state.queue_len(7), 1);
