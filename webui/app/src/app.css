@@ -32,10 +32,7 @@
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
   --text-secondary: #abaab1;
-  /* Readable on the section background (4.5:1 on #111a2e): until the short
-     `text-muted` class generated CSS, muted text inherited a brighter colour,
-     and the old #475c85 (2.6:1) left labels hard to read. */
-  --text-muted: #7083a8;
+  --text-muted: #475c85;
   --text-heading: #f7f5fd;
   --text-inverse: #05070d;
 
