@@ -102,6 +102,10 @@ pub struct GuestRuntimeConfig {
     /// one for idleness (a host at its maximum still suspends its
     /// least recently used finished guest to admit a new session).
     pub suspend_idle: Option<Duration>,
+    /// The DNS server a guest's name lookups go to (`dns-server`), reached
+    /// through the host's outbound interface. `None`: the host's first
+    /// resolver that is not one of the host's own addresses.
+    pub dns_server: Option<std::net::IpAddr>,
 }
 
 impl Default for GuestRuntimeConfig {
@@ -118,6 +122,7 @@ impl Default for GuestRuntimeConfig {
             ssh_user: DEFAULT_GUEST_SSH_USER.to_string(),
             boot_timeout: DEFAULT_GUEST_BOOT_TIMEOUT,
             suspend_idle: Some(DEFAULT_SUSPEND_IDLE),
+            dns_server: None,
         }
     }
 }
@@ -205,6 +210,15 @@ pub fn guest_runtime_config_from(config: &serde_json::Value) -> GuestRuntimeConf
     }
     if let Some(secs) = number("suspend-idle-secs") {
         out.suspend_idle = (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    match guest.get("dns-server").and_then(|value| value.as_str()).map(str::trim) {
+        None | Some("") => {}
+        Some(server) => match server.parse::<std::net::IpAddr>() {
+            Ok(server) => out.dns_server = Some(server),
+            Err(_) => {
+                tracing::warn!(component = "guest-sessions", value = %server, "enrollment.guest.dns-server is not an IP address; ignored");
+            }
+        },
     }
     out
 }
@@ -353,6 +367,7 @@ mod tests {
             "ssh-user": "ah",
             "boot-timeout-secs": 90,
             "suspend-idle-secs": 0,
+            "dns-server": "192.0.2.53",
         }}}));
         assert_eq!(
             config.guests_dir.as_deref(),
@@ -361,5 +376,13 @@ mod tests {
         assert_eq!(config.ssh_user, "ah");
         assert_eq!(config.boot_timeout, Duration::from_secs(90));
         assert_eq!(config.suspend_idle, None, "0 never suspends for idleness");
+        assert_eq!(config.dns_server, Some("192.0.2.53".parse().unwrap()));
+        let config = guest_runtime_config_from(&json!({"enrollment": {"guest": {
+            "dns-server": "not-an-address",
+        }}}));
+        assert_eq!(
+            config.dns_server, None,
+            "a malformed entry keeps the default"
+        );
     }
 }

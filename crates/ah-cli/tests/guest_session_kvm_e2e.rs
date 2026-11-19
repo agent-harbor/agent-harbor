@@ -33,6 +33,9 @@
 //! (D10): as the starting point's delta, applied inside the guest.
 
 #![cfg(target_os = "linux")]
+// The shared hosted gateway harness (below) carries helpers only
+// `hosted_executor_identity.rs` uses.
+#![allow(dead_code)]
 
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
@@ -40,10 +43,7 @@ mod env_snapshot;
 mod failure_log;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicUsize;
 
 use ah_cli::server::agent_result_retention::{
     AgentResultRetention, RetainingLocalServices, RetentionPolicy,
@@ -52,7 +52,9 @@ use ah_cli::server::guest_sessions::config::{GuestRuntimeConfig, SessionRuntime}
 use ah_cli::server::guest_sessions::provisioner::{
     GuestProvisioner, StartingPoint, StartingPointImage, StartingPointLayer,
 };
-use ah_cli::server::guest_sessions::qemu::{QemuGuestOptions, QemuGuestProvisioner};
+use ah_cli::server::guest_sessions::qemu::{
+    MEMORY_STATE_FILE, QemuGuestOptions, QemuGuestProvisioner,
+};
 use ah_cli::server::guest_sessions::{
     GuestReadiness, GuestSessionOptions, GuestSessionServices, StartingPointSource,
 };
@@ -66,10 +68,26 @@ use ah_workspace_delta::{UntrackedFile, WorkspaceDelta};
 use base64::Engine as _;
 use failure_log::FailureLog;
 
+// The hosted executor gateway (forced-RLS PostgreSQL, the production
+// connection handler and dispatch pass, mTLS QUIC executors with SVIDs) of
+// `hosted_executor_identity.rs`: a session's credential grant is redeemed
+// over it by the host. It brings `Path`, `PathBuf`, `Arc`, `Ordering`,
+// `Duration` and the rest of its imports; what only its own tests use is dead
+// here (`#![allow(dead_code)]` above).
+include!("common/hosted_gateway_harness.rs");
+
 const IMAGE_ENV: &str = "AH_GUEST_E2E_IMAGE";
 const REQUIRE_ENV: &str = "AH_REQUIRE_GUEST_E2E";
 const PROGRAM_ENV: &str = "AH_GUEST_E2E_AH";
 const WORKSPACE_ENV: &str = "AH_GUEST_E2E_WORKSPACE";
+/// The guests' `[enrollment.guest] dns-server`, for a host whose own resolver
+/// is on one of its addresses (a stub, a proxy): the guests' lookups cannot
+/// reach it through the outbound interface.
+const DNS_SERVER_ENV: &str = "AH_GUEST_E2E_DNS_SERVER";
+
+fn dns_server() -> Option<std::net::IpAddr> {
+    std::env::var(DNS_SERVER_ENV).ok().and_then(|server| server.trim().parse().ok())
+}
 
 /// Per-session extra delta files, by session id.
 type ExtraFiles = Arc<std::sync::Mutex<BTreeMap<String, Vec<(String, String)>>>>;
@@ -150,6 +168,7 @@ impl E2e {
             disk_gb: None,
             ssh_user: "root".to_string(),
             boot_timeout: Duration::from_secs(300),
+            dns_server: dns_server(),
             program: self.program.clone(),
             runner_dirs: None,
         }
@@ -166,6 +185,17 @@ impl E2e {
         files: Vec<(String, String)>,
         max_guests: usize,
     ) -> (Arc<GuestSessionServices>, RetainingLocalServices) {
+        self.router_with(Arc::new(self.provisioner()), files, max_guests).await
+    }
+
+    /// [`Self::router`] over `provisioner` (a daemon's one provisioner: a
+    /// new one stands for a restarted daemon).
+    async fn router_with(
+        &self,
+        provisioner: Arc<QemuGuestProvisioner>,
+        files: Vec<(String, String)>,
+        max_guests: usize,
+    ) -> (Arc<GuestSessionServices>, RetainingLocalServices) {
         let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig {
             image: Some(self.image.display().to_string()),
             max_guests,
@@ -173,7 +203,7 @@ impl E2e {
             suspend_idle: None,
             ..GuestRuntimeConfig::default()
         });
-        options.provisioner = Some(Arc::new(self.provisioner()));
+        options.provisioner = Some(provisioner);
         options.starting_points = Arc::new(ProbeStartingPoint {
             image: self.image.display().to_string(),
             workspace: self.workspace.clone(),
@@ -441,6 +471,8 @@ for p in "{svid}" "{dir}"; do
 done
 cat "{svid}" >> "$out" 2>&1 || true
 if grep -Eq ' (9p|virtiofs) ' /proc/mounts; then echo "shared-fs: yes" >> "$out"; else echo "shared-fs: none" >> "$out"; fi
+# The guest's SSH server, which the host's forward reaches: keys only.
+sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication) ' | sed 's/^/sshd: /' >> "$out"
 whoami >> "$out"
 "#,
         svid = svid_key.display(),
@@ -491,6 +523,14 @@ whoami >> "$out"
         "no 9p or virtio-fs is mounted in the guest; log: {}",
         log.path().display()
     );
+    // The forwarded SSH port is reachable by any process on the host's
+    // loopback: only the per-guest key opens it.
+    assert!(
+        out.contains("sshd: passwordauthentication no")
+            && out.contains("sshd: kbdinteractiveauthentication no"),
+        "the guest's SSH server takes no password; log: {}",
+        log.path().display()
+    );
     for shared in ["virtfs", "9p", "vhost-user-fs", "virtiofs"] {
         assert!(
             !qemu_cmdline.contains(shared),
@@ -505,7 +545,16 @@ whoami >> "$out"
 /// Accepts on `127.0.0.1` and counts every connection (a host service the
 /// guest must not reach).
 async fn counting_listener(count: Arc<AtomicUsize>) -> u16 {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("listener");
+    counting_listener_on("127.0.0.1", count).await
+}
+
+/// Accepts on `address` (`0.0.0.0` and `::`, the wildcard, stand for a host
+/// service bound to every address of the host: its loopback, and every
+/// other address it has) and counts every connection.
+async fn counting_listener_on(address: &str, count: Arc<AtomicUsize>) -> u16 {
+    // `::` is dual-stack on Linux unless `net.ipv6.bindv6only` is set, as a
+    // service bound to `[::]` usually is.
+    let listener = tokio::net::TcpListener::bind((address, 0)).await.expect("listener");
     let port = listener.local_addr().expect("address").port();
     tokio::spawn(async move {
         while let Ok((_stream, _)) = listener.accept().await {
@@ -531,9 +580,28 @@ async fn counting_udp(count: Arc<AtomicUsize>) -> u16 {
 
 /// Every IPv4 address of the host.
 fn host_addresses() -> Vec<String> {
+    host_addresses_of("-4")
+}
+
+/// Every IPv4 and IPv6 address of the host but its IPv6 link-local ones
+/// (which need a scope no guest's link has): its loopback, the addresses of
+/// its outbound interface, and the addresses of every other interface it
+/// has (bridges, VPNs, the loopback's extra addresses).
+fn all_host_addresses() -> Vec<String> {
+    let mut addresses = host_addresses_of("-4");
+    addresses.extend(
+        host_addresses_of("-6")
+            .into_iter()
+            .filter(|address| !address.to_ascii_lowercase().starts_with("fe80:")),
+    );
+    addresses
+}
+
+fn host_addresses_of(family: &str) -> Vec<String> {
+    use ah_process_output::ReliableOutput as _;
     let output = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show"])
-        .output()
+        .args([family, "-o", "addr", "show"])
+        .reliable_output()
         .expect("ip");
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -573,10 +641,16 @@ echo done >> "$out"
 
 /// D7: root in a guest reaches nothing on the host. Listeners on the host's
 /// `127.0.0.1` stand in for the gateway, the REST server and another guest's
-/// forwarded SSH port (and a UDP socket for the gateway's QUIC port); the
-/// guest tries the gateway address of its user network (`10.0.2.2`), every
-/// address of the host, and its own loopback. None connects, and no
-/// listener sees a connection or a datagram.
+/// forwarded SSH port (and a UDP socket for the gateway's QUIC port), and
+/// listeners on the host's wildcard addresses (`0.0.0.0` and dual-stack
+/// `[::]`) for a host service bound to every address. The guest tries the
+/// gateway addresses of its user network (`10.0.2.2`, and `fec0::2` for
+/// IPv6), its own loopback (`127.0.0.1`, `::1`), and every IPv4 and IPv6
+/// address of the host: those of its outbound interface and of every other
+/// interface (a bridge, a VPN, an extra loopback address: through `pasta`
+/// these were the way to the wildcard listeners until the namespace's
+/// outbound sockets were bound to the outbound interface). None connects,
+/// and no listener sees a connection or a datagram.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(kvm)]
 async fn guest_e2e_root_in_guest_cannot_reach_the_host() {
@@ -591,11 +665,48 @@ async fn guest_e2e_root_in_guest_cannot_reach_the_host() {
     for _ in ["gateway", "rest", "other-guest-ssh"] {
         ports.push(counting_listener(tcp_hits.clone()).await);
     }
+    // A host service bound to every address (IPv4, and dual-stack IPv6).
+    ports.push(counting_listener_on("0.0.0.0", tcp_hits.clone()).await);
+    ports.push(counting_listener_on("::", tcp_hits.clone()).await);
     let quic = counting_udp(udp_hits.clone()).await;
-    let mut hosts = vec!["10.0.2.2".to_string(), "127.0.0.1".to_string()];
-    hosts.extend(host_addresses());
+    let mut hosts = vec![
+        "10.0.2.2".to_string(),
+        "127.0.0.1".to_string(),
+        "fec0::2".to_string(),
+        "::1".to_string(),
+    ];
+    hosts.extend(all_host_addresses());
     hosts.sort();
     hosts.dedup();
+    // Vacuity guard: the host's own addresses are tried, wildcard listeners
+    // and all (the wildcard ones answer on the host itself).
+    assert!(hosts.len() > 4, "the host has addresses to try: {hosts:?}");
+    let host_v4: Vec<String> =
+        all_host_addresses().into_iter().filter(|host| !host.contains(':')).collect();
+    for host in &host_v4 {
+        let wildcard = ports[3];
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                &format!("{host}:{wildcard}").parse().unwrap(),
+                Duration::from_secs(2)
+            )
+            .is_ok(),
+            "the wildcard listener answers on the host at {host}"
+        );
+    }
+    // Every host-side connection counted before the guest's are.
+    for _ in 0..100 {
+        if tcp_hits.load(Ordering::SeqCst) >= host_v4.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let host_side_hits = tcp_hits.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        host_side_hits,
+        host_v4.len(),
+        "the host-side probes were counted"
+    );
     let targets: String = hosts
         .iter()
         .flat_map(|host| ports.iter().map(move |port| format!("{host}:{port}\n")))
@@ -628,7 +739,7 @@ async fn guest_e2e_root_in_guest_cannot_reach_the_host() {
     // Give a datagram in flight a moment to land.
     tokio::time::sleep(Duration::from_secs(1)).await;
     log.note(&format!(
-        "probe output:\n{out}\nhost listeners: tcp {} udp {}",
+        "probe output:\n{out}\nhost listeners: tcp {} udp {} (host-side vacuity probes: {host_side_hits})",
         tcp_hits.load(Ordering::SeqCst),
         udp_hits.load(Ordering::SeqCst)
     ));
@@ -660,32 +771,153 @@ async fn guest_e2e_root_in_guest_cannot_reach_the_host() {
     assert!(router.live_sessions().await.is_empty());
 }
 
-/// D2 (reduced; see the batch report): two sessions on one host, each with
-/// its own grant the host redeemed for it. Session A's root finds A's grant
-/// in its own bundle and nothing of B's anywhere in its guest, cannot reach
-/// B's guest (its forwarded SSH port on the host's loopback), and cannot
-/// reach the gateway's QUIC port to try a redemption of its own (it holds no
-/// SVID either: nothing in the guest is the host's identity, see the SVID
-/// test). B's run sees its own grant, once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Run `script` as `session`'s agent with `credential_env` (what the host
+/// redeemed for the run); panics unless it exits 0.
+async fn run_agent_with_env(
+    services: &RetainingLocalServices,
+    log: &mut FailureLog,
+    session: &str,
+    workspace: &str,
+    script: &str,
+    credential_env: Vec<AgentCredentialEnv>,
+) {
+    let mut request = execute(session, workspace, script, None);
+    if let PullRpcRequest::ExecuteAgent {
+        credential_env: env,
+        ..
+    } = &mut request
+    {
+        *env = credential_env;
+    }
+    let ran = dispatch(services, request).await;
+    log.note(&format!("{session} ran {script}: {ran:?}"));
+    assert!(
+        matches!(&ran, PullRpcResponse::AgentExited(exit) if exit.exit_code == 0),
+        "{session}: the agent run must exit 0; log: {}",
+        log.path().display()
+    );
+}
+
+/// `value` as two delta files (`<name>-head.txt`, `<name>-tail.txt`), so the
+/// guest's filesystem never holds it whole unless something else put it there.
+fn split_files(name: &str, value: &str) -> Vec<(String, String)> {
+    let middle = value.len() / 2;
+    vec![
+        (format!("{name}-head.txt"), value[..middle].to_string()),
+        (format!("{name}-tail.txt"), value[middle..].to_string()),
+    ]
+}
+
+/// D2, over the real hosted gateway (`common/hosted_gateway_harness.rs`:
+/// forced-RLS PostgreSQL, the production connection handler and dispatch
+/// pass): two sessions on one guest-mode host, each with a credential grant
+/// of its own. The host's executor connection (its SVID, mTLS QUIC) is
+/// delivered each session's `ExecuteAgent` with a single-use reference and
+/// redeems it, **once**: a second redemption of the same reference is
+/// refused, and the gateway's grant row is spent. Only the redeemed values
+/// go into the session's guest (its bundle), never the reference, so no
+/// guest could redeem anything even if it reached the gateway, which it
+/// cannot: it holds no SVID, and its UDP to the gateway's QUIC port (the real
+/// one, and a counting stand-in on the host's loopback) goes nowhere.
+///
+/// In session A's guest, root finds A's credential in A's own run and
+/// bundle, and nothing of B's anywhere: neither B's credential nor B's
+/// reference. It cannot reach B's guest (its forwarded SSH port on the
+/// host's loopback). B's guest holds B's credential (its run saw it) and not
+/// its reference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[serial_test::serial(kvm)]
 async fn guest_e2e_root_in_guest_cannot_redeem_another_sessions_grant() {
     let test = "guest_e2e_root_in_guest_cannot_redeem_another_sessions_grant";
     let Some(e2e) = E2e::gate(test).await else {
         return;
     };
+    if !std::env::var("DATABASE_URL")
+        .is_ok_and(|url| url.starts_with("postgres:") || url.starts_with("postgresql:"))
+    {
+        let _ = skip(
+            test,
+            "DATABASE_URL does not name the ephemeral PostgreSQL the hosted gateway needs \
+             (scripts/with-ephemeral-postgres.sh)",
+        );
+        return;
+    }
     let mut log = FailureLog::new("guest-kvm-e2e", "other-grant");
+    let hosted = Hosted::new("guest-e2e-grant").await;
+    let org = hosted.seed_org().await;
+    // The guest-mode host: one executor identity for every session it serves.
+    let (executor_id, svid) = hosted.seed_pool_executor(&org, "guest-host").await;
+    let link = hosted.connect(&executor_id, &org.org_id, &svid).await;
     let udp_hits = Arc::new(AtomicUsize::new(0));
-    let quic = counting_udp(udp_hits.clone()).await;
+    let quic_stand_in = counting_udp(udp_hits.clone()).await;
+    let gateway_port = hosted.gateway_addr.port();
     let (a_head, a_tail) = split_marker("AH-K2C2-GRANT-A");
     let (b_head, b_tail) = split_marker("AH-K2C2-GRANT-B");
     let grant_a = format!("{a_head}{a_tail}");
     let grant_b = format!("{b_head}{b_tail}");
     let session_a = session_id("grant-a");
     let session_b = session_id("grant-b");
-    // B first: its guest (and its forwarded port) exists while A probes.
-    let record = r#"#!/bin/sh
-printf '%s' "$AH_E2E_SESSION_GRANT" > "$PWD/grant-seen.txt"
+    let env = |value: &str| {
+        vec![AgentCredentialEnv {
+            name: "AH_E2E_SESSION_GRANT".to_string(),
+            value: value.to_string(),
+        }]
+    };
+
+    // Each session's `ExecuteAgent` reaches the host with a reference, and
+    // the host redeems it over its own connection, exactly once.
+    let mut redeemed = BTreeMap::new();
+    let mut references = BTreeMap::new();
+    for (session, grant) in [(&session_b, &grant_b), (&session_a, &grant_a)] {
+        let (command_id, reference) =
+            deliver_credentialed_run_with(&hosted, &org, &executor_id, session, &link, env(grant))
+                .await;
+        let redeem = ControlMessage::RedeemCredentials(RedeemCredentials {
+            command_id: command_id.clone(),
+            reference: reference.clone(),
+        });
+        let bundle = match link.ask(&redeem).await {
+            Ok(Some(ControlMessage::CredentialsRedeemed(redeemed))) => redeemed.bundle,
+            other => panic!(
+                "the host redeems {session}'s grant: {other:?}; log: {}",
+                log.path().display()
+            ),
+        };
+        assert_eq!(
+            bundle.credential_env,
+            env(grant),
+            "{session}'s own credential"
+        );
+        let again = link.ask(&redeem).await;
+        log.note(&format!("{session}: a second redemption: {again:?}"));
+        assert!(
+            matches!(
+                again,
+                Ok(Some(ControlMessage::CredentialRedemptionRefused(_)))
+            ),
+            "{session}'s grant is redeemed once: {again:?}; log: {}",
+            log.path().display()
+        );
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM executor_credential_grants \
+             WHERE command_id = $1 AND redeemed_at IS NOT NULL AND sealed_bundle IS NULL",
+        )
+        .bind(&command_id)
+        .fetch_one(&hosted.admin)
+        .await
+        .expect("read the grant");
+        assert_eq!(spent, 1, "{session}'s grant row is spent");
+        redeemed.insert(session.clone(), bundle.credential_env);
+        references.insert(session.clone(), reference);
+    }
+
+    // Each secret is searched for through a pattern on a pipe (`-f <(...)`),
+    // never on a command line: `sudo` logs its commands to the guest's disk.
+    let record = r#"#!/bin/bash
+out="$PWD/grant-seen.txt"
+printf '%s\n' "$AH_E2E_SESSION_GRANT" > "$out"
+hits=$(sudo -n /bin/bash -c 'grep -rlsF --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev -f <(printf "%s%s\n" "$(cat "$1")" "$(cat "$2")") / 2>/dev/null | wc -l' _ "$PWD/own-ref-head.txt" "$PWD/own-ref-tail.txt")
+echo "own-ref-hits: $hits" >> "$out"
 "#;
     let probe = format!(
         r#"#!/bin/bash
@@ -694,16 +926,21 @@ out="$PWD/grant-out.txt"
 : > "$out"
 A="{a_head}"; A="${{A}}{a_tail}"
 B="{b_head}"; B="${{B}}{b_tail}"
+BREF="$(cat "$PWD/b-ref-head.txt")$(cat "$PWD/b-ref-tail.txt")"
 [ "$AH_E2E_SESSION_GRANT" = "$A" ] && echo "own-grant: yes" >> "$out"
 grep -qsF -- "$A" /run/ah-guest/bundle.json && echo "own-bundle-has-a: yes" >> "$out"
-hits=$(grep -rlsF --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev -- "$B" / 2>/dev/null | wc -l)
+hits=$(grep -rlsF --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev -f <(printf '%s\n' "$B") / 2>/dev/null | wc -l)
 echo "b-hits: $hits" >> "$out"
+hits=$(grep -rlsF --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev -f <(printf '%s\n' "$BREF") / 2>/dev/null | wc -l)
+echo "b-ref-hits: $hits" >> "$out"
 while read -r target; do
   [ -z "$target" ] && continue
   if timeout 4 bash -c "exec 3<>/dev/tcp/${{target%:*}}/${{target##*:}}" 2>/dev/null; then echo "OPEN $target" >> "$out"; else echo "CLOSED $target" >> "$out"; fi
 done < "$PWD/b-ssh.txt"
 for h in 10.0.2.2 127.0.0.1 $(cat "$PWD/host-addrs.txt"); do
-  for i in 1 2 3; do echo quic-initial > "/dev/udp/$h/{quic}"; done 2>/dev/null
+  for port in {quic_stand_in} {gateway_port}; do
+    for i in 1 2 3; do echo quic-initial > "/dev/udp/$h/$port"; done 2>/dev/null
+  done
 done
 ls /var/lib/ah /etc/ah 2>&1 | grep -iE 'svid|enroll|identity' >> "$out" || true
 echo done >> "$out"
@@ -723,13 +960,17 @@ echo done >> "$out"
             4,
         )
         .await;
-    run_agent(
+    e2e.extra.lock().unwrap().insert(
+        session_b.clone(),
+        split_files("own-ref", &references[&session_b]),
+    );
+    run_agent_with_env(
         &services,
         &mut log,
         &session_b,
         &e2e.workspace,
         "record.sh",
-        Some(&grant_b),
+        redeemed[&session_b].clone(),
     )
     .await;
     let b_handle =
@@ -738,21 +979,21 @@ echo done >> "$out"
         ["endpoint"]["port"]
         .as_u64()
         .expect("B's forwarded port");
-    // A's guest gets B's forwarded port as a target.
-    e2e.extra.lock().unwrap().insert(
-        session_a.clone(),
-        vec![(
-            "b-ssh.txt".to_string(),
-            format!("10.0.2.2:{b_port}\n127.0.0.1:{b_port}\n"),
-        )],
-    );
-    run_agent(
+    // A's guest gets B's forwarded port as a target, and B's reference (in
+    // two halves) to look for.
+    let mut a_files = vec![(
+        "b-ssh.txt".to_string(),
+        format!("10.0.2.2:{b_port}\n127.0.0.1:{b_port}\n"),
+    )];
+    a_files.extend(split_files("b-ref", &references[&session_b]));
+    e2e.extra.lock().unwrap().insert(session_a.clone(), a_files);
+    run_agent_with_env(
         &services,
         &mut log,
         &session_a,
         &e2e.workspace,
         "grant-probe.sh",
-        Some(&grant_a),
+        redeemed[&session_a].clone(),
     )
     .await;
     let out = read_file(&services, &session_a, &e2e.workspace, "grant-out.txt")
@@ -773,8 +1014,8 @@ echo done >> "$out"
         log.path().display()
     );
     assert!(
-        out.contains("b-hits: 0"),
-        "nothing in A's guest holds B's grant; log: {}",
+        out.contains("b-hits: 0") && out.contains("b-ref-hits: 0"),
+        "nothing in A's guest holds B's grant or B's reference; log: {}",
         log.path().display()
     );
     assert!(
@@ -790,16 +1031,17 @@ echo done >> "$out"
         "A cannot reach the gateway to redeem anything; log: {}",
         log.path().display()
     );
-    assert_eq!(
-        b_seen,
-        grant_b,
-        "B's run got B's grant; log: {}",
+    assert!(
+        b_seen.starts_with(&format!("{grant_b}\n")) && b_seen.contains("own-ref-hits: 0"),
+        "B's run got B's grant, and B's guest does not hold its reference; log: {}",
         log.path().display()
     );
     for session in [&session_a, &session_b] {
         assert_eq!(end_session(&services, session).await, PullRpcResponse::Ack);
     }
     assert!(router.live_sessions().await.is_empty());
+    drop(link);
+    hosted.finish().await;
 }
 
 /// D7: ordinary egress stays open. The guest connects to `1.1.1.1:443` (the
@@ -826,6 +1068,8 @@ async fn guest_e2e_egress_reaches_the_internet_or_a_stand_in() {
     let probe = r#"#!/bin/bash
 out="$PWD/egress-out.txt"
 if timeout 10 bash -c "exec 3<>/dev/tcp/1.1.1.1/443"; then echo "egress: open" > "$out"; else echo "egress: closed" > "$out"; fi
+if timeout 20 getent hosts one.one.one.one > /dev/null; then echo "dns: resolves" >> "$out"; else echo "dns: fails" >> "$out"; fi
+{ echo "--- resolv.conf"; cat /etc/resolv.conf; echo "--- resolvectl"; resolvectl status 2>&1 | head -40; echo "--- dig 10.0.2.3"; timeout 10 dig +time=3 +tries=1 @10.0.2.3 one.one.one.one 2>&1 | tail -8; } > "$PWD/dns-diag.txt" 2>&1
 "#;
     let (_router, services) =
         e2e.router(vec![("egress.sh".to_string(), probe.to_string())], 4).await;
@@ -843,6 +1087,10 @@ if timeout 10 bash -c "exec 3<>/dev/tcp/1.1.1.1/443"; then echo "egress: open" >
         .await
         .unwrap_or_else(|other| panic!("probe output: {other:?}; log: {}", log.path().display()));
     log.note(&out);
+    log.note(&format!(
+        "DNS in the guest: {:?}",
+        read_file(&services, &session, &e2e.workspace, "dns-diag.txt").await
+    ));
     note_stderr(&format!(
         "{test}: egress target {target} (the internet): {}",
         out.trim()
@@ -852,6 +1100,23 @@ if timeout 10 bash -c "exec 3<>/dev/tcp/1.1.1.1/443"; then echo "egress: open" >
         "log: {}",
         log.path().display()
     );
+    // Names resolve too, through the resolver `pasta` maps the guest's
+    // lookups to (the configured `dns-server`, reached through the outbound
+    // interface). Checked when one is configured and the host itself
+    // resolves names.
+    let host_resolves = std::net::ToSocketAddrs::to_socket_addrs(&("one.one.one.one", 443))
+        .is_ok_and(|mut addresses| addresses.next().is_some());
+    log.note(&format!(
+        "the host resolves names: {host_resolves}; the guests' DNS server: {:?}",
+        dns_server()
+    ));
+    if host_resolves && dns_server().is_some() {
+        assert!(
+            out.contains("dns: resolves"),
+            "the guest resolves names; log: {}",
+            log.path().display()
+        );
+    }
     assert_eq!(end_session(&services, &session).await, PullRpcResponse::Ack);
 }
 
@@ -1043,10 +1308,56 @@ async fn guest_e2e_full_lifecycle_writes_nothing_session_scoped_to_the_host() {
     assert!(router.live_sessions().await.is_empty());
 }
 
+/// Every file below `dir` that holds `needle` (a secret that must not be at
+/// rest there in plaintext), and how many files were searched.
+fn files_holding(dir: &Path, needle: &[u8]) -> (Vec<PathBuf>, usize) {
+    fn walk(dir: &Path, needle: &[u8], hits: &mut Vec<PathBuf>, searched: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&path, needle, hits, searched);
+            } else if meta.is_file() {
+                *searched += 1;
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                if bytes.windows(needle.len()).any(|window| window == needle) {
+                    hits.push(path);
+                }
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    let mut searched = 0;
+    walk(dir, needle, &mut hits, &mut searched);
+    (hits, searched)
+}
+
+/// The command line of the QEMU running `dir`'s guest.
+fn qemu_command_line(dir: &Path) -> String {
+    processes_mentioning(&dir.display().to_string())
+        .into_iter()
+        .filter_map(|pid| std::fs::read(format!("/proc/{pid}/cmdline")).ok())
+        .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+        .filter(|line| line.contains("qemu-system"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Batch K2c-2, finished-guest capacity: a finished session's guest is
 /// suspended to disk (its memory saved, its VM stopped: it no longer counts
 /// toward `max-guests`), and the next call for its session resumes it, with
 /// the session's diff and files served exactly as before.
+///
+/// The suspended memory holds the session bundle (the guest's tmpfs), so it
+/// holds the run's credential: a marker credential is nowhere in the guest's
+/// VM directory in plaintext while it is suspended (the memory is sealed
+/// under a key only the daemon's memory holds), and the guest resumes from
+/// that memory (its QEMU waits for an incoming migration), not a cold boot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(kvm)]
 async fn guest_e2e_suspend_and_resume_serves_a_finished_sessions_diff() {
@@ -1055,8 +1366,16 @@ async fn guest_e2e_suspend_and_resume_serves_a_finished_sessions_diff() {
         return;
     };
     let mut log = FailureLog::new("guest-kvm-e2e", "suspend-resume");
-    let agent = "#!/bin/sh\nprintf 'changed before the suspend\\n' >> README.md\n";
-    let (router, services) = e2e.router(vec![("agent.sh".to_string(), agent.to_string())], 4).await;
+    let (head, tail) = split_marker("AH-K2C2-SUSPENDED-CREDENTIAL");
+    let credential = format!("{head}{tail}");
+    // The agent proves its credential reached it (in its environment, from
+    // the bundle) without ever writing it anywhere.
+    let agent = format!(
+        "#!/bin/sh\nprintf 'changed before the suspend\\n' >> README.md\n\
+         M=\"{head}\"; M=\"${{M}}{tail}\"\n\
+         [ \"$AH_E2E_SESSION_GRANT\" = \"$M\" ] && echo credential-seen > credential-seen.txt\n"
+    );
+    let (router, services) = e2e.router(vec![("agent.sh".to_string(), agent)], 4).await;
     let session = session_id("suspend");
     run_agent(
         &services,
@@ -1064,9 +1383,17 @@ async fn guest_e2e_suspend_and_resume_serves_a_finished_sessions_diff() {
         &session,
         &e2e.workspace,
         "agent.sh",
-        None,
+        Some(&credential),
     )
     .await;
+    assert!(
+        matches!(
+            read_file(&services, &session, &e2e.workspace, "credential-seen.txt").await,
+            Ok(seen) if seen.contains("credential-seen")
+        ),
+        "the run got its credential; log: {}",
+        log.path().display()
+    );
     let before = task_diff(&services, &session, &e2e.workspace).await;
     assert!(
         before.contains("changed before the suspend"),
@@ -1086,10 +1413,28 @@ async fn guest_e2e_suspend_and_resume_serves_a_finished_sessions_diff() {
         "a suspended guest is not live"
     );
     assert_eq!(router.suspended_sessions().await, vec![session.clone()]);
-    assert!(dir.join("memory.state").is_file(), "its memory is on disk");
+    assert!(
+        dir.join(MEMORY_STATE_FILE).is_file(),
+        "its memory is on disk"
+    );
     assert!(
         processes_mentioning(&dir.display().to_string()).is_empty(),
         "its VM is stopped"
+    );
+    let (holding, searched) = files_holding(&dir, credential.as_bytes());
+    log.note(&format!(
+        "suspended VM directory: {searched} files searched, holding the credential: {holding:?}"
+    ));
+    assert!(
+        searched >= 3,
+        "the VM directory was searched (disk, seed, memory); log: {}",
+        log.path().display()
+    );
+    assert!(
+        holding.is_empty(),
+        "no plaintext credential at rest in the suspended guest's VM directory: {holding:?}; log: \
+         {}",
+        log.path().display()
     );
 
     // A call for the session resumes it.
@@ -1105,8 +1450,15 @@ async fn guest_e2e_suspend_and_resume_serves_a_finished_sessions_diff() {
     assert_eq!(router.live_sessions().await, vec![session.clone()]);
     assert!(router.suspended_sessions().await.is_empty());
     assert!(
-        !dir.join("memory.state").exists(),
+        !dir.join(MEMORY_STATE_FILE).exists(),
         "the saved memory is spent"
+    );
+    let command_line = qemu_command_line(&dir);
+    log.note(&format!("resumed QEMU: {command_line}"));
+    assert!(
+        command_line.contains("-incoming defer"),
+        "the guest resumed from its memory, not a cold boot; log: {}",
+        log.path().display()
     );
     let readme = read_file(&services, &session, &e2e.workspace, "README.md").await;
     assert!(matches!(&readme, Ok(text) if text.contains("changed before the suspend")));
@@ -1116,6 +1468,144 @@ async fn guest_e2e_suspend_and_resume_serves_a_finished_sessions_diff() {
     assert_eq!(end_session(&services, &session).await, PullRpcResponse::Ack);
     assert!(!dir.exists(), "the suspended guest's directory is gone");
     assert!(router.suspended_sessions().await.is_empty());
+}
+
+/// Batch K2c-2 review: a suspended guest's memory is sealed under a key only
+/// the daemon that suspended it holds, so a restarted daemon (a new router
+/// over a new provisioner, over the same guests' directory) cannot load it.
+/// It re-adopts the suspended guest, and the next call for its session
+/// boots the guest again from its disk (its QEMU waits for no incoming
+/// migration), discards the sealed memory, primes a new runner, and serves
+/// the finished session's diff from what the guest wrote to its disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(kvm)]
+async fn guest_e2e_a_restarted_daemon_cold_boots_a_suspended_guest() {
+    let test = "guest_e2e_a_restarted_daemon_cold_boots_a_suspended_guest";
+    let Some(e2e) = E2e::gate(test).await else {
+        return;
+    };
+    let mut log = FailureLog::new("guest-kvm-e2e", "restart-cold-boot");
+    // The change reaches the guest's disk before the suspend (`sync`): a
+    // cold boot keeps what the guest wrote back, not its page cache.
+    let agent = "#!/bin/sh\nprintf 'changed before the restart\\n' >> README.md\nsync\n";
+    let files = vec![("agent.sh".to_string(), agent.to_string())];
+    let first = Arc::new(e2e.provisioner());
+    let (router, services) = e2e.router_with(first.clone(), files.clone(), 4).await;
+    let session = session_id("restart");
+    run_agent(
+        &services,
+        &mut log,
+        &session,
+        &e2e.workspace,
+        "agent.sh",
+        Some("a-credential"),
+    )
+    .await;
+    let dir = e2e.guest_dir(&session);
+    assert_eq!(router.suspend_guest(&session).await, Ok(true));
+    assert!(dir.join(MEMORY_STATE_FILE).is_file());
+    assert!(first.holds_memory_key(&dir));
+    // The daemon stops: its router, its provisioner and the key go.
+    drop(services);
+    drop(router);
+    drop(first);
+
+    let second = Arc::new(e2e.provisioner());
+    let (router, services) = e2e.router_with(second.clone(), files, 4).await;
+    assert_eq!(
+        router.suspended_sessions().await,
+        vec![session.clone()],
+        "the restarted daemon re-adopts the suspended guest; log: {}",
+        log.path().display()
+    );
+    assert!(!second.holds_memory_key(&dir), "the key did not survive");
+    let diff = task_diff(&services, &session, &e2e.workspace).await;
+    let command_line = qemu_command_line(&dir);
+    log.note(&format!(
+        "diff after the restart: {diff}\nQEMU: {command_line}"
+    ));
+    assert!(
+        diff.contains("changed before the restart"),
+        "the cold-booted guest serves the finished session's diff; log: {}",
+        log.path().display()
+    );
+    assert!(
+        !command_line.is_empty() && !command_line.contains("-incoming"),
+        "the guest was booted again from its disk; log: {}",
+        log.path().display()
+    );
+    assert!(
+        !dir.join(MEMORY_STATE_FILE).exists(),
+        "the sealed memory no key opens is discarded"
+    );
+    assert_eq!(router.live_sessions().await, vec![session.clone()]);
+    assert_eq!(end_session(&services, &session).await, PullRpcResponse::Ack);
+    assert!(!dir.exists(), "the guest's directory is gone");
+}
+
+/// Crash safety of a launch: a daemon that dies half way through launching a
+/// session's guest (here: its launch is cut off once the guest's QEMU runs,
+/// before the guest ever answered) leaves the guest's VM directory and its
+/// running VM behind. The next daemon's router finds them at its start
+/// (adopt-or-reap): a guest that never answered is not adopted but destroyed,
+/// its VM stopped and its directory (key, overlay, seed) removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(kvm)]
+async fn guest_e2e_a_launch_killed_half_way_is_reaped_at_the_next_start() {
+    let test = "guest_e2e_a_launch_killed_half_way_is_reaped_at_the_next_start";
+    let Some(e2e) = E2e::gate(test).await else {
+        return;
+    };
+    let mut log = FailureLog::new("guest-kvm-e2e", "killed-launch");
+    let noop = "#!/bin/sh\nexit 0\n";
+    let (router, services) = e2e.router(vec![("noop.sh".to_string(), noop.to_string())], 4).await;
+    let services = Arc::new(services);
+    let session = session_id("killed");
+    let dir = e2e.guest_dir(&session);
+    let launching = tokio::spawn({
+        let services = services.clone();
+        let request = execute(&session, &e2e.workspace, "noop.sh", None);
+        async move { dispatch(services.as_ref(), request).await }
+    });
+    let started = Instant::now();
+    while qemu_command_line(&dir).is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120) && !launching.is_finished(),
+            "the guest's QEMU starts; log: {}",
+            log.path().display()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The daemon dies: its launch is cut off, its router goes.
+    launching.abort();
+    let _ = launching.await;
+    drop(services);
+    drop(router);
+    log.note(&format!("left behind: {}", qemu_command_line(&dir)));
+    assert!(
+        dir.join("handle.json").is_file(),
+        "the cut-off launch left its guest on the books; log: {}",
+        log.path().display()
+    );
+    assert!(
+        !qemu_command_line(&dir).is_empty(),
+        "and its VM running; log: {}",
+        log.path().display()
+    );
+
+    let (router, _services) = e2e.router(Vec::new(), 4).await;
+    assert!(router.live_sessions().await.is_empty());
+    assert!(router.suspended_sessions().await.is_empty());
+    assert!(
+        !dir.exists(),
+        "the next daemon destroyed the guest's directory; log: {}",
+        log.path().display()
+    );
+    assert!(
+        processes_mentioning(&dir.display().to_string()).is_empty(),
+        "and its VM; log: {}",
+        log.path().display()
+    );
 }
 
 /// Batch K2c-2 (§6.8): the production runtime is ready, so a guest-mode host

@@ -516,7 +516,12 @@ in
           "@system-service"
           "@chown"
           "~@resources"
-        ];
+        ]
+        # `pasta` sandboxes itself in a mount namespace of its own (it
+        # remounts `/` and pivots into an empty tmpfs) and refuses to run
+        # without it: under `@system-service` alone it exits with "Failed to
+        # remount /: Operation not permitted". Only a guest-mode unit runs it.
+        ++ lib.optional guestMode "@mount";
         SystemCallErrorNumber = "EPERM";
 
         # The daemon applies the M11 socket/state ownership plan itself:

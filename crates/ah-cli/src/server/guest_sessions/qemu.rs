@@ -22,7 +22,7 @@
 //! | `disk.qcow2` | the guest's disk: an overlay on the image, never shared |
 //! | `seed.iso` | the cloud-init NoCloud seed (the guest's host key and the authorized key) |
 //! | `qmp.sock`, `qemu.pid`, `pasta.pid`, `launch.log` | the running VM |
-//! | `memory.state` | its memory while suspended |
+//! | `memory.sealed` | its memory while suspended, sealed under a key only the daemon's memory holds |
 //!
 //! Tearing the guest down stops it and removes the directory: the key, the
 //! overlay, the seed and any suspended memory go with it (D2, D8).
@@ -42,8 +42,41 @@
 //!   gives the guest its address; `10.0.2.2` there is the namespace, where
 //!   nothing listens but QEMU's forward to the guest's own SSH server.
 //!   Ordinary internet egress stays open.
+//! - **No way to the host's other addresses either.** `pasta` carries the
+//!   namespace's connections out through sockets of its own on the host, and
+//!   a host socket reaches every address the host has: a service bound to
+//!   the wildcard (`0.0.0.0`, `[::]`) answers on the host's bridge, VPN and
+//!   extra loopback addresses too (the outbound interface's own addresses
+//!   are copied into the namespace, so they are the namespace's). `pasta`'s
+//!   outbound sockets are therefore bound to the host's outbound interface
+//!   (`--outbound-if4`/`--outbound-if6`, `SO_BINDTODEVICE`): what they reach
+//!   is what leaves through that interface, never a local delivery. An
+//!   address family without a default route is switched off in the
+//!   namespace, and a host with no default route at all gets no guest (fail
+//!   closed). The guest's name lookups (which QEMU sends to the host's
+//!   first resolver, from inside the namespace) are mapped by `pasta` to a
+//!   resolver reached through the outbound interface too (`--dns-forward`,
+//!   `--dns-host`, port 53 only): `[enrollment.guest] dns-server`, else the
+//!   host's first resolver that is not one of its own addresses (a host
+//!   whose only resolver is local, a stub such as WSL's or a bridge's DNS
+//!   proxy, needs `dns-server`; one whose `/etc/resolv.conf` names a
+//!   loopback stub such as `127.0.0.53` gives its guests no DNS through
+//!   QEMU's user network at all, since that address is the namespace's own).
 //! - **Nothing it can use against another guest.** Each guest has its own
 //!   namespace, its own key and its own pinned host key.
+//!
+//! # Why a launcher of its own
+//!
+//! `ah_vm::backends::qemu_kvm::QemuKvmOrchestrator` is not used: it starts
+//! QEMU with `-daemonize` (a guest's QEMU is the foreground command of
+//! `pasta`, which relays the namespace's traffic only while that command
+//! runs), talks to the human monitor (suspend needs QMP, for `getfd` and
+//! `migrate fd:`), writes the serial console to a file and shares host
+//! directories with `-virtfs` (a guest has neither), and lets the guest
+//! generate its own SSH host key (a guest's is injected and pinned). Making
+//! those options would change how the orchestrator launches the VMs its
+//! existing users run; consolidating the shared parts is proposed in
+//! `issues/2026-11-20-the-guest-session-qemu-launcher-duplicates-part-of-ah-vms-qemu-kvm-orchestrator.org`.
 //!
 //! # The pinned host key (D2)
 //!
@@ -54,11 +87,41 @@
 //!
 //! # Suspend to disk
 //!
-//! A finished session's idle guest is suspended with QEMU's migration to a
-//! file (`migrate file:<dir>/memory.state`, then `quit`), and resumed with
-//! `-incoming file:<dir>/memory.state`: its memory, so its persistent runner
+//! A finished session's idle guest is suspended with QEMU's migration, and
+//! resumed with an incoming migration: its memory, so its persistent runner
 //! and everything the runner holds, survive. A resumed guest gets a new
 //! forwarded port.
+//!
+//! **The memory never reaches the host's disk in plaintext.** It holds the
+//! session bundle (the run's credentials, the SDK and recording-upload
+//! tokens, on the guest's tmpfs) and whatever the agent kept in memory, so
+//! QEMU migrates to a pipe it is handed over QMP (`getfd`, then
+//! `migrate fd:`), and the daemon seals what comes out of it into
+//! `memory.sealed` (`super::sealed_memory`: XChaCha20-Poly1305 records under
+//! a fresh key per suspend). The key lives only in this provisioner's memory;
+//! resuming opens the file into the pipe QEMU's deferred incoming migration
+//! reads (`-incoming defer`, `getfd`, `migrate-incoming fd:`).
+//!
+//! **A daemon restart loses the key, so the guest is cold-booted.** A
+//! suspended guest whose key is gone (its daemon restarted), or whose sealed
+//! memory does not open, is booted again from its disk (the overlay keeps
+//! everything the guest wrote to it; the guest's journaling filesystem
+//! recovers as after a power cut, and what it had not written back yet is
+//! lost), and the sealed memory is discarded. The router finds no runner
+//! serving in it and primes a new one with a bundle without credentials (the
+//! session's run is over): the finished session's diff, files and other
+//! post-run surfaces are served again.
+//!
+//! **What the guest's disk holds.** The overlay is the guest's own block
+//! device (D3): the workspace, and what the session's agent writes to its
+//! home, which includes the credential files of its run
+//! (`ExecuteAgent.credential_files`, written into the agent's home by the
+//! guest's executor). Those therefore sit, as the guest wrote them, in the
+//! overlay inside the guest's VM directory (mode 0700, controller data) for
+//! as long as the guest lives, and go with it at teardown. The bundle itself
+//! (and the credential variables) lives on the guest's tmpfs only. Keeping
+//! the agent's credential files off the guest's disk too is the image's job
+//! (K2d: the agent's credential paths on tmpfs).
 //!
 //! References:
 //! - QEMU invocation: <https://www.qemu.org/docs/master/system/invocation.html>
@@ -68,6 +131,8 @@
 //! - cloud-init NoCloud: <https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html>
 //! - cloud-init `ssh_keys`: <https://cloudinit.readthedocs.io/en/latest/reference/modules.html#ssh>
 
+use std::collections::HashMap;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -75,6 +140,7 @@ use ah_executor_control_proto::PullRpcError;
 use ah_executor_control_proto::guest::{
     GUEST_PROTOCOL_VERSION, GuestReply, GuestRequest, is_safe_session_component,
 };
+use ah_vault_crypto::SymmetricKey;
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -85,6 +151,7 @@ use super::provisioner::{
     GuestEndpoint, GuestHandle, GuestKeys, GuestProvisioner, GuestSpec, SshEndpoint,
     create_private_dir, guest_name, persist_handle, persisted_handles,
 };
+use super::sealed_memory::{SealedWriter, unseal};
 
 /// The guest's overlay, inside its VM directory.
 pub const DISK_FILE: &str = "disk.qcow2";
@@ -99,8 +166,11 @@ pub const PASTA_PID_FILE: &str = "pasta.pid";
 /// What `pasta` and QEMU wrote to their standard error (bounded: they print
 /// little, and the guest's console goes nowhere).
 pub const LAUNCH_LOG: &str = "launch.log";
-/// A suspended guest's memory, inside its VM directory.
-pub const MEMORY_STATE_FILE: &str = "memory.state";
+/// A suspended guest's memory, sealed (`super::sealed_memory`), inside its
+/// VM directory.
+pub const MEMORY_STATE_FILE: &str = "memory.sealed";
+/// The name QEMU knows the migration pipe by (QMP `getfd`).
+const MIGRATION_FD_NAME: &str = "ah-guest-memory";
 
 /// The default number of vCPUs a guest gets.
 const DEFAULT_CPUS: u32 = 2;
@@ -132,6 +202,8 @@ pub struct QemuGuestOptions {
     pub ssh_user: String,
     /// How long a new or resumed guest may take to answer.
     pub boot_timeout: Duration,
+    /// The DNS server the guest's lookups go to (see [`dns_mapping`]).
+    pub dns_server: Option<std::net::IpAddr>,
     /// The guest's `ah`, when not the image's default (`ah` on its `PATH`).
     pub program: Option<String>,
     /// The runner's root and state directories in the guest, when not the
@@ -151,6 +223,7 @@ impl QemuGuestOptions {
             disk_gb: config.disk_gb,
             ssh_user: config.ssh_user.clone(),
             boot_timeout: config.boot_timeout,
+            dns_server: config.dns_server,
             program: None,
             runner_dirs: None,
         }
@@ -203,6 +276,190 @@ fn resolve_tools() -> Result<QemuTools, String> {
     })
 }
 
+/// The host interfaces a guest's traffic leaves through: the one of the
+/// host's first IPv4 default route and the one of its first IPv6 default
+/// route (lowest metric first, as the kernel picks them).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboundInterfaces {
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+}
+
+impl OutboundInterfaces {
+    /// This host's, from `/proc/net/route` and `/proc/net/ipv6_route`.
+    pub fn of_host() -> Self {
+        Self {
+            ipv4: std::fs::read_to_string("/proc/net/route")
+                .ok()
+                .and_then(|table| default_route_interface_v4(&table)),
+            ipv6: std::fs::read_to_string("/proc/net/ipv6_route")
+                .ok()
+                .and_then(|table| default_route_interface_v6(&table)),
+        }
+    }
+
+    /// The interfaces, or why no guest may be started (fail closed: without
+    /// an outbound interface to bind to, `pasta`'s sockets would reach the
+    /// host's own addresses).
+    pub fn require(self) -> Result<Self, String> {
+        if self.ipv4.is_none() && self.ipv6.is_none() {
+            return Err(
+                "this host has no default route, so a guest's traffic could not be kept to its                  outbound interface"
+                    .to_string(),
+            );
+        }
+        Ok(self)
+    }
+}
+
+/// An interface name the kernel could have made (`IFNAMSIZ`, no
+/// separators): anything else from a route table is not used.
+fn plausible_interface(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name != "lo"
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// The interface of the IPv4 default route with the lowest metric in a
+/// `/proc/net/route` table (`Iface Destination Gateway Flags RefCnt Use
+/// Metric Mask ...`, hexadecimal; see `proc(5)`).
+pub fn default_route_interface_v4(table: &str) -> Option<String> {
+    const RTF_UP: u32 = 0x0001;
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (iface, destination, flags, metric, mask) = (
+                fields.first()?,
+                fields.get(1)?,
+                fields.get(3)?,
+                fields.get(6)?,
+                fields.get(7)?,
+            );
+            let flags = u32::from_str_radix(flags, 16).ok()?;
+            (*destination == "00000000"
+                && *mask == "00000000"
+                && flags & RTF_UP != 0
+                && plausible_interface(iface))
+            .then(|| {
+                (
+                    metric.parse::<u32>().unwrap_or(u32::MAX),
+                    (*iface).to_string(),
+                )
+            })
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, iface)| iface)
+}
+
+/// The interface of the IPv6 default route with the lowest metric in a
+/// `/proc/net/ipv6_route` table (`dest dest_len src src_len next_hop metric
+/// refcnt use flags device`, hexadecimal), reject routes left out.
+pub fn default_route_interface_v6(table: &str) -> Option<String> {
+    const RTF_UP: u32 = 0x0001;
+    const RTF_REJECT: u32 = 0x0200;
+    table
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 10 {
+                return None;
+            }
+            let flags = u32::from_str_radix(fields[8], 16).ok()?;
+            let metric = u32::from_str_radix(fields[5], 16).unwrap_or(u32::MAX);
+            (fields[0].bytes().all(|byte| byte == b'0')
+                && fields[1] == "00"
+                && flags & RTF_UP != 0
+                && flags & RTF_REJECT == 0
+                && plausible_interface(fields[9]))
+            .then(|| (metric, fields[9].to_string()))
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, iface)| iface)
+}
+
+/// The nameservers of a `resolv.conf`, in order.
+fn nameservers(resolv_conf: &str) -> Vec<std::net::IpAddr> {
+    resolv_conf
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver"))
+                .then(|| words.next()?.split('%').next()?.parse().ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// How the namespace's DNS reaches a resolver: `pasta` maps what is sent to
+/// `forward` (port 53) to `host` (`--dns-forward`, `--dns-host`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsMapping {
+    pub forward: std::net::IpAddr,
+    pub host: std::net::IpAddr,
+}
+
+/// The namespace's DNS mapping, or `None` when the guest cannot resolve
+/// names through `pasta`.
+///
+/// QEMU's user network answers the guest's lookups by asking the first
+/// resolver of the host's `/etc/resolv.conf` (`etc_resolv`), from inside the
+/// namespace: that is `forward`. Since `pasta`'s outbound sockets are bound
+/// to the outbound interface, a resolver on one of the host's own addresses
+/// (`host_local`: a stub on the loopback, a DNS proxy on a bridge) is out of
+/// reach, so the lookups are mapped to `host`: the configured
+/// `[enrollment.guest] dns-server`, else the first resolver of the host's
+/// `/etc/resolv.conf` or of systemd-resolved's upstream list
+/// (`resolved_resolv`) that is not a host address. A loopback `forward`
+/// (`127.0.0.53`) never leaves the namespace, so it gets no mapping.
+pub fn dns_mapping(
+    etc_resolv: &str,
+    resolved_resolv: Option<&str>,
+    configured: Option<std::net::IpAddr>,
+    host_local: &[std::net::IpAddr],
+    outbound: &OutboundInterfaces,
+) -> Option<DnsMapping> {
+    let enabled = |address: &std::net::IpAddr| match address {
+        std::net::IpAddr::V4(_) => outbound.ipv4.is_some(),
+        std::net::IpAddr::V6(_) => outbound.ipv6.is_some(),
+    };
+    let forward = nameservers(etc_resolv).into_iter().next().filter(|address| {
+        !address.is_loopback() && !address.is_unspecified() && enabled(address)
+    })?;
+    let host = configured.filter(|address| enabled(address)).or_else(|| {
+        nameservers(etc_resolv)
+            .into_iter()
+            .chain(resolved_resolv.map(nameservers).unwrap_or_default())
+            .find(|address| {
+                !address.is_loopback()
+                    && !address.is_unspecified()
+                    && !host_local.contains(address)
+                    && enabled(address)
+            })
+    })?;
+    Some(DnsMapping { forward, host })
+}
+
+/// Every address of this host's interfaces.
+fn host_local_addresses() -> Vec<std::net::IpAddr> {
+    nix::ifaddrs::getifaddrs()
+        .map(|addresses| {
+            addresses
+                .filter_map(|interface| interface.address)
+                .filter_map(|address| {
+                    address.as_sockaddr_in().map(|v4| std::net::IpAddr::V4(v4.ip())).or_else(|| {
+                        address.as_sockaddr_in6().map(|v6| std::net::IpAddr::V6(v6.ip()))
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The `pasta` arguments that put a guest's QEMU in a network namespace of
 /// its own (D7), forwarding only the host's `127.0.0.1:<port>` in.
 ///
@@ -211,9 +468,20 @@ fn resolve_tools() -> Result<QemuTools, String> {
 /// - `-T none -U none`: nothing in the namespace reaches the host's ports;
 /// - `-t 127.0.0.1/<port>`: only the guest's SSH forward comes in, and only
 ///   from the host's loopback; `-u none`: no UDP comes in;
+/// - `--outbound-if4`/`--outbound-if6`: what the namespace connects to
+///   leaves through the host's outbound interface, never reaching the host's
+///   own addresses; a family without an outbound interface is off
+///   (`--ipv4-only`/`--ipv6-only`);
+/// - `--dns-forward <forward> --dns-host <host>`: the namespace's DNS
+///   (port 53, which QEMU sends to the host's first resolver) goes to a
+///   resolver reached through the outbound interface ([`dns_mapping`]);
 /// - `--foreground`: the process the provisioner started is `pasta` itself.
-pub fn pasta_args(port: u16) -> Vec<String> {
-    [
+pub fn pasta_args(
+    port: u16,
+    outbound: &OutboundInterfaces,
+    dns: Option<&DnsMapping>,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--config-net",
         "--foreground",
         "--no-map-gw",
@@ -223,12 +491,42 @@ pub fn pasta_args(port: u16) -> Vec<String> {
         "none",
         "--udp-ports",
         "none",
-        "--tcp-ports",
     ]
     .iter()
     .map(|arg| (*arg).to_string())
-    .chain(std::iter::once(format!("127.0.0.1/{port}")))
-    .collect()
+    .collect();
+    match (&outbound.ipv4, &outbound.ipv6) {
+        (Some(v4), Some(v6)) => {
+            args.extend(["--outbound-if4".to_string(), v4.clone()]);
+            args.extend(["--outbound-if6".to_string(), v6.clone()]);
+        }
+        (Some(v4), None) => {
+            args.extend([
+                "--outbound-if4".to_string(),
+                v4.clone(),
+                "--ipv4-only".to_string(),
+            ]);
+        }
+        (None, Some(v6)) => {
+            args.extend([
+                "--outbound-if6".to_string(),
+                v6.clone(),
+                "--ipv6-only".to_string(),
+            ]);
+        }
+        // Refused before any launch (`OutboundInterfaces::require`).
+        (None, None) => {}
+    }
+    if let Some(dns) = dns {
+        args.extend([
+            "--dns-forward".to_string(),
+            dns.forward.to_string(),
+            "--dns-host".to_string(),
+            dns.host.to_string(),
+        ]);
+    }
+    args.extend(["--tcp-ports".to_string(), format!("127.0.0.1/{port}")]);
+    args
 }
 
 /// What one QEMU launch needs.
@@ -241,8 +539,9 @@ pub struct QemuLaunch<'a> {
     /// The port QEMU forwards to the guest's SSH server, inside the
     /// namespace (the same number `pasta` forwards in).
     pub port: u16,
-    /// Resume from this saved memory.
-    pub incoming: Option<&'a Path>,
+    /// Wait for an incoming migration (`-incoming defer`): the provisioner
+    /// hands it the guest's unsealed memory over QMP.
+    pub incoming: bool,
 }
 
 /// QEMU's arguments for one guest: KVM, its overlay and seed, user-mode
@@ -305,9 +604,11 @@ pub fn qemu_args(launch: &QemuLaunch<'_>) -> Vec<String> {
         "-pidfile".into(),
         dir.join(QEMU_PID_FILE).display().to_string(),
     ]);
-    if let Some(state) = launch.incoming {
+    if launch.incoming {
+        // Never `file:`: the memory is sealed on disk and reaches QEMU only
+        // through a pipe (see the module documentation).
         args.push("-incoming".into());
-        args.push(format!("file:{}", state.display()));
+        args.push("defer".into());
     }
     args
 }
@@ -493,16 +794,61 @@ impl Qmp {
         command: &str,
         arguments: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
+        let encoded = Self::encode(command, arguments);
+        self.writer
+            .write_all(encoded.as_bytes())
+            .await
+            .map_err(|error| format!("writing QMP: {error}"))?;
+        self.reply(command).await
+    }
+
+    fn encode(command: &str, arguments: Option<serde_json::Value>) -> String {
         let mut message = json!({ "execute": command });
         if let Some(arguments) = arguments {
             message["arguments"] = arguments;
         }
         let mut encoded = message.to_string();
         encoded.push('\n');
+        encoded
+    }
+
+    /// Hand QEMU `fd` under `name` (`getfd`: the descriptor travels as
+    /// `SCM_RIGHTS` ancillary data of the command itself). QEMU keeps its own
+    /// copy; the caller closes its one.
+    async fn send_fd(&mut self, name: &str, fd: std::os::fd::BorrowedFd<'_>) -> Result<(), String> {
+        use std::os::fd::AsRawFd as _;
+        let encoded = Self::encode("getfd", Some(json!({ "fdname": name })));
+        let bytes = encoded.as_bytes();
+        let stream: &tokio::net::UnixStream = self.writer.as_ref();
+        let socket = stream.as_raw_fd();
+        let descriptors = [fd.as_raw_fd()];
+        let sent = loop {
+            stream.writable().await.map_err(|error| format!("writing QMP: {error}"))?;
+            match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                nix::sys::socket::sendmsg::<()>(
+                    socket,
+                    &[std::io::IoSlice::new(bytes)],
+                    &[nix::sys::socket::ControlMessage::ScmRights(&descriptors)],
+                    nix::sys::socket::MsgFlags::empty(),
+                    None,
+                )
+                .map_err(std::io::Error::from)
+            }) {
+                Ok(sent) => break sent,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(format!("handing QEMU a descriptor: {error}")),
+            }
+        };
+        // The descriptor went with the first byte; the rest is plain data.
         self.writer
-            .write_all(encoded.as_bytes())
+            .write_all(&bytes[sent..])
             .await
             .map_err(|error| format!("writing QMP: {error}"))?;
+        self.reply("getfd").await.map(|_| ())
+    }
+
+    /// The answer to the command just sent (events are skipped).
+    async fn reply(&mut self, command: &str) -> Result<serde_json::Value, String> {
         loop {
             let reply = self.read_message().await?;
             if let Some(result) = reply.get("return") {
@@ -519,11 +865,29 @@ impl Qmp {
 /// The QEMU/KVM provisioner (see the module documentation).
 pub struct QemuGuestProvisioner {
     options: QemuGuestOptions,
+    /// The key each suspended guest's memory is sealed under, by VM
+    /// directory. Held here only, never written anywhere: a provisioner of a
+    /// restarted daemon has none, and cold-boots the guests it finds
+    /// suspended.
+    memory_keys: std::sync::Mutex<HashMap<PathBuf, SymmetricKey>>,
 }
 
 impl QemuGuestProvisioner {
     pub fn new(options: QemuGuestOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            memory_keys: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn memory_keys(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, SymmetricKey>> {
+        self.memory_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether this provisioner holds the key of the guest in `guest_dir`'s
+    /// sealed memory (a restarted daemon's does not).
+    pub fn holds_memory_key(&self, guest_dir: &Path) -> bool {
+        self.memory_keys().contains_key(guest_dir)
     }
 
     /// The options it was built with.
@@ -655,7 +1019,7 @@ impl QemuGuestProvisioner {
         guest_dir: &Path,
         name: &str,
         port: u16,
-        incoming: Option<&Path>,
+        incoming: bool,
     ) -> Result<(), String> {
         let log = std::fs::File::create(guest_dir.join(LAUNCH_LOG))
             .map_err(|error| format!("creating the launch log: {error}"))?;
@@ -669,9 +1033,23 @@ impl QemuGuestProvisioner {
             port,
             incoming,
         };
+        let outbound = OutboundInterfaces::of_host().require()?;
+        let dns = dns_mapping(
+            &std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default(),
+            std::fs::read_to_string("/run/systemd/resolve/resolv.conf").ok().as_deref(),
+            self.options.dns_server,
+            &host_local_addresses(),
+            &outbound,
+        );
+        if dns.is_none() {
+            warn!(
+                component = "guest-sessions",
+                "no DNS server is reachable through this host's outbound interface for the guest (set [enrollment.guest] dns-server); the guest resolves no names"
+            );
+        }
         let mut command = tokio::process::Command::new(&tools.pasta);
         command
-            .args(pasta_args(port))
+            .args(pasta_args(port, &outbound, dns.as_ref()))
             .arg("--")
             .arg(&tools.qemu)
             .args(qemu_args(&launch))
@@ -838,6 +1216,118 @@ impl QemuGuestProvisioner {
         }
     }
 
+    /// Save the stopped guest's memory to `state`, sealed under `key`: QEMU
+    /// migrates into a pipe (`getfd`, `migrate fd:`) whose other end this
+    /// daemon seals, so no plaintext of it reaches the disk.
+    async fn save_memory(qmp: &mut Qmp, state: &Path, key: &SymmetricKey) -> Result<(), String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(state)
+            .map_err(|error| format!("creating {}: {error}", state.display()))?;
+        let (mut reader, writer) =
+            std::io::pipe().map_err(|error| format!("creating the migration pipe: {error}"))?;
+        let key = key.clone();
+        let sealing = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut sealed = SealedWriter::new(std::io::BufWriter::new(file), &key)?;
+            std::io::copy(&mut reader, &mut sealed)?;
+            let file = sealed.finish()?.into_inner().map_err(|error| error.into_error())?;
+            file.sync_all()
+        });
+        let handed = qmp.send_fd(MIGRATION_FD_NAME, writer.as_fd()).await;
+        // QEMU holds its own copy now (or none): the sealing thread sees the
+        // end of the stream once QEMU closes it.
+        drop(writer);
+        let migrated = async {
+            handed?;
+            qmp.execute(
+                "migrate",
+                Some(json!({ "uri": format!("fd:{MIGRATION_FD_NAME}") })),
+            )
+            .await?;
+            let started = Instant::now();
+            loop {
+                let status = qmp.execute("query-migrate", None).await?;
+                match status.get("status").and_then(|value| value.as_str()) {
+                    Some("completed") => return Ok(()),
+                    Some("failed") | Some("cancelled") => {
+                        return Err(format!("saving the guest's memory failed: {status}"));
+                    }
+                    _ => {}
+                }
+                if started.elapsed() > SUSPEND_TIMEOUT {
+                    return Err("saving the guest's memory timed out".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        .await;
+        if migrated.is_err() {
+            // QEMU may still hold the pipe; closing it ends the sealing
+            // thread (a VM that is stopped instead closes it too).
+            let _ = qmp.execute("closefd", Some(json!({ "fdname": MIGRATION_FD_NAME }))).await;
+        }
+        let sealed = tokio::time::timeout(SUSPEND_TIMEOUT, sealing).await;
+        migrated?;
+        match sealed {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(format!("sealing the guest's memory: {error}")),
+            Ok(Err(error)) => Err(format!("sealing the guest's memory: {error}")),
+            Err(_) => Err("sealing the guest's memory timed out".to_string()),
+        }
+    }
+
+    /// Load `state`, sealed under `key`, into the guest's QEMU waiting for an
+    /// incoming migration (`-incoming defer`): the daemon opens it into a
+    /// pipe whose other end QEMU reads (`getfd`, `migrate-incoming fd:`),
+    /// then lets the guest run.
+    async fn load_memory(
+        guest_dir: &Path,
+        state: &Path,
+        key: SymmetricKey,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let socket = guest_dir.join(QMP_SOCKET);
+        let started = Instant::now();
+        let mut qmp = loop {
+            match Qmp::connect(&socket).await {
+                Ok(qmp) => break qmp,
+                Err(error) if started.elapsed() > timeout => {
+                    return Err(format!(
+                        "QEMU did not come up to load the guest's memory: {error}"
+                    ));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        };
+        let file = std::fs::File::open(state)
+            .map_err(|error| format!("opening {}: {error}", state.display()))?;
+        let (reader, writer) =
+            std::io::pipe().map_err(|error| format!("creating the migration pipe: {error}"))?;
+        qmp.send_fd(MIGRATION_FD_NAME, reader.as_fd()).await?;
+        drop(reader);
+        // A stream that does not open whole ends early, and QEMU fails the
+        // incoming migration rather than run a damaged guest.
+        let unsealing = tokio::task::spawn_blocking(move || {
+            unseal(std::io::BufReader::new(file), &key, writer)
+        });
+        qmp.execute(
+            "migrate-incoming",
+            Some(json!({ "uri": format!("fd:{MIGRATION_FD_NAME}") })),
+        )
+        .await?;
+        drop(qmp);
+        match tokio::time::timeout(timeout, unsealing).await {
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(error))) => return Err(format!("opening the sealed memory: {error}")),
+            Ok(Err(error)) => return Err(format!("opening the sealed memory: {error}")),
+            Err(_) => return Err("loading the guest's memory timed out".to_string()),
+        }
+        Self::continue_after_incoming(guest_dir, timeout).await
+    }
+
     /// Write `handle` (and fail the provision when it cannot be written).
     fn persist(handle: &GuestHandle) -> Result<(), PullRpcError> {
         persist_handle(handle).map_err(PullRpcError::internal)
@@ -920,7 +1410,7 @@ impl QemuGuestProvisioner {
         let port = free_loopback_port().map_err(PullRpcError::internal)?;
         handle = self.handle_for(&spec.session_id, guest_dir, &keys, port, spec.deadline_unix);
         Self::persist(&handle)?;
-        self.launch(tools, guest_dir, &name, port, None)
+        self.launch(tools, guest_dir, &name, port, false)
             .await
             .map_err(PullRpcError::internal)?;
         Self::wait_until_answering(&handle, self.options.boot_timeout)
@@ -986,6 +1476,7 @@ impl GuestProvisioner for QemuGuestProvisioner {
             .open("/dev/kvm")
             .map_err(|error| format!("/dev/kvm is not usable: {error}"))?;
         resolve_tools()?;
+        OutboundInterfaces::of_host().require()?;
         let image = self
             .options
             .image
@@ -1037,6 +1528,7 @@ impl GuestProvisioner for QemuGuestProvisioner {
             // Left by a launch that failed or a daemon that died: nothing
             // else owns it (the router serializes a session's launches).
             warn!(component = "guest-sessions", session_id = %spec.session_id, "destroying a stale guest directory before the launch");
+            self.memory_keys().remove(&guest_dir);
             Self::stop_vm(&guest_dir).await;
             let _ = std::fs::remove_dir_all(&guest_dir);
         }
@@ -1056,6 +1548,7 @@ impl GuestProvisioner for QemuGuestProvisioner {
         if let GuestEndpoint::Ssh(endpoint) = &handle.endpoint {
             endpoint.target().stop_control_master().await;
         }
+        self.memory_keys().remove(&handle.guest_dir);
         Self::stop_vm(&handle.guest_dir).await;
         if Self::vm_running(&handle.guest_dir) {
             return Err(format!(
@@ -1105,29 +1598,12 @@ impl GuestProvisioner for QemuGuestProvisioner {
         let state = handle.guest_dir.join(MEMORY_STATE_FILE);
         let _ = std::fs::remove_file(&state);
         let socket = handle.guest_dir.join(QMP_SOCKET);
+        // A fresh key for every suspend, held only in this daemon's memory.
+        let key = SymmetricKey::generate();
         let saved = async {
             let mut qmp = Qmp::connect(&socket).await?;
             qmp.execute("stop", None).await?;
-            qmp.execute(
-                "migrate",
-                Some(json!({ "uri": format!("file:{}", state.display()) })),
-            )
-            .await?;
-            let started = Instant::now();
-            loop {
-                let status = qmp.execute("query-migrate", None).await?;
-                match status.get("status").and_then(|value| value.as_str()) {
-                    Some("completed") => break,
-                    Some("failed") | Some("cancelled") => {
-                        return Err(format!("saving the guest's memory failed: {status}"));
-                    }
-                    _ => {}
-                }
-                if started.elapsed() > SUSPEND_TIMEOUT {
-                    return Err("saving the guest's memory timed out".to_string());
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+            Self::save_memory(&mut qmp, &state, &key).await?;
             qmp.execute("quit", None).await.map(|_| ())
         };
         if let Err(error) = saved.await {
@@ -1139,6 +1615,7 @@ impl GuestProvisioner for QemuGuestProvisioner {
             return Err(error);
         }
         Self::stop_vm(&handle.guest_dir).await;
+        self.memory_keys().insert(handle.guest_dir.clone(), key);
         let mut suspended = handle.clone();
         suspended.suspended = true;
         persist_handle(&suspended)?;
@@ -1149,35 +1626,42 @@ impl GuestProvisioner for QemuGuestProvisioner {
     async fn resume(&self, handle: &GuestHandle) -> Result<GuestHandle, PullRpcError> {
         let tools =
             resolve_tools().map_err(ah_executor_control_proto::guest::guest_runtime_unavailable)?;
-        let state = handle.guest_dir.join(MEMORY_STATE_FILE);
-        if !state.is_file() {
-            return Err(PullRpcError::internal(format!(
-                "the suspended guest of session '{}' has no saved memory",
-                handle.session_id
-            )));
-        }
-        let port = free_loopback_port().map_err(PullRpcError::internal)?;
+        let dir = &handle.guest_dir;
+        let name = guest_name(&handle.session_id);
+        let state = dir.join(MEMORY_STATE_FILE);
+        // Taken: a key opens its sealed memory once.
+        let key = self.memory_keys().remove(dir);
         let mut resumed = handle.clone();
         resumed.suspended = false;
+        let mut port = free_loopback_port().map_err(PullRpcError::internal)?;
+        let mut loaded = false;
+        match key {
+            Some(key) if state.is_file() => {
+                self.launch(&tools, dir, &name, port, true)
+                    .await
+                    .map_err(PullRpcError::internal)?;
+                match Self::load_memory(dir, &state, key, self.options.boot_timeout).await {
+                    Ok(()) => loaded = true,
+                    Err(error) => {
+                        warn!(component = "guest-sessions", session_id = %handle.session_id, %error, "the suspended guest's memory did not load; booting it again from its disk");
+                        Self::stop_vm(dir).await;
+                        port = free_loopback_port().map_err(PullRpcError::internal)?;
+                    }
+                }
+            }
+            _ => {
+                info!(component = "guest-sessions", session_id = %handle.session_id, "this daemon holds no key to the suspended guest's memory (it restarted); booting the guest again from its disk");
+            }
+        }
+        // What cannot be loaded is discarded, never kept for later.
+        let _ = std::fs::remove_file(&state);
+        if !loaded {
+            self.launch(&tools, dir, &name, port, false)
+                .await
+                .map_err(PullRpcError::internal)?;
+        }
         if let GuestEndpoint::Ssh(endpoint) = &mut resumed.endpoint {
             endpoint.port = port;
-        }
-        self.launch(
-            &tools,
-            &handle.guest_dir,
-            &guest_name(&handle.session_id),
-            port,
-            Some(&state),
-        )
-        .await
-        .map_err(PullRpcError::internal)?;
-        if let Err(error) =
-            Self::continue_after_incoming(&handle.guest_dir, self.options.boot_timeout).await
-        {
-            Self::stop_vm(&handle.guest_dir).await;
-            return Err(PullRpcError::internal(format!(
-                "resuming the guest: {error}"
-            )));
         }
         if let Err(error) = Self::wait_until_answering(&resumed, self.options.boot_timeout).await {
             Self::stop_vm(&handle.guest_dir).await;
@@ -1186,8 +1670,7 @@ impl GuestProvisioner for QemuGuestProvisioner {
             )));
         }
         persist_handle(&resumed).map_err(PullRpcError::internal)?;
-        let _ = std::fs::remove_file(&state);
-        info!(component = "guest-sessions", session_id = %handle.session_id, port, "resumed the session's guest");
+        info!(component = "guest-sessions", session_id = %handle.session_id, port, from_memory = loaded, "resumed the session's guest");
         Ok(resumed)
     }
 }
@@ -1201,13 +1684,131 @@ mod tests {
     /// host.
     #[test]
     fn pasta_isolates_the_guests_network() {
-        let args = pasta_args(40123);
+        let both = OutboundInterfaces {
+            ipv4: Some("eth0".to_string()),
+            ipv6: Some("eth1".to_string()),
+        };
+        let dns = DnsMapping {
+            forward: "10.255.255.254".parse().unwrap(),
+            host: "192.0.2.53".parse().unwrap(),
+        };
+        let args = pasta_args(40123, &both, Some(&dns));
         let joined = args.join(" ");
         assert!(joined.contains("--no-map-gw"), "{joined}");
         assert!(joined.contains("--tcp-ns none"), "{joined}");
         assert!(joined.contains("--udp-ns none"), "{joined}");
         assert!(joined.contains("--udp-ports none"), "{joined}");
         assert!(joined.ends_with("--tcp-ports 127.0.0.1/40123"), "{joined}");
+        // What leaves the namespace leaves through the outbound interface.
+        assert!(joined.contains("--outbound-if4 eth0"), "{joined}");
+        assert!(joined.contains("--outbound-if6 eth1"), "{joined}");
+        assert!(!joined.contains("-only"), "{joined}");
+        assert!(
+            joined.contains("--dns-forward 10.255.255.254 --dns-host 192.0.2.53"),
+            "{joined}"
+        );
+        // A family without an outbound interface is off in the namespace.
+        let v4 = OutboundInterfaces {
+            ipv4: Some("eth0".to_string()),
+            ipv6: None,
+        };
+        let joined = pasta_args(1, &v4, None).join(" ");
+        assert!(
+            joined.contains("--outbound-if4 eth0 --ipv4-only"),
+            "{joined}"
+        );
+        assert!(!joined.contains("--dns-forward"), "{joined}");
+        let v6 = OutboundInterfaces {
+            ipv4: None,
+            ipv6: Some("wg0".to_string()),
+        };
+        let joined = pasta_args(1, &v6, None).join(" ");
+        assert!(
+            joined.contains("--outbound-if6 wg0 --ipv6-only"),
+            "{joined}"
+        );
+        // No default route at all: no guest.
+        assert!(OutboundInterfaces::default().require().is_err());
+    }
+
+    /// The outbound interfaces come from the kernel's route tables: the
+    /// default route with the lowest metric, never `lo`, a reject route or
+    /// a down one.
+    #[test]
+    fn the_outbound_interface_is_the_default_routes() {
+        let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                  eth0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+                  wg0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+                  eth0\t00000000\t01B01BAC\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+                  down0\t00000000\t01B01BAC\t0002\t0\t0\t1\t00000000\t0\t0\t0\n";
+        assert_eq!(default_route_interface_v4(v4).as_deref(), Some("eth0"));
+        assert_eq!(default_route_interface_v4("Iface\tDestination\n"), None);
+        let zeros = "00000000000000000000000000000000";
+        let v6 = format!(
+            "{zeros} 00 {zeros} 00 {zeros} ffffffff 00000001 00000000 00200200       lo\n\
+             fe800000000000000000000000000000 40 {zeros} 00 {zeros} 00000100 00000001 00000000 \
+             00000001     eth0\n\
+             {zeros} 00 {zeros} 00 fe800000000000000000000000000001 00000400 00000001 00000000 \
+             00000003     eth1\n"
+        );
+        assert_eq!(default_route_interface_v6(&v6).as_deref(), Some("eth1"));
+        assert_eq!(default_route_interface_v6(""), None);
+    }
+
+    /// The guest's lookups go to a resolver reached through the outbound
+    /// interface: the configured one, else the host's first resolver that is
+    /// not one of its own addresses (here systemd-resolved's upstream behind
+    /// a local stub); none when the host's first resolver is a loopback stub
+    /// (it never leaves the namespace) or nothing reachable is known.
+    #[test]
+    fn the_guests_dns_goes_to_a_resolver_beyond_the_host() {
+        let v4 = OutboundInterfaces {
+            ipv4: Some("eth0".to_string()),
+            ipv6: None,
+        };
+        let wsl = "# generated\nnameserver 10.255.255.254\nsearch example\n";
+        let local: Vec<std::net::IpAddr> = vec![
+            "127.0.0.1".parse().unwrap(),
+            "10.255.255.254".parse().unwrap(),
+            "172.17.0.1".parse().unwrap(),
+        ];
+        // A local proxy and nothing else: no mapping unless configured.
+        assert_eq!(dns_mapping(wsl, None, None, &local, &v4), None);
+        assert_eq!(
+            dns_mapping(wsl, None, Some("1.1.1.1".parse().unwrap()), &local, &v4),
+            Some(DnsMapping {
+                forward: "10.255.255.254".parse().unwrap(),
+                host: "1.1.1.1".parse().unwrap(),
+            })
+        );
+        // A local proxy in front of upstreams systemd-resolved knows.
+        let upstream = "nameserver 192.0.2.53\nnameserver 192.0.2.54\n";
+        assert_eq!(
+            dns_mapping(wsl, Some(upstream), None, &local, &v4).map(|dns| dns.host),
+            Some("192.0.2.53".parse().unwrap())
+        );
+        // A plain upstream resolver maps to itself.
+        assert_eq!(
+            dns_mapping("nameserver 10.0.0.2\n", None, None, &local, &v4),
+            Some(DnsMapping {
+                forward: "10.0.0.2".parse().unwrap(),
+                host: "10.0.0.2".parse().unwrap(),
+            })
+        );
+        // A loopback stub never leaves the namespace.
+        assert_eq!(
+            dns_mapping("nameserver 127.0.0.53\n", Some(upstream), None, &local, &v4),
+            None
+        );
+        // A family the namespace does not have is no use.
+        assert_eq!(
+            dns_mapping("nameserver 2001:db8::53\n", None, None, &local, &v4),
+            None
+        );
+        assert_eq!(
+            nameservers("nameserver fe80::1%eth0\nnameserver x\nsearch a\n"),
+            vec!["fe80::1".parse::<std::net::IpAddr>().unwrap()]
+        );
     }
 
     /// No shared filesystem, no console, only the SSH forward.
@@ -1220,7 +1821,7 @@ mod tests {
             cpus: 2,
             memory_mb: 2048,
             port: 40123,
-            incoming: None,
+            incoming: false,
         });
         let joined = args.join(" ");
         for forbidden in [
@@ -1239,21 +1840,23 @@ mod tests {
         assert!(joined.contains("hostfwd=tcp::40123-:22"), "{joined}");
         assert_eq!(joined.matches("hostfwd").count(), 1, "{joined}");
         let resumed = qemu_args(&QemuLaunch {
-            incoming: Some(&dir.join(MEMORY_STATE_FILE)),
+            incoming: true,
             ..QemuLaunch {
                 name: "ah-guest-s1",
                 guest_dir: dir,
                 cpus: 2,
                 memory_mb: 2048,
                 port: 40124,
-                incoming: None,
+                incoming: false,
             }
         });
+        // The saved memory is sealed on disk: QEMU waits for it on a pipe,
+        // never reads a file.
         assert!(
-            resumed
-                .join(" ")
-                .ends_with("-incoming file:/var/lib/ah/guests/ah-guest-s1/memory.state")
+            resumed.join(" ").ends_with("-incoming defer"),
+            "{resumed:?}"
         );
+        assert!(!resumed.join(" ").contains("memory"), "{resumed:?}");
     }
 
     /// The seed pins the pre-generated host key, generates none, and

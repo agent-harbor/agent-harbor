@@ -62,6 +62,7 @@ pub mod config;
 pub mod provisioner;
 #[cfg(target_os = "linux")]
 pub mod qemu;
+pub mod sealed_memory;
 pub mod transport;
 
 use std::collections::HashMap;
