@@ -493,16 +493,23 @@ pub struct BadgeOwnedSession {
 /// session event) of the events a badge owner's open requests are folded
 /// from (`specs/Public-Telemetry-Badges.md` §1 item 5, "Merges observed in
 /// Git"): a request opened, updated or merged
-/// (`session_pull_request_attributed`), and a merge observed in Git
-/// (`session_pull_request_merge_observed`).
+/// (`session_pull_request_attributed`), a merge observed in Git
+/// (`session_pull_request_merge_observed`), and the base (target) branch a
+/// command named for a request (`session_pull_request_base_branch`), which
+/// decides which branch the merge check reads.
 ///
 /// [`BadgeLedgerStore::owned_request_event_payloads`] reads these alone,
-/// through the partial index of migration
-/// `20261119000100_session_events_badge_request_index`, whose predicate
-/// spells the same list: the two must change together.
-pub const BADGE_REQUEST_EVENT_KINDS: [&str; 2] = [
+/// through the partial index `idx_session_events_badge_requests` (created by
+/// migration `20261119000100_session_events_badge_request_index` and widened
+/// to the base-branch kind by
+/// `20261119000200_session_events_badge_request_index_base_kind`), whose
+/// predicate spells the same list in the same order: the two must change
+/// together, and a change to the list is a new migration that recreates the
+/// index.
+pub const BADGE_REQUEST_EVENT_KINDS: [&str; 3] = [
     "session_pull_request_attributed",
     "session_pull_request_merge_observed",
+    "session_pull_request_base_branch",
 ];
 
 /// The statement [`BadgeLedgerStore::owned_request_event_payloads`] runs,

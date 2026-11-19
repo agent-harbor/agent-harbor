@@ -229,6 +229,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionGitCommitMessageDigestEvent,
             SessionPullRequestAttributedEvent,
             SessionPullRequestMergeObservedEvent,
+            SessionPullRequestBaseBranchEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
             BadgeForgeKind,
