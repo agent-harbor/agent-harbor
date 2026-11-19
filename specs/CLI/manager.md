@@ -196,6 +196,79 @@ DESCRIPTION
   Unregister a communication channel.
 ```
 
+## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
+
+☐ Proposed (operator, 2026-11-18: "When I say that the manager is given tools to
+do something, I typically mean having suitable `ah agent` commands and having
+corresponding instructions how to use them."). The requirements are
+[Manager-Agent.md → FM-AREQ41..FM-AREQ49](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
+this section owns the commands' syntax. They run inside a session. A
+Manager-only command is refused with exit 2, naming the reason, unless
+`AH_SESSION_ID` names a session whose task carries the `ah.manager.role` label
+(the label every Manager session's task carries:
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler));
+this gate is ☐ Proposed (from the ux-ledger implementation, not the operator).
+Every command takes `--json`.
+
+### ah agent conversation
+
+```text
+ah agent conversation start --title <TITLE> [--reason event|schedule|split] [--why <TEXT>]
+                            [--split-from <CONVERSATION>] [--message <TEXT>|--message-file <FILE>]
+ah agent conversation reply <CONVERSATION> (--message <TEXT>|--message-file <FILE>)
+ah agent conversation settle <CONVERSATION> [--note <TEXT>]
+ah agent conversation reopen <CONVERSATION>
+ah agent conversation list [--state active|settled|hidden|all]
+ah agent conversation history <CONVERSATION> [--turns <N>] [--since <TIME>]
+ah agent conversation current
+```
+
+- `start` creates a conversation (`FM-AREQ45`), posts the message as the
+  Manager's first turn, records a journal entry, and prints the conversation id.
+  `--reason split` requires `--split-from`. `--why` records the origin reason
+  in the Manager's words (the event, the scheduled task's finding, or the topic
+  split off), shown with the conversation's origin.
+- `reply` posts the Manager's answer as a Manager turn of the conversation; the
+  turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
+  so `history` and `ah session transcript` can find it.
+- `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
+  `settle` is refused, naming them, while a proposed AREQ or an open feedback
+  request belongs to the conversation).
+- `history` prints the turns, oldest first, each with the id of the session
+  that served it, for `ah session transcript`: the conversation's session, or
+  the fresh fork of a continuation, never an event fork. `--turns` keeps the
+  last N.
+- `current` prints the conversation the calling fork is serving, if any.
+- `reopen` and `current` are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); the operator asked
+  for starting and settling.
+- Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
+  subcommand except `list` and `show`.
+- `reply` and `start --why` are ☐ Proposed (from the ux-ledger implementation, not the operator), as built on the
+  ux-ledger track (nixos-ci-bare-002:ux-ledger, 2026-11-18).
+
+### ah agent areq
+
+```text
+ah agent areq propose --repo <REPO> --spec <PATH> [--namespace <NS>] --title <TITLE>
+                      (--text <TEXT>|--text-file <FILE>) [--origin <TEXT>]
+ah agent areq track <ID|PROPOSAL> [--initiative <NAME>] [--milestone <FILE>#<ID>]...
+                    [--session <ALIAS|ID>]... [--remove]
+ah agent areq withdraw <PROPOSAL> [--reason <TEXT>]
+ah agent areq list [--stage <STAGE>]... [--undelivered] [--stuck] [--repo <REPO>]
+ah agent areq show <ID|PROPOSAL>
+```
+
+- `propose` writes a proposal record (`FM-AREQ41`, `FM-AREQ43`) attributed to
+  the calling conversation; it is in the ledger, and in every session's changes
+  sidebar, when the command returns.
+- `track` sets the record's `:INITIATIVE:`, `:MILESTONES:` and `:SESSIONS:`
+  (`FM-AREQ43`); `--remove` removes the named values.
+- `withdraw` retracts the caller's own proposal (stage `withdrawn`).
+- `list` and `show` print the ledger (`FM-AREQ40`, `FM-AREQ44`) and are also
+  allowed outside a Manager session, read-only.
+- There is no `approve`: approval is the operator's, from the changes sidebar or
+  `POST /api/v1/areqs/{id}/approve`.
+
 ---
 
 [← Back to CLI Overview](README.md)

@@ -1752,6 +1752,58 @@ self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
   `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
+☐ Proposed (operator, 2026-11-18). How long a Manager event fork lives
+([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)).
+The operator named them `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`; those are their flag spellings, and in a file they
+are keys of `[manager]`:
+
+```toml
+[manager]
+event-forking-ttl = "0s"        # see Manager-Agent.md FM-AREQ25
+max-tokens-in-fork = 100000     # see Manager-Agent.md FM-AREQ25
+```
+
+- `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`); default `0s`.
+- `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count; default `100000`
+  (the value is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)).
+- What the two keys mean, including that `0s` reproduces exactly one fresh fork
+  per event and that conversation stickiness is independent of them, is
+  specified only in [Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)
+  and [Event forks and their lifetime](Manager-Agent.md#event-forks-and-their-lifetime).
+- **Precedence**: the standard chain; the server and the daemon read both from
+  the host's layers. **Validation**: a negative or malformed duration, or a zero
+  or malformed token count, is logged naming its layer and the default applies;
+  it never keeps the server from starting.
+
+☐ Proposed (operator, 2026-11-18): Manager conversations
+([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)):
+
+```toml
+[manager]
+conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
+conversation-summarize-on-expiry = true    # summary before a settled conversation is hidden (FM-AREQ48)
+conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
+```
+
+What these keys mean is specified in
+[Manager-Agent.md → FM-AREQ46..FM-AREQ48](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide);
+the operator asked for the hide delay and the summary knob,
+`conversation-kickoff-turns` is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
+
+- `manager.conversation-hide-settled-after`: **Flag**
+  `--manager-conversation-hide-settled-after`, **ENV**
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; default `3d`.
+- `manager.conversation-summarize-on-expiry`: **Flag**
+  `--manager-conversation-summarize-on-expiry`, **ENV**
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean; default `true`.
+- `manager.conversation-kickoff-turns`: **Flag**
+  `--manager-conversation-kickoff-turns`, **ENV**
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
+- **Precedence and validation** as for `event-forking-ttl`.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1804,6 +1856,48 @@ leader_suffix = ""      # optional word required after the name; default empty
   It is a resident mode: onboarding, the tray item and Settings switch it with
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
+
+### `[router]` Section
+
+☐ Proposed (agent-upgrades / manager-ux-spec, not the operator: the keys, the 2 s
+timeout and the Manager fallback; the router itself is the operator's, 2026-11-18).
+The conversation-kind router that sends a new
+conversation to the Manager or to web chat
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
+
+```toml
+[router]
+model = ""          # empty: the cheapest model of the default agent's provider
+timeout = "2s"      # past this, the message goes to a Manager conversation
+```
+
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
+- **Precedence**: the standard chain; the server reads both. A malformed value is
+  logged naming its layer and the default applies.
+
+### `[areq-ledger]` Section
+
+☐ Proposed (agent-upgrades / manager-ux-spec, not the operator; the ledger itself is
+the operator's, 2026-11-18). The AREQ ledger
+([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
+`FM-AREQ39`..`FM-AREQ44`) is computed from current state; these keys only tune
+when it is recomputed and when an AREQ counts as stuck:
+
+```toml
+[areq-ledger]
+stuck-after = "3d"          # an approved AREQ with no stage change for this long is flagged stuck
+refresh-interval = "5m"     # the periodic recomputation that makes the ledger converge without events
+```
+
+- `areq-ledger.stuck-after`: **ENV** `AH_AREQ_LEDGER_STUCK_AFTER`. A duration
+  above zero (FM-AREQ42).
+- `areq-ledger.refresh-interval`: **ENV** `AH_AREQ_LEDGER_REFRESH_INTERVAL`. A
+  duration above zero. Events (a push, a record written) recompute sooner; this
+  interval bounds how long a missed event can delay a change (FM-AREQ40).
+- **Precedence**: the standard chain; the server reads both from the host's
+  layers. A zero or malformed value is logged naming its layer and the default
+  applies.
 
 ### `[inbox]` Section
 

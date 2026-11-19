@@ -143,10 +143,22 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Show the previous inbox item's session (visit history)                              | `inbox-prev`                     | Alt+[                                                                           |
 | **Dashboard Views**             | Toggle the tree view of live work                                                   | `toggle-tree-view`               | F5                                                                              |
 |                                 | Open the account limits page (`dismiss-overlay` closes it)                          | `open-account-limits`            | F7 (types nothing in a draft, so it opens the page from any focus)              |
+| **Conversations and AREQs**     | Toggle the left tree pane full screen (the dashboard)                               | `toggle-sidebar-fullscreen`      | F8                                                                              |
+|                                 | Toggle the changes pane                                                             | `toggle-changes-pane`            | F9                                                                              |
+|                                 | Start a new Manager conversation                                                    | `new-conversation`               | Ctrl+Shift+N                                                                    |
+|                                 | Settle or reopen the selected conversation                                          | `settle-conversation`            | s (tree pane)                                                                   |
+|                                 | Approve the selected proposed AREQ                                                  | `approve-areq`                   | A (changes pane, AREQs tab)                                                     |
+|                                 | Reword the selected proposed AREQ                                                   | `reword-areq`                    | R (changes pane, AREQs tab)                                                     |
+|                                 | Reject the selected proposed AREQ                                                   | `reject-areq`                    | X (changes pane, AREQs tab)                                                     |
+|                                 | Cycle the changes grouping (per milestone, per commit)                              | `cycle-changes-grouping`         | g (changes pane, branch session)                                                |
 | **General Navigation**          | Navigate Down                                                                       | `navigate-down`                  | `Down`, `Alt+Down`                                                              |
 |                                 | Navigate Up                                                                         | `navigate-up`                    | `Up`, `Alt+Up`                                                                  |
 |                                 | Navigate Left                                                                       | `navigate-left`                  | `Left`, `Alt+Left`                                                              |
 |                                 | Navigate Right                                                                      | `navigate-right`                 | `Right`, `Alt+Right`                                                            |
+
+The **Conversations and AREQs** actions come from the operator's request of
+2026-11-18 ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)); their
+key assignments are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
 
 Note: In the table, "C-" means Control, "M-" means Meta (often Alt/Option), and combinations like "C-M-" use both. Please note that the Meta key should be the Option key on macOS and the Alt key otherwise. This can be overridden with the configuration option `tui.keymap.meta-key`.
 

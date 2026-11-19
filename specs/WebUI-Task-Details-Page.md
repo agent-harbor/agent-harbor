@@ -587,6 +587,28 @@ fetched again by a switch.
   (milestone M2 in
   [`2026-11-06-WebUI-Task-Page-Perf.milestones.org`](../milestones/2026-11-06-WebUI-Task-Page-Perf.milestones.org)).
 
+### TDP-AREQ17: A Manager conversation is a chat with the changes sidebar
+
+☐ Proposed (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
+the sidebar being cleverly managed by the system"). The page of a Manager
+conversation is this page in the **Activity** view, as a chat: the
+conversation's turns, oldest first, whichever session served each (the
+conversation's own session during a back-and-forth, a fresh fork after it went
+quiet; [Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)),
+with the Instructions Card at the bottom and no model or repository selector
+([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)).
+The left sidebar is the home tree (WHOME-AREQ2) and the right sidebar is the
+changes sidebar in the Manager-conversation scope
+([Task-Details-Review-Sidebar.md → RS-AREQ10](Task-Details-Review-Sidebar.md#rs-areq10-the-scope-follows-the-page-branches-for-the-manager-milestones-or-commits-for-a-branch)).
+The **Terminal** view is offered for the fork serving the current turn, and the
+Manager visualizer ([Manager-Agent.md → The Manager visualizer](Manager-Agent.md#the-manager-visualizer))
+for all live forks. A session working in a branch keeps this page as specified
+above, with the changes sidebar in its branch scope.
+
+- _Observed by:_ a story and view-model test of the conversation page (turns
+  from two forks shown as one chat; the changes sidebar in conversation scope),
+  and FM18's Playwright test.
+
 ## Re-evaluation against the story design (2026-11-05)
 
 The operator prefers the Storybook page designs and asked that the page View
