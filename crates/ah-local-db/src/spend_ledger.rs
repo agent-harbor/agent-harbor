@@ -379,13 +379,14 @@ impl SpendApprovalUnit {
     }
 }
 
-/// One budget approval: a top-up of one tripped ceiling, with what the
-/// transaction checks it against ([`SpendLedgerStore::approve_budget`]).
+/// One budget approval: a top-up of one tripped ceiling, the explicit top-ups
+/// of the ancestor ceilings it raises with it, and what the transaction
+/// checks them against ([`SpendLedgerStore::approve_budget`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetApproval {
     /// The organization.
     pub org_id: String,
-    /// The department (team key) the window belongs to, for the audit row.
+    /// The department (team key) the window belongs to, for the audit rows.
     pub team_id: Option<String>,
     /// The tripped window (the rollup row's key).
     pub key: SpendRollupKey,
@@ -400,6 +401,15 @@ pub struct BudgetApproval {
     /// When it tripped, Unix milliseconds: an approval of the same window at
     /// or after it already answered this pause.
     pub tripped_at_ms: i64,
+    /// Every ancestor ceiling the resumed session's next turn is weighed
+    /// against: each capped unit of each window of a level above the tripped
+    /// one (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session resume <id>
+    /// --approve-budget <delta>`"). The transaction decides which of them
+    /// would trip again.
+    pub ancestors: Vec<BudgetAncestorCeiling>,
+    /// The explicit top-ups of ancestor levels, at most one per level and
+    /// unit.
+    pub ancestor_top_ups: Vec<BudgetAncestorTopUp>,
     /// The approving account, when one is authenticated.
     pub approved_by_user_id: Option<String>,
     /// The approving `[[org.people]]` id; `None` in a solo workspace.
@@ -413,6 +423,67 @@ pub struct BudgetApproval {
     pub reason: Option<String>,
     /// When the approval is made, Unix milliseconds.
     pub created_at_ms: i64,
+}
+
+/// One ceiling of a level above the tripped one, as the policy resolves it
+/// now, in one unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetAncestorCeiling {
+    /// The level: `Campaign`, `Role`, `Department` or `Org`.
+    pub level: SpendScopeKind,
+    /// The window instance the resumed session's next turn falls in.
+    pub key: SpendRollupKey,
+    /// The capped unit.
+    pub unit: SpendApprovalUnit,
+    /// The policy's cap of the window, before approved top-ups.
+    pub policy_cap: u64,
+    /// The cap's hard threshold, 0-100.
+    pub hard_limit_percent: u8,
+}
+
+/// An explicit top-up of one ancestor level in one unit: it raises each of
+/// that level's ceilings in that unit that would otherwise trip again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetAncestorTopUp {
+    /// The level.
+    pub level: SpendScopeKind,
+    /// The unit.
+    pub unit: SpendApprovalUnit,
+    /// The top-up, in the unit's integer. Positive.
+    pub delta: u64,
+}
+
+/// An ancestor level that would trip again after the approval, with the
+/// smallest top-up that clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetAncestorGap {
+    /// The level.
+    pub level: SpendScopeKind,
+    /// The unit.
+    pub unit: SpendApprovalUnit,
+    /// The smallest top-up in the unit's integer that leaves every ceiling of
+    /// the level in the unit below its hard threshold; `None` when no top-up
+    /// does (a hard threshold of 0%).
+    pub minimum: Option<u64>,
+}
+
+/// An ancestor ceiling an approval raised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetRaisedCeiling {
+    /// Its `spend_budget_overrides` row.
+    pub override_id: String,
+    /// The level.
+    pub level: SpendScopeKind,
+    /// The window.
+    pub key: SpendRollupKey,
+    /// The unit.
+    pub unit: SpendApprovalUnit,
+    /// The top-up.
+    pub delta: u64,
+    /// The effective ceiling after it.
+    pub new_limit: u64,
+    /// The window's committed spend.
+    pub spent: u64,
 }
 
 /// What [`SpendLedgerStore::approve_budget`] raises: the effective ceiling
@@ -434,21 +505,29 @@ pub enum BudgetCeilingBase {
 /// What [`SpendLedgerStore::approve_budget`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetApprovalOutcome {
-    /// The audit row is written and the window's breaker disarmed.
+    /// The audit rows are written and the raised windows' breakers disarmed.
     Approved {
-        /// The new `spend_budget_overrides` row.
+        /// The tripped ceiling's new `spend_budget_overrides` row, which is
+        /// also the approval's id (`approval_id` of every row it wrote).
         override_id: String,
         /// The effective ceiling after the top-up.
         new_limit: u64,
         /// The window's committed spend.
         spent: u64,
+        /// The ancestor ceilings raised with it, each with its own row.
+        ancestors: Vec<BudgetRaisedCeiling>,
+        /// What the approval charged the approver's envelope: its largest
+        /// USD top-up, microdollars (0 when it raised no USD ceiling).
+        envelope_charge: u64,
     },
-    /// The approver's envelope does not hold this top-up; nothing written.
+    /// The approver's envelope does not hold this approval; nothing written.
     EnvelopeExceeded {
         /// Microdollars the approver already approved this month.
         used_before: u64,
         /// The approver's monthly envelope, microdollars.
         envelope: u64,
+        /// What this approval would charge: its largest USD top-up.
+        charge: u64,
     },
     /// The window was topped up after the trip; nothing written.
     AlreadyApproved,
@@ -460,7 +539,57 @@ pub enum BudgetApprovalOutcome {
         /// The ceiling the top-up would have made.
         new_limit: u64,
     },
+    /// Ancestor levels would trip again on the resumed session's next turn
+    /// and the approval does not top each of them up enough; nothing
+    /// written. Every level that would trip again is listed, in the order of
+    /// [`BudgetApproval::ancestors`].
+    AncestorTopUpsRequired {
+        /// Each such level with its smallest sufficient top-up.
+        gaps: Vec<BudgetAncestorGap>,
+    },
+    /// An explicit ancestor top-up names a level and unit with no ceiling
+    /// that would trip again; nothing written.
+    TopUpNotRequired {
+        /// The level.
+        level: SpendScopeKind,
+        /// The unit.
+        unit: SpendApprovalUnit,
+        /// Whether the level has a ceiling in the unit at all (it does, and
+        /// none would trip again) or not.
+        bound: bool,
+    },
 }
+
+/// Whether `spent` is below the hard threshold of `ceiling`: the trip rule of
+/// `ah_llm_cost::SpendEnforcer`, `spent * 100 < ceiling * hard_limit_percent`.
+pub fn below_hard_threshold(spent: u64, ceiling: u64, hard_limit_percent: u8) -> bool {
+    u128::from(spent) * 100 < u128::from(ceiling) * u128::from(hard_limit_percent)
+}
+
+/// The smallest top-up of a ceiling now `ceiling` that brings `spent` below
+/// its hard threshold ([`below_hard_threshold`]): 0 when it already is, and
+/// `None` when no top-up does (a threshold of 0%) or the ceiling would
+/// overflow.
+pub fn minimum_top_up(spent: u64, ceiling: u64, hard_limit_percent: u8) -> Option<u64> {
+    if below_hard_threshold(spent, ceiling, hard_limit_percent) {
+        return Some(0);
+    }
+    if hard_limit_percent == 0 {
+        return None;
+    }
+    // The smallest ceiling `c` with `c * hard > spent * 100`.
+    let needed = u128::from(spent) * 100 / u128::from(hard_limit_percent) + 1;
+    u64::try_from(needed.checked_sub(u128::from(ceiling))?).ok()
+}
+
+/// How much of a monthly envelope `person_id`'s approvals since a time used:
+/// one charge per approval, its largest USD top-up, summed. A row written
+/// before `approval_id` existed is an approval of its own. The cast keeps one
+/// integer type on both backends: PostgreSQL's SUM over BIGINT is NUMERIC.
+const ENVELOPE_USED_SQL: &str = "SELECT CAST(COALESCE(SUM(charge), 0) AS BIGINT) AS approved \
+     FROM (SELECT MAX(delta_microdollars) AS charge FROM spend_budget_overrides \
+     WHERE org_id = ? AND approved_by_person_id = ? AND unit = 'usd' AND created_at_ms >= ? \
+     GROUP BY COALESCE(approval_id, override_id)) AS approvals";
 
 /// The spend one session made on one model within a window
 /// ([`SpendLedgerStore::window_shares`]): the six token categories of its
@@ -716,28 +845,21 @@ impl<'a> SpendLedgerStore<'a> {
     }
 
     /// The USD top-ups `person_id` of `org_id` approved at or after
-    /// `since_ms`, summed in microdollars from `spend_budget_overrides`: how
-    /// much of their `[org.spend]` monthly envelope is already used when
-    /// `since_ms` is the start of the calendar month
-    /// (`specs/Spend-Circuit-Breakers.md` § "Smart Inbox Escalation &
-    /// Notification Routing" and § "Authority Check and Audit Trail"). Token
-    /// top-ups carry no USD amount and are not counted.
+    /// `since_ms`, in microdollars from `spend_budget_overrides`: how much of
+    /// their `[org.spend]` monthly envelope is already used when `since_ms` is
+    /// the start of the calendar month (`specs/Spend-Circuit-Breakers.md`
+    /// § "Smart Inbox Escalation & Notification Routing" and § "Authority
+    /// Check and Audit Trail"). An approval that raised several ceilings (the
+    /// tripped one and its ancestors, rows sharing an `approval_id`) is
+    /// charged its largest USD top-up, not their sum. Token top-ups carry no
+    /// USD amount and are not counted.
     pub async fn approved_usd_microdollars_since(
         &self,
         org_id: &str,
         person_id: &str,
         since_ms: i64,
     ) -> Result<u64> {
-        let sql = portable(
-            self.pool,
-            // The cast keeps one integer type on both backends: PostgreSQL's
-            // SUM over BIGINT is NUMERIC.
-            "SELECT CAST(COALESCE(SUM(delta_microdollars), 0) AS BIGINT) AS approved \
-             FROM spend_budget_overrides \
-             WHERE org_id = ? AND approved_by_person_id = ? AND unit = 'usd' \
-             AND created_at_ms >= ?",
-        )
-        .await?;
+        let sql = portable(self.pool, ENVELOPE_USED_SQL).await?;
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(person_id)
@@ -813,26 +935,40 @@ impl<'a> SpendLedgerStore<'a> {
 
     /// Record a budget approval in one transaction
     /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit
-    /// Trail"): write the `spend_budget_overrides` audit row, then, before
-    /// committing, check that
+    /// Trail"): write the tripped ceiling's `spend_budget_overrides` audit
+    /// row, then, before committing, check that
     ///
     /// 1. nobody approved a top-up of the same window since the trip
     ///    ([`BudgetApproval::tripped_at_ms`]): a second approver racing the
     ///    first would otherwise raise the ceiling twice
     ///    ([`BudgetApprovalOutcome::AlreadyApproved`]);
-    /// 2. the approver's USD approvals since [`BudgetApproval::month_start_ms`],
-    ///    this one included, stay within their monthly envelope
-    ///    ([`BudgetApprovalOutcome::EnvelopeExceeded`]);
-    /// 3. the window's committed spend is below the new ceiling's hard
+    /// 2. the window's committed spend is below the new ceiling's hard
     ///    threshold, `spent * 100 < new_ceiling * hard_limit_percent`
     ///    ([`BudgetApprovalOutcome::StillTripped`]), so the resumed session is
     ///    not refused again on its next turn. The new ceiling is recomputed
     ///    in the transaction ([`BudgetCeilingBase`]): the policy's cap now
-    ///    plus every approved top-up of the window, this one included.
+    ///    plus every approved top-up of the window, this one included;
+    /// 3. every explicit ancestor top-up names a level and unit with a
+    ///    ceiling that would trip again without it
+    ///    ([`BudgetApprovalOutcome::TopUpNotRequired`]);
+    /// 4. every ancestor ceiling that would trip again on the resumed
+    ///    session's next turn (the same rule as check 2, on the ceiling in
+    ///    force: the policy's cap plus the window's approved top-ups) has an
+    ///    explicit top-up of its level and unit that clears it
+    ///    ([`BudgetApprovalOutcome::AncestorTopUpsRequired`], naming every
+    ///    such level and its smallest sufficient top-up). Each such ceiling
+    ///    then gets its own audit row;
+    /// 5. the approver's USD approvals since [`BudgetApproval::month_start_ms`],
+    ///    this one included, stay within their monthly envelope
+    ///    ([`BudgetApprovalOutcome::EnvelopeExceeded`]). An approval is
+    ///    charged once: its largest USD top-up among every ceiling it raises,
+    ///    not their sum ([`Self::approved_usd_microdollars_since`]).
     ///
-    /// Any failed check rolls the row back. On success the window's breaker
-    /// is disarmed (`breaker_tripped_at_ms = NULL`), so a later turn that
-    /// reaches the raised ceiling arms it, and signals, again.
+    /// Every row of the approval carries the tripped row's `override_id` as
+    /// its `approval_id`. Any failed check rolls every row back. On success
+    /// the breaker of each raised window is disarmed
+    /// (`breaker_tripped_at_ms = NULL`), so a later turn that reaches a raised
+    /// ceiling arms it, and signals, again.
     ///
     /// Approvals of one organization are serialized, so two concurrent
     /// approvals cannot both pass check 1 or both spend the same envelope:
@@ -842,12 +978,26 @@ impl<'a> SpendLedgerStore<'a> {
     /// before anything is read (`specs/State-Persistence.md`, "A transaction
     /// that will write must write first").
     pub async fn approve_budget(&self, approval: &BudgetApproval) -> Result<BudgetApprovalOutcome> {
-        let (delta_usd, delta_tokens) = match approval.unit {
-            SpendApprovalUnit::Usd => (Some(column_count("delta", approval.delta)?), None),
-            SpendApprovalUnit::Tokens => (None, Some(column_count("delta", approval.delta)?)),
-        };
         if approval.delta == 0 {
             return Err(Error::generic("a budget top-up must be positive"));
+        }
+        for (index, top_up) in approval.ancestor_top_ups.iter().enumerate() {
+            if top_up.delta == 0 {
+                return Err(Error::generic("an ancestor top-up must be positive"));
+            }
+            if approval.ancestor_top_ups[..index]
+                .iter()
+                .any(|earlier| earlier.level == top_up.level && earlier.unit == top_up.unit)
+            {
+                return Err(Error::generic(format!(
+                    "the {} level is topped up twice in {}",
+                    top_up.level.as_str(),
+                    top_up.unit.as_str()
+                )));
+            }
+            // Checked here, before anything is written, so the row insert
+            // below cannot fail half way.
+            column_count("delta", top_up.delta)?;
         }
         let override_id = uuid::Uuid::now_v7().to_string();
         let key = &approval.key;
@@ -862,31 +1012,16 @@ impl<'a> SpendLedgerStore<'a> {
             .execute(&mut *tx)
             .await?;
         }
-        let insert = portable_conn(
+        insert_override(
             &mut tx,
-            "INSERT INTO spend_budget_overrides (override_id, org_id, team_id, scope_kind, \
-             scope_id, window_kind, window_id, window_start_ms, unit, delta_microdollars, \
-             delta_tokens, approved_by_user_id, approved_by_person_id, reason, created_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        );
-        sqlx::query(&insert)
-            .bind(override_id.as_str())
-            .bind(approval.org_id.as_str())
-            .bind(approval.team_id.as_deref())
-            .bind(key.scope_kind.as_str())
-            .bind(key.scope_id.as_str())
-            .bind(key.window_kind.as_str())
-            .bind(key.window_id.as_str())
-            .bind(key.window_start_ms)
-            .bind(approval.unit.as_str())
-            .bind(delta_usd)
-            .bind(delta_tokens)
-            .bind(approval.approved_by_user_id.as_deref())
-            .bind(approval.approved_by_person_id.as_deref())
-            .bind(approval.reason.as_deref())
-            .bind(approval.created_at_ms)
-            .execute(&mut *tx)
-            .await?;
+            approval,
+            &override_id,
+            &override_id,
+            key,
+            approval.unit,
+            approval.delta,
+        )
+        .await?;
 
         // 1. Another approval of this window since the trip.
         let earlier = portable_conn(
@@ -913,18 +1048,138 @@ impl<'a> SpendLedgerStore<'a> {
             return Ok(BudgetApprovalOutcome::AlreadyApproved);
         }
 
-        // 2. The approver's monthly envelope, this approval included.
+        // 2. The tripped window must be below the raised ceiling's hard
+        // threshold. The ceiling is recomputed here, under the
+        // serialization above: the policy's cap plus every top-up of the
+        // window, this one included.
+        let new_limit = match approval.ceiling {
+            BudgetCeilingBase::Policy(base) => base.checked_add(
+                approved_in_window(&mut tx, &approval.org_id, key, approval.unit).await?,
+            ),
+            BudgetCeilingBase::Recorded(limit) => limit.checked_add(approval.delta),
+        };
+        let Some(new_limit) = new_limit else {
+            tx.rollback().await?;
+            return Err(Error::generic("the raised ceiling overflows"));
+        };
+        let spent = spent_in_window(&mut tx, &approval.org_id, key, approval.unit).await?;
+        if !below_hard_threshold(spent, new_limit, approval.hard_limit_percent) {
+            tx.rollback().await?;
+            return Ok(BudgetApprovalOutcome::StillTripped { spent, new_limit });
+        }
+
+        // 3 and 4. The ancestor ceilings as they stand now: which would trip
+        // again on the resumed session's next turn, and what clears each.
+        let mut standing = Vec::with_capacity(approval.ancestors.len());
+        for ancestor in &approval.ancestors {
+            let approved =
+                approved_in_window(&mut tx, &approval.org_id, &ancestor.key, ancestor.unit).await?;
+            let spent =
+                spent_in_window(&mut tx, &approval.org_id, &ancestor.key, ancestor.unit).await?;
+            let in_force = ancestor.policy_cap.saturating_add(approved);
+            let trips_again = !below_hard_threshold(spent, in_force, ancestor.hard_limit_percent);
+            let minimum = minimum_top_up(spent, in_force, ancestor.hard_limit_percent);
+            standing.push((ancestor, trips_again, minimum));
+        }
+        for top_up in &approval.ancestor_top_ups {
+            let of_level = || {
+                standing.iter().filter(|(ancestor, _, _)| {
+                    ancestor.level == top_up.level && ancestor.unit == top_up.unit
+                })
+            };
+            if !of_level().any(|(_, trips_again, _)| *trips_again) {
+                tx.rollback().await?;
+                return Ok(BudgetApprovalOutcome::TopUpNotRequired {
+                    level: top_up.level,
+                    unit: top_up.unit,
+                    bound: of_level().next().is_some(),
+                });
+            }
+        }
+        // One gap per level and unit, in the order the levels first appear;
+        // a level whose ceilings in the unit trip again needs the largest of
+        // their minimums (none clears it when one of them cannot be cleared).
+        let mut gaps: Vec<BudgetAncestorGap> = Vec::new();
+        for (ancestor, trips_again, minimum) in &standing {
+            if !trips_again {
+                continue;
+            }
+            match gaps
+                .iter_mut()
+                .find(|gap| gap.level == ancestor.level && gap.unit == ancestor.unit)
+            {
+                Some(gap) => {
+                    gap.minimum = gap.minimum.zip(*minimum).map(|(a, b)| a.max(b));
+                }
+                None => gaps.push(BudgetAncestorGap {
+                    level: ancestor.level,
+                    unit: ancestor.unit,
+                    minimum: *minimum,
+                }),
+            }
+        }
+        let given = |gap: &BudgetAncestorGap| {
+            approval
+                .ancestor_top_ups
+                .iter()
+                .find(|top_up| top_up.level == gap.level && top_up.unit == gap.unit)
+                .map(|top_up| top_up.delta)
+        };
+        if gaps
+            .iter()
+            .any(|gap| !matches!((gap.minimum, given(gap)), (Some(minimum), Some(delta)) if delta >= minimum))
+        {
+            tx.rollback().await?;
+            return Ok(BudgetApprovalOutcome::AncestorTopUpsRequired { gaps });
+        }
+
+        // Each ancestor ceiling that would trip again gets its own row,
+        // carrying its level's top-up.
+        let mut raised = Vec::new();
+        for (ancestor, trips_again, _) in &standing {
+            if !trips_again {
+                continue;
+            }
+            let Some(delta) = approval
+                .ancestor_top_ups
+                .iter()
+                .find(|top_up| top_up.level == ancestor.level && top_up.unit == ancestor.unit)
+                .map(|top_up| top_up.delta)
+            else {
+                // Unreachable: the gaps check above refused it.
+                tx.rollback().await?;
+                return Err(Error::generic("an ancestor ceiling has no top-up"));
+            };
+            let ancestor_override_id = uuid::Uuid::now_v7().to_string();
+            insert_override(
+                &mut tx,
+                approval,
+                &ancestor_override_id,
+                &override_id,
+                &ancestor.key,
+                ancestor.unit,
+                delta,
+            )
+            .await?;
+            raised.push((ancestor, ancestor_override_id, delta));
+        }
+
+        // 5. The approver's monthly envelope: this approval is charged its
+        // largest USD top-up, whatever it raised.
+        let charge = std::iter::once((approval.unit, approval.delta))
+            .chain(raised.iter().map(|(ancestor, _, delta)| (ancestor.unit, *delta)))
+            .filter(|(unit, _)| *unit == SpendApprovalUnit::Usd)
+            .map(|(_, delta)| delta)
+            .max()
+            .unwrap_or(0);
+        let any_tokens = std::iter::once(approval.unit)
+            .chain(raised.iter().map(|(ancestor, _, _)| ancestor.unit))
+            .any(|unit| unit == SpendApprovalUnit::Tokens);
         if let (Some(envelope), Some(person)) = (
             approval.envelope_microdollars,
             approval.approved_by_person_id.as_deref(),
         ) {
-            let used = portable_conn(
-                &mut tx,
-                "SELECT CAST(COALESCE(SUM(delta_microdollars), 0) AS BIGINT) AS approved \
-                 FROM spend_budget_overrides \
-                 WHERE org_id = ? AND approved_by_person_id = ? AND unit = 'usd' \
-                 AND created_at_ms >= ?",
-            );
+            let used = portable_conn(&mut tx, ENVELOPE_USED_SQL);
             let used: i64 = sqlx::query(&used)
                 .bind(approval.org_id.as_str())
                 .bind(person)
@@ -935,105 +1190,56 @@ impl<'a> SpendLedgerStore<'a> {
             let used = u64::try_from(used).unwrap_or(0);
             // A token top-up has no USD amount: a fixed envelope cannot
             // confirm it is covered (`MonthlyUsd::covers(None)`), so the
-            // caller never asks for it under one.
-            let this = if approval.unit == SpendApprovalUnit::Usd {
-                approval.delta
-            } else {
-                0
-            };
-            if approval.unit != SpendApprovalUnit::Usd || used > envelope {
+            // caller never asks for one under it.
+            if any_tokens || used > envelope {
                 tx.rollback().await?;
                 return Ok(BudgetApprovalOutcome::EnvelopeExceeded {
-                    used_before: used.saturating_sub(this),
+                    used_before: used.saturating_sub(charge),
                     envelope,
+                    charge,
                 });
             }
         }
 
-        // 3. The window must be below the raised ceiling's hard threshold.
-        // The ceiling is recomputed here, under the serialization above:
-        // the policy's cap plus every top-up of the window, this one
-        // included.
-        let new_limit = match approval.ceiling {
-            BudgetCeilingBase::Policy(base) => {
-                let column = match approval.unit {
-                    SpendApprovalUnit::Usd => "delta_microdollars",
-                    SpendApprovalUnit::Tokens => "delta_tokens",
-                };
-                let sum = portable_conn(
-                    &mut tx,
-                    &format!(
-                        "SELECT CAST(COALESCE(SUM({column}), 0) AS BIGINT) AS approved \
-                         FROM spend_budget_overrides \
-                         WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
-                         AND window_id = ? AND window_start_ms = ?"
-                    ),
-                );
-                let approved: i64 = sqlx::query(&sum)
-                    .bind(approval.org_id.as_str())
-                    .bind(key.scope_kind.as_str())
-                    .bind(key.scope_id.as_str())
-                    .bind(key.window_kind.as_str())
-                    .bind(key.window_id.as_str())
-                    .bind(key.window_start_ms)
-                    .fetch_one(&mut *tx)
-                    .await?
-                    .try_get("approved")?;
-                base.checked_add(u64::try_from(approved).unwrap_or(0))
+        // The raised ancestor ceilings, recomputed with their new rows: each
+        // must now clear (it does by the gaps check; a failure here is a
+        // defect, refused rather than committed).
+        let mut ancestors = Vec::with_capacity(raised.len());
+        for (ancestor, ancestor_override_id, delta) in raised {
+            let approved =
+                approved_in_window(&mut tx, &approval.org_id, &ancestor.key, ancestor.unit).await?;
+            let spent =
+                spent_in_window(&mut tx, &approval.org_id, &ancestor.key, ancestor.unit).await?;
+            let new_limit = ancestor.policy_cap.saturating_add(approved);
+            if !below_hard_threshold(spent, new_limit, ancestor.hard_limit_percent) {
+                tx.rollback().await?;
+                return Err(Error::generic(format!(
+                    "the raised {} ceiling does not clear its spend",
+                    ancestor.level.as_str()
+                )));
             }
-            BudgetCeilingBase::Recorded(limit) => limit.checked_add(approval.delta),
-        };
-        let Some(new_limit) = new_limit else {
-            tx.rollback().await?;
-            return Err(Error::generic("the raised ceiling overflows"));
-        };
-        let rollup = portable_conn(
-            &mut tx,
-            "SELECT spent_microdollars, spent_tokens FROM spend_window_rollups \
-             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
-             AND window_id = ? AND window_start_ms = ?",
-        );
-        let row = sqlx::query(&rollup)
-            .bind(approval.org_id.as_str())
-            .bind(key.scope_kind.as_str())
-            .bind(key.scope_id.as_str())
-            .bind(key.window_kind.as_str())
-            .bind(key.window_id.as_str())
-            .bind(key.window_start_ms)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let spent = match (&row, approval.unit) {
-            (None, _) => 0,
-            (Some(row), SpendApprovalUnit::Usd) => stored_count(row, "spent_microdollars")?,
-            (Some(row), SpendApprovalUnit::Tokens) => stored_count(row, "spent_tokens")?,
-        };
-        if u128::from(spent) * 100
-            >= u128::from(new_limit) * u128::from(approval.hard_limit_percent)
-        {
-            tx.rollback().await?;
-            return Ok(BudgetApprovalOutcome::StillTripped { spent, new_limit });
+            ancestors.push(BudgetRaisedCeiling {
+                override_id: ancestor_override_id,
+                level: ancestor.level,
+                key: ancestor.key.clone(),
+                unit: ancestor.unit,
+                delta,
+                new_limit,
+                spent,
+            });
         }
 
-        let disarm = portable_conn(
-            &mut tx,
-            "UPDATE spend_window_rollups SET breaker_tripped_at_ms = NULL \
-             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
-             AND window_id = ? AND window_start_ms = ?",
-        );
-        sqlx::query(&disarm)
-            .bind(approval.org_id.as_str())
-            .bind(key.scope_kind.as_str())
-            .bind(key.scope_id.as_str())
-            .bind(key.window_kind.as_str())
-            .bind(key.window_id.as_str())
-            .bind(key.window_start_ms)
-            .execute(&mut *tx)
-            .await?;
+        disarm_breaker(&mut tx, &approval.org_id, key).await?;
+        for ancestor in &ancestors {
+            disarm_breaker(&mut tx, &approval.org_id, &ancestor.key).await?;
+        }
         tx.commit().await?;
         Ok(BudgetApprovalOutcome::Approved {
             override_id,
             new_limit,
             spent,
+            ancestors,
+            envelope_charge: charge,
         })
     }
 
@@ -1141,4 +1347,137 @@ impl<'a> SpendLedgerStore<'a> {
         let rows = sqlx::query(&sql).bind(org_id).bind(session_id).fetch_all(self.pool).await?;
         rows.iter().map(entry_row).collect()
     }
+}
+
+/// Write one `spend_budget_overrides` row of `approval`: a top-up of `delta`
+/// in `unit` on the window at `key`, as row `override_id` of the approval
+/// `approval_id`.
+async fn insert_override(
+    conn: &mut sqlx::AnyConnection,
+    approval: &BudgetApproval,
+    override_id: &str,
+    approval_id: &str,
+    key: &SpendRollupKey,
+    unit: SpendApprovalUnit,
+    delta: u64,
+) -> Result<()> {
+    let (delta_usd, delta_tokens) = match unit {
+        SpendApprovalUnit::Usd => (Some(column_count("delta", delta)?), None),
+        SpendApprovalUnit::Tokens => (None, Some(column_count("delta", delta)?)),
+    };
+    let insert = portable_conn(
+        conn,
+        "INSERT INTO spend_budget_overrides (override_id, org_id, team_id, scope_kind, \
+         scope_id, window_kind, window_id, window_start_ms, unit, delta_microdollars, \
+         delta_tokens, approved_by_user_id, approved_by_person_id, reason, created_at_ms, \
+         approval_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    sqlx::query(&insert)
+        .bind(override_id)
+        .bind(approval.org_id.as_str())
+        .bind(approval.team_id.as_deref())
+        .bind(key.scope_kind.as_str())
+        .bind(key.scope_id.as_str())
+        .bind(key.window_kind.as_str())
+        .bind(key.window_id.as_str())
+        .bind(key.window_start_ms)
+        .bind(unit.as_str())
+        .bind(delta_usd)
+        .bind(delta_tokens)
+        .bind(approval.approved_by_user_id.as_deref())
+        .bind(approval.approved_by_person_id.as_deref())
+        .bind(approval.reason.as_deref())
+        .bind(approval.created_at_ms)
+        .bind(approval_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The approved top-ups of the window at `key` in `unit`, summed.
+async fn approved_in_window(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    key: &SpendRollupKey,
+    unit: SpendApprovalUnit,
+) -> Result<u64> {
+    let column = match unit {
+        SpendApprovalUnit::Usd => "delta_microdollars",
+        SpendApprovalUnit::Tokens => "delta_tokens",
+    };
+    let sum = portable_conn(
+        conn,
+        &format!(
+            "SELECT CAST(COALESCE(SUM({column}), 0) AS BIGINT) AS approved \
+             FROM spend_budget_overrides \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ?"
+        ),
+    );
+    let approved: i64 = sqlx::query(&sum)
+        .bind(org_id)
+        .bind(key.scope_kind.as_str())
+        .bind(key.scope_id.as_str())
+        .bind(key.window_kind.as_str())
+        .bind(key.window_id.as_str())
+        .bind(key.window_start_ms)
+        .fetch_one(&mut *conn)
+        .await?
+        .try_get("approved")?;
+    Ok(u64::try_from(approved).unwrap_or(0))
+}
+
+/// The committed spend of the window at `key` in `unit`; 0 without a row.
+async fn spent_in_window(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    key: &SpendRollupKey,
+    unit: SpendApprovalUnit,
+) -> Result<u64> {
+    let rollup = portable_conn(
+        conn,
+        "SELECT spent_microdollars, spent_tokens FROM spend_window_rollups \
+         WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+         AND window_id = ? AND window_start_ms = ?",
+    );
+    let row = sqlx::query(&rollup)
+        .bind(org_id)
+        .bind(key.scope_kind.as_str())
+        .bind(key.scope_id.as_str())
+        .bind(key.window_kind.as_str())
+        .bind(key.window_id.as_str())
+        .bind(key.window_start_ms)
+        .fetch_optional(&mut *conn)
+        .await?;
+    match (&row, unit) {
+        (None, _) => Ok(0),
+        (Some(row), SpendApprovalUnit::Usd) => stored_count(row, "spent_microdollars"),
+        (Some(row), SpendApprovalUnit::Tokens) => stored_count(row, "spent_tokens"),
+    }
+}
+
+/// Disarm the breaker of the window at `key`, so a later turn that reaches
+/// its raised ceiling arms it, and signals, again.
+async fn disarm_breaker(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    key: &SpendRollupKey,
+) -> Result<()> {
+    let disarm = portable_conn(
+        conn,
+        "UPDATE spend_window_rollups SET breaker_tripped_at_ms = NULL \
+         WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+         AND window_id = ? AND window_start_ms = ?",
+    );
+    sqlx::query(&disarm)
+        .bind(org_id)
+        .bind(key.scope_kind.as_str())
+        .bind(key.scope_id.as_str())
+        .bind(key.window_kind.as_str())
+        .bind(key.window_id.as_str())
+        .bind(key.window_start_ms)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }

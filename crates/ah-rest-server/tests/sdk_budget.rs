@@ -436,11 +436,22 @@ async fn start_server_with_key(
     temp: &Path,
     api_key: Option<&str>,
 ) -> anyhow::Result<RunningServer> {
+    start_server_with_keys(temp, api_key, None).await
+}
+
+/// [`start_server_with_key`], with per-user API keys too (`api_keys`, key to
+/// account), which authenticate each holder as their account.
+async fn start_server_with_keys(
+    temp: &Path,
+    api_key: Option<&str>,
+    api_keys: Option<HashMap<String, String>>,
+) -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.join("recordings")),
         api_key: api_key.map(str::to_string),
+        api_keys,
         enable_cors: true,
         ..ServerConfig::default()
     };
@@ -3745,6 +3756,450 @@ async fn test_the_budget_item_breaks_down_the_tripped_window() -> anyhow::Result
         Some(2),
         "{item}"
     );
+
+    stop(server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M5 round D: explicit ancestor top-ups (`specs/Spend-Circuit-Breakers.md`
+// § "CLI: `ah session resume <id> --approve-budget <delta>`" and § "Authority
+// Check and Audit Trail", round D). The operator decided on 2026-11-17 that
+// nothing is topped up automatically: when raising the tripped ceiling alone
+// would leave an ancestor ceiling (campaign, role, department, org) tripping
+// again, the approval is refused unless each such level gets its own amount.
+//
+// Mocks: none. The server, its SQLite database, its policy layers and its
+// spend ledger are the production ones; the policy is the organization
+// database layer and the spend is a settled turn in the ledger, each written
+// as its production writer writes it (see the M4 note above).
+// ---------------------------------------------------------------------------
+
+/// The session's own `per_branch_usd` cap: $10.00. It trips.
+const BRANCH_CAP_USD: f64 = 10.0;
+/// The campaign's `per_campaign_usd` cap: $8.00, which the same spend
+/// exceeds by $2.04.
+const CAMPAIGN_CAP_USD: f64 = 8.0;
+/// The organization's `monthly_usd` cap: $10.00, exceeded by $0.04.
+const ORG_MONTHLY_CAP_USD: f64 = 10.0;
+/// What the session spent: $10.04 (the campaign's and the month's spend too).
+const BRANCH_SPENT: u64 = 10_040_000;
+/// The campaign's minimum: $10.04 spent needs a ceiling above $10.04, which
+/// is $2.040001 over its $8.00.
+const CAMPAIGN_MINIMUM: u64 = 2_040_001;
+/// The organization's minimum over its $10.00.
+const ORG_MINIMUM: u64 = 40_001;
+
+/// The three caps in one `[spend]` section of the organization layer.
+fn ancestor_caps() -> Value {
+    json!({
+        "per_branch_usd": BRANCH_CAP_USD,
+        "per_campaign_usd": CAMPAIGN_CAP_USD,
+        "monthly_usd": ORG_MONTHLY_CAP_USD,
+    })
+}
+
+/// Wait (bounded) until `session_id`'s timeline is `paused_by_budget`. The
+/// server of these tests requires an API key, so its REST status is read
+/// with the caller's client where a test needs it.
+async fn wait_timeline_paused(server: &RunningServer, session_id: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while server.session_status(session_id).await != "paused_by_budget" {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "session {session_id} was not paused by budget: its timeline says {}",
+            server.session_status(session_id).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// A session whose `$10.00` `per_branch_usd` cap tripped at `$10.04`, while
+/// the campaign ($8.00) and the organization's month ($10.00) stand below the
+/// same spend: the server, its database, the task and the session, paused by
+/// budget on its branch ceiling. `document` is the organization layer
+/// (`[spend]`, and `[org]` when the workspace has one).
+async fn paused_on_branch(
+    temp: &Path,
+    document: Value,
+    api_keys: Option<HashMap<String, String>>,
+) -> anyhow::Result<SoloPausedCampaign> {
+    let server = start_server_with_keys(temp, Some(SOLO_OPERATOR_KEY), api_keys).await?;
+    let db_path = temp.join("rest.sqlite");
+    install_org_caps(&db_path, document).await?;
+
+    let workspace = temp.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let client = RestClient::from_url(
+        &server.base_url,
+        AuthConfig::with_api_key(SOLO_OPERATOR_KEY),
+    )?;
+    let created: CreateTaskResponse = client.create_task(&task_request(&workspace, None)).await?;
+    let task_id = created.task_id.clone();
+    let session_id = created
+        .session_ids
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))?;
+
+    let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let db = open_server_db(&db_path).await?;
+    record_campaign_turn(
+        &db,
+        &org_id,
+        &task_id,
+        &session_id,
+        "turn-1",
+        "claude-sonnet-4-5",
+        ah_domain_types::spend::SpendTurnUsage {
+            uncached_input: 1_000,
+            output: 1_000,
+            ..Default::default()
+        },
+        BRANCH_SPENT,
+    )
+    .await?;
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::BudgetCircuitBreakerTripped(
+                ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                    "branch",
+                    "per_branch",
+                    "usd",
+                    10_000_000,
+                    BRANCH_SPENT,
+                    100,
+                    u64::try_from(chrono::Utc::now().timestamp_millis())?,
+                ),
+            ),
+        )
+        .await?;
+    wait_timeline_paused(&server, &session_id).await?;
+    Ok(SoloPausedCampaign {
+        server,
+        db,
+        db_path,
+        org_id,
+        task_id,
+        session_id,
+    })
+}
+
+/// The `spend_budget_overrides` rows: `(scope kind, delta microdollars,
+/// approval id)`, by scope kind.
+async fn override_rows(
+    db: &ah_local_db::Database,
+) -> anyhow::Result<Vec<(String, Option<i64>, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT scope_kind, delta_microdollars, approval_id FROM spend_budget_overrides \
+         ORDER BY scope_kind",
+    )
+    .fetch_all(db.pool())
+    .await?)
+}
+
+/// Round D Verification `test_an_approval_that_leaves_ancestors_tripping_names_their_gaps`:
+/// the tripped ceiling is the session's own (`per_branch`), and the
+/// campaign's and the organization's would trip again. Approving +$5.00 on
+/// the branch alone is refused with `409 spend_ancestor_top_up_required`,
+/// naming each level with its minimum, in the body and in the detail; an
+/// insufficient top-up of one level is refused the same way; a top-up of a
+/// level the session has no ceiling at, or in a unit that would not trip
+/// again, is `422 spend_top_up_not_required`. Every refusal writes nothing
+/// and leaves the session paused.
+#[tokio::test]
+async fn test_an_approval_that_leaves_ancestors_tripping_names_their_gaps() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        session_id,
+        ..
+    } = paused_on_branch(temp.path(), json!({ "spend": ancestor_caps() }), None).await?;
+    let http = operator_client()?;
+
+    let (status, body) = approve_session(
+        &http,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 5_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "spend_ancestor_top_up_required", "{body}");
+    // In the order the policy resolves its caps: the organization's, then
+    // the campaign's.
+    assert_eq!(
+        body["topUpGaps"],
+        json!([
+            { "level": "org", "unit": "usd", "minimum": ORG_MINIMUM },
+            { "level": "campaign", "unit": "usd", "minimum": CAMPAIGN_MINIMUM }
+        ]),
+        "{body}"
+    );
+    let detail = body["detail"].as_str().unwrap_or_default();
+    for needed in [
+        "campaign needs at least +$2.05",
+        "org needs at least +$0.05",
+        "--top-up org=+$0.05 --top-up campaign=+$2.05",
+    ] {
+        assert!(detail.contains(needed), "{needed:?} in {detail}");
+    }
+
+    // Enough for the organization, a microdollar short for the campaign.
+    let (status, body) = approve_session(
+        &http,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 5_000_000, "topUps": [
+            { "level": "org", "unit": "usd", "amount": ORG_MINIMUM },
+            { "level": "campaign", "unit": "usd", "amount": CAMPAIGN_MINIMUM - 1 }
+        ] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["topUpGaps"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
+
+    // A level with no ceiling over the session, and a unit with no ceiling
+    // that would trip again.
+    for (top_up, says) in [
+        (
+            json!({ "level": "department", "unit": "usd", "amount": 1_000_000 }),
+            "no usd ceiling at the department level",
+        ),
+        (
+            json!({ "level": "org", "unit": "tokens", "amount": 1_000 }),
+            "no tokens ceiling at the org level",
+        ),
+    ] {
+        let (status, body) = approve_session(
+            &http,
+            &server,
+            &session_id,
+            json!({ "unit": "usd", "mode": "add", "amount": 5_000_000, "topUps": [
+                { "level": "org", "unit": "usd", "amount": ORG_MINIMUM },
+                { "level": "campaign", "unit": "usd", "amount": CAMPAIGN_MINIMUM },
+                top_up
+            ] }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "spend_top_up_not_required", "{body}");
+        assert!(
+            body["detail"].as_str().unwrap_or_default().contains(says),
+            "{says:?}: {body}"
+        );
+    }
+
+    assert!(
+        override_rows(&db).await?.is_empty(),
+        "a refused approval writes no audit row"
+    );
+    assert_eq!(server.session_status(&session_id).await, "paused_by_budget");
+    let session: Value = http
+        .get(server.api_url(&format!("/sessions/{session_id}")))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(session["status"], "paused_by_budget", "{session}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// Round D Verification `test_explicit_ancestor_top_ups_resume_the_session`:
+/// with an explicit top-up of each level at least its minimum, the approval
+/// resumes the session, writes one `spend_budget_overrides` row per raised
+/// level (the branch, the campaign, the organization), all of one approval,
+/// and the ceilings the gates weigh are raised: the campaign's to $10.05 and
+/// the organization's month to $10.05 (`GET /tasks/{id}/budget`).
+#[tokio::test]
+async fn test_explicit_ancestor_top_ups_resume_the_session() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        task_id,
+        session_id,
+        ..
+    } = paused_on_branch(temp.path(), json!({ "spend": ancestor_caps() }), None).await?;
+    let http = operator_client()?;
+
+    let (status, body) = approve_session(
+        &http,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 5_000_000, "reason": "one more round",
+                "topUps": [
+                    { "level": "campaign", "unit": "usd", "amount": 2_050_000 },
+                    { "level": "org", "unit": "usd", "amount": 50_000 }
+                ] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["newLimit"], 15_000_000, "{body}");
+    let ancestors = body["ancestors"].as_array().cloned().unwrap_or_default();
+    let raised: Vec<(Value, Value, Value)> = ancestors
+        .iter()
+        .map(|ancestor| {
+            (
+                ancestor["scope"].clone(),
+                ancestor["window"].clone(),
+                ancestor["newLimit"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        raised,
+        vec![
+            (json!("org"), json!("monthly"), json!(10_050_000)),
+            (json!("campaign"), json!("per_campaign"), json!(10_050_000)),
+        ],
+        "{body}"
+    );
+    assert_ne!(server.session_status(&session_id).await, "paused_by_budget");
+    assert_eq!(
+        body["resumed"][0]["sessionId"],
+        session_id.as_str(),
+        "{body}"
+    );
+
+    let rows = override_rows(&db).await?;
+    let override_id = body["overrideId"].as_str().unwrap_or_default().to_string();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "branch".to_string(),
+                Some(5_000_000),
+                Some(override_id.clone())
+            ),
+            (
+                "campaign".to_string(),
+                Some(2_050_000),
+                Some(override_id.clone())
+            ),
+            ("org".to_string(), Some(50_000), Some(override_id.clone())),
+        ],
+        "one row per raised level, all of one approval"
+    );
+
+    let report = read_budget(&http, &server, &server.manager_token(&task_id), &task_id).await?;
+    let limit_of = |scope: &str, window: &str| {
+        report["scopes"].as_array().and_then(|scopes| {
+            scopes
+                .iter()
+                .find(|row| {
+                    row["scope"] == scope && row["window"] == window && row["unit"] == "usd"
+                })
+                .and_then(|row| row["limit"].as_f64())
+        })
+    };
+    assert_eq!(
+        limit_of("campaign", "per_campaign"),
+        Some(10.05),
+        "{report}"
+    );
+    assert_eq!(limit_of("org", "monthly"), Some(10.05), "{report}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// The account of the product owner of [`max_not_sum_org`].
+const ENVELOPE_OWNER_ACCOUNT: &str = "66666666-6666-4666-8666-666666666666";
+/// Her per-user API key.
+const ENVELOPE_OWNER_KEY: &str = "m5d-maria-key";
+
+/// An organization whose product owner, maria, holds `spend.approve` with a
+/// $500 monthly envelope, with the three caps of [`ancestor_caps`].
+fn max_not_sum_org() -> Value {
+    json!({
+        "org": {
+            "roles": [{ "id": "product-owner", "grants": ["spend.approve", "task.create"] }],
+            "people": [
+                { "id": "maria", "roles": ["product-owner"], "ah-user-ids": [ENVELOPE_OWNER_ACCOUNT] }
+            ],
+            "escalation": { "spend.approve": ["product-owner"] },
+            "spend": { "product-owner": { "monthly-usd": 500 } }
+        },
+        "spend": ancestor_caps(),
+    })
+}
+
+/// Round D Verification `test_an_approval_charges_the_envelope_its_largest_top_up`:
+/// one approval charges the approver's monthly envelope the largest single
+/// top-up among the levels it raises, the tripped one included, not their
+/// sum. Maria's envelope is $500. She approves +$250 on the branch with
+/// +$300 on the campaign and +$5 on the organization: the sum ($555) would
+/// exceed it, the largest ($300) does not, so the approval is recorded, and
+/// her envelope's use this month is $300. The largest is an ancestor's, so a
+/// charge of the tripped top-up alone ($250) fails too (the ledger-level test
+/// `an_approval_raises_each_ancestor_ceiling_with_its_own_top_up` of
+/// `ah-spend-gate` covers the refusal of a charge over what is left).
+#[tokio::test]
+async fn test_an_approval_charges_the_envelope_its_largest_top_up() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        org_id,
+        session_id,
+        ..
+    } = paused_on_branch(
+        temp.path(),
+        max_not_sum_org(),
+        Some(HashMap::from([(
+            ENVELOPE_OWNER_KEY.to_string(),
+            ENVELOPE_OWNER_ACCOUNT.to_string(),
+        )])),
+    )
+    .await?;
+    let maria = {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("ApiKey {ENVELOPE_OWNER_KEY}").parse()?,
+        );
+        Client::builder().default_headers(headers).no_proxy().build()?
+    };
+
+    let (status, body) = approve_session(
+        &maria,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 250_000_000, "topUps": [
+            { "level": "campaign", "unit": "usd", "amount": 300_000_000 },
+            { "level": "org", "unit": "usd", "amount": 5_000_000 }
+        ] }),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the largest top-up fits the envelope: {body}"
+    );
+    assert_eq!(body["approvedBy"], "maria", "{body}");
+    let month_start = ah_domain_types::spend::SpendWindowKind::Monthly
+        .window_start_ms(chrono::Utc::now().timestamp_millis());
+    let used = ah_local_db::SpendLedgerStore::new(db.pool())
+        .approved_usd_microdollars_since(&org_id, "maria", month_start)
+        .await?;
+    assert_eq!(
+        used, 300_000_000,
+        "the envelope is charged the largest top-up (the campaign's), not $555 nor the \
+         tripped $250"
+    );
+    assert_eq!(override_rows(&db).await?.len(), 3);
+    assert_ne!(server.session_status(&session_id).await, "paused_by_budget");
 
     stop(server).await;
     Ok(())

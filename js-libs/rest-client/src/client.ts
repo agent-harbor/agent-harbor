@@ -1551,8 +1551,10 @@ export class ApiClient {
    * A refusal throws an `ApiClientError` whose body
    * `readSpendApprovalRefusal` reads: `spend_approval_forbidden` or
    * `spend_envelope_exceeded` (403, naming the next approver),
-   * `not_paused_by_budget` or `spend_pause_already_approved` (409), or
-   * `spend_top_up_invalid` (422).
+   * `not_paused_by_budget`, `spend_pause_already_approved` or
+   * `spend_ancestor_top_up_required` (409, naming each ancestor level's
+   * minimum top-up in `topUpGaps`), or `spend_top_up_invalid` or
+   * `spend_top_up_not_required` (422).
    *
    * @param id - The paused session's id
    * @param request - The top-up, in the tripped ceiling's unit

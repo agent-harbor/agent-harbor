@@ -1,0 +1,61 @@
+#+TITLE: Two daemon idle-exit tests find the daemon still running after its idle window
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor spend-otel @ 748910747c6
+  :area: crates/ah-cli/tests/daemon_lifecycle.rs, crates/ah-cli/tests/daemon_rest.rs; the daemon's idle-exit in crates/ah-cli/src/daemon
+  :END:
+
+* Observed
+
+  On the tree at =748910747c6= with nothing uncommitted, and with the
+  uncommitted Spend-Circuit-Breakers M5 round D change alike:
+
+  - =ah-cli::daemon_lifecycle idle_timeout_exit_cleans_pid_and_socket=
+    (5.6 s): the daemon publishes its PID file and control endpoint, then is
+    still running 2.5 s later ("daemon should exit on idle timeout:
+    Elapsed(())", =daemon_lifecycle.rs:344=).
+  - =ah-cli::daemon_rest rest_traffic_keeps_daemon_up_past_idle_window_then_it_idles_out=
+    (40 s): "the daemon must idle out once REST traffic stops: Elapsed(())"
+    (=daemon_rest.rs:562=).
+
+  Both wait for the same thing: an idle daemon exiting on its own. Why it
+  did not exit (something keeps it busy, or the idle timer no longer
+  applies to the test's configuration) is *not determined*; no daemon log
+  was kept. No issue names either test.
+
+* Expected
+
+  A daemon with nothing to serve exits after its idle window and removes its
+  PID file and socket (=specs/Auto-Daemonization.md=, idle exit), which is
+  what both tests assert.
+
+* Evidence
+
+  =just test-rust-package ah-cli --test-threads 8 --no-fail-fast=, Linux
+  x86_64 (nixos-ci-bare-001), debug build, 2026-11-18:
+
+  #+begin_example
+  FAIL [   5.563s] ah-cli::daemon_lifecycle idle_timeout_exit_cleans_pid_and_socket
+    panicked at crates/ah-cli/tests/daemon_lifecycle.rs:344:10:
+    daemon should exit on idle timeout: Elapsed(())
+  FAIL [  40.045s] ah-cli::daemon_rest rest_traffic_keeps_daemon_up_past_idle_window_then_it_idles_out
+    panicked at crates/ah-cli/tests/daemon_rest.rs:562:10:
+    the daemon must idle out once REST traffic stops: Elapsed(())
+  #+end_example
+
+  A daemon log from the same run (=daemon_live_upgrade_m2='s evidence
+  directory) shows the fleet reconciler and a declared-enrollment retry
+  running in a scratch test daemon; whether such periodic work holds off the
+  idle exit was not checked.
+
+* Suggested direction
+
+  Run one test alone with the daemon's log kept and see what activity, if
+  any, resets the idle timer.
+
+* Related
+
+  - =issues/2026-11-07-the-fleet-hub-module-runs-the-hub-as-a-per-user-daemon-so-it-idles-out-and-stays-down.org= (idle exit as a product behaviour)

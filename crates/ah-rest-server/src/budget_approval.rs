@@ -18,6 +18,11 @@
 //!    approval takes the one ceiling its paused sessions stand on.
 //! 2. **The top-up.** It must be in the ceiling's unit and raise it: `add`
 //!    by a positive amount, or `set` above both the ceiling and the spend.
+//!    Its explicit ancestor top-ups (`topUps`, `--top-up <level>=<delta>`)
+//!    are positive, one per level and unit, and each of a level above the
+//!    tripped one ([`ancestor_top_ups`]). The ancestor ceilings are every
+//!    policy cap of such a level that the session's next turn is weighed
+//!    against ([`ancestor_ceilings`]); none is ever raised automatically.
 //! 3. **Who approves.** The organization context is resolved as for every
 //!    session decision (`crate::config::resolve_session_org_context`). With
 //!    no `[org]` the workspace is solo and its operator holds unlimited
@@ -34,10 +39,15 @@
 //!    escalation chain.
 //! 4. **The transaction** ([`ah_local_db::SpendLedgerStore::approve_budget`]):
 //!    the `spend_budget_overrides` audit row is written, then checked
-//!    against a concurrent approval of the same pause, the approver's
-//!    cumulative month approvals plus the top-up against their envelope, and
-//!    the window's spend against the raised ceiling's hard threshold. A
-//!    failed check writes nothing.
+//!    against a concurrent approval of the same pause and the window's spend
+//!    against the raised ceiling's hard threshold. Every ancestor ceiling that
+//!    would trip again must have an explicit top-up of its level that clears
+//!    it (`409 spend_ancestor_top_up_required`, naming each level's minimum),
+//!    and a top-up of a level that would not is refused
+//!    (`422 spend_top_up_not_required`); each raised ancestor gets its own
+//!    row of the same approval. The approver's month approvals, this one
+//!    charged its largest single top-up, are checked against their envelope.
+//!    A failed check writes nothing.
 //! 5. **The gates honour it.** The ceiling is never stored as a number:
 //!    every [`ah_spend_gate::SpendGate`] (the proxies' turn gate, the
 //!    dispatch gate, the Manager's turn gate) reads the window's approved
@@ -45,7 +55,8 @@
 //!    ([`ah_spend_gate::SpendGate::effective_limits`]), so the resumed
 //!    session's next turn is admitted.
 //! 6. **Resume.** Every session of the organization paused on the same
-//!    ceiling ([`crate::budget_pause::pause_key`]) leaves `paused_by_budget`
+//!    ceiling, or on a raised ancestor ceiling
+//!    ([`crate::budget_pause::pause_key`]), leaves `paused_by_budget`
 //!    in one conditional write each
 //!    ([`crate::models::SessionStore::transition_session_status`]), gets
 //!    `BudgetOverrideApproved` (which releases its Smart Inbox item) and
@@ -60,19 +71,21 @@ use std::collections::BTreeMap;
 
 use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
 use ah_local_db::{
-    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerStore,
-    SpendRollupKey, SpendTurnScopes, TenantContext,
+    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
+    BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerStore, SpendRollupKey,
+    SpendTurnScopes, TenantContext,
 };
 use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
 use ah_rest_api_contract::budget_approval::{
-    NOT_PAUSED_BY_BUDGET, SESSION_PAUSED_BY_BUDGET, SPEND_APPROVAL_AMBIGUOUS,
-    SPEND_APPROVAL_FORBIDDEN, SPEND_ENVELOPE_EXCEEDED, SPEND_PAUSE_ALREADY_APPROVED,
-    SPEND_TOP_UP_INVALID,
+    NOT_PAUSED_BY_BUDGET, SESSION_PAUSED_BY_BUDGET, SPEND_ANCESTOR_TOP_UP_REQUIRED,
+    SPEND_APPROVAL_AMBIGUOUS, SPEND_APPROVAL_FORBIDDEN, SPEND_ENVELOPE_EXCEEDED,
+    SPEND_PAUSE_ALREADY_APPROVED, SPEND_TOP_UP_INVALID, SPEND_TOP_UP_NOT_REQUIRED,
 };
 use ah_rest_api_contract::{
-    ApproveBudgetRequest, ApproveBudgetResponse, BudgetPauseState, BudgetResumedSession,
-    BudgetTopUpMode, FilterQuery, Session, SessionBudgetOverrideApprovedEvent, SessionDeliverer,
-    SessionEvent, SessionStatus, SpendApprovalErrorBody, SpendNextApprover,
+    ApproveBudgetRequest, ApproveBudgetResponse, BudgetAncestorLevel, BudgetPauseState,
+    BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpMode, BudgetTopUpUnit, FilterQuery,
+    Session, SessionBudgetOverrideApprovedEvent, SessionDeliverer, SessionEvent, SessionStatus,
+    SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
 };
 use axum::{
     Extension, Json,
@@ -119,6 +132,7 @@ fn refusal(
             error: code.to_string(),
             detail,
             next_approver,
+            top_up_gaps: Vec::new(),
         }),
     }
 }
@@ -396,11 +410,16 @@ fn solo_operator(mode: crate::config::DeploymentMode, caller: &Caller, org_id: &
 }
 
 /// Step 3 of the module docs: who approves, and against which envelope.
+///
+/// `units` are the units of every ceiling the approval raises: a token
+/// top-up of any of them needs an unlimited envelope. The `spend.approve`
+/// grant is not scoped by level, so holding it covers every level the
+/// approval raises (the tripped one and each ancestor).
 async fn authorize(
     state: &AppState,
     caller: &Caller,
     session: &Session,
-    unit: SpendApprovalUnit,
+    units: &[SpendApprovalUnit],
 ) -> ServerResult<Approver> {
     let org_id = crate::spend_dispatch::session_tenant(session)?.org_id().as_str().to_string();
     let workspace = (!session.workspace.mount_path.is_empty())
@@ -497,7 +516,7 @@ async fn authorize(
         Some(MonthlyUsd::Unlimited) => None,
         // A token top-up has no USD amount, and a fixed envelope authorizes
         // only a specified amount up to its cap (`MonthlyUsd::covers(None)`).
-        Some(MonthlyUsd::Amount(cap)) if unit == SpendApprovalUnit::Tokens => {
+        Some(MonthlyUsd::Amount(cap)) if units.contains(&SpendApprovalUnit::Tokens) => {
             return Err(refusal(
                 StatusCode::FORBIDDEN,
                 SPEND_ENVELOPE_EXCEEDED,
@@ -711,7 +730,241 @@ pub async fn approve_task_budget(
     approve(&state, &tenant_ctx, &caller, first, request).await.map(Json)
 }
 
-/// Steps 2 to 6 of the module docs for `paused`'s ceiling.
+/// How broad a level of the spend hierarchy is: the organization, a
+/// department, a role, a campaign, a branch, broadest first
+/// (`specs/Spend-Circuit-Breakers.md` § "Goals": "organization,
+/// department/team, role, campaign, and branch scopes"). A level is an
+/// ancestor of every level after it.
+fn level_rank(kind: SpendScopeKind) -> u8 {
+    match kind {
+        SpendScopeKind::Org => 0,
+        SpendScopeKind::Department => 1,
+        SpendScopeKind::Role => 2,
+        SpendScopeKind::Campaign => 3,
+        SpendScopeKind::Branch => 4,
+    }
+}
+
+fn level_kind(level: BudgetAncestorLevel) -> SpendScopeKind {
+    match level {
+        BudgetAncestorLevel::Campaign => SpendScopeKind::Campaign,
+        BudgetAncestorLevel::Role => SpendScopeKind::Role,
+        BudgetAncestorLevel::Department => SpendScopeKind::Department,
+        BudgetAncestorLevel::Org => SpendScopeKind::Org,
+    }
+}
+
+/// The ancestor level of a scope kind; `None` for a branch, which is never
+/// one.
+fn kind_level(kind: SpendScopeKind) -> Option<BudgetAncestorLevel> {
+    match kind {
+        SpendScopeKind::Campaign => Some(BudgetAncestorLevel::Campaign),
+        SpendScopeKind::Role => Some(BudgetAncestorLevel::Role),
+        SpendScopeKind::Department => Some(BudgetAncestorLevel::Department),
+        SpendScopeKind::Org => Some(BudgetAncestorLevel::Org),
+        SpendScopeKind::Branch => None,
+    }
+}
+
+fn ledger_unit(unit: BudgetTopUpUnit) -> SpendApprovalUnit {
+    match unit {
+        BudgetTopUpUnit::Usd => SpendApprovalUnit::Usd,
+        BudgetTopUpUnit::Tokens => SpendApprovalUnit::Tokens,
+    }
+}
+
+fn wire_unit(unit: SpendApprovalUnit) -> BudgetTopUpUnit {
+    match unit {
+        SpendApprovalUnit::Usd => BudgetTopUpUnit::Usd,
+        SpendApprovalUnit::Tokens => BudgetTopUpUnit::Tokens,
+    }
+}
+
+/// A top-up for a person to read and to type back: `+$12.01` (USD rounded
+/// up to the cent, so it still clears what it names) or `+40001t`.
+fn top_up_text(unit: SpendApprovalUnit, value: u64) -> String {
+    match unit {
+        SpendApprovalUnit::Usd => {
+            let cents = value.div_ceil(10_000);
+            format!("+${}.{:02}", cents / 100, cents % 100)
+        }
+        SpendApprovalUnit::Tokens => format!("+{value}t"),
+    }
+}
+
+/// The request's explicit ancestor top-ups, checked against the tripped
+/// level: positive, one per level and unit, and each of a level above the
+/// tripped one (`spend_top_up_not_required` otherwise).
+fn ancestor_top_ups(
+    request: &ApproveBudgetRequest,
+    tripped: SpendScopeKind,
+    pause: &BudgetPauseState,
+) -> ServerResult<Vec<BudgetAncestorTopUp>> {
+    let mut top_ups: Vec<BudgetAncestorTopUp> = Vec::with_capacity(request.top_ups.len());
+    for top_up in &request.top_ups {
+        let level = level_kind(top_up.level);
+        let unit = ledger_unit(top_up.unit);
+        if top_up.amount == 0 {
+            return Err(invalid(format!(
+                "the top-up of the {} level must be positive",
+                top_up.level.as_str()
+            )));
+        }
+        // The ledger stores an amount as a signed 64-bit integer; a larger
+        // one is the caller's error, not the server's.
+        if i64::try_from(top_up.amount).is_err() {
+            return Err(invalid(format!(
+                "the top-up of the {} level is too large",
+                top_up.level.as_str()
+            )));
+        }
+        if top_ups.iter().any(|earlier| earlier.level == level && earlier.unit == unit) {
+            return Err(invalid(format!(
+                "the {} level is topped up twice in {}: give one top-up per level and unit",
+                top_up.level.as_str(),
+                unit.as_str()
+            )));
+        }
+        if level_rank(level) >= level_rank(tripped) {
+            return Err(refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SPEND_TOP_UP_NOT_REQUIRED,
+                format!(
+                    "the {} level is not above the tripped {} {} ceiling, so it takes no explicit \
+                     top-up: the tripped ceiling's own top-up is the approval's amount",
+                    top_up.level.as_str(),
+                    pause.scope,
+                    pause.window
+                ),
+                None,
+            ));
+        }
+        top_ups.push(BudgetAncestorTopUp {
+            level,
+            unit,
+            delta: top_up.amount,
+        });
+    }
+    Ok(top_ups)
+}
+
+/// Every ancestor ceiling of `paused`'s session: each capped unit of each
+/// policy cap of a level above `tripped` that a turn of the session is
+/// weighed against, in the window instance its next turn falls in (now).
+async fn ancestor_ceilings(
+    state: &AppState,
+    paused: &PausedSession,
+    tripped: SpendScopeKind,
+    now_ms: i64,
+) -> ServerResult<Vec<BudgetAncestorCeiling>> {
+    let role = crate::spend_dispatch::session_role(&paused.session);
+    let limits =
+        crate::spend_dispatch::session_limits(state, &paused.target, &role, &paused.session.id)
+            .await?;
+    let scopes = SpendTurnScopes {
+        org_id: paused.target.org_id.clone(),
+        team_id: paused.target.department.clone(),
+        campaign_id: paused.target.campaign.clone(),
+        session_id: paused.session.id.clone(),
+        role,
+    };
+    let mut ancestors = Vec::new();
+    for limit in limits {
+        if level_rank(limit.scope_kind) >= level_rank(tripped) {
+            continue;
+        }
+        let Some(key) = scopes.rollup_key(limit.scope_kind, &limit.scope_id, limit.window, now_ms)
+        else {
+            continue;
+        };
+        for (unit, cap) in [
+            (SpendApprovalUnit::Usd, limit.usd_microdollars),
+            (SpendApprovalUnit::Tokens, limit.tokens),
+        ] {
+            if let Some(policy_cap) = cap {
+                ancestors.push(BudgetAncestorCeiling {
+                    level: limit.scope_kind,
+                    key: key.clone(),
+                    unit,
+                    policy_cap,
+                    hard_limit_percent: limit.hard_limit_percent,
+                });
+            }
+        }
+    }
+    Ok(ancestors)
+}
+
+/// The refusal of an approval that would leave ancestor ceilings tripping
+/// again: `409 spend_ancestor_top_up_required` naming each level and its
+/// minimum, or `422 spend_top_up_invalid` when a level's hard threshold is
+/// 0%, which no top-up clears.
+fn ancestor_gaps_refusal(
+    pause: &BudgetPauseState,
+    unit: SpendApprovalUnit,
+    delta: u64,
+    gaps: &[BudgetAncestorGap],
+) -> ServerError {
+    let mut wire = Vec::with_capacity(gaps.len());
+    for gap in gaps {
+        let (Some(level), Some(minimum)) = (kind_level(gap.level), gap.minimum) else {
+            return invalid(format!(
+                "the {} ceiling in {} stands at its hard threshold, which is 0%, so no top-up \
+                 clears it and the session cannot resume until the policy changes",
+                gap.level.as_str(),
+                gap.unit.as_str()
+            ));
+        };
+        wire.push(SpendTopUpGap {
+            level,
+            unit: wire_unit(gap.unit),
+            minimum,
+        });
+    }
+    let needs: Vec<String> = wire
+        .iter()
+        .map(|gap| {
+            format!(
+                "{} needs at least {}",
+                gap.level.as_str(),
+                top_up_text(ledger_unit(gap.unit), gap.minimum)
+            )
+        })
+        .collect();
+    let flags: Vec<String> = wire
+        .iter()
+        .map(|gap| {
+            format!(
+                "--top-up {}={}",
+                gap.level.as_str(),
+                top_up_text(ledger_unit(gap.unit), gap.minimum)
+            )
+        })
+        .collect();
+    let detail = format!(
+        "approving {} on the {} {} ceiling alone leaves ancestor ceilings at their hard \
+         threshold, so the session would be paused again on its next turn: {}. Approve again \
+         with an explicit top-up of each level (`{}` with `ah session resume`, or `topUps` in \
+         the request); nothing was written",
+        top_up_text(unit, delta),
+        pause.scope,
+        pause.window,
+        needs.join(", "),
+        flags.join(" ")
+    );
+    ServerError::SpendApproval {
+        status: StatusCode::CONFLICT,
+        body: Box::new(SpendApprovalErrorBody {
+            error: SPEND_ANCESTOR_TOP_UP_REQUIRED.to_string(),
+            detail,
+            next_approver: None,
+            top_up_gaps: wire,
+        }),
+    }
+}
+
+/// Steps 2 to 6 of the module docs for `paused`'s ceiling, and the ancestor
+/// ceilings the request tops up explicitly.
 async fn approve(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -732,16 +985,20 @@ async fn approve(
             "an approval's reason is at most {MAX_REASON_CHARS} characters"
         )));
     }
-    let approver = authorize(state, caller, &paused.session, unit).await?;
     let key = window_key(pause, &paused.target, &paused.session.id).ok_or_else(|| {
         ServerError::Internal(format!(
             "the tripped ceiling {} {} of session {} names no ledger window",
             pause.scope, pause.window, paused.session.id
         ))
     })?;
+    let top_ups = ancestor_top_ups(&request, key.scope_kind, pause)?;
+    let units: Vec<SpendApprovalUnit> =
+        std::iter::once(unit).chain(top_ups.iter().map(|top_up| top_up.unit)).collect();
+    let approver = authorize(state, caller, &paused.session, &units).await?;
     let (ceiling, hard_limit_percent, in_force) = ceiling_now(state, &paused, &key, unit).await?;
     let delta = top_up_delta(&request, pause, in_force)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let ancestors = ancestor_ceilings(state, &paused, key.scope_kind, now_ms).await?;
     let outcome = SpendLedgerStore::new(state.db.pool())
         .approve_budget(&BudgetApproval {
             org_id: paused.target.org_id.clone(),
@@ -752,6 +1009,8 @@ async fn approve(
             ceiling,
             hard_limit_percent,
             tripped_at_ms: i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
+            ancestors,
+            ancestor_top_ups: top_ups,
             approved_by_user_id: approver.user_id.clone(),
             approved_by_person_id: approver.person.clone(),
             envelope_microdollars: approver.envelope_microdollars,
@@ -763,26 +1022,29 @@ async fn approve(
         .map_err(|error| {
             ServerError::Internal(format!("recording the budget approval: {error}"))
         })?;
-    let (override_id, new_limit, spent) = match outcome {
+    let (override_id, new_limit, spent, raised, envelope_charge) = match outcome {
         BudgetApprovalOutcome::Approved {
             override_id,
             new_limit,
             spent,
-        } => (override_id, new_limit, spent),
+            ancestors,
+            envelope_charge,
+        } => (override_id, new_limit, spent, ancestors, envelope_charge),
         BudgetApprovalOutcome::EnvelopeExceeded {
             used_before,
             envelope,
+            charge,
         } => {
             return Err(refusal(
                 StatusCode::FORBIDDEN,
                 SPEND_ENVELOPE_EXCEEDED,
                 format!(
-                    "{} approved {} of a {} monthly envelope this month, so a top-up of {} \
-                     exceeds it.{}",
+                    "{} approved {} of a {} monthly envelope this month, so an approval charging \
+                     {} (its largest single top-up) exceeds it.{}",
                     approver.label,
                     display("usd", used_before),
                     display("usd", envelope),
-                    display("usd", delta),
+                    display("usd", charge),
                     naming(approver.next.as_ref())
                 ),
                 approver.next,
@@ -810,33 +1072,108 @@ async fn approve(
                 display(&pause.unit, pause.suggested_top_up)
             )));
         }
+        BudgetApprovalOutcome::AncestorTopUpsRequired { gaps } => {
+            return Err(ancestor_gaps_refusal(pause, unit, delta, &gaps));
+        }
+        BudgetApprovalOutcome::TopUpNotRequired { level, unit, bound } => {
+            return Err(refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SPEND_TOP_UP_NOT_REQUIRED,
+                if bound {
+                    format!(
+                        "no {} ceiling of the {} level would trip again after this approval, so \
+                         it takes no top-up; nothing was written",
+                        unit.as_str(),
+                        level.as_str()
+                    )
+                } else {
+                    format!(
+                        "the session has no {} ceiling at the {} level, so there is nothing to \
+                         top up; nothing was written",
+                        unit.as_str(),
+                        level.as_str()
+                    )
+                },
+                None,
+            ));
+        }
     };
 
-    let approved = SessionBudgetOverrideApprovedEvent {
-        override_id: override_id.clone().into_bytes(),
-        scope: pause.scope.clone().into_bytes(),
-        window: pause.window.clone().into_bytes(),
-        unit: pause.unit.clone().into_bytes(),
-        delta,
-        new_limit,
-        approved_by: approver.label.clone().into_bytes(),
-        reason: reason.clone().unwrap_or_default().into_bytes(),
-        timestamp: u64::try_from(now_ms / 1_000).unwrap_or_default(),
-    };
-    let message = format!(
-        "The spend budget was raised: the {} {} ceiling is now {} ({} approved +{}). Continue the \
-         task from where you stopped.",
-        pause.scope,
-        pause.window,
-        display(&pause.unit, new_limit),
-        approver.label,
-        display(&pause.unit, delta),
-    );
-    let mut resumed = Vec::new();
-    for session_id in sessions_paused_on(state, tenant_ctx, &paused).await? {
-        resumed.push(resume(state, &session_id, &approved, &message).await);
+    // Every raised ceiling answers the sessions paused on it: the tripped
+    // one's, and each raised ancestor's (whose window now has a top-up made
+    // after their trip, so their own approval would be refused as already
+    // approved).
+    let campaign = paused.target.campaign.as_deref();
+    let mut ceilings = vec![RaisedForResume {
+        key: paused.key.clone(),
+        event: SessionBudgetOverrideApprovedEvent {
+            override_id: override_id.clone().into_bytes(),
+            scope: pause.scope.clone().into_bytes(),
+            window: pause.window.clone().into_bytes(),
+            unit: pause.unit.clone().into_bytes(),
+            delta,
+            new_limit,
+            approved_by: approver.label.clone().into_bytes(),
+            reason: reason.clone().unwrap_or_default().into_bytes(),
+            timestamp: u64::try_from(now_ms / 1_000).unwrap_or_default(),
+        },
+        message: resume_message(
+            &pause.scope,
+            &pause.window,
+            &pause.unit,
+            new_limit,
+            &approver.label,
+            delta,
+        ),
+    }];
+    let mut ancestors = Vec::with_capacity(raised.len());
+    for ancestor in &raised {
+        let scope = ah_spend_gate::scope_name(ancestor.level, &ancestor.key.scope_id);
+        let window = ancestor.key.window_kind.as_str();
+        let unit = ancestor.unit.as_str();
+        ceilings.push(RaisedForResume {
+            key: crate::budget_pause::ceiling_key(&scope, window, &paused.session.id, campaign),
+            event: SessionBudgetOverrideApprovedEvent {
+                override_id: ancestor.override_id.clone().into_bytes(),
+                scope: scope.clone().into_bytes(),
+                window: window.to_string().into_bytes(),
+                unit: unit.to_string().into_bytes(),
+                delta: ancestor.delta,
+                new_limit: ancestor.new_limit,
+                approved_by: approver.label.clone().into_bytes(),
+                reason: reason.clone().unwrap_or_default().into_bytes(),
+                timestamp: u64::try_from(now_ms / 1_000).unwrap_or_default(),
+            },
+            message: resume_message(
+                &scope,
+                window,
+                unit,
+                ancestor.new_limit,
+                &approver.label,
+                ancestor.delta,
+            ),
+        });
+        if let Some(level) = kind_level(ancestor.level) {
+            ancestors.push(BudgetRaisedAncestor {
+                override_id: ancestor.override_id.clone(),
+                level,
+                scope,
+                window: window.to_string(),
+                unit: wire_unit(ancestor.unit),
+                delta: ancestor.delta,
+                new_limit: ancestor.new_limit,
+                spent: ancestor.spent,
+            });
+        }
     }
-    retract_pages(state, &paused.target.org_id, &paused.key).await;
+    let mut resumed = Vec::new();
+    for (session_id, index) in sessions_paused_on(state, tenant_ctx, &paused, &ceilings).await? {
+        let ceiling = &ceilings[index];
+        resumed.push(resume(state, &session_id, &ceiling.event, &ceiling.message).await);
+    }
+    for ceiling in &ceilings {
+        retract_pages(state, &paused.target.org_id, &ceiling.key).await;
+    }
     tracing::info!(
         target: "ah_audit",
         event = "budget_override_approved",
@@ -846,6 +1183,8 @@ async fn approve(
         unit = %pause.unit,
         delta,
         new_limit,
+        ancestors = ancestors.len(),
+        envelope_charge,
         approved_by = %approver.label,
         resumed = resumed.len(),
         "a spend ceiling was raised and its sessions resumed"
@@ -860,16 +1199,45 @@ async fn approve(
         spent,
         approved_by: approver.label,
         resumed,
+        ancestors,
     })
 }
 
-/// The sessions of the organization paused on `paused`'s ceiling, `paused`'s
-/// own first.
+/// A ceiling an approval raised, with what a session paused on it is told
+/// when it resumes.
+struct RaisedForResume {
+    /// [`crate::budget_pause::pause_key`] of the ceiling.
+    key: String,
+    event: SessionBudgetOverrideApprovedEvent,
+    message: String,
+}
+
+/// The continuation a resumed session's agent is handed.
+fn resume_message(
+    scope: &str,
+    window: &str,
+    unit: &str,
+    new_limit: u64,
+    approved_by: &str,
+    delta: u64,
+) -> String {
+    format!(
+        "The spend budget was raised: the {scope} {window} ceiling is now {} ({approved_by} \
+         approved +{}). Continue the task from where you stopped.",
+        display(unit, new_limit),
+        display(unit, delta),
+    )
+}
+
+/// The sessions of the organization paused on one of `ceilings`, each with
+/// the index of the ceiling it stands on; `paused`'s own first, on the
+/// tripped ceiling (index 0).
 async fn sessions_paused_on(
     state: &AppState,
     tenant_ctx: &TenantContext,
     paused: &PausedSession,
-) -> ServerResult<Vec<String>> {
+    ceilings: &[RaisedForResume],
+) -> ServerResult<Vec<(String, usize)>> {
     let candidates = state
         .session_store
         .list_sessions_for_tenant(
@@ -881,14 +1249,14 @@ async fn sessions_paused_on(
             crate::handlers::sessions::allow_unscoped_sessions(state),
         )
         .await?;
-    let mut ids = vec![paused.session.id.clone()];
+    let mut ids = vec![(paused.session.id.clone(), 0)];
     for session in &candidates {
         if session.id == paused.session.id || session.status != SessionStatus::PausedByBudget {
             continue;
         }
         if let Some(sibling) = paused_session(state, session).await? {
-            if sibling.key == paused.key {
-                ids.push(session.id.clone());
+            if let Some(index) = ceilings.iter().position(|ceiling| ceiling.key == sibling.key) {
+                ids.push((session.id.clone(), index));
             }
         }
     }
@@ -1116,6 +1484,7 @@ mod tests {
             mode,
             amount,
             reason: None,
+            top_ups: Vec::new(),
         }
     }
 
@@ -1225,6 +1594,137 @@ mod tests {
             &caller(false, false, true),
             "org-2"
         ));
+    }
+
+    #[test]
+    fn ancestors_are_the_broader_levels_and_are_topped_up_once_each() {
+        use ah_rest_api_contract::{BudgetAncestorLevel, BudgetAncestorTopUp};
+        // Broadest first: org, department, role, campaign, branch.
+        let order = [
+            SpendScopeKind::Org,
+            SpendScopeKind::Department,
+            SpendScopeKind::Role,
+            SpendScopeKind::Campaign,
+            SpendScopeKind::Branch,
+        ];
+        for pair in order.windows(2) {
+            assert!(level_rank(pair[0]) < level_rank(pair[1]), "{pair:?}");
+        }
+        for level in BudgetAncestorLevel::ALL {
+            assert_eq!(kind_level(level_kind(level)), Some(level));
+        }
+        assert_eq!(kind_level(SpendScopeKind::Branch), None);
+
+        let branch = pause("branch", "per_branch", "usd", 10_000_000, 10_040_000);
+        let campaign = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);
+        let with = |flags: &[&str]| {
+            let mut request = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Add, 1);
+            request.top_ups = BudgetAncestorTopUp::from_flags(flags).expect("flags parse");
+            request
+        };
+        let code = |error: ServerError| match error {
+            ServerError::SpendApproval { body, .. } => body.error,
+            other => panic!("not a spend refusal: {other:?}"),
+        };
+        // Above a branch, every level is an ancestor.
+        let top_ups = ancestor_top_ups(
+            &with(&[
+                "campaign=+$1",
+                "role=+$1",
+                "department=+$1",
+                "org=+2M-tokens",
+            ]),
+            SpendScopeKind::Branch,
+            &branch,
+        )
+        .expect("four ancestors");
+        assert_eq!(top_ups.len(), 4);
+        assert_eq!(top_ups[3].unit, SpendApprovalUnit::Tokens);
+        // A campaign is not above a campaign, and a role is above it.
+        let same = ancestor_top_ups(
+            &with(&["campaign=+$1"]),
+            SpendScopeKind::Campaign,
+            &campaign,
+        )
+        .expect_err("the tripped level itself");
+        assert_eq!(code(same), SPEND_TOP_UP_NOT_REQUIRED);
+        assert!(
+            ancestor_top_ups(&with(&["role=+$1"]), SpendScopeKind::Campaign, &campaign).is_ok()
+        );
+        // A duplicate or a zero amount sent in the body is refused too.
+        let mut duplicate = with(&["org=+$1"]);
+        duplicate.top_ups.push(duplicate.top_ups[0]);
+        assert_eq!(
+            code(
+                ancestor_top_ups(&duplicate, SpendScopeKind::Branch, &branch)
+                    .expect_err("duplicate")
+            ),
+            SPEND_TOP_UP_INVALID
+        );
+        let mut zero = with(&["org=+$1"]);
+        zero.top_ups[0].amount = 0;
+        assert_eq!(
+            code(ancestor_top_ups(&zero, SpendScopeKind::Branch, &branch).expect_err("zero")),
+            SPEND_TOP_UP_INVALID
+        );
+        let mut huge = with(&["org=+$1"]);
+        huge.top_ups[0].amount = u64::MAX;
+        assert_eq!(
+            code(ancestor_top_ups(&huge, SpendScopeKind::Branch, &branch).expect_err("huge")),
+            SPEND_TOP_UP_INVALID
+        );
+    }
+
+    #[test]
+    fn a_minimum_reads_as_a_top_up_that_still_clears_it() {
+        assert_eq!(top_up_text(SpendApprovalUnit::Usd, 12_000_000), "+$12.00");
+        // Rounded up to the cent: +$2.04 would leave $2.040001 uncleared.
+        assert_eq!(top_up_text(SpendApprovalUnit::Usd, 2_040_001), "+$2.05");
+        assert_eq!(top_up_text(SpendApprovalUnit::Usd, 1), "+$0.01");
+        assert_eq!(top_up_text(SpendApprovalUnit::Tokens, 40_001), "+40001t");
+        let gaps = [
+            BudgetAncestorGap {
+                level: SpendScopeKind::Campaign,
+                unit: SpendApprovalUnit::Usd,
+                minimum: Some(2_040_001),
+            },
+            BudgetAncestorGap {
+                level: SpendScopeKind::Org,
+                unit: SpendApprovalUnit::Tokens,
+                minimum: Some(40_001),
+            },
+        ];
+        let paused = pause("branch", "per_branch", "usd", 10_000_000, 10_040_000);
+        let ServerError::SpendApproval { status, body } =
+            ancestor_gaps_refusal(&paused, SpendApprovalUnit::Usd, 5_000_000, &gaps)
+        else {
+            panic!("a spend refusal");
+        };
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.error, SPEND_ANCESTOR_TOP_UP_REQUIRED);
+        assert!(
+            body.detail.contains("campaign needs at least +$2.05")
+                && body.detail.contains("org needs at least +40001t")
+                && body.detail.contains("--top-up campaign=+$2.05 --top-up org=+40001t"),
+            "{}",
+            body.detail
+        );
+        assert_eq!(body.top_up_gaps.len(), 2);
+        assert_eq!(body.top_up_gaps[0].minimum, 2_040_001);
+        // A 0% hard threshold has no minimum: no top-up clears it.
+        let stuck = [BudgetAncestorGap {
+            minimum: None,
+            ..gaps[0]
+        }];
+        let ServerError::SpendApproval { status, body } =
+            ancestor_gaps_refusal(&paused, SpendApprovalUnit::Usd, 1, &stuck)
+        else {
+            panic!("a spend refusal");
+        };
+        assert_eq!(
+            (status, body.error.as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, SPEND_TOP_UP_INVALID)
+        );
     }
 
     #[test]

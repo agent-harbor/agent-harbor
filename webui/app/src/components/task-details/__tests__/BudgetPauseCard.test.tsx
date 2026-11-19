@@ -190,6 +190,89 @@ describe('BudgetPauseCard', () => {
     expect(onStale).toHaveBeenCalledTimes(1);
   });
 
+  it('asks an amount per ancestor level the server names and approves with them', async () => {
+    const approve = vi
+      .fn()
+      .mockRejectedValueOnce(
+        await refusal(409, {
+          error: 'spend_ancestor_top_up_required',
+          detail: 'role needs at least +$1.50, org needs at least +$0.05',
+          topUpGaps: [
+            { level: 'role', unit: 'usd', minimum: 1_500_000 },
+            { level: 'org', unit: 'usd', minimum: 40_001 },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce({
+        ...approved,
+        ancestors: [
+          {
+            overrideId: 'o-2',
+            level: 'role',
+            scope: 'role:implementer',
+            window: 'daily',
+            unit: 'usd',
+            delta: 2_000_000,
+            newLimit: 12_000_000,
+            spent: 11_500_000,
+          },
+          {
+            overrideId: 'o-3',
+            level: 'org',
+            scope: 'org',
+            window: 'monthly',
+            unit: 'usd',
+            delta: 50_000,
+            newLimit: 10_050_000,
+            spent: 10_040_000,
+          },
+        ],
+      });
+    render(() => (
+      <BudgetPauseCard sessionId="s-1" item={item()} serverNowMs={NOW} approve={approve} />
+    ));
+    fireEvent.click(screen.getAllByTestId('budget-approve-quick')[0]!);
+    await waitFor(() => expect(screen.getByTestId('budget-ancestor-form')).toBeTruthy());
+    expect(screen.getByTestId('budget-refusal-title').textContent).toMatch(
+      /higher budgets are at their limit too/,
+    );
+    const fields = screen.getAllByTestId('budget-ancestor-amount') as HTMLInputElement[];
+    expect(fields.map(field => [field.dataset['level'], field.value])).toEqual([
+      ['role', '+$1.50'],
+      ['org', '+$0.05'],
+    ]);
+    expect(screen.getByTestId('budget-ancestor-form').textContent).toMatch(
+      /Role \(at least \+\$1\.50\)/,
+    );
+
+    // Below its minimum: refused on the card, nothing sent.
+    fireEvent.input(fields[0]!, { target: { value: '+$1' } });
+    fireEvent.click(screen.getByTestId('budget-ancestor-submit'));
+    expect(screen.getByTestId('budget-ancestor-error').textContent).toBe(
+      'Role needs at least +$1.50',
+    );
+    expect(approve).toHaveBeenCalledTimes(1);
+
+    fireEvent.input(fields[0]!, { target: { value: '+$2' } });
+    fireEvent.click(screen.getByTestId('budget-ancestor-submit'));
+    await waitFor(() => expect(approve).toHaveBeenCalledTimes(2));
+    expect(approve).toHaveBeenLastCalledWith({
+      unit: 'usd',
+      mode: 'add',
+      amount: 10_000_000,
+      topUps: [
+        { level: 'role', unit: 'usd', amount: 2_000_000 },
+        { level: 'org', unit: 'usd', amount: 50_000 },
+      ],
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId('budget-approved').textContent).toMatch(
+        /^Approved \+\$10 \(and \+\$2 on Role implementer daily, \+\$0\.05 on Organization monthly\)/,
+      ),
+    );
+    expect(screen.queryByTestId('budget-ancestor-form')).toBeNull();
+  });
+
   it('approves a custom top-up with a reason, and refuses bad input locally', async () => {
     const approve = vi.fn().mockResolvedValue(approved);
     render(() => (

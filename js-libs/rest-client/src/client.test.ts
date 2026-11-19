@@ -1543,4 +1543,40 @@ describe('ApiClient budget approval', () => {
     });
     expect(readSpendApprovalRefusal(new Error('offline'))).toEqual({ status: 0 });
   });
+
+  it('sends explicit ancestor top-ups and reads the gaps of a refusal', async () => {
+    const { fetchMock, api } = client({
+      ok: false,
+      status: 409,
+      body: {
+        error: 'spend_ancestor_top_up_required',
+        detail: 'campaign needs at least +$2.05, org needs at least +$0.05',
+        topUpGaps: [
+          { level: 'campaign', unit: 'usd', minimum: 2_040_001 },
+          { level: 'org', unit: 'usd', minimum: 40_001 },
+          { level: 'branch', unit: 'usd', minimum: 1 },
+          { level: 'org', unit: 'eur', minimum: 1 },
+          { level: 'role', unit: 'tokens', minimum: -3 },
+        ],
+      },
+    });
+    const request = {
+      unit: 'usd' as const,
+      mode: 'add' as const,
+      amount: 5_000_000,
+      topUps: [{ level: 'campaign' as const, unit: 'usd' as const, amount: 1_000_000 }],
+    };
+    const error = await api.approveSessionBudget('s-1', request).catch((caught: unknown) => caught);
+    const [, init] = fetchMock.mock.calls[0] ?? [];
+    expect(JSON.parse(String(init?.body))).toEqual(request);
+    expect(readSpendApprovalRefusal(error)).toEqual({
+      status: 409,
+      code: 'spend_ancestor_top_up_required',
+      detail: 'campaign needs at least +$2.05, org needs at least +$0.05',
+      topUpGaps: [
+        { level: 'campaign', unit: 'usd', minimum: 2_040_001 },
+        { level: 'org', unit: 'usd', minimum: 40_001 },
+      ],
+    });
+  });
 });

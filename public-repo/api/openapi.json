@@ -5332,6 +5332,13 @@
             ],
             "description": "The approver's note, kept in the audit row."
           },
+          "topUps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetAncestorTopUp"
+            },
+            "description": "Explicit top-ups of ancestor levels, at most one per level and unit.\nRequired for every level whose ceiling would otherwise trip again on\nthe resumed session's next turn\n([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]), and refused for any other\n([`SPEND_TOP_UP_NOT_REQUIRED`])."
+          },
           "unit": {
             "$ref": "#/components/schemas/BudgetTopUpUnit",
             "description": "The unit of [`Self::amount`]."
@@ -5354,6 +5361,13 @@
           "resumed"
         ],
         "properties": {
+          "ancestors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetRaisedAncestor"
+            },
+            "description": "The ancestor ceilings raised with it by the request's explicit\ntop-ups, each with its own audit row."
+          },
           "approvedBy": {
             "type": "string",
             "description": "The approving `[[org.people]]` id, or the account (or `owner`) in a\nworkspace with no organization context."
@@ -5379,7 +5393,7 @@
             "items": {
               "$ref": "#/components/schemas/BudgetResumedSession"
             },
-            "description": "The sessions paused on this ceiling that the approval resumed."
+            "description": "The sessions paused on this ceiling, or on a raised ancestor\nceiling, that the approval resumed."
           },
           "scope": {
             "type": "string",
@@ -6143,6 +6157,42 @@
           }
         }
       },
+      "BudgetAncestorLevel": {
+        "type": "string",
+        "description": "A level of the spend hierarchy above a tripped ceiling, which an approval\ntops up explicitly ([`BudgetAncestorTopUp`]). The hierarchy, broadest\nfirst, is the organization, the department, the role, the campaign and\nthe branch (session); each level is an ancestor of every level after it.\nThe branch is the narrowest, so it is never an ancestor.",
+        "enum": [
+          "campaign",
+          "role",
+          "department",
+          "org"
+        ]
+      },
+      "BudgetAncestorTopUp": {
+        "type": "object",
+        "description": "An explicit top-up of one ancestor level, in one unit\n(`--top-up <level>=<delta>`): it raises each of that level's ceilings in\nthat unit that would otherwise trip again on the resumed session's next\nturn, each with its own `spend_budget_overrides` row.",
+        "required": [
+          "level",
+          "unit",
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up, added to the ceiling: microdollars for `usd`, tokens for\n`tokens`. Positive.",
+            "minimum": 0
+          },
+          "level": {
+            "$ref": "#/components/schemas/BudgetAncestorLevel",
+            "description": "The level."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "The unit of [`Self::amount`]: the unit of the level's ceiling."
+          }
+        },
+        "additionalProperties": false
+      },
       "BudgetPauseState": {
         "type": "object",
         "description": "The structured pause metadata of a session in\n[`SessionStatus::PausedByBudget`] (`specs/Spend-Circuit-Breakers.md`\n§ \"`SessionStatus::PausedByBudget`\"): which cap tripped, by how much, and\nthe top-up the approval surfaces offer first.\n\nAmounts are the unit's integer, as in the ledger: microdollars for `usd`,\ntokens for `tokens`, basis points of the window for\n`subscription_window_percent`.",
@@ -6191,6 +6241,60 @@
           "window": {
             "type": "string",
             "description": "`per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`."
+          }
+        }
+      },
+      "BudgetRaisedAncestor": {
+        "type": "object",
+        "description": "An ancestor ceiling an approval raised.",
+        "required": [
+          "overrideId",
+          "level",
+          "scope",
+          "window",
+          "unit",
+          "delta",
+          "newLimit",
+          "spent"
+        ],
+        "properties": {
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up, in the unit's integer.",
+            "minimum": 0
+          },
+          "level": {
+            "$ref": "#/components/schemas/BudgetAncestorLevel",
+            "description": "The level."
+          },
+          "newLimit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The effective ceiling after it.",
+            "minimum": 0
+          },
+          "overrideId": {
+            "type": "string",
+            "description": "Its `spend_budget_overrides` audit row."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The ceiling's scope (`campaign`, `role:<id>`, `department:<id>`,\n`org`)."
+          },
+          "spent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the window has spent.",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "Its unit."
+          },
+          "window": {
+            "type": "string",
+            "description": "Its window."
           }
         }
       },
@@ -28473,7 +28577,7 @@
           },
           "error": {
             "type": "string",
-            "description": "One of the codes of this module ([`SPEND_ENVELOPE_EXCEEDED`], ...)."
+            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget` or `spend_ancestor_top_up_required` (409,\nwith [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
           },
           "nextApprover": {
             "oneOf": [
@@ -28485,6 +28589,13 @@
                 "description": "Who to ask instead, for an authority or envelope refusal in an\norganization whose chain has a next role."
               }
             ]
+          },
+          "topUpGaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpendTopUpGap"
+            },
+            "description": "For [`SPEND_ANCESTOR_TOP_UP_REQUIRED`]: every ancestor level that\nwould trip again, with its minimum top-up."
           }
         }
       },
@@ -28527,6 +28638,31 @@
           "role": {
             "type": "string",
             "description": "The role."
+          }
+        }
+      },
+      "SpendTopUpGap": {
+        "type": "object",
+        "description": "An ancestor level that would trip again after an approval, with the\nsmallest top-up that clears it ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]).",
+        "required": [
+          "level",
+          "unit",
+          "minimum"
+        ],
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/BudgetAncestorLevel",
+            "description": "The level."
+          },
+          "minimum": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The smallest top-up, in the unit's integer (microdollars or tokens),\nthat brings the level's spend below the hard threshold of each of its\nceilings in the unit: `spent * 100 < (ceiling + minimum) *\nhard_limit_percent`.",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "The unit of its ceiling, which its top-up is given in."
           }
         }
       },

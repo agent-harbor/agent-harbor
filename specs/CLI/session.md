@@ -1191,6 +1191,17 @@ DESCRIPTION
   The executor's other refusals are as above. The command fails naming the
   executor and the code.
 
+  With --approve-budget <DELTA>: raise the tripped spend ceiling of a
+  session paused by budget and resume it, with every session paused on the
+  same ceiling (POST /api/v1/sessions/{id}/approve-budget;
+  Spend-Circuit-Breakers.md § "CLI: ah session resume <id> --approve-budget
+  <delta>"). Without it, a session paused by budget is not resumed, and the
+  refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises an ancestor
+  ceiling (campaign, role, department or org) with it; when raising the
+  tripped ceiling alone would leave an ancestor ceiling tripping again, the
+  approval is refused and names each level's minimum, and nothing is ever
+  topped up automatically.
+
 ARGS
   SESSION_ID   The session on the server (not with --native)
 
@@ -1217,6 +1228,17 @@ OPTIONS
   --no-launch                  Install the session and print its resume
                                command; launch and register nothing
   --non-interactive            One non-interactive turn; needs --message
+  --approve-budget <DELTA>     Raise the tripped spend ceiling and resume:
+                               +$50, +$12.50 or +50usd add to a USD ceiling,
+                               $150 or 150usd set it, +2M-tokens,
+                               +500k-tokens or +20000t add to a token ceiling
+  --top-up <LEVEL=DELTA>       Raise an ancestor ceiling with it
+                               (repeatable; needs --approve-budget): LEVEL is
+                               campaign, role, department or org, DELTA an
+                               addition (campaign=+$50, org=+2M-tokens), at
+                               most one per level and unit
+  --reason <NOTE>              The approval's note, kept in the audit row
+                               (needs --approve-budget)
   --json                       (global) Print the result as JSON
 ```
 

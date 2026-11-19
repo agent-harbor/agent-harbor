@@ -774,6 +774,21 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    a token ceiling's detail is in tokens and is shown. `spend_pause_already_approved` and `not_paused_by_budget`
    re-read the inbox.
 
+   **M5 status (round D).** An approval from the card carries per-level
+   amounts. When the server refuses it with `spend_ancestor_top_up_required`,
+   the card shows one field per level and unit of `topUpGaps`, labelled with
+   the level and its minimum (`Organization (at least +$0.05)`) and starting
+   at that minimum (a USD minimum rounded up to the cent), and an **Approve
+   with these top-ups & Resume** button. It sends the refused approval again
+   with `topUps`, one per field. An amount that does not parse, is not an
+   addition, is in another unit or is below its level's minimum is refused on
+   the card, and nothing is sent. The minimum is a top-up the operator
+   authorizes, like the tripped ceiling's suggested top-up, not a spend
+   figure. `spend_top_up_not_required` says that a level was topped up that
+   needs none. The command the card shows for a solo operator adds the
+   `--top-up` flags of the request. After an approval the card names each
+   raised ancestor too.
+
 2. **Escalation Chain Routing (`[org.escalation]."spend.approve"`)**:
    - `NotificationRouter` resolves `[org.escalation]."spend.approve"` through
      `ah_org_context::OrgContext::escalation_people(RequestCategory::SpendApprove)`.
@@ -827,16 +842,53 @@ ah session resume 01J9XYZ... --approve-budget +2M-tokens
 
 # Set an explicit new ceiling of $150.00 and include an audit note:
 ah session resume 01J9XYZ... --approve-budget $150 --reason "Extra verification round on Windows VM"
+
+# Raise the tripped ceiling by $50.00, and the campaign and organization
+# ceilings that would otherwise trip again by $50.00 and $20.00:
+ah session resume 01J9XYZ... --approve-budget +$50 --top-up campaign=+$50 --top-up org=+$20
 ```
 
 Grammar for `<delta>`:
 
 - `+$<amount>` or `+<amount>usd` (e.g., `+$50`, `+$12.50`, `+50usd`): additive USD
-  top-up on the tripped ceiling (and any ancestor ceiling that would otherwise
-  immediately re-trip, when `--cascade` is passed or when only one ceiling is bound).
+  top-up on the tripped ceiling.
 - `$<amount>` or `<amount>usd`: absolute new USD ceiling (must be strictly greater
   than current `spent`).
 - `+<count>t`, `+<count>k-tokens`, `+<count>M-tokens`: additive token top-up.
+
+Grammar for `--top-up <level>=<delta>` (repeatable, only with
+`--approve-budget`):
+
+- `<level>` is `campaign`, `role`, `department` or `org`: a level of the
+  hierarchy above the tripped ceiling. The levels, broadest first, are the
+  organization, the department, the role, the campaign and the branch, and
+  each is an ancestor of every level after it. A branch (session) ceiling
+  has no level below it, so it is never an ancestor.
+- `<delta>` is an additive top-up in the `<delta>` grammar above (`+$50`,
+  `+50usd`, `+2M-tokens`); an absolute ceiling is refused. Its unit is the
+  unit of the level's ceiling it raises.
+- A level is given at most once per unit.
+
+**Ancestor ceilings are never topped up automatically.** An approval raises
+the tripped ceiling by `<delta>`. When that would leave an ancestor ceiling
+(campaign, role, department or org) immediately re-tripping, the CLI, the
+REST API and the WebUI refuse the approval unless each such level has an
+explicit top-up. A ceiling is immediately re-tripping when, after the
+approval, the spend of its window still fails the enforcer's hard-threshold
+rule, the same rule the transaction's verification uses:
+`spent * 100 < ceiling * hard_limit_percent` does not hold, where `ceiling`
+is the ceiling in force (the policy's cap plus the window's approved
+top-ups) and the window is the one the resumed session's next turn falls in.
+The ancestor ceilings are every policy cap of a level above the tripped one
+that a turn of the session is weighed against, in each unit it caps. The
+refusal (`409 spend_ancestor_top_up_required`, § "Authority Check and Audit
+Trail") names each such level with its minimum: the smallest amount in the
+level's unit that passes the rule for every ceiling of that level in that
+unit, for example "campaign needs at least +$12.00". A top-up given for a
+level that would not re-trip, or for one that does not exist (no ceiling of
+the session at that level in that unit, or a level not above the tripped
+one), is refused too (`422 spend_top_up_not_required`). A refused approval
+writes nothing.
 
 **M5 status (round B).** The CLI parses the delta into the REST body
 `{ "unit": "usd" | "tokens", "mode": "add" | "set", "amount", "reason"? }`
@@ -849,12 +901,24 @@ ceiling's unit. An absolute ceiling must be above both the spend and the
 ceiling in force, and is recorded as the difference. Without
 `--approve-budget`, `ah session resume <id>` on a `paused_by_budget` session
 refuses and names the flag, and the server refuses the plain resume the same
-way (`409 session_paused_by_budget`). `--cascade` is not implemented: the
-grammar above mentions it, but what "an ancestor ceiling that would
-otherwise immediately re-trip" is topped up by, and what "when only one
-ceiling is bound" means, are not settled. Without it a resumed session whose
-other ceiling also stands at its threshold is paused again on that ceiling,
-which is its own item and page.
+way (`409 session_paused_by_budget`). Round B left ancestor ceilings
+unsettled; round D (operator decision of 2026-11-17) replaced the automatic
+top-up the grammar once sketched with the explicit per-level top-ups above.
+Another ceiling that is not an ancestor of the tripped one (a narrower level,
+or another window of the tripped level) is not checked: a resumed session
+whose such ceiling also stands at its threshold is paused again on it, which
+is its own item and page.
+
+**M5 status (round D).** `--top-up <level>=<delta>` is parsed by
+`BudgetAncestorTopUp::from_flags` into the request's `topUps`
+(`[{ "level", "unit", "amount" }]`), refusing an unknown level, a delta
+outside the grammar or an absolute one, and a level given twice in a unit
+before a request is sent. When the refusal names the gaps, the CLI shows the
+server's detail, which lists each level's minimum and the `--top-up` flags
+that pass it (a USD minimum rounded up to the cent). A level with several
+ceilings in the unit (for example the organization's daily and monthly USD
+caps) takes one amount, at least the largest of their minimums, and each of
+its ceilings that would re-trip is raised by it with its own audit row.
 
 #### Authority Check and Audit Trail
 
@@ -866,12 +930,26 @@ a single database transaction:
    - In solo-developer mode (no `[org]` configuration), the local operator holds
      implicit `WorkspaceRole::Owner` with unlimited `spend.approve` authority.
    - When `[org]` configuration is active, verify that the authenticated principal
-     holds the `spend.approve` grant for the project/team and that their cumulative
-     approvals in the current calendar month plus `<delta>` do not exceed their
-     `[org.spend]` `monthly_usd` envelope. If the principal lacks authority or
+     holds the `spend.approve` grant for every level the approval raises (the
+     tripped one and each explicitly topped-up ancestor) and that their cumulative
+     approvals in the current calendar month plus this approval's charge do not
+     exceed their `[org.spend]` `monthly_usd` envelope. An approval's charge is
+     the largest single top-up among all the levels it raises, the tripped one
+     included, not their sum. If the principal lacks authority or
      exceeds their envelope, reject with `403 Forbidden` (`spend_approval_forbidden`
      or `spend_envelope_exceeded`) and name the next role in `[org.escalation]`.
-2. **Persist `spend_budget_overrides` audit row**:
+   - When raising the tripped ceiling alone would leave an ancestor ceiling
+     immediately re-tripping (see the CLI section above, under
+     `ah session resume <id> --approve-budget <delta>`), reject with
+     `409 Conflict` (`spend_ancestor_top_up_required`)
+     unless the approval tops up each such level explicitly by at least its
+     minimum; the refusal lists `{ level, unit, minimum }` for each level. A
+     top-up of a level that would not re-trip, or that does not exist, is
+     rejected with `422` (`spend_top_up_not_required`).
+2. **Persist `spend_budget_overrides` audit rows**:
+   - One row per raised level: the tripped ceiling's and each topped-up ancestor
+     ceiling's, all written in the one transaction. If any check refuses, no row
+     is written.
    - Records `override_id`, `org_id`, `team_id`, `scope_kind`, `scope_id`, `window`,
      `unit`, `delta_microdollars` / `delta_tokens`, `new_ceiling`, `approved_by_user_id`,
      `approved_by_person_id`, `reason`, and `created_at_ms`.
@@ -971,6 +1049,74 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    and wakes nothing, because the session's next turn is admitted. The
    response lists each resumed session with its status and whether it was
    woken.
+
+**M5 status (round D).** Explicit ancestor top-ups (operator decision of
+2026-11-17, relayed by fm-mgr) extend the approval as follows.
+
+1. _The request._ `ApproveBudgetRequest.topUps` is a list of
+   `{ "level", "unit", "amount" }`, where `level` is `campaign`, `role`,
+   `department` or `org` and `unit` is `usd` or `tokens`, with an addition
+   in the unit's ledger integer, on both
+   `POST /api/v1/sessions/{id}/approve-budget` and
+   `POST /api/v1/tasks/{taskId}/approve-budget`. It is optional, at most one
+   per level and unit, and each amount is positive and at most
+   `9223372036854775807`, the ledger's signed 64-bit integer
+   (`422 spend_top_up_invalid` otherwise). A level not above the tripped one is
+   `422 spend_top_up_not_required` before the approver is resolved and
+   before the transaction starts.
+2. _The ancestor ceilings._ For the session the pause stands for, the server
+   resolves every policy cap a turn of the session is weighed against (the
+   organization's, the campaign's, the department's and its role's calendar
+   and campaign caps, and the `per_branch` caps keyed by the session), keeps
+   those of a level above the tripped one, and keys each capped unit to the
+   window instance of now, which the resumed session's next turn falls in.
+3. _The transaction_ (`SpendLedgerStore::approve_budget`) runs its checks
+   in this order: no other approval of the window since the trip, the
+   tripped ceiling's hard-threshold verification, the two ancestor checks
+   below, then the envelope. The verification now comes before the envelope
+   (round B checked the envelope second), because the envelope's charge
+   depends on the ancestor rows the ancestor checks decide; an approval that
+   fails both is therefore `422 spend_top_up_invalid`, not
+   `403 spend_envelope_exceeded`. Every
+   explicit top-up must name a level and unit with a ceiling that would
+   re-trip (`422 spend_top_up_not_required` otherwise, its detail saying
+   whether the level has no such ceiling or none would re-trip). Every
+   ancestor ceiling that would re-trip, by the ceiling in force (the policy's
+   cap plus the window's approved top-ups), must have its level's top-up of
+   at least the level's minimum (`409 spend_ancestor_top_up_required`
+   otherwise). The minimum of one ceiling is the smallest `m` with
+   `spent * 100 < (ceiling + m) * hard_limit_percent`. A level's minimum is
+   the largest over its ceilings in the unit. A ceiling whose
+   `hard_limit_percent` is 0 has no minimum, and the approval is
+   `422 spend_top_up_invalid`. The refusal body adds
+   `topUpGaps: [{ "level", "unit", "minimum" }]`, listing every level that
+   would re-trip, in the order the policy resolves its caps, and its detail
+   names each one (`campaign needs at least +$12.00`, a USD minimum rounded
+   up to the cent) and the `--top-up` flags that pass. Each re-tripping
+   ancestor ceiling then gets its own `spend_budget_overrides` row with its
+   level's amount, and its window's breaker is disarmed like the tripped
+   one's. Every row of one approval carries the tripped row's `override_id`
+   in a new nullable column, `approval_id` (migration
+   `20261118000100_spend_budget_override_approvals`).
+4. _The envelope._ What a person used of their envelope this month is summed
+   per approval: the largest USD top-up of the rows sharing an `approval_id`
+   (a row without one is its own approval). The routing's "remaining"
+   authority (§ "Smart Inbox Escalation & Notification Routing" item 2)
+   reads the same sum. A token top-up of any raised level needs an unlimited
+   envelope, as a token top-up of the tripped ceiling does.
+5. _Authority._ The `spend.approve` grant is not scoped by level or project
+   today: the approver holds it or not, and the solo operator holds it
+   unlimited. Holding it therefore covers every level the approval raises,
+   and the one check covers them all. A grant scoped by level would be
+   checked once per raised level.
+6. _Resume._ A raised ancestor's window has a top-up made after any trip of
+   that ceiling, so an approval of a session paused on it would be refused as
+   `spend_pause_already_approved`. The approval therefore also resumes every
+   session of the organization paused on a raised ancestor ceiling (its
+   `pause_key`), each with a `BudgetOverrideApproved` of the ceiling it was
+   paused on, and retracts those pauses' pages. The response adds
+   `ancestors`, a list of `{ "overrideId", "level", "scope", "window" }`
+   objects that also carry `unit`, `delta`, `newLimit` and `spent`.
 
 A message delivered to a `paused_by_budget` session, a Manager decision for
 one, and a plain `POST /sessions/{id}/resume` are refused with

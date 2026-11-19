@@ -20,6 +20,12 @@
  *
  * The `compact` card is the bell list's: the banner line, the countdown and
  * the one-click top-ups, so an approval does not need the page.
+ *
+ * An approval that would leave ancestor ceilings (campaign, role,
+ * department, org) tripping again is refused with each level's minimum
+ * (`spend_ancestor_top_up_required`). The card then asks for an amount per
+ * level, starting at its minimum, and approves again with those explicit
+ * top-ups (`topUps`); nothing is topped up without the operator's amount.
  */
 
 import { For, Show, createSignal, createUniqueId, type JSX } from 'solid-js';
@@ -31,6 +37,7 @@ import type {
 } from '@agent-harbor/rest-client';
 import { readSpendApprovalRefusal } from '@agent-harbor/rest-client';
 import {
+  ancestorFieldKey,
   approvedMessage,
   breakdownRows,
   budgetHeadline,
@@ -40,6 +47,7 @@ import {
   refusalMessage,
   spenderRows,
   suggestedTopUpText,
+  withAncestorTopUps,
   type RefusalMessage,
 } from '@agent-harbor/webui-shared/viewmodel/budget-approval-vm';
 
@@ -74,6 +82,11 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
   const [customText, setCustomText] = createSignal('');
   const [reason, setReason] = createSignal('');
   const [customError, setCustomError] = createSignal<string | null>(null);
+  // The approval the server last refused, which an ancestor top-up form
+  // approves again with its levels' amounts.
+  const [lastRequest, setLastRequest] = createSignal<ApproveBudgetRequest | null>(null);
+  const [ancestorTexts, setAncestorTexts] = createSignal<Record<string, string>>({});
+  const [ancestorError, setAncestorError] = createSignal<string | null>(null);
   // The custom form's help text id, unique per card (SSR-stable).
   const helpId = `budget-custom-help-${createUniqueId()}`;
 
@@ -92,6 +105,19 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
       setCustom(false);
     } catch (error) {
       const message = refusalMessage(readSpendApprovalRefusal(error), props.sessionId, request);
+      setLastRequest(request);
+      setAncestorError(null);
+      // Each level's field starts at the minimum the server named, or at
+      // the amount the operator typed before when it is still enough.
+      const before = ancestorTexts();
+      setAncestorTexts(
+        Object.fromEntries(
+          (message.ancestors ?? []).map(field => [
+            ancestorFieldKey(field),
+            before[ancestorFieldKey(field)] ?? field.minimumText,
+          ]),
+        ),
+      );
       setRefused(message);
       if (message.refresh) props.onStale?.();
     } finally {
@@ -109,6 +135,21 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
       return;
     }
     setCustomError(null);
+    void run(parsed.request);
+  };
+
+  const submitAncestors = (event: Event) => {
+    event.preventDefault();
+    const request = lastRequest();
+    const fields = refused()?.ancestors;
+    if (!request || !fields) return;
+    // The refused approval's own top-ups, if any, are replaced by the form's.
+    const parsed = withAncestorTopUps(request, fields, ancestorTexts());
+    if (!parsed.ok) {
+      setAncestorError(parsed.error);
+      return;
+    }
+    setAncestorError(null);
     void run(parsed.request);
   };
 
@@ -306,6 +347,56 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
             </Show>
             <Show when={message().askNext}>
               {next => <p data-testid="budget-refusal-next">Ask {next()} to approve it.</p>}
+            </Show>
+            <Show when={message().ancestors}>
+              {fields => (
+                <form
+                  class="mt-1 flex flex-wrap items-end gap-2 text-secondary"
+                  onSubmit={submitAncestors}
+                  data-testid="budget-ancestor-form"
+                >
+                  <For each={fields()}>
+                    {field => (
+                      <label class="flex flex-col gap-0.5">
+                        {field.label} (at least {field.minimumText})
+                        <input
+                          class="w-32 rounded border border-bdr bg-surface-page px-2 py-1 font-mono text-primary"
+                          value={ancestorTexts()[ancestorFieldKey(field)] ?? ''}
+                          onInput={event => {
+                            const value = event.currentTarget.value;
+                            setAncestorTexts(texts => ({
+                              ...texts,
+                              [ancestorFieldKey(field)]: value,
+                            }));
+                          }}
+                          data-testid="budget-ancestor-amount"
+                          data-level={field.level}
+                          data-unit={field.unit}
+                        />
+                      </label>
+                    )}
+                  </For>
+                  <button
+                    type="submit"
+                    class={approveClass}
+                    disabled={pending()}
+                    data-testid="budget-ancestor-submit"
+                  >
+                    Approve with these top-ups & Resume
+                  </button>
+                  <Show when={ancestorError()}>
+                    {error => (
+                      <p
+                        class="w-full text-red-300"
+                        role="alert"
+                        data-testid="budget-ancestor-error"
+                      >
+                        {error()}
+                      </p>
+                    )}
+                  </Show>
+                </form>
+              )}
             </Show>
             <Show when={message().detail}>
               {detail => (

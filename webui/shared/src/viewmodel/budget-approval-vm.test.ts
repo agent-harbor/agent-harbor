@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vitest';
 import type { BudgetPauseState, InboxBudgetSpend, InboxItem } from '@agent-harbor/rest-client';
 import {
   approvalTarget,
+  approveCommand,
   approvedMessage,
   breakdownRows,
   budgetHeadline,
@@ -26,6 +27,8 @@ import {
   refusalMessage,
   spenderRows,
   suggestedTopUpText,
+  topUpText,
+  withAncestorTopUps,
 } from './budget-approval-vm.js';
 
 const usdPause: BudgetPauseState = {
@@ -228,5 +231,112 @@ describe('budget approval view model', () => {
         ],
       }),
     ).toBe('Approved +$10 by owner; 2 sessions resumed.');
+  });
+
+  it('asks a top-up of each ancestor level the server names, at least its minimum', () => {
+    const request = { unit: 'usd' as const, mode: 'add' as const, amount: 5_000_000 };
+    const message = refusalMessage(
+      {
+        status: 409,
+        code: 'spend_ancestor_top_up_required',
+        detail: 'campaign needs at least +$2.05, org needs at least +40001t',
+        topUpGaps: [
+          { level: 'campaign', unit: 'usd', minimum: 2_040_001 },
+          { level: 'org', unit: 'tokens', minimum: 40_001 },
+        ],
+      },
+      's-1',
+      request,
+    );
+    expect(message.refresh).toBe(false);
+    expect(message.title).toMatch(/higher budgets are at their limit too/);
+    const fields = message.ancestors ?? [];
+    expect(fields.map(field => [field.label, field.minimumText])).toEqual([
+      ['Campaign', '+$2.05'],
+      ['Organization', '+40001t'],
+    ]);
+    // The minimum rounds up to the cent, so the suggested text still clears it.
+    expect(topUpText('usd', 2_040_001)).toBe('+$2.05');
+    expect(topUpText('usd', 12_000_000)).toBe('+$12');
+
+    // The per-level submission: the refused request, with one explicit
+    // top-up per level in its unit.
+    const approved = withAncestorTopUps(request, fields, {
+      'campaign:usd': '+$2.05',
+      'org:tokens': '+50k-tokens',
+    });
+    expect(approved).toEqual({
+      ok: true,
+      request: {
+        ...request,
+        topUps: [
+          { level: 'campaign', unit: 'usd', amount: 2_050_000 },
+          { level: 'org', unit: 'tokens', amount: 50_000 },
+        ],
+      },
+    });
+    if (approved.ok) {
+      expect(approveCommand('s-1', approved.request)).toBe(
+        "ah session resume s-1 --approve-budget '+$5' --top-up 'campaign=+$2.05' --top-up 'org=+50000t'",
+      );
+    }
+    // Below a minimum, in another unit, absolute, or missing: refused here.
+    expect(
+      withAncestorTopUps(request, fields, { 'campaign:usd': '+$2.04', 'org:tokens': '+50000t' }),
+    ).toEqual({ ok: false, error: 'Campaign needs at least +$2.05' });
+    const wrongUnit = withAncestorTopUps(request, fields, {
+      'campaign:usd': '+$3',
+      'org:tokens': '+$1',
+    });
+    expect(wrongUnit.ok).toBe(false);
+    expect(wrongUnit.ok ? '' : wrongUnit.error).toMatch(/^Organization: The organization ceiling/);
+    const absolute = withAncestorTopUps(request, fields, {
+      'campaign:usd': '$30',
+      'org:tokens': '+50000t',
+    });
+    expect(absolute).toEqual({
+      ok: false,
+      error: 'Campaign: enter an addition, for example +$2.05',
+    });
+    expect(withAncestorTopUps(request, fields, { 'campaign:usd': '+$3' }).ok).toBe(false);
+  });
+
+  it('explains a top-up of a level that needs none, and an approval that raised ancestors', () => {
+    const message = refusalMessage(
+      {
+        status: 422,
+        code: 'spend_top_up_not_required',
+        detail: 'the session has no usd ceiling at the department level',
+      },
+      's-1',
+      { unit: 'usd', mode: 'add', amount: 1 },
+    );
+    expect(message.title).toMatch(/does not need it/);
+    expect(message.ancestors).toBeUndefined();
+    expect(
+      approvedMessage({
+        overrideId: 'o',
+        scope: 'branch',
+        window: 'per_branch',
+        unit: 'usd',
+        delta: 5_000_000,
+        newLimit: 15_000_000,
+        spent: 10_040_000,
+        approvedBy: 'owner',
+        resumed: [{ sessionId: 's-1', status: 'running', woken: true }],
+        ancestors: [
+          {
+            overrideId: 'o2',
+            level: 'campaign',
+            scope: 'campaign',
+            window: 'per_campaign',
+            unit: 'usd',
+            delta: 2_050_000,
+            newLimit: 10_050_000,
+            spent: 10_040_000,
+          },
+        ],
+      }),
+    ).toBe('Approved +$5 (and +$2.05 on Campaign per-campaign) by owner; 1 session resumed.');
   });
 });
