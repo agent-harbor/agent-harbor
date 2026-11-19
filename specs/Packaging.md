@@ -536,7 +536,12 @@ The Nix packages and the native Linux packages also put `oq` on `PATH`
 `.rpm`, `.pkg.tar.zst`, `.apk`) install `/usr/bin/oq` as the same stable
 launcher as `/usr/bin/ah` (`packaging/nfpm/launchers/agent-harbor-launcher`),
 which runs `bin/oq` of the activated payload, else of the newest versioned
-package source under `/usr/lib/agent-harbor/pkg/`.
+package source under `/usr/lib/agent-harbor/pkg/`. The Nix-bundler `.deb` and
+`.rpm` link `oq` beside the bundler's own `ah` link, at `/bin/oq` (the same
+file as `/usr/bin/oq` on a merged-`/usr` system), pointing into the bundled
+store path, as they link their other extra CLIs
+(`scripts/bundle-linux-package.sh`; operator decisions 2026-11-17 and
+2026-11-19).
 
 `/usr/bin/oq` is also the path of an unrelated tool named `oq` (a `jq` wrapper
 for YAML and XML, `github.com/Blacksmoke16/oq`). On 2026-11-17 Alpine shipped
