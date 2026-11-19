@@ -72,6 +72,16 @@ pub trait CowProvider: Send + Sync {
     /// that holds every instance. Hidden on hosted executors; a session's own
     /// instance root, a writable path below one of them, stays reachable.
     fn private_copy_paths(&self, image: &Value) -> Vec<PathBuf>;
+
+    /// Paths an instance's clone exposes beyond the instance root: a clone
+    /// that holds more than the baseline's directory (a ZFS clone is a clone
+    /// of the whole dataset the baseline was captured from) answers its
+    /// clone's root, so a hosted session hides the rest of the clone while
+    /// its own root, a writable path below, stays reachable. A provider whose
+    /// instance is exactly the baseline's directory answers nothing.
+    fn instance_private_paths(&self, _image: &Value, _instance_root: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// ZFS through the snapshots daemon.
@@ -319,5 +329,65 @@ impl CowProvider for ZfsDaemonProvider {
         decode::<ZfsImage>(image)
             .map(|image| vec![image.mountpoint.join(".zfs").join("snapshot")])
             .unwrap_or_default()
+    }
+
+    /// The clone's mountpoint: the instance root is
+    /// `<clone mountpoint>/<baseline directory relative to the dataset>`,
+    /// and everything else in the clone is the rest of the dataset as it was
+    /// when the baseline was captured (other baselines, the preparer's
+    /// state).
+    fn instance_private_paths(&self, image: &Value, instance_root: &Path) -> Vec<PathBuf> {
+        let Ok(image) = decode::<ZfsImage>(image) else {
+            return Vec::new();
+        };
+        let mut clone_root = instance_root.to_path_buf();
+        for _ in image.relative.components() {
+            if !clone_root.pop() {
+                return Vec::new();
+            }
+        }
+        if instance_root.strip_prefix(&clone_root).ok() != Some(image.relative.as_path()) {
+            return Vec::new();
+        }
+        vec![clone_root]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(relative: &str) -> Value {
+        serde_json::to_value(ZfsImage {
+            dataset: "pool/ds".into(),
+            snapshot: "pool/ds@ah_wa3_b".into(),
+            mountpoint: PathBuf::from("/pool/ds"),
+            relative: PathBuf::from(relative),
+            branch: "b".into(),
+            lease_id: "l".into(),
+        })
+        .unwrap()
+    }
+
+    /// NSP4: a ZFS instance hides the rest of its clone: the clone's root is
+    /// the instance root without the baseline's dataset-relative path; an
+    /// instance root that does not end in that path answers nothing.
+    #[test]
+    fn zfs_instance_private_paths_are_the_clone_root() {
+        let provider = ZfsDaemonProvider::new(
+            DaemonClient::with_socket_path(Path::new("/nonexistent")),
+            "o",
+            1,
+        );
+        let root = Path::new("/mnt/clones/c1/tmp/state/roots/b1");
+        assert_eq!(
+            provider.instance_private_paths(&image("tmp/state/roots/b1"), root),
+            vec![PathBuf::from("/mnt/clones/c1")]
+        );
+        assert!(provider.instance_private_paths(&image("other/b1"), root).is_empty());
+        assert_eq!(
+            provider.instance_private_paths(&image(""), Path::new("/mnt/clones/c1")),
+            vec![PathBuf::from("/mnt/clones/c1")]
+        );
     }
 }
