@@ -885,6 +885,40 @@ opened feedback request/question item."
   card's bounding boxes unchanged; a component test of the lightbox keys; a
   story per rich-content example; a Playwright test that Next onto a feedback
   request opens its row.
+- ☐ Amended (operator, 2026-11-19, later):
+  - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
+    strange to me. We describe the feature as "feedback requests", but this is
+    from the perspective of the agent. The perspective of the user is that
+    there is a new question from the agent." The UI calls them **questions**:
+    each row is labelled "Question" (an `information` request is a "Notice"),
+    followed by who asks (the session or agent name) and the request's title.
+    "Feedback request" stays the name in the specs, the API and the code.
+  - **Too many questions.** "The UI should somehow handle the degenerate case
+    where there are way too many requests to fit the screen (or to leave room
+    for the actual form when displayed)." The rows take at most three row
+    heights (default; operator may revise). With more questions, the strip's
+    header reads `Questions 1–3 of N` with ‹ and › buttons that page by
+    whole pages of three, carousel-like, plus an "All N" button that opens a
+    popup list of every question to jump to. Opening a question shows its
+    page. The open form gets the rest of the column, and Prev and Next of the
+    inbox page the strip to the question they land on.
+  - **Richer agent-written content.** "The agent working on a particular
+    session can design something very custom when presenting the user with an
+    input request. It can for example, plot some data, ask the user to choose
+    between several visual designs, etc." The stand-ins demonstrate, through
+    the content and protocol of
+    [Agent-Feedback.md](Agent-Feedback.md#webui-presentation):
+    - an interactive `custom_form` that plots data and updates the plot from a
+      control;
+    - a variant comparison of three rendered designs with annotations;
+    - a confirmation carrying a diff and a diagram;
+    - an `information` request with a video.
+  - **Full screen for everything presented.** Every attachment and the
+    `custom_form` itself opens full screen (Agent-Feedback.md § WebUI
+    presentation), not only images.
+  - _Observed by:_ a component test of the paging (12 questions: three pages,
+    "All 12" lists them, Next onto the 7th shows page 3); a story with many
+    questions; a story per rich example above.
 
 ### TDP-AREQ23: The central column is a cardless chat feed on one background
 
@@ -1036,7 +1070,9 @@ indicators in the middle" / "No, I meant that they should be dropped".
     indicators move around which is not ideal. It can be prevented by adding
     empty placeholder content on the right edge that takes the place of the
     buttons". The composer buttons' box keeps its width in every view, empty
-    where the view has no buttons.
+    where the view has no buttons. In TUI that box holds **Watch only**
+    (operator: "The "watch only" button can be placed in the place of the
+    instruction card buttons in TUI mode"); in RAW LLM it is empty.
   - _Observed by:_ a Playwright test that the group's bounding box is the same
     in the three views at 1280 px, and a component test of the drop order.
 

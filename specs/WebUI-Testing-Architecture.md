@@ -497,6 +497,15 @@ the replay.
 - _Observed:_ a test that every recording fixture names the scenario file
   that produced it and that the stories of the three views load only such
   fixtures.
+- ☐ Amended (operator, 2026-11-19, later), after the default task-details
+  story showed nothing in TUI and RAW LLM: every story of a page with the
+  three views serves a recording in all three, the default story included,
+  so switching views in any story shows real content. The recording is
+  converted to JSON by the existing CLI (`ah session-file inspect-ahr`,
+  `ah agent replay --print-llm-traffic`, `ah session traffic`) when the
+  fixtures are regenerated, never when a story renders, so moving between
+  stories runs nothing expensive. _Observed:_ a test that renders each such
+  story and finds content in GUI, TUI and RAW LLM.
 
 ## Storybook Testing Layer
 

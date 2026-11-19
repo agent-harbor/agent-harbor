@@ -417,6 +417,40 @@ the agent groups marks by candidate directly:
 Both paths go through one shared implementation in `webui/shared`, so the
 WebUI and the editor extensions handle annotated responses identically.
 
+## WebUI presentation
+
+☐ Proposed (operator, 2026-11-19). The WebUI shows open requests as
+**questions** at the top of the session's central column
+([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+The point of the content directory is that "the agent working on a particular
+session can design something very custom when presenting the user with an
+input request. It can for example, plot some data, ask the user to choose
+between several visual designs, etc." (operator, 2026-11-19). The WebUI must
+make such content comfortable to inspect:
+
+- **Full screen.** Every presented item opens full screen: each image, video
+  and `url` attachment of the question or of an option, and the `custom_form`
+  iframe itself. The full-screen view keeps working in the item: a
+  `custom_form` stays interactive and posts its response from full screen,
+  and annotations ([Annotations](#annotations)) can be drawn there.
+- **Moving between items.** In full screen, `←` and `→` (and on-screen
+  arrows) move through the request's items in order, with the item's caption
+  and, for an option's attachment, the option's label. `Escape` closes and
+  returns focus to the item that opened it.
+- **Comparing variants.** For a [variant comparison](#variant-comparison),
+  full screen also offers a side-by-side mode of two or three candidates at
+  equal scale (default; operator may revise). The candidate can be chosen
+  from full screen, which sets `selectedOptions` exactly as the form does.
+- **Sizing.** Content is laid out at its reference viewport
+  ([Viewport behaviour](#viewport-behaviour)) and scaled to fit, with a 1:1
+  toggle. Nothing presented is cropped without a way to see the rest.
+- **Security unchanged.** Full screen uses the same sandbox, CSP and
+  `postMessage` origin checks as the inline view
+  ([Security and abuse](#security-and-abuse)).
+- _Observed by:_ component tests of the keys and of choosing a candidate in
+  full screen; stories whose stand-ins serve an interactive plot form, a
+  three-design comparison, and video and HTML attachments.
+
 ## Options
 
 ```typescript
