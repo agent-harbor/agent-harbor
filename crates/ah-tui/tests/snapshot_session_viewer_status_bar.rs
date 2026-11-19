@@ -191,7 +191,7 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB Ctrl+6 AH commands",
+        words, "3 halts \u{2022} 5 changes \u{00B7} 412 MB Ctrl+6 AH commands",
         "compact health labels and the short caption, no switch affordance"
     );
     assert!(
@@ -238,18 +238,18 @@ fn session_viewer_exit_confirmation_keeps_its_prompt_whole_on_a_narrow_row() {
     let cases: &[(u16, &str)] = &[
         (
             100,
-            "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB \
+            "3 halts prevented \u{2022} 5 changes recorded \u{00B7} 412 MB \
              \u{2022} Press Esc again to quit",
         ),
         (
             60,
-            "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB \u{2022} Press Esc again to quit",
+            "3 halts \u{2022} 5 changes \u{00B7} 412 MB \u{2022} Press Esc again to quit",
         ),
         (
-            40,
-            "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{2022} Press Esc again to quit",
+            51,
+            "3 halts \u{2022} 5 changes \u{2022} Press Esc again to quit",
         ),
-        (34, "\u{26E8} 3 \u{2022} Press Esc again to quit"),
+        (38, "3 halts \u{2022} Press Esc again to quit"),
         (28, "Press Esc again to quit"),
         (24, "Press Esc again to quit"),
     ];

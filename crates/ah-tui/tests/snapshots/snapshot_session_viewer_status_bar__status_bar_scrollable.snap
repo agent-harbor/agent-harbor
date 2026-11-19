@@ -2,4 +2,4 @@
 source: crates/ah-tui/tests/snapshot_session_viewer_status_bar.rs
 expression: status_row(&buffer)
 ---
- ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB
+ 3 halts prevented • 5 changes recorded · 412 MB

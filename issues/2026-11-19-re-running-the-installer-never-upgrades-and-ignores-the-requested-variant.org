@@ -1,0 +1,59 @@
+#+TITLE: Re-running the installer never upgrades: it stops at "already installed" with no prompt, whatever variant was asked for
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M3 deliverable "Re-run and upgrade per A11; …")
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =install/lib/common.sh= (=check_existing_installation=), =install/install.sh= (=main=), =install/install-native.sh= (=main=)
+  :END:
+
+* Observed
+
+  =main= in =install/install.sh= calls =check_existing_installation ||
+  return 0= before the banner. That function:
+
+  #+begin_example
+  has_cmd ah || return 0
+  info "Agent Harbor CLI is already installed"
+  ah --version
+  info "Run 'ah --help' to get started, or reinstall to update"
+  return 1
+  #+end_example
+
+  So with any =ah= on PATH, the installer prints that and exits 0:
+  - It never asks, and no option makes it upgrade: =--yes= is not consulted.
+  - It ignores the requested variant: the check is for =ah=, not for the
+    package. With =agent-harbor-cli= installed, =--variant agent-harbor=
+    installs nothing. With only =agent-harbor-fs= installed (it has no
+    =ah=), every re-run goes through the whole install again, unasked.
+  - "reinstall to update" names nothing the user can run.
+
+  Read from the code at HEAD; the existing tests cover only the case without
+  =ah= on PATH.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Nix Installation Flow"
+    and § "macOS Installation Flow", step 1: "If =ah= is already in PATH and
+    working: Prompt 'Already installed. Reinstall? [y/N]'". The installer
+    has no prompt.
+  - PKG-AREQ1: a user who installs through channel 9 gets the latest
+    release, which for an existing user means an upgrade.
+  - The operator's decision of 2026-11-19 includes "'Reinstall? [y/N]'/upgrade
+    on re-run". The draft's §0 A11 (pending approval): "Agent Harbor
+    <version> is installed. Upgrade? [y/N]", per variant; =--yes= upgrades;
+    no terminal and no =--yes= leaves the install and exits 0.
+
+* Plan
+
+  IS-M3 deliverable "Re-run and upgrade per A11; --dry-run per A12;
+  --version per A13; per-variant verification per A10", with the planned
+  test =tests/install-script-rerun-test= (=just test-install-script-rerun=,
+  written first, failing on "Agent Harbor CLI is already installed").
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3.
+  - =2026-11-19-arch-and-alpine-upgrades-of-the-unified-agent-harbor-package-never-activate-the-new-version.org=
+    (what happens after the package manager upgrades; a different defect).

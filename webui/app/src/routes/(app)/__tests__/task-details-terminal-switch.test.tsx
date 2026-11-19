@@ -165,13 +165,14 @@ vi.mock('../../../components/task-details/InstructionsCard', () => ({
     leading?: JSX.Element;
     trailing?: JSX.Element;
     composerControls?: JSX.Element;
+    collapsedControls?: JSX.Element;
   }) => (
     <div data-testid="instructions-card" data-collapsed={props.collapsed ? '' : undefined}>
       {!props.collapsed ? <textarea data-testid="instructions-input" /> : null}
       <div data-testid="instructions-bottom-row">
         {props.leading}
         {props.trailing}
-        {!props.collapsed ? props.composerControls : null}
+        {!props.collapsed ? props.composerControls : props.collapsedControls}
       </div>
     </div>
   ),

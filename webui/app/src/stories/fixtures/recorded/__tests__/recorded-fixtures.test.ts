@@ -21,22 +21,23 @@ const REPO_ROOT = resolve(__dirname, '../../../../../../..');
 const STORIES = resolve(__dirname, '../../../pages/TaskDetails.stories.tsx');
 
 describe('wta_areq13 recorded fixtures', () => {
-  const dirs = readdirSync(FIXTURES_DIR).filter(
-    name => name !== '__tests__' && statSync(join(FIXTURES_DIR, name)).isDirectory(),
-  );
+  it('no recording is committed: the directory holds only its code and README', () => {
+    const entries = readdirSync(FIXTURES_DIR).filter(
+      name => name !== '__tests__' && statSync(join(FIXTURES_DIR, name)).isDirectory(),
+    );
+    expect(entries).toEqual([]);
+    expect(readdirSync(FIXTURES_DIR).filter(name => name.endsWith('.json'))).toEqual([]);
+  });
 
-  it('every fixture directory is a recording that names its scenario file', () => {
-    expect(dirs.length).toBeGreaterThan(0);
-    for (const dir of dirs) {
-      const meta = JSON.parse(readFileSync(join(FIXTURES_DIR, dir, 'meta.json'), 'utf8')) as {
-        name: string;
-        scenario: string;
-      };
-      expect(meta.name).toBe(dir);
-      expect(meta.scenario).toMatch(/\.ya?ml$/);
-      expect(existsSync(join(REPO_ROOT, meta.scenario)), meta.scenario).toBe(true);
+  it('every recording names the scenario file that produced it', () => {
+    expect(RECORDED_FIXTURES.length).toBeGreaterThan(0);
+    for (const recorded of RECORDED_FIXTURES) {
+      expect(recorded.meta.scenario).toMatch(/\.ya?ml$/);
+      expect(existsSync(join(REPO_ROOT, recorded.meta.scenario)), recorded.meta.scenario).toBe(
+        true,
+      );
+      expect(recorded.meta.scenario).toContain(`/${recorded.meta.name}.yaml`);
     }
-    expect(RECORDED_FIXTURES.map(fixture => fixture.meta.name).sort()).toEqual([...dirs].sort());
   });
 
   it('the stories of the three views load only recorded fixtures', () => {
@@ -52,7 +53,7 @@ describe('wta_areq13 recorded fixtures', () => {
     );
     const views = ['Gui', 'Tui', 'RawLlm'] as const;
     const stories = [
-      ...source.matchAll(/export const (\w+(?:Gui|Tui|RawLlm)): Story = \{([\s\S]*?)\n\};/g),
+      ...source.matchAll(/export const (\w+(?:Gui|Tui|RawLlm)): \w*Story = \{([\s\S]*?)\n\};/g),
     ];
     for (const view of views) {
       expect(stories.filter(([, name]) => name!.endsWith(view)).length).toBe(
@@ -60,9 +61,11 @@ describe('wta_areq13 recorded fixtures', () => {
       );
     }
     for (const [, name, body] of stories) {
-      const call = /recordedTaskDetailsFixture\((\w+), '([\w-]+)'\)/.exec(body!);
-      expect(call, name).not.toBeNull();
-      expect(recordedImports.has(call![1]!), name).toBe(true);
+      // The scenario picker over a recording (`ah-recording:`), the page built from it.
+      const picker = /scenarioPicker\((\w+)\)/.exec(body!);
+      expect(picker, name).not.toBeNull();
+      expect(recordedImports.has(picker![1]!), name).toBe(true);
+      expect(body).toMatch(/recordedTaskDetailsFixture\(recording, '([\w-]+)'\)/);
     }
   });
 
