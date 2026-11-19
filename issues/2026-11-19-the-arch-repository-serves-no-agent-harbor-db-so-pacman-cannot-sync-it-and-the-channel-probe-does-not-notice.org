@@ -1,0 +1,91 @@
+#+TITLE: The Arch repository serves no agent-harbor.db, so pacman cannot sync it, and the channel probe does not notice
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited scripts read the same on both); arch.agent-harbor.com probed anonymously 2026-11-19
+  :area: =scripts/build-arch-repo.sh=, =scripts/upload-repo-cloudflare.sh=, =scripts/lib/public-channels.sh= (=probe_arch()=); =specs/Packaging.md= § "Public Release Channels" (row 6)
+  :END:
+
+* Observed
+
+  =curl -sI= against =https://arch.agent-harbor.com/x86_64/=:
+
+  | Path                           | Status |
+  |--------------------------------+--------|
+  | =agent-harbor.db=              |    404 |
+  | =agent-harbor.files=           |    404 |
+  | =agent-harbor.db.tar.gz=       |    200 |
+  | =agent-harbor.files.tar.gz=    |    200 |
+
+  The =.db.tar.gz= is 1,380 bytes, =last-modified= 2026-11-13.
+
+  pacman fetches =<Server>/<repo>.db=, here
+  =https://arch.agent-harbor.com/x86_64/agent-harbor.db=, which is the
+  =Server= line =docs/Linux-Repository-Setup.md= gives. With that file
+  missing, =pacman -Sy= cannot sync the repository, and =pacman -S
+  agent-harbor= finds nothing. This is inferred from pacman's documented
+  behaviour. It was not run against the live repository.
+
+  Cause:
+  - =scripts/build-arch-repo.sh= runs =repo-add … agent-harbor.db.tar.gz=,
+    which writes the database as =agent-harbor.db.tar.gz= and makes
+    =agent-harbor.db= a symlink to it. The script's own layout comment says
+    so: "agent-harbor.db  Symlink to latest database".
+  - =scripts/upload-repo-cloudflare.sh= uploads with =rclone sync= and neither
+    =-L/--copy-links= nor =--links=. rclone skips symlinks by default, so the
+    symlink never reaches R2.
+
+  The channel probe does not notice. =probe_arch()= in
+  =scripts/lib/public-channels.sh= reads
+  =$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz=, a file pacman never fetches,
+  and reports channel 6 =OK=. It follows the spec: the "Version read from"
+  column of row 6 in § "Public Release Channels" names the same file.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ1: "every channel …
+    offers the latest released version of Agent Harbor, and a user who
+    installs through it gets that version". Arch is channel 6.
+  - § "Linux Package Repositories" lists the Arch repository as
+    "Implemented".
+  - =docs/Linux-Repository-Setup.md= § "Arch Linux (Pacman)" tells users to add
+    =Server = https://arch.agent-harbor.com/$arch= and run =pacman -Sy=.
+  - The probe's version source should be the file a client actually reads,
+    so that =OK= means a user can install. Row 6 of the channel table needs
+    the same correction.
+
+* Impact
+
+  No Arch user can install Agent Harbor from the repository, by the
+  documented steps or by the installer. The release gate and the daily check
+  report the channel current. The 2026-11-12 issue records this channel as
+  readable and current, which is true only of the file the probe reads.
+
+* Suggested direction (test first)
+
+  - *Test first:* a test of =scripts/build-arch-repo.sh='s output that
+    asserts =x86_64/agent-harbor.db= and =agent-harbor.files= are regular
+    files with the same content as their =.tar.gz= files. It fails first on
+    today's symlinks.
+  - A probe fixture in =tests/check-public-channels-test= where
+    =agent-harbor.db= answers 404 and =.db.tar.gz= 200. It must report
+    channel 6 =UNREADABLE=.
+  - Fix:
+    - =build-arch-repo.sh= replaces repo-add's two symlinks with copies
+      before upload. Dereferencing in =rclone= would also work, but it would
+      apply to every repository the script uploads.
+    - =probe_arch()= reads =x86_64/agent-harbor.db=.
+    - Packaging.md row 6 names that file.
+  - The spec change is an amendment for the operator to approve.
+
+* Related
+
+  - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
+    (same repository, a different defect; its Evidence reads =.db.tar.gz=
+    only).
+  - =2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=
+    (an install from the built repository would have caught this).
+  - Install-script draft (IS-M3), not yet a milestone file: it plans this
+    same fix.

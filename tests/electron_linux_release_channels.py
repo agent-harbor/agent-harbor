@@ -38,9 +38,13 @@ BPP-M2h adds two cases for the regressions release dry run 41732659870 found:
 BPP-M2l adds `docker_amd64_reuses_build_linux_cli`: release.yml's Docker
 amd64 job must wait for build-linux and only receive the image it built, and
 in a snapshot after the same modelled embed, the image's only CLI derivation
-must be the one the Nix-bundler `agent-harbor` package builds. A second,
-different modelled bundle must change that derivation, which is why the image
-is built in the job that built the CLI. Nix evaluation and Git are real.
+must be `ah-binary`, evaluated from that tree. A second, different modelled
+bundle must change that derivation, which is why the image is built in the
+job that ran the embed. Nix evaluation and Git are real. Since BPP-M2n
+(2026-11-18) build-linux builds no Nix-bundler `agent-harbor` package, which
+compiled `ah-binary` first until then: the image step is the CLI-building
+step, after the embed, and no earlier build-linux step may evaluate
+`ah-binary` again.
 
 BPP-M2m adds two cases. `unified_packages_reuse_electron_linux_x64_app`:
 build-linux must wait for the Electron x64 job, receive the app it built as
@@ -606,10 +610,13 @@ DOCKER_JOB = "build-docker-amd64"
 DOCKER_PRODUCER = "build-linux"
 DOCKER_ARTIFACT = "docker-image-amd64"
 DOCKER_RECIPES = ("build-docker-image", "release-docker-image")
-# The Nix-bundler .deb step: scripts/bundle-linux-package.sh bundles
-# `packages.<system>.agent-harbor` by default, so this is the step that
-# compiles the dev-channel `ah` (`ah-binary`) in the producer job.
-CLI_BUILDING_RECIPES = ("bundle-deb-nix",)
+# Recipes whose step evaluates, and so compiles, the dev-channel `ah`
+# (`ah-binary`): the Nix-bundler `agent-harbor` .deb/.rpm (bundled
+# `packages.<system>.agent-harbor`, which requires it) until BPP-M2n removed
+# them, and the Docker image recipes. Since BPP-M2n the image step itself is
+# build-linux's only CLI-building step (specs/Packaging.md, "WebUI embedding
+# and verification", Build contract).
+CLI_BUILDING_RECIPES = ("bundle-deb-nix", "bundle-rpm-nix") + DOCKER_RECIPES
 SYSTEM = "x86_64-linux"
 
 
@@ -627,8 +634,8 @@ def docker_amd64_reuses_build_linux_cli(h):
     # built (zcngs…), and an ephemeral guest never finished compiling it
     # within the job's 180 minutes. The Docker job must wait for build-linux,
     # receive the image as an artifact and compile nothing; build-linux must
-    # build the image after the step that compiles the CLI, from the same
-    # tree, so the image costs it no second CLI.
+    # build the image after its embed, from the same tree, and the image
+    # step must be its only step that compiles that CLI (BPP-M2n).
     jobs = release_workflow_jobs((h.snapshot / WORKFLOW).read_text())
     assert {DOCKER_JOB, DOCKER_PRODUCER} <= set(jobs), sorted(jobs)
     docker, producer = jobs[DOCKER_JOB], jobs[DOCKER_PRODUCER]
@@ -652,7 +659,10 @@ def docker_amd64_reuses_build_linux_cli(h):
     upload = producer_step("image upload", lambda step: "actions/upload-artifact@" in step[0] + step[1]
                            and f"name: {DOCKER_ARTIFACT}\n" in step[1])
     assert "just build-docker-image x86_64" in producer["steps"][image][1], producer["steps"][image]
-    assert embed < cli < image < upload, (embed, cli, image, upload)
+    # BPP-M2n: the image step is the one CLI-building step (`producer_step`
+    # found exactly one), so no step before it evaluates `ah-binary`.
+    assert cli == image, f"{DOCKER_PRODUCER}: {producer['steps'][cli][0]!r} compiles the CLI, not the image step"
+    assert embed < image < upload, (embed, image, upload)
 
     # Evaluate both, as build-linux does at its image step: release channel,
     # after the embed (modelled by its index effect, as in
@@ -671,7 +681,6 @@ def docker_amd64_reuses_build_linux_cli(h):
         embed_bundle("build-linux")
         cli_drv = drv_path(h, f"legacyPackages.{SYSTEM}.ah-binary", environment)
         image_drv = drv_path(h, f"packages.{SYSTEM}.docker-image", environment)
-        package_drv = drv_path(h, f"packages.{SYSTEM}.agent-harbor", environment)
         cli_name = "-" + cli_drv.split("-", 1)[1]
         assert cli_name.startswith("-agent-harbor-cli-"), cli_drv
 
@@ -679,10 +688,8 @@ def docker_amd64_reuses_build_linux_cli(h):
             closure = h.run(["nix-store", "--query", "--requisites", derivation]).stdout.splitlines()
             return sorted({path for path in closure if path.endswith(cli_name)})
         image_clis = cli_builds(image_drv)
-        h.log.write(f"ah-binary: {cli_drv}\ndocker-image: {image_drv} (CLI builds {image_clis})\n"
-                    f"agent-harbor: {package_drv}\n")
+        h.log.write(f"ah-binary: {cli_drv}\ndocker-image: {image_drv} (CLI builds {image_clis})\n")
         assert image_clis == [cli_drv], f"the image needs CLI builds {image_clis}, not exactly {cli_drv}"
-        assert cli_drv in cli_builds(package_drv), "the Nix-bundler package does not build the image's CLI"
 
         # Negative control, the v0.6.17 mechanism: a WebUI bundle built
         # separately (as the Docker job's own embed did) differs in bytes, and

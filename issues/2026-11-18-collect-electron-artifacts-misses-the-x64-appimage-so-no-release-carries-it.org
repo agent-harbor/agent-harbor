@@ -84,6 +84,7 @@
   when an expected format is missing instead of copying what it finds.
   Separately, the Nix-bundler AppImage exceeds GitHub's 2 GiB asset limit, so
   it can never be published as built; that needs its own decision.
+  (Decided 2026-11-18: see "Resolved: the Nix-bundler AppImage" below.)
 
 * Related
 
@@ -144,12 +145,24 @@
   Still to confirm: the next release dry run must show the x64 AppImage in
   the =electron-linux-x64= artifact (BPP-M2 Outstanding Tasks).
 
-* Still open: the Nix-bundler AppImage exceeds GitHub's 2 GiB asset limit
+* Resolved: the Nix-bundler AppImage, deb and rpm are no longer built
 
-  Not changed here, and it needs the operator's decision. The AppImage from
-  "Build agent-harbor AppImage (Nix bundler)" (3,191,782,216 bytes in
-  v0.6.17) is larger than GitHub's 2 GiB per-asset limit, so the publish job's
-  size filter moves it out of every release; it can never be published as
-  built. Whether to shrink it, publish it elsewhere (as the oversized
-  Nix-bundler deb/rpm go to the R2 repositories) or stop building it is
-  undecided.
+  The AppImage from "Build agent-harbor AppImage (Nix bundler)"
+  (3,191,782,216 bytes in v0.6.17) and the Nix-bundler =agent-harbor= .deb
+  (2,201,490,992) and .rpm (3,261,151,475) were all over GitHub's 2 GiB
+  per-asset limit, so the publish job's size filter moved them out of every
+  release (job 128835826760). This section said the deb and rpm went to the R2
+  repositories instead. That was wrong, and so was the publish step's comment:
+  the repositories take no Nix-bundler package (=linux-repo-packages=
+  excludes =*-nix[_-]*=, PKG-AREQ1), and R2 carries only the portable
+  tarballs, so no channel carried any of the three.
+
+  Operator decisions of 2026-11-18 (Zahary Karadjov): stop producing the
+  AppImage, and the =agent-harbor= deb and rpm too. BPP-M2n removes the three
+  build steps and recipes, keeps the 23 MB =agent-harbor-fs= bundles, and
+  turns the size filter into a guard that fails the release instead of moving
+  a file
+  (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=,
+  BPP-M2n; =specs/Packaging.md= "1. Nix Bundler Packages"). The hot-upgrade
+  "Linux AppImage" activation channel, which only the locally built
+  Nix-bundler AppImage exercised, is retired in the same milestone.

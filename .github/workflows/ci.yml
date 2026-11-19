@@ -188,6 +188,12 @@ jobs:
       - name: Verify repository packages are the release, never a Nix bundle
         run: just test-release-linux-repo-packages
 
+      - name: Verify the release bundles only agent-harbor-fs with the Nix bundler
+        run: just test-nix-bundler-release-outputs
+
+      - name: Verify the Linux AppImage activation channel stays retired
+        run: just test-appimage-activation-channel-retired
+
       - name: Verify the install script refuses an Intel Mac
         run: just test-install-script-intel-macos
 
