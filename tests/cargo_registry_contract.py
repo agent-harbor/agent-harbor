@@ -61,6 +61,10 @@ EXPECTED_GIT_HASHES = {
     # `blocksense-network/tokio` fork (`agent-harbor-1.52.3`), pinned by exact
     # revision like openssl-src, through `[patch.crates-io]`.
     "tokio-1.52.3": "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=",
+    # `org-query`, the Org query library `ah` links (the oq repository),
+    # pinned in Cargo.toml by exact revision (`?rev=e6c2c577...#e6c2c577...`)
+    # and refused by nix/packages.nix in any other form.
+    "org-query-0.1.0": "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=",
 }
 SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (
@@ -180,11 +184,18 @@ def validate_source_contract(sources: SourceFiles) -> None:
     # keyword it does not need -- which is the one thing these counts exist to
     # prevent. Matching the call with or without `rec` closes that, and the
     # inventory then agrees with the lock-policy count: 24 either way.
+    #
+    # The 8th static builder is `ah-mcp-connector-musl`, added by d019841cbf9
+    # (2026-11-17) to ship the built-in SaaS connector server beside `ah` in
+    # the packages for a stock Linux. Reviewed on the same terms: it takes
+    # `workspaceStaticRustPlatform.buildRustPackage` and `cargoLock =
+    # workspaceCargoLock;` and bypasses neither, so it is admitted rather
+    # than exempted, which brings the inventory to 25.
     require(len(native_build.findall(packages)) == 17, "native builder count changed")
-    require(len(static_build.findall(packages)) == 7, "static builder count changed")
+    require(len(static_build.findall(packages)) == 8, "static builder count changed")
     require(
-        len(build_starts) == 24,
-        "nix/packages.nix must retain exactly 24 workspace Rust packages",
+        len(build_starts) == 25,
+        "nix/packages.nix must retain exactly 25 workspace Rust packages",
     )
     require(
         "pkgs.rustPlatform.buildRustPackage" not in packages
@@ -192,9 +203,9 @@ def validate_source_contract(sources: SourceFiles) -> None:
         "a Rust package bypasses the workspace builder",
     )
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 24
-        and packages.count("cargoLock =") == 24,
-        "all 24 Rust packages must use only the shared Cargo.lock policy",
+        packages.count("cargoLock = workspaceCargoLock;") == 25
+        and packages.count("cargoLock =") == 25,
+        "all 25 Rust packages must use only the shared Cargo.lock policy",
     )
     for index, start in enumerate(build_starts):
         end = (
@@ -209,16 +220,22 @@ def validate_source_contract(sources: SourceFiles) -> None:
         packages.count("workspaceCargoLock = import ./workspace-cargo-lock.nix {") == 1,
         "packages must import the workspace lock policy exactly once",
     )
+    # `releaseCodegenUnits` (ab21c834d42, 2026-11-16) lowers the release
+    # profile's codegen-units on aarch64 Linux only. It changes how crates are
+    # compiled, not where their archives come from, so the injection admits it
+    # beside the platform and fetchurl that this contract is about.
     native_platform = """workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };"""
     static_platform = """workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
         inherit (pkgs.pkgsStatic.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };"""
     require(
         packages.count(native_platform) == 1,
@@ -256,7 +273,7 @@ def validate_source_contract(sources: SourceFiles) -> None:
     parsed_hashes = {name: output_hash for name, _rev, output_hash in parsed_deps}
     require(
         parsed_hashes == EXPECTED_GIT_HASHES,
-        "the exact eight workspace git output hashes changed",
+        "the reviewed workspace git output hashes changed",
     )
 
     # The SQLx fixed-output hash belongs to this exact Cargo Git revision.
@@ -419,7 +436,7 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
                         ),
                     }
                 ),
-                "the exact eight workspace git output hashes changed",
+                "the reviewed workspace git output hashes changed",
             )
         )
         sqlx_mutants.append(
