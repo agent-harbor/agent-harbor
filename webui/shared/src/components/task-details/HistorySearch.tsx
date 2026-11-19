@@ -269,7 +269,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             value={props.value}
             placeholder={props.placeholder ?? 'Search or filter… Type ? for help'}
             data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
-            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:text-text-muted focus:outline-none"
+            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-sans placeholder:text-text-muted focus:outline-none"
             onInput={event => {
               props.onChange(event.currentTarget.value);
               setPopupWanted(true);
