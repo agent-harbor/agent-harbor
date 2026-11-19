@@ -95,7 +95,9 @@ export function LlmRequestCard(props: LlmRequestCardProps): JSX.Element {
           data-testid="llm-request-inline"
         >
           <span class="text-purple-400/60">{'\u25CF'}</span>
-          <span class="font-mono">{vm().inlineLabel}</span>
+          <span class="font-mono" title={props.model}>
+            {vm().inlineLabel}
+          </span>
           <Show when={vm().hasToolCalls}>
             <span class="text-blue-400/60">tools</span>
           </Show>
@@ -131,7 +133,11 @@ export function LlmRequestCard(props: LlmRequestCardProps): JSX.Element {
       >
         <div class="flex items-center gap-2 text-xs">
           <span class="text-purple-400">{'\uD83D\uDD2E'}</span>
-          <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">
+          <span
+            class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded"
+            title={props.model}
+            data-testid="llm-request-model"
+          >
             {vm().shortModel}
           </span>
           <span class="text-text-ghost">{vm().tokenSummary}</span>

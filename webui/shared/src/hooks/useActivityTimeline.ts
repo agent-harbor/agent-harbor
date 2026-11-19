@@ -839,6 +839,16 @@ function convertAgentQuestionEvent(event: SessionAgentQuestionEvent): ActivityCa
  * Returns null for events that don't map to activity cards (e.g., status, log, progress).
  */
 export function convertSessionEventToCard(event: SessionEvent): ActivityCard | null {
+  const card = convertSessionEventToCardContent(event);
+  // The model that produced the event, when it names one: the row's sender.
+  const model = (event as { model?: unknown }).model;
+  if (card && typeof model === 'string' && model.trim() && card.model === undefined) {
+    return { ...card, model: model.trim() };
+  }
+  return card;
+}
+
+function convertSessionEventToCardContent(event: SessionEvent): ActivityCard | null {
   if (isAgentQuestionEvent(event)) {
     return convertAgentQuestionEvent(event);
   }

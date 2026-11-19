@@ -20,6 +20,11 @@ export interface RecordedFixtureMeta {
   scenario: string;
   agent: string;
   agentVersion: string;
+  /**
+   * The model the scenario's mock LLM served (the requests' `model`); absent
+   * in a recording made before the exporter wrote it.
+   */
+  model?: string;
   fileEdits: string[];
 }
 

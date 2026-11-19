@@ -466,6 +466,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   return (
     <ActivityTimelineView
       agentName={props.agentName}
+      agentModel={props.agentModel}
       sessionId={props.sessionId}
       leading={props.leading}
       timeline={timeline()}

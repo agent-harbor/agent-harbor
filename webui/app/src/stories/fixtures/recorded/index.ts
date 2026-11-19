@@ -13,7 +13,7 @@ import codexAllEvents from 'ah-recording:codex_all_events';
 import claudeCodeAllEvents from 'ah-recording:claude_code_all_events';
 import webuiFeedCoverage from 'ah-recording:webui_feed_coverage';
 
-import type { SessionEvent } from '@agent-harbor/rest-client';
+import type { Agent, SessionEvent } from '@agent-harbor/rest-client';
 
 import type { RecordedFixture } from './types';
 
@@ -54,6 +54,38 @@ export function recordedFileDiffs(recorded: RecordedFixture): Record<string, str
     diffs[event.file_path] = event.diff_preview ?? '';
   }
   return diffs;
+}
+
+/** The agent type of each recorder agent (`meta.agent`). */
+const AGENT_TYPES: Record<string, string> = { claude: 'claude-code', codex: 'codex' };
+
+/**
+ * The model the run's LLM served: `meta.model`, else the first the LLM
+ * traffic or the wire's requests name (`unknown` is none).
+ */
+export function recordedModel(recorded: RecordedFixture): string | undefined {
+  const named = (model: unknown): model is string =>
+    typeof model === 'string' && model.trim() !== '' && model !== 'unknown';
+  if (named(recorded.meta.model)) return recorded.meta.model;
+  const fromTraffic = recorded.trafficList.exchanges.find(x => x.inference && named(x.model));
+  if (fromTraffic?.model) return fromTraffic.model;
+  for (const event of recorded.wireEvents) {
+    if (event.type === 'llm_request' && named(event.model)) return event.model;
+  }
+  return undefined;
+}
+
+/**
+ * The session's agent as the recording says it: the recorder's agent, its
+ * version and the model the scenario served. No fixture default.
+ */
+export function recordedAgent(recorded: RecordedFixture): Agent {
+  const model = recordedModel(recorded);
+  return {
+    type: AGENT_TYPES[recorded.meta.agent] ?? recorded.meta.agent,
+    version: recorded.meta.agentVersion,
+    ...(model ? { settings: { model } } : {}),
+  };
 }
 
 /** The recording's text, without its escape sequences (the TUI view's .txt download). */

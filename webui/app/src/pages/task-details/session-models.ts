@@ -24,10 +24,12 @@ import { createSignal, type Accessor } from 'solid-js';
 import type { SessionUsageSummary } from '@agent-harbor/rest-client';
 import { formatMicroUsd } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 
-/** One model an agent software can run. */
+/**
+ * One model an agent software can run, by its id: the views name it through
+ * the one mapping (`modelLabel`, assets/model-names.json), the id in its tooltip.
+ */
 export interface ModelChoice {
   id: string;
-  name: string;
 }
 
 /** An agent software (Claude Code, Codex, …) and its models. */
@@ -45,6 +47,7 @@ export interface ModelCatalog {
 
 /** The spend of one model in the session's tree: the main session's and the sub-agents'. */
 export interface ModelSpend {
+  /** The model's id (named through `modelLabel`, the id in the tooltip). */
   model: string;
   /** The model's total, as the cost popup words money (`$0.41`). */
   total: string;

@@ -10,7 +10,7 @@
 
 import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 import { attachmentsNote, createComposerAttachments } from './composer-attachments';
-import { agentDisplayName } from '../../viewmodel/agent-display-name';
+import { agentDisplayName, agentModelId } from '../../viewmodel/agent-display-name';
 import type { StepUpRequirement } from '../../lib/data-access';
 import {
   createSignal,
@@ -1310,6 +1310,8 @@ export function createTaskDetailsPageVM(
   );
   /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
   const agentName = createMemo(() => agentDisplayName(task()?.agent));
+  /** The session's model id: the tooltip of the sender when it names that model. */
+  const agentModel = createMemo(() => agentModelId(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
@@ -2498,6 +2500,7 @@ export function createTaskDetailsPageVM(
     modelSwitch,
     usagePopup: options.usagePopup,
     agentName,
+    agentModel,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,

@@ -36,6 +36,7 @@ import type {
   UsageSummaryEnd,
   UsageSummaryStreamHandlers,
 } from '@agent-harbor/rest-client';
+import { modelLabel, modelTooltip } from '../lib/model-display-name.js';
 
 // =============================================================================
 // Formatting of figures the server computed
@@ -182,6 +183,8 @@ export interface CostPopupFigure {
 export interface PopupRow {
   label: string;
   value: string;
+  /** The label's tooltip (the full model id behind a model's name). */
+  title?: string;
 }
 
 /** A group of rows under a heading. */
@@ -279,13 +282,18 @@ function groupRows(
   figure: CostFigure,
   summary: SessionUsageSummary,
   label: (key: string) => string = key => key,
+  title?: (key: string) => string | undefined,
 ): PopupSection {
   return {
     heading,
-    rows: rows.map(row => ({
-      label: label(row.key),
-      value: `${mark(summary, figure)}${formatMicroUsd(rowMicroUsd(row, figure))}`,
-    })),
+    rows: rows.map(row => {
+      const tooltip = title?.(row.key);
+      return {
+        label: label(row.key),
+        value: `${mark(summary, figure)}${formatMicroUsd(rowMicroUsd(row, figure))}`,
+        ...(tooltip ? { title: tooltip } : {}),
+      };
+    }),
     emptyNote: 'No requests yet',
   };
 }
@@ -360,7 +368,8 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
       history: [...history],
     },
     breakdowns: [
-      groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary),
+      // A model by its name, the full id in the tooltip (assets/model-names.json).
+      groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary, modelLabel, modelTooltip),
       groupRows('By role', summary.cost.byRole, shown, summary, roleLabel),
       {
         heading: 'By token kind (API-equivalent)',
@@ -384,7 +393,9 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
 export interface ContextUsagePopup {
   /** `3% of 1M (33,400 tokens)`, or `null` before a main request completed. */
   occupancy: string | null;
+  /** The model's name (`modelLabel`); its full id is `modelId`, the tooltip. */
   model: string | null;
+  modelId: string | null;
   /** Cached, written, uncached and output tokens of the last main request. */
   tokens: PopupRow[];
   /** `#1  1% → 3%`: the compactions in the order they completed. */
@@ -414,13 +425,14 @@ export function contextUsagePopup(summary: SessionUsageSummary): ContextUsagePop
     value: `${percentOrUnknown(compaction.beforePercent)} → ${percentOrUnknown(compaction.afterPercent)}`,
   }));
   if (!context) {
-    return { occupancy: null, model: null, tokens: [], compactions, notes };
+    return { occupancy: null, model: null, modelId: null, tokens: [], compactions, notes };
   }
   const written =
     context.cacheWrite5mTokens + context.cacheWrite1hTokens + context.cacheWriteDefaultTokens;
   return {
     occupancy: `${context.percent}% of ${windowText(context)} (${formatTokenCount(context.tokens)} tokens)`,
-    model: context.model,
+    model: context.model ? modelLabel(context.model) : context.model,
+    modelId: context.model,
     tokens: [
       { label: 'Cached', value: formatTokenCount(context.cacheReadTokens) },
       { label: 'Written', value: formatTokenCount(written) },

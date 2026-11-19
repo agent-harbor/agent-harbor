@@ -52,6 +52,7 @@ import {
   type JSX,
 } from 'solid-js';
 
+import { modelDisplayName } from '../../lib/model-display-name.js';
 import { createStickToBottom } from '../../lib/stick-to-bottom.js';
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
@@ -114,9 +115,12 @@ export interface ActivityTimelineProps {
    * agent's rows: the April chat-style feed (specs/WebUI-PRD.md, "Cards use a
    * chat-style layout with sender avatar and name"), "Opus 4.7 · edited 3
    * files". Absent: each row is headed by its type label (EDITED, RAN).
-   * The operator's rows are "You".
+   * The operator's rows are "You". A row whose event names the model that
+   * produced it (a sub-agent on another model) is headed by that model.
    */
   agentName?: string | undefined;
+  /** The session's model id: the tooltip of `agentName` when it names that model. */
+  agentModel?: string | undefined;
   /** Session ID to subscribe to for SSE events; explicit undefined clears route ownership. */
   sessionId?: string | undefined;
   /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
@@ -164,6 +168,8 @@ export interface ActivityTimelineProps {
 export interface ActivityTimelineViewProps {
   /** The sender of the agent's rows (see ActivityTimelineProps). */
   agentName?: string | undefined;
+  /** The session's model id, the sender's tooltip (see ActivityTimelineProps). */
+  agentModel?: string | undefined;
   /** Session ID represented by this timeline; explicit undefined denotes no focused session. */
   sessionId?: string | undefined;
   /** The timeline ViewModel instance */
@@ -363,13 +369,17 @@ function renderCardContent(
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>,
   onOpenFileLink?: OpenFileLinkHandler,
   questionsResolved?: boolean,
-  row: { index?: number; agentName?: string | undefined } = {},
+  row: { index?: number; agentName?: string | undefined; agentModel?: string | undefined } = {},
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   // The chat-style row: the agent's name heads its rows, and every other row
-  // gets a faint tint, so the feed reads as a transcript (April design).
+  // gets a faint tint, so the feed reads as a transcript (April design). The
+  // sender is the model that produced the event when the event names one (a
+  // sub-agent on another model), else the session's; its tooltip, the full id.
   const index = row.index;
-  const sender = row.agentName;
+  const ownModel = modelDisplayName(card.model);
+  const sender = ownModel || row.agentName;
+  const senderTitle = ownModel ? card.model : row.agentModel;
   const content = card.content as Record<string, unknown>;
   const linkSpans = content['linkSpans'] as LinkSpan[] | undefined;
 
@@ -383,6 +393,7 @@ function renderCardContent(
         index,
       };
       if (sender !== undefined) thoughtProps.senderName = sender;
+      if (senderTitle !== undefined) thoughtProps.senderTitle = senderTitle;
       if (linkSpans !== undefined) thoughtProps.linkSpans = linkSpans;
       if (onOpenFileLink !== undefined) thoughtProps.onOpenFileLink = onOpenFileLink;
       return <ThoughtCard {...thoughtProps} />;
@@ -411,6 +422,7 @@ function renderCardContent(
         index,
       };
       if (sender !== undefined) ranProps.senderName = sender;
+      if (senderTitle !== undefined) ranProps.senderTitle = senderTitle;
       if (output) ranProps.output = output;
       if (exitCode !== undefined) ranProps.exitCode = exitCode;
       if (pipelineStages !== undefined) ranProps.pipelineStages = pipelineStages;
@@ -440,6 +452,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           index={index}
           {...(sender !== undefined ? { senderName: sender } : {})}
+          {...(senderTitle !== undefined ? { senderTitle } : {})}
         />
       );
     }
@@ -462,6 +475,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           index={index}
           {...(sender !== undefined ? { senderName: sender } : {})}
+          {...(senderTitle !== undefined ? { senderTitle } : {})}
         />
       );
     }
@@ -475,6 +489,7 @@ function renderCardContent(
           isDimmed={isDimmed}
           index={index}
           senderName={sender}
+          senderTitle={senderTitle}
         />
       );
     }
@@ -1057,7 +1072,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                       props.onOpenFileLink,
                       props.questionsResolved,
-                      { index, agentName: props.agentName },
+                      { index, agentName: props.agentName, agentModel: props.agentModel },
                     )}
                   </div>
                 );
@@ -1112,7 +1127,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                     props.onOpenFileLink,
                     props.questionsResolved,
-                    { index, agentName: props.agentName },
+                    { index, agentName: props.agentName, agentModel: props.agentModel },
                   )}
                 </div>
               );
@@ -1518,6 +1533,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
       <div class="flex-1 min-h-0">
         <ActivityTimelineView
           agentName={props.agentName}
+          agentModel={props.agentModel}
           sessionId={props.sessionId}
           leading={props.leading}
           timeline={timeline()}

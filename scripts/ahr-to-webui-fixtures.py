@@ -642,12 +642,26 @@ def main() -> None:
             counts[e["type"]] = counts.get(e["type"], 0) + 1
         return dict(sorted(counts.items()))
 
+    # The model the scenario's mock LLM served: the WebUI names the session's
+    # agent rows after it (no fixture default; the wire's own requests may say
+    # `unknown` when the agent's proxy does not report one).
+    def served_model():
+        named = lambda m: isinstance(m, str) and m.strip() and m != "unknown"
+        for x in listing.get("exchanges", []):
+            if x.get("inference") and named(x.get("model")):
+                return x["model"]
+        for e in wire:
+            if e.get("type") == "llm_request" and named(e.get("model")):
+                return e["model"]
+        return None
+
     meta = {
         "name": a.name,
         "sessionId": session_id,
         "scenario": a.scenario,
         "agent": a.agent,
         "agentVersion": a.agent_version,
+        "model": served_model(),
         "ahVersion": a.ah_version,
         "regenerate": f"just record-webui-fixtures {a.name}",
         "terminal": {

@@ -92,6 +92,7 @@ import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
+import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 /**
  * Whether a session is in a terminal state (Session-Sharing M7: a completed
@@ -256,8 +257,9 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
                 <span
                   class="rounded border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-[11px] text-muted"
                   data-testid="chat-session-model-badge"
+                  title={modelTooltip(props.detail.model)}
                 >
-                  {props.detail.model}
+                  {modelLabel(props.detail.model)}
                 </span>
               </Show>
               <span class="text-[11px] text-muted">
@@ -456,6 +458,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     copyBranchName,
     canCopyBranch,
     agentName,
+    agentModel,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
@@ -776,7 +779,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const modelChip = () =>
     [...modelChips].find(chip => chip.isConnected && chip.getClientRects().length > 0);
   const modelSegment = () => {
-    const name = () => modelSwitch.currentModel()?.name ?? agentName();
+    const current = () => modelSwitch.currentModel()?.id ?? agentModel();
+    const name = () => modelLabel(current()) || agentName();
     return (
       <Show
         when={modelSwitch.available()}
@@ -784,6 +788,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <span
             class="inline-flex items-center px-2 text-xs text-secondary"
             data-testid="usage-model"
+            title={modelTooltip(current())}
           >
             {name()}
           </span>
@@ -792,7 +797,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         <button
           type="button"
           class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
-          title={`Model: ${name()}. Change the session's model`}
+          title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
           data-testid="usage-model"
@@ -818,7 +823,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             {row => (
               <div class="mb-1.5" data-testid="spend-by-model-row">
                 <div class="flex justify-between gap-3">
-                  <span class="text-heading">{row.model}</span>
+                  <span class="text-heading" title={modelTooltip(row.model)}>
+                    {modelLabel(row.model)}
+                  </span>
                   <span class="font-mono text-heading">{row.total}</span>
                 </div>
                 <For each={row.parts}>
@@ -1366,6 +1373,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       {ownerSessionId => (
                         <ActivityTimeline
                           agentName={agentName()}
+                          agentModel={agentModel()}
                           sessionId={ownerSessionId}
                           subscribeToSessionEvents={events}
                           sessionStatus={focusedSessionStatus()!}

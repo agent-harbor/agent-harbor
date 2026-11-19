@@ -48,6 +48,8 @@ export interface ThoughtCardProps {
   isDimmed?: boolean;
   /** Sender name for the activity card header */
   senderName?: string;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
   /**
    * Click-to-open link spans resolved for this thought text (activity spans,
    * char ranges into `thought`). When present, the thought renders as
@@ -288,6 +290,7 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
       type="thought"
       title="Thinking..."
       senderName={props.senderName}
+      senderTitle={props.senderTitle}
       actionLabel="thinking"
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
