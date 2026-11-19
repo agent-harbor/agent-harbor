@@ -2054,10 +2054,124 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_api_key_file_owned_by_another_user_is_refused() {
-        let problem = key_file_access_problem(0o100600, 1000, 0).expect("another user's");
+        let problem = key_file_access_problem(0o100600, 1000, 0, false).expect("another user's");
         assert!(problem.contains("owned by uid 1000"), "{problem}");
-        assert!(key_file_access_problem(0o100600, 1000, 1000).is_none());
-        assert!(key_file_access_problem(0o100640, 1000, 1000).is_some());
+        let problem = key_file_access_problem(0o100400, 1000, 986, true).expect("another user's");
+        assert!(problem.contains("owned by uid 1000"), "{problem}");
+        assert!(key_file_access_problem(0o100600, 1000, 1000, false).is_none());
+        assert!(key_file_access_problem(0o100640, 1000, 1000, false).is_some());
+    }
+
+    /// systemd's `LoadCredential=` file is root's, mode 0400, and readable by
+    /// the service user through an ACL whose mask `stat` shows as group read
+    /// (0440). Root can rewrite any file anyway, so a root-owned key is the
+    /// server's to use; group read is accepted only in the credentials
+    /// directory, where it is that mask (decision: operator via
+    /// agent-upgrades, 2026-11-19).
+    #[cfg(unix)]
+    #[test]
+    fn a_root_owned_systemd_credential_is_accepted() {
+        assert_eq!(key_file_access_problem(0o100400, 0, 986, true), None);
+        assert_eq!(key_file_access_problem(0o100440, 0, 986, true), None);
+        assert_eq!(key_file_access_problem(0o100400, 0, 986, false), None);
+        assert_eq!(key_file_access_problem(0o100600, 986, 986, true), None);
+        // Group read outside the credentials directory is a real group's.
+        assert!(key_file_access_problem(0o100440, 0, 986, false).is_some());
+        // Only a root-owned credential's group bits are systemd's ACL mask.
+        assert!(key_file_access_problem(0o100440, 986, 986, true).is_some());
+    }
+
+    /// Writable by its group, executable by its group, or accessible to
+    /// others: refused wherever the file is and whoever owns it.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_or_world_accessible_key_file_is_refused() {
+        for (mode, owner) in [
+            (0o100460, 0),
+            (0o100420, 0),
+            (0o100450, 0),
+            (0o100404, 0),
+            (0o100401, 0),
+            (0o100620, 986),
+            (0o100604, 986),
+        ] {
+            for in_credentials_dir in [true, false] {
+                let problem = key_file_access_problem(mode, owner, 986, in_credentials_dir)
+                    .unwrap_or_else(|| panic!("mode {mode:o} owner {owner} accepted"));
+                assert!(problem.contains("group or others"), "{problem}");
+            }
+        }
+    }
+
+    /// A key file is in the credentials directory only when it is directly
+    /// in the directory `$CREDENTIALS_DIRECTORY` names, after symbolic links
+    /// are resolved: a link there to a file elsewhere is not, nor is a file
+    /// in a subdirectory, and a relative or unset variable names nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_is_in_the_credentials_directory_only_directly() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let creds = root.path().join("credentials");
+        std::fs::create_dir(&creds).unwrap();
+        std::fs::create_dir(creds.join("sub")).unwrap();
+        for file in [
+            creds.join("api-key"),
+            creds.join("sub/api-key"),
+            root.path().join("elsewhere"),
+        ] {
+            std::fs::write(file, "k").unwrap();
+        }
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), creds.join("link")).unwrap();
+        std::os::unix::fs::symlink(creds.join("api-key"), root.path().join("in")).unwrap();
+        let dir = Some(creds.as_os_str());
+        let placed =
+            |path: &std::path::Path| credential_in_directory(path, dir).map(|(file, _)| file);
+        let canonical = std::fs::canonicalize(creds.join("api-key")).unwrap();
+        assert_eq!(placed(&creds.join("api-key")), Some(canonical.clone()));
+        assert_eq!(
+            placed(&creds.join("sub/../api-key")),
+            Some(canonical.clone())
+        );
+        assert_eq!(placed(&root.path().join("in")), Some(canonical));
+        assert_eq!(placed(&creds.join("sub/api-key")), None);
+        assert_eq!(placed(&creds.join("link")), None);
+        assert_eq!(placed(&root.path().join("elsewhere")), None);
+        assert!(credential_in_directory(&creds.join("api-key"), None).is_none());
+        assert!(
+            credential_in_directory(
+                &creds.join("api-key"),
+                Some(std::ffi::OsStr::new("credentials"))
+            )
+            .is_none()
+        );
+    }
+
+    /// Group read is a systemd credential's only in a directory protected as
+    /// systemd makes it: root's, 0500 or 0700 (0550 with its ACL mask), not
+    /// a user's or a group-writable or world-accessible one that
+    /// `$CREDENTIALS_DIRECTORY` happens to name.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_root_protected_directory_is_a_credentials_directory() {
+        for mode in [0o040500, 0o040700, 0o040550, 0o040750] {
+            assert!(credentials_directory_is_protected(mode, 0), "{mode:o}");
+        }
+        assert!(!credentials_directory_is_protected(0o040500, 986));
+        for mode in [0o040770, 0o040720, 0o040705, 0o040701, 0o040755] {
+            assert!(!credentials_directory_is_protected(mode, 0), "{mode:o}");
+        }
+    }
+
+    /// The refusal of a root-owned group-readable key outside the credentials
+    /// directory names the exception, so a unit whose `LoadCredential=` path
+    /// is copied or whose `$CREDENTIALS_DIRECTORY` is missing is diagnosable.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_root_owned_group_readable_key_names_the_credentials_directory() {
+        let problem = key_file_access_problem(0o100440, 0, 986, false).expect("refused");
+        assert!(problem.contains("$CREDENTIALS_DIRECTORY"), "{problem}");
+        let problem = key_file_access_problem(0o100604, 986, 986, false).expect("refused");
+        assert!(!problem.contains("$CREDENTIALS_DIRECTORY"), "{problem}");
     }
 
     /// Of the database names a hosted server refuses, the `AH_*` ones are the
@@ -2436,8 +2550,9 @@ impl ApiKeySources {
 }
 
 /// Read a key file only if it is a regular file (a symbolic link to one is
-/// followed, as a provisioning system's secrets are) that neither its group nor
-/// others can access. Checked on the opened descriptor, so what is checked is
+/// followed, as a provisioning system's secrets are) owned by the server's user
+/// or by root that neither its group nor others can access, but for the group
+/// read of a systemd credential ([`key_file_access_problem`]). Checked on the opened descriptor, so what is checked is
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
 /// server's start. A key anyone else can read is not a credential.
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
@@ -2464,9 +2579,23 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Some(problem) =
-            key_file_access_problem(metadata.mode(), metadata.uid(), unsafe { libc::geteuid() })
-        {
+        // Placing the file resolves its path again: the canonical path must
+        // still name the file that was opened, and the directory must be
+        // protected like systemd's, whose files only root can replace.
+        let in_credentials_dir =
+            credential_in_directory(path, std::env::var_os("CREDENTIALS_DIRECTORY").as_deref())
+                .is_some_and(|(file, dir)| {
+                    credentials_directory_is_protected(dir.mode(), dir.uid())
+                        && std::fs::metadata(file).is_ok_and(|placed| {
+                            placed.dev() == metadata.dev() && placed.ino() == metadata.ino()
+                        })
+                });
+        if let Some(problem) = key_file_access_problem(
+            metadata.mode(),
+            metadata.uid(),
+            unsafe { libc::geteuid() },
+            in_credentials_dir,
+        ) {
             return Err(format!("API key file {} {problem}", path.display()));
         }
     }
@@ -2476,22 +2605,84 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     Ok(raw)
 }
 
-/// Why a key file with this `st_mode` and owner must not be used by `euid`: it
-/// is another user's (who can rewrite it, so a root server would accept a key
-/// that user chose), or its group or others can access it.
+/// Why a key file with this `st_mode` and owner must not be used by `euid`.
+///
+/// - It must be owned by `euid` or by root. Another user could rewrite it, so
+///   a root server would accept a key that user chose; root can rewrite any
+///   file anyway, so a root-owned key is no one else's choice.
+/// - Its group may not write or execute it, and others may not access it.
+/// - Its group may read it only when it is root's and `in_credentials_dir`
+///   (directly in the unit's `$CREDENTIALS_DIRECTORY`). systemd writes a
+///   `LoadCredential=` file as root with mode 0400 and gives the service user
+///   read access through a POSIX ACL entry, and `stat` then reports the ACL
+///   mask in the group bits (systemd `src/core/exec-credential.c`,
+///   `write_credential()`: `fchmod(0400)`, then
+///   `fd_add_uid_acl_permission(uid, ACL_READ)`). The same rule as
+///   `ah_proxy_ca_custody::systemd_credential::file_protection`.
 #[cfg(unix)]
-fn key_file_access_problem(mode: u32, owner: u32, euid: u32) -> Option<String> {
-    if owner != euid {
+fn key_file_access_problem(
+    mode: u32,
+    owner: u32,
+    euid: u32,
+    in_credentials_dir: bool,
+) -> Option<String> {
+    if owner != euid && owner != 0 {
         return Some(format!(
-            "is owned by uid {owner}, not by this server's uid {euid}"
+            "is owned by uid {owner}, neither root nor this server's uid {euid}"
         ));
     }
     let mode = mode & 0o777;
+    if owner == 0 && in_credentials_dir {
+        return (mode & 0o037 != 0).then(|| {
+            format!(
+                "is accessible to its group or others (mode {mode:03o}); a systemd credential's \
+                 group may only read it"
+            )
+        });
+    }
     (mode & 0o077 != 0).then(|| {
+        let credential_hint = if owner == 0 && mode & 0o077 == 0o040 {
+            " (a root-owned file may be group-readable only directly in the unit's \
+             systemd credentials directory, $CREDENTIALS_DIRECTORY)"
+        } else {
+            ""
+        };
         format!(
-            "is accessible to its group or others (mode {mode:03o}); it must be its owner's alone"
+            "is accessible to its group or others (mode {mode:03o}); it must be its owner's \
+             alone{credential_hint}"
         )
     })
+}
+
+/// The canonical path of the file `path` names, with the metadata of
+/// `credentials_dir`, when that file is directly in `credentials_dir`, the
+/// unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`), once
+/// symbolic links are resolved: a link there to a file elsewhere is not in it,
+/// and a link elsewhere to a file there is. A relative directory names nothing
+/// (systemd always sets an absolute one).
+#[cfg(unix)]
+fn credential_in_directory(
+    path: &std::path::Path,
+    credentials_dir: Option<&std::ffi::OsStr>,
+) -> Option<(std::path::PathBuf, std::fs::Metadata)> {
+    let dir = credentials_dir.map(std::path::Path::new).filter(|dir| dir.is_absolute())?;
+    let file = std::fs::canonicalize(path).ok()?;
+    let dir = std::fs::canonicalize(dir).ok()?;
+    if file.parent() != Some(dir.as_path()) {
+        return None;
+    }
+    let dir_metadata = std::fs::metadata(&dir).ok()?;
+    Some((file, dir_metadata))
+}
+
+/// Whether a credentials directory with this `st_mode` and owner is protected
+/// as systemd makes it: root's, writable by no one else and inaccessible to
+/// others (systemd gives the service user access through an ACL, shown in the
+/// group bits). Then only root can replace a file in it, so a file found there
+/// by its canonical path is the one root put there.
+#[cfg(unix)]
+fn credentials_directory_is_protected(mode: u32, owner: u32) -> bool {
+    owner == 0 && mode & 0o027 == 0
 }
 
 /// Auth section of TOML config
