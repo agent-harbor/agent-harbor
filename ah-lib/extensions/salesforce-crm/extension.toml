@@ -19,7 +19,7 @@
 # implemented and tested in process.
 #
 # Not declared yet: the CDC polling adapter on `OpportunityChangeEvent`
-# (decision N), a `service` key on [[credentials]] (decision H). There is no
+# (decision N). There is no
 # `broker_only` field: every connector credential is brokered (decision G).
 name = "salesforce-crm"
 version = "1.0.0"
@@ -39,6 +39,7 @@ args = ["salesforce", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "sf-oauth"
+service = "salesforce"
 kind = "oauth_subscription"
 scopes = ["api", "refresh_token"]
 inject_as = { env = "SALESFORCE_ACCESS_TOKEN" }

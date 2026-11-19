@@ -41,7 +41,8 @@
 //!
 //! Not covered here: the OAuth refresh-and-reseal test
 //! (`the_broker_refreshes_an_expired_oauth_token_and_reseals_it`), which needs
-//! the vault binding load that operator decision H still blocks.
+//! the vault binding load of `ah-cli`'s `broker_bridge` and so lives in
+//! `crates/ah-cli/tests/connector_broker_vault.rs`.
 
 #![cfg(unix)]
 

@@ -122,7 +122,7 @@ describe('the inbox in the status bar (operator, 2026-11-18)', () => {
     const nav = screen.getByTestId('inbox-navigation');
     expect(nav.getAttribute('data-placement')).toBe('above');
     // The bar's one line: 20 px controls.
-    expect(screen.getByTestId('inbox-prev').className.split(/\s+/)).toContain('h-5');
+    expect(screen.queryByTestId('inbox-prev')).toBeNull();
     expect(screen.getByTestId('inbox-next').className.split(/\s+/)).toContain('h-5');
     expect(screen.getByTestId('input-required-trigger').className.split(/\s+/)).toContain('h-5');
     // Fixed to the viewport (the bar clips), its bottom above the controls.
@@ -130,10 +130,10 @@ describe('the inbox in the status bar (operator, 2026-11-18)', () => {
     expect(list.className).not.toContain('top-full');
     expect(list.style.bottom).toMatch(/px$/);
     expect(list.style.maxHeight).toMatch(/px$/);
-    // The accessible names and the shortcuts' hints stay.
-    expect(screen.getByTestId('inbox-prev').getAttribute('aria-label')).toBe('Previous inbox item');
-    expect(screen.getByTestId('inbox-next').getAttribute('title')).toBe(
-      'Next item waiting for you (Alt+])',
+    // The button names the action and its shortcut.
+    expect(screen.getByTestId('inbox-next').getAttribute('aria-label')).toBe(
+      'Next in inbox (Alt+])',
     );
+    expect(screen.getByTestId('inbox-next').getAttribute('aria-keyshortcuts')).toBe('Alt+]');
   });
 });

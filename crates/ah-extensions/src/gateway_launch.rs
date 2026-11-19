@@ -622,7 +622,7 @@ mod tests {
     /// `STRIPE_FINANCE_TOML` with a declared credential.
     fn with_credential(manifest: &str) -> String {
         format!(
-            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
+            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
         )
     }
 

@@ -159,6 +159,24 @@ The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-di
   session TUI's navigation order
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
 
+<a id="r13-conversations-and-initiatives-head-the-tree--proposed-2026-11-18"></a>
+
+### R13: Conversations and active branches head the tree (decided 2026-11-18 and 2026-11-19)
+
+- The tree of R12 is ordered as the WebUI's home tree
+  ([WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)):
+  New Conversation, the Manager conversations (active, then settled and
+  dimmed), then the active branches, each with every live session under it,
+  expandable down to sub-sessions and sub-agents as R12 shows them; a row shows
+  its state, its title and its sub-session count.
+- The tree is the left pane of the TUI's home
+  ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)). Maximizing it
+  (`keys:toggle-sidebar-fullscreen`) reflows its rows into cards; this
+  dashboard, the card grid of R1 with the managers row of R11, is a screen of
+  its own opened by `keys:open-dashboard` (WHOME-AREQ1, WHOME-AREQ3).
+- Enter on a conversation opens it in the centre pane; `keys:settle-conversation`
+  settles or reopens it ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md)).
+
 ## Verification
 
 See `TUI-Dashboard-UX.plan.org` for concrete, greppable tests and their passing/failing
