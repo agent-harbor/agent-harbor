@@ -5337,7 +5337,7 @@
             "items": {
               "$ref": "#/components/schemas/BudgetAncestorTopUp"
             },
-            "description": "Explicit top-ups of ancestor levels, at most one per level and unit.\nRequired for every level whose ceiling would otherwise trip again on\nthe resumed session's next turn\n([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]), and refused for any other\n([`SPEND_TOP_UP_NOT_REQUIRED`])."
+            "description": "Explicit top-ups of the session's other ceilings, at most one per\nlevel and unit. Required for every level with a ceiling, other than\nthe tripped one, that would otherwise trip again on the resumed\nsession's next turn ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]), and refused\nfor any other ([`SPEND_TOP_UP_NOT_REQUIRED`])."
           },
           "unit": {
             "$ref": "#/components/schemas/BudgetTopUpUnit",
@@ -5366,7 +5366,7 @@
             "items": {
               "$ref": "#/components/schemas/BudgetRaisedAncestor"
             },
-            "description": "The ancestor ceilings raised with it by the request's explicit\ntop-ups, each with its own audit row."
+            "description": "The other ceilings raised with it by the request's explicit top-ups\n(an ancestor level's, a narrower level's or another window of the\ntripped level), each with its own audit row. The field keeps its\nround D name."
           },
           "approvedBy": {
             "type": "string",
@@ -6159,8 +6159,9 @@
       },
       "BudgetAncestorLevel": {
         "type": "string",
-        "description": "A level of the spend hierarchy above a tripped ceiling, which an approval\ntops up explicitly ([`BudgetAncestorTopUp`]). The hierarchy, broadest\nfirst, is the organization, the department, the role, the campaign and\nthe branch (session); each level is an ancestor of every level after it.\nThe branch is the narrowest, so it is never an ancestor.",
+        "description": "A level of the spend hierarchy whose ceilings an approval tops up\nexplicitly ([`BudgetAncestorTopUp`]). The hierarchy, broadest first, is\nthe organization, the department, the role, the campaign and the branch\n(session). Round D took top-ups of the levels above the tripped ceiling\nonly, hence the type's name; since round D2 any level with a ceiling\nthat would trip again takes one, the branch and the tripped level itself\n(for its other windows) included.",
         "enum": [
+          "branch",
           "campaign",
           "role",
           "department",
@@ -6169,7 +6170,7 @@
       },
       "BudgetAncestorTopUp": {
         "type": "object",
-        "description": "An explicit top-up of one ancestor level, in one unit\n(`--top-up <level>=<delta>`): it raises each of that level's ceilings in\nthat unit that would otherwise trip again on the resumed session's next\nturn, each with its own `spend_budget_overrides` row.",
+        "description": "An explicit top-up of one level, in one unit\n(`--top-up <level>=<delta>`): it raises each of that level's ceilings in\nthat unit, other than the tripped one, that would otherwise trip again on\nthe resumed session's next turn, each by the same amount and with its own\n`spend_budget_overrides` row.",
         "required": [
           "level",
           "unit",
@@ -6179,12 +6180,16 @@
           "amount": {
             "type": "integer",
             "format": "int64",
-            "description": "The top-up, added to the ceiling: microdollars for `usd`, tokens for\n`tokens`. Positive.",
+            "description": "Microdollars for `usd`, tokens for `tokens`. Positive.",
             "minimum": 0
           },
           "level": {
             "$ref": "#/components/schemas/BudgetAncestorLevel",
             "description": "The level."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BudgetTopUpMode",
+            "description": "Whether [`Self::amount`] is added to the ceiling (`add`, the default\nwhen the field is absent, as round D sent it) or is the new ceiling\n(`set`, USD only). A new ceiling must be above both the window's\nspend and the ceiling in force, is recorded as the difference, and\nis refused when the level has more than one ceiling in the unit that\nwould trip again."
           },
           "unit": {
             "$ref": "#/components/schemas/BudgetTopUpUnit",
@@ -6246,7 +6251,7 @@
       },
       "BudgetRaisedAncestor": {
         "type": "object",
-        "description": "An ancestor ceiling an approval raised.",
+        "description": "A ceiling other than the tripped one that an approval raised.",
         "required": [
           "overrideId",
           "level",
@@ -6261,7 +6266,7 @@
           "delta": {
             "type": "integer",
             "format": "int64",
-            "description": "The top-up, in the unit's integer.",
+            "description": "The top-up, in the unit's integer (an absolute top-up's difference\nfrom the ceiling in force).",
             "minimum": 0
           },
           "level": {
@@ -6280,7 +6285,7 @@
           },
           "scope": {
             "type": "string",
-            "description": "The ceiling's scope (`campaign`, `role:<id>`, `department:<id>`,\n`org`)."
+            "description": "The ceiling's scope (`branch`, `campaign`, `role:<id>`,\n`department:<id>`, `org`)."
           },
           "spent": {
             "type": "integer",
@@ -28595,7 +28600,7 @@
             "items": {
               "$ref": "#/components/schemas/SpendTopUpGap"
             },
-            "description": "For [`SPEND_ANCESTOR_TOP_UP_REQUIRED`]: every ancestor level that\nwould trip again, with its minimum top-up."
+            "description": "For [`SPEND_ANCESTOR_TOP_UP_REQUIRED`]: every level with a ceiling,\nother than the tripped one, that would trip again, with its minimum\ntop-up."
           }
         }
       },
@@ -28643,7 +28648,7 @@
       },
       "SpendTopUpGap": {
         "type": "object",
-        "description": "An ancestor level that would trip again after an approval, with the\nsmallest top-up that clears it ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]).",
+        "description": "A level with a ceiling, other than the tripped one, that would trip again\nafter an approval, with the smallest top-up that clears it\n([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]). A level with several such ceilings\nin the unit (the organization's week and month) is one gap: its minimum\nis the largest of theirs, and one top-up of that amount raises each.",
         "required": [
           "level",
           "unit",
@@ -28657,7 +28662,7 @@
           "minimum": {
             "type": "integer",
             "format": "int64",
-            "description": "The smallest top-up, in the unit's integer (microdollars or tokens),\nthat brings the level's spend below the hard threshold of each of its\nceilings in the unit: `spent * 100 < (ceiling + minimum) *\nhard_limit_percent`.",
+            "description": "The smallest top-up, in the unit's integer (microdollars or tokens),\nthat brings each of the level's re-tripping ceilings in the unit below\nits hard threshold: `spent * 100 < (ceiling + minimum) *\nhard_limit_percent` for every one of them.",
             "minimum": 0
           },
           "unit": {

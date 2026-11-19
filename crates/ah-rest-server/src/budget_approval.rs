@@ -17,12 +17,16 @@
 //!    window and unit, the ceiling in force and what was spent. A task's
 //!    approval takes the one ceiling its paused sessions stand on.
 //! 2. **The top-up.** It must be in the ceiling's unit and raise it: `add`
-//!    by a positive amount, or `set` above both the ceiling and the spend.
-//!    Its explicit ancestor top-ups (`topUps`, `--top-up <level>=<delta>`)
-//!    are positive, one per level and unit, and each of a level above the
-//!    tripped one ([`ancestor_top_ups`]). The ancestor ceilings are every
-//!    policy cap of such a level that the session's next turn is weighed
-//!    against ([`ancestor_ceilings`]); none is ever raised automatically.
+//!    by a positive amount, or `set` above both the ceiling and the spend,
+//!    and fit the ledger's signed 64-bit integer. Its explicit top-ups of
+//!    other levels (`topUps`, `--top-up <level>=<delta>`) are positive, fit
+//!    the same integer, and are one per level and unit ([`explicit_top_ups`]).
+//!    The other ceilings are every policy cap the session's next turn is
+//!    weighed against, at any level, except the tripped one
+//!    ([`other_ceilings`]): an ancestor level's, a narrower level's and the
+//!    tripped level's other windows. None is ever raised automatically. A
+//!    `set` top-up of a level is resolved to its difference from the one
+//!    ceiling of that level it raises ([`resolve_top_ups`]).
 //! 3. **Who approves.** The organization context is resolved as for every
 //!    session decision (`crate::config::resolve_session_org_context`). With
 //!    no `[org]` the workspace is solo and its operator holds unlimited
@@ -40,12 +44,12 @@
 //! 4. **The transaction** ([`ah_local_db::SpendLedgerStore::approve_budget`]):
 //!    the `spend_budget_overrides` audit row is written, then checked
 //!    against a concurrent approval of the same pause and the window's spend
-//!    against the raised ceiling's hard threshold. Every ancestor ceiling that
+//!    against the raised ceiling's hard threshold. Every other ceiling that
 //!    would trip again must have an explicit top-up of its level that clears
-//!    it (`409 spend_ancestor_top_up_required`, naming each level's minimum),
-//!    and a top-up of a level that would not is refused
-//!    (`422 spend_top_up_not_required`); each raised ancestor gets its own
-//!    row of the same approval. The approver's month approvals, this one
+//!    it (`409 spend_ancestor_top_up_required`, naming each level's minimum,
+//!    the largest over the level's re-tripping windows), and a top-up of a
+//!    level that would not is refused (`422 spend_top_up_not_required`);
+//!    each raised ceiling gets its own row of the same approval. The approver's month approvals, this one
 //!    charged its largest single top-up, are checked against their envelope.
 //!    A failed check writes nothing.
 //! 5. **The gates honour it.** The ceiling is never stored as a number:
@@ -55,7 +59,7 @@
 //!    ([`ah_spend_gate::SpendGate::effective_limits`]), so the resumed
 //!    session's next turn is admitted.
 //! 6. **Resume.** Every session of the organization paused on the same
-//!    ceiling, or on a raised ancestor ceiling
+//!    ceiling, or on another ceiling the approval raised
 //!    ([`crate::budget_pause::pause_key`]), leaves `paused_by_budget`
 //!    in one conditional write each
 //!    ([`crate::models::SessionStore::transition_session_status`]), gets
@@ -73,7 +77,7 @@ use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
 use ah_local_db::{
     BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
     BudgetApprovalOutcome, BudgetCeilingBase, SpendApprovalUnit, SpendLedgerStore, SpendRollupKey,
-    SpendTurnScopes, TenantContext,
+    SpendTurnScopes, TenantContext, below_hard_threshold,
 };
 use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
 use ah_rest_api_contract::budget_approval::{
@@ -414,7 +418,7 @@ fn solo_operator(mode: crate::config::DeploymentMode, caller: &Caller, org_id: &
 /// `units` are the units of every ceiling the approval raises: a token
 /// top-up of any of them needs an unlimited envelope. The `spend.approve`
 /// grant is not scoped by level, so holding it covers every level the
-/// approval raises (the tripped one and each ancestor).
+/// approval raises (the tripped one and each level it tops up explicitly).
 async fn authorize(
     state: &AppState,
     caller: &Caller,
@@ -582,6 +586,16 @@ fn top_up_delta(
     pause: &BudgetPauseState,
     in_force: u64,
 ) -> ServerResult<u64> {
+    // The ledger stores an amount as a signed 64-bit integer; a larger one
+    // is the caller's error (an invalid delta), not the server's.
+    if i64::try_from(request.amount).is_err() {
+        return Err(invalid(format!(
+            "the top-up of the tripped {} {} ceiling is too large: an amount is at most {}",
+            pause.scope,
+            pause.window,
+            i64::MAX
+        )));
+    }
     let delta = match request.mode {
         BudgetTopUpMode::Add => request.amount,
         BudgetTopUpMode::Set => {
@@ -730,23 +744,9 @@ pub async fn approve_task_budget(
     approve(&state, &tenant_ctx, &caller, first, request).await.map(Json)
 }
 
-/// How broad a level of the spend hierarchy is: the organization, a
-/// department, a role, a campaign, a branch, broadest first
-/// (`specs/Spend-Circuit-Breakers.md` § "Goals": "organization,
-/// department/team, role, campaign, and branch scopes"). A level is an
-/// ancestor of every level after it.
-fn level_rank(kind: SpendScopeKind) -> u8 {
-    match kind {
-        SpendScopeKind::Org => 0,
-        SpendScopeKind::Department => 1,
-        SpendScopeKind::Role => 2,
-        SpendScopeKind::Campaign => 3,
-        SpendScopeKind::Branch => 4,
-    }
-}
-
 fn level_kind(level: BudgetAncestorLevel) -> SpendScopeKind {
     match level {
+        BudgetAncestorLevel::Branch => SpendScopeKind::Branch,
         BudgetAncestorLevel::Campaign => SpendScopeKind::Campaign,
         BudgetAncestorLevel::Role => SpendScopeKind::Role,
         BudgetAncestorLevel::Department => SpendScopeKind::Department,
@@ -754,15 +754,14 @@ fn level_kind(level: BudgetAncestorLevel) -> SpendScopeKind {
     }
 }
 
-/// The ancestor level of a scope kind; `None` for a branch, which is never
-/// one.
-fn kind_level(kind: SpendScopeKind) -> Option<BudgetAncestorLevel> {
+/// The level of a scope kind, as `--top-up` and `topUps` name it.
+fn kind_level(kind: SpendScopeKind) -> BudgetAncestorLevel {
     match kind {
-        SpendScopeKind::Campaign => Some(BudgetAncestorLevel::Campaign),
-        SpendScopeKind::Role => Some(BudgetAncestorLevel::Role),
-        SpendScopeKind::Department => Some(BudgetAncestorLevel::Department),
-        SpendScopeKind::Org => Some(BudgetAncestorLevel::Org),
-        SpendScopeKind::Branch => None,
+        SpendScopeKind::Branch => BudgetAncestorLevel::Branch,
+        SpendScopeKind::Campaign => BudgetAncestorLevel::Campaign,
+        SpendScopeKind::Role => BudgetAncestorLevel::Role,
+        SpendScopeKind::Department => BudgetAncestorLevel::Department,
+        SpendScopeKind::Org => BudgetAncestorLevel::Org,
     }
 }
 
@@ -792,18 +791,17 @@ fn top_up_text(unit: SpendApprovalUnit, value: u64) -> String {
     }
 }
 
-/// The request's explicit ancestor top-ups, checked against the tripped
-/// level: positive, one per level and unit, and each of a level above the
-/// tripped one (`spend_top_up_not_required` otherwise).
-fn ancestor_top_ups(
+/// The request's explicit top-ups of other levels, checked on their own:
+/// positive, within the ledger's signed 64-bit integer, and one per level
+/// and unit (`spend_top_up_invalid` otherwise). Which levels need one, and
+/// whether a `set` amount is a valid new ceiling, depends on the ceilings
+/// ([`resolve_top_ups`] and the ledger transaction).
+fn explicit_top_ups(
     request: &ApproveBudgetRequest,
-    tripped: SpendScopeKind,
-    pause: &BudgetPauseState,
-) -> ServerResult<Vec<BudgetAncestorTopUp>> {
-    let mut top_ups: Vec<BudgetAncestorTopUp> = Vec::with_capacity(request.top_ups.len());
+) -> ServerResult<Vec<ah_rest_api_contract::BudgetAncestorTopUp>> {
+    let mut top_ups: Vec<ah_rest_api_contract::BudgetAncestorTopUp> =
+        Vec::with_capacity(request.top_ups.len());
     for top_up in &request.top_ups {
-        let level = level_kind(top_up.level);
-        let unit = ledger_unit(top_up.unit);
         if top_up.amount == 0 {
             return Err(invalid(format!(
                 "the top-up of the {} level must be positive",
@@ -818,43 +816,41 @@ fn ancestor_top_ups(
                 top_up.level.as_str()
             )));
         }
-        if top_ups.iter().any(|earlier| earlier.level == level && earlier.unit == unit) {
+        if top_up.mode == BudgetTopUpMode::Set && top_up.unit == BudgetTopUpUnit::Tokens {
+            // The `--approve-budget` grammar has no absolute token ceiling.
+            return Err(invalid(format!(
+                "the top-up of the {} level sets a token ceiling, which no approval does: give \
+                 an addition (+2M-tokens)",
+                top_up.level.as_str()
+            )));
+        }
+        if top_ups
+            .iter()
+            .any(|earlier| earlier.level == top_up.level && earlier.unit == top_up.unit)
+        {
             return Err(invalid(format!(
                 "the {} level is topped up twice in {}: give one top-up per level and unit",
                 top_up.level.as_str(),
-                unit.as_str()
+                top_up.unit.as_str()
             )));
         }
-        if level_rank(level) >= level_rank(tripped) {
-            return Err(refusal(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                SPEND_TOP_UP_NOT_REQUIRED,
-                format!(
-                    "the {} level is not above the tripped {} {} ceiling, so it takes no explicit \
-                     top-up: the tripped ceiling's own top-up is the approval's amount",
-                    top_up.level.as_str(),
-                    pause.scope,
-                    pause.window
-                ),
-                None,
-            ));
-        }
-        top_ups.push(BudgetAncestorTopUp {
-            level,
-            unit,
-            delta: top_up.amount,
-        });
+        top_ups.push(*top_up);
     }
     Ok(top_ups)
 }
 
-/// Every ancestor ceiling of `paused`'s session: each capped unit of each
-/// policy cap of a level above `tripped` that a turn of the session is
-/// weighed against, in the window instance its next turn falls in (now).
-async fn ancestor_ceilings(
+/// Every other ceiling of `paused`'s session: each capped unit of each
+/// policy cap a turn of the session is weighed against, at any level, in
+/// the window instance its next turn falls in (now), except the tripped
+/// ceiling itself (the window at `tripped` in `tripped_unit`). That is an
+/// ancestor level's ceiling, a narrower level's (the session's own when the
+/// campaign tripped), and another window or unit of the tripped level (the
+/// organization's month when its day tripped).
+async fn other_ceilings(
     state: &AppState,
     paused: &PausedSession,
-    tripped: SpendScopeKind,
+    tripped: &SpendRollupKey,
+    tripped_unit: SpendApprovalUnit,
     now_ms: i64,
 ) -> ServerResult<Vec<BudgetAncestorCeiling>> {
     let role = crate::spend_dispatch::session_role(&paused.session);
@@ -868,11 +864,8 @@ async fn ancestor_ceilings(
         session_id: paused.session.id.clone(),
         role,
     };
-    let mut ancestors = Vec::new();
+    let mut ceilings = Vec::new();
     for limit in limits {
-        if level_rank(limit.scope_kind) >= level_rank(tripped) {
-            continue;
-        }
         let Some(key) = scopes.rollup_key(limit.scope_kind, &limit.scope_id, limit.window, now_ms)
         else {
             continue;
@@ -881,24 +874,196 @@ async fn ancestor_ceilings(
             (SpendApprovalUnit::Usd, limit.usd_microdollars),
             (SpendApprovalUnit::Tokens, limit.tokens),
         ] {
-            if let Some(policy_cap) = cap {
-                ancestors.push(BudgetAncestorCeiling {
-                    level: limit.scope_kind,
-                    key: key.clone(),
-                    unit,
-                    policy_cap,
-                    hard_limit_percent: limit.hard_limit_percent,
-                });
+            let Some(policy_cap) = cap else {
+                continue;
+            };
+            if key == *tripped && unit == tripped_unit {
+                continue;
             }
+            ceilings.push(BudgetAncestorCeiling {
+                level: limit.scope_kind,
+                key: key.clone(),
+                unit,
+                policy_cap,
+                hard_limit_percent: limit.hard_limit_percent,
+            });
         }
     }
-    Ok(ancestors)
+    Ok(ceilings)
 }
 
-/// The refusal of an approval that would leave ancestor ceilings tripping
-/// again: `409 spend_ancestor_top_up_required` naming each level and its
-/// minimum, or `422 spend_top_up_invalid` when a level's hard threshold is
-/// 0%, which no top-up clears.
+/// One ceiling of a level as it stands now: the window's committed spend,
+/// the ceiling in force (the policy's cap plus the window's approved
+/// top-ups) and its hard threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    spent: u64,
+    in_force: u64,
+    hard_limit_percent: u8,
+}
+
+impl Standing {
+    /// Whether the resumed session's next turn would trip it again.
+    fn trips_again(&self) -> bool {
+        !below_hard_threshold(self.spent, self.in_force, self.hard_limit_percent)
+    }
+}
+
+/// The refusal of a top-up of `level` in `unit` that raises nothing:
+/// `422 spend_top_up_not_required`. `bound` says whether the session has
+/// such a ceiling at all (it does, and none would trip again); `tripped`
+/// says whether the level and unit are the tripped ceiling's, whose own
+/// top-up is the approval's amount.
+fn not_required(level: &str, unit: &str, bound: bool, tripped: bool) -> ServerError {
+    let detail = if bound {
+        format!(
+            "no {unit} ceiling of the {level} level would trip again after this approval, so it \
+             takes no top-up; nothing was written"
+        )
+    } else if tripped {
+        format!(
+            "the session has no {unit} ceiling at the {level} level other than the tripped one, \
+             whose top-up is the approval's own amount (--approve-budget), so there is nothing \
+             else to top up; nothing was written"
+        )
+    } else {
+        format!(
+            "the session has no {unit} ceiling at the {level} level, so there is nothing to top \
+             up; nothing was written"
+        )
+    };
+    refusal(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        SPEND_TOP_UP_NOT_REQUIRED,
+        detail,
+        None,
+    )
+}
+
+/// The addition an absolute top-up of `amount` (a new ceiling) of `level`
+/// stands for, given how each of the level's ceilings in the unit stands
+/// now (`standing`), as `--approve-budget`'s absolute form is read: it must
+/// be above both the window's spend and the ceiling in force, and it is
+/// recorded as the difference from the ceiling in force.
+///
+/// The ceiling it sets is the one of the level that would trip again. When
+/// several would (the organization's week and month), one new ceiling
+/// cannot be each of theirs while one amount raises them all (the
+/// operator's answer of 2026-11-18), so the top-up is refused and an
+/// addition is asked for instead (`422 spend_top_up_invalid`). When none
+/// would, it is `422 spend_top_up_not_required`.
+fn absolute_top_up(
+    level: &str,
+    unit: SpendApprovalUnit,
+    amount: u64,
+    standing: &[Standing],
+    tripped_level_and_unit: bool,
+) -> ServerResult<u64> {
+    let again: Vec<&Standing> = standing.iter().filter(|ceiling| ceiling.trips_again()).collect();
+    let ceiling = match again.as_slice() {
+        [] => {
+            return Err(not_required(
+                level,
+                unit.as_str(),
+                !standing.is_empty(),
+                tripped_level_and_unit,
+            ));
+        }
+        [one] => *one,
+        several => {
+            return Err(invalid(format!(
+                "{} sets one new ceiling for the {level} level, but {} of its {} ceilings would \
+                 trip again and one new ceiling cannot be each of theirs: give an addition \
+                 (--top-up {level}=+<amount>), which raises each of them by the same amount",
+                top_up_text(unit, amount).trim_start_matches('+'),
+                several.len(),
+                unit.as_str()
+            )));
+        }
+    };
+    let new_ceiling = top_up_text(unit, amount);
+    let new_ceiling = new_ceiling.trim_start_matches('+');
+    if amount <= ceiling.spent {
+        return Err(invalid(format!(
+            "a new {level} ceiling of {new_ceiling} is not above the {} its window already spent",
+            display(unit.as_str(), ceiling.spent)
+        )));
+    }
+    if amount <= ceiling.in_force {
+        return Err(invalid(format!(
+            "a new {level} ceiling of {new_ceiling} is not above the {} ceiling in force",
+            display(unit.as_str(), ceiling.in_force)
+        )));
+    }
+    Ok(amount - ceiling.in_force)
+}
+
+/// The request's explicit top-ups as the ledger takes them: an addition
+/// stays one, and a `set` (a new ceiling) becomes its difference from the
+/// ceiling in force of the one ceiling of its level it raises
+/// ([`absolute_top_up`]), read from the ledger now, as the tripped
+/// ceiling's own `set` is ([`ceiling_now`]). The transaction then checks
+/// every resolved amount against each ceiling's minimum.
+async fn resolve_top_ups(
+    state: &AppState,
+    org_id: &str,
+    tripped: (SpendScopeKind, SpendApprovalUnit),
+    ceilings: &[BudgetAncestorCeiling],
+    requested: &[ah_rest_api_contract::BudgetAncestorTopUp],
+) -> ServerResult<Vec<BudgetAncestorTopUp>> {
+    let store = SpendLedgerStore::new(state.db.pool());
+    let ledger = |error: ah_local_db::Error| {
+        ServerError::Internal(format!("reading the spend ledger: {error}"))
+    };
+    let mut resolved = Vec::with_capacity(requested.len());
+    for top_up in requested {
+        let level = level_kind(top_up.level);
+        let unit = ledger_unit(top_up.unit);
+        let delta = match top_up.mode {
+            BudgetTopUpMode::Add => top_up.amount,
+            BudgetTopUpMode::Set => {
+                let mut standing = Vec::new();
+                for ceiling in
+                    ceilings.iter().filter(|ceiling| ceiling.level == level && ceiling.unit == unit)
+                {
+                    let (approved_usd, approved_tokens) =
+                        store.override_totals(org_id, &ceiling.key).await.map_err(ledger)?;
+                    let rollup = store.rollup(org_id, &ceiling.key).await.map_err(ledger)?;
+                    let (approved, spent) = match unit {
+                        SpendApprovalUnit::Usd => (
+                            approved_usd,
+                            rollup.map_or(0, |rollup| rollup.spent_microdollars),
+                        ),
+                        SpendApprovalUnit::Tokens => (
+                            approved_tokens,
+                            rollup.map_or(0, |rollup| rollup.spent_tokens),
+                        ),
+                    };
+                    standing.push(Standing {
+                        spent,
+                        in_force: ceiling.policy_cap.saturating_add(approved),
+                        hard_limit_percent: ceiling.hard_limit_percent,
+                    });
+                }
+                absolute_top_up(
+                    top_up.level.as_str(),
+                    unit,
+                    top_up.amount,
+                    &standing,
+                    (level, unit) == tripped,
+                )?
+            }
+        };
+        resolved.push(BudgetAncestorTopUp { level, unit, delta });
+    }
+    Ok(resolved)
+}
+
+/// The refusal of an approval that would leave other ceilings of the
+/// session tripping again: `409 spend_ancestor_top_up_required` naming each
+/// level and its minimum (the largest over its re-tripping ceilings in the
+/// unit), or `422 spend_top_up_invalid` when a level's hard threshold is 0%,
+/// which no top-up clears.
 fn ancestor_gaps_refusal(
     pause: &BudgetPauseState,
     unit: SpendApprovalUnit,
@@ -907,7 +1072,7 @@ fn ancestor_gaps_refusal(
 ) -> ServerError {
     let mut wire = Vec::with_capacity(gaps.len());
     for gap in gaps {
-        let (Some(level), Some(minimum)) = (kind_level(gap.level), gap.minimum) else {
+        let Some(minimum) = gap.minimum else {
             return invalid(format!(
                 "the {} ceiling in {} stands at its hard threshold, which is 0%, so no top-up \
                  clears it and the session cannot resume until the policy changes",
@@ -916,7 +1081,7 @@ fn ancestor_gaps_refusal(
             ));
         };
         wire.push(SpendTopUpGap {
-            level,
+            level: kind_level(gap.level),
             unit: wire_unit(gap.unit),
             minimum,
         });
@@ -942,10 +1107,11 @@ fn ancestor_gaps_refusal(
         })
         .collect();
     let detail = format!(
-        "approving {} on the {} {} ceiling alone leaves ancestor ceilings at their hard \
-         threshold, so the session would be paused again on its next turn: {}. Approve again \
-         with an explicit top-up of each level (`{}` with `ah session resume`, or `topUps` in \
-         the request); nothing was written",
+        "approving {} on the {} {} ceiling alone leaves other ceilings of the session at their \
+         hard threshold, so the session would be paused again on its next turn: {}. Approve \
+         again with an explicit top-up of each level, which raises each of its ceilings that \
+         would trip again by that amount (`{}` with `ah session resume`, or `topUps` in the \
+         request); nothing was written",
         top_up_text(unit, delta),
         pause.scope,
         pause.window,
@@ -963,7 +1129,7 @@ fn ancestor_gaps_refusal(
     }
 }
 
-/// Steps 2 to 6 of the module docs for `paused`'s ceiling, and the ancestor
+/// Steps 2 to 6 of the module docs for `paused`'s ceiling, and the other
 /// ceilings the request tops up explicitly.
 async fn approve(
     state: &AppState,
@@ -991,14 +1157,24 @@ async fn approve(
             pause.scope, pause.window, paused.session.id
         ))
     })?;
-    let top_ups = ancestor_top_ups(&request, key.scope_kind, pause)?;
-    let units: Vec<SpendApprovalUnit> =
-        std::iter::once(unit).chain(top_ups.iter().map(|top_up| top_up.unit)).collect();
+    let requested = explicit_top_ups(&request)?;
+    let units: Vec<SpendApprovalUnit> = std::iter::once(unit)
+        .chain(requested.iter().map(|top_up| ledger_unit(top_up.unit)))
+        .collect();
     let approver = authorize(state, caller, &paused.session, &units).await?;
     let (ceiling, hard_limit_percent, in_force) = ceiling_now(state, &paused, &key, unit).await?;
     let delta = top_up_delta(&request, pause, in_force)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let ancestors = ancestor_ceilings(state, &paused, key.scope_kind, now_ms).await?;
+    let others = other_ceilings(state, &paused, &key, unit, now_ms).await?;
+    let top_ups = resolve_top_ups(
+        state,
+        &paused.target.org_id,
+        (key.scope_kind, unit),
+        &others,
+        &requested,
+    )
+    .await?;
+    let approved_kind = key.scope_kind;
     let outcome = SpendLedgerStore::new(state.db.pool())
         .approve_budget(&BudgetApproval {
             org_id: paused.target.org_id.clone(),
@@ -1009,7 +1185,7 @@ async fn approve(
             ceiling,
             hard_limit_percent,
             tripped_at_ms: i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX),
-            ancestors,
+            ancestors: others,
             ancestor_top_ups: top_ups,
             approved_by_user_id: approver.user_id.clone(),
             approved_by_person_id: approver.person.clone(),
@@ -1075,32 +1251,22 @@ async fn approve(
         BudgetApprovalOutcome::AncestorTopUpsRequired { gaps } => {
             return Err(ancestor_gaps_refusal(pause, unit, delta, &gaps));
         }
-        BudgetApprovalOutcome::TopUpNotRequired { level, unit, bound } => {
-            return Err(refusal(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                SPEND_TOP_UP_NOT_REQUIRED,
-                if bound {
-                    format!(
-                        "no {} ceiling of the {} level would trip again after this approval, so \
-                         it takes no top-up; nothing was written",
-                        unit.as_str(),
-                        level.as_str()
-                    )
-                } else {
-                    format!(
-                        "the session has no {} ceiling at the {} level, so there is nothing to \
-                         top up; nothing was written",
-                        unit.as_str(),
-                        level.as_str()
-                    )
-                },
-                None,
+        BudgetApprovalOutcome::TopUpNotRequired {
+            level,
+            unit: level_unit,
+            bound,
+        } => {
+            return Err(not_required(
+                kind_level(level).as_str(),
+                level_unit.as_str(),
+                bound,
+                (level, level_unit) == (approved_kind, unit),
             ));
         }
     };
 
     // Every raised ceiling answers the sessions paused on it: the tripped
-    // one's, and each raised ancestor's (whose window now has a top-up made
+    // one's, and each other raised ceiling's (whose window now has a top-up made
     // after their trip, so their own approval would be refused as already
     // approved).
     let campaign = paused.target.campaign.as_deref();
@@ -1153,18 +1319,16 @@ async fn approve(
                 ancestor.delta,
             ),
         });
-        if let Some(level) = kind_level(ancestor.level) {
-            ancestors.push(BudgetRaisedAncestor {
-                override_id: ancestor.override_id.clone(),
-                level,
-                scope,
-                window: window.to_string(),
-                unit: wire_unit(ancestor.unit),
-                delta: ancestor.delta,
-                new_limit: ancestor.new_limit,
-                spent: ancestor.spent,
-            });
-        }
+        ancestors.push(BudgetRaisedAncestor {
+            override_id: ancestor.override_id.clone(),
+            level: kind_level(ancestor.level),
+            scope,
+            window: window.to_string(),
+            unit: wire_unit(ancestor.unit),
+            delta: ancestor.delta,
+            new_limit: ancestor.new_limit,
+            spent: ancestor.spent,
+        });
     }
     let mut resumed = Vec::new();
     for (session_id, index) in sessions_paused_on(state, tenant_ctx, &paused, &ceilings).await? {
@@ -1596,27 +1760,45 @@ mod tests {
         ));
     }
 
+    /// Round D's `ancestors_are_the_broader_levels_and_are_topped_up_once_each`,
+    /// updated for round D2. Round D refused a top-up of a level not above
+    /// the tripped one before the transaction (`spend_top_up_not_required`
+    /// for `campaign=` on a tripped campaign); the operator's answer of
+    /// 2026-11-18 makes any level with a re-tripping ceiling take one, so
+    /// that refusal moved to the transaction, which knows the ceilings (the
+    /// REST tests cover it). `level_rank` went with it; the level order it
+    /// pinned is kept below as the order of `BudgetAncestorLevel::ALL`. The
+    /// checks of the request on its own are unchanged.
     #[test]
-    fn ancestors_are_the_broader_levels_and_are_topped_up_once_each() {
+    fn every_level_is_named_and_topped_up_once_each() {
         use ah_rest_api_contract::{BudgetAncestorLevel, BudgetAncestorTopUp};
-        // Broadest first: org, department, role, campaign, branch.
-        let order = [
-            SpendScopeKind::Org,
-            SpendScopeKind::Department,
-            SpendScopeKind::Role,
-            SpendScopeKind::Campaign,
-            SpendScopeKind::Branch,
-        ];
-        for pair in order.windows(2) {
-            assert!(level_rank(pair[0]) < level_rank(pair[1]), "{pair:?}");
+        // The hierarchy order of round D, broadest first: org, department,
+        // role, campaign, branch. Round D2 no longer uses it to decide which
+        // ceilings are checked, but it is still the order the levels are
+        // listed in (`ALL`, narrowest first, and the derived `Ord`), and the
+        // spec's "ancestor" and "narrower level" still mean it.
+        assert_eq!(
+            BudgetAncestorLevel::ALL.map(level_kind),
+            [
+                SpendScopeKind::Branch,
+                SpendScopeKind::Campaign,
+                SpendScopeKind::Role,
+                SpendScopeKind::Department,
+                SpendScopeKind::Org,
+            ],
+            "narrowest first"
+        );
+        for pair in BudgetAncestorLevel::ALL.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
         }
         for level in BudgetAncestorLevel::ALL {
-            assert_eq!(kind_level(level_kind(level)), Some(level));
+            assert_eq!(kind_level(level_kind(level)), level);
+            assert_eq!(
+                ah_spend_gate::scope_name(level_kind(level), "id").split(':').next(),
+                Some(level.as_str()),
+                "a level is spelled as its scope is"
+            );
         }
-        assert_eq!(kind_level(SpendScopeKind::Branch), None);
-
-        let branch = pause("branch", "per_branch", "usd", 10_000_000, 10_040_000);
-        let campaign = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);
         let with = |flags: &[&str]| {
             let mut request = request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Add, 1);
             request.top_ups = BudgetAncestorTopUp::from_flags(flags).expect("flags parse");
@@ -1626,52 +1808,186 @@ mod tests {
             ServerError::SpendApproval { body, .. } => body.error,
             other => panic!("not a spend refusal: {other:?}"),
         };
-        // Above a branch, every level is an ancestor.
-        let top_ups = ancestor_top_ups(
-            &with(&[
-                "campaign=+$1",
-                "role=+$1",
-                "department=+$1",
-                "org=+2M-tokens",
-            ]),
-            SpendScopeKind::Branch,
-            &branch,
-        )
-        .expect("four ancestors");
-        assert_eq!(top_ups.len(), 4);
-        assert_eq!(top_ups[3].unit, SpendApprovalUnit::Tokens);
-        // A campaign is not above a campaign, and a role is above it.
-        let same = ancestor_top_ups(
-            &with(&["campaign=+$1"]),
-            SpendScopeKind::Campaign,
-            &campaign,
-        )
-        .expect_err("the tripped level itself");
-        assert_eq!(code(same), SPEND_TOP_UP_NOT_REQUIRED);
-        assert!(
-            ancestor_top_ups(&with(&["role=+$1"]), SpendScopeKind::Campaign, &campaign).is_ok()
-        );
-        // A duplicate or a zero amount sent in the body is refused too.
+        // Every level, the branch included, and an absolute USD ceiling.
+        let top_ups = explicit_top_ups(&with(&[
+            "branch=+$1",
+            "campaign=$12",
+            "role=+$1",
+            "department=+$1",
+            "org=+2M-tokens",
+        ]))
+        .expect("five levels");
+        assert_eq!(top_ups.len(), 5);
+        assert_eq!(top_ups[1].mode, BudgetTopUpMode::Set);
+        assert_eq!(top_ups[4].unit, BudgetTopUpUnit::Tokens);
+        // A duplicate, a zero amount, an amount beyond the ledger's integer
+        // or an absolute token ceiling sent in the body is refused.
         let mut duplicate = with(&["org=+$1"]);
         duplicate.top_ups.push(duplicate.top_ups[0]);
         assert_eq!(
-            code(
-                ancestor_top_ups(&duplicate, SpendScopeKind::Branch, &branch)
-                    .expect_err("duplicate")
-            ),
+            code(explicit_top_ups(&duplicate).expect_err("duplicate")),
             SPEND_TOP_UP_INVALID
         );
         let mut zero = with(&["org=+$1"]);
         zero.top_ups[0].amount = 0;
         assert_eq!(
-            code(ancestor_top_ups(&zero, SpendScopeKind::Branch, &branch).expect_err("zero")),
+            code(explicit_top_ups(&zero).expect_err("zero")),
             SPEND_TOP_UP_INVALID
         );
         let mut huge = with(&["org=+$1"]);
         huge.top_ups[0].amount = u64::MAX;
         assert_eq!(
-            code(ancestor_top_ups(&huge, SpendScopeKind::Branch, &branch).expect_err("huge")),
+            code(explicit_top_ups(&huge).expect_err("huge")),
             SPEND_TOP_UP_INVALID
+        );
+        let mut tokens = with(&["org=+2M-tokens"]);
+        tokens.top_ups[0].mode = BudgetTopUpMode::Set;
+        assert_eq!(
+            code(explicit_top_ups(&tokens).expect_err("absolute tokens")),
+            SPEND_TOP_UP_INVALID
+        );
+    }
+
+    /// Round D2's absolute `--top-up`: the new ceiling must be above both
+    /// the window's spend and the ceiling in force and is recorded as its
+    /// difference from the ceiling in force; it sets the one ceiling of its
+    /// level that would trip again, and is refused when several would, or
+    /// when none would.
+    #[test]
+    fn an_absolute_top_up_is_its_difference_from_the_ceiling_in_force() {
+        let code = |error: ServerError| match error {
+            ServerError::SpendApproval { status, body } => (status, body.error, body.detail),
+            other => panic!("not a spend refusal: {other:?}"),
+        };
+        let usd = SpendApprovalUnit::Usd;
+        // $10.04 spent over a $10.00 ceiling at 100%.
+        let over = Standing {
+            spent: 10_040_000,
+            in_force: 10_000_000,
+            hard_limit_percent: 100,
+        };
+        // $10.04 spent under a $12.00 ceiling whose hard threshold is 80%
+        // ($9.60): it trips again with the spend below the ceiling.
+        let threshold = Standing {
+            spent: 10_040_000,
+            in_force: 12_000_000,
+            hard_limit_percent: 80,
+        };
+        // $5.00 spent under $10.00: it would not trip again.
+        let clear = Standing {
+            spent: 5_000_000,
+            in_force: 10_000_000,
+            hard_limit_percent: 100,
+        };
+        assert_eq!(
+            absolute_top_up("org", usd, 10_050_000, &[over, clear], false).ok(),
+            Some(50_000),
+            "$10.05 over the $10.00 in force is +$0.05"
+        );
+        assert_eq!(
+            absolute_top_up("org", usd, 20_000_000, &[threshold], false).ok(),
+            Some(8_000_000)
+        );
+        // At the spend, below the spend, and above the spend but at or below
+        // the ceiling in force.
+        for (amount, standing, says) in [
+            (
+                10_040_000,
+                over,
+                "not above the $10.04 its window already spent",
+            ),
+            (
+                9_000_000,
+                over,
+                "not above the $10.04 its window already spent",
+            ),
+            (
+                11_000_000,
+                threshold,
+                "not above the $12.00 ceiling in force",
+            ),
+            (
+                12_000_000,
+                threshold,
+                "not above the $12.00 ceiling in force",
+            ),
+        ] {
+            let (status, error, detail) =
+                code(absolute_top_up("org", usd, amount, &[standing], false).expect_err("refused"));
+            assert_eq!(
+                (status, error.as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, SPEND_TOP_UP_INVALID),
+                "{amount}"
+            );
+            assert!(detail.contains(says), "{says:?} in {detail}");
+        }
+        // Two windows of the level would trip again: one new ceiling cannot
+        // be each of theirs.
+        let (status, error, detail) = code(
+            absolute_top_up("org", usd, 50_000_000, &[over, threshold], false)
+                .expect_err("several"),
+        );
+        assert_eq!(
+            (status, error.as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, SPEND_TOP_UP_INVALID)
+        );
+        assert!(detail.contains("--top-up org=+<amount>"), "{detail}");
+        // None would, or the level has no other ceiling.
+        for (standing, tripped, says) in [
+            (
+                vec![clear],
+                false,
+                "no usd ceiling of the org level would trip again",
+            ),
+            (
+                Vec::new(),
+                false,
+                "the session has no usd ceiling at the org level,",
+            ),
+            (Vec::new(), true, "other than the tripped one"),
+        ] {
+            let (status, error, detail) = code(
+                absolute_top_up("org", usd, 50_000_000, &standing, tripped).expect_err("none"),
+            );
+            assert_eq!(
+                (status, error.as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, SPEND_TOP_UP_NOT_REQUIRED)
+            );
+            assert!(detail.contains(says), "{says:?} in {detail}");
+        }
+    }
+
+    /// The round D review's residual: the tripped ceiling's own amount beyond
+    /// the ledger's signed 64-bit integer is an invalid delta (422), as a
+    /// `topUps` amount is, not a failure of the ledger's insert (500).
+    #[test]
+    fn a_tripped_amount_beyond_the_ledger_integer_is_invalid() {
+        let usd = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);
+        let largest = u64::try_from(i64::MAX).expect("fits");
+        for mode in [BudgetTopUpMode::Add, BudgetTopUpMode::Set] {
+            let error = top_up_delta(
+                &request(BudgetTopUpUnit::Usd, mode, largest + 1),
+                &usd,
+                10_000_000,
+            )
+            .expect_err("too large");
+            let ServerError::SpendApproval { status, body } = error else {
+                panic!("a spend refusal: {error:?}");
+            };
+            assert_eq!(
+                (status, body.error.as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, SPEND_TOP_UP_INVALID)
+            );
+        }
+        assert_eq!(
+            top_up_delta(
+                &request(BudgetTopUpUnit::Usd, BudgetTopUpMode::Add, largest),
+                &usd,
+                10_000_000
+            )
+            .ok(),
+            Some(largest),
+            "the largest amount the ledger stores is accepted"
         );
     }
 

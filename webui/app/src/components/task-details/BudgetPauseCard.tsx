@@ -21,11 +21,14 @@
  * The `compact` card is the bell list's: the banner line, the countdown and
  * the one-click top-ups, so an approval does not need the page.
  *
- * An approval that would leave ancestor ceilings (campaign, role,
- * department, org) tripping again is refused with each level's minimum
+ * An approval that would leave other ceilings of the session tripping again
+ * (an ancestor level's, the session's own, or another window of the tripped
+ * level) is refused with each level's minimum
  * (`spend_ancestor_top_up_required`). The card then asks for an amount per
- * level, starting at its minimum, and approves again with those explicit
- * top-ups (`topUps`); nothing is topped up without the operator's amount.
+ * level, starting at its minimum, in the Custom Top-Up grammar (an addition,
+ * or a new USD ceiling such as `$30`), and approves again with those
+ * explicit top-ups (`topUps`); nothing is topped up without the operator's
+ * amount.
  */
 
 import { For, Show, createSignal, createUniqueId, type JSX } from 'solid-js';

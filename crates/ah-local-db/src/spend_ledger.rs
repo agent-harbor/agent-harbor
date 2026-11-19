@@ -380,8 +380,10 @@ impl SpendApprovalUnit {
 }
 
 /// One budget approval: a top-up of one tripped ceiling, the explicit top-ups
-/// of the ancestor ceilings it raises with it, and what the transaction
-/// checks them against ([`SpendLedgerStore::approve_budget`]).
+/// of the other ceilings it raises with it, and what the transaction checks
+/// them against ([`SpendLedgerStore::approve_budget`]). The "ancestor" names
+/// are round D's, when only the levels above the tripped one were checked;
+/// since round D2 they cover every other ceiling of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetApproval {
     /// The organization.
@@ -401,14 +403,17 @@ pub struct BudgetApproval {
     /// When it tripped, Unix milliseconds: an approval of the same window at
     /// or after it already answered this pause.
     pub tripped_at_ms: i64,
-    /// Every ancestor ceiling the resumed session's next turn is weighed
-    /// against: each capped unit of each window of a level above the tripped
-    /// one (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session resume <id>
-    /// --approve-budget <delta>`"). The transaction decides which of them
-    /// would trip again.
+    /// Every other ceiling the resumed session's next turn is weighed
+    /// against: each capped unit of each window of every level, the tripped
+    /// ceiling excepted (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session
+    /// resume <id> --approve-budget <delta>`"). That is an ancestor level's
+    /// ceiling, a narrower level's, and another window or unit of the
+    /// tripped level. The transaction decides which of them would trip
+    /// again.
     pub ancestors: Vec<BudgetAncestorCeiling>,
-    /// The explicit top-ups of ancestor levels, at most one per level and
-    /// unit.
+    /// The explicit top-ups of other levels, at most one per level and unit,
+    /// each an addition (an absolute top-up is resolved to its difference
+    /// before the transaction, as the tripped ceiling's is).
     pub ancestor_top_ups: Vec<BudgetAncestorTopUp>,
     /// The approving account, when one is authenticated.
     pub approved_by_user_id: Option<String>,
@@ -425,11 +430,11 @@ pub struct BudgetApproval {
     pub created_at_ms: i64,
 }
 
-/// One ceiling of a level above the tripped one, as the policy resolves it
-/// now, in one unit.
+/// One ceiling other than the tripped one, as the policy resolves it now, in
+/// one unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetAncestorCeiling {
-    /// The level: `Campaign`, `Role`, `Department` or `Org`.
+    /// The level.
     pub level: SpendScopeKind,
     /// The window instance the resumed session's next turn falls in.
     pub key: SpendRollupKey,
@@ -441,8 +446,9 @@ pub struct BudgetAncestorCeiling {
     pub hard_limit_percent: u8,
 }
 
-/// An explicit top-up of one ancestor level in one unit: it raises each of
-/// that level's ceilings in that unit that would otherwise trip again.
+/// An explicit top-up of one level in one unit: it raises each of that
+/// level's ceilings in that unit that would otherwise trip again, each by
+/// the same amount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetAncestorTopUp {
     /// The level.
@@ -453,8 +459,8 @@ pub struct BudgetAncestorTopUp {
     pub delta: u64,
 }
 
-/// An ancestor level that would trip again after the approval, with the
-/// smallest top-up that clears it.
+/// A level with a ceiling that would trip again after the approval, with the
+/// smallest top-up that clears every such ceiling of it in the unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetAncestorGap {
     /// The level.
@@ -467,7 +473,7 @@ pub struct BudgetAncestorGap {
     pub minimum: Option<u64>,
 }
 
-/// An ancestor ceiling an approval raised.
+/// A ceiling other than the tripped one that an approval raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetRaisedCeiling {
     /// Its `spend_budget_overrides` row.
@@ -514,7 +520,7 @@ pub enum BudgetApprovalOutcome {
         new_limit: u64,
         /// The window's committed spend.
         spent: u64,
-        /// The ancestor ceilings raised with it, each with its own row.
+        /// The other ceilings raised with it, each with its own row.
         ancestors: Vec<BudgetRaisedCeiling>,
         /// What the approval charged the approver's envelope: its largest
         /// USD top-up, microdollars (0 when it raised no USD ceiling).
@@ -539,16 +545,16 @@ pub enum BudgetApprovalOutcome {
         /// The ceiling the top-up would have made.
         new_limit: u64,
     },
-    /// Ancestor levels would trip again on the resumed session's next turn
-    /// and the approval does not top each of them up enough; nothing
-    /// written. Every level that would trip again is listed, in the order of
+    /// Other ceilings would trip again on the resumed session's next turn
+    /// and the approval does not top each of their levels up enough;
+    /// nothing written. Every level that would trip again is listed, in the order of
     /// [`BudgetApproval::ancestors`].
     AncestorTopUpsRequired {
         /// Each such level with its smallest sufficient top-up.
         gaps: Vec<BudgetAncestorGap>,
     },
-    /// An explicit ancestor top-up names a level and unit with no ceiling
-    /// that would trip again; nothing written.
+    /// An explicit top-up names a level and unit with no ceiling that would
+    /// trip again; nothing written.
     TopUpNotRequired {
         /// The level.
         level: SpendScopeKind,
@@ -948,16 +954,17 @@ impl<'a> SpendLedgerStore<'a> {
     ///    not refused again on its next turn. The new ceiling is recomputed
     ///    in the transaction ([`BudgetCeilingBase`]): the policy's cap now
     ///    plus every approved top-up of the window, this one included;
-    /// 3. every explicit ancestor top-up names a level and unit with a
-    ///    ceiling that would trip again without it
+    /// 3. every explicit top-up of another level names a level and unit with
+    ///    a ceiling that would trip again without it
     ///    ([`BudgetApprovalOutcome::TopUpNotRequired`]);
-    /// 4. every ancestor ceiling that would trip again on the resumed
-    ///    session's next turn (the same rule as check 2, on the ceiling in
-    ///    force: the policy's cap plus the window's approved top-ups) has an
-    ///    explicit top-up of its level and unit that clears it
-    ///    ([`BudgetApprovalOutcome::AncestorTopUpsRequired`], naming every
-    ///    such level and its smallest sufficient top-up). Each such ceiling
-    ///    then gets its own audit row;
+    /// 4. every other ceiling ([`BudgetApproval::ancestors`]) that would trip
+    ///    again on the resumed session's next turn (the same rule as check 2,
+    ///    on the ceiling in force: the policy's cap plus the window's approved
+    ///    top-ups) has an explicit top-up of its level and unit that clears
+    ///    it ([`BudgetApprovalOutcome::AncestorTopUpsRequired`], naming every
+    ///    such level and its smallest sufficient top-up, the largest over the
+    ///    level's re-tripping ceilings in the unit). Each such ceiling then
+    ///    gets its own audit row, with the level's one amount;
     /// 5. the approver's USD approvals since [`BudgetApproval::month_start_ms`],
     ///    this one included, stay within their monthly envelope
     ///    ([`BudgetApprovalOutcome::EnvelopeExceeded`]). An approval is
@@ -1068,7 +1075,7 @@ impl<'a> SpendLedgerStore<'a> {
             return Ok(BudgetApprovalOutcome::StillTripped { spent, new_limit });
         }
 
-        // 3 and 4. The ancestor ceilings as they stand now: which would trip
+        // 3 and 4. The other ceilings as they stand now: which would trip
         // again on the resumed session's next turn, and what clears each.
         let mut standing = Vec::with_capacity(approval.ancestors.len());
         for ancestor in &approval.ancestors {
@@ -1133,8 +1140,9 @@ impl<'a> SpendLedgerStore<'a> {
             return Ok(BudgetApprovalOutcome::AncestorTopUpsRequired { gaps });
         }
 
-        // Each ancestor ceiling that would trip again gets its own row,
-        // carrying its level's top-up.
+        // Each other ceiling that would trip again gets its own row, carrying
+        // its level's one top-up: a level with several such windows (the
+        // organization's week and month) raises each by the same amount.
         let mut raised = Vec::new();
         for (ancestor, trips_again, _) in &standing {
             if !trips_again {

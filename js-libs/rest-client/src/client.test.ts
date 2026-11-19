@@ -1544,7 +1544,11 @@ describe('ApiClient budget approval', () => {
     expect(readSpendApprovalRefusal(new Error('offline'))).toEqual({ status: 0 });
   });
 
-  it('sends explicit ancestor top-ups and reads the gaps of a refusal', async () => {
+  // Round D's test, updated for round D2: the `branch` gap it dropped as
+  // malformed is now a level (the session's own ceiling), so it is kept, and
+  // an unknown level stands in for it; the request carries an absolute
+  // top-up too.
+  it('sends explicit level top-ups and reads the gaps of a refusal', async () => {
     const { fetchMock, api } = client({
       ok: false,
       status: 409,
@@ -1555,6 +1559,7 @@ describe('ApiClient budget approval', () => {
           { level: 'campaign', unit: 'usd', minimum: 2_040_001 },
           { level: 'org', unit: 'usd', minimum: 40_001 },
           { level: 'branch', unit: 'usd', minimum: 1 },
+          { level: 'planet', unit: 'usd', minimum: 1 },
           { level: 'org', unit: 'eur', minimum: 1 },
           { level: 'role', unit: 'tokens', minimum: -3 },
         ],
@@ -1564,7 +1569,10 @@ describe('ApiClient budget approval', () => {
       unit: 'usd' as const,
       mode: 'add' as const,
       amount: 5_000_000,
-      topUps: [{ level: 'campaign' as const, unit: 'usd' as const, amount: 1_000_000 }],
+      topUps: [
+        { level: 'campaign' as const, unit: 'usd' as const, amount: 1_000_000 },
+        { level: 'org' as const, unit: 'usd' as const, mode: 'set' as const, amount: 12_000_000 },
+      ],
     };
     const error = await api.approveSessionBudget('s-1', request).catch((caught: unknown) => caught);
     const [, init] = fetchMock.mock.calls[0] ?? [];
@@ -1576,6 +1584,7 @@ describe('ApiClient budget approval', () => {
       topUpGaps: [
         { level: 'campaign', unit: 'usd', minimum: 2_040_001 },
         { level: 'org', unit: 'usd', minimum: 40_001 },
+        { level: 'branch', unit: 'usd', minimum: 1 },
       ],
     });
   });

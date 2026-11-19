@@ -39,16 +39,21 @@ pub const SPEND_TOP_UP_INVALID: &str = "spend_top_up_invalid";
 /// A message or a plain resume reached a session paused by budget: only an
 /// approval resumes it (`409`).
 pub const SESSION_PAUSED_BY_BUDGET: &str = "session_paused_by_budget";
-/// Raising the tripped ceiling alone would leave ancestor ceilings
-/// (campaign, role, department, org) at their hard threshold, so the resumed
-/// session would be paused again on its next turn: approve again with an
-/// explicit top-up of each level, at least the minimum the refusal's
-/// [`SpendApprovalErrorBody::top_up_gaps`] names (`409`).
+/// Raising the tripped ceiling alone would leave other ceilings of the
+/// session at their hard threshold, so the resumed session would be paused
+/// again on its next turn: approve again with an explicit top-up of each
+/// level, at least the minimum the refusal's
+/// [`SpendApprovalErrorBody::top_up_gaps`] names (`409`). The other ceilings
+/// are an ancestor level's (campaign, role, department, org), a narrower
+/// level's (for example the session's own when the campaign tripped) and
+/// another window of the tripped level (the organization's month when its
+/// day tripped). The code keeps its round D name, from when only ancestors
+/// were checked.
 pub const SPEND_ANCESTOR_TOP_UP_REQUIRED: &str = "spend_ancestor_top_up_required";
-/// An explicit ancestor top-up ([`ApproveBudgetRequest::top_ups`]) names a
-/// level, in a unit, that does not need one: it has no ceiling in that unit
-/// over the session, it is not above the tripped ceiling, or none of its
-/// ceilings would trip again (`422`).
+/// An explicit top-up ([`ApproveBudgetRequest::top_ups`]) names a level, in
+/// a unit, that does not need one: the session has no ceiling of that level
+/// in that unit other than the tripped one, or none of them would trip
+/// again (`422`).
 pub const SPEND_TOP_UP_NOT_REQUIRED: &str = "spend_top_up_not_required";
 
 /// The unit of a top-up; it must be the tripped ceiling's.
@@ -85,15 +90,31 @@ pub enum BudgetTopUpMode {
     Set,
 }
 
-/// A level of the spend hierarchy above a tripped ceiling, which an approval
-/// tops up explicitly ([`BudgetAncestorTopUp`]). The hierarchy, broadest
-/// first, is the organization, the department, the role, the campaign and
-/// the branch (session); each level is an ancestor of every level after it.
-/// The branch is the narrowest, so it is never an ancestor.
+impl BudgetTopUpMode {
+    /// [`Self::Add`]: the mode of a top-up that names none.
+    pub fn add() -> Self {
+        Self::Add
+    }
+
+    /// Whether this is [`Self::Add`].
+    pub fn is_add(&self) -> bool {
+        *self == Self::Add
+    }
+}
+
+/// A level of the spend hierarchy whose ceilings an approval tops up
+/// explicitly ([`BudgetAncestorTopUp`]). The hierarchy, broadest first, is
+/// the organization, the department, the role, the campaign and the branch
+/// (session). Round D took top-ups of the levels above the tripped ceiling
+/// only, hence the type's name; since round D2 any level with a ceiling
+/// that would trip again takes one, the branch and the tripped level itself
+/// (for its other windows) included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetAncestorLevel {
+    /// The branch: the session itself.
+    Branch,
     /// The campaign (task) the session belongs to.
     Campaign,
     /// The role the session runs as.
@@ -105,12 +126,21 @@ pub enum BudgetAncestorLevel {
 }
 
 impl BudgetAncestorLevel {
-    /// Every level, in the order the CLI names them.
-    pub const ALL: [Self; 4] = [Self::Campaign, Self::Role, Self::Department, Self::Org];
+    /// Every level, narrowest first, in the order the CLI names them.
+    pub const ALL: [Self; 5] = [
+        Self::Branch,
+        Self::Campaign,
+        Self::Role,
+        Self::Department,
+        Self::Org,
+    ];
 
-    /// The level's spelling: `campaign`, `role`, `department`, `org`.
+    /// The level's spelling: `branch`, `campaign`, `role`, `department`,
+    /// `org`, the spelling of the scope names of
+    /// [`crate::BudgetPauseState::scope`].
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Branch => "branch",
             Self::Campaign => "campaign",
             Self::Role => "role",
             Self::Department => "department",
@@ -124,10 +154,11 @@ impl BudgetAncestorLevel {
     }
 }
 
-/// An explicit top-up of one ancestor level, in one unit
+/// An explicit top-up of one level, in one unit
 /// (`--top-up <level>=<delta>`): it raises each of that level's ceilings in
-/// that unit that would otherwise trip again on the resumed session's next
-/// turn, each with its own `spend_budget_overrides` row.
+/// that unit, other than the tripped one, that would otherwise trip again on
+/// the resumed session's next turn, each by the same amount and with its own
+/// `spend_budget_overrides` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -136,8 +167,18 @@ pub struct BudgetAncestorTopUp {
     pub level: BudgetAncestorLevel,
     /// The unit of [`Self::amount`]: the unit of the level's ceiling.
     pub unit: BudgetTopUpUnit,
-    /// The top-up, added to the ceiling: microdollars for `usd`, tokens for
-    /// `tokens`. Positive.
+    /// Whether [`Self::amount`] is added to the ceiling (`add`, the default
+    /// when the field is absent, as round D sent it) or is the new ceiling
+    /// (`set`, USD only). A new ceiling must be above both the window's
+    /// spend and the ceiling in force, is recorded as the difference, and
+    /// is refused when the level has more than one ceiling in the unit that
+    /// would trip again.
+    #[serde(
+        default = "BudgetTopUpMode::add",
+        skip_serializing_if = "BudgetTopUpMode::is_add"
+    )]
+    pub mode: BudgetTopUpMode,
+    /// Microdollars for `usd`, tokens for `tokens`. Positive.
     pub amount: u64,
 }
 
@@ -156,11 +197,11 @@ pub struct ApproveBudgetRequest {
     /// The approver's note, kept in the audit row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Explicit top-ups of ancestor levels, at most one per level and unit.
-    /// Required for every level whose ceiling would otherwise trip again on
-    /// the resumed session's next turn
-    /// ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]), and refused for any other
-    /// ([`SPEND_TOP_UP_NOT_REQUIRED`]).
+    /// Explicit top-ups of the session's other ceilings, at most one per
+    /// level and unit. Required for every level with a ceiling, other than
+    /// the tripped one, that would otherwise trip again on the resumed
+    /// session's next turn ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]), and refused
+    /// for any other ([`SPEND_TOP_UP_NOT_REQUIRED`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_ups: Vec<BudgetAncestorTopUp>,
 }
@@ -169,16 +210,17 @@ pub struct ApproveBudgetRequest {
 /// one an approval takes.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BudgetTopUpFlagError {
-    /// Not `<level>=<delta>`, or the level is not one of the four.
+    /// Not `<level>=<delta>`, or the level is not one of the five.
     #[error(
-        "{0:?} is not an ancestor top-up: write <level>=<delta>, where the level is campaign, \
-         role, department or org, for example campaign=+$50 or org=+2M-tokens"
+        "{0:?} is not a level top-up: write <level>=<delta>, where the level is branch, \
+         campaign, role, department or org, for example campaign=+$50 or org=+2M-tokens"
     )]
     Level(String),
-    /// The delta is not in the grammar, or is not an addition.
+    /// The delta is not in the `--approve-budget` grammar.
     #[error(
-        "{0:?} is not an ancestor top-up: its delta is an addition, +$50, +$12.50, +50usd, \
-         +2M-tokens, +500k-tokens or +20000t"
+        "{0:?} is not a level top-up: its delta is +$50, +$12.50 or +50usd to raise a USD \
+         ceiling, $150 or 150usd to set it, or +2M-tokens, +500k-tokens or +20000t to raise a \
+         token ceiling"
     )]
     Delta(String),
     /// The same level is topped up twice in one unit.
@@ -194,10 +236,12 @@ pub enum BudgetTopUpFlagError {
 impl BudgetAncestorTopUp {
     /// The top-up a `--top-up <level>=<delta>` of the CLI stands for
     /// (`specs/Spend-Circuit-Breakers.md` § "CLI: `ah session resume <id>
-    /// --approve-budget <delta>`"): a level (`campaign`, `role`,
-    /// `department`, `org`) and an additive delta in the `--approve-budget`
-    /// grammar (`+$50`, `+50usd`, `+2M-tokens`, ...). An absolute ceiling is
-    /// refused: an ancestor's minimum is stated, and given, as an addition.
+    /// --approve-budget <delta>`"): a level (`branch`, `campaign`, `role`,
+    /// `department`, `org`) and a delta in the `--approve-budget` grammar
+    /// ([`ApproveBudgetRequest::from_delta`]): an addition (`+$50`, `+50usd`,
+    /// `+2M-tokens`, ...) or a new USD ceiling (`$150`, `150usd`). The
+    /// grammar has no absolute token ceiling, so `org=2M-tokens` is refused
+    /// as `--approve-budget 2M-tokens` is.
     pub fn from_flag(flag: &str) -> Result<Self, BudgetTopUpFlagError> {
         let (level, delta) = flag
             .split_once('=')
@@ -206,12 +250,10 @@ impl BudgetAncestorTopUp {
             .ok_or_else(|| BudgetTopUpFlagError::Level(flag.to_string()))?;
         let request = ApproveBudgetRequest::from_delta(delta, None)
             .map_err(|_| BudgetTopUpFlagError::Delta(flag.to_string()))?;
-        if request.mode != BudgetTopUpMode::Add {
-            return Err(BudgetTopUpFlagError::Delta(flag.to_string()));
-        }
         Ok(Self {
             level,
             unit: request.unit,
+            mode: request.mode,
             amount: request.amount,
         })
     }
@@ -392,13 +434,15 @@ pub struct ApproveBudgetResponse {
     /// The sessions paused on this ceiling, or on a raised ancestor
     /// ceiling, that the approval resumed.
     pub resumed: Vec<BudgetResumedSession>,
-    /// The ancestor ceilings raised with it by the request's explicit
-    /// top-ups, each with its own audit row.
+    /// The other ceilings raised with it by the request's explicit top-ups
+    /// (an ancestor level's, a narrower level's or another window of the
+    /// tripped level), each with its own audit row. The field keeps its
+    /// round D name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestors: Vec<BudgetRaisedAncestor>,
 }
 
-/// An ancestor ceiling an approval raised.
+/// A ceiling other than the tripped one that an approval raised.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -407,14 +451,15 @@ pub struct BudgetRaisedAncestor {
     pub override_id: String,
     /// The level.
     pub level: BudgetAncestorLevel,
-    /// The ceiling's scope (`campaign`, `role:<id>`, `department:<id>`,
-    /// `org`).
+    /// The ceiling's scope (`branch`, `campaign`, `role:<id>`,
+    /// `department:<id>`, `org`).
     pub scope: String,
     /// Its window.
     pub window: String,
     /// Its unit.
     pub unit: BudgetTopUpUnit,
-    /// The top-up, in the unit's integer.
+    /// The top-up, in the unit's integer (an absolute top-up's difference
+    /// from the ceiling in force).
     pub delta: u64,
     /// The effective ceiling after it.
     pub new_limit: u64,
@@ -422,8 +467,11 @@ pub struct BudgetRaisedAncestor {
     pub spent: u64,
 }
 
-/// An ancestor level that would trip again after an approval, with the
-/// smallest top-up that clears it ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]).
+/// A level with a ceiling, other than the tripped one, that would trip again
+/// after an approval, with the smallest top-up that clears it
+/// ([`SPEND_ANCESTOR_TOP_UP_REQUIRED`]). A level with several such ceilings
+/// in the unit (the organization's week and month) is one gap: its minimum
+/// is the largest of theirs, and one top-up of that amount raises each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -433,9 +481,9 @@ pub struct SpendTopUpGap {
     /// The unit of its ceiling, which its top-up is given in.
     pub unit: BudgetTopUpUnit,
     /// The smallest top-up, in the unit's integer (microdollars or tokens),
-    /// that brings the level's spend below the hard threshold of each of its
-    /// ceilings in the unit: `spent * 100 < (ceiling + minimum) *
-    /// hard_limit_percent`.
+    /// that brings each of the level's re-tripping ceilings in the unit below
+    /// its hard threshold: `spent * 100 < (ceiling + minimum) *
+    /// hard_limit_percent` for every one of them.
     pub minimum: u64,
 }
 
@@ -469,8 +517,9 @@ pub struct SpendApprovalErrorBody {
     /// organization whose chain has a next role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_approver: Option<SpendNextApprover>,
-    /// For [`SPEND_ANCESTOR_TOP_UP_REQUIRED`]: every ancestor level that
-    /// would trip again, with its minimum top-up.
+    /// For [`SPEND_ANCESTOR_TOP_UP_REQUIRED`]: every level with a ceiling,
+    /// other than the tripped one, that would trip again, with its minimum
+    /// top-up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_up_gaps: Vec<SpendTopUpGap>,
 }
@@ -540,28 +589,42 @@ mod tests {
         assert!(serde_json::from_value::<ApproveBudgetRequest>(unknown).is_err());
     }
 
+    /// Round D's test of the flag grammar, updated for round D2: `branch`
+    /// is now a level (the session's own ceiling, a narrower level than a
+    /// tripped campaign), and an absolute USD ceiling (`org=$150`,
+    /// `org=150usd`) now parses, as the operator answered on 2026-11-18.
+    /// Those three were refusals in round D; every other case is unchanged.
     #[test]
-    fn a_top_up_flag_names_an_ancestor_level_and_an_additive_delta() {
-        use BudgetAncestorLevel::{Campaign, Department, Org, Role};
+    fn a_top_up_flag_names_a_level_and_a_delta_in_the_approve_budget_grammar() {
+        use BudgetAncestorLevel::{Branch, Campaign, Department, Org, Role};
+        use BudgetTopUpMode::{Add, Set};
         use BudgetTopUpUnit::{Tokens, Usd};
         let parse = |flag: &str| {
             BudgetAncestorTopUp::from_flag(flag)
-                .map(|top_up| (top_up.level, top_up.unit, top_up.amount))
+                .map(|top_up| (top_up.level, top_up.unit, top_up.mode, top_up.amount))
         };
-        assert_eq!(parse("campaign=+$50"), Ok((Campaign, Usd, 50_000_000)));
-        assert_eq!(parse("role=+$12.50"), Ok((Role, Usd, 12_500_000)));
+        assert_eq!(parse("campaign=+$50"), Ok((Campaign, Usd, Add, 50_000_000)));
+        assert_eq!(parse("role=+$12.50"), Ok((Role, Usd, Add, 12_500_000)));
         assert_eq!(
             parse("department=+20usd"),
-            Ok((Department, Usd, 20_000_000))
+            Ok((Department, Usd, Add, 20_000_000))
         );
-        assert_eq!(parse("org=+2M-tokens"), Ok((Org, Tokens, 2_000_000)));
-        assert_eq!(parse("org=+500k-tokens"), Ok((Org, Tokens, 500_000)));
+        assert_eq!(parse("org=+2M-tokens"), Ok((Org, Tokens, Add, 2_000_000)));
+        assert_eq!(parse("org=+500k-tokens"), Ok((Org, Tokens, Add, 500_000)));
+        assert_eq!(parse("branch=+$5"), Ok((Branch, Usd, Add, 5_000_000)));
+        // The absolute form: a new USD ceiling, exact to the microdollar.
+        assert_eq!(parse("org=$150"), Ok((Org, Usd, Set, 150_000_000)));
+        assert_eq!(parse("org=150usd"), Ok((Org, Usd, Set, 150_000_000)));
+        assert_eq!(
+            parse("campaign=$10.05"),
+            Ok((Campaign, Usd, Set, 10_050_000))
+        );
+        assert_eq!(parse("branch=12.5USD"), Ok((Branch, Usd, Set, 12_500_000)));
 
-        // A level that is not one of the four: the branch is never an
-        // ancestor, and the spelling is exact.
+        // A level that is not one of the five: the spelling is exact.
         for bad in [
-            "branch=+$5",
             "Campaign=+$5",
+            "session=+$5",
             "team=+$5",
             "=+$5",
             "campaign",
@@ -573,14 +636,17 @@ mod tests {
                 parse(bad)
             );
         }
-        // A delta outside the grammar, or an absolute ceiling.
+        // A delta outside the grammar, which has no absolute token ceiling.
         for bad in [
-            "org=$150",
-            "org=150usd",
             "org=",
             "org=+$0",
+            "org=$0",
             "org=+5eur",
             "org=+$1.0000001",
+            "org=$1.0000001",
+            "org=2M-tokens",
+            "org=500k-tokens",
+            "org=20000t",
         ] {
             assert!(
                 matches!(parse(bad), Err(BudgetTopUpFlagError::Delta(_))),
@@ -628,7 +694,7 @@ mod tests {
         );
         let unknown_level = serde_json::json!({
             "unit": "usd", "mode": "add", "amount": 1,
-            "topUps": [{ "level": "branch", "unit": "usd", "amount": 1 }]
+            "topUps": [{ "level": "planet", "unit": "usd", "amount": 1 }]
         });
         assert!(serde_json::from_value::<ApproveBudgetRequest>(unknown_level).is_err());
 
@@ -649,6 +715,33 @@ mod tests {
                 "detail": "campaign needs at least +$12.00",
                 "topUpGaps": [{ "level": "campaign", "unit": "usd", "minimum": 12_000_000 }]
             })
+        );
+    }
+
+    /// Round D2: a top-up's `mode` is `add` unless it says `set`, so a round
+    /// D request (no `mode`) means what it meant; an addition is sent without
+    /// the field, and a new ceiling with it.
+    #[test]
+    fn a_top_up_is_an_addition_unless_it_sets_the_ceiling() {
+        let round_d: BudgetAncestorTopUp = serde_json::from_value(serde_json::json!({
+            "level": "org", "unit": "usd", "amount": 5
+        }))
+        .expect("a round D top-up parses");
+        assert_eq!(round_d.mode, BudgetTopUpMode::Add);
+        assert_eq!(
+            serde_json::to_value(round_d).expect("serializes"),
+            serde_json::json!({ "level": "org", "unit": "usd", "amount": 5 })
+        );
+        let set = BudgetAncestorTopUp::from_flag("branch=$12").expect("parses");
+        assert_eq!(
+            serde_json::to_value(set).expect("serializes"),
+            serde_json::json!({ "level": "branch", "unit": "usd", "mode": "set", "amount": 12_000_000 })
+        );
+        assert!(
+            serde_json::from_value::<BudgetAncestorTopUp>(serde_json::json!({
+                "level": "org", "unit": "usd", "mode": "multiply", "amount": 5
+            }))
+            .is_err()
         );
     }
 }

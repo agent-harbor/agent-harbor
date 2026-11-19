@@ -190,6 +190,9 @@ describe('BudgetPauseCard', () => {
     expect(onStale).toHaveBeenCalledTimes(1);
   });
 
+  // Round D's test; round D2 changed only the refusal title it matches
+  // ("higher budgets" became "other budgets of this session", since a
+  // narrower level or another window of the tripped level can need a top-up).
   it('asks an amount per ancestor level the server names and approves with them', async () => {
     const approve = vi
       .fn()
@@ -234,7 +237,7 @@ describe('BudgetPauseCard', () => {
     fireEvent.click(screen.getAllByTestId('budget-approve-quick')[0]!);
     await waitFor(() => expect(screen.getByTestId('budget-ancestor-form')).toBeTruthy());
     expect(screen.getByTestId('budget-refusal-title').textContent).toMatch(
-      /higher budgets are at their limit too/,
+      /other budgets of this session are at their limit too/,
     );
     const fields = screen.getAllByTestId('budget-ancestor-amount') as HTMLInputElement[];
     expect(fields.map(field => [field.dataset['level'], field.value])).toEqual([
@@ -271,6 +274,37 @@ describe('BudgetPauseCard', () => {
       ),
     );
     expect(screen.queryByTestId('budget-ancestor-form')).toBeNull();
+  });
+
+  it('takes a new ceiling for a level and names the session level', async () => {
+    const approve = vi
+      .fn()
+      .mockRejectedValueOnce(
+        await refusal(409, {
+          error: 'spend_ancestor_top_up_required',
+          detail: 'branch needs at least +$0.05',
+          topUpGaps: [{ level: 'branch', unit: 'usd', minimum: 40_001 }],
+        }),
+      )
+      .mockResolvedValueOnce(approved);
+    render(() => (
+      <BudgetPauseCard sessionId="s-1" item={item()} serverNowMs={NOW} approve={approve} />
+    ));
+    fireEvent.click(screen.getAllByTestId('budget-approve-quick')[0]!);
+    await waitFor(() => expect(screen.getByTestId('budget-ancestor-form')).toBeTruthy());
+    expect(screen.getByTestId('budget-ancestor-form').textContent).toMatch(
+      /This session \(at least \+\$0\.05\)/,
+    );
+    const [field] = screen.getAllByTestId('budget-ancestor-amount') as HTMLInputElement[];
+    fireEvent.input(field!, { target: { value: '$12' } });
+    fireEvent.click(screen.getByTestId('budget-ancestor-submit'));
+    await waitFor(() => expect(approve).toHaveBeenCalledTimes(2));
+    expect(approve).toHaveBeenLastCalledWith({
+      unit: 'usd',
+      mode: 'add',
+      amount: 10_000_000,
+      topUps: [{ level: 'branch', unit: 'usd', mode: 'set', amount: 12_000_000 }],
+    });
   });
 
   it('approves a custom top-up with a reason, and refuses bad input locally', async () => {

@@ -791,27 +791,41 @@ export interface ApproveBudgetRequest {
   amount: number;
   reason?: string;
   /**
-   * Explicit top-ups of ancestor levels, one per level and unit
-   * (`--top-up <level>=<delta>`). Required for every level whose ceiling
-   * would otherwise trip again on the resumed session's next turn
-   * (`spend_ancestor_top_up_required`), refused for any other
+   * Explicit top-ups of the session's other ceilings, one per level and
+   * unit (`--top-up <level>=<delta>`). Required for every level with a
+   * ceiling, other than the tripped one, that would otherwise trip again on
+   * the resumed session's next turn (`spend_ancestor_top_up_required`):
+   * an ancestor level's, a narrower level's, or another window of the
+   * tripped level. Refused for any other level
    * (`spend_top_up_not_required`). Nothing is ever topped up automatically.
    */
   topUps?: BudgetAncestorTopUp[];
 }
 
-/** A level of the spend hierarchy above a tripped ceiling. */
-export type BudgetAncestorLevel = 'campaign' | 'role' | 'department' | 'org';
+/**
+ * A level of the spend hierarchy whose ceilings an approval tops up
+ * explicitly. The name is round D's, when only levels above the tripped
+ * ceiling took a top-up; the branch (the session) and the tripped level
+ * (for its other windows) take one too.
+ */
+export type BudgetAncestorLevel = 'branch' | 'campaign' | 'role' | 'department' | 'org';
 
-/** An explicit top-up of one ancestor level; `amount` is added to its ceiling. */
+/**
+ * An explicit top-up of one level. One amount raises each of the level's
+ * ceilings in the unit that would trip again. `mode` is `add` when absent;
+ * `set` makes `amount` the new ceiling (USD only), which must be above the
+ * window's spend and the ceiling in force and is recorded as the
+ * difference.
+ */
 export interface BudgetAncestorTopUp {
   level: BudgetAncestorLevel;
   unit: 'usd' | 'tokens';
+  mode?: 'add' | 'set';
   /** Microdollars for `usd`, tokens for `tokens`. */
   amount: number;
 }
 
-/** An ancestor ceiling an approval raised. */
+/** A ceiling, other than the tripped one, that an approval raised. */
 export interface BudgetRaisedAncestor {
   overrideId: string;
   level: BudgetAncestorLevel;
@@ -824,8 +838,9 @@ export interface BudgetRaisedAncestor {
 }
 
 /**
- * An ancestor level that would trip again after an approval, with the
- * smallest top-up (microdollars or tokens) that clears it.
+ * A level with a ceiling that would trip again after an approval, with the
+ * smallest top-up (microdollars or tokens) that clears it: the largest gap
+ * among the level's re-tripping ceilings in the unit.
  */
 export interface SpendTopUpGap {
   level: BudgetAncestorLevel;

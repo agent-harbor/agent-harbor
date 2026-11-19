@@ -327,9 +327,14 @@ export function parseTopUp(
   };
 }
 
-/** How an ancestor level reads: `Campaign`, `Role`, `Department`, `Organization`. */
+/**
+ * How a level reads: `This session`, `Campaign`, `Role`, `Department`,
+ * `Organization`.
+ */
 export function ancestorLevelLabel(level: BudgetAncestorLevel): string {
   switch (level) {
+    case 'branch':
+      return 'This session';
     case 'campaign':
       return 'Campaign';
     case 'role':
@@ -342,11 +347,15 @@ export function ancestorLevelLabel(level: BudgetAncestorLevel): string {
 }
 
 /**
- * One ancestor level the card asks a top-up for, after the server refused
- * an approval with `spend_ancestor_top_up_required`
+ * One level the card asks a top-up for, after the server refused an
+ * approval with `spend_ancestor_top_up_required`
  * (specs/Spend-Circuit-Breakers.md § "CLI: `ah session resume <id>
- * --approve-budget <delta>`"): its label, the minimum the server named, and
- * the text the field starts with (that minimum, in the grammar).
+ * --approve-budget <delta>`"): an ancestor level, a narrower one (the
+ * session's own), or the tripped level for its other windows. Its label,
+ * the minimum the server named (the largest gap among the level's
+ * re-tripping ceilings), and the text the field starts with (that minimum,
+ * in the grammar). One amount raises each of the level's ceilings that
+ * would trip again.
  */
 export interface AncestorTopUpField {
   level: BudgetAncestorLevel;
@@ -377,10 +386,13 @@ export type ParsedApproval =
 
 /**
  * `request` (the approval the server refused) with an explicit top-up of
- * each ancestor level in `fields`, read from `texts` (keyed by
- * {@link ancestorFieldKey}). Each amount is an addition in the level's unit
- * and at least the level's minimum; the server checks both again. A level is
- * never topped up without the operator's own amount.
+ * each level in `fields`, read from `texts` (keyed by
+ * {@link ancestorFieldKey}) in the Custom Top-Up grammar. An addition must
+ * be in the level's unit and at least the level's minimum. A new ceiling
+ * (`$150`) is sent as `mode: 'set'`: the card does not know the level's
+ * ceiling in force or its spend, so the server checks that the new ceiling
+ * is above both and clears the minimum. A level is never topped up without
+ * the operator's own amount.
  */
 export function withAncestorTopUps(
   request: ApproveBudgetRequest,
@@ -394,14 +406,21 @@ export function withAncestorTopUps(
       text,
       field.unit,
       undefined,
-      `The ${field.label.toLowerCase()} ceiling`,
+      // The branch level reads "This session", so its ceiling is the
+      // session's, not "the this session ceiling".
+      field.level === 'branch'
+        ? "The session's ceiling"
+        : `The ${field.label.toLowerCase()} ceiling`,
     );
     if (!parsed.ok) return { ok: false, error: `${field.label}: ${parsed.error}` };
-    if (parsed.request.mode !== 'add') {
-      return {
-        ok: false,
-        error: `${field.label}: enter an addition, for example ${field.minimumText}`,
-      };
+    if (parsed.request.mode === 'set') {
+      topUps.push({
+        level: field.level,
+        unit: field.unit,
+        mode: 'set',
+        amount: parsed.request.amount,
+      });
+      continue;
     }
     if (parsed.request.amount < field.minimum) {
       return { ok: false, error: `${field.label} needs at least ${field.minimumText}` };
@@ -422,7 +441,8 @@ export function approveCommand(sessionId: string, request: ApproveBudgetRequest)
   const delta = request.mode === 'add' ? `+${amount}` : amount;
   const topUps = (request.topUps ?? []).map(topUp => {
     const value = topUp.unit === 'usd' ? formatTopUpDollars(topUp.amount) : `${topUp.amount}t`;
-    return ` --top-up '${topUp.level}=+${value}'`;
+    const sign = topUp.mode === 'set' ? '' : '+';
+    return ` --top-up '${topUp.level}=${sign}${value}'`;
   });
   return `ah session resume ${sessionId} --approve-budget '${delta}'${topUps.join('')}`;
 }
@@ -440,8 +460,8 @@ export interface RefusalMessage {
   /** Whether the inbox should be read again (the pause changed under the card). */
   refresh: boolean;
   /**
-   * For `spend_ancestor_top_up_required`: each ancestor level the operator
-   * must top up explicitly, with its minimum.
+   * For `spend_ancestor_top_up_required`: each level the operator must top
+   * up explicitly, with its minimum.
    */
   ancestors?: AncestorTopUpField[];
 }
@@ -519,7 +539,7 @@ export function refusalMessage(
       return {
         ...base,
         title:
-          'Raising this budget alone would pause the session again: higher budgets are at their limit too. Enter a top-up for each:',
+          'Raising this budget alone would pause the session again: other budgets of this session are at their limit too. Enter a top-up for each:',
         ...(ancestors.length > 0 ? { ancestors } : {}),
         refresh: false,
       };

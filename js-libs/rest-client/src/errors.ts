@@ -72,7 +72,7 @@ export function readContextBreakdownRefusal(error: unknown): ContextBreakdownRef
  * § "Authority Check and Audit Trail"): the HTTP status, and from the body
  * (`SpendApprovalErrorBody`) its `error` code, `detail`, the
  * `nextApprover` to ask and, for `spend_ancestor_top_up_required`, the
- * `topUpGaps` (each ancestor level and its minimum top-up). An error that is
+ * `topUpGaps` (each level that would trip again and its minimum top-up). An error that is
  * not an `ApiClientError` (the request never got an answer) is status `0`
  * with no code.
  */
@@ -84,7 +84,13 @@ export interface SpendApprovalRefusal {
   topUpGaps?: SpendTopUpGap[];
 }
 
-const ANCESTOR_LEVELS: ReadonlySet<string> = new Set(['campaign', 'role', 'department', 'org']);
+const TOP_UP_LEVELS: ReadonlySet<string> = new Set([
+  'branch',
+  'campaign',
+  'role',
+  'department',
+  'org',
+]);
 
 /** The well-formed entries of a refusal's `topUpGaps`; the rest are dropped. */
 function readTopUpGaps(value: unknown): SpendTopUpGap[] {
@@ -95,7 +101,7 @@ function readTopUpGaps(value: unknown): SpendTopUpGap[] {
     const { level, unit, minimum } = entry as Record<string, unknown>;
     if (
       typeof level === 'string' &&
-      ANCESTOR_LEVELS.has(level) &&
+      TOP_UP_LEVELS.has(level) &&
       (unit === 'usd' || unit === 'tokens') &&
       typeof minimum === 'number' &&
       Number.isSafeInteger(minimum) &&

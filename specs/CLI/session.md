@@ -1196,11 +1196,14 @@ DESCRIPTION
   same ceiling (POST /api/v1/sessions/{id}/approve-budget;
   Spend-Circuit-Breakers.md § "CLI: ah session resume <id> --approve-budget
   <delta>"). Without it, a session paused by budget is not resumed, and the
-  refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises an ancestor
-  ceiling (campaign, role, department or org) with it; when raising the
-  tripped ceiling alone would leave an ancestor ceiling tripping again, the
-  approval is refused and names each level's minimum, and nothing is ever
-  topped up automatically.
+  refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises the
+  session's other ceilings of one level (branch, campaign, role, department
+  or org) with it: every ceiling of that level in the delta's unit that
+  would trip again, each by the same amount. When raising the tripped
+  ceiling alone would leave any other ceiling tripping again (an
+  ancestor's, a narrower level's, or another window of the tripped level),
+  the approval is refused and names each level's minimum, the largest gap
+  among its ceilings; nothing is ever topped up automatically.
 
 ARGS
   SESSION_ID   The session on the server (not with --native)
@@ -1232,11 +1235,13 @@ OPTIONS
                                +$50, +$12.50 or +50usd add to a USD ceiling,
                                $150 or 150usd set it, +2M-tokens,
                                +500k-tokens or +20000t add to a token ceiling
-  --top-up <LEVEL=DELTA>       Raise an ancestor ceiling with it
+  --top-up <LEVEL=DELTA>       Raise another ceiling's level with it
                                (repeatable; needs --approve-budget): LEVEL is
-                               campaign, role, department or org, DELTA an
-                               addition (campaign=+$50, org=+2M-tokens), at
-                               most one per level and unit
+                               branch, campaign, role, department or org,
+                               DELTA in the --approve-budget grammar
+                               (campaign=+$50, org=+2M-tokens, or a new USD
+                               ceiling, org=$150), at most one per level and
+                               unit
   --reason <NOTE>              The approval's note, kept in the audit row
                                (needs --approve-budget)
   --json                       (global) Print the result as JSON

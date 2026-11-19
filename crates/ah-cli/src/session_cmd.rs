@@ -433,12 +433,15 @@ pub struct SessionResumeArgs {
         conflicts_with = "resume_from"
     )]
     pub approve_budget: Option<String>,
-    /// An explicit top-up of an ancestor ceiling, raised with the tripped one
-    /// (repeatable): `<level>=<delta>`, where the level is campaign, role,
-    /// department or org and the delta an addition (`campaign=+$50`,
-    /// `org=+2M-tokens`). When raising the tripped ceiling alone would leave
-    /// an ancestor ceiling tripping again, the approval is refused and names
-    /// each level's minimum; nothing is ever topped up automatically.
+    /// An explicit top-up of another ceiling of the session, raised with the
+    /// tripped one (repeatable): `<level>=<delta>`, where the level is
+    /// branch, campaign, role, department or org and the delta is in the
+    /// --approve-budget grammar (`campaign=+$50`, `org=+2M-tokens`, or a new
+    /// USD ceiling, `org=$150`). When raising the tripped ceiling alone would
+    /// leave another ceiling tripping again (an ancestor's, a narrower
+    /// level's, or another window of the tripped level), the approval is
+    /// refused and names each level's minimum; one amount raises every such
+    /// ceiling of its level, and nothing is ever topped up automatically.
     #[arg(
         long = "top-up",
         value_name = "LEVEL=DELTA",
@@ -5175,9 +5178,9 @@ fn paused_by_budget_resume_refusal(session_id: &str) -> String {
 }
 
 /// The approval `--approve-budget <delta> [--top-up <level>=<delta>]...
-/// [--reason <note>]` stands for: the tripped ceiling's delta and each
-/// ancestor level's explicit top-up, refused before a request is sent when a
-/// delta or a level does not parse or a level is topped up twice in a unit.
+/// [--reason <note>]` stands for: the tripped ceiling's delta and each other
+/// level's explicit top-up, refused before a request is sent when a delta or
+/// a level does not parse or a level is topped up twice in a unit.
 fn budget_approval_request(
     delta: &str,
     top_ups: &[String],
@@ -8821,6 +8824,11 @@ mod top_up_flag_tests {
         );
     }
 
+    /// Round D's test, updated for round D2: `branch=+$5` (a narrower
+    /// level) and `org=$150` (an absolute ceiling) were refusals in round D
+    /// and are now valid flags (`absolute_top_ups_are_parsed_as_new_ceilings`).
+    /// The refusals below are round D's otherwise, with an absolute token
+    /// ceiling in place of `org=$150` as the refused delta.
     #[test]
     fn a_bad_level_a_bad_delta_or_a_duplicate_is_refused_before_sending() {
         let refused = |argv: &[&str]| {
@@ -8829,20 +8837,29 @@ mod top_up_flag_tests {
                 request_of(argv).expect_err("refused before sending")
             )
         };
-        let bad_level = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "branch=+$5"]);
+        let bad_level = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "team=+$5"]);
         assert!(
-            bad_level.contains("campaign, role, department or org"),
+            bad_level.contains("branch, campaign, role, department or org"),
             "{bad_level}"
         );
         let no_level = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "+$5"]);
         assert!(no_level.contains("<level>=<delta>"), "{no_level}");
-        let bad_delta = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "org=$150"]);
+        let bad_delta = refused(&[
+            "s-1",
+            "--approve-budget",
+            "+$5",
+            "--top-up",
+            "org=2M-tokens",
+        ]);
         assert!(
-            bad_delta.contains("its delta is an addition"),
+            bad_delta.contains("its delta is") && bad_delta.contains("to raise a token ceiling"),
             "{bad_delta}"
         );
         let bad_unit = refused(&["s-1", "--approve-budget", "+$5", "--top-up", "org=+5eur"]);
-        assert!(bad_unit.contains("its delta is an addition"), "{bad_unit}");
+        assert!(
+            bad_unit.contains("its delta is") && bad_unit.contains("$150 or 150usd to set it"),
+            "{bad_unit}"
+        );
         let duplicate = refused(&[
             "s-1",
             "--approve-budget",
@@ -8855,6 +8872,21 @@ mod top_up_flag_tests {
         assert!(
             duplicate.contains("org level is topped up twice in usd"),
             "{duplicate}"
+        );
+        // One amount per level and unit: an addition and a new ceiling of
+        // one level in one unit are two top-ups of it.
+        let mixed = refused(&[
+            "s-1",
+            "--approve-budget",
+            "+$5",
+            "--top-up",
+            "org=+$5",
+            "--top-up",
+            "org=$150",
+        ]);
+        assert!(
+            mixed.contains("org level is topped up twice in usd"),
+            "{mixed}"
         );
         // A level may be topped up once in each unit.
         assert_eq!(
@@ -8872,6 +8904,67 @@ mod top_up_flag_tests {
             .len(),
             2
         );
+    }
+
+    /// Round D2: `--top-up` takes `--approve-budget`'s whole grammar, so
+    /// `$X` or `Xusd` is a new USD ceiling of the level (`mode: set` in the
+    /// request), and the branch is a level. An absolute token ceiling is
+    /// refused, as `--approve-budget` refuses one.
+    #[test]
+    fn absolute_top_ups_are_parsed_as_new_ceilings() {
+        use ah_rest_api_contract::BudgetTopUpMode;
+        let request = request_of(&[
+            "s-1",
+            "--approve-budget",
+            "$150",
+            "--top-up",
+            "org=$10.05",
+            "--top-up",
+            "campaign=12.5usd",
+            "--top-up",
+            "branch=+$1",
+        ])
+        .expect("parses");
+        assert_eq!(
+            (request.mode, request.amount),
+            (BudgetTopUpMode::Set, 150_000_000)
+        );
+        let top_ups: Vec<_> = request
+            .top_ups
+            .iter()
+            .map(|top_up| (top_up.level, top_up.unit, top_up.mode, top_up.amount))
+            .collect();
+        assert_eq!(
+            top_ups,
+            vec![
+                (
+                    BudgetAncestorLevel::Org,
+                    BudgetTopUpUnit::Usd,
+                    BudgetTopUpMode::Set,
+                    10_050_000
+                ),
+                (
+                    BudgetAncestorLevel::Campaign,
+                    BudgetTopUpUnit::Usd,
+                    BudgetTopUpMode::Set,
+                    12_500_000
+                ),
+                (
+                    BudgetAncestorLevel::Branch,
+                    BudgetTopUpUnit::Usd,
+                    BudgetTopUpMode::Add,
+                    1_000_000
+                ),
+            ]
+        );
+        for bad in ["org=2M-tokens", "org=$0", "org=$1.0000001"] {
+            let error = request_of(&["s-1", "--approve-budget", "+$5", "--top-up", bad])
+                .expect_err("refused before sending");
+            assert!(
+                format!("{error:#}").contains("its delta is"),
+                "{bad}: {error:#}"
+            );
+        }
     }
 
     #[test]
