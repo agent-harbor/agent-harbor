@@ -838,6 +838,25 @@ row, never two, in three groups as the reference design's footer
   and Next are disabled (default; operator may revise). The bell's badge never
   overlaps a neighbour. The recorded-changes chip leaves the status bar; it is
   in the instructions card's indicator group (TDP-AREQ24).
+- ☐ Amended again (operator, 2026-11-19), replacing the arrangement above:
+  "I still think the inbox controls are not quite perfect, so let's try one
+  more arrangement. I think we can put the bell on the right edge of the
+  status bar and show only few shortcuts that follow it: _) Switch to next
+  item waiting for input (can we make this shorter?)_ New conversation .
+  We'll make the other shortcuts right aligned. The logical rule is that
+  important global shortcuts go to the left, changing contextual shortcuts
+  go to the right." Following the stated rule, the bell is at the **left**
+  edge (reading "right edge" as a slip; operator may revise).
+  - **Left (global):** the bell with its count, then `⌥] Next input` (the
+    shorter label; disabled when nothing waits), then `⌘N New conversation`
+    (Ctrl on Linux and Windows).
+  - **Right-aligned (contextual):** the focused element's shortcut hints.
+  - The "Your input needed" text and the Prev button leave the bar. Alt+[
+    still goes to the previous item and is in the help.
+  - **Narrow:** the contextual hints go first, then New conversation. The
+    bell and Next input stay.
+  - _Observed by:_ a component test of the order and the drop order; stories
+    with 0, 1 and 12 waiting items.
 - _Observed by:_ a component test of the three groups and the absent items; a
   test that Alt+] dispatched from a focused `<textarea>` navigates Next and that
   a bare `]` there types a bracket; a Playwright test at 360, 768 and 1280 px
