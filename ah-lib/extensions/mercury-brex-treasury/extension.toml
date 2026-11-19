@@ -12,8 +12,7 @@
 #
 # Both banks' read tokens are declared; today a launch needs both in the vault
 # (an open item of M4). Not declared yet: the daily statement export and
-# large-debit alert triggers (decision N), a `service` key on [[credentials]]
-# (decision H). There is no `broker_only` field: every connector credential is
+# large-debit alert triggers (decision N). There is no `broker_only` field: every connector credential is
 # brokered (decision G).
 name = "mercury-brex-treasury"
 version = "1.0.0"
@@ -33,11 +32,13 @@ args = ["mercury-brex", "--mode", "read-only"]
 
 [[credentials]]
 name = "mercury-read-token"
+service = "mercury"
 kind = "bearer_token"
 inject_as = { env = "MERCURY_API_TOKEN" }
 
 [[credentials]]
 name = "brex-read-token"
+service = "brex"
 kind = "bearer_token"
 scopes = [
   "accounts.cash.readonly",

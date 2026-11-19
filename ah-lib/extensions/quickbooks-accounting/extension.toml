@@ -9,8 +9,7 @@
 # session learns it without the agent passing it is an open item of M4.
 #
 # Not declared yet: [[trigger_adapters]] for the Intuit webhook and the
-# uncategorized-transaction poll (decisions L and N), a `service` key on
-# [[credentials]] (decision H). There is no `broker_only` field: every
+# uncategorized-transaction poll (decisions L and N). There is no `broker_only` field: every
 # connector credential is brokered (decision G). A launch refuses this
 # connector until credential brokering lands (operator decision C).
 name = "quickbooks-accounting"
@@ -31,6 +30,7 @@ args = ["quickbooks", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "qbo-oauth"
+service = "quickbooks"
 kind = "oauth_subscription"
 scopes = ["com.intuit.quickbooks.accounting"]
 inject_as = { env = "QUICKBOOKS_ACCESS_TOKEN" }

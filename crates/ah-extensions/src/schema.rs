@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::McpTransportType;
+use ah_domain_types::egress_host::{MAX_BROKER_REF_COMPONENT_LEN, is_valid_broker_ref_component};
 use serde::{Deserialize, Serialize};
 
 /// Errors returned by the Extra parser, loader, and resolver.
@@ -235,6 +236,17 @@ pub struct Credential {
 
     /// Credential class, constrained to the registered [`CredentialKind`] set.
     pub kind: CredentialKind,
+
+    /// The vault service the credential is sealed under: the `--service` of
+    /// `ah credentials add --service <service> --credential <name>`, and the
+    /// `<svc>` of its broker placeholder `ah_broker_ref:<svc>:<cred>`
+    /// (operator decision H, `specs/Department-SaaS-Connectors.md` §"Extension
+    /// Manifest Schema"). Required for a `saas-connector` Extension; optional
+    /// elsewhere, where a launch then matches the vault entry by `name` alone.
+    /// Validated with the placeholder component rule
+    /// ([`ah_domain_types::egress_host::is_valid_broker_ref_component`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 
     /// Optional capability scopes the credential is limited to.
     #[serde(default)]
@@ -1785,6 +1797,16 @@ impl ExtraManifest {
                     self.name, credential.name
                 )));
             }
+            if let Some(service) = &credential.service {
+                if !is_valid_broker_ref_component(service) {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': credential '{}' service '{service}' is not a vault service \
+                         name: 1 to {MAX_BROKER_REF_COMPONENT_LEN} ASCII letters, digits, '_' \
+                         or '-'",
+                        self.name, credential.name
+                    )));
+                }
+            }
             let target = credential.inject_as.target_key();
             if !inject_targets.insert(target.clone()) {
                 return Err(ExtraError::Validation(format!(
@@ -2147,6 +2169,9 @@ impl ExtraManifest {
             (true, Some(policy)) => policy.validate(&self.name)?,
             (false, None) => {}
         }
+        if connector {
+            self.validate_connector_credentials()?;
+        }
         if !connector && !self.trigger_adapters.is_empty() {
             return Err(ExtraError::Validation(format!(
                 "extra '{}': [[trigger_adapters]] requires categories = \
@@ -2161,6 +2186,37 @@ impl ExtraManifest {
                 return Err(ExtraError::Validation(format!(
                     "extra '{}': trigger_adapters id '{}' is not unique within the extra",
                     self.name, adapter.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Operator decision H (`specs/Department-SaaS-Connectors.md` §"Manifest
+    /// Validation Rules"): every credential of a `saas-connector` names the
+    /// vault service it is sealed under, and both that service and the
+    /// credential name are placeholder components, because the session
+    /// receives `ah_broker_ref:<service>:<name>` and the broker binds the
+    /// vault entry `(name, service)`. Without a declared service nothing could
+    /// say which vault entry a placeholder names. The service's own format is
+    /// checked with every credential in `validate`; here only its presence
+    /// and the name's format.
+    fn validate_connector_credentials(&self) -> Result<(), ExtraError> {
+        for credential in &self.credentials {
+            if credential.service.is_none() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential '{}' of a '{SAAS_CONNECTOR_CATEGORY}' must declare \
+                     `service`, the vault service it is sealed under (`ah credentials add \
+                     --service <service> --credential {}`) and its broker placeholder names",
+                    self.name, credential.name, credential.name
+                )));
+            }
+            if !is_valid_broker_ref_component(&credential.name) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential name '{}' of a '{SAAS_CONNECTOR_CATEGORY}' is not a \
+                     broker placeholder component: 1 to {MAX_BROKER_REF_COMPONENT_LEN} ASCII \
+                     letters, digits, '_' or '-'",
+                    self.name, credential.name
                 )));
             }
         }
@@ -2995,6 +3051,7 @@ args = ["stripe", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "stripe-restricted-key"
+service = "stripe"
 kind = "api_key"
 scopes = ["charges:read", "invoices:read", "subscriptions:read", "balance_transactions:read"]
 inject_as = { env = "STRIPE_API_KEY" }
@@ -3083,6 +3140,76 @@ forbidden_tools = ["*"]
             Ok(_) => panic!("expected a rejection for:\n{text}"),
             Err(error) => error.to_string(),
         }
+    }
+
+    /// Operator decision H: a connector credential names its vault service,
+    /// which is the `<svc>` of its broker placeholder, so a connector
+    /// credential without one is refused naming the credential; the service
+    /// and (for a connector) the credential name obey the placeholder
+    /// component rule; and a non-connector may omit `service`.
+    #[test]
+    fn a_connector_credential_must_declare_its_vault_service() {
+        let manifest = parse(STRIPE).expect("the spec's example declares its service");
+        assert_eq!(manifest.credentials[0].service.as_deref(), Some("stripe"));
+
+        let missing = rejection(&stripe_with("service = \"stripe\"\n", ""));
+        assert!(
+            missing.contains("credential 'stripe-restricted-key'")
+                && missing.contains("must declare `service`"),
+            "{missing}"
+        );
+
+        for bad in ["", "stripe.com", "str ipe", "a:b", &"s".repeat(65)] {
+            let error = rejection(&stripe_with(
+                "service = \"stripe\"",
+                &format!("service = {bad:?}"),
+            ));
+            assert!(
+                error.contains("is not a vault service name"),
+                "{bad:?}: {error}"
+            );
+        }
+        assert!(
+            parse(&stripe_with(
+                "service = \"stripe\"",
+                &format!("service = {:?}", "s".repeat(64))
+            ))
+            .is_ok()
+        );
+
+        let dotted_name = rejection(&stripe_with(
+            "name = \"stripe-restricted-key\"",
+            "name = \"stripe.restricted-key\"",
+        ));
+        assert!(
+            dotted_name.contains("is not a broker placeholder component"),
+            "{dotted_name}"
+        );
+
+        // Outside a connector the field is optional, and validated when given.
+        let plain = r#"
+name = "figma-wireframing"
+version = "1.0.0"
+description = "Figma."
+
+[[credentials]]
+name = "figma.pat"
+kind = "bearer_token"
+inject_as = { env = "FIGMA_API_KEY" }
+"#;
+        assert_eq!(
+            parse(plain).expect("no service outside a connector").credentials[0].service,
+            None
+        );
+        let with_service = plain.replace("kind = ", "service = \"figma\"\nkind = ");
+        assert_eq!(
+            parse(&with_service).expect("a declared service").credentials[0]
+                .service
+                .as_deref(),
+            Some("figma")
+        );
+        let bad_service = plain.replace("kind = ", "service = \"fig ma\"\nkind = ");
+        assert!(rejection(&bad_service).contains("is not a vault service name"));
     }
 
     #[test]

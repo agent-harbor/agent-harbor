@@ -236,7 +236,7 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
     let manifest = home.join("extensions").join("ledger-keyed").join("extension.toml");
     let mut text = fs::read_to_string(&manifest).expect("read the manifest");
     text.push_str(
-        "\n[[credentials]]\nname = \"ledger-key\"\nkind = \"api_key\"\n\
+        "\n[[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
          inject_as = { env = \"LEDGER_API_KEY\" }\n",
     );
     fs::write(&manifest, text).expect("add the credential");

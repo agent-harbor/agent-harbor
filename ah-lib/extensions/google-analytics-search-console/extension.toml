@@ -9,8 +9,7 @@
 # `google-analytics` handler of `ah-mcp-connector` offers no write tool.
 #
 # Not declared yet: the scheduled `0 7 * * *` CTR anomaly poll that would
-# start `marketing-ops-cycle` (decision N), a `service` key on [[credentials]]
-# (decision H). There is no `broker_only` field: every connector credential is
+# start `marketing-ops-cycle` (decision N). There is no `broker_only` field: every connector credential is
 # brokered (decision G).
 name = "google-analytics-search-console"
 version = "1.0.0"
@@ -30,6 +29,7 @@ args = ["google-analytics", "--mode", "read-only"]
 
 [[credentials]]
 name = "google-analytics-oauth"
+service = "google-analytics"
 kind = "oauth_subscription"
 scopes = [
   "https://www.googleapis.com/auth/analytics.readonly",
