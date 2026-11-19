@@ -530,6 +530,18 @@ pin from `Cargo.lock` and installs the `oq` binary of `org-query-cli`. `ah`
 names the bundled file in `AH_OQ_BIN` for the processes it starts, so `ah`
 itself never depends on an `oq` on `PATH`.
 
+The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) are
+ordinary workspace Rust packages under the shared Cargo registry policy, with
+no exemption (operator decision 2026-11-19): each runs
+`cargo build --package org-query-cli --bin oq` on the workspace source (less
+the WebUI bundle, which `oq` does not embed) with the workspace `Cargo.lock`, through the same lock policy and crates.io routing
+as every other Rust package, and `tests/cargo_registry_contract.py`
+inventories both. Cargo builds a package's binary only when the package is in
+the workspace's dependency graph, so the workspace member `ah-bundled-oq`
+exists to depend on `org-query-cli` and keep it in `Cargo.lock`, at the
+revision of `org-query`; `nix/packages.nix` refuses a lock whose two entries
+come from different sources.
+
 The Nix packages and the native Linux packages also put `oq` on `PATH`
 (operator decision 2026-11-17). In the Nix packages it is the package's
 `bin/oq`. The `agent-harbor` and `agent-harbor-cli` nFPM packages (`.deb`,
