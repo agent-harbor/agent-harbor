@@ -32,6 +32,12 @@ import {
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
 } from './task-details-mock-services';
+import { recordedTaskDetailsFixture } from './recorded-task-details';
+import {
+  CLAUDE_CODE_ALL_EVENTS,
+  CODEX_ALL_EVENTS,
+  WEBUI_FEED_COVERAGE,
+} from '../fixtures/recorded';
 
 const meta = {
   title: 'Pages/TaskDetails',
@@ -304,4 +310,22 @@ export const ReviewCode: Story = {
 /** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
 export const ReviewTestsWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
+};
+
+// Recorded sessions (stories/fixtures/recorded/README.md): a real scenario run,
+// its wire events replayed through the stand-in event bus.
+
+/** GUI over the recorded Codex run: commands, edits, sub-agents, LLM requests. */
+export const RecordedCodexGui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity')),
+};
+
+/** GUI over the recorded Claude Code run: a read, a write, an edit, failed tools. */
+export const RecordedClaudeCodeGui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CLAUDE_CODE_ALL_EVENTS, 'activity')),
+};
+
+/** GUI over the feed-coverage run: a new file, an edit, a pipeline, a failing command. */
+export const RecordedFeedCoverageGui: Story = {
+  render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'activity')),
 };
