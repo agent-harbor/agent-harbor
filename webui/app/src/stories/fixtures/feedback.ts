@@ -155,3 +155,44 @@ export function richFeedbackRequests(
     },
   ] as unknown as FeedbackResponseItem[];
 }
+
+const MANY_QUESTIONS = [
+  'Should the token family be revoked on the first reuse, or after two?',
+  'Keep the legacy cookie for one more release?',
+  'Which clock should the expiry checks trust: the database or the app server?',
+  'Log the client address on a revoked family?',
+  'May the rotation tests use the fake clock?',
+  'Rename `refresh_tokens.family` to `lineage`?',
+  'Which error code does a reused token get: 401 or 403?',
+  'Run the migration online or in the maintenance window?',
+  'Drop the unused `remember_me` column now?',
+  'The staging database was reset at 10:05.',
+  'Ship the rotation behind a flag?',
+  'Who reviews the security notes: you or the security team?',
+];
+
+/**
+ * `count` open questions of one session (the "too many questions" story,
+ * TDP-AREQ22 amended 2026-11-19, later): mostly free-text questions, a
+ * notice (`information`) among them.
+ */
+export function manyFeedbackRequests(
+  sessionId: string,
+  count = 12,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  return Array.from({ length: count }, (_, index) => {
+    const question = MANY_QUESTIONS[index % MANY_QUESTIONS.length]!;
+    return {
+      id: `fb-many-${index + 1}`,
+      taskId,
+      sessionId,
+      type: question.endsWith('.') ? 'information' : 'question',
+      question,
+      status: 'pending',
+      createdAt: STAMP,
+      updatedAt: STAMP,
+      links: { self: '' },
+    };
+  }) as FeedbackResponseItem[];
+}

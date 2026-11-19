@@ -37,7 +37,8 @@ import { StartingPointCard } from '../../components/task-details/cards/StartingP
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
-import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -60,6 +61,7 @@ import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-detai
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
+import { QuestionStrip } from '../../components/task-details/QuestionStrip';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
@@ -584,6 +586,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </>
     );
   };
+
+  // When the inbox's Prev or Next lands on one of this page's questions, its
+  // row opens and the strip pages to it (TDP-AREQ22). Once per item landed on:
+  // the questions may arrive after the page.
+  const inbox = useInbox();
+  let landedOn: string | null = null;
+  createEffect(() => {
+    const item = inbox?.current();
+    if (!item || !active() || !inbox?.arrivedByNavigation()) return;
+    if (landedOn === item.id) return;
+    const question = questionForInboxItem(item, focusedFeedbackRequests());
+    if (!question) return;
+    landedOn = item.id;
+    setOpenFeedbackId(question);
+  });
 
   // Choosing the Terminal view moves the focus into the terminal, whose own
   // input box takes the operator's typing (the operator, 2026-11-19).
@@ -1275,135 +1292,59 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </div>
                   )}
                 </Present>
-                {/* The focused session's open feedback requests, collapsed to one
-                    row each at the very top of the centre column (the operator,
-                    2026-11-19); a click opens the request's form (the inbox's
-                    FeedbackResponse) as an overlay that drops down over the
-                    feed, so opening one does not move the centre's content. */}
+                {/* The focused session's open questions (feedback requests), one
+                    row each at the very top of the centre column, three at most
+                    with paging (TDP-AREQ22); a row opens its form over the feed. */}
                 <Show when={focusedFeedbackRequests().length > 0}>
-                  <div
-                    class="relative z-20 flex-none border-b border-bdr-subtle px-3 py-1.5"
-                    role="group"
-                    data-testid="feedback-requests"
-                    aria-label="Questions"
-                  >
-                    <div class="space-y-1">
-                      <For each={focusedFeedbackRequests()}>
-                        {item => {
-                          const open = () => openFeedbackId() === item.id;
-                          const failed = () =>
-                            feedbackError()?.id === item.id ? feedbackError() : null;
-                          return (
-                            <div class="flex min-w-0 items-stretch gap-1">
-                              <button
-                                type="button"
-                                class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
-                                aria-expanded={open()}
-                                data-testid={`feedback-request-${item.id}`}
-                                onClick={() => setOpenFeedbackId(open() ? null : item.id)}
-                              >
-                                {/* From the user's side a request is a question from the
-                                    agent (TDP-AREQ22, amended 2026-11-19, later):
-                                    "Question" ("Notice"), who asks, the title. */}
-                                <span
-                                  class="flex-none rounded bg-amber-500/20 px-1 text-[10px] text-amber-300"
-                                  data-testid={`feedback-request-kind-${item.id}`}
-                                >
-                                  {feedbackRequestKindLabel(item.type)}
-                                </span>
-                                <span
-                                  class="max-w-[30%] flex-none truncate text-secondary"
-                                  data-testid={`feedback-request-asker-${item.id}`}
-                                >
-                                  {feedbackRequestAsker(item)}
-                                </span>
-                                <span class="min-w-0 flex-1 truncate text-heading">
-                                  {item.question}
-                                </span>
-                                {/* An answer the server did not record, on the row
-                                    itself (not only in the form or a log). */}
-                                <Present when={failed()}>
-                                  {error => (
-                                    <span
-                                      class="max-w-[45%] flex-none truncate text-red-300"
-                                      title={error().message}
-                                      role="alert"
-                                      data-testid={`feedback-request-row-error-${item.id}`}
-                                    >
-                                      Not sent: {error().message}
-                                    </span>
-                                  )}
-                                </Present>
-                                <span class="flex-none text-muted" aria-hidden="true">
-                                  {open() ? '▴' : '▾'}
-                                </span>
-                              </button>
-                              <Show when={failed()}>
-                                <button
-                                  type="button"
-                                  class="flex-none rounded border border-red-500/40 bg-red-500/10 px-2 text-xs text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400/60"
-                                  disabled={feedbackRetrying() === item.id}
-                                  data-testid={`feedback-request-retry-${item.id}`}
-                                  onClick={async () => {
-                                    if (await retryFeedbackRespond(item.id)) {
-                                      setOpenFeedbackId(null);
-                                    }
-                                  }}
-                                >
-                                  {feedbackRetrying() === item.id ? 'Sending…' : 'Retry'}
-                                </button>
-                              </Show>
-                            </div>
-                          );
-                        }}
-                      </For>
-                    </div>
-                    <Present
-                      when={focusedFeedbackRequests().find(item => item.id === openFeedbackId())}
-                    >
-                      {item => (
-                        <div
-                          class="absolute inset-x-3 top-full mt-1 max-h-[70vh] overflow-y-auto rounded-lg shadow-2xl shadow-black/50"
-                          data-testid={`feedback-request-form-${item().id}`}
-                        >
-                          <Show when={feedbackError()?.id === item().id}>
-                            <p
-                              class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
-                              role="alert"
-                              data-testid="feedback-request-error"
-                            >
-                              The answer was not sent: {feedbackError()?.message}
-                            </p>
-                          </Show>
-                          <Show when={item().id} keyed>
-                            <FeedbackResponse
-                              feedbackId={item().id}
-                              taskId={item().taskId}
-                              feedbackType={item().type}
-                              question={item().question}
-                              asker={feedbackRequestAsker(item())}
-                              {...(item().options != null ? { options: item().options! } : {})}
-                              {...(item().attachments != null
-                                ? { attachments: item().attachments! }
-                                : {})}
-                              {...(item().context != null ? { context: item().context } : {})}
-                              {...(item().expiresAt != null
-                                ? { expiresAt: item().expiresAt! }
-                                : {})}
-                              {...(item().links?.content != null
-                                ? { contentUrl: item().links!.content! }
-                                : {})}
-                              onRespond={async (feedbackId, response) => {
-                                if (await handleFeedbackRespond(feedbackId, response)) {
-                                  setOpenFeedbackId(null);
-                                }
-                              }}
-                            />
-                          </Show>
-                        </div>
-                      )}
-                    </Present>
-                  </div>
+                  <QuestionStrip
+                    questions={focusedFeedbackRequests()}
+                    openId={openFeedbackId()}
+                    onOpen={setOpenFeedbackId}
+                    asker={feedbackRequestAsker}
+                    error={feedbackError()}
+                    retrying={feedbackRetrying()}
+                    onRetry={async id => {
+                      if (await retryFeedbackRespond(id)) {
+                        setOpenFeedbackId(null);
+                      }
+                    }}
+                    form={item => (
+                      <>
+                        <Show when={feedbackError()?.id === item().id}>
+                          <p
+                            class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
+                            role="alert"
+                            data-testid="feedback-request-error"
+                          >
+                            The answer was not sent: {feedbackError()?.message}
+                          </p>
+                        </Show>
+                        <Show when={item().id} keyed>
+                          <FeedbackResponse
+                            feedbackId={item().id}
+                            taskId={item().taskId}
+                            feedbackType={item().type}
+                            question={item().question}
+                            asker={feedbackRequestAsker(item())}
+                            {...(item().options != null ? { options: item().options! } : {})}
+                            {...(item().attachments != null
+                              ? { attachments: item().attachments! }
+                              : {})}
+                            {...(item().context != null ? { context: item().context } : {})}
+                            {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
+                            {...(item().links?.content != null
+                              ? { contentUrl: item().links!.content! }
+                              : {})}
+                            onRespond={async (feedbackId, response) => {
+                              if (await handleFeedbackRespond(feedbackId, response)) {
+                                setOpenFeedbackId(null);
+                              }
+                            }}
+                          />
+                        </Show>
+                      </>
+                    )}
+                  />
                 </Show>
                 <Show
                   when={
