@@ -646,6 +646,14 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// Where the secret-free facts of the sealed service credentials are read
+    /// for `GET /api/v1/extensions/{name}/credential-status`
+    /// ([`crate::service_credential_status`], operator decision R). `None`
+    /// uses the vault of the daemon's credential registry
+    /// (`credential_registry`), when it has one; without either the endpoint
+    /// answers `404`.
+    pub service_credential_facts:
+        Option<crate::service_credential_status::SharedServiceCredentialFacts>,
     /// The organization's compute acquisition document
     /// (`fleet.compute-acquisition.guide-path`): the Markdown file whose
     /// `Delivery details` and `Hosting details` sections a prepared compute
@@ -775,6 +783,18 @@ pub struct ServerConfig {
     /// scheduler. A shared handle, empty when the server starts.
     pub inbox_claims: crate::inbox_claims::InboxClaims,
 
+    /// The AREQ ledger (`specs/Manager-Agent.md` § The AREQ Ledger,
+    /// `GET /api/v1/areqs`): a shared handle. The default reads no workspace
+    /// and serves an empty ledger that says which setting is missing; the
+    /// embedding daemon configures it from `[areq-ledger]`.
+    pub areq_ledger: std::sync::Arc<crate::areq_ledger::AreqLedgerService>,
+
+    /// The Manager conversation registry (`specs/Manager-Agent.md` § Manager
+    /// Conversations, `GET /api/v1/manager/conversations`): a shared handle.
+    /// The default keeps conversations in memory; the embedding daemon keeps
+    /// them beside its database.
+    pub manager_conversations: std::sync::Arc<crate::manager_conversations::ConversationStore>,
+
     /// Where the Manager's sessions are made from: the workspace whose
     /// journal seeds them and the directory they run in
     /// (`specs/Manager-Agent.md` § The seed). With a resolved
@@ -788,6 +808,19 @@ pub struct ServerConfig {
     /// so a baseline and the forks of it share one provider prompt cache.
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
+
+    /// The command of the ACP agent the Manager runs (`manager.acp-command`,
+    /// `specs/Configuration.md` → `[manager]` Section), as `--acp-agent-cmd`
+    /// names one. Read only in the ACP mode (`specs/Manager-Agent.md` §
+    /// Mechanism selection follows the session UI style). `None` by default.
+    pub manager_acp_command: Option<String>,
+
+    /// The agent UI style the Manager's sessions follow (`task.agent-ui-style`
+    /// from the host's layers; `specs/Manager-Agent.md` § Mechanism selection
+    /// follows the session UI style): `native`, the default, makes them
+    /// native TUI processes under the normal runner; `ah` runs them on the
+    /// long-lived ACP host when the agent has an ACP command.
+    pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -971,14 +1004,13 @@ pub struct ServerConfig {
     /// real GitHub.
     pub github_oauth_base_url: String,
 
-    /// GitHub-Channel M2: app-level webhook signing secret.  This is the
-    /// shared HMAC secret GitHub uses for the App's "Webhook secret"
-    /// config (distinct from per-install signing secrets, which live in
-    /// `install_metadata.signing_secret` and may diverge from this value
-    /// when individual installs rotate).  Used as the default seed when
-    /// the install-callback handler stores a per-install signing secret.
-    /// `None` falls back to a per-install secret that callers must
-    /// supply out of band.
+    /// GitHub-Channel M2: app-level webhook signing secret, the HMAC secret
+    /// configured in the GitHub App's "Webhook secret" field. GitHub signs
+    /// every installation's deliveries with it (`X-Hub-Signature-256`), and
+    /// `POST /api/v1/chat/github/webhook/{segment}` verifies it before reading
+    /// anything else, then resolves the install by the signed payload's
+    /// `installation.id` (operator decision 2026-11-18). `None` (or empty)
+    /// refuses every GitHub delivery with `401`.
     pub github_webhook_secret: Option<String>,
 
     /// GitHub-Channel M3: per-installation in-flight cap.  Defaults to
@@ -1479,6 +1511,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
@@ -1500,8 +1533,14 @@ impl Default for ServerConfig {
             manager_evaluation: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
+            areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
+            manager_conversations: std::sync::Arc::new(
+                crate::manager_conversations::ConversationStore::open(Default::default()),
+            ),
             manager_spawn: None,
             manager_account: None,
+            manager_acp_command: None,
+            manager_agent_ui_style: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

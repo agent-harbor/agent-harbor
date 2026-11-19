@@ -276,6 +276,20 @@ pub enum ServerError {
         detail: String,
     },
 
+    /// A budget approval or a resume of a budget-paused session refused
+    /// (`crate::budget_approval`, `specs/Spend-Circuit-Breakers.md`
+    /// § "Authority Check and Audit Trail"). Rendered with its own body,
+    /// `{"error": <code>, "detail": …, "nextApprover"?: …}`, so a caller
+    /// reads the code (`spend_envelope_exceeded`, …) and who to ask instead
+    /// as data.
+    #[error("{}", body.detail)]
+    SpendApproval {
+        /// `403`, `409` or `422`.
+        status: StatusCode,
+        /// The refusal.
+        body: Box<ah_rest_api_contract::SpendApprovalErrorBody>,
+    },
+
     /// The executor that holds a hosted session's workspace (or a hosted
     /// task's `.ah/` state) is not connected, or did not answer
     /// (`specs/Hosted-Tenant-Isolation.md` §"The server's own filesystem").
@@ -431,6 +445,15 @@ impl ServerError {
                     errors: Default::default(),
                 }
             }
+            // FSA12: a member transaction re-checks membership; a revoked or
+            // suspended one is the caller's lack of access, not a failure.
+            ServerError::Database(err @ ah_local_db::Error::MembershipInactive) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/forbidden".to_string(),
+                title: "Forbidden".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: err.to_string(),
+                errors: Default::default(),
+            },
             ServerError::Database(err) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/database".to_string(),
                 title: "Database Error".to_string(),
@@ -805,6 +828,14 @@ impl ServerError {
                 detail: format!("{server}: {}", problem.detail),
                 errors: problem.errors.clone(),
             },
+            // The real body is rendered by `IntoResponse` below.
+            ServerError::SpendApproval { status, body } => ProblemDetails {
+                problem_type: format!("https://docs.example.com/errors/{}", body.error),
+                title: "Budget Approval Refused".to_string(),
+                status: Some(status.as_u16()),
+                detail: body.detail.clone(),
+                errors: Default::default(),
+            },
             // The real body is rendered by `IntoResponse` below, which carries
             // the refusal's code as data.
             ServerError::ManagedHostRefused { code, detail } => ProblemDetails {
@@ -854,6 +885,9 @@ impl IntoResponse for ServerError {
         // has to be able to read the feature name back out to decide whether to
         // drop the node, ask the user to enrol a host, or route the work
         // elsewhere.
+        if let ServerError::SpendApproval { status, body } = &self {
+            return (*status, Json(body.as_ref().clone())).into_response();
+        }
         if let ServerError::ManagedHostRefused { code, detail } = &self {
             return (
                 StatusCode::CONFLICT,

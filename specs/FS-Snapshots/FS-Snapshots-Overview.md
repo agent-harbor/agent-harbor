@@ -514,7 +514,7 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 
 In production, a single daemon instance handles all workspaces on the machine.
 
-During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`, automatically enabled in the nix dev shell) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
+During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
 
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
@@ -522,8 +522,39 @@ During development, different git worktrees may contain incompatible modificatio
 - macOS socket: `~/Library/Caches/agent-harbor/run/{workspace-id}/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
-This ensures tests and CLI commands only interact with their worktree's daemon. Dev
-mode never resolves to the Linux system socket.
+This ensures tests only interact with their worktree's daemon. Dev mode never
+resolves to the Linux system socket.
+
+**The worktree's daemon is a test daemon, selected only by tests** (operator
+requirement of 2026-11-17,
+[issue](../../issues/2026-11-12-home-pc-snapshot-daemon-refuses-the-home-dataset.org)).
+`scripts/start-ah-fs-snapshots-daemon.sh` starts it with only the ZFS test
+pool's dataset allowed, so it must be used only when running the test suite.
+Every other use of `ah` inside the agent-harbor dev shell (an agent session,
+`ah branch create`, `ah branch exec`) reaches the production (system-wide or
+per-user) daemon. The dev environments therefore do not set `AH_DEV_MODE`
+(`nix/devshell.nix`, the `just` shell `scripts/nix-env.sh`, the Windows dev
+env `repro.nim`, the VM agents' cached dev-shell wrapper), and every way of
+running a test selects it itself:
+
+- `scripts/run-test-suite.sh`, the wrapper of every `just test-*` recipe and
+  CI test step, exports it;
+- every `cargo nextest run`, including one typed by hand
+  (`AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p <crate> <filter>`), runs the
+  `resource-guard` setup script (`scripts/check-test-resource-guard.sh`, bound
+  to `all()` in both nextest configurations), which hands it to every test
+  process through `$NEXTEST_ENV`;
+- a hand-typed `cargo test` is admitted by `dev-bin/cargo` (`cargo.cmd` on
+  Windows) only with `AH_TEST_RESOURCE_GUARD=1`, and the shim exports it;
+- the test-daemon scripts (`start`/`stop`/`check-ah-fs-snapshots-daemon.sh`,
+  `scripts/test-filesystems-config.sh` and the scripts that source it), the
+  display-server test wrappers, every shell or Python harness that drives
+  the daemon or an AgentHarborFS mount, the sudoers scripts keyed by the test
+  daemon's socket and the AgentHarborFS benchmark (`bench/ah_bench.py`,
+  `scripts/bench-mount-fuse.sh`) export it at top level.
+
+`scripts/check_test_daemon_selection.py` (the `verify-test-daemon-selection`
+hook) fails when a dev environment sets it or a test entry point does not.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):

@@ -5,7 +5,7 @@
 
 /**
  * Status-Row-And-Cost-Meter M12a, the task details page half: the cost,
- * spending-rate and `N% ctx` chips of the info row, the cost popup and the
+ * spending-rate and `N% ctx` chips of the status bar, the cost popup and the
  * context popup (WPAR-AREQ1, WPAR-AREQ2 of specs/WebUI-PRD.md; SVSB-AREQ3,
  * SVSB-AREQ6 and SVSB-AREQ10 of specs/Session-Viewer-Status-Bar.md).
  *
@@ -164,13 +164,19 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
       timeout: 30_000,
     });
-    await expect(page.getByTestId('task-details-header-info')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible({ timeout: 30_000 });
   }
+
+  /**
+   * The instructions card's bottom row, where the chips are drawn (operator,
+   * 2026-11-19): the spend (cost, rate) at its left, the context at its right.
+   */
+  const chipRow = (page: Page) => page.getByTestId('instructions-bottom-row');
 
   const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
     page.getByTestId(`status-chip-${id}`);
 
-  test('shows cost, spending rate and context in the info row in the status row order, with the Rust fixture figures', async ({
+  test("shows cost, spending rate and context in the instructions card's bottom row in the status row order, with the Rust fixture figures", async ({
     page,
   }) => {
     await openPage(page);
@@ -178,27 +184,23 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(chip(page, 'context')).toHaveText('3% ctx');
     await expect(chip(page, 'rate')).toHaveText(RATE);
 
-    // They are the info row's own children, after the health chips, in order.
-    const order = await page.getByTestId('task-details-header-info').evaluate(row => {
-      const children = [...row.querySelectorAll('[data-testid]')].map(
+    // They are the bottom row's: cost and rate at its left (with the view switch),
+    // the context at its right, in the status row's order.
+    const order = await chipRow(page).evaluate(row => {
+      const ids = [...row.querySelectorAll('[data-testid^="status-chip-"]')].map(
         element => element.getAttribute('data-testid') ?? '',
       );
-      const at = (id: string) => children.indexOf(id);
+      const leading = row.querySelector('[data-testid="instructions-leading"]');
+      const trailing = row.querySelector('[data-testid="instructions-trailing"]');
+      const inside = (container: Element | null, id: string) =>
+        !!container?.querySelector(`[data-testid="status-chip-${id}"]`);
       return {
-        health: at('task-health-chips'),
-        cost: at('status-chip-cost'),
-        rate: at('status-chip-rate'),
-        context: at('status-chip-context'),
-        isChild: ['cost', 'rate', 'context'].map(
-          id => document.querySelector(`[data-testid="status-chip-${id}"]`)?.parentElement === row,
-        ),
+        ids,
+        placed: [inside(leading, 'cost'), inside(leading, 'rate'), inside(trailing, 'context')],
       };
     });
-    expect(order.cost).toBeGreaterThan(-1);
-    expect(order.cost).toBeLessThan(order.rate);
-    expect(order.rate).toBeLessThan(order.context);
-    if (order.health >= 0) expect(order.health).toBeLessThan(order.cost);
-    expect(order.isChild).toEqual([true, true, true]);
+    expect(order.ids).toEqual(['status-chip-cost', 'status-chip-rate', 'status-chip-context']);
+    expect(order.placed).toEqual([true, true, true]);
     for (const id of ['cost', 'rate', 'context'] as const) {
       await expect(chip(page, id)).toHaveJSProperty('tagName', 'BUTTON');
     }
@@ -339,7 +341,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
 
     await chip(page, 'context').click();
     await expect(page.getByTestId('context-popup')).toBeVisible();
-    await page.getByTestId('task-details-header-info').click({ position: { x: 2, y: 2 } });
+    await page.getByTestId('task-details-status-bar').click({ position: { x: 2, y: 2 } });
     await expect(page.getByTestId('context-popup')).toHaveCount(0);
 
     // Keyboard: Enter on the focused chip opens it, and Tab stays inside the popup.
@@ -371,12 +373,16 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(popup.getByTestId('context-popup-compactions')).toContainText('#11% → 3%');
   });
 
-  test('a session with no usage source shows no chip', async ({ page }) => {
+  test('a session with no usage source shows no figure: only the "$ —" spend chip of the agents', async ({
+    page,
+  }) => {
     await openPage(page, bareSessionId);
-    // The info row is there and the stream has answered; no chip is drawn.
-    await expect(page.getByTestId('task-details-header-info')).toBeVisible();
+    // The stream has answered; no figure is drawn. The spend chip stays, as
+    // "$ —", because its popup holds the choice of agents.
+    await expect(page.getByTestId('task-details-status-bar')).toBeVisible();
     await page.waitForTimeout(3_000);
-    await expect(page.locator('[data-testid^="status-chip-"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid^="status-chip-"]')).toHaveCount(1);
+    await expect(chip(page, 'cost')).toHaveText('$ —');
   });
 
   test('opens one stream, makes no one-shot or polling request, and shows no dollar value outside the chips and popup', async ({
@@ -411,8 +417,8 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
       await openPage(page);
       await expect(chip(page, 'cost')).toHaveText('$0.61', { timeout: 20_000 });
 
-      const boxes = await page.getByTestId('task-details-header-info').evaluate(row =>
-        [...row.children]
+      const boxes = await chipRow(page).evaluate(row =>
+        [...row.querySelectorAll('[data-testid^="status-chip-"], [data-testid="center-view-tabs"]')]
           .filter(child => {
             const rect = child.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;

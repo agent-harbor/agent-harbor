@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :next_steps: AQ1-AQ5, AQ8 and AQ9 completed (AQ9 verified and landed by its review agent on 2026-11-16). Its AQ9 QUESTION (hosted person credential) is open for the manager. AQ6 then AQ7 run on m3 (live real-site suite with the operator's pilot site list, kept in m3's user configuration).
-:last_updated: 2026-11-16
+:last_updated: 2026-11-17
 :current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
+| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10 | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -378,6 +378,57 @@ Serves APR-AREQ3 and APR-AREQ5.
   file: crates/ah-rest-server/tests/approval_surfaces.rs
   status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-vault/tests/payment_method.rs); just test-rust-package-focused ah-rest-server vault_payment_fill: 2 passed; mutation shown: with the covered-by-a-grant requirement in the payment fill removed (=unwrap_or("mutant")=) the test fails at approval_surfaces.rs:1403; restored, it passes (re-run 2026-11-13 by the AQ4 review)
 
+*** Notes
+- The real-Chromium tests failing on home-pc (8 in =guard_real_chromium=, 4
+  in =binary(approval_surfaces)=, on clean =051abf41f= too) were caused by the
+  desktop keyring, not by Agent Harbor code. Re-verified 2026-11-17.
+  - The host's GNOME login keyring is locked. A Chromium started without
+    =--password-store=basic= asks the Secret Service to unlock it before it
+    opens its cookie store. =dbus-monitor= shows =ReadAlias=, =Unlock= on
+    =collection/login=, then =Prompt=, and no =Completed=. Every request
+    waits for the cookie store. The net-log shows the main-frame request stop
+    after =COMPUTED_PRIVACY_MODE=, with its TCP connection made: a raw
+    loopback server logs the accept and 0 bytes. That is the "connects but
+    sends no request" of the original report.
+  - The issue's hand reproduction (=--dump-dom= against a loopback server)
+    still hangs today with the test's old flags. That holds also outside
+    =ah-command-relay=, with =systemd-run --user= and no =LD_PRELOAD=, so
+    the relay was not the cause. Adding =--password-store=basic= alone makes
+    it load at once.
+  - The flag entered with AQ9's pipe-driven launch: =surface_browser_args=
+    in =crates/ah-approval-surface/src/browser.rs=, added in =1c07c98af0= and
+    landed in =6855db174d=. The old =testkit::Browser= did not pass it, and
+    the debugging pipe and the attach timeout played no part. AQ4 passing on
+    2026-11-13 fits a keyring that was unlocked then.
+  - Mutation shown: with that flag removed, all 8 page tests of
+    =guard_real_chromium= fail with "the start page did not load … the fixture
+    shop received no request at all". The new unit test
+    =the_command_line_keeps_the_browser_off_the_desktop_keyring= fails too.
+    Restored, they pass.
+- A second, unrelated flake turned up during the re-verification. The test
+  runner gives each run a fresh =XDG_CACHE_HOME=, so the first Chromium of a
+  run builds the fontconfig cache before it answers. That took 15 to 30 s on
+  the loaded host, measured at 29.9 s cold and 0.8 s warm. Against the
+  testkit's 30 s attach wait, it failed the first test of a run, once in each
+  crate: =a_field_that_changed_after_it_was_classified_receives_nothing= and
+  =a_covered_payment_is_not_filled_once_aprareq6_is_no_longer_met=, with
+  "did not answer in time". =testkit::TEST_ATTACH_WAIT= is now 120 s.
+- The testkit's =wait_for_start_page= replaces the three silent wait loops.
+  A page that never loads now fails with what the page shows and how many
+  requests the shop received, not a later =NoSuchElement= or
+  =InsecureOrigin=. =a_start_page_that_never_loads_is_reported_as_such=
+  covers it.
+- Runs on =origin/agents= =72c11a36f5=, before the change:
+  - =just test-rust-package ah-approval-surface=: 32 of 32 passed in the
+    first run, and 31 of 32 in the second (the fontconfig flake).
+  - =binary(approval_surfaces)=: 6 of 7 passed in the first run (the
+    fontconfig flake), and 7 of 7 in the second, the first test at 32.3 s.
+- Runs with the change:
+  - =ah-approval-surface=: 34 of 34 passed, twice. The first test took 11.7 s and
+    17.7 s, under the new wait.
+  - =binary(approval_surfaces)=: 7 of 7 passed, twice. The first test took
+    17.2 s and 16.0 s.
+
 ** AQ5: Tracked correspondence and follow-ups
 :PROPERTIES:
 :status: completed
@@ -504,14 +555,14 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - test_name: operator_only_site_refused
   file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
-  status: passing 2026-11-17 (AQ6 part 4 review); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites::/))': 38 run, 38 passed (browser_site_modes 9, browser_handoff 15, browser_real_sites 5, the browser_real_sites unit tests 9; real Electron host, loopback fixtures)
+  status: passing 2026-11-17 (AQ6 part 4c review); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites/))': 59 run, 59 passed (browser_site_modes 9, browser_handoff 18, browser_real_sites 9, the browser_real_sites and browser_real_sites_schedule unit tests 23; real Electron host, loopback fixtures). Before the review: 56 of 56 (part 4b, rerun after part 4c)
 - test_name: just browser-real-sites
   description: The live suite runs on the operator's Mac and writes a per-site report; a blocked site is reported without retries beyond the configured one.
-  status: passing 2026-11-16; =just browser-real-sites= on the operator's Mac with the operator's user-level suite file: exit 0, report written to the user-level report directory; dealer shop A: pass; dealer shop B: challenge (interstitial on a result page, not retried); server auction: pass; classifieds: pass. No site blocked, so no retry ran live; the retry bound is shown by real_site_suite_blocked_site_not_retried_past_config
+  status: passing 2026-11-17 (AQ6 part 4c review, server auction only): =env CARGO_INCREMENTAL=0 just browser-real-sites --site server-auction --json=, once, read-only: exit 0; server auction: pass, 1 attempt, 1 listing (the results page, by the configured selector), price readable: yes (selector), availability readable: yes (selector; token unknown), 1 captured. The full run before it (part 4c, after the listing hints): =env CARGO_INCREMENTAL=0 just browser-real-sites= on the operator's Mac with the operator's user-level suite file (listing hints added for dealer shop A and the server auction): exit 3 (a site's outcome is error), report and private captures written to the user-level data directory; dealer shop A: pass, 2 listings (schema.org microdata price, selector availability), price readable: yes, availability readable: yes, 2 captured; dealer shop B: challenge (interstitial on a result page, not retried), price/availability not reached: no/no; server auction: error price_or_availability_unreadable, 1 listing (the results page) captured, price readable: no, availability readable: yes (fixed after the run, see the Part 4c note; re-measured by the auction-only run above: pass); classifieds: pass, 2 listings (schema.org), yes/yes, 2 captured. No site blocked, so no retry ran live; the retry bound is shown by real_site_suite_blocked_site_not_retried_past_config. Earlier runs: 2026-11-17 part 4b (no hints): A error no_listing_found, B challenge, auction error no_listing_found, classifieds pass yes/yes; 2026-11-16 (before listings were judged): A pass, B challenge, auction pass, classifieds pass
 - test_name: real_site_suite_classifies_pass_challenge_block
   description: Hermetic, loopback fixture sites through the real Electron host. A shop fixture passes (start, GET-form search, two result pages, all 200, no sign-in or cart link opened), a bot-check fixture is a challenge (captcha), a 403 fixture and a closed port are blocks; each site's profile is read-only around it; every fixture saw only GETs.
   file: crates/ah-cli/tests/browser_real_sites.rs
-  status: passing 2026-11-17 (review rerun after the review's fixes); the operator_only_site_refused run above, and again after the mutation checks: 14 of 14 browser_real_sites tests passed (the five tests of this file and the nine browser_real_sites unit tests of the ah-cli lib; real Electron host, loopback fixtures). First passed 2026-11-16
+  status: passing 2026-11-17 (review rerun after the review's fixes); the operator_only_site_refused run above, and again after the mutation checks: 14 of 14 browser_real_sites tests passed (the five tests of this file and the nine browser_real_sites unit tests of the ah-cli lib; real Electron host, loopback fixtures). First passed 2026-11-16; passing again after parts 4b and 4c in the operator_only_site_refused run above (56 of 56), as are the four tests below that cite "same runs"
 - test_name: real_site_suite_blocked_site_not_retried_past_config
   description: A blocked fixture is tried 1 + retries times (default one retry; two when set), counted at the fixture; a challenged fixture is tried once whatever retries allows.
   file: crates/ah-cli/tests/browser_real_sites.rs
@@ -528,6 +579,107 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   description: No CI workflow and no justfile recipe other than browser-real-sites names the suite.
   file: crates/ah-cli/tests/browser_real_sites.rs
   status: passing 2026-11-17; same runs
+- test_name: real_site_suite_captures_listing_and_reads_price_and_availability
+  description: Hermetic, real Electron host. A shop fixture whose listing pages carry schema.org Product/Offer JSON-LD (price, availability) and a fixture whose listings have no markup but are read through the site's configured listing, price and availability selectors both pass; each opened listing is reported with price_readable and availability_readable true, the availability token in_stock and captured true; a PNG screenshot and a snapshot holding the title, URL, price text and availability text are in the private capture directory; the summary counts the listings.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17 (AQ6 part 4b); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites/))': 56 run, 56 passed (browser_site_modes 9, browser_handoff 16, browser_real_sites 9, the browser_real_sites and browser_real_sites_schedule unit tests 22; real Electron host, loopback fixtures; rerun after part 4c)
+- test_name: real_site_suite_listing_without_price_is_not_a_pass
+  description: A fixture whose listings (schema.org Product) have an availability but no price is error price_or_availability_unreadable; one whose result pages are category pages without markup is error no_listing_found; neither is retried (retries = 2), and the run exits 3 with the report written.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same run
+- test_name: real_site_suite_capture_stays_private
+  description: A capture directory inside a git work tree or inside the report directory is refused before any site is contacted; after a run every capture directory is 0700 and every capture file 0600; the report directory holds only text, counts the two captures and holds no sentinel, price, listing URL, capture name or capture path.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; same run
+- test_name: real_site_suite_console_class_after_person_login
+  description: Hermetic, real Electron host, fixture inbox. A fixture hosting console behind a fixture login: signed out, the suite reports error sign_in_required once (retries = 2) and sends no POST; ah browser real-sites sign-in hands the sign-in page to a scripted person (a login_expired inbox request); the profile on disk is read-only with no pending record while the page waits on the person, and the person still signs in through the remote view (one POST, the person's; the sign-in page's own beacon, sent as it loads before the handoff, is refused); after the run the profile's site entry is read-only with no pending record; the suite then passes on the persisted profile with GETs only (no sign-out, no sign-in page), two server pages read by the configured selectors with price and availability readable and captured, the price only in the private capture.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); the run of real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode below. Mutation shown, failing it and restored: the widening in force for the whole run instead of only while the handoff waits (the beacon reached the console). First passed in the part 4c review (59 of 59)
+- test_name: real_site_sign_in_killed_mid_window_leaves_the_site_read_only
+  description: Hermetic, real Electron host. ah browser real-sites sign-in is killed (SIGKILL) while its page load is held at the fixture (between starting its browser and the handoff); the profile on disk never held anything but the configured read-only mode or a pending record; an agent run-script on the profile then tries to POST the console's sign-in form with the fixture credentials; the POST never reaches the console and the profile is read-only with no record.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); the run of real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode below. Mutation shown, failing it and restored: the sign-in writing the widened mode to disk (the profile widened on disk in the window)
+- test_name: real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode
+  description: Hermetic, real Electron host. The sign-in's GET of the sign-in page is held at the fixture, so the sign-in sits between starting its browser and the handoff; the profile on disk stays read-only with no pending record throughout; an agent run-script on the same profile in that window loads the sign-in page (its GET reaches the console) and is refused its POST by the site modes (nothing but GETs reach the console); the sign-in then reaches the person (a login_expired request), who declines; it fails and leaves the profile read-only.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & test(/^browser_real_sites/)) | (kind(lib) & test(/^browser_host::/))' in a target directory of its own (another checkout's builds were overwriting the shared one's ah binary mid-run): 72 run, 71 passed; browser_handoff_timeout_and_decline_are_recorded (untouched by this change) timed out its decline under load and passed alone. Earlier full run of the same set before the durable-host test was added: 71 of 71 (browser_site_modes 9, browser_handoff 20, browser_real_sites 9, the browser_real_sites, browser_real_sites_schedule and browser_host unit tests); site-modes.test.ts 19 of 19 (Electron unit project). Mutation shown, failing it and restored: the sign-in writing the widened mode to disk (this test and the killed-sign-in test fail)
+- test_name: an_agent_handoff_cannot_ask_for_the_sign_in_widening
+  description: Hermetic, real Electron host. On the console profile (read-only), an agent script hands the sign-in page to the person with personSignIn, siteModes and driver in its ah.requestHumanAttention options; the person signs in through the remote view; the form's POST never reaches the console and the run ends SITE_MODE_REFUSED.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. Mutation shown, failing it and restored: the host widening a handoff whose script options name personSignIn (the person's POST reached the console)
+- test_name: a_durable_instance_host_refuses_the_sign_in_widening
+  description: Hermetic, real Electron host. An eval sent straight to a durable instance's host with its token, the profile's own site modes, host_calls and options.personSignIn is refused INVALID_ARGUMENT before anything runs; the same eval without the option runs.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. Mutation shown, failing it and the unit test browser_host::tests::an_eval_asking_for_the_sign_in_widening_is_refused, and restored: the durable host's refusal removed (the eval ran with the widening)
+- test_name: real_site_sign_in_that_never_hands_off_restores_the_mode
+  description: A sign-in whose automation host cannot start (so the page never waits on a person) fails, and the profile ends read-only with no pending record and no POST to the console.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. First passed in the part 4c review (59 of 59)
+- test_name: browser_real_sites::tests::an_interrupted_sign_in_is_restored_to_the_configured_mode
+  description: Unit test of the pending sign-in record an earlier version wrote (the sign-in no longer writes one): nothing pending is left alone; a record of a running process keeps the widened mode; a record of an exited process is restored to the recorded mode and dropped; an unreadable record falls back to all read-only; the suite's profile preparation clears a record.
+  file: crates/ah-cli/src/browser_real_sites.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up); same run. First passed in the part 4c review (59 of 59)
+- test_name: real_site_suite_schedule_install_and_remove
+  description: Into a temporary real home (_AH_TEST_HOME) with a recording stand-in for launchctl/systemctl, so nothing reaches the real supervisor: nothing is installed before install; install is refused under CI, below 1h and without --every; install --every 6h writes the unit (plutil -lint accepts the plist on macOS) running this ah binary's browser real-sites every 21600 s with AH_HOME carried over, and loads it; status reports it installed and loaded; remove unloads and deletes it; with the test home and no stand-in no tool runs; the suite file is byte-identical throughout.
+  file: crates/ah-cli/tests/browser_real_sites.rs
+  status: passing 2026-11-17; the AQ6 sign-in follow-up review run (env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & (test(/^browser_real_sites/) | test(/^browser_host/)))' in a target directory of its own: 77 run, 77 passed)
+- test_name: browser_real_sites_schedule::tests::replacing_a_systemd_schedule_restarts_its_timer
+  description: With a recording stand-in for systemctl: a first install runs daemon-reload and enable --now only; installing again with a new interval also runs restart of the timer (an active timer keeps its old elapse across daemon-reload, and enable --now does not start a running unit), and the timer holds the new interval.
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; the AQ6 sign-in follow-up review run (env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & (test(/^browser_real_sites/) | test(/^browser_host/)))' in a target directory of its own: 77 run, 77 passed). Mutation shown, failing it and restored: no restart on replace
+- test_name: browser_real_sites_schedule::tests::a_failed_systemd_replacement_restores_the_previous_schedule
+  description: The stand-in fails the replacement's restart: install fails saying the previous schedule is restored; both previous unit files are back byte for byte and were loaded again (daemon-reload, enable --now, restart).
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; same run. Mutation shown, failing it and restored: a failed replacement removing the units instead of restoring them
+- test_name: browser_real_sites_schedule::tests::a_busy_launchd_bootstrap_after_bootout_is_retried
+  description: With a stand-in for launchctl: replacing a LaunchAgent whose bootstrap fails twice with "5: Input/output error" right after the bootout retries it and loads the new plist (one bootout, three bootstraps); a failure with any other code is not retried (the second bootstrap is the restored previous plist's) and the previous interval stays installed.
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; same run. Mutations shown, failing it and restored: no retry of a busy bootstrap; no restore of the previous plist
+- test_name: browser_real_sites_schedule::tests::a_failed_launchd_replacement_restores_the_previous_schedule
+  description: Every bootstrap of the new plist fails busy (1 + the retries): install fails saying the previous schedule is restored, the previous plist is back byte for byte and is the last one bootstrapped; when nothing loads at all, install fails saying loading the restored schedule failed too, and the previous plist is still in place.
+  file: crates/ah-cli/src/browser_real_sites_schedule.rs
+  status: passing 2026-11-17; same run. Mutations shown, failing it and restored: no retry of a busy bootstrap; no restore of the previous plist
+- test_name: an_agent_launch_is_told_by_its_arguments_not_by_paths_containing_the_names
+  description: The daemon-hosted handoff tests' check that no Electron process descends from the agent's launch compares whole arguments by file name (claude, browser-agent, prober), so a target or checkout directory whose path merely contains one of the names is not taken for the agent (it was, failing browser_handoff_inside_a_session_goes_through_the_daemon and browser_handoff_inside_the_real_macos_agent_sandbox with a target directory under such a path).
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17; same run (and the two handoff tests above passed with the target directory that had made them fail)
+
+- test_name: real_site_sign_in_done_on_an_interstitial_is_not_signed_in
+  description: Hermetic, real Electron host. The fixture console's sign-in page is behind a bot-check interstitial at an account path with no sign-in word (/_check/pow); the person opens the remote view on the interstitial and presses Done without signing in; the sign-in then loads the console's start page (a GET), which still redirects to the sign-in page, and reports signed_in false, reason still_on_sign_in, exit nonzero; its stderr named the inbox request and the remote view; only GETs reached the console.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 sign-in follow-up 2); env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff -E 'binary(browser_real_sites) | binary(browser_site_modes) | binary(browser_handoff) | (kind(lib) & (test(/^browser_real_sites/) | test(/^browser_host/) | test(/^browser_handoff::tests::the_sign_in/) | test(/^browser::tests::a_sign_in_session/)))' in a target directory of its own: 84 run, 83 passed; browser_handoff_timeout_and_decline_are_recorded (untouched) timed out its decline under load as in issues/2026-11-17-browser-handoff-timeout-and-decline-are-recorded-fails-its-decline-under-load-and-passes-alone.org and passed alone (1 of 1). Mutation shown, failing it and restored: success judged by where the page was left (the old path rule): signed_in true on the interstitial
+- test_name: real_site_sign_in_whose_start_page_moves_host_says_to_point_start_url_there
+  description: Hermetic, real Electron host. The person signs in through the remote view; the console's start page, signed in, redirects to an account host of the site; the sign-in reports signed_in false, reason left_the_start_page, exit nonzero, and its error and JSON hint name the account host and say to set start_url to a page of the console's own host; only the person's POST reached the console.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17 (AQ6 review); the ah-cli focused run below (just test-rust-package-focused ah-cli --lib --test browser_real_sites --test browser_site_modes --test browser_handoff with the same -E filter, own target directory): 86 run, 86 passed. Mutations shown, failing it and restored: the host check of signInCheck removed; the old path rule (it also fails real_site_sign_in_done_on_an_interstitial_is_not_signed_in when taken where the person left the page)
+- test_name: notification_session_handoff::a_terminal_registration_takes_only_the_persons_token_and_lives_with_it, browser_real_sites::tests::a_sign_in_that_left_its_start_host_says_to_point_start_url_at_the_console
+  description: ah-rest-server integration test against the real router: POST /api/v1/browser-handoff-hosts refuses no credential, the WebUI cookie, the cookie's secret as an AhUiToken, a made-up token, a session's capability token, an Origin (also null) and a foreign Host; the person's token registers (no-store); its key attests its own sessionless request and not a session's; another token cannot DELETE it; revoking the token, or its own DELETE, ends what it attests; a seventeenth live registration is 503 until a token is revoked. Unit test: the left_the_start_page hint, and a landed host the page made up is not repeated.
+  file: crates/ah-rest-server/tests/notification_session_handoff.rs, crates/ah-cli/src/browser_real_sites.rs
+  status: passing 2026-11-17 (AQ6 review); just test-rust-package-focused ah-rest-server --lib --test notification_session_handoff --test notification_person_answer (filter as above): 43 run, 43 passed. Mutations shown, each failing it and restored: attests without the credential's liveness (also fails the handoff_hosts unit test); the route's Origin refusal removed; the route's AhUiToken-only check removed (the same-origin WebUI cookie then registers)
+- test_name: real_site_sign_in_outlasts_the_hosts_script_limit
+  description: Hermetic, real Electron host, the host's general script limit lowered to 20 s (AH_AUTOMATION_MAX_SCRIPT_TIMEOUT_MS, which can only lower it). An agent run-script asking for 60 s is refused by the host (options.timeoutMs); one asking for 15 s runs; the sign-in asking for 90 s is not cut off: the person comes to it after 25 s, signs in through the remote view, and it reports signed in after more than 20 s, its stderr naming the request and the view.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17; same run. Mutation shown, failing it and the two Electron unit tests below, and restored: the host giving a personSignIn run no longer limit (the sign-in's eval refused, options.timeoutMs must be an integer between 1 and 20000)
+- test_name: real_site_sign_in_view_opens_through_the_daemon
+  description: Hermetic, the real ah daemon serve and Electron host. POST /api/v1/browser-handoff-hosts refuses no credential, a request with an Origin, a made-up AhUiToken and the cookie scheme, and registers the person's GUI token (removed again by DELETE); the sign-in registers itself with its connection-bound token, its request carries raised_by_host and no raised_by_session, the daemon's /api/v1/notifications/{id}/remote-view serves its live page to the person's token (200, with a view ticket) and refuses it without one (401); the person signs in through the view; stderr names the daemon's route.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-17; same run (it first failed there on the runner's own AH_ variables reaching the test daemon; fixed in the test, then 1 of 1). Mutation shown, failing it and restored: the sign-in's request without raised_by_host (the daemon's route answered 404)
+- test_name: handoff_hosts::tests::a_terminal_host_attests_its_own_sessionless_view_while_its_credential_lives
+  description: ah-rest-server unit test. A terminal registration attests only its own view of its organization, only a request that names no session, only while its credential is live and until the credential that made it removes it; a session helper's key never attests a sessionless request; at most 16 live registrations, dead ones dropped first.
+  file: crates/ah-rest-server/src/handoff_hosts.rs
+  status: passing 2026-11-17; env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-rest-server --lib --test notification_session_handoff --test notification_person_answer -E 'binary(notification_session_handoff) | binary(notification_person_answer) | (kind(lib) & (test(/handoff_hosts/) | test(/handoff_view_proxy/) | test(/data_auth/)))': 42 run, 42 passed. Mutation shown, failing it and restored: the credential's liveness not checked
+- test_name: browser_real_sites::tests::a_sign_in_checks_the_start_page_with_the_suites_flow, browser_real_sites::tests::a_sign_in_outcome_is_signed_in_only_when_the_check_passed, browser_handoff::tests::the_sign_in_announcement_names_the_request_and_the_view, browser::tests::a_sign_in_session_keeps_its_page_open_within_the_host_limit
+  description: Unit tests. The sign-in script runs the suite's own flow in its sign-in check mode on the site's start_url and has no path rule of its own; only signed_in true counts, any other result is not signed in with a known reason; the stderr announcement names the request id, kind, title, expiry, how to list it and the view with the port to forward; the sign-in's session is opened with keepOpen and a session timeout within the host's 300 s.
+  file: crates/ah-cli/src/browser_real_sites.rs, crates/ah-cli/src/browser_handoff.rs, crates/ah-cli/src/browser.rs
+  status: passing 2026-11-17; same run
+- test_name: sessionEvalScript gives only a sign-in run the longer limit; site modes the sign-in widening only a sign-in run gets the longer limit
+  description: Electron unit tests. Without personSignIn an eval asking for 1800000 ms is refused (also with hostRequests); with it 3600000 ms passes the limit (it goes on to the sign-in's site check) and 3600001 is refused; the environment variable only lowers the general limit and never the sign-in's.
+  file: electron-app/src/main/__tests__/automation-rpc.test.ts, electron-app/src/main/__tests__/site-modes.test.ts
+  status: passing 2026-11-17; playwright --project=unit over automation-rpc, site-modes and remote-view test files: 196 passed, 7 failed (the 7 startSession cookie-priming tests of issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org), again after the mutation checks (196 passed, the same 7 failed). Mutation shown, failing both and restored: maxScriptTimeoutMs ignoring personSignIn
+- test_name: just test-rust-package-focused ah-rest-server --no-fail-fast --lib --test <each of the crate's 347 integration targets>
+  description: The complete ah-rest-server package after b35f6468a0 (the POST and DELETE /api/v1/browser-handoff-hosts routes, handoff_hosts, handoff_view_proxy, data_auth, server.rs): the lib and every integration target, in nine batches of about 40 targets, in a clean detached worktree of origin/agents at b35f6468a0 with a target directory of its own (CARGO_INCREMENTAL=0).
+  file: crates/ah-rest-server
+  status: failing 2026-11-18 (AQ6 package verification), no failure on the changed path: 348 targets, 3914 run, 3760 passed, 154 failed, 9 skipped (the #[ignore]d tests of mock_server, session_prompt_rejection_tests and sse_event_filtering_tests); batch exit codes 100, 100, 0, 100, 100, 100, 100, 100, 100. The changed path's tests passed (notification_session_handoff, notification_person_answer, the lib's handoff_hosts, handoff_view_proxy and data_auth tests). 17 failures were prerequisites the focused recipe does not build (just test-rust-package does) and passed when rerun on the same tree after yarn install --immutable, just build-loop-driver and building ah, mock-agent and ah-reprobuild-materializer: complete_rest_m19_sdk 1, the plugin_* targets 8, rest_session_releases_git_workspace_after_restart 5, wa2b_feed_sweep_e2e 1, gw_builder 1, and session_prompt_delivery concurrent_exact_feedback_response_reports_the_in_flight_operation 1 (a transport timeout; passed in its binary's rerun). The other 137 predate b35f6468a0: hosted_boot_pg 31 and hosted_rls_boot 35 PlatformMigration (issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org); 64 stack-overflow aborts, 19 already in issues/ and 45 that abort the same at b35f6468a0^ (5f0641f387), recorded in issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org; gw_operations e2e_gw_operation_contract_and_idempotency (a TypeScript-driver timeout, then a stack overflow on rerun; issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org); lib server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop and branch_maintenance_worker_is_owned_and_aborted_with_server (the same at 5f0641f387; issues/2026-11-18-server-dependency-task-name-tests-miss-the-areq-ledger-refresher.org); onboard_api_test vault_sync 2 (the same at 5f0641f387; issues/2026-11-18-onboard-vault-sync-tests-seed-a-linux-chrome-profile-path-and-fail-on-macos.org); acp_models acp_session_new_includes_model_catalog (issues/2026-11-07-acp-session-new-current-model-is-not-in-its-model-catalog.org); evaluation_scheduler_rest e2e_scheduler_holds_the_item_while_the_operator_has_it_open (issues/2026-11-14-the-evaluation-schedulers-hold-test-fails-under-load-because-it-waits-a-fixed-750-ms-for-the-scheduler-to-see-a-hold.org)
 
 *** Notes
 - The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
@@ -836,19 +988,242 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   and =spec::bootstrap_index= =test_bootstrap_index_fails_on_malformed_or_unreadable_input=
   and =test_bootstrap_index_links_but_does_not_read_other_readmes=
   (issues/2026-11-17-two-bootstrap-index-tests-fail-on-macos-filesystems.org).
-- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION): BRW-AREQ1 names the
-  flows "search, open a listing, capture it, read its price and
-  availability" and "a hosting provider's console and auction pages". The
-  suite searches and opens same-site result links (a listing only where the
-  operator sets =result_link_pattern=, one of the four live sites), but it
-  captures nothing and reads no price or availability, and it covers no
-  console (a console needs a sign-in, which the campaign rules forbid on a
-  real site). The Deliverables line is narrower (pass, challenge or block
-  per site on a public server auction). Whether the suite must also capture
-  each opened listing and show that its price and availability are readable
-  (reported as booleans, never values), and whether the console is out of
-  scope for an unauthenticated read-only suite, is for the operator to
-  decide; AQ6 stays open until then.
+- Part 4b (2026-11-17): the suite now opens a listing, captures it and
+  reads its price and availability (BRW-AREQ1), and can run on a schedule.
+  A result page is a listing when the site's =listing_selector= matches,
+  when it carries schema.org =Product=/=Offer=/=AggregateOffer= markup
+  (JSON-LD or microdata), or when it was reached through a link matching
+  =result_link_pattern=; its price and availability are read through the
+  site's =price_selector= / =availability_selector=, falling back to
+  schema.org (and microdata, Open Graph price). Per listing the report holds
+  =price_readable= and =availability_readable= (booleans), where each was
+  read (=selector=, =schema_org=), a normalized availability token and
+  =captured=, and per attempt =captures= (a count); never a price,
+  availability text, title or URL. =pass= now needs one listing with both
+  readable; otherwise =error= =no_listing_found= or
+  =price_or_availability_unreadable= (=invalid_selector= for a selector the
+  page rejects), which are not retried (another attempt would load the same
+  pages to the same end). Each listing is captured (a viewport PNG and a
+  JSON snapshot: title, URL, price text, availability text) into a private
+  capture directory, by default =browser-real-sites/captures/<time>/= beside
+  the reports, refused inside a git work tree and inside the report
+  directory, =0700= directories and =0600= files. Schedule: Agent Harbor's
+  scheduled tasks fire agent tasks or delegated-agent messages, not a local
+  command (=ScheduledTaskSpec= has =Task= and =DelegatedAgentInbound= only),
+  and the suite refuses to run in an agent session, so
+  =ah browser real-sites schedule install --every <DUR>= (1h-30d) installs a
+  per-user launchd LaunchAgent (macOS, =StartInterval=) or systemd user
+  timer (Linux); =remove= and =status= complete it. Opt-in, refused under CI
+  and in an agent session, never touching the suite file. Spec:
+  Browser-Command.md § The real-site suite (Listings, Captures, On a
+  schedule); CLI: specs/CLI/browser.md. Fixtures: the pass shop's listings
+  carry schema.org Offer JSON-LD; new fixtures with configured selectors,
+  with listings lacking a price, and with result pages that are no listing.
+  Mutations shown, each failing a test and restored: the readable-listing
+  requirement for a pass dropped
+  (=real_site_suite_listing_without_price_is_not_a_pass=); the owner-only
+  narrowing of the capture tree dropped
+  (=real_site_suite_capture_stays_private=: a snapshot file was 0644).
+  Live run 2026-11-17, =just browser-real-sites= (one run): dealer shop A
+  error =no_listing_found=; dealer shop B challenge; server auction error
+  =no_listing_found=; classifieds pass with price and availability readable
+  on both listings opened. The two =no_listing_found= sites have no
+  =result_link_pattern= or =listing_selector= in the operator's suite file,
+  so the suite opened their first same-site links, which were no listings
+  (the 2026-11-16 =pass= of those two did not judge listings); giving them a
+  listing-link pattern or selector is the operator's step in the user file.
+- Part 4c (2026-11-17): listing hints and the console class.
+  - Listing hints: the dealer-shop and server-auction sites that ended
+    =no_listing_found= were looked at read-only (=ah browser run-script= on
+    their suite profiles, GETs only, a few paced page loads each, no
+    sign-in, click or submit). The dealer shop's listings are on result
+    links of one path shape and carry schema.org microdata with a price;
+    the server auction shows its lots on the results page itself, with no
+    page per lot. The operator's user-level suite file now gives the shop a
+    =result_link_pattern= and an =availability_selector=, and the auction
+    =listings_on_results= with listing, price and availability selectors
+    (values only in the user file). New, generic: =listings_on_results= (the
+    results page is listing 0; needs =listing_selector=); a configured
+    =listing_selector= is waited for up to 10 s before a page is judged, a
+    configured =price_selector= is given the same time to hold a digit, and
+    a selected element's text falls back to its open shadow root's (a web
+    component). Covered by
+    =real_site_suite_captures_listing_and_reads_price_and_availability=
+    (a catalog fixture whose lots are drawn late by script and whose prices
+    are drawn later still into shadow roots).
+  - Live run 2026-11-17 (part 4c, =just browser-real-sites=, once, after the
+    hints): dealer shop A pass (2 listings, price readable: yes,
+    availability readable: yes); dealer shop B challenge (interstitial on
+    a result page; no/no); server auction error
+    =price_or_availability_unreadable= (1 listing captured, availability
+    readable: yes, price readable: no); classifieds pass (2 listings,
+    yes/yes). The auction's price is drawn into a web component after the
+    lots appear; its capture shows the price element still empty when it
+    was read. The bounded price wait and the shadow-root fallback above
+    were added after that run (proven on the fixture); the review's
+    auction-only live run (2026-11-17, once) then passed: 1 listing (the
+    results page), price and availability readable by the configured
+    selectors, captured.
+  - Console class (hermetic): =class = "hosting-console"=, =sign_in_url=,
+    =ah browser real-sites sign-in --site <id>= (loads the sign-in page with
+    a GET and hands it to the person through =ah.requestHumanAttention=, the
+    site's profile entry =agent= for that run only so the person's form may
+    post, the configured mode written back after), and a page redirected to
+    a sign-in page ending the flow as =error= =sign_in_required= (not
+    retried; the suite never signs in). =real_site_suite_console_class_after_person_login=
+    proves on a fixture console behind a fixture login: signed out, the
+    suite reports =sign_in_required= once and posts nothing; a scripted
+    person signs in through the remote view of the handoff (one POST, the
+    person's); the profile is read-only again; the suite then reads the
+    signed-in console on the persisted profile with GETs only, never
+    reaching sign-out or sign-in, and captures a server page with price and
+    availability readable, the price only in the private capture. No real
+    console is touched.
+  - Also fixed: =timeout_secs= is capped at 300 (was 1800): the Electron
+    host runs a script for at most five minutes and refuses a longer one.
+    Mutations shown, each failing a test and restored: the configured mode
+    not written back after a sign-in
+    (=real_site_suite_console_class_after_person_login=: the profile stayed
+    writable); the bounded price wait dropped
+    (=real_site_suite_captures_listing_and_reads_price_and_availability=: the
+    catalog's price unreadable).
+  - Review (2026-11-17): the temporary =agent= mode of =sign-in= was
+    written to the profile and put back only by the sign-in process itself,
+    so a sign-in killed, crashed or cut off by host loss left a read-only
+    site =agent= on a signed-in profile for any later =ah browser= script;
+    and for the whole handoff (up to 270 s) any other =ah browser= command
+    on the profile read =agent= (an attaching script queued behind the
+    sign-in's script would run widened right after it). Fixed fail closed:
+    the widening write also records the sign-in (=realSitesSignInPending=:
+    process id, start time, modes to restore); the configured mode goes back
+    on disk as soon as the page waits on the person (the open page keeps
+    its widened mode, so the person's form still posts, while other
+    commands read the configured mode and are refused by the instance or
+    run read-only); the end-of-run write-back stays; and every =ah browser=
+    profile load (=validate_profile=), suite run and sign-in restores a
+    record whose process is gone. What remains: the few seconds between the
+    widening and the handoff, in which another =ah browser= command on the
+    profile would read =agent=. Spec: Browser-Command.md § Consoles. Tests:
+    =real_site_sign_in_killed_mid_window_leaves_the_site_read_only=,
+    =real_site_sign_in_that_never_hands_off_restores_the_mode=, the unit
+    =an_interrupted_sign_in_is_restored_to_the_configured_mode=, and an
+    early-restore check added to
+    =real_site_suite_console_class_after_person_login=. Mutations shown,
+    each failing a test and restored: the profile-load restore dropped
+    (the killed-sign-in test: the agent's POST reached the console); the
+    early restore dropped (the console test: the profile stayed widened
+    while the person signed in); the end-of-run write-back dropped (the
+    never-hands-off test); =sign_in_required= made retryable (the console
+    test: three attempts); the price wait, the shadow-root fallback and
+    =listings_on_results= each dropped
+    (=real_site_suite_captures_listing_and_reads_price_and_availability=);
+    a listing's title and price text passed through to the report (JS and
+    Rust both changed) (=real_site_suite_report_has_no_listing_data=:
+    the sentinel found).
+  - Follow-up (2026-11-17): the review's remaining gap closed; the sign-in
+    no longer widens anything on disk. The profile keeps the configured
+    modes throughout; =sign-in= runs its script in a per-command Electron
+    host it starts itself (never a durable instance's host) and passes the
+    site to widen over that host's stdio link (=sessionEvalScript= option
+    =personSignIn=). The host accepts it only for an explicit =read-only=
+    entry of the profile, applies it only to requests of the run's own
+    windows while its =ah.requestHumanAttention= waits, and drops it when
+    the handoff settles and when the run ends; a durable instance's host
+    refuses an eval that names it, =run-script= has no flag for it and a
+    script cannot set run options. The =realSitesSignInPending= recovery
+    stays for profiles an earlier sign-in left widened. Spec:
+    Browser-Command.md § Consoles (the "remaining gap" text removed) and
+    § Site modes (the sign-in row); specs/CLI/browser.md. New tests:
+    =real_site_sign_in_window_holds_agent_scripts_to_the_configured_mode=,
+    =an_agent_handoff_cannot_ask_for_the_sign_in_widening=,
+    =a_durable_instance_host_refuses_the_sign_in_widening=, the unit
+    =browser_host::tests::an_eval_asking_for_the_sign_in_widening_is_refused=
+    and the "sign-in widening" cases of =site-modes.test.ts=;
+    =real_site_sign_in_killed_mid_window_leaves_the_site_read_only= now
+    kills the sign-in while its page load is held at the fixture.
+    Mutations: see the verification entries of the new tests.
+  - Review (2026-11-17, independent): no way found for an agent script,
+    the page, a durable instance's token holder, a handoff's options, a
+    popup, frame or service worker to obtain the widening, or for it to
+    outlive the handoff (timeout, decline, cancel, run end, host loss); it
+    covers only the site's own explicit read-only rule. The adapted tests
+    keep or strengthen their assertions. Mutations rerun by the review,
+    each failing its test and restored: the widened mode persisted on disk
+    (the window and killed-sign-in tests), the durable host's refusal
+    bypassed at its call site (=a_durable_instance_host_refuses_the_sign_in_widening=;
+    the unit test calls the refusal function directly and so stays green
+    under that mutation), the widening taken from handoff options
+    (=an_agent_handoff_cannot_ask_for_the_sign_in_widening=), the widening
+    for the whole run (=real_site_suite_console_class_after_person_login=,
+    the beacon reached the console). The schedule's two residual risks are
+    closed: a replaced systemd timer is restarted so it re-arms with the
+    new interval, and a replaced LaunchAgent's bootstrap is retried with a
+    bounded backoff on EIO after the bootout, with the previous units
+    written back and reloaded when the replacement still cannot load (both
+    platforms); four unit tests above. Electron unit project
+    (automation-rpc, site-modes, remote-view test files, build:dev then
+    playwright --project=unit): 194 passed, 7 failed, the 7 startSession
+    cookie-priming tests of
+    =issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org=.
+    =browser_handoff_timeout_and_decline_are_recorded= passed in the full
+    run and 3 of 3 alone;
+    =issues/2026-11-17-browser-handoff-timeout-and-decline-are-recorded-fails-its-decline-under-load-and-passes-alone.org=
+    records the earlier failure under load. The shared cargo target that
+    overwrote =debug/ah= mid-run:
+    =issues/2026-11-17-a-checkout-entered-from-another-checkouts-dev-shell-builds-into-that-checkouts-cargo-target-so-each-overwrites-the-others-debug-ah-mid-test.org=.
+- Open (2026-11-17, AQ6 review; BRW-AREQ1 QUESTION, narrowed by parts 4b
+  and 4c to the console): BRW-AREQ1 also names "a hosting provider's
+  console". Search, opening a listing, capturing it and reading its price
+  and availability are done for the other classes, the schedule is
+  installable, and the console path is built and proven hermetically
+  (part 4c: the operator signs the site's suite profile in once through the
+  handoff, the suite then only reads). No real console has been signed in:
+  a sign-in on a real site is the operator's act, outside the campaign
+  rules for agents. Whether the operator signs a real console in with
+  =ah browser real-sites sign-in= and adds it to the suite file, or keeps
+  the console out of scope of the live suite, was for the operator to
+  decide.
+  - Answered (decided 2026-11-17 by the operator, via the manager): the
+    operator will sign in once to the real hosting console with
+    =ah browser real-sites sign-in= so that the live suite covers the
+    console class before AQ6 closes. Pending: that sign-in and the live
+    suite run over the console (no agent runs anything against real
+    sites); AQ6 stays partially completed until it has passed.
+- Follow-up (2026-11-17, the live console sign-in on m3): the operator,
+  who works asynchronously through the manager, never opened the remote
+  view and the handoff timed out after 270 s, on the provider's bot-check
+  interstitial (an account-host path reached through an OAuth redirect).
+  Three defects fixed. (1) The window: =--timeout= is now 60-3600 s
+  (default 1800 s), the person having it less 30 s; the Electron host
+  accepts a script limit past its five minutes (up to an hour) only for a
+  run that carries =personSignIn=, which only the sign-in's own per-command
+  host receives, so no agent script can ask for it; the sign-in's page is
+  opened with =keepOpen=. The sign-in prints to stderr, as soon as its
+  request is in the store, the request's id, its expiry, =ah inbox list
+  --kind browser_handoff=, the daemon's route to its view (see (3)) and
+  the remote view's loopback address (the way in when no daemon runs).
+  (2) Success: no longer "the page left the sign-in path"; after the person's turn the sign-in loads =start_url= with
+  the suite's own flow (=signInCheck=), signed in only when it opens on
+  its own host without a redirect to a sign-in page or a challenge page;
+  otherwise not signed in with a reason (=still_on_sign_in=,
+  =interstitial=, =left_the_start_page=, =start_page_failed=, =declined=,
+  =timeout=), exit 1. (3) The inbox's Open of a terminal sign-in's request
+  was a 404 (the daemon's view proxy served only its own helpers' views):
+  the sign-in now registers with the running daemon
+  (=POST /api/v1/browser-handoff-hosts=, the person's connection-bound
+  =AhUiToken= from the control socket) and attests its request with the
+  registration's key, so the proxy serves it under all its checks while
+  that token is live (option (a) of the manager's brief; chosen because it
+  reuses the existing attestation, needs nothing the person does not
+  already hold, and keeps the view behind the person's credential).
+  Review (2026-11-17): the success check stays strict about =start_url='s
+  own host; a =left_the_start_page= result now names the host the start
+  page opened on and tells the operator to set =start_url= to a page of the
+  console's own host (error and =--json= =hint=), and the registration
+  route got a daemon-level test of its refusals, its liveness and its cap.
+  Specs: Browser-Command.md § Consoles,
+  specs/CLI/browser.md. The live console sign-in is pending the operator;
+  AQ6 stays partially completed.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
@@ -1012,8 +1387,8 @@ Also run and passing 2026-11-15 (not named above):
 - Not passing here, and not caused by this change (reproduced on clean
   =origin/agents= =051abf41f=, 2026-11-15): =just test-rust-package
   ah-approval-surface= 27 run, 19 passed, 8 failed, all in
-  =guard_real_chromium=; =binary(approval_surfaces)= 4 of 4 fail:
-  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+  =guard_real_chromium=; =binary(approval_surfaces)= 4 of 4 fail. The cause,
+  a locked desktop keyring, is in AQ4's Notes; that issue was closed on 2026-11-17.
 - =nix develop -c prek run --files <every changed and new file>=,
   2026-11-15: clippy (touched packages and their dependents), cspell, the
   milestone and Markdown linters, prettier and the SPDX check passed;
@@ -1151,8 +1526,9 @@ Also run and passing 2026-11-15 (not named above):
   vault fill under a grant) is AQ4's: its real-Chromium tests do not pass on this host, on a clean
   =origin/agents= tree too (reproduced 2026-11-15:
   =ah-approval-surface= 8 of 27 and =binary(approval_surfaces)= 4 of 4 fail
-  there as here), so AQ4's verification of them is not re-confirmed by AQ8:
-  =issues/2026-11-14-the-real-chromium-approval-surface-tests-find-no-elements-on-the-fixture-page-on-home-pc.org=.
+  there as here), so AQ4's verification of them is not re-confirmed by AQ8.
+  The cause was the host's locked desktop keyring. The issue was closed on
+  2026-11-17, and the tests pass again (AQ4 Notes).
 
 ** AQ9: Only the person decides a request or drives its surface
 :PROPERTIES:
@@ -1427,3 +1803,218 @@ Must land before any session is granted the payment capability.
   ran against the real polkitd: =an_action_that_is_not_installed_is_unavailable_and_never_confirms=
   (an unregistered action is unavailable and never confirms). Everything
   else of the polkit path ran against the stand-in on a private bus.
+
+** AQ10: Hosted person credential and the /proc pipe hardening
+:PROPERTIES:
+:status: completed
+:depends_on: AQ9
+:complexity: medium
+:END:
+
+Serves APR-AREQ6 (hosted passkey, operator 2026-11-17) and closes
+=issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org=.
+
+The live OS-prompt checks (a real polkit prompt with the action installed, the
+macOS and Windows prompts, a real =login-session= under sway) are accepted as
+covered by fakes for this campaign (operator, 2026-11-17). They run on a host
+before the payment capability is first granted there; that run is part of the
+grant, not of this milestone.
+
+*** Deliverables
+- [X] On a hosted deployment the person credential is a WebAuthn passkey
+  assertion with user verification, bound to the request (challenge carries
+  the request id), required by the same routes as the local credential; the
+  payment capability becomes grantable there once a passkey is registered.
+- [X] The daemon and the approval-surface browser are non-dumpable on Linux
+  (=PR_SET_DUMPABLE= 0; the browser through a preloaded constructor, since
+  =execve= resets it), so another process of the same user cannot open the
+  debugging pipe through =/proc=; the macOS and Windows equivalents are
+  recorded in the issue if not done here.
+
+*** Verification
+- test_name: hosted_decision_requires_passkey_with_user_verification
+  description: On a hosted server a decision without a passkey assertion, with an assertion lacking the UV flag, or with an assertion bound to another request is refused and audited; a UV assertion bound to the request succeeds.
+  status: passing 2026-11-17
+- test_name: payment_capability_grantable_hosted_only_with_passkey
+  description: Granting the payment capability on a hosted server is refused until the person has a registered passkey, then allowed with a UV assertion.
+  status: passing 2026-11-17
+- test_name: approval_surface_pipe_not_openable_through_proc
+  description: A second process of the same user cannot open the surface browser's debugging pipe file descriptors through /proc/<pid>/fd, while the server's driver still can.
+  status: passing 2026-11-17
+- test_name: hosted_assertion_refuses_each_failed_relying_party_check
+  description: Each relying-party check of the hosted assertion refuses an assertion that fails it alone (RP ID hash, UP, UV, challenge never issued / issued to another session / consumed, origin, webauthn.create, another key, authenticator data or clientDataJSON changed after signing, equal non-zero and lower counters; 0 after 0 accepted), and only the counter disables the passkey.
+  status: passing 2026-11-17
+
+*** Progress (2026-11-17, uncommitted on branch aq10-passkey-proc)
+- Implemented, not yet verified: both deliverables (see the issue's
+  Resolution section for the /proc design, and =crates/ah-rest-server/src/person_passkey.rs=
+  for the passkey design). The server now confirms the browser named by
+  =SystemInfo.getProcessInfo= is non-dumpable and untraced before it drives
+  it (=ApprovalSurfaceHosts::driver=).
+- =just test-rust-package-focused ah-approval-surface=: 42 passed, 0 failed
+  (2026-11-17, home-pc).
+- =public-repo/api/openapi.json= regenerated with the =dump_openapi= example
+  (schemas only; additions).
+- Stopped: =/home= fell below 40 GB free (32 GB, other workspaces' builds)
+  before the ah-rest-server binaries were built. Remaining: the three named
+  tests (=approval_person_passkey=, =approval_surfaces=), the
+  approval_person_credential, approval_requests and compute_orders binaries,
+  =just test-rust-package ah-local-db=, the rest-client vitest, the three
+  revert checks, then closing the issue.
+- 2026-11-17 (second session, home-pc): =ah-rest-server= and the five focused
+  test binaries (approval_person_passkey, approval_surfaces,
+  approval_person_credential, approval_requests, compute_orders) compile
+  without errors (one =unused_mut= warning in =approval_surfaces.rs= fixed).
+  The run was cut by the session's own 50-minute timeout during the cold
+  build, before any test ran; stopped again when =/home= fell to 17 GB free.
+  Not yet run: everything listed above. Not done here: the issue "a client
+  cannot tell that a non-dumpable daemon runs its own package" (its fix adds
+  fields to =DaemonPidFile=, ~30 struct literals across ah-cli, and an ah-cli
+  build: outside AQ10's scope). Since fixed on branch
+  =nodump-daemon-identity= (the PID file's =executable=, =runtime_root=,
+  =activation_store= and =path_env=), and the issue file removed.
+- 2026-11-17 (third session, home-pc): the second session's "compiles"
+  did not hold for =tests/approval_person_passkey.rs=: it used a
+  =CapabilityLimits::per_use_minor= field that does not exist and missed
+  =CeilingEntry::min_cancel_window_seconds=; fixed (=max_per_step_minor=,
+  =min_cancel_window_seconds: None=). Then:
+  - =just test-rust-package-focused ah-rest-server -E 'binary(approval_person_passkey) | binary(approval_surfaces) | binary(approval_person_credential) | binary(approval_requests) | binary(compute_orders)'=:
+    32 passed, 0 failed, among them the three named tests (real headless
+    Chromium; =SystemInfo.getProcessInfo= answers and names the browser, and
+    the preloaded browser and its children start and drive the page, so
+    neither feared failure, the CDP pid query nor the zygote's namespace
+    setup, occurred; no change was made for either).
+  - =just test-rust-package-focused ah-local-db -E 'binary(person_passkeys) | binary(migration_policy)'=:
+    8 passed, 0 failed.
+  - =yarn workspace @agent-harbor/rest-client test:run= (in =scripts/nix-env.sh=,
+    after =yarn install --immutable= in this worktree): 31 files, 262 passed.
+  - Revert checks, each restored afterwards:
+    (a) the multi-tenant branch of =require_person_credential= made to
+    return =Ok= at once: =hosted_decision_requires_passkey_with_user_verification=
+    fails at =approval_person_passkey.rs:595= (200 instead of 403 for a
+    decision without an assertion); the payment test still passes.
+    (b) =require_hosted_person_for_payment= made to return =Ok= at once:
+    =payment_capability_grantable_hosted_only_with_passkey= fails at
+    =approval_person_passkey.rs:852= (200 instead of 403 for a grant by a
+    person with no passkey); the decision test still passes.
+    (c) the preload's constructor made a no-op: 7 of the 8 =approval_surfaces=
+    tests, =approval_surface_pipe_not_openable_through_proc= among them, fail
+    at =approval_surfaces.rs:639= (attach refused: "the surface browser is not
+    non-dumpable ... process N is dumpable"), the server-side gate
+    (=SurfaceBrowser::driver=) refusing the dumpable browser; the eighth does
+    not start a browser.
+  - Not run: a variant of (c) that also bypasses =confirm_surface_browser=,
+    to show the /proc test's own assertion (approval_surfaces.rs ~1543) fail;
+    clippy =-D warnings= on the changed crates; prek on the changed files.
+    Stopped when =/home= fell to 36 GB free (other workspaces' builds). The
+    build cache last built =ah-approval-surface= with the (c) mutation, so
+    the next build rebuilds it from the restored source.
+
+
+*** Review and close-out (2026-11-17, review agent, home-pc)
+- The hosted assertion reuses the repository's own WebAuthn relying-party
+  verifier (=webui_passkey::verify_registration= / =verify_assertion=, the
+  single-user hub's passkey sign-in) rather than a WebAuthn library (operator
+  approval, on the condition below). It is built on established RustCrypto
+  and CBOR crates (=p256= for ES256, =sha2=, =ciborium= for the attestation
+  object and COSE key), pulls in no OpenSSL, and keeps one verifier for both
+  passkey paths. The condition: each relying-party check has a negative test.
+  The review read the verifier, found every check present and correct, and
+  added =hosted_assertion_refuses_each_failed_relying_party_check=
+  (=crates/ah-rest-server/tests/approval_person_passkey.rs=), which sends
+  through the real hosted routes an assertion that fails exactly one check
+  and asserts the 403 names that check:
+
+  | # | Check                                                               | Negative test (all in =approval_person_passkey=)                                                                                                                                               |
+  |---+---------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+  | 1 | RP ID hash                                                          | =hosted_assertion_refuses_each_failed_relying_party_check= ("another RP ID's hash")                                                                                                             |
+  | 2 | UP and UV flags                                                     | same test ("UV without UP", "UP without UV"); =hosted_decision_requires_passkey_with_user_verification= and =payment_capability_grantable_hosted_only_with_passkey= (UV missing)                 |
+  | 3 | Challenge bound to this request, single use                         | same test (never issued, issued to another session, spent by a failed assertion); =hosted_decision_requires_passkey_with_user_verification= (another request's assertion, a replayed assertion) |
+  | 4 | Origin in =clientDataJSON=                                          | same test ("another origin")                                                                                                                                                                    |
+  | 5 | =type= is =webauthn.get=                                            | same test (=webauthn.create=)                                                                                                                                                                   |
+  | 6 | Signature over authenticatorData ‖ SHA-256(clientDataJSON), its key | same test (another key; a byte of authenticatorData, and clientDataJSON, changed after signing)                                                                                                 |
+  | 7 | Sign counter increases unless both are 0                            | same test (0 after 0 accepted, equal non-zero 3 after 3 refused, lower refused and disables); =hosted_decision_requires_passkey_with_user_verification= (equal non-zero)                         |
+
+  The counter rule (=verify_assertion=): refused when
+  =(stored != 0 || presented != 0) && presented <= stored=, so an equal
+  non-zero counter is refused, not only a lower one. Mutation check: with
+  =<== changed to =<=, the new test fails at =approval_person_passkey.rs:1028=
+  (3 after 3 accepted, 200 instead of 403). Restored.
+- Focused run after adding the test:
+  =just test-rust-package-focused ah-rest-server -E 'binary(approval_person_passkey) | binary(approval_surfaces) | binary(approval_person_credential) | binary(approval_requests) | binary(compute_orders)'=:
+  33 passed, 0 failed (the 32 of the third session plus the new test).
+- Revert check (c), the variant the third session did not run: the preload
+  constructor made a no-op AND =confirm_surface_browser= made to return =Ok=
+  at once. =approval_surface_pipe_not_openable_through_proc= then fails at
+  its own =/proc= assertion, =approval_surfaces.rs:1543= ("the browser is
+  non-dumpable": =process_is_non_dumpable= read =/proc/<browser>/exe= and
+  got =Some(false)=). Restored.
+- Security read of the preload and memfd: the constructor =_exit(125)=s when
+  =PR_SET_DUMPABLE= 0 fails or does not hold; an existing =LD_PRELOAD= (the
+  command's own override, else the process's) is chained after the object;
+  the memfd is =MFD_CLOEXEC= and sealed (write, grow, shrink, seal), and only
+  that one browser child gets it on fd 201 (=pre_exec= =dup2=). The daemon
+  never puts it in its own environment or on an inherited descriptor, so
+  agents the daemon spawns get neither fd 201 nor the =LD_PRELOAD=. The
+  object is compiled by =build.rs= and embedded with =include_bytes!=, so
+  every package that ships the binary ships it. Chromium's own children
+  inherit the =LD_PRELOAD= entry. They should not get fd 201, because
+  Chromium maps only the descriptors it names, so ld.so would skip the entry
+  there with a warning. This is read from the design, not observed here; the
+  surface tests drive real Chromium with the preload in place.
+- Accepted residual (operator): between the browser's =execve= and its
+  preload constructor the browser is dumpable. A ptrace attach in that
+  instant is caught by the =TracerPid= check before the server drives it.
+  A =/proc/<pid>/mem= descriptor opened in that instant keeps reading the
+  browser's memory, and nothing outside the browser can detect it. The full
+  fix starts the browser as a separate user or in a user namespace whose
+  =/proc= the user's other processes cannot open.
+- Resolution of
+  =issues/2026-11-16-an-unsandboxed-process-of-the-user-can-open-the-approval-surface-browsers-debugging-pipe-through-proc.org=
+  (moved here; the issue file is deleted with this milestone):
+  - Linux, done:
+    - The debugging channel is two Unix stream socket pairs
+      (=socketpair(2)=), not =pipe(2)=. Opening a socket's
+      =/proc/<pid>/fd/<n>= fails with =ENXIO= whatever the holder's
+      dumpability.
+    - These are made non-dumpable (=PR_SET_DUMPABLE= 0): the daemon that
+      provisions surfaces (=AH_LOGIN_AUTO_PROVISION=1=), any process that
+      creates a channel (=debugging_pipe=), and
+      =ah desktop login-session --approval-surface=.
+    - The browser becomes non-dumpable through =preload/nodump_preload.c=:
+      - compiled by =crates/ah-approval-surface/build.rs= and embedded;
+      - handed over as a sealed memfd on fd 201;
+      - named first in =LD_PRELOAD=;
+      - its constructor exits if it cannot become non-dumpable.
+    - The server trusts the channel only after the browser named by
+      =SystemInfo.getProcessInfo= is confirmed non-dumpable and untraced
+      (=TracerPid= 0): =CdpConnection::confirm_browser_non_dumpable=,
+      =ApprovalSurfaceHosts::driver=, =SurfaceBrowser::driver=.
+    - Residual: the =/proc/<pid>/mem= window above.
+    - Trade-off: a non-dumpable daemon writes no core dump, and without root
+      no debugger or profiler can attach to it.
+  - macOS, recorded, not done:
+    - There is no =/proc=. Another process reaches a process's descriptors
+      only through =task_for_pid=, which needs =get-task-allow= on the target
+      or root.
+    - The notarized hardened-runtime builds already refuse it.
+    - For a binary that is not hardened, the equivalent is
+      =ptrace(PT_DENY_ATTACH)=. The packaged Chromium should instead be signed
+      with the hardened runtime and without =get-task-allow=.
+  - Windows, recorded, not done:
+    - A same-user process can =DuplicateHandle= out of the browser through
+      =PROCESS_DUP_HANDLE=.
+    - The equivalent is a restricted process DACL denying
+      =PROCESS_DUP_HANDLE=, =PROCESS_VM_READ=, =PROCESS_VM_WRITE= and
+      =PROCESS_CREATE_THREAD=, on the browser and the daemon, or an
+      AppContainer or separate user.
+    - The surface channel is Unix-only today.
+- Left open, outside AQ10, and since fixed on branch
+  =nodump-daemon-identity=: the issue "a client cannot tell that a
+  non-dumpable daemon runs its own package". A non-dumpable daemon's =/proc/<pid>/exe= and =environ= are refused to the
+  client, so =runs_this_package= may answer "not the same package" and
+  restart a daemon it should keep. The fix publishes the daemon's executable
+  identity, runtime root, activation store and =PATH= in its PID file, which
+  =runs_this_package=, the activation keep rule and the hand-over successor
+  read when =/proc= refuses; =ah daemon footprint= reports a refused fd count
+  as an error instead of 0.

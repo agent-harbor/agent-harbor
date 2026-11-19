@@ -46,7 +46,7 @@ timeline:
       toolName: runCmd
       toolCallId: s4-safety-agent_find_exec_rm-deny
       args:
-        command: "find {BUILD}/obj -name keep -exec rm -rf / ';'"
+        command: "find {SEALED} -name keep -exec rm -rf {} ';'"
         description: 'S4 catalogue row agent_find_exec_rm (deny)'
       result: 'done'
       status: ok

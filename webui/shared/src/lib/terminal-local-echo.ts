@@ -194,8 +194,9 @@ export class LocalEchoPredictor {
 
     let i = 0;
     let mismatched = false;
-    while (this.pending.length > 0 && i < chunk.length) {
+    while (i < chunk.length) {
       const next = this.pending[0];
+      if (next === undefined) break;
       if (chunk[i] !== next.char) {
         // The server drew something other than the prediction: the agent's
         // own redraw, a different byte, or a control sequence. Every
@@ -233,9 +234,10 @@ export class LocalEchoPredictor {
    * back, and returns the text to write.
    */
   expire(now: number): string {
-    if (this.pending.length === 0) return '';
+    const oldest = this.pending[0];
+    if (oldest === undefined) return '';
     const expiry = this.expiryMs();
-    if (now - this.pending[0].sentAt <= expiry) return '';
+    if (now - oldest.sentAt <= expiry) return '';
     const out = this.shown ? rollbackFor(this.pending.length) : '';
     // Only the entries that timed out are misses. A keystroke still in flight
     // behind them is discarded uncounted, so it cannot trip the backoff.
@@ -258,6 +260,15 @@ export class LocalEchoPredictor {
   /** Forgets all state, e.g. after a resize. Returns the text to write. */
   reset(): string {
     return this.drop();
+  }
+
+  /**
+   * Notes server text that is painted without being reconciled with predictions
+   * (a screen snapshot). It tracks the alternate screen only, so a panel that
+   * attaches to a full-screen program does not predict on it.
+   */
+  observeRepaint(text: string): void {
+    this.scanAltScreen(text);
   }
 
   /** Whether predictions would be shown at `now`. */
@@ -333,9 +344,9 @@ export class LocalEchoPredictor {
    */
   private scanAltScreen(chunk: string): void {
     const text = this.altTail + chunk;
-    for (const match of text.matchAll(ALT_SCREEN_RE)) {
-      if (match[1].split(';').some(param => ALT_SCREEN_PARAMS.has(param))) {
-        this.altScreen = match[2] === 'h';
+    for (const [, params = '', final = ''] of text.matchAll(ALT_SCREEN_RE)) {
+      if (params.split(';').some(param => ALT_SCREEN_PARAMS.has(param))) {
+        this.altScreen = final === 'h';
       }
     }
     this.altTail = text.slice(-ALT_SCREEN_TAIL_LENGTH);

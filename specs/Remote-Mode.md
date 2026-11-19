@@ -1,10 +1,116 @@
 ---
 title: Remote Mode Architecture
 status: Implemented
-last_updated: 2026-10-29
+last_updated: 2026-11-18
 ---
 
 # Remote Mode Architecture
+
+<!-- cspell:ignore RMODE -->
+
+## Authoritative Requirements
+
+Namespace `RMODE`.
+
+### RMODE-AREQ1: `ah servers add --api-key` always stores the key in its own file in `keys/`, never inline `[status:approved]`
+
+✓ Implemented 2026-11-18 in `run_add` and `migrate_inline_api_keys`
+([`crates/ah-cli/src/server_catalog.rs`](../crates/ah-cli/src/server_catalog.rs)).
+Operator decision of 2026-11-17, settling the "Inline keys" item of
+[the issue on the sandbox and the stored API keys](../issues/2026-11-13-a-sandboxed-agent-can-read-the-remote-server-api-keys-ah-stores-beside-the-user-config.org).
+Evidence: `servers_add_api_key_never_writes_the_key_inline`,
+`an_inline_server_key_is_migrated_and_still_authenticates` and
+`a_read_only_dotfiles_config_keeps_its_inline_key_with_a_warning`
+(`crates/ah-cli/tests/servers_proxy_cli.rs`, the real `ah` binary against a
+real server), the `migration_*`, `add_inline_key_*`,
+`a_failed_add_restores_the_key_file` and
+`a_read_only_catalog_read_never_migrates` unit tests of `server_catalog.rs`,
+and `an_entry_resolves_to_its_catalog_key_and_attribution` in
+`crates/ah-cli/src/daemon/server_pool.rs` (the daemon leaves the file as it
+is). The `servers_proxy_cli` tests (4 of 4) and the 27 `server_catalog` unit
+tests pass on Linux as well (`nixos-ci-bare-001`, 2026-11-18, `a997a163b39`).
+
+`ah servers add <name> <url> --api-key <key>` always writes the key to its own
+file, `keys/<name>.apikey` (mode `0600`, directory `0700`) in the key store
+beside the user configuration file it edits, and records it in the
+`[servers.<name>]` entry as `auth_mode = "api_key"` and `api_key_file`. It
+never writes the key inline into `config.toml`, whether that file is a plain
+file or a dotfiles-managed symlink. The key store is the link's directory, not
+the target's, as for a symlinked configuration today; where that directory is
+itself a symlink, the command refuses and points to `--api-key-file`, as it
+does now. `--api-key-file <path>` still records the reference it is given.
+When the configuration cannot be written (a link into the Nix store, for
+example), the command fails and puts `keys/<name>.apikey` back as it was, so
+an entry that already references that file keeps presenting its old key to its
+old URL.
+
+An `api_key` already written inline into a user configuration's
+`[servers.<name>]` entry is migrated: the key is moved into
+`keys/<name>.apikey` and the entry rewritten to reference it with
+`api_key_file`, leaving no key material in `config.toml`. Inline keys in the
+system and managed layers are outside this requirement: Agent Harbor does not
+write those files.
+
+The operator did not specify when the migration runs. The implementation
+chose the following; it is open to change:
+
+- **Trigger.** A command that loads the user's server catalog migrates it
+  first: `ah servers add`, `remove` and `list`, and every command that
+  resolves a server through the catalog (`--server <name>`, `ah login`,
+  `ah logout`, the credential sync). The daemon's own catalog reads (its
+  server connection pool, its remote-server and account-limits resolution)
+  read the file as it is and never write it (`CatalogRead::ReadOnly`).
+- **Order and atomicity.** The key file is written first (atomically, mode
+  `0600`), then the configuration is rewritten through the shared
+  compare-and-swap writer (a temporary file renamed over it; through a
+  dotfiles symlink to its target, as every writer does). An interruption
+  leaves the key in at least one place; the next command finds the file
+  already holding the key and finishes the rewrite. A second pass changes
+  nothing. The rewrite removes only the inline value it stored, so a
+  concurrent edit is kept.
+- **A writable dotfiles-managed configuration** (a symlink into a writable
+  checkout, as GNU stow makes) is migrated like a plain file: the link's
+  target is rewritten through the link and the link kept, and the key file
+  goes beside the link, outside the checkout. This is the implementation's
+  choice, not part of the operator decision, and open to change (the
+  alternative is to treat it like a read-only configuration and only warn).
+  The rewrite leaves the key in the checkout's history if the inline key was
+  ever committed, so the notice says so and asks the user to rotate the key
+  if that history was shared.
+- **Notice.** One line on stderr names the servers whose keys moved; for a
+  dotfiles-managed file it adds that the key may remain in that file's
+  history. No notice or warning quotes a key.
+- **A configuration Agent Harbor may not write** (a symlink into the Nix
+  store or to a read-only file, a read-only file, a read-only directory) is
+  never modified. The key file is still written, and a warning on every such
+  command tells the user to replace the `api_key` line with
+  `api_key_file = "<path>"` in the file's source (their dotfiles).
+- **Name collision.** When `keys/<name>.apikey` already holds a different
+  key, neither the file nor the entry is changed, and a warning names the
+  file. An entry that sets both `api_key_file` and an inline `api_key` only
+  loses the inline copy when the file holds the same key; otherwise it is
+  left as it is, with a warning.
+- **Unusable names and folded directories.** A server name that is not a
+  plain file name, or a configuration directory that is itself a symlink
+  (GNU stow folding), leaves the entry as it is, with a warning;
+  `ah servers add` refuses those cases and points to `--api-key-file`.
+
+Rationale: the user `config.toml` is a configuration layer, so it stays
+readable inside the sandbox, while the `keys/` store beside it is hidden from
+sandboxed workloads on every backend
+([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md),
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md) §5.2).
+An inline key is therefore readable by a sandboxed agent, and a key in
+`keys/` is not. Writing every key to the store, not only those behind a
+symlink, closes that, and it keeps the key out of a configuration file that
+may later be committed to a dotfiles repository.
+
+Observed when it holds: after `ah servers add` with `--api-key`, into a plain
+user configuration and into a symlinked one, the configuration holds no
+`api_key` value and its entry names `keys/<name>.apikey`, which holds the key
+with mode `0600`; a user configuration that held an inline key holds none
+after the migration and the server still authenticates; and a sandboxed
+workload reading the user configuration finds no key.
 
 ## 1. Overview
 

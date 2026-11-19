@@ -471,7 +471,11 @@ as Claude Code's do (`FM-AREQ36`): one baseline session the proxy feeds, each
 event a fork of it, on one pinned account. A Manager whose agent is agy keeps one
 agy instance holding the journal, and each event is a `ForkConversation` fork of
 it whose requests the proxy normalizes with rule 4 (§ Prefix normalization), so
-several events can be evaluated at once. Codex and OpenCode keep their
+several events can be evaluated at once. "Rule 4" ships as both of the proxy's agy
+rules, `agy_conversation_id` and `agy_fork_notice` (operator, 2026-11-16, as
+relayed by the Manager's upgrade agent): every parity row the decision rests on
+ran both, and the operator requires that all approaches have equal caching
+results ([Active Proxy → Prefix normalization](Active-Proxy.md#prefix-normalization-manager-forks)). Codex and OpenCode keep their
 provisional order until they are measured against a hub that can pin their
 accounts. Observed (☐ not yet): through the production proxy, each decided
 mechanism reads and writes the cache within run-to-run noise of its row in
@@ -498,13 +502,13 @@ no request after the first adds a tool.
 
 ## Manager Roles
 
-☐ Open, for the operator (2026-11-13): this section gives a manager role to a
-**session**, which the registry lists and which monitors the sessions it launched. Under
-the spawn model (FM-AREQ25) the Manager is no long-lived session, so a role, its alias,
-its registry entry and its monitor need a holder that outlives each spawned session:
-the workspace's Manager as configured, with its journal, is the proposal of
-[Visible, attachable sessions](#visible-attachable-sessions) for the alias. Until the
-operator rules, the text below describes the earlier model.
+Decided (operator, 2026-11-17): a manager role belongs to the workspace's
+**configured Manager**, its configuration entry and its journal, not to a session. The
+role's alias resolves to the spawned session handling that role's event, or to the
+latest one when none is. The manager registry records the role on the configuration.
+The role's monitor is its journal and its event subscription. `ah manager assign` and
+`ah manager retire` edit the configuration; `ah manager list` shows the roles with their
+live sessions.
 
 ☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
 on fourteen hosts could not understand any campaign well enough to drive it, while
@@ -513,32 +517,35 @@ drove their campaigns to completion. The two roles below split the work along th
 line: depth belongs to campaign managers; breadth, and the operator's attention,
 belong to the fleet manager.
 
-| Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
-| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
-| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
+| Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                                      |
+| ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | The operator assigns the role on the configured Manager (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                         |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
 campaign, and that Manager reaches the whole fleet through sub-sessions placed on
 other executors ([Task-Orchestration-SDK.md → Requirements, not resources](Task-Orchestration-SDK.md#requirements-not-resources)),
 so a separate per-initiative manager would only relay between the two.
 
-### A role is something a session is given
+### A role belongs to the configured Manager
 
-A manager is an ordinary session with the `manager` role and a job. Nothing about the
-agent it runs is special; what makes it the fleet manager or a campaign manager is the
-assignment, recorded on the session
+A manager role is held by the workspace's configured Manager: its configuration entry
+and its journal. Nothing about the agent it runs is special; what makes it the fleet
+manager or a campaign manager is the assignment, recorded on the configuration
 ([CLI/manager.md → ah manager assign](CLI/manager.md#ah-manager-assign)): the role, the
 plans or scope it owns, and, for the fleet manager, the operator-scope grants below.
-So the operator can promote a session they have been talking to, hand a campaign from
-one manager to another, or retire a manager, without restarting anything
-(FM-AREQ19).
+The role's alias resolves to the spawned session handling the role's event, or to the
+latest one when none is; its monitor is its journal and its event subscription. So the
+operator can assign a role, hand a campaign from one manager to another, or retire a
+manager by editing the configuration (`ah manager assign`, `ah manager retire`),
+without restarting anything (FM-AREQ19).
 
 **Managers start managers.** A manager whose context is being spread over several
 goals starts a campaign manager per goal — `ah implement` on a plan, or a new session
 assigned a plan — and keeps only the coordination. **Managers know each other**: the
 manager registry (`ah manager list`, the WebUI [managers strip](WebUI-PRD.md#managers-strip))
-lists every live manager with its alias, its plans and the manager that started it,
+records each role on the configuration and lists every role with its alias, its plans,
+the manager that started it and its live sessions,
 and any manager can message another (`ah agent command message @<alias>`). A campaign
 manager that finds its plan overlapping another's tells that manager and the fleet
 manager rather than resolving it alone.
@@ -779,7 +786,7 @@ Cross-refs; Keywords`), superseding the separate `@spec-index` session.
      the structural schema for Manager Journal entries is declared in
      `ah-lib/specs/manager-journal.schema.toml` (loaded via `ah-lib-loader` and
      overridable via `--ah-lib-overlay`) and validated/queried by **`oq`** (`github.com/agent-harbor/oq` —
-     the standalone public `oq` CLI / `oq-core` library crate providing `jq`/`yq`-style
+     the standalone public `oq` CLI / `org-query` library crate providing `jq`/`yq`-style
      querying, mutation, and schema validation for Org-mode) in `ah lint`,
      `ah-notification-routing`, and agent shell workflows.
 
@@ -915,7 +922,11 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
   count. A feed whose turn was forwarded or refused leaves the entry unfed and the
   baseline unusable: the host starts a new one.
 - **Fork:** one launch per event, whose prompt is the event part (part 7), forking S
-  (`claude --resume S --fork-session`). It is the evaluation session, labelled
+  (`claude --resume S --fork-session --session-id F`). F is the fork's own
+  conversation, a new UUID the host picks for each fork. Claude Code writes the
+  fork's transcript as `F.jsonl`, and the fork's recorder follows that file from
+  the fork's own records (AHR-Event-Fusion.md rule 4, the fork exception;
+  operator, 2026-11-18). It is the evaluation session, labelled
   `ah.manager.role = evaluation`, so the scheduler sees it like a fresh spawn's.
 - Baseline and feed sessions carry `ah.manager.role = feed`. They are never inbox items
   and never evaluations, and each is ended once its turn is answered.
@@ -944,18 +955,24 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - ☐ Open: a fork is launched while spawns wait for one another, but the wait ends once
   its task exists, not once Claude Code has read S, so the next spawn's feed may append
   to S while that fork reads it.
-- ☐ Assumed, not yet shown: a fork's session events hold only its own turn, not the
+- ☐ Not yet shown live: a fork's session events hold only its own turn, not the
   baseline's fed turns its conversation was copied from (a fed turn's end would be
-  read as the evaluation's reply). The live end-to-end run checks it.
+  read as the evaluation's reply). The recorder forwards only the records of the
+  fork's transcript stamped at or after the fork's launch (AHR-Event-Fusion.md
+  rule 4, the fork exception). The live end-to-end run checks it.
 
 The host asks for these launches through the agent entry's `managerFeed` setting, which
 only the `manager` launch caller may set:
-`{ "conversation": S, "launch": "start" | "resume" | "fork", "stateDir": <path> }`. The
-executor renders it as the agent's own arguments (`-- --session-id S`, `-- --resume S`,
-`-- --resume S --fork-session`). The launcher hands the capture proxy the feed spec it
-describes: role `baseline` for a start or a resume, role `fork` for a fork. A passthrough
-`--session-id <uuid>` is the conversation the launcher pins. The launcher does not pin a
-second id over it.
+`{ "conversation": S, "launch": "start" | "resume" | "fork", "stateDir": <path> }`. A
+fork's setting also names its own conversation, `"forkConversation": F`. Only a fork may
+name one, and never S. The executor renders the setting as the agent's own arguments
+(`-- --session-id S`, `-- --resume S`, `-- --resume S --fork-session --session-id F`).
+A fork that names no F renders `-- --resume S --fork-session`, as before. The launcher
+hands the capture proxy the feed spec it describes: role `baseline` for a start or a
+resume, role `fork` for a fork, with F as the spec's `fork_conversation`. The launcher
+refuses a fork whose spec names F while its arguments fork under another id or none. A
+passthrough `--session-id <uuid>` is the conversation the launcher pins, a fork's F
+included. The launcher does not pin a second id over it.
 
 Task creation refuses the setting from any other caller. The launch itself also
 refuses it unless the session's execution contract was admitted for the caller
@@ -1004,9 +1021,68 @@ keeps the fresh spawn until the long-lived ACP agent host (below) is built.
   proposed instead of the launcher sending `continues_native_session` for a
   `--session-id` launch, which keeps that field meaning a continuation.
 
+#### Mechanism selection follows the session UI style
+
+Operator decision (2026-11-17, relayed by the Manager's upgrade agent). Forks
+held as ACP sessions inside one long-lived agent process have no PTY and no
+native TUI. Neither the session viewer nor the planned Manager visualizer could
+show them. In the operator's words: "We already have logic that may select ACP
+when the user requests only the agent harbor style TUI to be used. I think the
+same type of flags should govern manager sessions as well."
+
+**The setting.** Manager sessions obey the same setting that chooses between ACP
+and the agent's native TUI for every other session: the agent UI style
+(`AgentUiStyle`).
+
+- It has two values: `native`, the default, and `ah`.
+- It is set by the `--agent-ui-style` flag, by the `task.agent-ui-style`
+  configuration key (alias `output-flavor`), and by a task request's
+  `output.flavor` ([Output-Modes.md](Output-Modes.md);
+  [Configuration.md](Configuration.md)).
+- For a normal session, a launch runs over ACP only when the style is `ah` and
+  the model has an ACP stdio command (claude-code-acp for Claude). Otherwise
+  the agent runs its native TUI (`crates/ah-core/src/agent_executor.rs`, the
+  agent CLI selection).
+- The server reads the style from the host's layers, as it reads `manager.*`.
+
+**`native` (the default).** The Manager's baseline and each fork are native TUI
+agent processes under the normal `ah` runner, each one recorded and attachable.
+
+- For Claude Code this is the proxy-fed baseline host above (`FM-AREQ36`). The
+  baseline S is started with `--session-id S` and fed through the proxy with
+  `--resume S`. Each evaluation is a TUI `claude --resume S --fork-session`.
+- The Manager session is S's start session. Each feed and each fork of S is
+  recorded as its sub-agent session (`parent_session_ids`, relation `fork`),
+  as an evaluation is under the ACP host below. The session list shows the
+  Manager session with its feeds and evaluations nested under it
+  (`FM-AREQ20`). A rolling restart, which makes a new S, makes a new Manager
+  session (agent-upgrades, 2026-11-17, confirming inbox7's assumption A1).
+- Built: each launch after the start names it as its `parentSessionId`
+  (`crates/ah-rest-server/src/manager_proxy_fed.rs`).
+
+**`ah`, or `manager.agent = "acp"`.** The long-lived ACP agent host below is
+used only when the agent UI style is `ah`, or when `manager.agent` names an ACP
+agent (`manager.acp-command`).
+
+- With the style `ah`, the ACP command is `manager.acp-command` when it is set.
+  Otherwise it is the Manager model's ACP stdio command, which is how a normal
+  session picks it.
+- agy's in-process fork needs a running agy instance, so it runs on that host
+  in this mode. ☐ Its `ForkConversation` agent is not built: an agy Manager in
+  this mode is refused at install, and the refusal is logged and shown by the
+  Manager status.
+- The selection is `manager_mode` in
+  `crates/ah-rest-server/src/manager_fresh_spawn.rs`. The server reads the
+  style as `ServerConfig::manager_agent_ui_style`; the daemon reads it from
+  `task.agent-ui-style` in the host's layers. The default ACP command is the
+  agent's `acp_stdio_launch_command` from the catalog a normal session reads
+  (`ah_core::agent_catalog`).
+- ☐ In `native` mode agy keeps the fresh spawn until a native-TUI equivalent of
+  its in-process fork is specified.
+
 #### The long-lived ACP agent host (claude-code-acp, agy)
 
-Chosen by the Manager's upgrade agent (agent-upgrades, 2026-11-16) under the
+Used only in the ACP mode above. Chosen by the Manager's upgrade agent (agent-upgrades, 2026-11-16) under the
 operator's per-agent decisions (`FM-AREQ37`): a single server capability holds
 one long-lived ACP agent process for the Manager, and both claude-code-acp's
 proxy-fed baseline and agy's in-process fork run on it, rather than one process
@@ -1016,8 +1092,15 @@ human yet: the design below is the agent's and is built as specified, so the
 operator can change it; the questions it raises for the operator are in
 `notes/manager-acp-host-questions.md`.
 
-**What the server owns.** The host (☐ planned:
-`crates/ah-rest-server/src/manager_acp_host.rs`) starts the agent process,
+**What the server owns.** The host
+(`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
+lifecycle is built and tested against doubles of the agent, the session
+recorder, the proxy's registry and the answer ledger. Their production
+implementations are `AhAgentStartStarter`, `AcpForkHostAgent` and
+`StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
+(`manager_acp_recorder.rs`) and `CaptureDirLedger::acp()`. The install
+wiring is in `manager_fresh_spawn::install`, for the ACP mode above. ☐ None
+of this has run against a live claude-code-acp yet) starts the agent process,
 watches it, restarts it, and shuts it down, and records the Manager session
 and its forks from the ACP stream it is the client of (below, "The Manager
 session and its forks are sessions"). It talks ACP over the process's stdio
@@ -1033,8 +1116,14 @@ already drive against both agents' mocks.
   directory, `in_place`, and hands the agent's ACP stdio to the server, which
   is its only ACP client; it sends no prompt and serves no terminal. The
   account is the one `manager.account` names (one process holds one account,
-  so the account is pinned for its life). ☐ The mode's flag and its contract
-  with the server are specified with its implementation. It starts with its MCP
+  so the account is pinned for its life). The mode is `--acp-stdio`
+  (`specs/CLI/server.md`, "ACP stdio"): the launch is
+  `ah agent start --agent acp --acp-agent-cmd <the ACP agent> --acp-stdio`,
+  which runs the agent through `ah tui acp-client --stdio-bridge`, so the
+  launch's stdin and stdout are the agent's ACP stream and the server's host
+  is its client. The command lines are in
+  `notes/manager-acp-host-launch.md`. A `--manager-feed` of role `host` needs
+  `--acp-stdio`, and is refused without it. It starts with its MCP
   servers fixed: `session/new` and `session/fork` name the Manager's servers
   (none by default) and, for claude-code-acp, carry
   `_meta.claudeCode.options.strictMcpConfig = true`; agy's equivalent is ☐ to be
@@ -1045,7 +1134,12 @@ already drive against both agents' mocks.
   is a later `session/prompt` on it, as the proxy-fed baseline host feeds Claude
   Code (the same prefix test: a seed that no longer extends what was fed starts a
   new baseline session). For claude-code-acp the proxy's feed stage answers
-  those turns; agy's are real model turns, as measured.
+  those turns; agy's are real model turns, as measured. The process's capture
+  wrapper runs the feed stage in role `host`, and the host registers each
+  baseline and fork session with it before the session's first prompt
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline),
+  "Long-lived host"); agy's process takes `ah agent start
+--prefix-normalization` with both agy rules instead.
 - **Forks through the agent's own fork.** claude-code-acp: ACP `session/fork` of
   the baseline session, then `session/prompt` with the event. agy:
   `ForkConversation` on agy's language server at the baseline's last step
@@ -1063,13 +1157,25 @@ already drive against both agents' mocks.
   a turn in flight, so its feeds and forks are serialized as the proxy-fed
   baseline host's are.
 - **Health and restart.** A process that exits, or a request that times out
-  (the feed limit, five minutes, and the fork turn's own limit), ends the
-  process and its baselines. The next spawn starts a new process and rebuilds
-  the baseline from the journal: the seed it is handed is the whole prefix, so
-  nothing else needs saving. A crash while forks are in flight fails those
-  spawns, as any failed spawn fails.
-- **Shutdown.** The server ends the process when it stops and when the Manager
-  is reinstalled; a process left by a previous run is found by its pid file in
+  (the feed limit, five minutes, and the fork turn's own limit, thirty
+  minutes), ends the process and its baseline: a feed or fork request at once,
+  failing its spawn; a fork turn's timeout at the next spawn, failing that
+  fork, so the other forks still running on the process are not cut off. A
+  fork turn that fails ends only its fork's session, as failed. The next spawn
+  starts a new process and rebuilds the baseline from the journal: the seed it
+  is handed is the whole prefix, so nothing else needs saving. A crash while
+  forks are in flight fails those spawns, as any failed spawn fails.
+- **Retirement waits for the forks.** A process retired for any reason (a
+  timeout, a failed feed, a seed that no longer extends its baseline) is
+  stopped, and its Manager session ended, when the last of its forks ends,
+  counting a fork still being opened; a process with no forks is stopped at
+  once. Every request other than a fork's
+  turn (starting the process, registering, closing a fork, stopping it) is
+  bounded by the feed limit, so a hung agent cannot hold up the spawns or the
+  shutdown.
+- **Shutdown.** The server ends the forks and every process when it stops and
+  when the Manager is reinstalled, and no spawn starts a process after it; a
+  process left by a previous run is found by its pid file in
   the feed state directory and ended at install.
 
 **The proxy's side** (agent-upgrades, 2026-11-16, Q3). Two proxy pieces are
@@ -1084,9 +1190,39 @@ needed and are built by a separate session (proxy-acp-feed), in
    one long-lived process's baseline and forks share one wrapper.
 
 The host is built against the mocks and the test-only stage meanwhile. The
-interface between the two (how the host names the baseline session to the
-wrapper, and how it learns that a feed turn was answered) is agreed through
-agent-upgrades, and recorded here when it is.
+interface between the two (agreed by proxy-acp-feed and the host's builder
+through agent-upgrades, 2026-11-16):
+
+- **The wrapper's role.** For claude-code-acp the wrapper is launched with
+  `--manager-feed '{"role":"host","state_dir":"<abs>"}'`: a role `host` with
+  no conversation, one state directory per process. agy's wrapper takes
+  `--prefix-normalization` with rules `agy_conversation_id` and
+  `agy_fork_notice` instead, and registers nothing.
+- **Registration, not first-seen.** After `session/new` and before the
+  baseline's first `session/prompt`, the host registers it with
+  `ah_domain_types::manager_feed::register_host_session` (the state
+  directory and `HostSession::Baseline { conversation }`), which writes
+  `<state_dir>/sessions/<uuid>.json` atomically, mode 0600; the host never
+  writes the file itself. The stage answers "Noted." only a top-level
+  `POST /v1/messages` (no `X-Claude-Code-Agent-Id`) whose
+  `X-Claude-Code-Session-Id` names a registered baseline, and forwards every
+  other request, including one sent before registration; a baseline that
+  cannot be registered therefore ends the process before it is fed. After
+  `session/fork` and before the fork's prompt the host registers
+  `HostSession::Fork { conversation, baseline }`, so the stage knows which
+  baseline's cache the fork read (`Active-Proxy.md` § Journal-feed turns,
+  "Cache warming"); a fork that cannot be registered still runs, as it is
+  forwarded all the same and only an earlier warm call is lost.
+  claude-code-acp gives each fork its own session id, which its requests
+  name (`e2e_claude_code_acp_fork_sessions_name_their_own_session`).
+- **The answer.** The host reads the wrapper's ledger,
+  `<wrapper out-dir>/synthesized-turns.jsonl`, for a `manager_feed_turn`
+  record whose `conversation` is the baseline's ACP session id, at or after
+  the feed's start; the ledger is the Manager session's, as the wrapper is
+  its launch's. Records of other kinds (`prefix_normalization`) are skipped.
+- ☐ Fleet mode: the registration is a file on the device, and the fleet
+  proxy's capture session refuses role `host`; the host runs claude-code-acp
+  through a local wrapper only.
 
 The host registers under `ManagerSessionHost` for `ManagerAgent::ClaudeCodeAcp`
 (mechanism `ProxyFedBaseline`) and `ManagerAgent::Agy` (mechanism
@@ -1117,7 +1253,13 @@ which we should have suitable UI."
   session; it has no native terminal recording, which the viewers already
   show for a session that lacks one. A feed turn is one of its turns. A new
   baseline (a seed that no longer extends it, or a restarted process) is a new
-  Manager session, as the journal it holds starts over.
+  Manager session, as the journal it holds starts over. One process holds one
+  baseline (agent-upgrades, 2026-11-16): a seed that no longer extends the
+  baseline ends the process and starts another, so the process, its baseline
+  and the Manager session (the session its `ah agent start` launch registers)
+  always coincide, and its capture directory, account and session row are
+  never split between baselines. The cost is one agent start-up per rolling
+  restart.
 - **Each fork is a forked sub-agent of it**, through the model every session's
   sub-agents use, not a Manager special case: a session of its own whose
   parent is the Manager session (`parentSessionId`, and `parent_session_ids`
@@ -2458,8 +2600,18 @@ These points the decisions above leave to the implementation:
   any other's, is not evaluated in a new spawn (§ The Manager's own waits).
   A session that parks on a question, a permission prompt or a login is
   kept with its wait, its hold is released, and the evaluation ends as a
-  deferral (`ManagerLlmError::Deferred`); one that ends without parking has
-  not decided. Otherwise the session is ended (`cancelled`) and its hold
+  deferral (`ManagerLlmError::Deferred`). A session that _completes_ with
+  a non-empty answer has replied. A Manager session launched as a task is
+  single-turn, and a native launch (`--non-interactive`) exits right after
+  its turn, before the recorder's quiet-period turn end is emitted, so its
+  completion may be the only turn end it records (found twice on
+  2026-11-18: the Manager conversation demo, and inbox7's full-loop
+  end-to-end test). One that completes without an answer, or ends otherwise
+  without parking (failed, cancelled), has not decided. A proxy-fed
+  baseline's feed is the exception: its answer is the proxy's ledger record,
+  not its text, and a `--resume S` feed records none (its recorder skips S's
+  transcript, which existed before the launch), so a feed that completed is
+  read through the ledger alone. Otherwise the session is ended (`cancelled`) and its hold
   released, also when the evaluation is cancelled at the claim lifetime,
   including while the session is still being spawned. It carries the task
   label `ah.manager.role = evaluation`. The scheduler evaluates a Manager

@@ -50,7 +50,21 @@
             export VOICE_POC_SHELL=voice-mode # checked by ./dev-shell.sh
             export PORTAUDIO_LIB="${pkgs.portaudio}/lib"
             export DYLD_FALLBACK_LIBRARY_PATH="${pkgs.portaudio}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-            export LD_LIBRARY_PATH="${pkgs.portaudio}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            # On Linux the venvs' binary wheels (numpy, torch, onnxruntime,
+            # ...) are manylinux builds that load a distribution's libstdc++
+            # and zlib, which NixOS has at no standard path: without them
+            # here their import fails ("libstdc++.so.6: cannot open shared
+            # object file"). macOS wheels link the system's own libraries.
+            # https://wiki.nixos.org/wiki/Python#Using_pip_or_uv_with_binary_wheels
+            export LD_LIBRARY_PATH="${
+              pkgs.lib.makeLibraryPath (
+                [ pkgs.portaudio ]
+                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                  pkgs.stdenv.cc.cc.lib
+                  pkgs.zlib
+                ]
+              )
+            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             # uv uses the shell's Python instead of downloading its own.
             export UV_PYTHON_PREFERENCE=only-system
             export UV_PYTHON="${pkgs.python312}/bin/python3.12"

@@ -1,0 +1,59 @@
+#+TITLE: The side-channel check reports false, not unknown, when the page shows no transcript
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-17
+  :fixed_by: fix(voice): report the side channel's text results unknown without a transcript
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ 06b8c0b3bd (origin/agents) with the VMP-M7 ChatGPT side-channel patch
+  :area: electron-app/src/main/browser-automation/voice/side-channel.ts (SideChannelResult in_conversation, answered_in_text)
+  :END:
+
+* Observed
+
+  On chatgpt.com (m1-mini, 2026-11-17) a question typed into voice mode's
+  "Type" box was answered aloud with voice mode on, and the report says
+  =in_conversation: false= and =answered_in_text: false=. During voice mode
+  the page shows no =[data-message-author-role]= message at all (the voice
+  turn's =transcript= is null for both sides, as in all 9 bench runs), so
+  the check could not observe either property; it did not observe them to be
+  false.
+
+* Expected
+
+  The plan's side-channel item asks to "record what each provider allows";
+  a reader of the report must be able to tell "the message did not join the
+  conversation" from "the page shows no conversation to look in". The
+  check's own documentation (side-channel.ts) says it observes "whether the
+  typed text appears in the conversation as a user message" and "in text
+  (the assistant transcript changes)": with no transcript elements, neither
+  is observable.
+
+* Evidence
+
+  The VMP-M7 agent's report side-chatgpt-run1.json (not in the repository; plan VMP-M7 Implementation Details, "ChatGPT side channel, the second check (2026-11-17)"): =side_channel.in_conversation= false,
+  =answered_in_text= false, =assistant_after= null, =transcript= user and
+  assistant null; =answered_audibly= true.
+
+* Resolution
+
+  =typeDuringVoice= now notes whether any transcript message (=userTranscript=
+  or =assistantTranscript=) was shown before the send, during the wait or at
+  its end (=transcript_shown=). When none was, =in_conversation= and
+  =answered_in_text= are null and =transcript_unknown_reason= says why; with a
+  transcript shown they stay true or false as before; with no composer,
+  nothing was typed, so =in_conversation= stays false and =transcript_shown=
+  null. Tests (provider-session.test.ts): "no transcript on the page is
+  unknown, not false; a transcript without the message is false", on stand-in
+  pages that show no message (=?transcript=none=) and that show the
+  assistant's but not the typed one (=?user=drop=). The time from the send
+  to the audible answer is still not recorded.
+
+* Suggested direction (as recorded)
+
+  Report =null= for =in_conversation= and =answered_in_text= when the
+  transcript selectors match no element before and after the send (or add
+  a =transcript_shown= flag), and add a stand-in case without messages to
+  provider-session.test.ts. Recording when the audible answer started after
+  the send (seconds) would also let a reader judge the answer.

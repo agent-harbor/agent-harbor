@@ -38,8 +38,8 @@ use crate::invocation::{
 };
 use crate::protocol::{
     DescribeParams, DescribeResult, MaterializeParams, MaterializeResult, Operation,
-    PROTOCOL_VERSION, Plan, PlanParams, ResolutionSnapshot, ResolveParams, ResolveResult,
-    SourceSpec, current_platform,
+    PATH_SELECTION_SCHEMA_VERSION, PROTOCOL_VERSION, PathIsolation, PathSelection, Plan,
+    PlanParams, ResolutionSnapshot, ResolveParams, ResolveResult, SourceSpec, current_platform,
 };
 use crate::snapshots::SnapshotStore;
 use crate::validate::{DestinationState, PlanAuthorization, check_destination, validate_plan};
@@ -63,6 +63,12 @@ pub enum PreparerEffect {
     Resolve,
     /// `materialize` ran: it clones repositories into a staging directory.
     Materialize,
+    /// The credential broker of a confined `resolve` or `materialize` refused
+    /// this many credential requests: Git asked for a repository whose
+    /// reference the contract does not release (WA3's server preparation
+    /// reports it, so a refusal is observable rather than only a failed
+    /// fetch).
+    CredentialsRefused(usize),
 }
 
 /// Receives the preparer's side effects, so a server can count them
@@ -392,11 +398,12 @@ impl ProjectMaterializerPreparer {
             .as_ref()
             .map(|release| release.grants_for_scope(scope))
             .unwrap_or_default();
-        let (confinement, _broker) =
+        let (confinement, broker) =
             self.fetch_confinement(cache, local_location(&source.repository), grants)?;
         self.report(PreparerEffect::Resolve);
-        let invoked: Invoked<ResolveResult> =
-            self.client.invoke(Operation::Resolve, &params, &confinement, None).await?;
+        let outcome = self.client.invoke(Operation::Resolve, &params, &confinement, None).await;
+        self.report_refusals(broker.as_ref());
+        let invoked: Invoked<ResolveResult> = outcome?;
         let snapshot = invoked.result.snapshot;
         check_snapshot(&snapshot)?;
         // Recorded for pure previews, which plan from the latest resolved
@@ -418,15 +425,66 @@ impl ProjectMaterializerPreparer {
         projects: &[String],
         repositories: Option<&[String]>,
     ) -> Result<Planned> {
+        self.plan_with_paths(snapshot, projects, repositories, None).await
+    }
+
+    /// [`plan`](Self::plan) with an optional path-prefix selection of one
+    /// repository (`specs/Workspace-Repositories.md` § "Path-prefix
+    /// selections").
+    ///
+    /// A path selection is sent only to a materializer whose `describe`
+    /// reports [`PATH_SELECTION_SCHEMA_VERSION`] or later; an older one is
+    /// refused with [`Error::UnsupportedSchemaVersion`] before `plan` runs.
+    /// The plan must answer exactly the request: the requested repository and
+    /// prefixes, focus-only, and no path selection when none was requested.
+    pub async fn plan_with_paths(
+        &self,
+        snapshot: &ResolutionSnapshot,
+        projects: &[String],
+        repositories: Option<&[String]>,
+        paths: Option<&PathSelection>,
+    ) -> Result<Planned> {
         check_snapshot(snapshot)?;
+        if paths.is_some() {
+            let described = self.describe().await?.result;
+            let reported = described.schema_version();
+            if reported < PATH_SELECTION_SCHEMA_VERSION {
+                return Err(Error::UnsupportedSchemaVersion {
+                    materializer: described.name,
+                    reported,
+                    needed: PATH_SELECTION_SCHEMA_VERSION,
+                    feature: "path-prefix selections".to_string(),
+                });
+            }
+        }
         let params = PlanParams {
             snapshot: snapshot.clone(),
             projects: projects.to_vec(),
             repositories: repositories.map(<[String]>::to_vec),
+            paths: paths.cloned(),
         };
         let invoked: Invoked<Plan> = self.pure(Operation::Plan, &params).await?;
+        let plan = invoked.result;
+        let answered = match (paths, &plan.path_selection) {
+            (None, None) => true,
+            (Some(requested), Some(planned)) => {
+                planned.repository == requested.repository
+                    && planned.prefixes == requested.prefixes
+                    && planned.isolation == PathIsolation::FocusOnly
+            }
+            _ => false,
+        };
+        if !answered {
+            return Err(Error::MalformedResponse {
+                operation: Operation::Plan,
+                reason: format!(
+                    "the plan's path selection {:?} does not answer the request {paths:?}",
+                    plan.path_selection
+                ),
+            });
+        }
         Ok(Planned {
-            plan: invoked.result,
+            plan,
             isolation: invoked.isolation.unwrap_or(Isolation::Unconfined),
         })
     }
@@ -619,12 +677,12 @@ impl ProjectMaterializerPreparer {
         } else {
             Vec::new()
         };
-        let (confinement, _broker) =
+        let (confinement, broker) =
             self.fetch_confinement(staging.to_path_buf(), readable, grants)?;
-        let invoked: Invoked<MaterializeResult> = self
-            .client
-            .invoke(Operation::Materialize, &params, &confinement, cancel)
-            .await?;
+        let outcome =
+            self.client.invoke(Operation::Materialize, &params, &confinement, cancel).await;
+        self.report_refusals(broker.as_ref());
+        let invoked: Invoked<MaterializeResult> = outcome?;
         let result = invoked.result;
         let mut mismatches = compare_result(&authorized.plan, &result);
         mismatches.extend(inspect_layout(staging, &authorized.plan, &result));
@@ -662,6 +720,20 @@ impl ProjectMaterializerPreparer {
         }
         Ok(())
     }
+}
+
+impl ProjectMaterializerPreparer {
+    /// Report the credential requests `broker` refused, if any.
+    #[cfg(unix)]
+    fn report_refusals(&self, broker: Option<&Broker>) {
+        if let Some(refused) = broker.map(|broker| broker.refused()).filter(|n| *n > 0) {
+            self.report(PreparerEffect::CredentialsRefused(refused));
+        }
+    }
+
+    /// No broker exists off Unix.
+    #[cfg(not(unix))]
+    fn report_refusals(&self, _broker: Option<&Broker>) {}
 }
 
 /// The credential broker of a confined fetch (none where there is no Unix

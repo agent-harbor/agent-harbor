@@ -879,14 +879,13 @@ fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_a
 /// § "How an execution ends (operator decisions, 2026-11-12)", decision 1: a
 /// row that reads `stopped` keeps the operator's stop).
 ///
-/// The exit status is not asserted. `specs/CLI/server.md` § "Signals and exit
-/// status" has the launch exit with its agent's code (143 here), but the test
-/// sees only the recorder, which reads a stop it was asked for over its
-/// task-manager connection as a requested termination and exits 0 whatever the
-/// launch exited with (`validate_recorded_process_exit` in
-/// `crates/ah-tui/src/record.rs`). No spec says what a recorder exits with
-/// after a stop it was asked for; that gap is recorded in
-/// `issues/2026-11-14-eight-recorder-wrapped-signal-e2e-tests-of-launcher-session-priority-fail.org`.
+/// The recorder exits 143: a stop it was asked for over its task-manager
+/// connection reports the run interrupted, with the conventional code of the
+/// stop signal (`128 + SIGTERM`), whatever the launch exited with
+/// (`specs/CLI/server.md` § "Signals and exit status", REC-AREQ1, operator
+/// decision of 2026-11-17; `validate_recorded_process_exit` in
+/// `crates/ah-tui/src/record.rs`). The row is not decided by that code: it
+/// keeps the operator's `stopped`.
 ///
 /// Before decision 1 the stop did not reach the recorder, so this test sent
 /// the `SIGTERM` to the launch itself after the stop and checked first that
@@ -930,6 +929,12 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop() {
         },
         "the recorder's tree-wide SIGTERM reaches the agent once: the launch does not \
          forward its own copy\n{}",
+        fixture.describe(&stopped)
+    );
+    assert_eq!(
+        stopped.status.code(),
+        Some(143),
+        "the recorder reports the requested stop as interrupted by SIGTERM (REC-AREQ1):\n{}",
         fixture.describe(&stopped)
     );
     assert_eq!(
@@ -1163,21 +1168,30 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted() 
 /// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted`]
 /// with the **relaunched copy** dying by a signal of its own: `SIGKILL` to
 /// the `ah agent start` the launch relaunched into its delegated scope (the
-/// launch itself is not signalled). The launch reads that as a run that
-/// failed, not one it was told to stop: it terminates the scope with the same
-/// signal, settles the row `failed`, and dies by `SIGKILL` itself, as it would
-/// have had it been the relaunched process — the recorder reports
-/// `128 + SIGKILL`. Nothing the recorder recorded is left running, and the
-/// daemon that ran before is the one that still runs.
+/// launch itself is not signalled). Nobody told the run to stop, so the
+/// launch reads that death by a signal it did not send as a lost execution
+/// (`crate::agent::launch_wait::unstopped_run_end` in `ah-cli`): it terminates
+/// the scope with the same signal, settles the row `interrupted`, and dies by
+/// `SIGKILL` itself, as it would have had it been the relaunched process —
+/// the recorder reports `128 + SIGKILL`. Nothing the recorder recorded is
+/// left running, and the daemon that ran before is the one that still runs.
+/// It expected `failed` until 2026-11-18 (renamed from
+/// `…_relaunch_killed_settles_failed`): a death by a signal nobody recorded a
+/// stop for is `interrupted` since the operator decisions of 2026-11-12
+/// (`specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 2, and the `interrupted` row of
+/// § States: "an agent process killed by a signal the recorder did not
+/// send ..., and likewise an agent a launch runs without a recorder").
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/CLI/server.md#signals-and-exit-status
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed() {
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_interrupted() {
     let fixture = Fixture::new(
-        "e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed",
+        "e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_interrupted",
     );
     fixture.configure_default_priority("high");
     let agent = fixture.signal_counting_claude("exit:143");
@@ -1269,8 +1283,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "a relaunch that died by a signal of its own is a failed run, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "a relaunch that died by a signal nobody recorded a stop for is a lost execution, \
+         settled interrupted at its level"
     );
     assert_eq!(
         fixture.daemon_pid(),

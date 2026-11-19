@@ -53,17 +53,24 @@ async function mount(
     }
   }
   // A page whose data layer throws while it renders (the operator's crash, whatever its cause).
+  const list = base.sidebar.history.list;
   const services: typeof base = failures
     ? {
         ...base,
-        sessionList: {
-          ...base.sessionList,
-          refresh: (...args: Parameters<typeof base.sessionList.refresh>) => {
-            if (failures === 'always' || thrown < 1) {
-              thrown += 1;
-              throw new Error('Stale read from <Show>.');
-            }
-            return base.sessionList.refresh(...args);
+        sidebar: {
+          ...base.sidebar,
+          history: {
+            ...base.sidebar.history,
+            list: {
+              ...list,
+              refresh: (...args: Parameters<typeof list.refresh>) => {
+                if (failures === 'always' || thrown < 1) {
+                  thrown += 1;
+                  throw new Error('Stale read from <Show>.');
+                }
+                return list.refresh(...args);
+              },
+            },
           },
         },
       }
@@ -92,6 +99,13 @@ async function mount(
     serverNow: () => Date.now(),
     setPriority: async (_id: string, priority: unknown) => priority,
     refresh: () => undefined,
+    readStatus: () => ({ state: 'current' }),
+    loaded: () => true,
+    localNow: () => Date.now(),
+    budgetItemFor: () => null,
+    approveBudget: async () => {
+      throw new Error('no budget approval in this test');
+    },
     nextSessionId: next,
     prevSessionId: prev,
     openingSessionId: opening,

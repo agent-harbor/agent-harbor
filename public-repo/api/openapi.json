@@ -5419,7 +5419,8 @@
           "transfer",
           "payment",
           "contract",
-          "captcha"
+          "captcha",
+          "site_pack"
         ]
       },
       "ApprovalSurface": {
@@ -5453,6 +5454,101 @@
           "approve",
           "reject"
         ]
+      },
+      "ApproveBudgetRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/sessions/{id}/approve-budget` and\n`POST /api/v1/tasks/{taskId}/approve-budget`.",
+        "required": [
+          "unit",
+          "mode",
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Microdollars for `usd`, tokens for `tokens`.",
+            "minimum": 0
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BudgetTopUpMode",
+            "description": "Whether the amount is a top-up or the new ceiling."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approver's note, kept in the audit row."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetTopUpUnit",
+            "description": "The unit of [`Self::amount`]."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApproveBudgetResponse": {
+        "type": "object",
+        "description": "The answer of an approval that was recorded.",
+        "required": [
+          "overrideId",
+          "scope",
+          "window",
+          "unit",
+          "delta",
+          "newLimit",
+          "spent",
+          "approvedBy",
+          "resumed"
+        ],
+        "properties": {
+          "approvedBy": {
+            "type": "string",
+            "description": "The approving `[[org.people]]` id, or the account (or `owner`) in a\nworkspace with no organization context."
+          },
+          "delta": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The top-up, in the unit's integer.",
+            "minimum": 0
+          },
+          "newLimit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The effective ceiling after it.",
+            "minimum": 0
+          },
+          "overrideId": {
+            "type": "string",
+            "description": "The `spend_budget_overrides` audit row."
+          },
+          "resumed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetResumedSession"
+            },
+            "description": "The sessions paused on this ceiling that the approval resumed."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The raised ceiling's scope (`campaign`, `role:<id>`, ...)."
+          },
+          "spent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the window has spent.",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "string",
+            "description": "Its unit."
+          },
+          "window": {
+            "type": "string",
+            "description": "Its window."
+          }
+        }
       },
       "ApproveSuggestionRequest": {
         "type": "object",
@@ -6246,6 +6342,111 @@
             "description": "`per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`."
           }
         }
+      },
+      "BudgetResumedSession": {
+        "type": "object",
+        "description": "One session the approval resumed.",
+        "required": [
+          "sessionId",
+          "status",
+          "woken"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not, when it was not."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "Its status after the approval: `running`, or `paused` when it had no\nlive agent process and its continuation is being launched (it is\n`running` once that process starts)."
+          },
+          "woken": {
+            "type": "boolean",
+            "description": "Whether the waiting agent was handed its continuation."
+          }
+        }
+      },
+      "BudgetSpendShare": {
+        "type": "object",
+        "description": "One session's or one model's part of a window's spend.",
+        "required": [
+          "id",
+          "tokens",
+          "costMicrodollars"
+        ],
+        "properties": {
+          "costMicrodollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its priced turns' cost, microdollars.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The session id, or the model id."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its tokens in the window, all categories.",
+            "minimum": 0
+          }
+        }
+      },
+      "BudgetTokenBreakdown": {
+        "type": "object",
+        "description": "A window's tokens by category. `cache_write` is the sum of the ledger's\nthree cache-write categories (5-minute, 1-hour and default lifetime).",
+        "required": [
+          "uncachedInput",
+          "cacheRead",
+          "cacheWrite",
+          "output"
+        ],
+        "properties": {
+          "cacheRead": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cacheWrite": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "output": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "uncachedInput": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BudgetTopUpMode": {
+        "type": "string",
+        "description": "Whether [`ApproveBudgetRequest::amount`] is added to the tripped ceiling or\nis the new ceiling.",
+        "enum": [
+          "add",
+          "set"
+        ]
+      },
+      "BudgetTopUpUnit": {
+        "type": "string",
+        "description": "The unit of a top-up; it must be the tripped ceiling's.",
+        "enum": [
+          "usd",
+          "tokens"
+        ]
       },
       "BudgetUnit": {
         "type": "string",
@@ -9971,6 +10172,43 @@
           }
         }
       },
+      "CredentialOAuthStatus": {
+        "type": "object",
+        "description": "The secret-free facts of a sealed OAuth bundle.",
+        "required": [
+          "expired",
+          "refreshTokenStored"
+        ],
+        "properties": {
+          "expired": {
+            "type": "boolean",
+            "description": "Whether `expires_at` is at or before the server's clock."
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the sealed access token expires, Unix seconds; absent when the\nbundle records no expiry.",
+            "minimum": 0
+          },
+          "refreshTokenStored": {
+            "type": "boolean",
+            "description": "Whether a refresh token is sealed beside the access token (whether,\nnever which)."
+          }
+        }
+      },
+      "CredentialVaultState": {
+        "type": "string",
+        "description": "Whether the daemon could read its device vault for a credential status.",
+        "enum": [
+          "readable",
+          "absent",
+          "locked",
+          "unreadable"
+        ]
+      },
       "DecideProposalRequest": {
         "type": "object",
         "description": "An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).",
@@ -9981,6 +10219,67 @@
               "null"
             ],
             "description": "The approver's note. Required to reject."
+          }
+        }
+      },
+      "DeclaredCredentialState": {
+        "type": "string",
+        "description": "Where a declared credential stands in the vault.",
+        "enum": [
+          "sealed",
+          "missing",
+          "ambiguous",
+          "unknown"
+        ]
+      },
+      "DeclaredCredentialStatus": {
+        "type": "object",
+        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "required": [
+          "name",
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "intersectedHosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "For a sealed credential of a `saas-connector`: the hosts the egress\nbroker would release it to (the sealed list intersected with the\nmanifest's `allowed_egress_hosts`). Empty: released nowhere."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The declared kind: `api_key`, `oauth_subscription` or `bearer_token`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The declared credential name (the vault entry's sealed name)."
+          },
+          "oauth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CredentialOAuthStatus",
+                "description": "Present when the matched entry is an OAuth bundle."
+              }
+            ]
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault service of the matched entry; present only when `sealed`."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeclaredCredentialState",
+            "description": "Its state in the vault."
           }
         }
       },
@@ -12124,6 +12423,39 @@
         ],
         "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
       },
+      "ExtensionCredentialStatusResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions/{name}/credential-status`.",
+        "required": [
+          "name",
+          "vault",
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredCredentialStatus"
+            },
+            "description": "Each declared credential, in manifest order."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name."
+          },
+          "vault": {
+            "$ref": "#/components/schemas/CredentialVaultState",
+            "description": "Whether the vault could be read."
+          },
+          "vaultProblem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the vault is `locked` or `unreadable`; never a secret."
+          }
+        }
+      },
       "ExtraCredentialInfo": {
         "type": "object",
         "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
@@ -13591,6 +13923,20 @@
               "null"
             ]
           },
+          "handle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the sessions shown with this handle: a full handle\n`<qualifier>:<name>` in its scope, or a name (`@<name>` or bare) in\nevery scope. A child session holds no handle of its own and matches\nnone."
+          },
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the sessions whose handle's name ends in `@<manager>`: on a home\nfleet, the manager that launched them."
+          },
           "offset": {
             "type": [
               "integer",
@@ -13614,6 +13960,13 @@
             "format": "int32",
             "description": "1-based page number for bounded session listings.",
             "minimum": 0
+          },
+          "parentSessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the direct children of this session: those naming it among their\n`parentSessionIds`."
           },
           "perPage": {
             "type": [
@@ -14325,6 +14678,60 @@
               "type": "string"
             },
             "description": "Every session paused on this cap, earliest first; the item's\n`session` is the first."
+          },
+          "spend": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBudgetSpend",
+                "description": "What consumed the tripped window, from the spend ledger: its tokens\nby category and the sessions and models that spent most of it.\nAbsent when the ledger could not be read or the window has no turns."
+              }
+            ]
+          }
+        }
+      },
+      "InboxBudgetSpend": {
+        "type": "object",
+        "description": "The spend recorded in a tripped window (`spend_ledger_entries`), as the\nbudget approval card shows it (`specs/Spend-Circuit-Breakers.md`\n§ \"Smart Inbox Escalation & Notification Routing\", item 1).",
+        "required": [
+          "tokens",
+          "costMicrodollars",
+          "unpricedTurns",
+          "topSessions",
+          "topModels"
+        ],
+        "properties": {
+          "costMicrodollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The priced turns' API-equivalent cost, microdollars.",
+            "minimum": 0
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/BudgetTokenBreakdown",
+            "description": "The window's tokens in the four categories of the card."
+          },
+          "topModels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetSpendShare"
+            },
+            "description": "The models that spent most of the window, ordered as\n[`Self::top_sessions`]."
+          },
+          "topSessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BudgetSpendShare"
+            },
+            "description": "The sessions that spent most of the window, most first (at most\nfive), by the tripped unit: cost for `usd`, tokens otherwise."
+          },
+          "unpricedTurns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Turns recorded with no price (their tokens are counted, no cost).",
+            "minimum": 0
           }
         }
       },
@@ -17728,6 +18135,201 @@
           "reject_always"
         ]
       },
+      "PersonPasskeyAssertion": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionCredential",
+            "description": "The credential `navigator.credentials.get()` returned."
+          }
+        }
+      },
+      "PersonPasskeyAssertionCredential": {
+        "type": "object",
+        "description": "The credential an assertion used (`AuthenticationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAssertionOptionsRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion/options`.",
+        "required": [
+          "purpose"
+        ],
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What the assertion will confirm."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request, for [`PersonPasskeyPurpose::ApprovalRequest`]\n(the challenge carries it); absent otherwise."
+          }
+        }
+      },
+      "PersonPasskeyAssertionResponse": {
+        "type": "object",
+        "description": "The `response` of an assertion (`AuthenticatorAssertionResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string",
+            "description": "The authenticator data, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          },
+          "signature": {
+            "type": "string",
+            "description": "The DER-encoded ECDSA signature, base64url."
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user handle, base64url, when the authenticator returned one."
+          }
+        }
+      },
+      "PersonPasskeyAttestationCredential": {
+        "type": "object",
+        "description": "The credential a registration created (`RegistrationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAttestationResponse": {
+        "type": "object",
+        "description": "The `response` of a registration (`AuthenticatorAttestationResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "attestationObject"
+        ],
+        "properties": {
+          "attestationObject": {
+            "type": "string",
+            "description": "The CBOR attestation object, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          }
+        }
+      },
+      "PersonPasskeyConfirmation": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/assertion`: the confirmation the\nserver now holds for the caller's credential.",
+        "required": [
+          "purpose",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When it lapses unused (RFC 3339)."
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What it confirms."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request it is bound to, for\n[`PersonPasskeyPurpose::ApprovalRequest`]."
+          }
+        }
+      },
+      "PersonPasskeyOptions": {
+        "type": "object",
+        "description": "Response of the two options routes: the WebAuthn options to pass to\n`navigator.credentials.create()` or `.get()` as `publicKey`\n(`PublicKeyCredentialCreationOptionsJSON` or\n`PublicKeyCredentialRequestOptionsJSON`), whose `challenge` the server\nissued for this caller and this purpose, single use, for a few minutes.",
+        "required": [
+          "publicKey",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When the challenge stops being accepted (RFC 3339)."
+          },
+          "publicKey": {
+            "type": "object",
+            "description": "The options, as the WebAuthn JSON types spell them."
+          }
+        }
+      },
+      "PersonPasskeyPurpose": {
+        "type": "string",
+        "description": "What a passkey assertion confirms.",
+        "enum": [
+          "approval_request",
+          "payment_capability",
+          "passkey_registration"
+        ]
+      },
+      "PersonPasskeyRegistered": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credentialId",
+          "nickname"
+        ],
+        "properties": {
+          "credentialId": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "nickname": {
+            "type": "string",
+            "description": "Its name."
+          }
+        }
+      },
       "PinnedSandboxProfile": {
         "type": "object",
         "description": "The sandbox profile a contract pins.",
@@ -18259,6 +18861,13 @@
           "at": {
             "type": "string",
             "description": "RFC 3339 time."
+          },
+          "credential": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header) or `gui_token` (`AhUiToken`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
           },
           "note": {
             "type": [
@@ -19152,6 +19761,26 @@
           "rootBranchPath": {
             "type": "string",
             "description": "Absolute filesystem path that this editor window is rooted at."
+          }
+        }
+      },
+      "RegisterPersonPasskey": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationCredential",
+            "description": "The credential `navigator.credentials.create()` returned."
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name for the passkey in the person's list (at most 64 characters)."
           }
         }
       },
@@ -28469,6 +29098,35 @@
         },
         "additionalProperties": false
       },
+      "SpendApprovalErrorBody": {
+        "type": "object",
+        "description": "The body of a refused approval.",
+        "required": [
+          "error",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "One human sentence saying why and what to do."
+          },
+          "error": {
+            "type": "string",
+            "description": "One of the codes of this module ([`SPEND_ENVELOPE_EXCEEDED`], ...)."
+          },
+          "nextApprover": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpendNextApprover",
+                "description": "Who to ask instead, for an authority or envelope refusal in an\norganization whose chain has a next role."
+              }
+            ]
+          }
+        }
+      },
       "SpendEnvelopeNode": {
         "type": "object",
         "description": "A role's (or person's) spend envelope, from `[org.spend]`.",
@@ -28487,6 +29145,27 @@
           "unlimited": {
             "type": "boolean",
             "description": "`true` for `monthly-usd = \"unlimited\"`; `monthlyUsd` is then absent."
+          }
+        }
+      },
+      "SpendNextApprover": {
+        "type": "object",
+        "description": "The people the caller can turn to instead: the next role of the\n`[org.escalation]` `spend.approve` chain.",
+        "required": [
+          "role",
+          "people"
+        ],
+        "properties": {
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `[[org.people]]` who hold it."
+          },
+          "role": {
+            "type": "string",
+            "description": "The role."
           }
         }
       },
@@ -31360,6 +32039,13 @@
           "kind": {
             "type": "string",
             "description": "`root`, `dedicated` or `db-only`."
+          },
+          "materializer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The project materializer the workspace names: the id of a registered\nmaterializer (`plain-git`, `reprobuild`, ...) that plans its\nmembership (`specs/Workspace-Repositories.md` \"Tracked branches\"). The\nserver looks it up in its own registry. Absent means the built-in\nplain Git materializer."
           },
           "path": {
             "type": [

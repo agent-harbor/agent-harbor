@@ -36,6 +36,14 @@
 //!   SDS8 store's, which is what `test_history_store_fts5_search_matches_\
 //!   previous_blind_index_results` asserts.
 //!
+//! The store implements the whole [`HistoryStore`] seam with the SDS8 store's
+//! semantics: the same page checks (`validate_sync_page`), an adapter source's
+//! conversation merged into the stored one under the id minted from its
+//! platform identity (`adapter_store`), and per-source sync cursors, kept here
+//! in the clear inside the encrypted file. `tests/sds3_history_store_seam.rs`
+//! drives both stores through the seam with the same pages and compares what
+//! every read returns.
+//!
 //! The query language ([`super::query`]) and the conversation model are
 //! unchanged. The external-content FTS5 tables are kept in step with the
 //! conversations table by explicit inserts and `'delete'` commands, because
@@ -43,12 +51,14 @@
 //! available (`specs/Encrypted-Chat-History-Database.md` § "SDS2 spike
 //! results", constraints).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
 use ah_domain_types::conversation::{
-    Conversation, ConversationTranscript, ConversationUnit, HistorySearchHit,
+    ADAPTER_SOURCES, Conversation, ConversationTranscript, ConversationUnit, HISTORY_MODEL_SOURCES,
+    HistoryPartitionSummary, HistorySearchHit, HistorySourceSummary, HistorySources, SyncCursor,
 };
 use ah_vault_crypto::SymmetricKey;
 use chrono::Utc;
@@ -57,10 +67,11 @@ use sqlx::{AnyPool, Executor as _, Row as _};
 
 use super::query::HistoryQuery;
 use super::{
-    ContentFilter, HistoryError, HistoryFilter, HistoryResult, MAX_SEARCH_CANDIDATES,
-    MAX_SEARCH_LIMIT, SearchOutcome, filter_transcript, rank_with_fts5, searchable_text,
-    snippet_of,
+    ContentFilter, HistoryError, HistoryFilter, HistoryResult, HistoryStore, MAX_SCAN,
+    MAX_SEARCH_CANDIDATES, MAX_SEARCH_LIMIT, SearchOutcome, SyncPage, adapter_store,
+    filter_transcript, rank_with_fts5, searchable_text, snippet_of, validate_sync_page,
 };
+use crate::chat_history::{ChatHistoryError, ImmediateTx, format_chat_timestamp};
 
 /// The `zstd` frame magic SDS3 payloads share with the SDS8 store
 /// (`chat_history::INNER_ZSTD_MAGIC`); the two framings are byte-compatible so
@@ -73,6 +84,50 @@ const ZSTD_LEVEL: i32 = 3;
 /// (matches `chat_history::MAX_UNCOMPRESSED_PAYLOAD_BYTES`).
 const MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// The file name of the history database, next to `daemon.sqlite`
+/// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
+/// the history database (SDS2, SDS3)").
+pub const HISTORY_DATABASE_FILE_NAME: &str = "history.sqlite";
+
+/// The HKDF label that derives the SQLCipher key of `history.sqlite` from the
+/// history master key ([`history_database_key`]).
+pub const INFO_HISTORY_DATABASE_KEY: &[u8] = b"AH/chat-history/history-sqlite-key/v1";
+
+/// The `history_meta` key under which the store keeps the key its adapter
+/// conversation ids are minted with ([`Fts5HistoryStore::adopt_adapter_id_key`]).
+const META_ADAPTER_ID_KEY: &str = "adapter-id-key";
+
+/// The SQLCipher key of `history.sqlite`, derived from the history master key
+/// (tenant zero's `agent-harbor.chat-history` / `master-key-v1`, the key SDS4's
+/// passphrase wraps) with HKDF-SHA-256 under [`INFO_HISTORY_DATABASE_KEY`]
+/// and an empty salt.
+///
+/// The derivation takes no input from `daemon.sqlite` (not its `db_salt`), so
+/// `history.sqlite` opens with the master key alone: the two files can be
+/// moved, backed up and locked independently. A separate label keeps the
+/// page key apart from every key of the SDS8 hierarchy, so the page key of
+/// one file never doubles as a row key of the other
+/// (`specs/Encrypted-Chat-History-Database.md` § "Keys" under "Tenant-scoped
+/// history (FSA12)").
+pub fn history_database_key(master_key: &SymmetricKey) -> SymmetricKey {
+    let bytes = ah_vault_crypto::hkdf_util::hkdf_sha256::<32>(
+        &[],
+        master_key.as_bytes(),
+        INFO_HISTORY_DATABASE_KEY,
+    )
+    .expect("32-byte HKDF with a non-empty info label cannot fail");
+    SymmetricKey::from_bytes(bytes)
+}
+
+/// The path of `history.sqlite` next to the daemon database at
+/// `daemon_database`.
+pub fn history_database_path_beside(daemon_database: &Path) -> std::path::PathBuf {
+    daemon_database
+        .parent()
+        .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf)
+        .join(HISTORY_DATABASE_FILE_NAME)
+}
+
 /// The schema of `history.sqlite`, created on open. Every statement is
 /// idempotent (`IF NOT EXISTS`) so reopening an existing store, or resuming a
 /// migration, is safe.
@@ -80,7 +135,9 @@ const MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// `conversations.seq` is an `INTEGER PRIMARY KEY` (the table's rowid), used as
 /// the external-content rowid of the two FTS5 tables. It is stable across
 /// `UPDATE`s of a row, so an upsert can delete the old FTS entry and insert the
-/// new one under the same rowid.
+/// new one under the same rowid. `activity` is the canonical RFC 3339 instant
+/// a listing orders by (the last activity, else the first, else the epoch),
+/// the order the SDS8 store lists in.
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS history_meta (
         key   TEXT PRIMARY KEY NOT NULL,
@@ -98,13 +155,14 @@ const SCHEMA: &[&str] = &[
         participants             TEXT NOT NULL,
         first_activity           TEXT,
         last_activity            TEXT,
+        activity                 TEXT NOT NULL,
         message_count            INTEGER NOT NULL,
         url                      TEXT,
         body                     TEXT NOT NULL,
         payload                  BLOB NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_conversations_source_activity
-        ON conversations (source, last_activity DESC)",
+        ON conversations (source, activity DESC, id)",
     // External-content FTS5 indexes over conversations(title, body). `words`
     // tokenizes with `unicode61` (word, phrase and prefix matching); `subs`
     // with `trigram` (substring matching, >= 3 characters).
@@ -119,9 +177,10 @@ const SCHEMA: &[&str] = &[
         tokenize = 'trigram'
     )",
     // The per-source sync cursors, moved out of daemon.sqlite into the
-    // page-encrypted file (SDS8's `history_sync_cursors`). Positions are stored
-    // in the clear *within* the encrypted database, so the SDS8 per-position
-    // AEAD seal is redundant here.
+    // page-encrypted file (SDS8's `history_sync_cursors`). Positions and
+    // partitions are stored in the clear *within* the encrypted database, so
+    // the SDS8 per-position AEAD seal and keyed partition tag are not needed
+    // here. `partition_key` is the partition, or '' for none.
     "CREATE TABLE IF NOT EXISTS history_sync_cursors (
         source               TEXT NOT NULL,
         partition_key        TEXT NOT NULL DEFAULT '',
@@ -131,16 +190,70 @@ const SCHEMA: &[&str] = &[
         updated_at           TEXT NOT NULL,
         PRIMARY KEY (source, partition_key)
     )",
+    // SDS3 cutover step 2: the chat-session records (`super::sessions`,
+    // `super::fts_sessions`), what a chat or coding session keeps beside its
+    // transcript. The columns are those of `daemon.sqlite`'s `chat_sessions`;
+    // the summary, payload and source capture are the same `AHZ1` zstd frames
+    // without the AEAD seal, which page encryption replaces. `content_hash`
+    // is the SHA-256 of the payload JSON (keyless: it is inside the file).
+    "CREATE TABLE IF NOT EXISTS chat_sessions (
+        session_id                TEXT PRIMARY KEY NOT NULL,
+        session_kind              TEXT NOT NULL DEFAULT 'chat',
+        provider                  TEXT NOT NULL,
+        profile_name              TEXT NOT NULL DEFAULT 'default',
+        account_email             TEXT,
+        account_key               TEXT,
+        task_id                   TEXT,
+        provider_conversation_id  TEXT,
+        origin_kind               TEXT NOT NULL,
+        surface                   TEXT NOT NULL,
+        in_agent_shell            INTEGER NOT NULL DEFAULT 0,
+        incognito                 INTEGER NOT NULL DEFAULT 0,
+        ahr_session_id            TEXT,
+        ahr_path                  TEXT,
+        turn_count                INTEGER NOT NULL DEFAULT 0,
+        uncompressed_bytes        INTEGER NOT NULL DEFAULT 0,
+        compressed_bytes          INTEGER NOT NULL DEFAULT 0,
+        aead_alg                  TEXT NOT NULL DEFAULT 'aes-256-gcm',
+        schema_version            INTEGER NOT NULL DEFAULT 1,
+        created_at                TEXT NOT NULL,
+        updated_at                TEXT NOT NULL,
+        last_synced_at            TEXT,
+        content_hash              BLOB NOT NULL,
+        index_source_seq          INTEGER,
+        summary_frame             BLOB NOT NULL,
+        payload_frame             BLOB NOT NULL,
+        source_frame              BLOB,
+        source_uncompressed_bytes INTEGER,
+        source_compressed_bytes   INTEGER
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated
+        ON chat_sessions (updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_account_conv
+        ON chat_sessions (provider, account_key, provider_conversation_id)",
+    // The tokens the SDS8 blind index keys, in the clear inside the
+    // encrypted file, so a chat-history search finds exactly the candidates
+    // the blind index finds (`chat_history::for_each_session_token`).
+    "CREATE TABLE IF NOT EXISTS chat_session_tokens (
+        token       TEXT NOT NULL,
+        token_kind  INTEGER NOT NULL,
+        session_id  TEXT NOT NULL,
+        PRIMARY KEY (token, token_kind, session_id)
+    ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_chat_session_tokens_session
+        ON chat_session_tokens (session_id)",
 ];
 
 /// `bytes` framed as `AHZ1` + little-endian uncompressed length + a `zstd`
 /// frame. Shared with the SDS8 store's envelope so a migration can read either.
 fn zstd_pack(bytes: &[u8]) -> HistoryResult<Vec<u8>> {
     let index_error = |error: std::io::Error| HistoryError::Index(error.to_string());
+    let declared = u32::try_from(bytes.len())
+        .map_err(|_| HistoryError::Index("a history payload is larger than 4 GiB".to_string()))?;
     let frame = zstd::bulk::compress(bytes, ZSTD_LEVEL).map_err(index_error)?;
     let mut out = Vec::with_capacity(frame.len() + 8);
     out.extend_from_slice(ZSTD_MAGIC);
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&declared.to_le_bytes());
     out.extend_from_slice(&frame);
     Ok(out)
 }
@@ -164,6 +277,12 @@ fn zstd_unpack(packed: &[u8]) -> HistoryResult<Vec<u8>> {
         .map_err(|error| HistoryError::Index(error.to_string()))
 }
 
+/// A stored payload as the transcript it frames.
+fn transcript_from_payload(payload: &[u8]) -> HistoryResult<ConversationTranscript> {
+    serde_json::from_slice(&zstd_unpack(payload)?)
+        .map_err(|error| HistoryError::Index(error.to_string()))
+}
+
 /// The wire spelling of a [`ConversationUnit`] stored in the `unit` column.
 fn unit_to_str(unit: ConversationUnit) -> &'static str {
     match unit {
@@ -179,10 +298,54 @@ fn body_of(transcript: &ConversationTranscript) -> String {
     transcript.messages.iter().map(searchable_text).collect::<Vec<_>>().join("\n\n")
 }
 
+/// The `WHERE` clause (and its bound values) that limits a read to the sources
+/// a filter admits and, when it names one, to its partition. The rest of
+/// [`HistoryFilter`] (participant, platform, time) is judged on the decoded
+/// conversation by [`HistoryFilter::admits`], as the SDS8 store judges it.
+///
+/// `None` when the filter admits no source: such a read returns nothing.
+fn scope_clause(filter: &HistoryFilter) -> Option<(String, Vec<String>)> {
+    let sources: Vec<String> = filter
+        .sources
+        .iter()
+        .filter(|source| HISTORY_MODEL_SOURCES.contains(&source.as_str()))
+        .cloned()
+        .collect();
+    if sources.is_empty() {
+        return None;
+    }
+    let mut clause = format!("source IN ({})", vec!["?"; sources.len()].join(", "));
+    let mut binds = sources;
+    if let Some(partition) = &filter.partition {
+        clause.push_str(" AND partition = ?");
+        binds.push(partition.clone());
+    }
+    Some((clause, binds))
+}
+
 /// A history store backed by a page-encrypted `history.sqlite` (SDS3).
 #[derive(Clone)]
 pub struct Fts5HistoryStore {
-    pool: AnyPool,
+    pub(super) pool: AnyPool,
+    /// How many conversations a search decodes at most
+    /// ([`MAX_SEARCH_CANDIDATES`]).
+    max_candidates: usize,
+    /// How many conversations a listing decodes at most ([`MAX_SCAN`]).
+    max_scan: usize,
+    /// The chat history's sync state (accounts, aliases, sync rows,
+    /// listings, throttles) in `daemon.sqlite`, the store of the FSA12
+    /// tenant-scoped tables, which the chat-session seam reads and writes
+    /// beside the records here (`super::fts_sessions`); `None` until
+    /// [`Self::with_sync_state`].
+    pub(super) sync: Option<crate::chat_history::EncryptedChatHistoryStore>,
+    /// The tenant and member the sync-state statements name (FSA12): tenant
+    /// zero's one member, the only one a `history.sqlite` holds.
+    pub(super) scope: crate::chat_history::HistoryScope,
+    /// What the open-time merge, seeding and repair did
+    /// ([`Self::with_sync_state`]).
+    pub(super) open_report: Arc<crate::chat_history::OpenMaintenanceReport>,
+    /// What the open-time repair of the two-file commit window did.
+    pub(super) repair_report: Arc<super::fts_sessions::OpenRepairReport>,
 }
 
 impl std::fmt::Debug for Fts5HistoryStore {
@@ -192,7 +355,8 @@ impl std::fmt::Debug for Fts5HistoryStore {
 }
 
 impl Fts5HistoryStore {
-    /// Open (creating if absent) `history.sqlite` at `path`, keyed with `key`.
+    /// Open (creating if absent) `history.sqlite` at `path`, keyed with `key`
+    /// (in production, [`history_database_key`] of the history master key).
     ///
     /// The pool keys every physical connection in `after_connect`
     /// ([`crate::sqlcipher::key_connection`]), which also fails closed if the
@@ -240,9 +404,26 @@ impl Fts5HistoryStore {
             .map_err(|error| {
                 HistoryError::Index(format!("failed to open history.sqlite: {error}"))
             })?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            max_candidates: MAX_SEARCH_CANDIDATES,
+            max_scan: MAX_SCAN,
+            sync: None,
+            scope: crate::chat_history::HistoryScope::single_user(),
+            open_report: Arc::default(),
+            repair_report: Arc::default(),
+        };
         store.ensure_schema().await?;
         Ok(store)
+    }
+
+    /// The store with smaller caps on what one read decodes, so a test can
+    /// reach them with a handful of conversations.
+    #[doc(hidden)]
+    pub fn with_caps(mut self, max_candidates: usize, max_scan: usize) -> Self {
+        self.max_candidates = max_candidates.max(1);
+        self.max_scan = max_scan.max(1);
+        self
     }
 
     /// The underlying pool, for the migration and tests.
@@ -258,6 +439,84 @@ impl Fts5HistoryStore {
         Ok(())
     }
 
+    /// The key the store mints adapter conversation ids with, creating a
+    /// random one the first time a store needs it.
+    ///
+    /// The id of a `messages`, `email` or `forums` conversation is a keyed
+    /// HMAC of its platform identity (`adapter_store`), so a second sync of
+    /// the same platform conversation merges into the stored one. A store
+    /// migrated from the SDS8 store mints with the key the SDS8 store used
+    /// ([`Self::adopt_adapter_id_key`]), so migrated conversations keep their
+    /// ids and later syncs still merge into them. The key is kept inside the
+    /// page-encrypted file, which the history key already protects.
+    pub(super) async fn adapter_id_key(&self) -> HistoryResult<SymmetricKey> {
+        if let Some(key) = self.stored_adapter_id_key().await? {
+            return Ok(key);
+        }
+        let fresh = SymmetricKey::generate();
+        // A concurrent first write may have stored one meanwhile; the first
+        // stored key wins and is the one returned.
+        sqlx::query("INSERT OR IGNORE INTO history_meta (key, value) VALUES (?, ?)")
+            .bind(META_ADAPTER_ID_KEY)
+            .bind(hex::encode(fresh.as_bytes()))
+            .execute(&self.pool)
+            .await?;
+        self.stored_adapter_id_key()
+            .await?
+            .ok_or_else(|| HistoryError::Index("the adapter id key was not stored".to_string()))
+    }
+
+    async fn stored_adapter_id_key(&self) -> HistoryResult<Option<SymmetricKey>> {
+        let row = sqlx::query("SELECT value FROM history_meta WHERE key = ?")
+            .bind(META_ADAPTER_ID_KEY)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        let value: String = row.try_get("value")?;
+        let bytes: [u8; 32] = hex::decode(value)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| HistoryError::Index("the stored adapter id key is malformed".into()))?;
+        Ok(Some(SymmetricKey::from_bytes(bytes)))
+    }
+
+    /// Mint adapter conversation ids with `key` from now on: the SDS8 store's
+    /// blind-index key, when the store takes over that store's conversations.
+    ///
+    /// Idempotent for the same key. Refused when the store already mints with
+    /// another key and holds adapter conversations, because their ids would
+    /// then no longer match what a later sync mints and a second copy of each
+    /// would appear.
+    pub async fn adopt_adapter_id_key(&self, key: &SymmetricKey) -> HistoryResult<()> {
+        if let Some(current) = self.stored_adapter_id_key().await? {
+            if current.as_bytes() == key.as_bytes() {
+                return Ok(());
+            }
+            let placeholders = vec!["?"; ADAPTER_SOURCES.len()].join(", ");
+            let sql =
+                format!("SELECT 1 FROM conversations WHERE source IN ({placeholders}) LIMIT 1");
+            let mut query = sqlx::query(&sql);
+            for source in ADAPTER_SOURCES {
+                query = query.bind(*source);
+            }
+            if query.fetch_optional(&self.pool).await?.is_some() {
+                return Err(HistoryError::Index(
+                    "history.sqlite already holds adapter conversations minted under another key"
+                        .to_string(),
+                ));
+            }
+        }
+        sqlx::query(
+            "INSERT INTO history_meta (key, value) VALUES (?, ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(META_ADAPTER_ID_KEY)
+        .bind(hex::encode(key.as_bytes()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Whether a conversation with `id` is stored.
     pub async fn has_conversation(&self, id: &str) -> HistoryResult<bool> {
         let row = sqlx::query("SELECT 1 FROM conversations WHERE id = ?")
@@ -269,7 +528,7 @@ impl Fts5HistoryStore {
 
     /// The ids of every stored conversation, newest first.
     pub async fn conversation_ids(&self) -> HistoryResult<Vec<String>> {
-        let rows = sqlx::query("SELECT id FROM conversations ORDER BY last_activity DESC, id")
+        let rows = sqlx::query("SELECT id FROM conversations ORDER BY activity DESC, id")
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(|row| Ok(row.try_get::<String, _>("id")?)).collect()
@@ -284,12 +543,67 @@ impl Fts5HistoryStore {
         Ok(u64::try_from(count).unwrap_or_default())
     }
 
-    /// Insert or replace `transcript`, keeping the two FTS5 indexes in step.
+    /// Insert or replace `transcript` under its own id, keeping the two FTS5
+    /// indexes in step.
     ///
     /// Idempotent on the conversation id: re-upserting the same id replaces the
-    /// stored copy (and its FTS entries) rather than adding a second.
+    /// stored copy (and its FTS entries) rather than adding a second. This is
+    /// the raw write the migration and the SDS4 spool use; a sync page goes
+    /// through [`HistoryStore::write_sync_page`], which merges an adapter
+    /// source's conversation into the stored one first.
     pub async fn upsert_transcript(
         &self,
+        transcript: &ConversationTranscript,
+    ) -> HistoryResult<()> {
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let result = Self::upsert_in(tx.conn(), transcript).await;
+        tx.finish(result.map_err(into_store_error)).await?;
+        Ok(())
+    }
+
+    /// Write `incoming`, an adapter source's conversation, merged with the
+    /// stored conversation of the same platform identity, under the id the
+    /// store mints for it (as the SDS8 store's `adapter_store` does).
+    async fn upsert_adapter_transcript(
+        &self,
+        id_key: &SymmetricKey,
+        incoming: &ConversationTranscript,
+    ) -> HistoryResult<()> {
+        let (partition, platform_id) = adapter_store::adapter_identity(incoming)?;
+        let conversation = &incoming.conversation;
+        let id = adapter_store::mint_conversation_id(
+            id_key.as_bytes(),
+            &conversation.source,
+            partition,
+            &conversation.platform,
+            platform_id,
+        )?;
+        let mut incoming = incoming.clone();
+        incoming.conversation.id = id.clone();
+
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let result = async {
+            let stored = sqlx::query("SELECT payload FROM conversations WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx.conn())
+                .await?;
+            let merged = match stored {
+                Some(row) => {
+                    let payload: Vec<u8> = row.try_get("payload")?;
+                    adapter_store::merge(transcript_from_payload(&payload)?, incoming)
+                }
+                None => adapter_store::normalize(incoming),
+            };
+            Self::upsert_in(tx.conn(), &merged).await
+        }
+        .await;
+        tx.finish(result.map_err(into_store_error)).await?;
+        Ok(())
+    }
+
+    /// The write of [`Self::upsert_transcript`] on an open transaction.
+    pub(super) async fn upsert_in(
+        conn: &mut sqlx::AnyConnection,
         transcript: &ConversationTranscript,
     ) -> HistoryResult<()> {
         let conversation = &transcript.conversation;
@@ -300,15 +614,14 @@ impl Fts5HistoryStore {
         )?;
         let participants = serde_json::to_string(&conversation.participants)
             .map_err(|error| HistoryError::Index(error.to_string()))?;
-
-        let mut tx = self.pool.begin().await?;
+        let activity = adapter_store::activity_key(transcript);
 
         let existing = sqlx::query("SELECT seq, title, body FROM conversations WHERE id = ?")
             .bind(&conversation.id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
 
-        if let Some(row) = existing {
+        let seq = if let Some(row) = existing {
             let seq: i64 = row.try_get("seq")?;
             let old_title: String = row.try_get("title")?;
             let old_body: String = row.try_get("body")?;
@@ -322,14 +635,14 @@ impl Fts5HistoryStore {
                 .bind(seq)
                 .bind(&old_title)
                 .bind(&old_body)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
             }
             sqlx::query(
                 "UPDATE conversations SET source = ?, partition = ?, platform = ?, \
                  platform_conversation_id = ?, unit = ?, title = ?, participants = ?, \
-                 first_activity = ?, last_activity = ?, message_count = ?, url = ?, body = ?, \
-                 payload = ? WHERE seq = ?",
+                 first_activity = ?, last_activity = ?, activity = ?, message_count = ?, \
+                 url = ?, body = ?, payload = ? WHERE seq = ?",
             )
             .bind(&conversation.source)
             .bind(&conversation.partition)
@@ -340,20 +653,21 @@ impl Fts5HistoryStore {
             .bind(&participants)
             .bind(&conversation.first_activity)
             .bind(&conversation.last_activity)
+            .bind(&activity)
             .bind(i64::from(conversation.message_count))
             .bind(&conversation.url)
             .bind(&body)
             .bind(&payload)
             .bind(seq)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-            Self::fts_insert(&mut tx, seq, &conversation.title, &body).await?;
+            seq
         } else {
             sqlx::query(
                 "INSERT INTO conversations (id, source, partition, platform, \
                  platform_conversation_id, unit, title, participants, first_activity, \
-                 last_activity, message_count, url, body, payload) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 last_activity, activity, message_count, url, body, payload) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&conversation.id)
             .bind(&conversation.source)
@@ -365,47 +679,37 @@ impl Fts5HistoryStore {
             .bind(&participants)
             .bind(&conversation.first_activity)
             .bind(&conversation.last_activity)
+            .bind(&activity)
             .bind(i64::from(conversation.message_count))
             .bind(&conversation.url)
             .bind(&body)
             .bind(&payload)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-            // The rowid of the row just inserted, read by its unique id so the
-            // value is correct whatever connection served the insert.
-            let seq: i64 = sqlx::query("SELECT seq FROM conversations WHERE id = ?")
+            // The rowid of the row just inserted, read by its unique id on the
+            // transaction's own connection.
+            sqlx::query("SELECT seq FROM conversations WHERE id = ?")
                 .bind(&conversation.id)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *conn)
                 .await?
-                .try_get("seq")?;
-            Self::fts_insert(&mut tx, seq, &conversation.title, &body).await?;
-        }
-
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Insert one row into both external-content FTS5 indexes.
-    async fn fts_insert(
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        seq: i64,
-        title: &str,
-        body: &str,
-    ) -> HistoryResult<()> {
+                .try_get("seq")?
+        };
         for table in ["conversations_words", "conversations_subs"] {
             sqlx::query(&format!(
                 "INSERT INTO {table} (rowid, title, body) VALUES (?, ?, ?)"
             ))
             .bind(seq)
-            .bind(title)
-            .bind(body)
-            .execute(&mut **tx)
+            .bind(&conversation.title)
+            .bind(&body)
+            .execute(&mut *conn)
             .await?;
         }
         Ok(())
     }
 
-    /// The full transcript stored under `id`, decompressed and deserialized.
+    /// The full transcript stored under `id`, decompressed and deserialized,
+    /// whatever its source (the migration's and the tests' unfiltered read;
+    /// readers use [`HistoryStore::transcript`], which applies their filter).
     pub async fn transcript(&self, id: &str) -> HistoryResult<Option<ConversationTranscript>> {
         let row = sqlx::query("SELECT payload FROM conversations WHERE id = ?")
             .bind(id)
@@ -415,10 +719,7 @@ impl Fts5HistoryStore {
             return Ok(None);
         };
         let payload: Vec<u8> = row.try_get("payload")?;
-        let bytes = zstd_unpack(&payload)?;
-        let transcript: ConversationTranscript = serde_json::from_slice(&bytes)
-            .map_err(|error| HistoryError::Index(error.to_string()))?;
-        Ok(Some(transcript))
+        Ok(Some(transcript_from_payload(&payload)?))
     }
 
     /// The conversations the `filter` admits, newest first, up to `limit`.
@@ -427,7 +728,8 @@ impl Fts5HistoryStore {
         filter: &HistoryFilter,
         limit: usize,
     ) -> HistoryResult<Vec<Conversation>> {
-        let transcripts = self.admitted_transcripts(filter, limit.max(1)).await?;
+        let transcripts =
+            self.admitted_transcripts(filter, None, self.max_scan, limit.max(1)).await?;
         Ok(transcripts.into_iter().map(|transcript| transcript.conversation).collect())
     }
 
@@ -441,23 +743,13 @@ impl Fts5HistoryStore {
         content: &dyn ContentFilter,
     ) -> HistoryResult<SearchOutcome> {
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-        let candidate_seqs = self.narrow(query).await?;
-        if candidate_seqs.is_empty() {
-            return Ok(SearchOutcome {
-                hits: Vec::new(),
-                masked: 0,
-            });
-        }
-        // Load the candidate transcripts the filter admits, newest first, and
-        // cap the number decrypted like the SDS8 store.
-        let mut transcripts = self.transcripts_for_seqs(&candidate_seqs, filter).await?;
-        transcripts.sort_by(|a, b| {
-            b.conversation
-                .last_activity
-                .cmp(&a.conversation.last_activity)
-                .then_with(|| a.conversation.id.cmp(&b.conversation.id))
-        });
-        transcripts.truncate(MAX_SEARCH_CANDIDATES);
+        // The candidates: the conversations either index matches, of the
+        // sources (and partition) the filter admits, the most recently active
+        // first, at most `max_candidates` of them, as the SDS8 store caps its
+        // blind-index candidates.
+        let transcripts = self
+            .admitted_transcripts(filter, Some(query), self.max_candidates, usize::MAX)
+            .await?;
         if transcripts.is_empty() {
             return Ok(SearchOutcome {
                 hits: Vec::new(),
@@ -487,85 +779,302 @@ impl Fts5HistoryStore {
         Ok(SearchOutcome { hits, masked })
     }
 
-    /// The `seq`s of the conversations the query matches in either on-disk FTS5
-    /// index (recall-complete candidate set, before masking).
-    async fn narrow(&self, query: &HistoryQuery) -> HistoryResult<Vec<i64>> {
-        use std::collections::BTreeSet;
-        let mut seqs: BTreeSet<i64> = BTreeSet::new();
-        let matches = |error: sqlx::Error| {
-            HistoryError::InvalidQuery(format!("the search index refused the query: {error}"))
-        };
-        for row in sqlx::query(
-            "SELECT rowid AS seq FROM conversations_words WHERE conversations_words MATCH ?",
-        )
-        .bind(query.fts_word_expression())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(matches)?
-        {
-            seqs.insert(row.try_get::<i64, _>("seq")?);
-        }
-        if let Some(expression) = query.fts_substring_expression() {
-            for row in sqlx::query(
-                "SELECT rowid AS seq FROM conversations_subs WHERE conversations_subs MATCH ?",
-            )
-            .bind(expression)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(matches)?
-            {
-                seqs.insert(row.try_get::<i64, _>("seq")?);
-            }
-        }
-        Ok(seqs.into_iter().collect())
-    }
-
-    /// Load the transcripts for `seqs` that `filter` admits.
-    async fn transcripts_for_seqs(
-        &self,
-        seqs: &[i64],
-        filter: &HistoryFilter,
-    ) -> HistoryResult<Vec<ConversationTranscript>> {
-        let mut out = Vec::with_capacity(seqs.len());
-        for &seq in seqs {
-            let row = sqlx::query("SELECT payload FROM conversations WHERE seq = ?")
-                .bind(seq)
-                .fetch_optional(&self.pool)
-                .await?;
-            let Some(row) = row else { continue };
-            let payload: Vec<u8> = row.try_get("payload")?;
-            let transcript: ConversationTranscript =
-                serde_json::from_slice(&zstd_unpack(&payload)?)
-                    .map_err(|error| HistoryError::Index(error.to_string()))?;
-            if filter.admits(&transcript.conversation) {
-                out.push(transcript);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Load every admitted transcript, newest first, up to `limit`.
+    /// The transcripts of the conversations in the filter's sources (and
+    /// partition), the most recently active first, narrowed to those `query`
+    /// matches in either on-disk FTS5 index when there is a query. At most
+    /// `scan` rows are decoded; of those, the ones [`HistoryFilter::admits`]
+    /// are returned, at most `limit`.
+    ///
+    /// The narrowing runs inside the one statement as a subquery, so a query
+    /// that matches many conversations binds two MATCH strings, not one value
+    /// per match.
     async fn admitted_transcripts(
         &self,
         filter: &HistoryFilter,
+        query: Option<&HistoryQuery>,
+        scan: usize,
         limit: usize,
     ) -> HistoryResult<Vec<ConversationTranscript>> {
-        let rows = sqlx::query("SELECT payload FROM conversations ORDER BY last_activity DESC, id")
+        let Some((scope, scope_binds)) = scope_clause(filter) else {
+            return Ok(Vec::new());
+        };
+        let mut sql = format!("SELECT payload FROM conversations WHERE {scope}");
+        let mut matches: Vec<String> = Vec::new();
+        if let Some(query) = query {
+            sql.push_str(
+                " AND seq IN (SELECT rowid FROM conversations_words \
+                 WHERE conversations_words MATCH ?",
+            );
+            matches.push(query.fts_word_expression());
+            if let Some(expression) = query.fts_substring_expression() {
+                sql.push_str(
+                    " UNION SELECT rowid FROM conversations_subs \
+                     WHERE conversations_subs MATCH ?",
+                );
+                matches.push(expression);
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY activity DESC, id LIMIT ?");
+        let mut statement = sqlx::query(&sql);
+        for value in scope_binds.iter().chain(matches.iter()) {
+            statement = statement.bind(value.as_str());
+        }
+        let rows = statement
+            .bind(i64::try_from(scan).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
-            .await?;
+            .await
+            .map_err(|error| match query {
+                // FTS5 refuses a MATCH string it cannot parse; the query
+                // compiler quotes every term, so this is a defect, reported as
+                // an invalid query rather than a store failure.
+                Some(_) => HistoryError::InvalidQuery(format!(
+                    "the search index refused the query: {error}"
+                )),
+                None => HistoryError::from(error),
+            })?;
         let mut out = Vec::new();
         for row in rows {
+            if out.len() >= limit {
+                break;
+            }
             let payload: Vec<u8> = row.try_get("payload")?;
-            let transcript: ConversationTranscript =
-                serde_json::from_slice(&zstd_unpack(&payload)?)
-                    .map_err(|error| HistoryError::Index(error.to_string()))?;
+            let transcript = transcript_from_payload(&payload)?;
             if filter.admits(&transcript.conversation) {
                 out.push(transcript);
-                if out.len() >= limit {
-                    break;
-                }
             }
         }
         Ok(out)
+    }
+
+    /// Write a cursor row as it is, keeping an existing row unchanged unless
+    /// `replace` (the migration copies the SDS8 store's cursors with
+    /// `replace = false`, so a cursor this store already advanced wins).
+    pub(super) async fn put_sync_cursor(
+        &self,
+        cursor: &SyncCursor,
+        replace: bool,
+    ) -> HistoryResult<bool> {
+        let conflict = if replace {
+            "DO UPDATE SET position = excluded.position, complete = excluded.complete, \
+             synced_conversations = excluded.synced_conversations, \
+             updated_at = excluded.updated_at"
+        } else {
+            "DO NOTHING"
+        };
+        let done = sqlx::query(&format!(
+            "INSERT INTO history_sync_cursors \
+               (source, partition_key, position, complete, synced_conversations, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (source, partition_key) {conflict}"
+        ))
+        .bind(&cursor.source)
+        .bind(cursor.partition.as_deref().unwrap_or_default())
+        .bind(&cursor.position)
+        .bind(i64::from(cursor.complete))
+        .bind(i64::try_from(cursor.synced_conversations).unwrap_or(i64::MAX))
+        .bind(&cursor.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+}
+
+/// A [`HistoryError`] as the `ChatHistoryError` an [`ImmediateTx`] finishes
+/// with, keeping a store failure as it is.
+fn into_store_error(error: HistoryError) -> ChatHistoryError {
+    match error {
+        HistoryError::Store(inner) => inner,
+        other => ChatHistoryError::InvalidArgument(other.to_string()),
+    }
+}
+
+#[async_trait::async_trait]
+impl HistoryStore for Fts5HistoryStore {
+    async fn sources(&self, filter: &HistoryFilter) -> HistoryResult<HistorySources> {
+        // Counted from the columns, without decoding a payload. Every source
+        // the filter names is listed, empty or not, as the SDS8 store lists
+        // them; a partition is counted for the sources that have them.
+        let mut by_source: BTreeMap<String, (u64, BTreeMap<String, u64>, Option<String>)> =
+            BTreeMap::new();
+        for source in &filter.sources {
+            if HISTORY_MODEL_SOURCES.contains(&source.as_str()) {
+                by_source.insert(source.clone(), (0, BTreeMap::new(), None));
+            }
+        }
+        let Some((scope, binds)) = scope_clause(filter) else {
+            return Ok(HistorySources {
+                sources: Vec::new(),
+            });
+        };
+        let sql = format!(
+            "SELECT source, partition, COUNT(*) AS n, MAX(activity) AS latest \
+             FROM conversations WHERE {scope} GROUP BY source, partition"
+        );
+        let mut statement = sqlx::query(&sql);
+        for value in &binds {
+            statement = statement.bind(value.as_str());
+        }
+        for row in statement.fetch_all(&self.pool).await? {
+            let source: String = row.try_get("source")?;
+            let partition: Option<String> = row.try_get("partition")?;
+            let count = u64::try_from(row.try_get::<i64, _>("n")?).unwrap_or_default();
+            let latest: Option<String> = row.try_get("latest")?;
+            let Some(entry) = by_source.get_mut(&source) else {
+                continue;
+            };
+            entry.0 += count;
+            if let Some(partition) = partition {
+                *entry.1.entry(partition).or_default() += count;
+            }
+            if latest
+                .as_ref()
+                .is_some_and(|latest| entry.2.as_ref().is_none_or(|seen| seen < latest))
+            {
+                entry.2 = latest;
+            }
+        }
+        Ok(HistorySources {
+            sources: by_source
+                .into_iter()
+                .map(
+                    |(source, (conversations, partitions, last_activity))| HistorySourceSummary {
+                        source,
+                        conversations,
+                        partitions: partitions
+                            .into_iter()
+                            .map(|(partition, conversations)| HistoryPartitionSummary {
+                                partition,
+                                conversations,
+                            })
+                            .collect(),
+                        last_activity,
+                    },
+                )
+                .collect(),
+        })
+    }
+
+    async fn conversations(
+        &self,
+        filter: &HistoryFilter,
+        limit: usize,
+    ) -> HistoryResult<Vec<Conversation>> {
+        Fts5HistoryStore::conversations(self, filter, limit).await
+    }
+
+    async fn search(
+        &self,
+        query: &HistoryQuery,
+        filter: &HistoryFilter,
+        limit: usize,
+        content: &dyn ContentFilter,
+    ) -> HistoryResult<SearchOutcome> {
+        Fts5HistoryStore::search(self, query, filter, limit, content).await
+    }
+
+    async fn transcript(
+        &self,
+        id: &str,
+        filter: &HistoryFilter,
+    ) -> HistoryResult<Option<ConversationTranscript>> {
+        Ok(Fts5HistoryStore::transcript(self, id)
+            .await?
+            .filter(|transcript| filter.admits(&transcript.conversation)))
+    }
+
+    async fn sync_cursor(
+        &self,
+        source: &str,
+        partition: Option<&str>,
+    ) -> HistoryResult<Option<SyncCursor>> {
+        let row = sqlx::query(
+            "SELECT position, complete, synced_conversations, updated_at \
+             FROM history_sync_cursors WHERE source = ? AND partition_key = ?",
+        )
+        .bind(source)
+        .bind(partition.unwrap_or_default())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let complete: i64 = row.try_get("complete")?;
+        let synced: i64 = row.try_get("synced_conversations")?;
+        Ok(Some(SyncCursor {
+            source: source.to_string(),
+            partition: partition.map(str::to_string),
+            position: row.try_get("position")?,
+            complete: complete != 0,
+            synced_conversations: u64::try_from(synced).unwrap_or_default(),
+            updated_at: row.try_get("updated_at")?,
+        }))
+    }
+
+    async fn write_sync_page(&self, page: SyncPage) -> HistoryResult<SyncCursor> {
+        if validate_sync_page(&page)? {
+            let id_key = self.adapter_id_key().await?;
+            for transcript in &page.conversations {
+                self.upsert_adapter_transcript(&id_key, transcript).await?;
+            }
+        } else {
+            for transcript in &page.conversations {
+                self.upsert_transcript(transcript).await?;
+            }
+        }
+        let previous =
+            HistoryStore::sync_cursor(self, &page.source, page.partition.as_deref()).await?;
+        let cursor = SyncCursor {
+            synced_conversations: previous.as_ref().map_or(0, |cursor| cursor.synced_conversations)
+                + page.conversations.len() as u64,
+            source: page.source,
+            partition: page.partition,
+            position: page.position,
+            complete: page.complete,
+            updated_at: format_chat_timestamp(Utc::now()),
+        };
+        self.put_sync_cursor(&cursor, true).await?;
+        Ok(cursor)
+    }
+
+    async fn reopen_sync_cursor(&self, source: &str, partition: Option<&str>) -> HistoryResult<()> {
+        sqlx::query(
+            "UPDATE history_sync_cursors SET complete = 0 \
+             WHERE source = ? AND partition_key = ?",
+        )
+        .bind(source)
+        .bind(partition.unwrap_or_default())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page key is a fixed function of the master key, differs from it,
+    /// and differs between master keys, so `history.sqlite` opens with the
+    /// master key alone and never with the master key itself.
+    #[test]
+    fn the_history_database_key_is_derived_from_the_master_key() {
+        let master = SymmetricKey::from_bytes([0x5D; 32]);
+        let derived = history_database_key(&master);
+        assert_eq!(derived.as_bytes(), history_database_key(&master).as_bytes());
+        assert_ne!(derived.as_bytes(), master.as_bytes());
+        let other = history_database_key(&SymmetricKey::from_bytes([0x5E; 32]));
+        assert_ne!(derived.as_bytes(), other.as_bytes());
+    }
+
+    #[test]
+    fn history_sqlite_lives_beside_the_daemon_database() {
+        assert_eq!(
+            history_database_path_beside(Path::new("/state/agent-harbor/daemon.sqlite")),
+            Path::new("/state/agent-harbor/history.sqlite")
+        );
+        assert_eq!(
+            history_database_path_beside(Path::new("custom-daemon.db")),
+            Path::new("history.sqlite")
+        );
     }
 }

@@ -12,8 +12,10 @@
 //! summary the WebUI **Department Connectors** tab shows (department, tool
 //! tiers, allowed egress hosts) with the access-policy mode its connector
 //! server is started in. It reports nothing about credentials: whether a
-//! connector's credentials are sealed, expired or missing is not part of
-//! this listing.
+//! connector's credentials are sealed, expired or missing is the separate
+//! per-Extension credential status (`GET /api/v1/extensions/{name}/credential-status`,
+//! operator decision R), whose types are below and which never carries a
+//! secret or token.
 
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +138,100 @@ pub enum ExtensionCategoryCatalogResponse {
     Connectors(ConnectorCatalogResponse),
 }
 
+// ---------------------------------------------------------------------------
+// Credential status: `GET /api/v1/extensions/{name}/credential-status`
+// (operator decision R)
+// ---------------------------------------------------------------------------
+
+/// Whether the daemon could read its device vault for a credential status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialVaultState {
+    /// The vault was read (or not needed: the Extension declares no
+    /// credentials).
+    Readable,
+    /// No vault is enrolled on the daemon's device: nothing is sealed.
+    Absent,
+    /// The daemon could not unlock the vault (no or a wrong passphrase, no OS
+    /// keystore entry).
+    Locked,
+    /// A sealed service credential did not open or parse.
+    Unreadable,
+}
+
+/// Where a declared credential stands in the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum DeclaredCredentialState {
+    /// Exactly one vault service credential carries the declared name.
+    Sealed,
+    /// None does.
+    Missing,
+    /// Several do; a launch refuses the ambiguity.
+    Ambiguous,
+    /// The vault could not be read (see [`CredentialVaultState`]).
+    Unknown,
+}
+
+/// The secret-free facts of a sealed OAuth bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialOAuthStatus {
+    /// When the sealed access token expires, Unix seconds; absent when the
+    /// bundle records no expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// Whether `expires_at` is at or before the server's clock.
+    pub expired: bool,
+    /// Whether a refresh token is sealed beside the access token (whether,
+    /// never which).
+    pub refresh_token_stored: bool,
+}
+
+/// One `[[credentials]]` entry of the manifest and its state in the vault.
+/// Carries no secret and nothing derived from one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeclaredCredentialStatus {
+    /// The declared credential name (the vault entry's sealed name).
+    pub name: String,
+    /// The declared kind: `api_key`, `oauth_subscription` or `bearer_token`.
+    pub kind: String,
+    /// Its state in the vault.
+    pub state: DeclaredCredentialState,
+    /// The vault service of the matched entry; present only when `sealed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// Present when the matched entry is an OAuth bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<CredentialOAuthStatus>,
+    /// For a sealed credential of a `saas-connector`: the hosts the egress
+    /// broker would release it to (the sealed list intersected with the
+    /// manifest's `allowed_egress_hosts`). Empty: released nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intersected_hosts: Option<Vec<String>>,
+}
+
+/// `GET /api/v1/extensions/{name}/credential-status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionCredentialStatusResponse {
+    /// The Extension name.
+    pub name: String,
+    /// Whether the vault could be read.
+    pub vault: CredentialVaultState,
+    /// Why the vault is `locked` or `unreadable`; never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_problem: Option<String>,
+    /// Each declared credential, in manifest order.
+    pub credentials: Vec<DeclaredCredentialStatus>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +296,46 @@ mod tests {
         );
     }
 
+    /// The credential status's wire spelling: camelCase fields, kebab-case
+    /// states, absent optional fields omitted. No mocks: the JSON below is
+    /// the document a client receives.
+    #[test]
+    fn credential_status_wire_shape_round_trips() {
+        let wire = serde_json::json!({
+            "name": "google-workspace-docs",
+            "vault": "readable",
+            "credentials": [
+                {
+                    "name": "google-workspace-oauth",
+                    "kind": "oauth_subscription",
+                    "state": "sealed",
+                    "service": "google-workspace",
+                    "oauth": { "expiresAt": 1_763_380_800u64, "expired": false, "refreshTokenStored": true },
+                    "intersectedHosts": ["www.googleapis.com"]
+                },
+                { "name": "other", "kind": "api_key", "state": "ambiguous" }
+            ]
+        });
+        let parsed: ExtensionCredentialStatusResponse =
+            serde_json::from_value(wire.clone()).expect("parses");
+        assert_eq!(parsed.vault, CredentialVaultState::Readable);
+        assert_eq!(
+            parsed.credentials[1].state,
+            DeclaredCredentialState::Ambiguous
+        );
+        assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
+
+        let locked = serde_json::json!({
+            "name": "stripe-finance",
+            "vault": "locked",
+            "vaultProblem": "the vault could not be unlocked",
+            "credentials": [{ "name": "stripe-restricted-key", "kind": "api_key", "state": "unknown" }]
+        });
+        let parsed: ExtensionCredentialStatusResponse =
+            serde_json::from_value(locked.clone()).expect("parses");
+        assert_eq!(serde_json::to_value(&parsed).expect("serializes"), locked);
+    }
+
     /// The catalog types are published in the generated OpenAPI document.
     #[cfg(feature = "utoipa")]
     #[test]
@@ -213,6 +349,11 @@ mod tests {
             "ConnectorWriteGatedToolNode",
             "ConnectorAccessModeNode",
             "ExtensionCategoryCatalogResponse",
+            "ExtensionCredentialStatusResponse",
+            "DeclaredCredentialStatus",
+            "DeclaredCredentialState",
+            "CredentialOAuthStatus",
+            "CredentialVaultState",
         ] {
             assert!(
                 components.schemas.contains_key(name),

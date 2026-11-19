@@ -40,13 +40,20 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
+pub(crate) mod fts_sessions;
 pub mod fts_store;
 pub mod ingest_spool;
 pub mod migration;
 pub mod query;
+pub mod sessions;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
-pub use fts_store::Fts5HistoryStore;
+pub use fts_sessions::OpenRepairReport;
+pub use fts_store::{
+    Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
+    history_database_path_beside,
+};
+pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary};
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so
 /// crates that depend on this one and not on `ah-domain-types` (`ah-bot-manager`,
@@ -540,6 +547,24 @@ impl EncryptedHistoryStore {
         &self.store
     }
 
+    /// The ids of every stored conversation of the sources `filter` admits
+    /// (and, for an adapter source, of its partition), the most recently
+    /// active first, read from the plaintext columns without decrypting
+    /// anything and **without** the [`MAX_SCAN`] cap of a listing.
+    ///
+    /// The SDS3 migration walks this list a page at a time, so it copies a
+    /// store of any size; [`HistoryStore::conversations`] stops at the cap.
+    pub async fn conversation_ids(&self, filter: &HistoryFilter) -> HistoryResult<Vec<String>> {
+        Ok(self
+            .admissible_ids(filter)
+            .await?
+            .into_iter()
+            .map(|id| match id {
+                StoredId::Chat(id) | StoredId::Adapter(id) => id,
+            })
+            .collect())
+    }
+
     /// One stored conversation, decrypted.
     async fn load(&self, id: &StoredId) -> HistoryResult<Option<ConversationTranscript>> {
         match id {
@@ -576,7 +601,7 @@ impl EncryptedHistoryStore {
     /// classification columns of `chat_sessions` already), and the keyed tag
     /// of the partition for an adapter source (SDS9), so that no provider
     /// account id reaches the cursor table in the clear.
-    fn cursor_partition_key(&self, source: &str, partition: Option<&str>) -> String {
+    pub(crate) fn cursor_partition_key(&self, source: &str, partition: Option<&str>) -> String {
         match partition {
             None => String::new(),
             Some(partition) if ADAPTER_SOURCES.contains(&source) => format!(
@@ -645,34 +670,92 @@ impl EncryptedHistoryStore {
             })
             .collect())
     }
+}
 
-    /// Check an adapter source's page against its account: the page and
-    /// every conversation in it belong to the account's partition and
-    /// platform (SDS9).
-    fn check_adapter_page(page: &SyncPage) -> HistoryResult<()> {
-        let account = page.account.as_ref().ok_or_else(|| {
-            HistoryError::InvalidPage(format!(
-                "a {} page must carry the provider account it belongs to",
-                page.source
-            ))
-        })?;
-        let partition = account.partition();
-        if page.partition.as_deref() != Some(partition.as_str()) {
+/// Check `page` against the rules every [`HistoryStore`] enforces before it
+/// writes anything, and say whether it is a page of an adapter source
+/// (`messages`, `email`, `forums`; SDS9) rather than one of Agent Harbor's
+/// own sources.
+///
+/// The rules: the source is one the conversation model serves; every
+/// conversation belongs to the page's source and partition; an adapter page
+/// carries the account it belongs to, is written to that account's partition,
+/// and holds only that platform's conversations; a `session-history` page
+/// belongs to no account; and an `llm-chat-history` page of an account is
+/// written to the partition the backfill keys that account's chats under.
+/// Shared by the SDS8 store and the SDS3 store so the two refuse the same
+/// pages with the same errors.
+pub(crate) fn validate_sync_page(page: &SyncPage) -> HistoryResult<bool> {
+    if !HISTORY_MODEL_SOURCES.contains(&page.source.as_str()) {
+        return Err(HistoryError::UnsupportedSource(page.source.clone()));
+    }
+    for transcript in &page.conversations {
+        let conversation = &transcript.conversation;
+        if conversation.source != page.source || conversation.partition != page.partition {
             return Err(HistoryError::InvalidPage(format!(
-                "a {} page of {} must be written to partition {partition}, not {:?}",
-                page.source, account.platform, page.partition
+                "conversation {} belongs to {} {:?}, not the page's {} {:?}",
+                conversation.id,
+                conversation.source,
+                conversation.partition,
+                page.source,
+                page.partition
             )));
         }
-        for transcript in &page.conversations {
-            if transcript.conversation.platform != account.platform {
-                return Err(HistoryError::InvalidPage(format!(
-                    "conversation {} is a {} conversation, not one of the page's {} account",
-                    transcript.conversation.id, transcript.conversation.platform, account.platform
-                )));
-            }
-        }
-        Ok(())
     }
+    if ADAPTER_SOURCES.contains(&page.source.as_str()) {
+        check_adapter_page(page)?;
+        return Ok(true);
+    }
+    if page.source == SESSION_HISTORY_SOURCE && page.account.is_some() {
+        return Err(HistoryError::InvalidPage(
+            "a session-history page belongs to no provider account".to_string(),
+        ));
+    }
+    if let Some(account) = &page.account {
+        // An `llm-chat-history` page of an account: its chats are
+        // partitioned by the account's label (else its id), as the
+        // backfill's are, and keyed by its id.
+        let label = account.label.as_deref().unwrap_or(&account.account_id);
+        let expected = chat_partition(&account.platform, label);
+        if page.partition.as_deref() != Some(expected.as_str())
+            || page.conversations.iter().any(|t| t.conversation.platform != account.platform)
+        {
+            return Err(HistoryError::InvalidPage(format!(
+                "an llm-chat-history page of a {} account must be written to partition \
+                 {expected}",
+                account.platform
+            )));
+        }
+    }
+    Ok(false)
+}
+
+/// Check an adapter source's page against its account: the page and
+/// every conversation in it belong to the account's partition and
+/// platform (SDS9).
+fn check_adapter_page(page: &SyncPage) -> HistoryResult<()> {
+    let account = page.account.as_ref().ok_or_else(|| {
+        HistoryError::InvalidPage(format!(
+            "a {} page must carry the provider account it belongs to",
+            page.source
+        ))
+    })?;
+    let partition = account.partition();
+    if page.partition.as_deref() != Some(partition.as_str()) {
+        return Err(HistoryError::InvalidPage(format!(
+            "a {} page of {} must be written to partition {partition}, not {:?}",
+            page.source, account.platform, page.partition
+        )));
+    }
+    for transcript in &page.conversations {
+        if transcript.conversation.platform != account.platform {
+            return Err(HistoryError::InvalidPage(format!(
+                "conversation {} is a {} conversation, not one of the page's {} account",
+                transcript.conversation.id, transcript.conversation.platform, account.platform
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What a source holds, as the sources listing counts it: the conversations,
@@ -877,54 +960,12 @@ impl HistoryStore for EncryptedHistoryStore {
     }
 
     async fn write_sync_page(&self, page: SyncPage) -> HistoryResult<SyncCursor> {
-        if !HISTORY_MODEL_SOURCES.contains(&page.source.as_str()) {
-            return Err(HistoryError::UnsupportedSource(page.source));
-        }
-        for transcript in &page.conversations {
-            let conversation = &transcript.conversation;
-            if conversation.source != page.source || conversation.partition != page.partition {
-                return Err(HistoryError::InvalidPage(format!(
-                    "conversation {} belongs to {} {:?}, not the page's {} {:?}",
-                    conversation.id,
-                    conversation.source,
-                    conversation.partition,
-                    page.source,
-                    page.partition
-                )));
-            }
-        }
-        let adapter_source = ADAPTER_SOURCES.contains(&page.source.as_str());
-        if adapter_source {
-            Self::check_adapter_page(&page)?;
+        if validate_sync_page(&page)? {
             let adapters = adapter_store::AdapterStore::new(&self.store);
             for transcript in &page.conversations {
                 adapters.upsert(transcript).await?;
             }
         } else {
-            if page.source == SESSION_HISTORY_SOURCE && page.account.is_some() {
-                return Err(HistoryError::InvalidPage(
-                    "a session-history page belongs to no provider account".to_string(),
-                ));
-            }
-            if let Some(account) = &page.account {
-                // An `llm-chat-history` page of an account: its chats are
-                // partitioned by the account's label (else its id), as the
-                // backfill's are, and keyed by its id.
-                let label = account.label.as_deref().unwrap_or(&account.account_id);
-                let expected = chat_partition(&account.platform, label);
-                if page.partition.as_deref() != Some(expected.as_str())
-                    || page
-                        .conversations
-                        .iter()
-                        .any(|t| t.conversation.platform != account.platform)
-                {
-                    return Err(HistoryError::InvalidPage(format!(
-                        "an llm-chat-history page of a {} account must be written to partition \
-                         {expected}",
-                        account.platform
-                    )));
-                }
-            }
             for transcript in &page.conversations {
                 self.store
                     .upsert_session(&request_of(transcript, page.account.as_ref())?)

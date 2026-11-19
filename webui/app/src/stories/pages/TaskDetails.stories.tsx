@@ -25,6 +25,7 @@ import { createTaskDetailsPageVM } from '../../pages/task-details/task-details-p
 import type { TaskDetailsPageOptions } from '../../pages/task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
 import { StorybookProviders } from '../MockProviders';
+import { FakeInboxProvider } from '../fixtures/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
@@ -44,17 +45,23 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: TaskDetailsFixture, options: TaskDetailsPageOptions = {}) {
   return (
     <StorybookProviders>
-      <AppFrame>
-        <TaskDetailsPageView
-          vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
-        />
-      </AppFrame>
+      {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
+      <FakeInboxProvider>
+        <AppFrame>
+          <TaskDetailsPageView
+            vm={createTaskDetailsPageVM(createMockTaskDetailsServices(fixture), options)}
+          />
+        </AppFrame>
+      </FakeInboxProvider>
     </StorybookProviders>
   );
 }
 
-/** A task with a Manager, an implementation agent and two reviewers running (the live-agents pill). */
-function manyAgentsFixture(): TaskDetailsFixture {
+/**
+ * A task with `count` live agents (the live-agents pill): the implementation
+ * agent, then a Manager, then reviewers, a researcher and a planner.
+ */
+function agentsFixture(count: number): TaskDetailsFixture {
   const base = defaultTaskDetailsFixture();
   const session = (id: string, role: string, status: string) => ({
     id,
@@ -63,27 +70,52 @@ function manyAgentsFixture(): TaskDetailsFixture {
     started_at: '2026-01-26T10:22:00Z',
     prompt: base.session.prompt,
   });
+  const all = [
+    session(base.session.id, 'implementation', 'running'),
+    session('mgr-1', 'manager', 'running'),
+    session('rev-sec', 'reviewer', 'running'),
+    session('rev-perf', 'reviewer', 'paused'),
+    session('research-1', 'research', 'running'),
+    session('plan-1', 'planning', 'running'),
+  ].slice(0, count);
   return {
     ...base,
     sessions: {
       task_id: base.taskId,
-      total: 4,
-      sessions: [
-        session('mgr-1', 'manager', 'running'),
-        session(base.session.id, 'implementation', 'running'),
-        session('rev-sec', 'reviewer', 'running'),
-        session('rev-perf', 'reviewer', 'running'),
-      ],
+      total: all.length,
+      sessions: all,
     } as TaskDetailsFixture['sessions'],
   };
 }
 
-/** The task details page as the operator reviews it: header, task list, activity, files. */
+/** A Manager, an implementation agent and two reviewers running. */
+const manyAgentsFixture = () => agentsFixture(4);
+
+/** The task details page as the operator reviews it: header, left sidebar, activity, files. */
 export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
 
-/** The task list collapsed (the left sidebar toggle). */
+/**
+ * The Terminal view: the instructions card collapses to its bottom row (the
+ * view switch with Watch only, the spend and the context indicators) and the
+ * focus goes to the terminal, whose own input box takes the typing (the
+ * operator, 2026-11-19). LLM Traffic is a page of its own (the switch's link).
+ */
+export const TerminalView: Story = {
+  render: () => page(defaultTaskDetailsFixture({ centerView: 'terminal' })),
+};
+
+/** The left sidebar collapsed (the left sidebar toggle). */
 export const LeftCollapsed: Story = {
   render: () => page(defaultTaskDetailsFixture(), { taskListVisible: false }),
+};
+
+/**
+ * The left sidebar maximized (a double click, or Shift+Enter, on its top-bar
+ * toggle; the same sidebar as the home page's): the groups reflow into cards.
+ * The toggle's double click restores it; a click hides it.
+ */
+export const LeftWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'left' }),
 };
 
 /** The files panel collapsed (the right sidebar toggle). */
@@ -99,9 +131,74 @@ export const CenterOnly: Story = {
 /** Several agents live: the pill, the Manager chevron and the session graph in the header. */
 export const ManyAgents: Story = { render: () => page(manyAgentsFixture()) };
 
+/** One live agent: the pill's single avatar. */
+export const OneAgent: Story = { render: () => page(agentsFixture(1)) };
+
+/** Two live agents: the implementation agent and the Manager with its chevron. */
+export const TwoAgents: Story = { render: () => page(agentsFixture(2)) };
+
+/** Three live agents: the avatars overlap slightly. */
+export const ThreeAgents: Story = { render: () => page(agentsFixture(3)) };
+
+/** Six live agents: three leaf avatars, then "+2" (a click shows the rest), and the Manager. */
+export const SixAgents: Story = { render: () => page(agentsFixture(6)) };
+
 /** The same page at phone width: the header's two rows and the single-column layout. */
 export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+/**
+ * The right sidebar's Code category maximized (a double click, or Shift+Enter,
+ * on the right sidebar toggle): the session's continuous diff with the file
+ * list pinned beside it.
+ */
+export const CodeWide: Story = {
+  render: () =>
+    page(defaultTaskDetailsFixture(), {
+      expanded: 'right',
+      filesListPinned: true,
+      reviewTab: 'code',
+    }),
+};
+
+/** The Code category at the full width with the list unpinned: the diffs alone, side by side. */
+export const CodeWideDiffOnly: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'code' }),
+};
+
+/**
+ * The right sidebar opened on its AREQs category (RS-AREQ9): the proposals that
+ * need the operator (approve, reword, reject work over the stand-in), the
+ * branch's AREQ changes, and the undelivered inventory.
+ */
+export const ReviewAreqs: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+};
+
+/** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
+export const ReviewSpecChanges: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'spec' }),
+};
+
+/** Tests: the plan's Verification entries per milestone, failing first, the added ones marked. */
+export const ReviewTests: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'tests' }),
+};
+
+/** Implementation Details: each milestone's text as written and its Key Source Files. */
+export const ReviewImplementationDetails: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'implementation' }),
+};
+
+/** Code: the session's diff (Load Full File, the pinned list) and the context files. */
+export const ReviewCode: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'code' }),
+};
+
+/** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
+export const ReviewTestsWide: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
 };

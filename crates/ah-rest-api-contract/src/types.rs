@@ -3609,6 +3609,57 @@ pub struct InboxBudgetApproval {
     /// cache is known. Resuming before then avoids re-writing the cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_expires_in_secs: Option<u64>,
+    /// What consumed the tripped window, from the spend ledger: its tokens
+    /// by category and the sessions and models that spent most of it.
+    /// Absent when the ledger could not be read or the window has no turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<InboxBudgetSpend>,
+}
+
+/// The spend recorded in a tripped window (`spend_ledger_entries`), as the
+/// budget approval card shows it (`specs/Spend-Circuit-Breakers.md`
+/// § "Smart Inbox Escalation & Notification Routing", item 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBudgetSpend {
+    /// The window's tokens in the four categories of the card.
+    pub tokens: BudgetTokenBreakdown,
+    /// The priced turns' API-equivalent cost, microdollars.
+    pub cost_microdollars: u64,
+    /// Turns recorded with no price (their tokens are counted, no cost).
+    pub unpriced_turns: u64,
+    /// The sessions that spent most of the window, most first (at most
+    /// five), by the tripped unit: cost for `usd`, tokens otherwise.
+    pub top_sessions: Vec<BudgetSpendShare>,
+    /// The models that spent most of the window, ordered as
+    /// [`Self::top_sessions`].
+    pub top_models: Vec<BudgetSpendShare>,
+}
+
+/// A window's tokens by category. `cache_write` is the sum of the ledger's
+/// three cache-write categories (5-minute, 1-hour and default lifetime).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetTokenBreakdown {
+    pub uncached_input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+/// One session's or one model's part of a window's spend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetSpendShare {
+    /// The session id, or the model id.
+    pub id: String,
+    /// Its tokens in the window, all categories.
+    pub tokens: u64,
+    /// Its priced turns' cost, microdollars.
+    pub cost_microdollars: u64,
 }
 
 /// Why an inbox item is boosted one priority level
@@ -9605,6 +9656,13 @@ pub struct WorkspaceSourceRef {
     /// `db-only` source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The project materializer the workspace names: the id of a registered
+    /// materializer (`plain-git`, `reprobuild`, ...) that plans its
+    /// membership (`specs/Workspace-Repositories.md` "Tracked branches"). The
+    /// server looks it up in its own registry. Absent means the built-in
+    /// plain Git materializer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materializer: Option<String>,
 }
 
 /// A workspace's enrollment record.
@@ -9834,6 +9892,30 @@ pub struct FilterQuery {
     /// moved between its requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// Only the sessions shown with this handle: a full handle
+    /// `<qualifier>:<name>` in its scope, or a name (`@<name>` or bare) in
+    /// every scope. A child session holds no handle of its own and matches
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Only the sessions whose handle's name ends in `@<manager>`: on a home
+    /// fleet, the manager that launched them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    /// Only the direct children of this session: those naming it among their
+    /// `parentSessionIds`.
+    #[serde(rename = "parentSessionId", skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+}
+
+impl FilterQuery {
+    /// Whether the list is narrowed by who its sessions are (`handle`,
+    /// `manager` or `parentSessionId`): sources that cannot tell (a session
+    /// known only from its recording) list nothing under such a filter.
+    #[must_use]
+    pub fn has_identity_filter(&self) -> bool {
+        self.handle.is_some() || self.manager.is_some() || self.parent_session_id.is_some()
+    }
 }
 
 /// Query parameters for session logs

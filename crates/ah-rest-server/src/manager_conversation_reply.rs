@@ -1,0 +1,332 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Manager's reply to an operator's turn in a Manager conversation
+//! (`specs/Manager-Agent.md` `FM-AREQ47`).
+//!
+//! When the operator posts a turn, the server starts a **fresh Manager fork
+//! from the latest journal** whose event part is the conversation kick-off
+//! (`ah-lib/agents/manager/Conversation-Kickoff.md`): which conversation this
+//! is, its summary, its last `manager.conversation-kickoff-turns` turns, the
+//! AREQs proposed in it, and how to read the rest. The fork's final message
+//! is posted to the conversation as the Manager's turn.
+//!
+//! The fork runs on the server's Manager (`crate::manager_fresh_spawn`); the
+//! request that posted the turn does not wait for it. With no Manager
+//! configured, or when the fork fails, a `system` turn says so, so the
+//! conversation never just goes quiet.
+//!
+//! ☐ TODO (FM-AREQ27): while a conversation is live (within
+//! `conversation-stickiness-secs`) its turns belong in its own session,
+//! continued, not in a fresh fork; only a conversation that has gone quiet
+//! starts from the fresh journal. Every turn takes the fresh-fork path for now.
+
+use ah_manager_agent::decision::ManagerSituation;
+use ah_rest_api_contract::areq_ledger::{AreqEntry, Conversation, ConversationOrigin, TurnAuthor};
+use chrono::Utc;
+
+use crate::state::AppState;
+
+/// The kick-off template's stem under `ah-lib/agents/manager/`.
+pub const KICKOFF_TEMPLATE: &str = "Conversation-Kickoff";
+/// `manager.conversation-kickoff-turns`.
+pub const KICKOFF_TURNS_ENV: &str = "AH_MANAGER_CONVERSATION_KICKOFF_TURNS";
+/// The default number of turns inline in a kick-off.
+pub const DEFAULT_KICKOFF_TURNS: usize = 6;
+
+/// The number of turns a kick-off shows, from the environment (a malformed
+/// or zero value falls back to the default, logged).
+pub fn kickoff_turns() -> usize {
+    match std::env::var(KICKOFF_TURNS_ENV) {
+        Ok(raw) => raw.trim().parse::<usize>().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            tracing::warn!(variable = KICKOFF_TURNS_ENV, value = %raw, "invalid count; using the default");
+            DEFAULT_KICKOFF_TURNS
+        }),
+        Err(_) => DEFAULT_KICKOFF_TURNS,
+    }
+}
+
+fn origin_text(conversation: &Conversation) -> String {
+    let summary = &conversation.summary;
+    let base = match summary.origin {
+        ConversationOrigin::Operator => "started by the developer".to_string(),
+        ConversationOrigin::Event => "started by you on an external event".to_string(),
+        ConversationOrigin::Schedule => "started by you from a scheduled task".to_string(),
+        ConversationOrigin::Split => format!(
+            "split by you from conversation {}",
+            summary.split_from.as_deref().unwrap_or("(unknown)")
+        ),
+    };
+    match &summary.origin_reason {
+        Some(reason) => format!("{base} ({reason})"),
+        None => base,
+    }
+}
+
+/// Fill the kick-off template for `conversation`, whose last turn is the
+/// one being answered.
+pub fn render_kickoff(
+    template: &str,
+    conversation: &Conversation,
+    areqs: &[AreqEntry],
+    turns: usize,
+) -> String {
+    let all = &conversation.turns;
+    let shown = &all[all.len().saturating_sub(turns)..];
+    let rendered_turns = shown
+        .iter()
+        .map(|turn| {
+            let author = match turn.author {
+                TurnAuthor::Operator => "developer",
+                TurnAuthor::Manager => "you (Manager)",
+                TurnAuthor::System => "system",
+            };
+            let fork = turn
+                .fork_session_id
+                .as_deref()
+                .map(|s| format!(", session {s}"))
+                .unwrap_or_default();
+            format!(
+                "### Turn {} — {author}, {}{fork}\n\n{}\n",
+                turn.seq,
+                turn.at.to_rfc3339(),
+                turn.text.trim()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let areq_text = if areqs.is_empty() {
+        "none".to_string()
+    } else {
+        areqs
+            .iter()
+            .map(|e| format!("`{}` {} ({})", e.key, e.title, e.stage.as_str()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let summary = &conversation.summary;
+    // Single-line values first, the multi-line turns last, so a turn's text
+    // that happens to contain a placeholder is never substituted again.
+    template
+        .replace("{{CONVERSATION_ID}}", &summary.id)
+        .replace("{{CONVERSATION_TITLE}}", &summary.title.replace('\n', " "))
+        .replace("{{CONVERSATION_ORIGIN}}", &origin_text(conversation))
+        .replace(
+            "{{CONVERSATION_SUMMARY}}",
+            summary.summary.as_deref().unwrap_or("none yet"),
+        )
+        .replace("{{CONVERSATION_AREQS}}", &areq_text)
+        .replace("{{TURNS_SHOWN}}", &shown.len().to_string())
+        .replace("{{TURNS_TOTAL}}", &all.len().to_string())
+        .replace("{{CONVERSATION_TURNS}}", &rendered_turns)
+}
+
+/// Post a `system` turn, logging (not failing) when even that cannot be stored.
+fn post_system(state: &AppState, conversation_id: &str, text: &str) {
+    if let Err(error) = state.config.manager_conversations.post_turn(
+        conversation_id,
+        TurnAuthor::System,
+        text,
+        None,
+        Utc::now(),
+    ) {
+        tracing::warn!(conversation = conversation_id, %error, "could not post a system turn");
+    }
+}
+
+/// Answer the conversation's last (operator) turn in the background.
+pub fn spawn_reply(state: AppState, conversation_id: String) {
+    tokio::spawn(async move {
+        reply(&state, &conversation_id).await;
+    });
+}
+
+async fn reply(state: &AppState, conversation_id: &str) {
+    let Some(setup) = state.config.manager_evaluation.get() else {
+        post_system(
+            state,
+            conversation_id,
+            "No Manager runs on this server (no `manager.agent`, or no Manager workspace), so \
+             nobody will answer here yet. Your message is recorded.",
+        );
+        return;
+    };
+    let Some(role_prompt) = state.config.manager_spawn.as_ref().map(|s| s.seed.role_prompt.clone())
+    else {
+        post_system(
+            state,
+            conversation_id,
+            "The Manager has no seed configured; your message is recorded.",
+        );
+        return;
+    };
+    let conversation = match state.config.manager_conversations.get(
+        conversation_id,
+        &|_| 0,
+        Utc::now(),
+    ) {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            tracing::warn!(conversation = conversation_id, %error, "the conversation to answer is gone");
+            return;
+        }
+    };
+    let areqs: Vec<AreqEntry> = match state.config.areq_ledger.current().await {
+        Ok(ledger) => ledger
+            .items
+            .iter()
+            .filter(|e| e.conversation_id.as_deref() == Some(conversation_id))
+            .cloned()
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let template = match ah_lib_loader::AhLib::embedded().manager_template(KICKOFF_TEMPLATE) {
+        Ok(template) => template,
+        Err(error) => {
+            post_system(
+                state,
+                conversation_id,
+                &format!("The Manager's kick-off prompt is missing: {error}"),
+            );
+            return;
+        }
+    };
+    let body = render_kickoff(&template, &conversation, &areqs, kickoff_turns());
+    // The Manager's event prompts start with the shared role prompt, which
+    // the seed already holds and the spawn drops (`ManagerContextSource::spawn`).
+    let prompt = format!("{role_prompt}\n\n{body}");
+    let answered_seq = conversation.turns.last().map_or(0, |t| t.seq);
+    match setup.llm.respond(ManagerSituation::ChannelMessage, &prompt).await {
+        Ok(text) if !text.trim().is_empty() => {
+            if let Err(error) = state.config.manager_conversations.post_turn(
+                conversation_id,
+                TurnAuthor::Manager,
+                &text,
+                None,
+                Utc::now(),
+            ) {
+                tracing::warn!(conversation = conversation_id, %error, "could not post the Manager's reply");
+            }
+        }
+        Ok(_) => post_system(
+            state,
+            conversation_id,
+            &format!("The Manager's fork for turn {answered_seq} ended without an answer."),
+        ),
+        Err(error) => post_system(
+            state,
+            conversation_id,
+            &format!("The Manager could not answer turn {answered_seq}: {error}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_rest_api_contract::areq_ledger::{
+        AreqStage, ConversationState, ConversationSummary, ConversationTurn, ConversationWaiting,
+    };
+    use chrono::DateTime;
+
+    fn conversation(turns: usize) -> Conversation {
+        let at = DateTime::parse_from_rfc3339("2026-11-18T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        Conversation {
+            summary: ConversationSummary {
+                id: "conv_1".into(),
+                title: "Ledger\nin the TUI".into(),
+                origin: ConversationOrigin::Split,
+                origin_reason: None,
+                split_from: Some("conv_0".into()),
+                state: ConversationState::Active,
+                created_at: at,
+                last_activity_at: at,
+                settled_at: None,
+                settle_note: None,
+                hides_at: None,
+                unread: false,
+                turn_count: turns as u64,
+                last_turn: None,
+                waiting: ConversationWaiting::default(),
+                summary: None,
+                current_session_id: None,
+            },
+            turns: (1..=turns as u64)
+                .map(|seq| ConversationTurn {
+                    seq,
+                    author: if seq % 2 == 1 {
+                        TurnAuthor::Operator
+                    } else {
+                        TurnAuthor::Manager
+                    },
+                    text: format!("turn {seq} {{{{CONVERSATION_ID}}}}"),
+                    at,
+                    fork_session_id: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_embedded_kickoff_template_fills_every_placeholder() {
+        let template = ah_lib_loader::AhLib::embedded().manager_template(KICKOFF_TEMPLATE).unwrap();
+        let rendered = render_kickoff(&template, &conversation(3), &[], 6);
+        assert!(!rendered.contains("{{CONVERSATION_TITLE}}"));
+        assert!(!rendered.contains("{{TURNS_SHOWN}}"));
+        assert!(rendered.contains("conv_1"));
+        assert!(rendered.contains("split by you from conversation conv_0"));
+        assert!(
+            rendered.contains("Ledger in the TUI"),
+            "titles are one line"
+        );
+        assert!(rendered.contains("ah agent conversation history conv_1"));
+    }
+
+    #[test]
+    fn the_kickoff_shows_the_last_turns_and_keeps_their_text_verbatim() {
+        let rendered = render_kickoff(
+            "{{TURNS_SHOWN}}/{{TURNS_TOTAL}}\n{{CONVERSATION_AREQS}}\n{{CONVERSATION_TURNS}}",
+            &conversation(9),
+            &[],
+            6,
+        );
+        assert!(rendered.starts_with("6/9\nnone\n"));
+        assert!(!rendered.contains("Turn 3 —"));
+        assert!(rendered.contains("### Turn 4 — you (Manager)"));
+        assert!(rendered.contains("### Turn 9 — developer"));
+        // A turn quoting a placeholder is not substituted.
+        assert!(rendered.contains("turn 9 {{CONVERSATION_ID}}"));
+    }
+
+    #[test]
+    fn the_kickoff_lists_the_conversations_areqs_with_their_stages() {
+        let entry = AreqEntry {
+            key: "proposal:x".into(),
+            id: None,
+            namespace: None,
+            repo: "r".into(),
+            spec_path: None,
+            title: "X".into(),
+            text: String::new(),
+            stage: AreqStage::Proposed,
+            stage_since: None,
+            stuck: false,
+            superseded_by: None,
+            global: true,
+            branches: vec![],
+            milestones: vec![],
+            sessions: vec![],
+            initiative: None,
+            conversation_id: Some("conv_1".into()),
+            origin: None,
+            proposed_by: None,
+            proposed_at: None,
+            approval: None,
+            rejection: None,
+        };
+        let rendered = render_kickoff("{{CONVERSATION_AREQS}}", &conversation(1), &[entry], 6);
+        assert_eq!(rendered, "`proposal:x` X (proposed)");
+    }
+}

@@ -2531,6 +2531,10 @@ pub struct HeldCells {
     /// The proxy host's record of each account's latest binding
     /// (`account-bindings.json`, `MAS-AREQ7`), by account id.
     bindings: std::collections::BTreeMap<String, ah_account_limits::LatestBinding>,
+    /// The standing record of every account of this host's registry, by
+    /// account id (`specs/Account-Onboarding.md` § Shown; `MAS-AREQ8`): the
+    /// default (`active`) for an account that has none.
+    standings: std::collections::BTreeMap<String, ah_credentials::standing::AccountStanding>,
 }
 
 #[derive(Debug, Clone)]
@@ -2581,8 +2585,13 @@ impl HeldCells {
         };
         let mut cells = std::collections::BTreeMap::new();
         let mut notes = std::collections::BTreeMap::new();
+        let mut standings = std::collections::BTreeMap::new();
         let this_device = ah_credentials::held::this_host_device_id(credentials);
         for account in &registry.accounts {
+            standings.insert(
+                format!("{}:{}", account.agent.cli_arg(), account.name),
+                ah_credentials::standing::standing_of(account),
+            );
             if let (Some(note), Some(at_ms)) = (&account.note, account.note_at_ms) {
                 notes.insert(
                     format!("{}:{}", account.agent.cli_arg(), account.name),
@@ -2631,7 +2640,30 @@ impl HeldCells {
             health,
             notes,
             bindings,
+            standings,
             last_windows: Default::default(),
+        }
+    }
+
+    /// The standing record of `account_id`, when this host's registry lists
+    /// the account.
+    fn standing(&self, account_id: &str) -> Option<&ah_credentials::standing::AccountStanding> {
+        self.standings.get(account_id)
+    }
+
+    /// The AVAILABLE cell of `account_id` (the table's and the single view's):
+    /// a standing other than `active` replaces it, whatever the windows and
+    /// the health say, so the account never reads as available and has no
+    /// "available in" time (`MAS-AREQ8` measure c; `MAS-INV30`: a standing is
+    /// an exclusion, not a limit with a reset). Otherwise `available` with
+    /// the proxy's health ([`available_with_health`]).
+    fn available(&self, account_id: &str, available: String, now_ms: i64) -> String {
+        match self.standing(account_id).filter(|standing| !standing.is_active()) {
+            Some(standing) => format!(
+                "no: {}",
+                ah_credentials::standing::describe_standing(standing, now_ms)
+            ),
+            None => available_with_health(available, self.health(account_id), now_ms),
         }
     }
 
@@ -2695,6 +2727,20 @@ impl HeldCells {
             if let Some((text, at_ms)) = account_id.as_deref().and_then(|id| self.note(id)) {
                 account["note"] = serde_json::Value::from(text);
                 account["note_at_ms"] = serde_json::Value::from(at_ms);
+            }
+            // The standing (`specs/Account-Onboarding.md` § Shown), and for a
+            // standing other than `active` an availability that is not one:
+            // no `now`, no `at` time (`MAS-AREQ8` measure c).
+            if let Some(standing) = account_id.as_deref().and_then(|id| self.standing(id)) {
+                account["standing"] = ah_credentials::standing::standing_json(standing);
+                if !standing.is_active() {
+                    account["availability"] = serde_json::json!({
+                        "state": "unavailable",
+                        "available_at_ms": null,
+                        "reason": standing.state.as_str(),
+                        "stale": false,
+                    });
+                }
             }
             let Some(record) = account_id.as_deref().and_then(|id| self.health(id)) else {
                 continue;
@@ -2860,11 +2906,7 @@ pub fn render_table_with(list: &AccountLimitsList, terminal: bool, held: &HeldCe
             if let Some(cell) = held.cell(&account.account_id, list.now_ms) {
                 cells.credential = cell;
             }
-            cells.available = available_with_health(
-                cells.available,
-                held.health(&account.account_id),
-                list.now_ms,
-            );
+            cells.available = held.available(&account.account_id, cells.available, list.now_ms);
             cells
         })
         .collect();
@@ -3712,12 +3754,24 @@ fn render_account_details(
         text,
         2,
         "Available",
-        &available_with_health(
+        &held.available(
+            &account.account_id,
             availability_cell(account, now_ms),
-            held.health(&account.account_id),
             now_ms,
         ),
     );
+    // The standing record, when one was ever written (an enabled account
+    // keeps who enabled it and when).
+    if let Some(standing) =
+        held.standing(&account.account_id).filter(|standing| !standing.is_default())
+    {
+        detail_line(
+            text,
+            2,
+            "Standing",
+            &ah_credentials::standing::describe_standing(standing, now_ms),
+        );
+    }
     if let Some(record) = held.health(&account.account_id) {
         render_health(text, record, now_ms);
     }

@@ -1,0 +1,10 @@
+{
+  "method": "panel/web/frame",
+  "params": {
+    "contributionId": "promotion-monitor:promotions",
+    "viewer": "fixed-viewer",
+    "html": "<div class=\"ahpm\"><h2>Promotions</h2></div>",
+    "morph": "outer",
+    "span": "row"
+  }
+}

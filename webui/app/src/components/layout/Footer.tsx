@@ -23,7 +23,18 @@ import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
 
-export const Footer = () => {
+export interface FooterProps {
+  /**
+   * Receives the element that takes a page's status bar (PageStatusBar's
+   * StatusBarSlotContext): the footer and the page's bar are then ONE row,
+   * the hints at the left, the page's chips and the inbox at the right.
+   */
+  slotRef?: (element: HTMLElement) => void;
+  /** Whether a page's bar is in the slot: the hints give way to it as the window narrows. */
+  pageBar?: boolean;
+}
+
+export const Footer = (props: FooterProps = {}) => {
   const { createDraft } = useDrafts();
   const { focusState } = useFocus();
   const { tokenUsage } = useTokenUsageContext();
@@ -144,14 +155,21 @@ export const Footer = () => {
   return (
     <footer
       class={`
-        flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-bdr/60
-        bg-surface-card px-3 py-2 font-mono text-[9px] text-muted sm:px-4
+        flex h-8 min-w-0 flex-none flex-nowrap items-center justify-between gap-x-4 border-t border-bdr/60
+        bg-surface-card px-3 font-mono text-[9px] text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
+      data-testid="app-footer"
+      data-page-bar={props.pageBar ? '' : undefined}
     >
-      {/* Left side - New task button */}
-      <div role="toolbar" aria-label="Actions">
+      {/* Left side - New task button. With a page's bar beside it, it goes as
+          the window narrows, before the page's chips; the inbox stays last. */}
+      <div
+        role="toolbar"
+        aria-label="Actions"
+        class={`flex-none ${props.pageBar ? 'hidden xl:block' : ''}`}
+      >
         <button
           onClick={() => void handleNewDraft()}
           class={`
@@ -162,13 +180,16 @@ export const Footer = () => {
           aria-label={`New draft task (${modKey()}+N)`}
         >
           <span class="hidden text-secondary font-bold sm:inline">{modKey()}+N </span>
-          <span>New task</span>
+          {/* "New conversation", for consistency (the operator, 2026-11-19); it still drafts a task. */}
+          <span>New conversation</span>
         </button>
       </div>
 
       {/* Center - Context-sensitive shortcuts */}
       <div
-        class="hidden flex-wrap justify-center gap-x-4 gap-y-1 sm:flex"
+        class={`hidden flex-none flex-nowrap justify-center gap-x-4 whitespace-nowrap ${
+          props.pageBar ? '2xl:flex' : 'sm:flex'
+        }`}
         role="toolbar"
         aria-label="Keyboard shortcuts"
       >
@@ -211,9 +232,16 @@ export const Footer = () => {
         </Show>
       </div>
 
-      {/* Right side - Token usage (M5) */}
-      <div class="flex items-center gap-3">
-        <Show when={tokenUsage()}>
+      {/* The page's status bar, when the page has one (one row, operator 2026-11-19). */}
+      <div
+        ref={element => props.slotRef?.(element)}
+        class="flex h-full min-w-0 flex-1 items-center font-sans"
+        data-testid="app-footer-page-bar"
+      />
+
+      {/* Right side - Token usage (M5); a page's bar shows its own context. */}
+      <div class="flex flex-none items-center gap-3">
+        <Show when={!props.pageBar && tokenUsage()}>
           {usage => (
             <span
               class={`font-mono font-bold ${tokenUsageColorClass()}`}

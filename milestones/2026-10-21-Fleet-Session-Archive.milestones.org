@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:next_steps: FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini audited 2026-11-16 at the operator's instruction, M13–M17 fixed, its one remaining failure a corrupt fragment in AntiGravity's own file; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
 :last_updated: 2026-11-07
 :current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
@@ -2256,10 +2256,9 @@ as milestones of their own.
   Support=). Before on 2026-10-21, after on 2026-10-23 (Implementation
   Details).
 - [x] Audit read-only over SSH on m1 and m3: before on 2026-10-21, after on
-  2026-10-23 (Implementation Details). The plan also named m1-mini; it is
-  excluded by the operator's decision of 2026-10-23 (its port 22 is closed,
-  and its audit is the operator's call), so it is not part of this tick or
-  of FSA2m.
+  2026-10-23 (Implementation Details). m1-mini, which the plan also
+  named, was first left out (its port 22 was closed) and then audited on
+  the operator's instruction of 2026-11-16 ("m1-mini, first audit").
 - [x] Fixtures and fixes for each new failure class, as in FSA2: classes
   M1–M12 and the residual class of the final m4 audit, each with a
   synthetic fixture and a test that failed before its fix.
@@ -2273,7 +2272,12 @@ as milestones of their own.
   =50c07e7cd=) have zero parse failures, record
   parse failures, panics, conversion failures, timeouts, AHR count
   mismatches, provenance and index-text failures, and no =unknown=,
-  =no-event= or orphan record. m1-mini is excluded (above).
+  =no-event= or orphan record.
+- [x] m1-mini (2026-11-16/17): 230 failures before; classes M13–M17 fixed.
+  After: no =unknown=, =no-event= or orphan record, no conversion failure
+  or timeout from a release build; one record parse failure remains, a
+  stray fragment that is corrupt in AntiGravity's own file (see "m1-mini,
+  first audit").
 
 *** Verification
 - test_name: just test-rust-package-focused ah-agents
@@ -2305,8 +2309,8 @@ SSH from m4 came back on 2026-10-23 (as =m1.local= and =m3.local=), and
 m1 and m3 were re-audited. m3 was clean. m1 showed one new class, M12 (a
 Codex rollout with multi-megabyte records whose line framing was
 quadratic), fixed in =06669fa41=; the m1 Codex audit from that build is
-clean. m1-mini is left out by the operator's decision (see "SSH, m1-mini
-and rerunning the audits").
+clean. m1-mini was audited later, on 2026-11-16 ("m1-mini, first
+audit").
 
 The FSA2m commits on =origin/agents=, in order: =76a976e87= (claim),
 =cbeb0daf5=, =3d894c80e= (M1), =1719d17a9= (M2, M3), =dbb81516f= (M10),
@@ -2334,10 +2338,9 @@ two pre-existing ah-agents failures").
 - *After (2026-10-23).* The dev-shell =ah= at =de9d1f84a= (ah 0.6.16), on
   m4, =nice -n 19 taskpolicy -b ah session-file audit --json --jobs 2=,
   all agents (1 h 44 min, exit 0, empty stderr).
-- *After on m1 and m3 (2026-10-23).* =nix build .#ah= fails at the
-  =agents= head
-  (=issues/2026-10-23-nix-build-of-ah-fails-on-the-patched-openssl-src-git-dependency.org=,
-  =d92f7435f=), so no closure was shipped: a cargo-built =ah= was copied
+- *After on m1 and m3 (2026-10-23).* =nix build .#ah= failed at the
+  =agents= head (the issue recorded in =d92f7435f=, fixed since by
+  =c56b25da9=), so no closure was shipped: a cargo-built =ah= was copied
   with =scp= into a =mktemp -d /tmp/fsa2m-audit.XXXXXX= directory on each
   host. Its only non-system libraries are the Nix store paths of
   onnxruntime 1.24.4 and libiconv 109.100.2, both already present on m1
@@ -2944,11 +2947,15 @@ a crashed writer, rollback journal; every byte of the directory compared)
 and one per store kind through
 =test_support::assert_reads_leave_store_untouched=.
 
-**** Side files left under =~/.cursor= on m4 (for the operator)
+**** Side files left under =~/.cursor= on m4 (removed 2026-11-16)
 
-The operator asked to see this list. Whether to clean the files up is the
-operator's decision; it is not an FSA2m task, and nothing below is waiting
-on it.
+The operator asked to see this list, and on 2026-11-16 had the 12 created
+pairs below deleted, exactly those files and nothing else. Before the
+deletion each =-wal= was checked to be still 0 bytes and each =-shm= 32
+KiB, and no process held a =store.db= under =~/.cursor/chats= open; each
+of the 12 directories now holds only its =store.db=. The 8 rewritten
+=-shm= files (the second list) were left in place: they are Cursor's own
+WAL indexes.
 
 During the M6 survey on 2026-10-22, before the Cursor reader existed in its
 final form, the implementation agent opened m4's Cursor CLI stores
@@ -3026,15 +3033,119 @@ unchanged. The Verification run at =996aed25d= passes (1,763 of 1,763).
   checks the preload value wherever the variable actually reaches the
   protected shell.
 
-Outside FSA2m's scope, and open: the browser cookie readers open browser
-profiles with the plain read-only open and can create or write
-=-wal=/=-shm= there. Recorded as
-=issues/2026-10-23-browser-cookie-readers-can-create-or-write-sqlite-side-files-in-browser-profiles.org=
-(=eb766d4c2=); the operator decides separately whether to fix it. So is
-=nix build .#ah=, which fails at the =agents= head on the patched
-=openssl-src= git dependency (since =c34e6994c=):
-=issues/2026-10-23-nix-build-of-ah-fails-on-the-patched-openssl-src-git-dependency.org=
-(=d92f7435f=). FSA2m worked around it for the m1 and m3 audits (above).
+Two issues FSA2m recorded are closed. The browser cookie readers opened
+browser profiles with the plain read-only open and could create or write
+=-wal=/=-shm= there (recorded in =eb766d4c2=); on the operator's
+instruction of 2026-11-16 =0795c0251= opens every cookie store with
+=ForeignOpenMode::NoSideFiles=, with tests that fail before the fix. =nix
+build .#ah= failed at the =agents= head on the patched =openssl-src= git
+dependency (since =c34e6994c=, recorded in =d92f7435f=); =c56b25da9=
+fixed it (the fork made public, its stray =[workspace]= dropped, its hash
+added), verified on x86_64-linux. On m4 (aarch64-darwin) a build of
+=.#ah= vendored the patched =openssl-src= and built every dependency
+derivation without error; it was stopped at the operator's request during
+the final =agent-harbor-cli= compile, to free m4. Both issue files are
+deleted.
+
+**** m1-mini, first audit (2026-11-16)
+
+The operator had m1-mini audited for the first time (read-only, debug
+build of =ah 0.6.17-dev= at =origin/agents= ~=0795c0251=;
+=fsa2m-m1-mini.json=). It had 230 failures and 216 =unknown= records in
+five classes new to the fleet, M13–M17. Each was surveyed in place (key
+paths, value kinds, lengths; enum-like values such as =synthetic_reason=
+and leading tag names; no content), reduced to a synthetic fixture, and
+fixed. The audit also gained a structural class for the refusal that was
+=other=.
+
+- *M13, the conversion refusal was =other=.* The conversion's R2 refusal
+  ("parsed no conversation events …") was a plain error, so the audit
+  classed all 228 conversion failures =other=. It is now the typed
+  =session_import::NoConversationEvents=, classed
+  =convert:no-conversation-events:unrecognized-records= or
+  =…:all-known-records= (=session_audit::error_class=). Tests:
+  =session_audit::tests::error_classes_never_carry_messages=, and the
+  integration test below (its unknown-only Grok file).
+- *M14, Grok 1.0.77 transcripts without a prompt* (125 sessions, all
+  =conversion-failure other=). 1.0.77 writes =chat_history.jsonl= with its
+  =system= record when a session starts; 125 transcripts held only it.
+  Grok's line vocabulary was not pinned, so the conversion refused instead
+  of calling the session empty. Fix: =convert_lines= pins Grok's
+  vocabulary (every record understood and none converted is
+  =EmptySession=). Found with it: 1.0.77 writes context for the model as
+  =user= records (=synthetic_reason= =system_reminder= 140,
+  =compaction_meta= 4, =task_completed= 2, =project_instructions= 1, and
+  =<user_info>= environment blocks without one); they converted as
+  prompts, so 121 more sessions (system + reminder) held a fake prompt.
+  =grok::user_record_kind= makes them =injected-context= /
+  =instructions=; a =compaction_meta= summary still converts; an unknown
+  =synthetic_reason= is =Unknown=. Test:
+  =grok::tests::fsa2m_synthetic_user_records_are_not_prompts=.
+- *M15, Muse sessions that only ran =/usage=* (103 sessions, 1.4.14 95 and
+  1.4.8 8, =conversion-failure other=). =command.invoked= (a TUI slash
+  command by name; all 103 were =/usage=) was =Unknown=, so the session was
+  not header-only. Now =ui-notice= (like Claude Code's
+  =system/local_command=); =session.resource_pressure.observed= (5) is
+  =telemetry=; a =reasoning_committed= run event (3) is
+  =unreadable-reasoning= without =text= (every one on m1-mini) and a
+  thinking message with it. Test:
+  =muse::tests::fsa2m_command_pressure_and_reasoning_records_are_decided=.
+- *M16, Claude Code session-state records* (=unknown=, 1.0.0 as recorded
+  and 2.1.272–2.1.312): =custom-title= and =tools-used=
+  =session-metadata= (both added to =CLAUDE_RECORD_TYPES=),
+  =attachment/session_cron_carry= =runtime-state=,
+  =attachment/bash_output_audience_note= =injected-context=. Fixture
+  =crates/ah-agents/tests/fixtures/claude-code/fsa2m-m1-mini-session-state-records.jsonl=;
+  test =claude_code::tests::fsa2m_m1_mini_session_state_records_name_their_reason=.
+- *M17, AntiGravity =BROWSER_SUBAGENT=* (2 =unknown=): the result of the
+  planner's =browser_subagent= call; added to =TOOL_RESULT_TYPES=. Test:
+  =agy::tests::fsa2m_a_browser_subagent_step_answers_its_call=.
+
+All five were checked to fail with their fix reverted (ah-agents: 4 of 4
+new tests fail). Through the real audit:
+=tests/session_file_audit.rs=
+=fsa2m_m1_mini_sessions_without_a_turn_are_empty_and_records_are_decided=.
+Docs: the Grok, Muse, Claude and AntiGravity format documents.
+
+Not fixed, by design:
+- *AntiGravity =malformed-json=, 1 record.* A =transcript_full.jsonl=
+  line 267 lines before the end of a file last written four months ago is
+  a 27-byte fragment: the tail of a nested JSON object, preceded by a
+  valid record and followed by the next =step_index= with no gap. The file
+  is complete (newline-terminated) and not being written; the fragment is
+  stray bytes agy wrote, genuinely corrupt, and correctly counted as one
+  record parse failure (the session's other records convert). The same
+  conversation's lossy =transcript.jsonl= copies hold three more torn
+  records (a record's head lost, the tail of its =content= left, one
+  =step_index= missing); they are lower-ranked copies, not audited.
+- *Codex 0.160.0 timeout, 1 session* (debug build, 600 s): environmental,
+  not a converter class. The rollout is 786 MB, 107,775 lines, its
+  largest record 24 MB (118 records over 1 MB: 102
+  =custom_tool_call_output=, 16 =item_completed= CommandExecution), so it
+  is M12's shape at 1.7× M12's size, and M12's file read in 49 s from a
+  release build. Rerun with =--agents codex --file-timeout-secs 7200=
+  (same debug build, =nice -n 19 taskpolicy -b=,
+  =fsa2m-m1-mini-after-codex-7200s.json=): 0 failures, 92 sessions, the
+  whole Codex audit in 2,411 s. A =sample= of the worker on that file
+  (function names only) showed no dominant frame: =serde_json=
+  (de)serialization, debug-build =precondition_check= frames and slice
+  iteration spread thin, and the newline search (=Iterator::position=,
+  M12's hot frame) a small share. The worker had about a third of a core
+  under =taskpolicy -b= (7 CPU-minutes in 22 wall-minutes). As in M12's
+  note, only a release build's timeout counts, and the release build
+  passes: m1-mini's installed =ah 0.6.17= (Nix, channel =release=) ran
+  =--agents codex= with the default 600 s limit on 2026-11-17 (same
+  =nice=/=taskpolicy=, scratch =TMPDIR=; =fsa2m-m1-mini-after-codex-release.json=):
+  92 sessions, 1.03 GB, 0 failures, 0 timeouts, 213 s for the whole
+  Codex audit, exit 0, empty stderr.
+
+Re-audit (=fsa2m-m1-mini-after.json=, debug build of this change,
+=--agents grok,muse,anti-gravity,claude-code,codex=, default limits,
+70 min): *2 failures* (230 before): the AntiGravity fragment above and the
+Codex timeout, which the release build clears (above); 0 =unknown=, 0 =no-event=, 0 orphans, 0 conversion
+failures. grok 254 sessions, 246 empty, 0 failures; muse 1.4.14 95/95
+empty, 1.4.8 8 of 9 empty, 0 failures. No key or value of either after
+report holds a =/=, =\=, =~= or quote.
 
 **** SSH, m1-mini and rerunning the audits
 
@@ -3042,15 +3153,13 @@ profiles with the plain read-only open and can create or write
   forwarded agent socket of 2026-10-23); the after audits above ran through
   them. The plain =m1= alias routes over NetBird and times out; that SSH
   configuration is being fixed outside FSA2m.
-- *m1-mini is excluded by the operator's decision* (fsa-mgr, 2026-10-23:
-  "Leave m1-mini out: its port 22 is closed, and its audit is the
-  operator's decision."). It has never been audited. Whether and when to
-  audit it is the operator's call, not an FSA2m task; a class such an
-  audit finds would be new work.
+- *m1-mini* was left out on 2026-10-23 (port 22 closed) and audited on
+  2026-11-16 at the operator's instruction, once its port 22 answered
+  ("m1-mini, first audit"). It is reached as =m1-mini= (=m1-mini.local=).
 
-To rerun the macOS audits from m4 while =nix build .#ah= is broken
-(=issues/2026-10-23-nix-build-of-ah-fails-on-the-patched-openssl-src-git-dependency.org=),
-copy a cargo-built binary, as the after audits did:
+To rerun the macOS audits from m4, copy a cargo-built binary, as the after
+audits did, or use the host's installed release =ah= when it is recent
+enough (m1-mini's Codex check did):
 
 #+begin_src sh
 # On m4: build ah (all the hosts are arm64 macOS).
@@ -3074,7 +3183,7 @@ done
 #+end_src
 
 Use a release build: a debug build times out on large files (see M12).
-Once =nix build .#ah= works again, the before audit's method also works:
+Since =c56b25da9=, the before audit's method also works again:
 =nix copy --no-check-sigs --to ssh-ng://<host>= of the closure, then the
 same audit command. Check each report as Round F did (no =/=, =\=, =~= or
 quote in any key or value) before using it.
@@ -6820,8 +6929,8 @@ Tests (gpu-server-002, the recipes' ephemeral PostgreSQL,
   package was left out to keep the build small under the disk limit).
 ** FSA12: Tenant-scoped personal chat history
 :PROPERTIES:
-:status: planned
-:depends_on: FSA5
+:status: in_progress
+:depends_on: FSA5 SDS3
 :complexity: large
 :END:
 
@@ -6830,8 +6939,64 @@ of the same model (tenant zero), so data migrates cleanly from the commercial
 platform to a local deployment and back, and the commercial platform can be
 licensed on-premise.
 
+*Operator decisions (2026-11-17, Zahary Karadjov)*, answering the spec
+phase's questions:
+- *PostgreSQL content store:* PostgreSQL's own full-text search
+  (=tsvector=/=tsquery= with GIN indexes) is the counterpart of SDS3's FTS5;
+  plaintext search on the server is acceptable, the stronger privacy need
+  being the local deployments'.
+- *Authoritative requirement: one PostgreSQL database per tenant*, not
+  shared tables with RLS, so that moving a tenant to an on-premise
+  PostgreSQL stays simple and a tenant's database can be encrypted with keys
+  the team cannot read (an AgentHarborOS confidential VM,
+  Sensitive-Store-Key-Custody.md). Recorded in Hosted-Tenant-Isolation.md
+  "Planned: one PostgreSQL database per tenant", with every conflict with
+  the shared-table design. An earlier statement exists only for
+  confidential organizations: the platform repo's
+  =specs/Confidential-Per-Org-Databases.decisions.md= (2026-10-09, Draft;
+  milestones CPO.M0–M9), first written here as Credential-Automation M25
+  (=e72f3290f23d=) and moved out (=7782da47769d=).
+- *Interim scope:* FSA12 builds the SDS3-independent parts now; the content
+  routes keep their =501= on multi-tenant servers; SDS3 added to
+  =depends_on=.
+- *Visibility per member:* each member sees only their own chats; coding
+  sessions follow the session search's team filter.
+- *Keys: accepted.* Per-tenant history keys on the commercial platform
+  arrive with the per-tenant database; the history-key table
+  (=tenant_history_keys=) stays dropped (Encrypted-Chat-History-Database.md
+  "Keys").
+- *=pg_trgm=: yes.* The PostgreSQL content store requires the =pg_trgm=
+  extension for substring search (Encrypted-Chat-History-Database.md "The
+  PostgreSQL content store").
+- *Moves from OSS into the hosted platform wait for per-tenant databases:*
+  no import path is built into today's shared tables (Tenant-Data-Moves.md
+  Overview, Implementation Status, Open Questions).
+- *The database lift between commercial deployments* belongs to the
+  platform repo's =specs/Platform-On-Prem-Migration.md=;
+  Tenant-Data-Moves.md covers only moves between OSS and commercial
+  deployments and points to it.
+- *Exports to OSS wait for per-tenant databases too* (operator decision,
+  2026-11-17, relayed by the fleet manager): no export path is built from
+  today's shared tables, so a commercial tenant's data moves to OSS only
+  from its own database (Tenant-Data-Moves.md).
+- *The lift amendment* is drafted in the platform repo's
+  =specs/Platform-On-Prem-Migration.md= § "Tenant database lift" (operator
+  instruction, 2026-11-17; drafted 2026-11-18 at platform =7ca1f49e=), as a
+  draft awaiting approval, with CPO.M8 widened to every tenant.
+
+*Manager decisions (2026-11-17, fsa-mgr; reversible)*:
+- *Membership re-check: yes.* The member transaction
+  (=Database::begin_tenant_member_tx=) re-checks the member's active
+  membership of the organization inside the transaction, as the vault's
+  transaction (=begin_vault_tx=) does, instead of relying on the tenant
+  middleware alone.
+- *Single-user owner on PostgreSQL:* a single-user server on PostgreSQL
+  writes its configured single user as =owner_user_id=, and a migration
+  step moves existing empty-owner rows to that user. The owner rule stays
+  strict (=owner_user_id <> ''=).
+
 *** Deliverables
-- [ ] Spec first (Encrypted-Chat-History-Database.md §7.1,
+- [-] Spec first (Encrypted-Chat-History-Database.md §7.1,
   Fleet-Session-Archive.md §4 "Tenancy and dialect",
   Hosted-Tenant-Isolation.md, Proposed-Database-Schema.md): the personal
   chat-history store is tenant-scoped. Every query names =org_id= and runs
@@ -6839,20 +7004,220 @@ licensed on-premise.
   cursors, sync state, FTS snapshots, history model) get PostgreSQL versions
   with the forced RLS floor and a Hosted-Tenant-Isolation class entry; the
   history keys are per tenant (the daemon's master key is tenant zero's).
-- [ ] Spec draft, for operator approval: moving a tenant's data between an
+  Drafted 2026-11-16, revised 2026-11-17 for the operator's decisions, reviewed by an
+  agent 2026-11-17 (Implementation Details); the keys amendment was
+  accepted by the operator 2026-11-17.
+- [-] Spec draft, for operator approval: moving a tenant's data between an
   OSS deployment and the commercial platform (hosted or on-premise), in
-  both directions.
-- [ ] Code: =/api/v1/chat-history/*= and =/api/v1/history/*= served on a
-  multi-tenant server, scoped to the caller's tenant; the =501= of
-  =open_store_for_state= removed.
-- [ ] Tests: two tenants on PostgreSQL never see each other's chat history
-  through any route of either tree (replacing the =501= proof in
-  =search_is_scoped_to_the_callers_tenant=); single-user behaviour unchanged.
+  both directions. Drafted 2026-11-16 as
+  [[file:../specs/Tenant-Data-Moves.md][specs/Tenant-Data-Moves.md]] (Draft — awaiting operator approval); revised
+  2026-11-17 with the database lift between commercial deployments, then
+  revised again for the operator's decisions of 2026-11-17: imports into
+  the commercial platform wait for per-tenant databases, and the lift moved
+  out to the platform repo's =specs/Platform-On-Prem-Migration.md=.
+- [X] Code, SDS3-independent (now): the sync-state tables in both dialects
+  with =org_id= and =owner_user_id=, their hosted posture, the store's
+  tenant and member scoping, and =open_store_for_tenant= on a single-user
+  server; the content routes still =501= on a multi-tenant server.
+  Implemented and reviewed 2026-11-17, landed on =agents= in
+  =26bf19f5a6c6= (Implementation Details, "Code phase").
+- [x] The manager decisions of 2026-11-17: the member transaction re-checks
+  membership, and a single-user server on PostgreSQL writes its configured
+  user as the owner, with existing empty-owner rows migrated to it. — Done
+  2026-11-18: =TenantTransactionContext::active_member= (the hosted provider
+  runs the vault's =org_members= query inside the signed transaction; a
+  removed member gets =MembershipInactive=, =403=); the store maps the
+  single-user scope to =SINGLE_OWNER_PRINCIPAL= (=single-user=) on
+  PostgreSQL. No empty-owner row can exist to migrate: the PostgreSQL
+  relations carried the CHECK from their creation. Tests:
+  =chat_history_sync_state_tenant_pg= (real memberships; a removed member is
+  refused, another keeps access) with =hosted_rls_boot= 34/34;
+  =single_owner_postgres= (the owner principal is stored, no =''= row);
+  =chat_history_sync_state= 3/3.
+- [ ] Code, after SDS3: the PostgreSQL =conversations= relation with
+  full-text search, replacing =chat_sessions= and =chat_blind_index= there;
+  =/api/v1/chat-history/*= and =/api/v1/history/*= served on a multi-tenant
+  server, scoped to the caller's tenant, team and own chats; the =501= of
+  =open_store_for_tenant= (formerly =open_store_for_state=) removed.
+- [ ] Tests: two tenants, and two members of one tenant, on PostgreSQL never
+  see each other's chat history or sync state through any route of either
+  tree (replacing the =501= proof in =search_is_scoped_to_the_callers_tenant=
+  once the content routes are served); single-user behaviour unchanged.
 
 *** Verification
-- test_name: cargo nextest run -p ah-rest-server --test session_search_server
-  description: Every chat-history and history route tenant-scoped on PostgreSQL; nothing answers 501
+- test_name: cargo nextest run -p ah-rest-server --test chat_history_sync_state_tenant_pg
+  description: SDS3-independent. Through the real request login, two tenants and two members of one tenant each read and write only their own sync-state rows; a write naming another tenant or member, a copied row and a row moved by an UPDATE are refused by the floor or the owner policy; each new relation has the converged catalog posture (the real hosted boot's acceptance and its drift refusals are =hosted_rls_boot='s, below)
+  status: passing 2026-11-17 on gpu-server-002, uncommitted tree on =ad46d9264b6f=; 1 of 1 passed (run with the =ah-rest-server= lib and =hosted_rls_boot= tests below, 17 of 17)
+- test_name: cargo nextest run -p ah-rest-server --test hosted_rls_boot -E 'test(/hosted_chat_history_sync_state_is_isolated_per_tenant_and_member|hosted_server_refuses_drifted_signed_request_tenant_relation|hosted_server_boots_against_forced_rls_postgres/)'
+  description: SDS3-independent. The cross-tenant and cross-member negative tests of the seven sync-state relations through the real request login, signed with the platform's context functions; the real hosted boot accepts the converged posture and refuses each relation unforced, without its owner policy, with it PERMISSIVE, scoped to PUBLIC, with a widened predicate, or with a TRUNCATE grant
+  status: passing 2026-11-17 on gpu-server-002, uncommitted tree on =ad46d9264b6f=; 3 of 3 passed
+- test_name: cargo nextest run -p ah-cli --test session_search_server
+  description: After SDS3. On a multi-tenant server every chat-history and history read route answers each caller with its tenant's coding sessions (team-scoped) and its own chats only; nothing answers 501 (=search_is_scoped_to_the_callers_tenant=, whose 501 block this replaces; the entry this replaces named =ah-rest-server --test session_search_server=, which does not exist; the suite is =ah-cli='s)
   status: pending
+- test_name: cargo nextest run -p ah-rest-server --test chat_history_tenant_scope_pg
+  description: After SDS3. Two tenants and two members on PostgreSQL through the real request login; every route of both trees returns only the caller's rows, another tenant's id answers as a missing one, and the tsquery search finds what FTS5 finds for the same corpus
+  status: pending
+
+*** Implementation Details
+*Spec phase, 2026-11-16 and 2026-11-17, gpu-server-002 (worktree
+=session-archive-fsa12=, branch =fsa12-spec=; reviewed by an agent and
+landed on =agents= 2026-11-17).*
+Designed against SDS3's store (=history.sqlite=, =Fts5HistoryStore=), not the
+blind index SDS3 removes (operator decision 2026-11-12). Amendments:
+- Encrypted-Chat-History-Database.md: §7.1 points to Planned Changes
+  "Tenant-scoped history (FSA12)": the model (a history per tenant, a chat
+  per member; tenant zero and its one member are the single-user case); the
+  visibility rule (=owner_user_id= on every row, =''= for the tenant's coding
+  sessions and for a single-user deployment's one user; on PostgreSQL the
+  forced floor plus a RESTRICTIVE owner policy and a CHECK that keeps a
+  member's row from becoming tenant-wide); the routes (single-user as today;
+  multi-tenant =501= until the content store); the PostgreSQL content store
+  (=conversations= with a weighted =tsvector=, GIN, =pg_trgm= for substrings,
+  =ts_rank_cd= with recency, a =tsquery= target for =history::query= proven
+  equivalent to FTS5); the sync-state tables' PostgreSQL versions (=org_id=
+  and =owner_user_id= lead every key; SQLite gains defaulted columns and
+  keeps its keys); =org_id= constant, not implicit, inside a tenant's own
+  database, and why; keys (tenant zero's is the daemon's master key; a
+  commercial tenant's is its database's encryption key, which needs the
+  database per tenant). The 2026-11-16 =tenant_history_keys= relation is
+  withdrawn: sealing rows per tenant in a shared database protects nothing
+  beside plaintext =tsvector= columns. The operator accepted this
+  amendment on 2026-11-17.
+- Fleet-Session-Archive.md §4 "Tenancy and dialect": the =501= bullet names
+  its FSA12 replacement; §8 records the PostgreSQL index decision.
+- Hosted-Tenant-Isolation.md: "Planned: tenant-scoped history (FSA12)" (the
+  seven sync-state relations, class R with the owner policy; the content and
+  move relations later); "Planned: one PostgreSQL database per tenant" (the
+  requirement, the earlier statement, the two planes, 17 conflicts); the
+  Summary and Open decisions point to it.
+- Proposed-Database-Schema.md: item 13, revised.
+- Tenant-Data-Moves.md (draft): item moves between OSS and commercial; the
+  database lift between commercial deployments (removed again after the
+  operator's decision of 2026-11-17, which gives the lift to the platform
+  repo's =specs/Platform-On-Prem-Migration.md=); per-member identity mapping
+  (a commercial → OSS move carries exactly the exporting member's chats).
+
+Not settled by SDS3: how it derives =history.sqlite='s SQLCipher key (FSA12
+needs it derived from tenant zero's key). Not settled here: the key
+management of tenant databases, how today's shared tenants become
+tenant databases (Hosted-Tenant-Isolation.md Open decisions), and the owner
+of a single-user server's chats on PostgreSQL, where the CHECK refuses =''=
+(Encrypted-Chat-History-Database.md, "Visibility").
+
+Code plan, SDS3-independent part (implemented 2026-11-17, "Code phase"
+below; the database-per-tenant items wait):
+- fits today's shared hosted database: forward migrations in both dialects
+  for the seven sync-state tables (=org_id=, =owner_user_id=; PostgreSQL
+  CHECK and keys; SQLite defaulted columns); =ah-migrate= convergence (the
+  floor, the owner policy, =REQUEST_SIGNED_TENANT_TABLES=), the boot checks
+  and the guardrail classification; the signed org-and-member transaction
+  for these relations;
+- independent of the database layout: the store's queries naming the tenant
+  and the owner (=chat_history/sync.rs=, =profile_throttle.rs=, =status.rs=),
+  the SQLite refusal of another tenant or member, =open_store_for_tenant=
+  with the request's tenant and member on a single-user server, and the
+  tenant passed to =index_recorded_sessions= instead of tenant zero;
+- waits for the database per tenant: per-tenant key handling, pool
+  selection by tenant, and a tenant data move's import into the commercial
+  platform (the lift between commercial deployments is the platform repo's,
+  operator decision 2026-11-17).
+
+*Code phase, SDS3-independent part, 2026-11-17, gpu-server-002 (worktree
+=session-archive=, branch =session-archive= at =origin/agents=
+=ad46d9264b6f=; not committed, a review agent commits).*
+- Migration =20261117000100_chat_history_sync_state_tenancy= in both
+  dialects, pinned in the checksum manifest. SQLite: each of the seven
+  sync-state tables created when absent, in the store's shape
+  (=chat_backfill_cursors= with its HBR3 and HBR7 columns inline), then
+  =org_id= (default tenant zero) and =owner_user_id= (default =''=) added;
+  keys unchanged. PostgreSQL: the seven tables with =org_id= and
+  =owner_user_id= leading every key (the =session_id= unique key and the
+  listings' foreign key too) and the CHECKs =length(org_id) > 0= and
+  =owner_user_id <> ''=. The dev range check
+  (=--range origin/dev..<a temporary commit of the migrations> --target
+  origin/dev=) reports nothing for the new files; it still refuses the
+  earlier =agents= migrations it refused before (not this change's).
+- =ah-local-db=: =HistoryScope= (=chat_history/scope.rs=); the store
+  carries one (tenant zero's one member by default) and
+  =EncryptedChatHistoryStore::for_scope= refuses any other over SQLite
+  (=ChatHistoryError::ScopeRefused=). Every statement over the seven tables
+  in =chat_history/sync.rs=, =status.rs=, =profile_throttle.rs= and the
+  cursor statements of =chat_history.rs= names =org_id = ? AND
+  owner_user_id = ?=, and every insert writes them. =ensure_schema= adds the
+  two columns with the migration's text on an unmigrated pool.
+  =Database::begin_tenant_member_tx= and
+  =TenantTransactionContext::establish_member= (default: refuse) are the
+  signed organization-and-member transaction.
+- =ah-migrate=: the seven relations in =REQUEST_SIGNED_TENANT_TABLES=
+  (S/I/U/D) and =converge_history_owner_policy= (RESTRICTIVE
+  =ah_history_owner= for the request role). =ah-rest-server=: the same seven
+  in =REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES=, the owner policy checked
+  exactly at boot (=RelationAccess::member_owner=); the hosted context
+  adapter's =establish_member= (=set_user_context=), exposed as
+  =dependencies::platform_tenant_transaction_context=.
+- Routes: =open_store_for_tenant= replaced =open_store_for_state= (the
+  request's =TenantContext= and member; =403= for another scope over
+  SQLite, and for a multi-tenant credential that names no user); the
+  multi-tenant =501= stays, =POST /api/v1/history/sync= stays daemon-only;
+  =index_recorded_sessions= takes the store's tenant.
+- The platform guardrail needs no change: it classifies the seven forced
+  relations from the catalog. Registered the new PostgreSQL test binary in
+  the shared-pgcrypto test group (=.config/nextest.toml= and
+  =crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs=).
+- Spec amendments: Encrypted-Chat-History-Database.md (Implementation
+  Status row; "Routes": the member and the =403= refusals; "Sync state":
+  the migration, the owner policy's name, the PostgreSQL account CHECK, the
+  signed member transaction, the tables existing before the store first
+  opens, the predicates); Hosted-Tenant-Isolation.md ("Planned:
+  tenant-scoped history": landed for the seven relations, how each of the
+  four items is met, the member transaction); Fleet-Session-Archive.md §4
+  "Tenancy and dialect" (the sync-state bullet).
+- Test runs, 2026-11-17 on gpu-server-002, through
+  =just test-rust-package-focused= (the last =ah-cli= rerun through the
+  same scripts in the checkout's cached dev-shell environment, while
+  another process held the Nix store's GC lock), =CARGO_BUILD_JOBS=4=:
+  - =ah-local-db --test chat_history_sync_state --test migration_policy=:
+    9 of 9 (the new =test_sqlite_sync_state_is_tenant_zero_members_only=;
+    the HBR7 column test now also drops and re-adds the two columns; the
+    checksum manifest pin);
+  - =ah-local-db --lib --test account_limits_store=, filter
+    =test(/chat_history|browser_profile_throttle/)=: 85 of 85 (the scope
+    unit tests; the AL13 throttle test now expects the cursor table from
+    the migrations, empty);
+  - =ah-rest-server --lib --test chat_history_sync_state_tenant_pg --test
+    hosted_rls_boot=, filter on the chat history, the sync state and the
+    two boot tests: 17 of 17 (13 lib tests, the two new route tests among
+    them; =chat_history_sync_state_tenant_pg= 1; =hosted_rls_boot= 3);
+  - review rerun of the whole =hosted_rls_boot= binary with
+    =chat_history_sync_state_tenant_pg=: 34 of 34, with two tests excluded
+    because they overflow their test thread's stack on =ad46d9264b6f= with
+    or without this change
+    (=issues/2026-11-17-hosted-rls-boot-badge-relations-test-overflows-its-stack.org=).
+    Unexcluded, the first abort skips its fixture's release and every later
+    hosted test fails at =run_migration= with =PlatformMigration=;
+  - =ah-rest-server --test history_delivery=: 7 of 7;
+  - =ah-cli= =chat_history_account_key_migration_e2e=,
+    =chat_history_sync_state_e2e=, =chat_history_status_e2e=,
+    =chat_history_backfill_outcomes_e2e= and
+    =session_search_server::search_is_scoped_to_the_callers_tenant= (the
+    multi-tenant =501= proof): 35 of 37. The two failures:
+    =e2e_status_lists_archive_accounts_and_no_email_key_kinds=, whose
+    fixture inserted a =chat_sync_listings= row without a column list (now
+    named; the store and older releases always name the columns), and
+    =backfill_resumes_after_throttle=, whose run 2 must start within the
+    stand-in host's 2 s throttle window and started after it, with /home
+    down to 33 GB and other builds running (the load sensitivity HBR3's
+    review recorded). Both re-run: 2 of 2;
+  - the dev range check: nothing reported for the new migrations;
+  - not run: =cargo-test-catalog --test nextest_resource_config_tests=,
+    which builds every shared-pgcrypto target with =--no-run= (against the
+    host's disk rule); the new binary's registration there and in
+    =.config/nextest.toml= is by the same selector text.
+  - =cargo clippy -p ah-local-db -p ah-migrate -p ah-rest-server --profile
+    test --lib= with the changed test targets, and =cargo clippy -p ah-cli
+    -p cargo-test-catalog= on the three changed test targets, both
+    =-D warnings=: clean. =rustfmt --check= on every changed Rust file:
+    clean.
 
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:

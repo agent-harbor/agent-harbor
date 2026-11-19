@@ -1299,7 +1299,7 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
 /// AH-managed home, where such an agent writes nothing, and the session's
 /// transcript content never reached the event store.
 use crate::record_native_sessions::{
-    listing_recorded_native_sessions, prepare_native_session_lease,
+    launch_fork_of, listing_recorded_native_sessions, prepare_native_session_lease,
 };
 
 fn watcher_env_with_agent_home(
@@ -1943,6 +1943,8 @@ mod session_metadata_tests {
             follow_native_session: None,
             follow_native_session_in_place: false,
             resume_native_session: None,
+            fork_native_session: None,
+            fork_native_origin: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -1963,6 +1965,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            ah_version: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -3272,6 +3275,41 @@ fn session_event_from_spend_signal(
             ),
         )),
         _ => None,
+    }
+}
+
+/// Keeps one `BudgetCircuitBreakerTripped` per tripped ceiling and window
+/// epoch in a session's recording (`specs/Spend-Circuit-Breakers.md`
+/// § "`SessionStatus::PausedByBudget`").
+///
+/// While the session is paused, every retry its agent makes is refused by the
+/// turn gate, and every refusal raises the breaker signal again. Only the
+/// first is a pause: the others would append the same trip to the timeline
+/// and hand the server's coordinator the same pause once per retry. The key
+/// is the ceiling (scope, window, unit and the limit in force, which an
+/// approval raises) and the start of the window the trip fell in, so a trip
+/// after an approval, or in the next calendar window, is written. Other
+/// events pass.
+#[derive(Debug, Default)]
+struct BudgetTripDedupe {
+    written: std::collections::HashSet<String>,
+}
+
+impl BudgetTripDedupe {
+    /// Whether `event` is to be written: `false` for a trip already written.
+    fn admits(&mut self, event: &SessionEvent) -> bool {
+        let SessionEvent::BudgetCircuitBreakerTripped(trip) = event else {
+            return true;
+        };
+        let pause = trip.budget_pause();
+        let window_start = ah_domain_types::spend::SpendWindowKind::parse(&pause.window)
+            .map_or(0, |window| {
+                window.window_start_ms(i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX))
+            });
+        self.written.insert(format!(
+            "{}|{}|{}|{}|{}",
+            pause.scope, pause.window, pause.unit, window_start, pause.limit_value
+        ))
     }
 }
 
@@ -4917,6 +4955,37 @@ pub struct RecordArgs {
     )]
     pub resume_native_session: Option<String>,
 
+    /// The new native session the recorded agent forks into, under this id
+    /// its own arguments name (Claude Code's `--resume S --fork-session
+    /// --session-id F`), which the launcher read. The fork's transcript,
+    /// `F.jsonl`, opens with the copied history of the session it forks; the
+    /// recorder follows it from the fork's own records when it is new, born
+    /// during the launch and declares the launch's workspace
+    /// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant",
+    /// rule 4, the fork exception). Without it, the recorder reads the fork
+    /// from the recorded command's own arguments after its first `--` (the
+    /// `ah claude … --` passthrough). Hidden: plumbing between a launcher and
+    /// the recorder.
+    #[arg(
+        long = "fork-native-session",
+        value_name = "ID",
+        hide = true,
+        requires = "agent_software",
+        conflicts_with_all = ["follow_native_session", "resume_native_session"]
+    )]
+    pub fork_native_session: Option<String>,
+
+    /// The session the `--fork-native-session` fork copies (Claude Code's
+    /// `--resume S`), whose records open the fork's transcript and may
+    /// declare it. Hidden: plumbing between a launcher and the recorder.
+    #[arg(
+        long = "fork-native-origin",
+        value_name = "ID",
+        hide = true,
+        requires = "fork_native_session"
+    )]
+    pub fork_native_origin: Option<String>,
+
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
     /// queue, with backoff reminders) or `auto_background`. Overrides
@@ -5013,6 +5082,15 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The version line of the `ah` binary that runs this recorder, as
+    /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
+    /// `long_version_string`): the live viewer's leader-mode row and its
+    /// version popup show it (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ12). Set in process by that binary, never a flag; `None`
+    /// reads `unknown`.
+    #[arg(skip)]
+    pub ah_version: Option<String>,
 
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
@@ -9073,7 +9151,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             args.resume_native_session.as_deref(),
         )?
         .map(|plan| listing_recorded_native_sessions(plan, &args))
-        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+        .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -11611,6 +11690,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 let mut seen_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_modifying_tool_use_ids = std::collections::HashSet::<String>::new();
                 let mut seen_tool_result_ids = std::collections::HashSet::<String>::new();
+                // One trip event per tripped ceiling and window epoch.
+                let mut budget_trips = BudgetTripDedupe::default();
                 // Trace log for debugging snapshot correlation
                 let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
                 let mut trace_idx: u32 = 0;
@@ -11845,7 +11926,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 .send(session_event_from_rate_limit_absorbed(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
-                            if let Some(event) = session_event_from_spend_signal(&data) {
+                            if let Some(event) = session_event_from_spend_signal(&data)
+                                .filter(|event| budget_trips.admits(event))
+                            {
                                 let _ = llm_request_event_tx.send(event);
                             }
                         }
@@ -11976,7 +12059,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 args.resume_native_session.as_deref(),
             )?
             .map(|plan| listing_recorded_native_sessions(plan, &args))
-            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+            .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
             None => None,
         };
 
@@ -12905,6 +12989,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        // The version item and the version popup (SVSB-AREQ12): the `ah`
+        // binary's version, this process's daemon, and the agent CLI's
+        // version the launcher probed.
+        switchable.set_version_sources(crate::view_model::version_popup::VersionSources {
+            local: args
+                .ah_version
+                .as_deref()
+                .map(crate::view_model::version_popup::LocalVersion::from_version_line),
+            daemon_pid_file: None,
+            agent_software: facts.agent_software,
+            agent_version: args.agent_version.clone(),
+        });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
             args.remote_usage.as_ref(),
@@ -13045,11 +13141,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // exited, or `keys:close-session-to-dashboard`). Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
-    // A task-manager Stop is an explicit cancellation request. The recorded
-    // child commonly exits nonzero after SIGTERM/SIGKILL; preserve that exit
-    // code in the emitted lifecycle event, but do not make the recorder
-    // wrapper itself fail after it successfully honored the request.
-    let mut task_manager_termination_requested = false;
+    // A task-manager Stop is an explicit cancellation request: the signal
+    // that asked for it, the first one when the stop escalated (`SIGTERM`,
+    // then `SIGKILL`). The recorded child's own exit code is still what the
+    // emitted lifecycle event carries; the recorder itself reports the run
+    // interrupted with the stop signal's conventional code (`128 + N`,
+    // [`RequestedStopExit`]).
+    let mut task_manager_stop_signal: Option<u32> = None;
     // Why this recorder ended its agent, if it did: the terminal status it
     // emits reads it (`settle_terminal_status`, NI-OD5).
     let mut recorder_stop: Option<RecorderStop> = None;
@@ -13992,7 +14090,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                                task_manager_termination_requested = true;
+                                task_manager_stop_signal.get_or_insert(sig);
                                 recorder_stop.get_or_insert(RecorderStop::Requested);
                                 arm_recorded_child_termination(
                                     &mut session,
@@ -14017,7 +14115,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                                    task_manager_termination_requested = true;
+                                    task_manager_stop_signal.get_or_insert(sig);
                                     recorder_stop.get_or_insert(RecorderStop::Requested);
                                     termination_deadline = None;
                                 }
@@ -14586,7 +14684,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     || (resume_watch.is_some()
                                         && !stand_down_cancelled
                                         && recorder_stop.is_none()
-                                        && !task_manager_termination_requested) =>
+                                        && task_manager_stop_signal.is_none()) =>
                             {
                                 // The agent was asked to quit for an upgrade: its end
                                 // is the hand-over, not the session's. No follower, no
@@ -15445,9 +15543,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4): redraw what shows it.
-        needs_redraw |=
-            viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
+        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
+        // flags are taken (`|`, not `||`), so neither is left set.
+        needs_redraw |= viewer_setup
+            .as_ref()
+            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
 
         if needs_redraw {
             frame_pacer.request();
@@ -16042,15 +16143,83 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     validate_recorded_process_exit(
         exited,
         esc_exit_requested,
-        task_manager_termination_requested,
+        task_manager_stop_signal,
         process_exit_code,
     )
 }
 
+/// How a recorder ends when its agent ended because the recorder was asked
+/// to stop it over its task-manager connection (`ah session stop`, a
+/// `TaskManagerMessage::Signal`): the run was interrupted, and `ah agent
+/// record` exits with [`Self::code`], the conventional status of a process
+/// ended by [`Self::signal`] (`128 + N`: 143 for `SIGTERM`, 130 for `SIGINT`,
+/// 129 for `SIGHUP`, 137 for `SIGKILL`), whatever the agent itself exited
+/// with (`specs/CLI/server.md` § "Signals and exit status", REC-AREQ1).
+///
+/// The code is the stop signal's, not the agent's: an agent may trap the
+/// signal and exit with any code of its own (or 0), or be killed by the
+/// supervisor's `SIGKILL` once its grace has run out, and neither says why
+/// the run ended. The session row is not decided here: an operator's
+/// `stopped` is kept (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 1), and a launch's settlement reads this end as no failure
+/// of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestedStopExit {
+    /// The signal number the stop request carried (the first, when it was
+    /// escalated).
+    pub signal: u32,
+    /// `128 + signal`, the status `ah agent record` exits with.
+    pub code: i32,
+}
+
+impl RequestedStopExit {
+    /// The end of a run stopped on request with `signal`.
+    pub fn for_signal(signal: u32) -> Self {
+        // Signal numbers are small; saturate rather than wrap a malformed one.
+        let code = i32::try_from(signal).map_or(i32::MAX, |signal| signal.saturating_add(128));
+        Self { signal, code }
+    }
+}
+
+impl std::fmt::Display for RequestedStopExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Process interrupted by a requested stop ({}): exit status {}",
+            signal_display_name(self.signal),
+            self.code
+        )
+    }
+}
+
+impl std::error::Error for RequestedStopExit {}
+
+/// The conventional name of the POSIX signal `number` a stop request
+/// carries, or `signal N` for one without a name here. The numbers are the
+/// ones the task-manager wire carries, the same on Linux and macOS.
+fn signal_display_name(number: u32) -> String {
+    match number {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        9 => "SIGKILL".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// What the recorder's run returns for how its agent ended.
+///
+/// - A user who closed the recorder (`esc_exit_requested`) gets success.
+/// - An agent whose exit was never observed is a failure.
+/// - A stop requested over the task-manager connection
+///   (`task_manager_stop_signal`) ends with [`RequestedStopExit`], whatever
+///   the agent exited with.
+/// - Otherwise exit 0 is success and any other code is reported as
+///   `Process exited with non-zero status: N` (the recorder exits 1).
 fn validate_recorded_process_exit(
     exited: bool,
     esc_exit_requested: bool,
-    task_manager_termination_requested: bool,
+    task_manager_stop_signal: Option<u32>,
     process_exit_code: Option<u32>,
 ) -> Result<()> {
     if esc_exit_requested {
@@ -16059,8 +16228,8 @@ fn validate_recorded_process_exit(
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
     }
-    if task_manager_termination_requested {
-        return Ok(());
+    if let Some(signal) = task_manager_stop_signal {
+        return Err(RequestedStopExit::for_signal(signal).into());
     }
     match process_exit_code {
         Some(0) => Ok(()),
@@ -16071,16 +16240,16 @@ fn validate_recorded_process_exit(
 
 #[cfg(test)]
 mod recorded_process_exit_tests {
-    use super::validate_recorded_process_exit;
+    use super::{RequestedStopExit, validate_recorded_process_exit};
 
     #[test]
     fn zero_exit_status_is_success() {
-        validate_recorded_process_exit(true, false, false, Some(0)).expect("zero exit succeeds");
+        validate_recorded_process_exit(true, false, None, Some(0)).expect("zero exit succeeds");
     }
 
     #[test]
     fn nonzero_exit_status_is_failure() {
-        let error = validate_recorded_process_exit(true, false, false, Some(42))
+        let error = validate_recorded_process_exit(true, false, None, Some(42))
             .expect_err("nonzero exit fails");
 
         assert!(
@@ -16091,7 +16260,7 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn missing_exit_event_is_failure() {
-        let error = validate_recorded_process_exit(false, false, false, None)
+        let error = validate_recorded_process_exit(false, false, None, None)
             .expect_err("missing exit fails");
 
         assert!(
@@ -16102,36 +16271,62 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
-        validate_recorded_process_exit(true, true, false, None)
+        validate_recorded_process_exit(true, true, None, None)
             .expect("user-requested exit succeeds");
     }
 
+    /// REC-AREQ1: a stop requested over the task-manager connection reports
+    /// the run interrupted with the stop signal's conventional code, whatever
+    /// the agent exited with: its own 143, a trapped 0 or 3, or the
+    /// supervisor's `SIGKILL` (137) after the grace.
     #[test]
-    fn task_manager_termination_accepts_nonzero_but_not_missing_exit() {
-        let log_dir = std::env::temp_dir().join("ah_tui_recorded_process_exit_logs");
-        std::fs::create_dir_all(&log_dir).expect("create test log directory");
-        let log_path = log_dir.join(format!(
-            "task-manager-termination-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let result = validate_recorded_process_exit(true, false, true, Some(143));
-        let missing = validate_recorded_process_exit(false, false, true, None);
-        std::fs::write(
-            &log_path,
-            format!("nonzero={result:?}\nmissing={missing:?}\n"),
-        )
-        .expect("write unique regression log");
+    fn requested_stop_reports_the_stop_signals_conventional_code() {
+        for agent_exit in [Some(143), Some(0), Some(3), Some(137)] {
+            let error = validate_recorded_process_exit(true, false, Some(15), agent_exit)
+                .expect_err("a requested stop is reported as interrupted");
+            assert_eq!(
+                error.downcast_ref::<RequestedStopExit>(),
+                Some(&RequestedStopExit {
+                    signal: 15,
+                    code: 143
+                }),
+                "agent exit {agent_exit:?}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "Process interrupted by a requested stop (SIGTERM): exit status 143"
+            );
+        }
+        for (signal, code) in [(1, 129), (2, 130), (9, 137), (31, 159)] {
+            let error = validate_recorded_process_exit(true, false, Some(signal), Some(0))
+                .expect_err("a requested stop is reported as interrupted");
+            assert_eq!(
+                error.downcast_ref::<RequestedStopExit>().map(|exit| exit.code),
+                Some(code),
+                "signal {signal}: {error:?}"
+            );
+        }
+        assert_eq!(RequestedStopExit::for_signal(u32::MAX).code, i32::MAX);
+    }
 
-        assert!(result.is_ok(), "log={}", log_path.display());
+    #[test]
+    fn requested_stop_still_requires_an_observed_exit() {
+        let missing = validate_recorded_process_exit(false, false, Some(15), None)
+            .expect_err("a requested stop still requires an observed process exit");
         assert!(
-            missing
-                .expect_err("a requested stop still requires an observed process exit")
-                .to_string()
-                .contains("did not exit cleanly"),
-            "log={}",
-            log_path.display()
+            missing.downcast_ref::<RequestedStopExit>().is_none(),
+            "{missing:?}"
         );
+        assert!(
+            missing.to_string().contains("did not exit cleanly"),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_close_wins_over_a_requested_stop() {
+        validate_recorded_process_exit(true, true, Some(15), Some(143))
+            .expect("closing the recorder is the user's own end");
     }
 }
 
@@ -20107,14 +20302,8 @@ mod daemon_session_client_migration_tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -20424,14 +20613,8 @@ mod daemon_session_client_migration_tests {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 started_at: Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
                 task_manager_sock: Some(task_manager_sock.clone()),
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
@@ -22308,6 +22491,27 @@ mod spend_signal_tests {
             }
             other => panic!("expected BudgetCircuitBreakerTripped, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_refused_retry_writes_no_second_trip_for_the_same_ceiling() {
+        let mut dedupe = BudgetTripDedupe::default();
+        let trip = |limit: u64, at_ms: u64| {
+            let mut tripped = signal(1);
+            tripped.limit = limit;
+            tripped.spent = 300_400;
+            tripped.recorded_at_ms = at_ms;
+            session_event_from_spend_signal(&tripped).expect("a trip event")
+        };
+        assert!(dedupe.admits(&trip(300_000, 1_800_000_000_999)));
+        // The agent's retries are refused against the same ceiling.
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_001_999)));
+        assert!(!dedupe.admits(&trip(300_000, 1_800_000_060_000)));
+        // An approval raised the ceiling: a trip of the raised one is new.
+        assert!(dedupe.admits(&trip(400_000, 1_800_000_120_000)));
+        // Warnings are never held back.
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
+        assert!(dedupe.admits(&session_event_from_spend_signal(&signal(0)).expect("a warning")));
     }
 
     #[test]

@@ -184,8 +184,10 @@ pub struct PolicyWeights {
     /// ([`AccountCandidate::overdue_target_seconds`]) replaces it for that
     /// account.
     pub overdue_target_seconds: f64,
-    /// `τ` of the overdue boost: its time constant, in seconds. Default 1
-    /// day (a hypothesis of experiment `X14`).
+    /// `τ` of the overdue boost: its time constant, in seconds. Default half
+    /// a day, the operator's choice of 2026-11-17 from the `X14` grid
+    /// (`specs/Credentials-Management.md` § Expiry-weighted ordering); the
+    /// one source of the default, which every site reads.
     pub overdue_tau_seconds: f64,
     /// The unused weekly share below which an account has no quota left to
     /// spend and the boost is neutral: 2 %, as in `SEL-T-504`.
@@ -210,7 +212,7 @@ impl Default for PolicyWeights {
                 crate::selection_admission::SHIPPED_MAX_CONCURRENT_PER_ACCOUNT,
             w_overdue: 2_500.0,
             overdue_target_seconds: 2.0 * 86_400.0,
-            overdue_tau_seconds: 86_400.0,
+            overdue_tau_seconds: 0.5 * 86_400.0,
             overdue_floor_fraction: 0.02,
             admission_min_headroom: AT_LIMIT_FRACTION,
         }
@@ -874,7 +876,8 @@ impl CandidateGate {
 ///    account the gate denies is not a candidate for that slot. The
 ///    concurrency bound is [`AdmissionInputs::no_telemetry_cap`] (the
 ///    configured cap unless the caller lowers it) while the account's gate is
-///    unavailable, and the configured cap, as a fail-safe, while it decides
+///    unavailable for a window it cannot read, and the configured cap while
+///    it decides (as a fail-safe) or the account has no binding window
 ///    ([`concurrency_bound`], `OD-10`);
 /// 3. and 4. the ranking of what is left: the fewest slots of this call, then
 ///    the preference tier, then the score with the overdue boost.
@@ -3378,9 +3381,9 @@ mod tests {
 
     /// `B * (exp(o / τ) - 1) / (exp(O / τ) - 1)` from the specification,
     /// written independently of the implementation: `o` and `O` in hours,
-    /// `τ` of one day, the window a week long and the target 2 days in.
+    /// `τ` of half a day (the default), the window a week long and the target 2 days in.
     fn specified_boost(scale: f64, hours_to_reset: f64) -> f64 {
-        let (window, target, tau) = (168.0, 48.0, 24.0);
+        let (window, target, tau) = (168.0, 48.0, 12.0);
         let past_target = (window - hours_to_reset - target).clamp(0.0, window - target);
         scale * ((past_target / tau).exp() - 1.0) / (((window - target) / tau).exp() - 1.0)
     }

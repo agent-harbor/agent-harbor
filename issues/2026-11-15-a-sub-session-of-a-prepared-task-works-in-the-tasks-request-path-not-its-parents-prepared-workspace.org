@@ -1,0 +1,45 @@
+#+TITLE: A sub-session of a prepared task works in the task's request path, not in its parent's prepared workspace
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor =nsp-wa3-server= (WA3 server-side preparation, uncommitted on nixos-ci-bare-003; =e2e_wa3_sub_sessions_work_where_their_spawner_placed_them=)
+  :area: =create_sub_session_admitted= (=crates/ah-rest-server/src/handlers/sdk.rs=, =workspace_path=), =TaskExecutor::prepare_contract_workspace=, =specs/Workspace-Repositories.md= § "Server-side preparation under the admitted contract"
+  :END:
+
+* Observed
+
+  Under a task whose contract pins a dependency closure, the top-level session
+  is prepared into =<project-materializer-dir>/sessions/<org>/<session>/= and
+  works there. An SDK sub-session, a task-graph node or a GW1 session
+  operation of that task is not prepared (it is a sub-session), and
+  =create_sub_session_admitted= places it at the task's =workspace_path= (the
+  request's or profile's =workspace-path=; the template session's mount path
+  only when the task has none; a continuation that inherits its predecessor's
+  workspace keeps that workspace). So the children work in the unprepared
+  request directory, a different tree from the closure their parent works in.
+  The placement code is the same on =origin/agents=, where no session is
+  prepared at all.
+
+* Expected (grounded)
+
+  =specs/Workspace-Repositories.md= § "Server-side preparation under the
+  admitted contract" says a sub-session "works where its spawner placed it (its
+  parent's workspace, or a sub-session workspace derived from it)". The
+  parent's workspace there is its prepared closure, which the children do not
+  reach.
+
+* Decision needed (not made here)
+
+  Whether =create_sub_session= should place a child of a prepared task in its
+  parent's (or the top-level session's) prepared workspace, or whether the spec
+  should say that children work at the task's request path. Changing the
+  placement also touches the reclaim rule (a prepared directory is kept while a
+  session that has not ended works inside it).
+
+* Workaround in place
+
+  None. The behaviour predates WA3's rule for recognising sub-sessions
+  (2026-11-15), which only stopped each child from being prepared into a closure
+  directory of its own.

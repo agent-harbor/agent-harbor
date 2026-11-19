@@ -3135,6 +3135,119 @@ exit 0;
         assert!(path.exists(), "a live session's lease is kept: {log}");
     }
 
+    /// The watchdog tick's lease refresh (`refresh_lease_members`) keeps up
+    /// with a taken-over tree: a descendant forked **after** the takeover is
+    /// a seed of the next sweep after one tick, and when the tree expires the
+    /// whole of it is terminated, including that descendant after it was
+    /// orphaned and reparented away (`specs/Agent-Anti-Halting.md` § "Membership refresh cost").
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_lease_refresh_follows_forks_and_reparenting_and_expiry_still_terminates() {
+        let mut log = TestLog::new("lease_refresh_follows_forks_and_reparenting");
+        let mut tree = ProcessTree::new("bgproc_lease_refresh");
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let go = scratch.path().join("go");
+        let late = scratch.path().join("late");
+        let middle = scratch.path().join("middle");
+        // The root waits for `go`, then starts a middle shell that starts a
+        // `sleep` and records both pids.
+        let script = format!(
+            "while [ ! -e '{go}' ]; do sleep 0.05; done; \
+             sh -c 'echo $$ > \"{middle}\"; sleep 600 & echo $! > \"{late}\"; wait' & wait",
+            go = go.display(),
+            middle = middle.display(),
+            late = late.display(),
+        );
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &script]);
+        let root = tree.spawn(&mut command).expect("spawn the tree").id();
+        let session_id = format!("ses_refresh_{}", std::process::id());
+        let journal = crate::lease::LeaseJournal::in_dir(scratch.path(), &session_id)
+            .expect("open the journal");
+        let mut manager = BackgroundProcessManager::new(
+            ManagerConfig::default().with_timeout(Duration::from_secs(600)),
+        )
+        .with_lease(journal);
+        let id = manager
+            .take_over(root, "sh -c <late fork>".to_string(), None)
+            .expect("take over the tree");
+        assert!(manager.cleanup_expired().is_empty(), "{log}");
+
+        // Fork after the takeover; one tick later both are seeds.
+        std::fs::write(&go, b"").expect("release the tree");
+        let read_pid = |path: &std::path::Path| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(pid) = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{} never written",
+                    path.display()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let middle_pid = read_pid(&middle);
+        let late_pid = read_pid(&late);
+        let late_identity =
+            crate::lease::ProcessIdentity::of(late_pid).expect("the late sleep is running");
+        assert!(manager.cleanup_expired().is_empty(), "{log}");
+        let tracked = |manager: &BackgroundProcessManager| {
+            manager.lease().expect("lease").lease().tracked_members.clone()
+        };
+        let after_fork = tracked(&manager);
+        log.line(format!(
+            "middle {middle_pid}, late {late_pid}; tracked after one tick {after_fork:?}"
+        ));
+        assert!(
+            after_fork.contains(&late_identity),
+            "a descendant forked after the takeover is a seed after one tick: {log}"
+        );
+        assert!(
+            after_fork.iter().any(|member| member.pid == middle_pid),
+            "{log}"
+        );
+
+        // Orphan the late `sleep`: its parent exits and it is reparented
+        // away from the tree.
+        // SAFETY: a process this test's tree started, identity just read.
+        unsafe { libc::kill(i32::try_from(middle_pid).expect("pid"), libc::SIGKILL) };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::fs::read_to_string(format!("/proc/{late_pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1).map(str::to_owned))
+            })
+            .is_some_and(|ppid| ppid == middle_pid.to_string())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the late sleep was never reparented: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(manager.cleanup_expired().is_empty(), "{log}");
+        // Which tier reaches the orphan: the cgroup where this host delegates
+        // one, the remembered identity the tick proved otherwise.
+        log.line(format!("delegated cgroup: {:?}", delegated_cgroup()));
+
+        // Expiry still terminates the whole tree, the orphan included.
+        manager.get_mut(id).expect("the entry").timeout = Duration::from_millis(1);
+        std::thread::sleep(Duration::from_millis(5));
+        let removed = manager.cleanup_expired();
+        assert_eq!(removed.len(), 1, "the expired tree is removed: {log}");
+        assert!(
+            !late_identity.is_alive(),
+            "the reparented member was terminated with its tree: {log}"
+        );
+    }
+
     /// The journal the manager keeps: a taken-over tree's root and members
     /// are in the lease while it runs, and the lease is removed only once
     /// `terminate_all` has proven the tree dead.

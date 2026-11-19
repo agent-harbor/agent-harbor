@@ -31,6 +31,8 @@
 
 import { ApiClientError } from './errors.js';
 import type {
+  ApproveBudgetRequest,
+  ApproveBudgetResponse,
   InboxResponse,
   ResolvePathRequest,
   ResolvePathResponse,
@@ -76,7 +78,9 @@ import type {
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
   ConnectorCatalogResponse,
+  ExtensionCredentialStatusResponse,
   ConnectorProposal,
+  ConnectorProposalDecideRequest,
   ConnectorProposalListQuery,
   ConnectorProposalListResponse,
   ApplyWorkspaceTemplateRequest,
@@ -198,6 +202,12 @@ import type {
   ApprovalRequest,
   ApprovalRequestListResponse,
   ApprovalDecisionRequest,
+  PersonPasskeyAssertion,
+  PersonPasskeyAssertionOptionsRequest,
+  PersonPasskeyConfirmation,
+  PersonPasskeyOptions,
+  PersonPasskeyRegistered,
+  RegisterPersonPasskey,
   ComputeOrder,
   CreateComputeOrder,
   CreateLoginResponse,
@@ -335,6 +345,7 @@ import type {
   AccountLimitHistory,
   AccountLimitHistoryQuery,
   AccountLimits,
+  PlanWorthList,
   AccountLimitsEvent,
   AccountLimitsList,
   AccountLimitsQuery,
@@ -1085,6 +1096,15 @@ export interface ApiClientOptions {
 // API Client
 // =============================================================================
 
+/** `?org_id=…&project_id=…` for a request scoped like the session list, or ''. */
+function scopeQuery(params?: { tenantId?: string; projectId?: string }): string {
+  const searchParams = new URLSearchParams();
+  if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+  if (params?.projectId) searchParams.set('project_id', params.projectId);
+  const query = searchParams.toString();
+  return query ? `?${query}` : '';
+}
+
 /**
  * REST API client for Agent Harbor.
  *
@@ -1531,6 +1551,58 @@ export class ApiClient {
   }
 
   /**
+   * Approves a budget top-up for a session paused by a spend circuit-breaker
+   * and resumes it, with every session paused on the same ceiling
+   * (`POST /api/v1/sessions/{id}/approve-budget`;
+   * specs/Spend-Circuit-Breakers.md § "Authority Check and Audit Trail").
+   *
+   * A refusal throws an `ApiClientError` whose body
+   * `readSpendApprovalRefusal` reads: `spend_approval_forbidden` or
+   * `spend_envelope_exceeded` (403, naming the next approver),
+   * `not_paused_by_budget` or `spend_pause_already_approved` (409), or
+   * `spend_top_up_invalid` (422).
+   *
+   * @param id - The paused session's id
+   * @param request - The top-up, in the tripped ceiling's unit
+   * @param params - The session list's scope (`org_id`, `project_id`)
+   */
+  async approveSessionBudget(
+    id: string,
+    request: ApproveBudgetRequest,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<ApproveBudgetResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/approve-budget${scopeQuery(params)}`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Approves a budget top-up for the one ceiling a task's (campaign's) paused
+   * sessions stand on, and resumes them
+   * (`POST /api/v1/tasks/{taskId}/approve-budget`). Refused like
+   * {@link approveSessionBudget}, and with `spend_approval_ambiguous` (409)
+   * when the task's sessions are paused on more than one ceiling.
+   *
+   * @param taskId - The campaign (task) id
+   * @param request - The top-up, in the tripped ceiling's unit
+   * @param params - The session list's scope (`org_id`, `project_id`)
+   */
+  async approveTaskBudget(
+    taskId: string,
+    request: ApproveBudgetRequest,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<ApproveBudgetResponse> {
+    return this.request(
+      `/tasks/${encodeURIComponent(taskId)}/approve-budget${scopeQuery(params)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+    );
+  }
+
+  /**
    * Gets session logs.
    *
    * @param id - Session ID
@@ -1832,6 +1904,11 @@ export class ApiClient {
     if (query.sessionId) params.set('sessionId', query.sessionId);
     if (query.repo) params.set('repo', query.repo);
     return this.request(`/account-picker?${params.toString()}`);
+  }
+
+  /** The plan-worth listing (`GET /api/v1/account-limits/plan-worth`, AL-AREQ12). */
+  async getPlanWorth(): Promise<PlanWorthList> {
+    return this.request('/account-limits/plan-worth');
   }
 
   /**
@@ -3593,6 +3670,20 @@ export class ApiClient {
   }
 
   /**
+   * Reads the state of each credential an Extension declares in the
+   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`):
+   * sealed, missing, ambiguous or unknown, with the OAuth expiry and the
+   * intersected egress hosts. Never carries a secret or token. A multi-tenant
+   * server, or one with no device vault, answers 404.
+   *
+   * @param name - The Extension name
+   * @returns The declared credentials' states
+   */
+  async getExtensionCredentialStatus(name: string): Promise<ExtensionCredentialStatusResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/credential-status`);
+  }
+
+  /**
    * Lists write-gated connector tool proposals, oldest first
    * (`GET /api/v1/proposals`). Served by single-user servers only; a
    * multi-tenant server answers 404.
@@ -3618,6 +3709,59 @@ export class ApiClient {
    */
   async getConnectorProposal(id: string): Promise<ConnectorProposal> {
     return this.request(`/proposals/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Approves a held write-gated tool call, which runs it once
+   * (`POST /api/v1/proposals/{id}/approve`). Answers the updated proposal,
+   * whose `execution` says whether the effect ran.
+   *
+   * On a single-user server the WebUI decides as the local owner with the
+   * Electron GUI's token, which the app adds (operator decision Q,
+   * `specs/Department-SaaS-Connectors.md` § Approval Proposals). The WebUI's
+   * session cookie is refused for decisions pending the operator's ruling,
+   * so from a plain browser this answers 403. A refusal throws
+   * `ApiClientError`: 403 (no accepted credential, the cookie included, or
+   * over the approver's spend envelope and escalated), 404
+   * (no such proposal, or a multi-tenant server), 409 (already decided) and
+   * 422 (no integration action is registered for the tool).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @param request - An optional note
+   * @returns The proposal after the decision
+   */
+  async approveConnectorProposal(
+    id: string,
+    request: ConnectorProposalDecideRequest = {},
+  ): Promise<ConnectorProposal> {
+    return this.decideConnectorProposal(id, 'approve', request);
+  }
+
+  /**
+   * Rejects a held write-gated tool call, which then never runs
+   * (`POST /api/v1/proposals/{id}/reject`). The feedback is the `note`, which
+   * the server requires (400 when blank); it is recorded on the proposal and
+   * appended to its artifact for the requesting agent. Credentials and
+   * refusals as {@link approveConnectorProposal}.
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @param note - The feedback
+   * @returns The rejected proposal
+   */
+  async rejectConnectorProposal(id: string, note: string): Promise<ConnectorProposal> {
+    return this.decideConnectorProposal(id, 'reject', { note });
+  }
+
+  /** `POST /api/v1/proposals/{id}/{verdict}`. */
+  private async decideConnectorProposal(
+    id: string,
+    verdict: 'approve' | 'reject',
+    request: ConnectorProposalDecideRequest,
+  ): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}/${verdict}`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**
@@ -6253,6 +6397,60 @@ export class ApiClient {
     return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+
+  // ===========================================================================
+  // The hosted person credential (specs/Interactive-Login-Requests.md APR-AREQ6)
+  // ===========================================================================
+
+  /**
+   * Starts registering a passkey of the signed-in person (hosted deployments;
+   * the browser session only). Backed by
+   * `POST /api/v1/person-passkeys/registration/options`.
+   */
+  async personPasskeyRegistrationOptions(): Promise<PersonPasskeyOptions> {
+    return this.request('/person-passkeys/registration/options', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  /**
+   * Finishes registering a passkey with the credential
+   * `navigator.credentials.create()` returned. Backed by
+   * `POST /api/v1/person-passkeys/registration`.
+   */
+  async registerPersonPasskey(body: RegisterPersonPasskey): Promise<PersonPasskeyRegistered> {
+    return this.request('/person-passkeys/registration', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Starts an assertion confirming `purpose` (for `approval_request`, the
+   * challenge carries `requestId`). Backed by
+   * `POST /api/v1/person-passkeys/assertion/options`.
+   */
+  async personPasskeyAssertionOptions(
+    request: PersonPasskeyAssertionOptionsRequest,
+  ): Promise<PersonPasskeyOptions> {
+    return this.request('/person-passkeys/assertion/options', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Finishes an assertion with the credential `navigator.credentials.get()`
+   * returned; the server then holds the confirmation the decision, surface or
+   * payment-grant route accepts. Backed by `POST /api/v1/person-passkeys/assertion`.
+   */
+  async assertPersonPasskey(body: PersonPasskeyAssertion): Promise<PersonPasskeyConfirmation> {
+    return this.request('/person-passkeys/assertion', {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   }
 

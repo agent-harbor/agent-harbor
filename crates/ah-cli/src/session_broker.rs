@@ -70,16 +70,13 @@ impl Brokered {
 /// socket does not answer). Never starts a daemon.
 pub async fn running_daemon_control_stream() -> Option<ah_ipc::BoxedIpcStream> {
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
-        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
-        _ => return None,
-    };
-    match ah_ipc::connect(&control_sock).await {
-        Ok(stream) => Some(Box::new(stream)),
-        Err(error) => {
+    match ah_server::rpc::client::connect_running_daemon(&pid_file_path).await {
+        ah_server::rpc::client::RunningDaemon::Connected(stream) => Some(stream),
+        ah_server::rpc::client::RunningDaemon::Unreachable(error) => {
             tracing::debug!(%error, "the daemon's control socket does not answer");
             None
         }
+        ah_server::rpc::client::RunningDaemon::NotRunning => None,
     }
 }
 

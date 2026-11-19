@@ -3,21 +3,29 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Department SaaS Connectors M6 - the REST client's Department Connector
- * catalog (`GET /api/v1/extensions?category=saas-connector|department-preset`)
- * and connector proposal reads (`GET /api/v1/proposals[/{id}]`).
+ * catalog (`GET /api/v1/extensions?category=saas-connector|department-preset`),
+ * connector proposal reads (`GET /api/v1/proposals[/{id}]`) and decisions
+ * (`POST /api/v1/proposals/{id}/approve|reject`, operator decision Q), and the
+ * per-Extension credential status
+ * (`GET /api/v1/extensions/{name}/credential-status`).
  *
  * Mock justification: the transport (`fetch`) is replaced by a recording fake,
  * because this file tests the client's request construction (method, URL,
  * query and path escaping) in isolation; the catalog is tested over a real
  * server in `crates/ah-rest-server/tests/connector_catalog.rs`, the proposal
- * endpoints in `crates/ah-rest-server/tests/connector_proposals.rs`, and the
+ * endpoints in `crates/ah-rest-server/tests/connector_proposals.rs`, the
+ * credential status in `crates/ah-rest-server/tests/connector_credentials.rs`, and the
  * wire shapes are pinned by the Rust contract tests, so nothing here stands in
  * for server behaviour that is not tested elsewhere.
  */
 
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
-import type { ConnectorCatalogResponse, ConnectorProposalListResponse } from '../src/types.js';
+import type {
+  ConnectorCatalogResponse,
+  ConnectorProposalListResponse,
+  ExtensionCredentialStatusResponse,
+} from '../src/types.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -95,5 +103,60 @@ describe('connector_catalog_client', () => {
       const init = call[1] as RequestInit | undefined;
       expect(init?.method ?? 'GET').toBe('GET');
     }
+  });
+
+  it('decides a proposal by escaped id (decision Q)', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ id: 'prop_01' }));
+    const client = makeClient(fetchMock);
+
+    await client.approveConnectorProposal('prop_01/..');
+    await client.approveConnectorProposal('prop_02', { note: 'ok' });
+    await client.rejectConnectorProposal('prop_03', 'Refund the original card');
+
+    expect(requestedUrl(fetchMock, 0)).toBe(
+      'http://localhost:8080/api/v1/proposals/prop_01%2F../approve',
+    );
+    expect(requestedUrl(fetchMock, 1)).toBe(
+      'http://localhost:8080/api/v1/proposals/prop_02/approve',
+    );
+    expect(requestedUrl(fetchMock, 2)).toBe(
+      'http://localhost:8080/api/v1/proposals/prop_03/reject',
+    );
+    const bodies = fetchMock.mock.calls.map(call => {
+      const init = call[1] as RequestInit;
+      expect(init.method).toBe('POST');
+      return JSON.parse(String(init.body)) as unknown;
+    });
+    expect(bodies).toEqual([{}, { note: 'ok' }, { note: 'Refund the original card' }]);
+
+    const refused = vi.fn(async () =>
+      jsonResponse({ type: 'about:blank', title: 'Forbidden', status: 403, detail: 'no' }, 403),
+    );
+    await expect(makeClient(refused).rejectConnectorProposal('prop_04', 'x')).rejects.toMatchObject(
+      { status: 403 },
+    );
+  });
+
+  it('reads an Extension credential status by escaped name', async () => {
+    const answer: ExtensionCredentialStatusResponse = {
+      name: 'stripe-finance',
+      vault: 'readable',
+      credentials: [{ name: 'stripe-restricted-key', kind: 'api_key', state: 'missing' }],
+    };
+    const fetchMock = vi.fn(async () => jsonResponse(answer));
+    const client = makeClient(fetchMock);
+
+    const status = await client.getExtensionCredentialStatus('stripe-finance');
+    await client.getExtensionCredentialStatus('../a b');
+
+    expect(requestedUrl(fetchMock, 0)).toBe(
+      'http://localhost:8080/api/v1/extensions/stripe-finance/credential-status',
+    );
+    expect(requestedUrl(fetchMock, 1)).toBe(
+      'http://localhost:8080/api/v1/extensions/..%2Fa%20b/credential-status',
+    );
+    expect(status.credentials[0]!.state).toBe('missing');
+    const init = fetchMock.mock.calls[0]![1] as RequestInit | undefined;
+    expect(init?.method ?? 'GET').toBe('GET');
   });
 });

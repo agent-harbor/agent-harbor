@@ -24,6 +24,14 @@
 //!
 //! Nothing here parses a `session_id`: rows are grouped by plaintext routing
 //! columns only.
+//!
+//! Every row of these tables belongs to one member of one tenant (FSA12,
+//! [`HistoryScope`]): every statement over them names the store's tenant and
+//! member (`org_id = ? AND owner_user_id = ?`), and every insert writes them.
+//! The SQLite keys are the ones HBR6 and HBR8 gave the tables (changing a key
+//! is not backward compatible), so the `ON CONFLICT` targets name them; a
+//! SQLite database holds tenant zero's one member only, which
+//! [`EncryptedChatHistoryStore::for_scope`] enforces.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,8 +43,9 @@ use sqlx::pool::PoolConnection;
 use sqlx::{Any, AnyPool, Row};
 
 use super::{
-    ChatAeadCipher, ChatHistoryResult, EncryptedChatHistoryStore, compress_and_encrypt_bytes,
-    decrypt_and_decompress_bytes, format_chat_timestamp, parse_chat_timestamp,
+    BindHistoryScope as _, ChatAeadCipher, ChatHistoryResult, EncryptedChatHistoryStore,
+    HistoryScope, compress_and_encrypt_bytes, decrypt_and_decompress_bytes, format_chat_timestamp,
+    parse_chat_timestamp,
 };
 
 /// The providers the backfill reads, and so the providers whose chat sessions
@@ -44,7 +53,7 @@ use super::{
 pub const SYNC_PROVIDERS: [&str; 4] = ["chatgpt", "claude", "gemini", "grok"];
 
 /// `provider IN (…)` for [`SYNC_PROVIDERS`], as SQL.
-pub(super) const SYNC_PROVIDERS_SQL: &str = "('chatgpt','claude','gemini','grok')";
+pub(crate) const SYNC_PROVIDERS_SQL: &str = "('chatgpt','claude','gemini','grok')";
 
 /// A stored conversation id in its key form: Gemini ids appear both bare and
 /// `c_`-prefixed (spec §4.1), and the key uses the bare form. As SQL over
@@ -255,7 +264,7 @@ pub fn is_valid_account_key(provider: &str, account_key: &str) -> bool {
     }
 }
 
-pub(super) fn normalized_email(email: Option<&str>) -> Option<String> {
+pub(crate) fn normalized_email(email: Option<&str>) -> Option<String> {
     email.map(str::trim).filter(|e| !e.is_empty()).map(str::to_lowercase)
 }
 
@@ -714,6 +723,116 @@ impl Drop for ImmediateTx {
 // Merge (spec §6.3)
 // ===========================================================================
 
+/// Where the session records a sync-state step reads and writes are.
+///
+/// The SDS8 store keeps them in `daemon.sqlite` beside the sync state, so a
+/// step runs on the one connection of its transaction
+/// ([`Self::SameAsState`]). The SDS3 store keeps them in `history.sqlite`
+/// (SDS3 cutover step 2; `crate::history::fts_sessions`), so a step reads and
+/// writes them on a second connection, in a transaction of that file
+/// ([`Self::Paged`]); there a removed or relabelled session's conversation is
+/// kept in step too, and the search tokens are `chat_session_tokens`.
+pub(crate) enum RecordConn<'a> {
+    SameAsState,
+    Paged(&'a mut AnyConnection),
+}
+
+impl RecordConn<'_> {
+    /// The source-capture column of the records' table.
+    pub(crate) fn source_column(&self) -> &'static str {
+        match self {
+            Self::SameAsState => SEALED_SOURCE_COLUMN,
+            Self::Paged(_) => PAGED_SOURCE_COLUMN,
+        }
+    }
+}
+
+/// The records connection of `records`, else the state connection.
+macro_rules! records_conn {
+    ($records:expr, $state:expr) => {
+        match $records {
+            RecordConn::Paged(conn) => &mut **conn,
+            RecordConn::SameAsState => &mut *$state,
+        }
+    };
+}
+
+/// Remove a merged-away session's search tokens and, in `history.sqlite`,
+/// its conversation.
+async fn remove_record_extras(
+    records: &mut RecordConn<'_>,
+    state: &mut AnyConnection,
+    session_id: &str,
+) -> ChatHistoryResult<()> {
+    match records {
+        RecordConn::SameAsState => {
+            sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
+                .bind(session_id)
+                .execute(&mut *state)
+                .await?;
+        }
+        RecordConn::Paged(conn) => {
+            sqlx::query("DELETE FROM chat_session_tokens WHERE session_id = ?")
+                .bind(session_id)
+                .execute(&mut **conn)
+                .await?;
+            crate::history::fts_sessions::delete_conversation_in(conn, session_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// After a record's routing columns changed in `history.sqlite`, keep its
+/// conversation in step (nothing to do in `daemon.sqlite`, whose
+/// conversations are derived on read).
+async fn refresh_record_conversation(
+    records: &mut RecordConn<'_>,
+    session_id: &str,
+) -> ChatHistoryResult<()> {
+    if let RecordConn::Paged(conn) = records {
+        crate::history::fts_sessions::refresh_conversation_in(conn, session_id).await?;
+    }
+    Ok(())
+}
+
+/// Rewrite the label (`account_email`) of every session of an account
+/// (spec §4.1.3), and in `history.sqlite` the conversations whose partition
+/// and participants name it.
+pub(crate) async fn rewrite_account_labels(
+    records: &mut RecordConn<'_>,
+    state: &mut AnyConnection,
+    provider: &str,
+    account_key: &str,
+    email: &str,
+) -> ChatHistoryResult<()> {
+    let conn = records_conn!(records, state);
+    sqlx::query(
+        "UPDATE chat_sessions SET account_email = ? WHERE provider = ? AND account_key = ?",
+    )
+    .bind(email)
+    .bind(provider)
+    .bind(account_key)
+    .execute(&mut *conn)
+    .await?;
+    if let RecordConn::Paged(conn) = records {
+        let ids: Vec<String> = sqlx::query(
+            "SELECT session_id FROM chat_sessions WHERE provider = ? AND account_key = ? \
+             ORDER BY session_id",
+        )
+        .bind(provider)
+        .bind(account_key)
+        .fetch_all(&mut **conn)
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String, _>("session_id"))
+        .collect::<Result<_, _>>()?;
+        for id in ids {
+            crate::history::fts_sessions::refresh_conversation_in(conn, &id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// A chat session taking part in the merge, from plaintext columns only.
 #[derive(Debug, Clone)]
 pub(super) struct CandidateRow {
@@ -736,9 +855,14 @@ impl CandidateRow {
     }
 }
 
-pub(super) const CANDIDATE_COLUMNS: &str = "session_id, provider, account_key, account_email, \
-     origin_kind, updated_at, ahr_session_id, ahr_path, \
-     CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
+/// The columns [`candidate_from_row`] reads, over a table whose source
+/// capture is in `source_column`.
+pub(super) fn candidate_columns(source_column: &str) -> String {
+    format!(
+        "session_id, provider, account_key, account_email, origin_kind, updated_at, \
+         ahr_session_id, ahr_path, CASE WHEN {source_column} IS NULL THEN 0 ELSE 1 END AS has_source"
+    )
+}
 
 pub(super) fn candidate_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<CandidateRow> {
     Ok(CandidateRow {
@@ -796,15 +920,17 @@ pub(super) fn merge_sets(group: Vec<CandidateRow>) -> (Vec<Vec<CandidateRow>>, b
 }
 
 /// The key of the sync row linking `session_id`, if one does.
-pub(super) async fn sync_key_of_session(
+pub(crate) async fn sync_key_of_session(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     session_id: &str,
 ) -> ChatHistoryResult<Option<(String, String, String)>> {
     let row = sqlx::query(
         "SELECT provider, account_key, provider_conversation_id FROM chat_sync_conversations \
-         WHERE session_id = ?",
+         WHERE session_id = ? AND org_id = ? AND owner_user_id = ?",
     )
     .bind(session_id)
+    .bind_scope(scope)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(match row {
@@ -821,24 +947,29 @@ pub(super) async fn sync_key_of_session(
 /// cascade applies only when the connection enforces foreign keys).
 pub(super) async fn delete_sync_row(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     conversation_id: &str,
 ) -> ChatHistoryResult<()> {
     sqlx::query(
-        "DELETE FROM chat_sync_listings WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+        "DELETE FROM chat_sync_listings WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "DELETE FROM chat_sync_conversations WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+        "DELETE FROM chat_sync_conversations WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -849,6 +980,8 @@ pub(super) async fn delete_sync_row(
 /// winner's id and how many rows were removed.
 pub(super) async fn merge_set(
     conn: &mut AnyConnection,
+    records: &mut RecordConn<'_>,
+    scope: &HistoryScope,
     mut set: Vec<CandidateRow>,
     now: DateTime<Utc>,
 ) -> ChatHistoryResult<(String, u64)> {
@@ -871,43 +1004,50 @@ pub(super) async fn merge_set(
     let fill_ahr_path = set.iter().find_map(|l| l.ahr_path.clone());
 
     for loser in &set {
-        sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
-            .bind(&loser.session_id)
-            .execute(&mut *conn)
-            .await?;
-        if let Some((provider, key, id)) = sync_key_of_session(conn, &loser.session_id).await? {
-            if sync_key_of_session(conn, &winner.session_id).await?.is_some() {
-                delete_sync_row(conn, &provider, &key, &id).await?;
+        remove_record_extras(records, conn, &loser.session_id).await?;
+        if let Some((provider, key, id)) =
+            sync_key_of_session(conn, scope, &loser.session_id).await?
+        {
+            if sync_key_of_session(conn, scope, &winner.session_id).await?.is_some() {
+                delete_sync_row(conn, scope, &provider, &key, &id).await?;
             } else {
                 sqlx::query(
-                    "UPDATE chat_sync_conversations SET session_id = ? WHERE session_id = ?",
+                    "UPDATE chat_sync_conversations SET session_id = ? WHERE session_id = ? \
+                     AND org_id = ? AND owner_user_id = ?",
                 )
                 .bind(&winner.session_id)
                 .bind(&loser.session_id)
+                .bind_scope(scope)
                 .execute(&mut *conn)
                 .await?;
             }
         }
         // Aliases stay one hop: whatever pointed to the loser now points to
         // the winner.
-        sqlx::query("UPDATE chat_session_aliases SET session_id = ? WHERE session_id = ?")
-            .bind(&winner.session_id)
-            .bind(&loser.session_id)
-            .execute(&mut *conn)
-            .await?;
         sqlx::query(
-            "INSERT INTO chat_session_aliases (old_session_id, session_id, merged_at) VALUES (?, ?, ?) \
+            "UPDATE chat_session_aliases SET session_id = ? WHERE session_id = ? \
+             AND org_id = ? AND owner_user_id = ?",
+        )
+        .bind(&winner.session_id)
+        .bind(&loser.session_id)
+        .bind_scope(scope)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO chat_session_aliases (old_session_id, session_id, merged_at, org_id, \
+             owner_user_id) VALUES (?, ?, ?, ?, ?) \
              ON CONFLICT(old_session_id) DO UPDATE SET session_id = excluded.session_id, \
              merged_at = excluded.merged_at",
         )
         .bind(&loser.session_id)
         .bind(&winner.session_id)
         .bind(&now_str)
+        .bind_scope(scope)
         .execute(&mut *conn)
         .await?;
         sqlx::query("DELETE FROM chat_sessions WHERE session_id = ?")
             .bind(&loser.session_id)
-            .execute(&mut *conn)
+            .execute(records_conn!(records, conn))
             .await?;
     }
     sqlx::query(
@@ -919,14 +1059,16 @@ pub(super) async fn merge_set(
     .bind(&fill_ahr_session)
     .bind(&fill_ahr_path)
     .bind(&winner.session_id)
-    .execute(&mut *conn)
+    .execute(records_conn!(records, conn))
     .await?;
+    refresh_record_conversation(records, &winner.session_id).await?;
     if winner_needs_refresh {
         sqlx::query(
             "UPDATE chat_sync_conversations SET body_state = 'stale' WHERE session_id = ? \
-             AND body_state IN ('fetched', 'empty')",
+             AND body_state IN ('fetched', 'empty') AND org_id = ? AND owner_user_id = ?",
         )
         .bind(&winner.session_id)
+        .bind_scope(scope)
         .execute(&mut *conn)
         .await?;
     }
@@ -942,16 +1084,26 @@ pub(super) async fn drop_fts_snapshots(conn: &mut AnyConnection) -> ChatHistoryR
 
 /// The open-time data steps: the duplicate merge, then the seeding, in one
 /// `BEGIN IMMEDIATE` transaction taken before the first read (spec §6.1).
+///
+/// They run when a SQLite store opens, before it is scoped, and so for the
+/// only scope a SQLite database holds: tenant zero's one member (FSA12).
 pub(super) async fn run_open_maintenance(
     pool: &AnyPool,
 ) -> ChatHistoryResult<OpenMaintenanceReport> {
+    let scope = HistoryScope::single_user();
     let mut tx = ImmediateTx::begin(pool).await?;
-    let result = open_maintenance_in(tx.conn(), Utc::now()).await;
+    let result =
+        open_maintenance_in(tx.conn(), &mut RecordConn::SameAsState, &scope, Utc::now()).await;
     tx.finish(result).await
 }
 
-async fn open_maintenance_in(
+/// The open-time data steps over the records `records` names and the sync
+/// state on `conn` (see [`run_open_maintenance`]); the SDS3 store runs them
+/// over `history.sqlite`'s records (`crate::history::fts_sessions`).
+pub(crate) async fn open_maintenance_in(
     conn: &mut AnyConnection,
+    records: &mut RecordConn<'_>,
+    scope: &HistoryScope,
     now: DateTime<Utc>,
 ) -> ChatHistoryResult<OpenMaintenanceReport> {
     let mut report = OpenMaintenanceReport::default();
@@ -967,20 +1119,21 @@ async fn open_maintenance_in(
          AND provider_conversation_id IS NOT NULL \
          GROUP BY provider, bare_id HAVING COUNT(*) > 1 ORDER BY provider, bare_id"
     ))
-    .fetch_all(&mut *conn)
+    .fetch_all(records_conn!(records, conn))
     .await?;
+    let candidate_columns = candidate_columns(records.source_column());
     let mut merged_any = false;
     for group in &groups {
         let provider: String = group.try_get("provider")?;
         let bare_id: String = group.try_get("bare_id")?;
         let rows = sqlx::query(&format!(
-            "SELECT {CANDIDATE_COLUMNS}, {BARE_CONVERSATION_ID_SQL} AS bare_id FROM chat_sessions \
+            "SELECT {candidate_columns}, {BARE_CONVERSATION_ID_SQL} AS bare_id FROM chat_sessions \
              WHERE session_kind = 'chat' AND provider = ? AND provider_conversation_id IS NOT NULL \
              AND {BARE_CONVERSATION_ID_SQL} = ? ORDER BY session_id"
         ))
         .bind(&provider)
         .bind(&bare_id)
-        .fetch_all(&mut *conn)
+        .fetch_all(records_conn!(records, conn))
         .await?;
         let candidates =
             rows.iter().map(candidate_from_row).collect::<ChatHistoryResult<Vec<_>>>()?;
@@ -992,7 +1145,7 @@ async fn open_maintenance_in(
             if set.len() < 2 {
                 continue;
             }
-            let (_, removed) = merge_set(conn, set, now).await?;
+            let (_, removed) = merge_set(conn, records, scope, set, now).await?;
             let counts = report.merged_duplicates.entry(provider.clone()).or_default();
             counts.groups_merged += 1;
             counts.rows_removed += removed;
@@ -1007,7 +1160,7 @@ async fn open_maintenance_in(
         );
     }
 
-    report.seeded = seed_sync_rows(conn).await?;
+    report.seeded = seed_sync_rows(conn, records, scope).await?;
     Ok(report)
 }
 
@@ -1025,19 +1178,51 @@ fn seeded_state(has_source: bool) -> SyncBodyState {
 /// when it finds nothing. A session without an account key breaks invariant
 /// 1 (only a store an older release wrote and the migration did not convert
 /// has one) and is not seeded: there is no account to key its row by.
-async fn seed_sync_rows(conn: &mut AnyConnection) -> ChatHistoryResult<u64> {
-    let rows = sqlx::query(&format!(
+async fn seed_sync_rows(
+    conn: &mut AnyConnection,
+    records: &mut RecordConn<'_>,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<u64> {
+    let rows = match records {
+        RecordConn::SameAsState => sqlx::query(&format!(
         "SELECT s.session_id AS session_id, s.provider AS provider, s.account_key AS account_key, \
          CASE WHEN s.encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source, \
          {bare} AS bare_id \
          FROM chat_sessions s WHERE s.session_kind = 'chat' AND s.provider IN {SYNC_PROVIDERS_SQL} \
          AND s.provider_conversation_id IS NOT NULL \
-         AND NOT EXISTS (SELECT 1 FROM chat_sync_conversations c WHERE c.session_id = s.session_id) \
+         AND NOT EXISTS (SELECT 1 FROM chat_sync_conversations c WHERE c.session_id = s.session_id \
+             AND c.org_id = ? AND c.owner_user_id = ?) \
          ORDER BY s.session_id",
         bare = BARE_CONVERSATION_ID_SQL
     ))
+    .bind_scope(scope)
     .fetch_all(&mut *conn)
-    .await?;
+    .await?,
+        // `history.sqlite`'s records and `daemon.sqlite`'s sync rows are two
+        // files: the candidates are read from the records, and the ones a
+        // sync row already links are left out by asking the sync state.
+        RecordConn::Paged(records) => {
+            let candidates = sqlx::query(&format!(
+                "SELECT s.session_id AS session_id, s.provider AS provider, \
+                 s.account_key AS account_key, \
+                 CASE WHEN s.{PAGED_SOURCE_COLUMN} IS NULL THEN 0 ELSE 1 END AS has_source, \
+                 {BARE_CONVERSATION_ID_SQL} AS bare_id \
+                 FROM chat_sessions s WHERE s.session_kind = 'chat' \
+                 AND s.provider IN {SYNC_PROVIDERS_SQL} \
+                 AND s.provider_conversation_id IS NOT NULL ORDER BY s.session_id"
+            ))
+            .fetch_all(&mut **records)
+            .await?;
+            let mut unlinked = Vec::new();
+            for row in candidates {
+                let session_id: String = row.try_get("session_id")?;
+                if sync_key_of_session(conn, scope, &session_id).await?.is_none() {
+                    unlinked.push(row);
+                }
+            }
+            unlinked
+        }
+    };
     let mut seeded = 0u64;
     let mut without_key = 0u64;
     for row in &rows {
@@ -1049,7 +1234,17 @@ async fn seed_sync_rows(conn: &mut AnyConnection) -> ChatHistoryResult<u64> {
         };
         let has_source = row.try_get::<i64, _>("has_source")? != 0;
         let bare_id: String = row.try_get("bare_id")?;
-        if link_or_insert_seeded(conn, &provider, &key, &bare_id, &session_id, has_source).await? {
+        if link_or_insert_seeded(
+            conn,
+            scope,
+            &provider,
+            &key,
+            &bare_id,
+            &session_id,
+            has_source,
+        )
+        .await?
+        {
             seeded += 1;
         }
     }
@@ -1067,8 +1262,10 @@ async fn seed_sync_rows(conn: &mut AnyConnection) -> ChatHistoryResult<u64> {
 /// row in its seeded state when there is none (spec §6.2, §6.4). A row that
 /// links another session is left alone (and nothing is linked). Returns
 /// whether the session is now linked.
+#[allow(clippy::too_many_arguments)]
 async fn link_or_insert_seeded(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     conversation_id: &str,
@@ -1077,11 +1274,13 @@ async fn link_or_insert_seeded(
 ) -> ChatHistoryResult<bool> {
     let existing = sqlx::query(
         "SELECT session_id FROM chat_sync_conversations \
-         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .fetch_optional(&mut *conn)
     .await?;
     let state = seeded_state(has_source).as_str();
@@ -1089,14 +1288,16 @@ async fn link_or_insert_seeded(
         None => {
             sqlx::query(
                 "INSERT INTO chat_sync_conversations \
-                 (provider, account_key, provider_conversation_id, body_state, session_id) \
-                 VALUES (?, ?, ?, ?, ?)",
+                 (provider, account_key, provider_conversation_id, body_state, session_id, \
+                 org_id, owner_user_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(provider)
             .bind(account_key)
             .bind(conversation_id)
             .bind(state)
             .bind(session_id)
+            .bind_scope(scope)
             .execute(&mut *conn)
             .await?;
             Ok(true)
@@ -1119,13 +1320,15 @@ async fn link_or_insert_seeded(
                     sqlx::query(
                         "UPDATE chat_sync_conversations SET session_id = ?, body_state = ?, \
                          fetched_remote_updated_at = NULL \
-                         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+                         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+                         AND org_id = ? AND owner_user_id = ?",
                     )
                     .bind(session_id)
                     .bind(state)
                     .bind(provider)
                     .bind(account_key)
                     .bind(conversation_id)
+                    .bind_scope(scope)
                     .execute(&mut *conn)
                     .await?;
                     Ok(true)
@@ -1141,19 +1344,32 @@ async fn link_or_insert_seeded(
 
 /// The stored session a write updates.
 #[derive(Debug, Clone)]
-pub(super) struct ExistingSession {
-    pub(super) session_id: String,
-    pub(super) origin_kind: String,
-    pub(super) in_agent_shell: i64,
-    pub(super) incognito: i64,
-    pub(super) ahr_session_id: Option<String>,
-    pub(super) ahr_path: Option<String>,
-    pub(super) has_source: bool,
-    pub(super) content_hash: Vec<u8>,
+pub(crate) struct ExistingSession {
+    pub(crate) session_id: String,
+    pub(crate) origin_kind: String,
+    pub(crate) in_agent_shell: i64,
+    pub(crate) incognito: i64,
+    pub(crate) ahr_session_id: Option<String>,
+    pub(crate) ahr_path: Option<String>,
+    pub(crate) has_source: bool,
+    pub(crate) content_hash: Vec<u8>,
 }
 
-const EXISTING_COLUMNS: &str = "session_id, origin_kind, in_agent_shell, incognito, ahr_session_id, ahr_path, \
-     content_hash, CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
+/// The columns [`existing_from_row`] reads, over a `chat_sessions` table whose
+/// source capture is in the column `source_column` (`encrypted_source_blob`
+/// in `daemon.sqlite`; `source_frame` in the SDS3 `history.sqlite`).
+fn existing_columns(source_column: &str) -> String {
+    format!(
+        "session_id, origin_kind, in_agent_shell, incognito, ahr_session_id, ahr_path, \
+         content_hash, CASE WHEN {source_column} IS NULL THEN 0 ELSE 1 END AS has_source"
+    )
+}
+
+/// The source-capture column of `daemon.sqlite`'s `chat_sessions`.
+pub(crate) const SEALED_SOURCE_COLUMN: &str = "encrypted_source_blob";
+
+/// The source-capture column of `history.sqlite`'s `chat_sessions`.
+pub(crate) const PAGED_SOURCE_COLUMN: &str = "source_frame";
 
 fn existing_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<ExistingSession> {
     Ok(ExistingSession {
@@ -1170,8 +1386,9 @@ fn existing_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<ExistingSessi
 
 /// Resolve an alias to the session it names; `session_id` itself when it is
 /// not a merged-away id.
-pub(super) async fn resolve_alias(
+pub(crate) async fn resolve_alias(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     session_id: &str,
 ) -> ChatHistoryResult<String> {
     let exists = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ?")
@@ -1182,10 +1399,14 @@ pub(super) async fn resolve_alias(
     if exists {
         return Ok(session_id.to_string());
     }
-    let alias = sqlx::query("SELECT session_id FROM chat_session_aliases WHERE old_session_id = ?")
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+    let alias = sqlx::query(
+        "SELECT session_id FROM chat_session_aliases WHERE old_session_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
+    )
+    .bind(session_id)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
     Ok(match alias {
         Some(row) => row.try_get("session_id")?,
         None => session_id.to_string(),
@@ -1193,17 +1414,17 @@ pub(super) async fn resolve_alias(
 }
 
 /// What a write is about, for [`resolve_write_target`].
-pub(super) struct WriteIdentity<'a> {
-    pub(super) session_id: &'a str,
-    pub(super) provider: &'a str,
-    pub(super) profile_name: &'a str,
-    pub(super) provider_conversation_id: Option<&'a str>,
+pub(crate) struct WriteIdentity<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) provider: &'a str,
+    pub(crate) profile_name: &'a str,
+    pub(crate) provider_conversation_id: Option<&'a str>,
     /// The write is a chat session (not a coding session).
-    pub(super) is_chat: bool,
+    pub(crate) is_chat: bool,
     /// The account the write belongs to (spec §4.1). Required for a chat
     /// session of a sync provider; the callers refuse such a write without
     /// one before they get here.
-    pub(super) account_key: Option<&'a str>,
+    pub(crate) account_key: Option<&'a str>,
 }
 
 /// Find the stored session a write updates (spec §6.4).
@@ -1219,8 +1440,38 @@ pub(super) struct WriteIdentity<'a> {
 /// conversation id, or the session id).
 pub(super) async fn resolve_write_target(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     write: &WriteIdentity<'_>,
 ) -> ChatHistoryResult<Option<ExistingSession>> {
+    let target_id = if write_is_keyed(write) {
+        resolve_alias(conn, scope, write.session_id).await?
+    } else {
+        write.session_id.to_string()
+    };
+    resolve_write_target_in(conn, write, &target_id, SEALED_SOURCE_COLUMN).await
+}
+
+/// Whether a write is matched by its account ([`resolve_write_target`]): a
+/// chat session of a sync provider with a conversation id and an account.
+pub(crate) fn write_is_keyed(write: &WriteIdentity<'_>) -> bool {
+    write.provider_conversation_id.is_some()
+        && write.account_key.is_some()
+        && write.is_chat
+        && is_sync_provider(write.provider)
+}
+
+/// [`resolve_write_target`] over the `chat_sessions` table `conn` holds, for a
+/// keyed write whose session id (or the session its alias names) is
+/// `target_id`. The SDS3 chat-session store calls this on `history.sqlite`,
+/// whose aliases it resolves in `daemon.sqlite` first; `source_column` names
+/// the table's source-capture column.
+pub(crate) async fn resolve_write_target_in(
+    conn: &mut AnyConnection,
+    write: &WriteIdentity<'_>,
+    target_id: &str,
+    source_column: &str,
+) -> ChatHistoryResult<Option<ExistingSession>> {
+    let existing_columns = existing_columns(source_column);
     let (conversation, account_key) = match (write.provider_conversation_id, write.account_key) {
         (Some(c), Some(key)) if write.is_chat && is_sync_provider(write.provider) => (c, key),
         _ => {
@@ -1228,7 +1479,7 @@ pub(super) async fn resolve_write_target(
                 match write.provider_conversation_id {
                     Some(conversation) => {
                         sqlx::query(&format!(
-                            "SELECT {EXISTING_COLUMNS} FROM chat_sessions \
+                            "SELECT {existing_columns} FROM chat_sessions \
                      WHERE (provider = ? AND profile_name = ? AND provider_conversation_id = ?) \
                      OR session_id = ? LIMIT 1"
                         ))
@@ -1240,7 +1491,7 @@ pub(super) async fn resolve_write_target(
                         .await?
                     }
                     None => sqlx::query(&format!(
-                        "SELECT {EXISTING_COLUMNS} FROM chat_sessions WHERE session_id = ? LIMIT 1"
+                        "SELECT {existing_columns} FROM chat_sessions WHERE session_id = ? LIMIT 1"
                     ))
                     .bind(write.session_id)
                     .fetch_optional(&mut *conn)
@@ -1249,10 +1500,9 @@ pub(super) async fn resolve_write_target(
             return row.as_ref().map(existing_from_row).transpose();
         }
     };
-    let target_id = resolve_alias(conn, write.session_id).await?;
     let bare = sync_conversation_id(write.provider, conversation);
     let rows = sqlx::query(&format!(
-        "SELECT {EXISTING_COLUMNS} FROM chat_sessions \
+        "SELECT {existing_columns} FROM chat_sessions \
          WHERE account_key = ? AND ( \
                (provider = ? AND session_kind = 'chat' AND provider_conversation_id IS NOT NULL \
                 AND {BARE_CONVERSATION_ID_SQL} = ?) \
@@ -1262,7 +1512,7 @@ pub(super) async fn resolve_write_target(
     .bind(account_key)
     .bind(write.provider)
     .bind(&bare)
-    .bind(&target_id)
+    .bind(target_id)
     .fetch_all(&mut *conn)
     .await?;
     let mut candidates =
@@ -1287,7 +1537,7 @@ pub(super) async fn resolve_write_target(
 /// through this one check, so a dry run reports exactly what the real import
 /// does. (HBR8 removed the profile-keyed unique index of `chat_sessions`,
 /// which was the other way to collide.)
-pub(super) async fn unmatched_write_collides(
+pub(crate) async fn unmatched_write_collides(
     conn: &mut AnyConnection,
     write: &WriteIdentity<'_>,
 ) -> ChatHistoryResult<bool> {
@@ -1299,7 +1549,7 @@ pub(super) async fn unmatched_write_collides(
 }
 
 /// How a session write updates the sync state (spec §6.4).
-pub(super) enum SyncWriteMode<'a> {
+pub(crate) enum SyncWriteMode<'a> {
     /// Any writer: the session gets its sync row if it has none.
     Generic,
     /// A bundle import that replaced the body: the next listing compares again.
@@ -1311,8 +1561,9 @@ pub(super) enum SyncWriteMode<'a> {
 /// After a chat session of a sync provider was written: make the sync state
 /// match (in the write's transaction). `account_key` is the session's account.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn update_sync_after_write(
+pub(crate) async fn update_sync_after_write(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     mode: &SyncWriteMode<'_>,
     provider: &str,
     conversation_id: &str,
@@ -1326,11 +1577,12 @@ pub(super) async fn update_sync_after_write(
         SyncWriteMode::Generic | SyncWriteMode::Import => {
             // The row that links the session, else the account's row of the
             // conversation, which the session now becomes the body of.
-            let key = match sync_key_of_session(conn, session_id).await? {
+            let key = match sync_key_of_session(conn, scope, session_id).await? {
                 Some((_, key, _)) => key,
                 None => {
                     link_or_insert_seeded(
                         conn,
+                        scope,
                         provider,
                         account_key,
                         &bare,
@@ -1345,12 +1597,14 @@ pub(super) async fn update_sync_after_write(
                 sqlx::query(
                     "UPDATE chat_sync_conversations SET fetched_remote_updated_at = NULL, \
                      body_state = CASE WHEN ? = 1 THEN 'fetched' ELSE 'stale' END \
-                     WHERE session_id = ? AND provider = ? AND account_key = ?",
+                     WHERE session_id = ? AND provider = ? AND account_key = ? \
+                     AND org_id = ? AND owner_user_id = ?",
                 )
                 .bind(i64::from(has_source))
                 .bind(session_id)
                 .bind(provider)
                 .bind(&key)
+                .bind_scope(scope)
                 .execute(&mut *conn)
                 .await?;
             }
@@ -1360,16 +1614,19 @@ pub(super) async fn update_sync_after_write(
             // The read's row links this session, and no other row does.
             sqlx::query(
                 "UPDATE chat_sync_conversations SET session_id = NULL WHERE session_id = ? \
-                 AND NOT (provider = ? AND account_key = ? AND provider_conversation_id = ?)",
+                 AND NOT (provider = ? AND account_key = ? AND provider_conversation_id = ?) \
+                 AND org_id = ? AND owner_user_id = ?",
             )
             .bind(session_id)
             .bind(&read.provider)
             .bind(&read.account_key)
             .bind(&read.conversation_id)
+            .bind_scope(scope)
             .execute(&mut *conn)
             .await?;
             ensure_sync_row(
                 conn,
+                scope,
                 &read.provider,
                 &read.account_key,
                 &read.conversation_id,
@@ -1384,7 +1641,8 @@ pub(super) async fn update_sync_after_write(
                 "UPDATE chat_sync_conversations SET session_id = ?, body_state = ?, \
                  fetched_remote_updated_at = ?, fetched_at = ?, fetched_turn_count = ?, \
                  attempts = 0, last_error_status = NULL, last_error_kind = NULL, next_attempt_at = NULL \
-                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+                 AND org_id = ? AND owner_user_id = ?",
             )
             .bind(session_id)
             .bind(state.as_str())
@@ -1394,11 +1652,13 @@ pub(super) async fn update_sync_after_write(
             .bind(&read.provider)
             .bind(&read.account_key)
             .bind(&read.conversation_id)
+            .bind_scope(scope)
             .execute(&mut *conn)
             .await?;
             if let Some(failure) = &read.page_only {
                 record_failure_in(
                     conn,
+                    scope,
                     &read.provider,
                     &read.account_key,
                     &read.conversation_id,
@@ -1416,18 +1676,21 @@ pub(super) async fn update_sync_after_write(
 /// committed always finds one; this covers a row deleted since).
 async fn ensure_sync_row(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     conversation_id: &str,
 ) -> ChatHistoryResult<()> {
     sqlx::query(
-        "INSERT INTO chat_sync_conversations (provider, account_key, provider_conversation_id, body_state) \
-         VALUES (?, ?, ?, 'discovered') \
+        "INSERT INTO chat_sync_conversations (provider, account_key, provider_conversation_id, body_state, \
+         org_id, owner_user_id) \
+         VALUES (?, ?, ?, 'discovered', ?, ?) \
          ON CONFLICT(provider, account_key, provider_conversation_id) DO NOTHING",
     )
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -1445,17 +1708,20 @@ pub(super) struct SyncRow {
 
 pub(super) async fn load_sync_row(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     conversation_id: &str,
 ) -> ChatHistoryResult<Option<SyncRow>> {
     let row = sqlx::query(
         "SELECT remote_updated_at, remote_archived, body_state, fetched_remote_updated_at, session_id \
-         FROM chat_sync_conversations WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+         FROM chat_sync_conversations WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
@@ -1472,8 +1738,9 @@ pub(super) async fn load_sync_row(
 }
 
 /// Record one failed read (spec §5.5).
-pub(super) async fn record_failure_in(
+pub(crate) async fn record_failure_in(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     conversation_id: &str,
@@ -1482,11 +1749,13 @@ pub(super) async fn record_failure_in(
 ) -> ChatHistoryResult<()> {
     let row = sqlx::query(
         "SELECT attempts FROM chat_sync_conversations \
-         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
@@ -1515,7 +1784,8 @@ pub(super) async fn record_failure_in(
     sqlx::query(
         "UPDATE chat_sync_conversations SET body_state = ?, attempts = ?, last_error_status = ?, \
          last_error_kind = ?, next_attempt_at = ? \
-         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
     .bind(state.as_str())
     .bind(attempts)
@@ -1525,6 +1795,7 @@ pub(super) async fn record_failure_in(
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -1549,6 +1820,8 @@ pub fn final_backoff_secs(attempts: i64) -> i64 {
 /// moves only `email_reported_at`; no email changes nothing.
 pub(super) async fn record_account_sighting_in(
     conn: &mut AnyConnection,
+    records: &mut RecordConn<'_>,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     sighting: &AccountSighting<'_>,
@@ -1563,44 +1836,43 @@ pub(super) async fn record_account_sighting_in(
     }
     let at = canonical_now(now);
     sqlx::query(
-        "INSERT INTO chat_accounts (provider, account_key, provider_account_id, first_seen_at) \
-         VALUES (?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
+        "INSERT INTO chat_accounts (provider, account_key, provider_account_id, first_seen_at, \
+         org_id, owner_user_id) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
     )
     .bind(provider)
     .bind(account_key)
     .bind(sighting.provider_account_id)
     .bind(&at)
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
     let Some(email) = normalized_email(sighting.email) else {
         return Ok(());
     };
-    let stored: Option<String> =
-        sqlx::query("SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ?")
-            .bind(provider)
-            .bind(account_key)
-            .fetch_one(&mut *conn)
-            .await?
-            .try_get("email")?;
+    let stored: Option<String> = sqlx::query(
+        "SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ? \
+         AND org_id = ? AND owner_user_id = ?",
+    )
+    .bind(provider)
+    .bind(account_key)
+    .bind_scope(scope)
+    .fetch_one(&mut *conn)
+    .await?
+    .try_get("email")?;
     sqlx::query(
         "UPDATE chat_accounts SET email = ?, email_reported_at = ? \
-         WHERE provider = ? AND account_key = ?",
+         WHERE provider = ? AND account_key = ? AND org_id = ? AND owner_user_id = ?",
     )
     .bind(&email)
     .bind(&at)
     .bind(provider)
     .bind(account_key)
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
     if stored.as_deref() != Some(email.as_str()) {
-        sqlx::query(
-            "UPDATE chat_sessions SET account_email = ? WHERE provider = ? AND account_key = ?",
-        )
-        .bind(&email)
-        .bind(provider)
-        .bind(account_key)
-        .execute(&mut *conn)
-        .await?;
+        rewrite_account_labels(records, conn, provider, account_key, &email).await?;
     }
     Ok(())
 }
@@ -1612,8 +1884,9 @@ pub(super) async fn record_account_sighting_in(
 /// stored row keeps its own label. An `archived:<n>` key makes an archive
 /// row (spec §4.1.4), which only a bundle carrying such an account creates
 /// outside the one-time migration.
-pub(super) async fn ensure_account_row_in(
+pub(crate) async fn ensure_account_row_in(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     provider: &str,
     account_key: &str,
     label: Option<&str>,
@@ -1628,8 +1901,9 @@ pub(super) async fn ensure_account_row_in(
     let label = normalized_email(label);
     let archived = is_archived_account_key(account_key);
     sqlx::query(
-        "INSERT INTO chat_accounts (provider, account_key, provider_account_id, email, first_seen_at, archived_at) \
-         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
+        "INSERT INTO chat_accounts (provider, account_key, provider_account_id, email, first_seen_at, archived_at, \
+         org_id, owner_user_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
     )
     .bind(provider)
     .bind(account_key)
@@ -1637,16 +1911,19 @@ pub(super) async fn ensure_account_row_in(
     .bind(&label)
     .bind(&at)
     .bind(archived.then_some(at.as_str()))
+    .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
-    Ok(
-        sqlx::query("SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ?")
-            .bind(provider)
-            .bind(account_key)
-            .fetch_one(&mut *conn)
-            .await?
-            .try_get("email")?,
+    Ok(sqlx::query(
+        "SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ? \
+         AND org_id = ? AND owner_user_id = ?",
     )
+    .bind(provider)
+    .bind(account_key)
+    .bind_scope(scope)
+    .fetch_one(&mut *conn)
+    .await?
+    .try_get("email")?)
 }
 
 // ===========================================================================
@@ -1685,11 +1962,14 @@ impl EncryptedChatHistoryStore {
         &self,
         session_id: &str,
     ) -> ChatHistoryResult<Option<String>> {
-        let row =
-            sqlx::query("SELECT session_id FROM chat_session_aliases WHERE old_session_id = ?")
-                .bind(session_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row = sqlx::query(
+            "SELECT session_id FROM chat_session_aliases WHERE old_session_id = ? \
+             AND org_id = ? AND owner_user_id = ?",
+        )
+        .bind(session_id)
+        .bind_scope(&self.scope)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(match row {
             Some(row) => Some(row.try_get("session_id")?),
             None => None,
@@ -1713,7 +1993,7 @@ impl EncryptedChatHistoryStore {
     }
 
     /// Seal a listed conversation's `{ title, model }` (spec §4.2).
-    fn seal_envelope(
+    pub(crate) fn seal_envelope(
         &self,
         provider: &str,
         account_key: &str,
@@ -1738,11 +2018,13 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<Option<String>> {
         let row = sqlx::query(
             "SELECT encrypted_envelope_blob FROM chat_sync_conversations \
-             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+             AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(account_key)
         .bind(conversation_id)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
         let Some(blob) = row
@@ -1776,7 +2058,14 @@ impl EncryptedChatHistoryStore {
             sealed.push(self.seal_envelope(page.provider, page.account_key, &id, item)?);
         }
         let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let result = apply_page_in(tx.conn(), page, &sealed).await;
+        let result = apply_page_in(
+            tx.conn(),
+            &mut RecordConn::SameAsState,
+            &self.scope,
+            page,
+            &sealed,
+        )
+        .await;
         tx.finish(result).await
     }
 
@@ -1789,11 +2078,13 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<Option<SyncAccountState>> {
         let row = sqlx::query(&format!(
             "SELECT {ACCOUNT_COLUMNS} FROM chat_sync_accounts \
-             WHERE provider = ? AND account_key = ? AND account_context = ?"
+             WHERE provider = ? AND account_key = ? AND account_context = ? \
+             AND org_id = ? AND owner_user_id = ?"
         ))
         .bind(provider)
         .bind(account_key)
         .bind(account_context)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(account_state_from_row).transpose()
@@ -1803,8 +2094,10 @@ impl EncryptedChatHistoryStore {
     pub async fn list_sync_account_states(&self) -> ChatHistoryResult<Vec<SyncAccountState>> {
         let rows = sqlx::query(&format!(
             "SELECT {ACCOUNT_COLUMNS} FROM chat_sync_accounts \
+             WHERE org_id = ? AND owner_user_id = ? \
              ORDER BY provider, account_key, account_context"
         ))
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(account_state_from_row).collect()
@@ -1821,7 +2114,7 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<()> {
         sqlx::query(
             "INSERT INTO chat_sync_accounts (provider, account_key, account_context, \
-             last_listing_started_at) VALUES (?, ?, ?, ?) \
+             last_listing_started_at, org_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
              last_listing_started_at = excluded.last_listing_started_at",
         )
@@ -1829,6 +2122,7 @@ impl EncryptedChatHistoryStore {
         .bind(account_key)
         .bind(account_context)
         .bind(canonical_now(started_at))
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1843,13 +2137,15 @@ impl EncryptedChatHistoryStore {
         account_context: &str,
     ) -> ChatHistoryResult<()> {
         sqlx::query(
-            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, listing_trusted) \
-             VALUES (?, ?, ?, 0) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
+            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, listing_trusted, \
+             org_id, owner_user_id) \
+             VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
              listing_trusted = 0",
         )
         .bind(provider)
         .bind(account_key)
         .bind(account_context)
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1871,14 +2167,16 @@ impl EncryptedChatHistoryStore {
             "watermark"
         };
         sqlx::query(&format!(
-            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, {column}) \
-             VALUES (?, ?, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
+            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, {column}, \
+             org_id, owner_user_id) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
              {column} = excluded.{column}"
         ))
         .bind(provider)
         .bind(account_key)
         .bind(account_context)
         .bind(watermark)
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1890,7 +2188,7 @@ impl EncryptedChatHistoryStore {
         listing: &CompleteListing<'_>,
     ) -> ChatHistoryResult<GoneOutcome> {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let result = complete_listing_in(tx.conn(), listing).await;
+        let result = complete_listing_in(tx.conn(), &self.scope, listing).await;
         tx.finish(result).await
     }
 
@@ -1908,11 +2206,13 @@ impl EncryptedChatHistoryStore {
         let listings = sqlx::query(
             "SELECT provider_conversation_id, account_context FROM chat_sync_listings \
              WHERE provider = ? AND account_key = ? AND profile_name = ? \
+             AND org_id = ? AND owner_user_id = ? \
              ORDER BY provider_conversation_id, context_rank, account_context",
         )
         .bind(provider)
         .bind(account_key)
         .bind(profile_name)
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let mut contexts: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1924,10 +2224,12 @@ impl EncryptedChatHistoryStore {
         let rows = sqlx::query(
             "SELECT provider_conversation_id, remote_updated_at, body_state, session_id, \
              next_attempt_at, fetched_at FROM chat_sync_conversations \
-             WHERE provider = ? AND account_key = ? AND gone_at IS NULL",
+             WHERE provider = ? AND account_key = ? AND gone_at IS NULL \
+             AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(account_key)
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let now = canonical_now(options.now);
@@ -2023,18 +2325,21 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<()> {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let result = async {
-            ensure_sync_row(tx.conn(), provider, account_key, conversation_id).await?;
+            ensure_sync_row(tx.conn(), &self.scope, provider, account_key, conversation_id)
+                .await?;
             sqlx::query(
                 "UPDATE chat_sync_conversations SET body_state = 'empty', fetched_remote_updated_at = ?, \
                  fetched_at = ?, fetched_turn_count = 0, attempts = 0, last_error_status = NULL, \
                  last_error_kind = NULL, next_attempt_at = NULL \
-                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+                 AND org_id = ? AND owner_user_id = ?",
             )
             .bind(pre_read_remote_updated_at)
             .bind(canonical_now(read_at))
             .bind(provider)
             .bind(account_key)
             .bind(conversation_id)
+            .bind_scope(&self.scope)
             .execute(&mut *tx.conn())
             .await?;
             Ok(())
@@ -2056,6 +2361,7 @@ impl EncryptedChatHistoryStore {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
         let result = record_failure_in(
             tx.conn(),
+            &self.scope,
             provider,
             account_key,
             conversation_id,
@@ -2074,10 +2380,11 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<super::BackfillSweepState> {
         let row = sqlx::query(
             "SELECT throttled_until, last_outcome, deferred_count FROM chat_sync_account_throttle \
-             WHERE provider = ? AND account_key = ?",
+             WHERE provider = ? AND account_key = ? AND org_id = ? AND owner_user_id = ?",
         )
         .bind(provider)
         .bind(account_key)
+        .bind_scope(&self.scope)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -2100,8 +2407,9 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<()> {
         sqlx::query(
             "INSERT INTO chat_sync_account_throttle \
-             (provider, account_key, throttled_until, last_outcome, deferred_count, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO UPDATE SET \
+             (provider, account_key, throttled_until, last_outcome, deferred_count, updated_at, \
+             org_id, owner_user_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO UPDATE SET \
              throttled_until = excluded.throttled_until, last_outcome = excluded.last_outcome, \
              deferred_count = excluded.deferred_count, updated_at = excluded.updated_at",
         )
@@ -2111,6 +2419,7 @@ impl EncryptedChatHistoryStore {
         .bind(&state.last_outcome)
         .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
         .bind(canonical_now(now))
+        .bind_scope(&self.scope)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2126,8 +2435,12 @@ impl EncryptedChatHistoryStore {
              FROM chat_sync_conversations c LEFT JOIN chat_sync_listings l \
              ON l.provider = c.provider AND l.account_key = c.account_key \
              AND l.provider_conversation_id = c.provider_conversation_id \
-             LEFT JOIN chat_accounts a ON a.provider = c.provider AND a.account_key = c.account_key",
+             AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id \
+             LEFT JOIN chat_accounts a ON a.provider = c.provider AND a.account_key = c.account_key \
+             AND a.org_id = c.org_id AND a.owner_user_id = c.owner_user_id \
+             WHERE c.org_id = ? AND c.owner_user_id = ?",
         )
+        .bind_scope(&self.scope)
         .fetch_all(&self.pool)
         .await?;
         let accounts = self.list_sync_account_states().await?;
@@ -2200,8 +2513,13 @@ struct SealedEnvelope {
     model: Option<String>,
 }
 
-async fn apply_page_in(
+/// One listing page on the sync state `conn`, reading and relabelling the
+/// sessions `records` names (see
+/// [`EncryptedChatHistoryStore::apply_envelope_page`]).
+pub(crate) async fn apply_page_in(
     conn: &mut AnyConnection,
+    records: &mut RecordConn<'_>,
+    scope: &HistoryScope,
     page: &EnvelopePage<'_>,
     sealed: &[Vec<u8>],
 ) -> ChatHistoryResult<PageComparison> {
@@ -2209,6 +2527,8 @@ async fn apply_page_in(
     if let Some(sighting) = &page.sighting {
         record_account_sighting_in(
             conn,
+            records,
+            scope,
             page.provider,
             page.account_key,
             sighting,
@@ -2226,7 +2546,7 @@ async fn apply_page_in(
             continue;
         }
         // Step 1: compare before writing.
-        let stored = load_sync_row(conn, page.provider, page.account_key, &id).await?;
+        let stored = load_sync_row(conn, scope, page.provider, page.account_key, &id).await?;
         let comparison = match &stored {
             None => ItemComparison {
                 known: false,
@@ -2258,7 +2578,7 @@ async fn apply_page_in(
                         Some(session) => {
                             sqlx::query("SELECT updated_at FROM chat_sessions WHERE session_id = ?")
                                 .bind(session)
-                                .fetch_optional(&mut *conn)
+                                .fetch_optional(records_conn!(records, conn))
                                 .await?
                                 .map(|r| r.try_get::<String, _>("updated_at"))
                                 .transpose()?
@@ -2314,7 +2634,8 @@ async fn apply_page_in(
                 sqlx::query(
                     "INSERT INTO chat_sync_conversations (provider, account_key, provider_conversation_id, \
                      remote_created_at, remote_updated_at, remote_archived, encrypted_envelope_blob, \
-                     first_listed_at, last_listed_at, body_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered')",
+                     first_listed_at, last_listed_at, body_state, org_id, owner_user_id) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?, ?)",
                 )
                 .bind(page.provider)
                 .bind(page.account_key)
@@ -2325,6 +2646,7 @@ async fn apply_page_in(
                 .bind(blob)
                 .bind(&now)
                 .bind(&now)
+                .bind_scope(scope)
                 .execute(&mut *conn)
                 .await?;
             }
@@ -2342,7 +2664,8 @@ async fn apply_page_in(
                      body_state = ?, fetched_remote_updated_at = ?, gone_at = NULL, \
                      attempts = CASE WHEN ? = 1 THEN 0 ELSE attempts END, \
                      next_attempt_at = CASE WHEN ? = 1 THEN NULL ELSE next_attempt_at END \
-                     WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+                     WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+                     AND org_id = ? AND owner_user_id = ?",
                 )
                 .bind(&item.created_at)
                 .bind(&item.updated_at)
@@ -2357,13 +2680,15 @@ async fn apply_page_in(
                 .bind(page.provider)
                 .bind(page.account_key)
                 .bind(&id)
+                .bind_scope(scope)
                 .execute(&mut *conn)
                 .await?;
             }
         }
         sqlx::query(
             "INSERT INTO chat_sync_listings (provider, account_key, provider_conversation_id, profile_name, \
-             account_context, context_rank, last_listed_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             account_context, context_rank, last_listed_at, org_id, owner_user_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(provider, account_key, provider_conversation_id, profile_name, account_context) \
              DO UPDATE SET context_rank = excluded.context_rank, last_listed_at = excluded.last_listed_at",
         )
@@ -2374,6 +2699,7 @@ async fn apply_page_in(
         .bind(&item.account_context)
         .bind(item.context_rank)
         .bind(&now)
+        .bind_scope(scope)
         .execute(&mut *conn)
         .await?;
     }
@@ -2382,12 +2708,14 @@ async fn apply_page_in(
 
 async fn complete_listing_in(
     conn: &mut AnyConnection,
+    scope: &HistoryScope,
     listing: &CompleteListing<'_>,
 ) -> ChatHistoryResult<GoneOutcome> {
     let started = canonical_now(listing.started_at);
     sqlx::query(
         "INSERT INTO chat_sync_accounts (provider, account_key, account_context, last_listing_completed_at, \
-         last_complete_listing_count, listing_trusted) VALUES (?, ?, ?, ?, ?, ?) \
+         last_complete_listing_count, listing_trusted, org_id, owner_user_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
          last_listing_completed_at = excluded.last_listing_completed_at, \
          last_complete_listing_count = excluded.last_complete_listing_count, \
@@ -2399,6 +2727,7 @@ async fn complete_listing_in(
     .bind(canonical_now(listing.completed_at))
     .bind(i64::try_from(listing.count).unwrap_or(i64::MAX))
     .bind(i64::from(listing.order_held))
+    .bind_scope(scope)
     .bind(i64::from(listing.order_held))
     .execute(&mut *conn)
     .await?;
@@ -2408,15 +2737,19 @@ async fn complete_listing_in(
     let in_context = "SELECT c.provider_conversation_id AS id, \
          CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l2 WHERE l2.provider = c.provider \
               AND l2.account_key = c.account_key AND l2.provider_conversation_id = c.provider_conversation_id \
+              AND l2.org_id = c.org_id AND l2.owner_user_id = c.owner_user_id \
               AND l2.last_listed_at >= ?) THEN 1 ELSE 0 END AS listed_now \
          FROM chat_sync_conversations c WHERE c.provider = ? AND c.account_key = ? AND c.gone_at IS NULL \
+         AND c.org_id = ? AND c.owner_user_id = ? \
          AND EXISTS (SELECT 1 FROM chat_sync_listings l WHERE l.provider = c.provider \
               AND l.account_key = c.account_key AND l.provider_conversation_id = c.provider_conversation_id \
+              AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id \
               AND l.account_context = ?)";
     let rows = sqlx::query(in_context)
         .bind(&started)
         .bind(listing.provider)
         .bind(listing.account_key)
+        .bind_scope(scope)
         .bind(listing.account_context)
         .fetch_all(&mut *conn)
         .await?;
@@ -2458,12 +2791,14 @@ async fn complete_listing_in(
     for id in &unnamed {
         sqlx::query(
             "UPDATE chat_sync_conversations SET gone_at = ? \
-             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
+             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+             AND org_id = ? AND owner_user_id = ?",
         )
         .bind(&completed)
         .bind(listing.provider)
         .bind(listing.account_key)
         .bind(id)
+        .bind_scope(scope)
         .execute(&mut *conn)
         .await?;
     }

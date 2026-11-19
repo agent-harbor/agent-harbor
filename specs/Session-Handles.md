@@ -171,7 +171,13 @@ of the REST session routes accepts, in this order:
 
 The hub resolves the reference, through
 `GET /api/v1/sessions/resolve?ref=<reference>`, and the `{id}` routes resolve
-it in the same way. A reference that names more than one live session is
+it in the same way. The CLI asks that route for every argument that is not a
+full id, waits for its answer as it waits for the command's own request, and
+then addresses the session by the id it returns
+([CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes)).
+An `{id}` route whose reference the store failed to read answers `503`
+where it would have answered `404`; the resolve route answers the store's
+failure (`500`). A reference that names more than one live session is
 **ambiguous**. The route answers `409` with every candidate's full handle and
 id, and the CLI prints that list and exits with an error. A handle with no
 live holder resolves to the session that held it last, flagged as
@@ -204,6 +210,9 @@ ah session new / ah <agent> ...
 ah session rename <SESSION_ID> <NAME>
 
 DESCRIPTION: Rename a live session
+
+ah session list --handle <HANDLE>      Sessions shown with a handle (or a name, in any scope)
+ah session list --manager <MANAGER>    Sessions whose name ends in @<MANAGER>
 ```
 
 `ai --ah-lite` passes the tmux window name, normalized to SH-AREQ2, as

@@ -30,9 +30,10 @@ It fails (exit 1, one line per problem) unless:
   facts;
 - every answering turn has model telemetry, and its model, tool, hook and
   other times add up to its wall time;
-- no run's brain turn is a provider usage-limit refusal
-  (brain_bench.run_limit, by way of brain_bench.measurement_reasons): such a
-  run failed outright, it is not an unanswered result;
+- no run's brain turn is a provider refusal, for its usage limit or for
+  the account (brain_bench.run_limit, by way of
+  brain_bench.measurement_reasons): such a run failed outright, it is not
+  an unanswered result;
 - an export whose brain route (brain_bench.brain_route) is
   brain_bench.AH_ACP_ROUTE, Agent Harbor's ACP server, records how: the
   brain agent argv (`brain_agent_argv`, carrying --ah-acp-server, and every
@@ -59,6 +60,45 @@ brain_bench.plan's alternating order (each question's variants back to
 back, the first rotating by repeat), and the markdown must carry
 guard.EVERYDAY_LABEL and a row per run with both hosts' load. Without the
 option (m4, the default) nothing changes, and an m1-mini export fails.
+
+With --cloud gemini (brain_bench.py --cloud; VMP-M11, Q2, decided
+2026-11-17 by Zahary Karadjov) the export must name that cloud talker, and
+every run must declare it in its configuration (guard.cloud_spec_of) and
+carry its guard.cloud_talker() records, which guard's thresholds then check
+in place of the talker host's load and client count. Without --cloud a
+cloud export, and any run that declares a cloud talker, fails; with it, so
+does a run that does not. --variants (comma-separated) names the variants
+the export ran, each over both questions, in place of all of
+brain_bench.VARIANTS; the export's recorded `cases` (an export without them
+ran all of brain_bench.CASES) must be exactly those, and the repeats, the
+order and the summary are checked over them.
+
+With --browser SERVICE (brain_bench.py --browser; VMP-M11, the brain's answer
+spoken on a browser path) the export must name that browser talker, and
+every run must declare it (`config.path` "browser-SERVICE",
+guard.BROWSER_TALKERS) and carry its guard.cloud_talker() records, as a
+cloud run does; each run must also pass browser_brain.browser_reasons again
+from the records it carries: the browser's isolation, login and profile
+(browser_bench.turn_reasons), the brain asked once at the true end of
+speech, its note (unless it gave none, or a refusal) typed in the
+conductor's template into the same, live voice conversation after the
+page's reply and its grace, joining the conversation where the page shows
+one, and answered aloud with no audio while it was typed. The early
+variants' "before the final transcript" condition does not apply (no
+speech recognition on this path). --browser local-test exports are
+functional runs, accepted only as such.
+
+Every export that carries the brain's answer spoken (`spoken`; a browser
+export must) must have it equal to a recomputation from its runs
+(brain_bench.spoken_summary), with its rows in the markdown. A browser export
+must record its pacing range (`pace`) and each run's pause (`paused_s`: 0
+for the bench's first conversation, else within the range). A provider's
+(chatgpt, grok) range must lie within 60-180 s (brain_bench.PROVIDER_PACE),
+and every conversation after its first, rejected attempts included, must have
+paused within it, so an export with no pauses fails (check_pace); the local
+test page is exempt (its default is 0-0).
+An export that
+records --max-load must have every accepted run's load before it within it.
 
 Standard library only (brain_bench, bench and guard need nothing else at
 import time).
@@ -184,7 +224,15 @@ def check_threshold(doc: dict, host_mode: str = "m4") -> tuple[guard.IdleThresho
     return guard.IdleThreshold(load_fraction=CONTROL_FRACTION), problems
 
 
-def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold) -> list[str]:
+def cases_for(variants=None) -> list[tuple[str, str]]:
+    """The cases a check requires: `variants` (all of brain_bench.VARIANTS
+    when None) × every question, in brain_bench.CASES's order."""
+    return [(v, u) for v, u in brain_bench.CASES if variants is None or v in variants]
+
+
+def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold, cases=None,
+               cloud: str | None = None, browser: str | None = None) -> list[str]:
+    cases = brain_bench.CASES if cases is None else cases
     problems = []
     seen = {}
     for r in doc.get("runs", []):
@@ -192,29 +240,44 @@ def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold) -> list[s
         if key in seen:
             problems.append(f"{r.get('name')}: repeat {key} appears twice")
         seen[key] = r
-    for variant, utt in brain_bench.CASES:
+    for variant, utt in cases:
         for k in range(1, repeat + 1):
             if (variant, utt, k) not in seen:
                 problems.append(f"missing run {variant}/{utt} r{k}")
     for key, r in seen.items():
         name = r.get("name")
-        if (key[0], key[1]) not in brain_bench.CASES or not 1 <= (key[2] or 0) <= repeat:
-            problems.append(f"{name}: not a case of brain_bench.CASES × {repeat} repeats")
+        if (key[0], key[1]) not in cases or not 1 <= (key[2] or 0) <= repeat:
+            problems.append(f"{name}: not a case of the checked cases × {repeat} repeats")
             continue
+        # The talker the run declares decides which talker checks guard
+        # applies (guard.cloud_spec_of), so it must be the one checked for:
+        # a gpu run in a cloud export, or a cloud run in a gpu one, would
+        # otherwise be judged by the other path's rules.
+        if guard.cloud_spec_of(r) != cloud:
+            problems.append(f"{name}: declares the talker {guard.cloud_spec_of(r) or 'gpu'}, checked as "
+                            f"{cloud or 'gpu'}")
         if not r.get("accepted") or r.get("rejected"):
             problems.append(f"{name}: not accepted ({r.get('rejected')})")
+        for reason in brain_bench.max_load_reasons(r, doc.get("max_load")):
+            problems.append(f"{name}: {reason}")
         meta = {"talker_clients_max": r.get("talker_clients_max"), "feed_lag_max": r.get("feed_lag_max")}
         for reason in threshold.run_reasons(r, meta):
             problems.append(f"{name}: {reason}")
         early, facts = brain_bench.VARIANTS[key[0]]
-        data = {"utterances": [r["utterance"]] if r.get("utterance") else [], "brain_requests": r.get("brain_requests")}
+        data = {"utterances": [r["utterance"]] if r.get("utterance") else [], "brain_requests": r.get("brain_requests"),
+                "browser": r.get("browser")}
         for reason in brain_bench.measurement_reasons(data, r.get("brain_trace") or [], early, r.get("expected")):
             problems.append(f"{name}: {reason}")
+        if browser:
+            for reason in brain_bench.browser_brain.browser_reasons(data, browser):
+                problems.append(f"{name}: {reason}")
+        elif r.get("browser") is not None:
+            problems.append(f"{name}: carries a browser record, checked without --browser")
         m = brain_bench.measure(data, r.get("brain_trace") or [], r.get("expected"))
         if m != r.get("measured"):
             problems.append(f"{name}: the measurement does not match a recomputation from its records")
             continue
-        problems += check_variant(name, key[0], m, r)
+        problems += check_variant(name, key[0], m, r, browser is not None)
         problems += check_breakdown(name, m)
         exp = r.get("expected") or {}
         if not (exp.get("all_of") or (exp.get("of") and exp.get("at_least"))):
@@ -222,12 +285,14 @@ def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold) -> list[s
     return problems
 
 
-def check_variant(name: str, variant: str, m: dict, r: dict) -> list[str]:
+def check_variant(name: str, variant: str, m: dict, r: dict, browser: bool = False) -> list[str]:
     early, facts = brain_bench.VARIANTS[variant]
     out = []
     if early:
         if not m["sent_early"]:
             out.append(f"{name}: an early variant without an early request")
+        elif browser:
+            pass  # no speech recognition: asked at the true end of speech (browser_brain.browser_reasons)
         elif m["stt_final"] is None or m["early_sent"] is None or m["early_sent"] >= m["stt_final"]:
             out.append(f"{name}: the early request did not leave before the final transcript")
     elif m["sent_early"]:
@@ -248,12 +313,12 @@ def check_breakdown(name: str, m: dict) -> list[str]:
     return []
 
 
-def check_order(doc: dict, repeat: int) -> list[str]:
+def check_order(doc: dict, repeat: int, cases=None) -> list[str]:
     """m1-mini: the accepted runs ran in brain_bench.plan's alternating order
     (by their start, load_before.at)."""
     runs = sorted(doc.get("runs") or [], key=lambda r: (r.get("load_before") or {}).get("at") or 0)
     got = [(r.get("variant"), r.get("utt"), r.get("repeat")) for r in runs]
-    want = brain_bench.plan(repeat, brain_bench.CASES, alternate=True)
+    want = brain_bench.plan(repeat, brain_bench.CASES if cases is None else cases, alternate=True)
     if got != want:
         return [f"the runs did not alternate the variants (brain_bench.plan): ran {got[:6]}..., expected "
                 f"{want[:6]}..."]
@@ -292,8 +357,92 @@ def check_route(doc: dict) -> list[str]:
     return problems
 
 
-def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
+def conversation_start(r: dict) -> float | None:
+    """When a run's conversation started: its load snapshot before it
+    (load_before.at, time.time()), which the bench takes after the pause and
+    the load guard's wait, so its order is the conversations' order."""
+    at = (r.get("load_before") or {}).get("at")
+    return at if isinstance(at, (int, float)) else None
+
+
+def check_pace(doc: dict, browser: str) -> list[str]:
+    """A browser export's pacing (brain_bench.py --browser): its range
+    (`pace`) and each conversation's pause (`paused_s`), which the bench
+    takes before every conversation after the stamp's first, a resumed
+    bench's first included (0.0 for the stamp's first).
+
+    A provider's (the operator, Q12, 2026-11-19: "The results checker must
+    enforce the 60-180 s pace between provider conversations, test first, so
+    an export with no pauses fails"): the range must lie within
+    brain_bench.PROVIDER_PACE, and every conversation after the first, a
+    rejected attempt as much as an accepted run, must have paused within it.
+    The conversations are ordered as the bench ran them (conversation_start),
+    across the accepted runs and the rejected attempts, since a retry is a
+    conversation the provider sees too. The first may be unpaused, or paused
+    within the range.
+
+    The local test page is exempt from the provider's range (its default is
+    0-0): its accepted runs pause 0, or within the export's own range."""
+    pace = doc.get("pace")
+    if not (isinstance(pace, list) and len(pace) == 2 and all(isinstance(x, (int, float)) for x in pace)
+            and 0 <= pace[0] <= pace[1]):
+        return [f"a browser export without its pacing range (pace: {pace})"]
+    if browser == "local-test":
+        return [f"{r.get('name')}: pause {p} s is outside the pace {pace[0]:g}-{pace[1]:g} s"
+                for r in doc.get("runs") or [] for p in [r.get("paused_s")]
+                if not isinstance(p, (int, float)) or not (p == 0 or pace[0] <= p <= pace[1])]
     problems = []
+    lo, hi = brain_bench.PROVIDER_PACE
+    if not lo <= pace[0] <= pace[1] <= hi:
+        problems.append(f"the pace {pace[0]:g}-{pace[1]:g} s is not within a provider's {lo:g}-{hi:g} s "
+                        "(brain_bench.PROVIDER_PACE)")
+        least, most = lo, hi
+    else:
+        least, most = pace
+    conversations = []
+    for r in (doc.get("runs") or []) + (doc.get("rejected") or []):
+        if conversation_start(r) is None:
+            problems.append(f"{r.get('name')}: no start (load_before.at), so its place among the "
+                            "conversations is unknown")
+        else:
+            conversations.append(r)
+    conversations.sort(key=conversation_start)
+    for i, r in enumerate(conversations):
+        p = r.get("paused_s")
+        if not isinstance(p, (int, float)):
+            problems.append(f"{r.get('name')}: no pause recorded (paused_s: {p!r})")
+        elif i == 0:
+            if not (p == 0 or least <= p <= most):
+                problems.append(f"{r.get('name')}: paused {p:g} s before the bench's first conversation, "
+                                f"neither 0 nor within {least:g}-{most:g} s")
+        elif not least <= p <= most:
+            problems.append(f"{r.get('name')}: paused {p:g} s before conversation {i + 1} of "
+                            f"{len(conversations)}; each after the first must pause {least:g}-{most:g} s")
+    return problems
+
+
+def check_doc(doc: dict, repeat: int, host_mode: str = "m4", cloud: str | None = None,
+              variants=None, browser: str | None = None) -> list[str]:
+    problems = []
+    cases = cases_for(variants)
+    if doc.get("cloud") != cloud:
+        problems.append(f"the export's talker is {doc.get('cloud') or 'gpu'}, checked as {cloud or 'gpu'} "
+                        "(--cloud)")
+    if doc.get("browser") != browser:
+        problems.append(f"the export's browser talker is {doc.get('browser') or 'none'}, checked as "
+                        f"{browser or 'none'} (--browser)")
+    if browser:
+        if doc.get("browser_path") != brain_bench.browser_path(browser):
+            problems.append("the export's browser path record is not brain_bench.browser_path's")
+        if doc.get("spoken") is None:
+            problems.append("a browser export without the brain's answer spoken (spoken)")
+    if browser:
+        problems += check_pace(doc, browser)
+    if doc.get("spoken") is not None and doc["spoken"] != brain_bench.spoken_summary(doc.get("runs", [])):
+        problems.append("the spoken summary does not match a recomputation from the runs")
+    recorded = [tuple(c) for c in doc["cases"]] if isinstance(doc.get("cases"), list) else brain_bench.CASES
+    if recorded != cases:
+        problems.append(f"the export ran the cases {recorded}, checked for {cases} (--variants)")
     if doc.get("host_mode", "m4") != host_mode:
         problems.append(f"the export is an {doc.get('host_mode')} export, checked with --host-mode {host_mode}")
     if doc.get("schema") != brain_bench.SCHEMA:
@@ -308,9 +457,10 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
     threshold, more = check_threshold(doc, host_mode)
     problems += more
     problems += check_route(doc)
-    problems += check_runs(doc, repeat, threshold)
+    spec = brain_bench.browser_brain.talker_spec(browser) if browser else cloud
+    problems += check_runs(doc, repeat, threshold, cases, spec, browser)
     if host_mode == "m1-mini":
-        problems += check_order(doc, repeat)
+        problems += check_order(doc, repeat, cases)
     if doc.get("summary") != brain_bench.summary(doc.get("runs", [])):
         problems.append("the summary does not match a recomputation from the runs")
     return problems
@@ -349,7 +499,7 @@ def check_markdown(doc: dict, md: Path, readme: Path, host_mode: str = "m4") -> 
         out.append(f"{md.name}: no validity section")
     if doc.get("brain_route") == brain_bench.AH_ACP_ROUTE and brain_bench.route_line(doc) not in text:
         out.append(f"{md.name}: does not name the brain route ({brain_bench.AH_ACP_ROUTE})")
-    for row in brain_bench.table_rows(doc):
+    for row in brain_bench.table_rows(doc) + brain_bench.spoken_rows(doc):
         if markdown_rows(row)[0] not in rows:
             out.append(f"{md.name}: summary row missing: {row}")
     if not readme.exists() or md.name not in readme.read_text():
@@ -357,12 +507,14 @@ def check_markdown(doc: dict, md: Path, readme: Path, host_mode: str = "m4") -> 
     return out
 
 
-def check(path: Path, repeat: int, readme: Path, host_mode: str = "m4") -> list[str]:
+def check(path: Path, repeat: int, readme: Path, host_mode: str = "m4", cloud: str | None = None,
+          variants=None, browser: str | None = None) -> list[str]:
     try:
         doc = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return [f"{path}: {e}"]
-    return check_doc(doc, repeat, host_mode) + check_markdown(doc, path.with_suffix(".md"), readme, host_mode)
+    return check_doc(doc, repeat, host_mode, cloud, variants, browser) + check_markdown(
+        doc, path.with_suffix(".md"), readme, host_mode)
 
 
 def main(argv=None) -> int:
@@ -373,8 +525,20 @@ def main(argv=None) -> int:
     ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
                     help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
                          "guard.EverydayThreshold)")
+    ap.add_argument("--cloud", choices=sorted(guard.CLOUD_TALKERS),
+                    help="the export's talker is this cloud talker (brain_bench.py --cloud)")
+    ap.add_argument("--browser", choices=brain_bench.browser_brain.SERVICES,
+                    help="the export's talker is this web voice mode in a browser (brain_bench.py --browser)")
+    ap.add_argument("--variants", help="the variants the export ran (comma-separated; default all of "
+                                       "brain_bench.VARIANTS)")
     args = ap.parse_args(argv)
-    problems = check(args.results, args.repeat, args.readme, args.host_mode)
+    if args.browser and args.cloud:
+        ap.error("--browser and --cloud are exclusive")
+    variants = args.variants.split(",") if args.variants else None
+    for v in variants or []:
+        if v not in brain_bench.VARIANTS:
+            ap.error(f"unknown variant {v!r} (one of {', '.join(brain_bench.VARIANTS)})")
+    problems = check(args.results, args.repeat, args.readme, args.host_mode, args.cloud, variants, args.browser)
     for p in problems:
         print(f"FAIL {p}")
     if problems:
@@ -387,11 +551,20 @@ def main(argv=None) -> int:
     print("first useful event, s from the true end of speech (median; answered/runs):")
     for utt in brain_bench.UTTERANCES:
         cells = [f"{v} {brain_bench.fmt(by[(v, utt)]['first_useful_median'])} "
-                 f"({by[(v, utt)]['answered']}/{by[(v, utt)]['runs']})" for v in brain_bench.VARIANTS]
+                 f"({by[(v, utt)]['answered']}/{by[(v, utt)]['runs']})" for v in brain_bench.VARIANTS
+                 if (v, utt) in by]
         print(f"  {utt}: " + ", ".join(cells))
-    print(f"ok: {len(doc['runs'])} accepted runs ({len(brain_bench.CASES)} cases × {args.repeat}), "
+    print(f"ok: {len(doc['runs'])} accepted runs ({len(cases_for(variants))} cases × {args.repeat}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, load fraction "
           f"{doc['threshold']['load_fraction']}{' (load control passed)' if doc.get('load_control') else ''}")
+    if args.cloud:
+        print(f"talker: the cloud talker {args.cloud} ({guard.CLOUD_TALKERS[args.cloud]})")
+    if args.browser:
+        kind = brain_bench.browser_brain.kind_of(args.browser)
+        print(f"talker: the {args.browser} web voice mode in a browser ({kind})")
+    for s in doc.get("spoken") or []:
+        print(f"  spoken {s['variant']}/{s['utt']}: first audible {brain_bench.fmt(s['first_audible_median'])} s, "
+              f"note audible {brain_bench.fmt(s['note_audible_median'])} s ({s['spoken']}/{s['runs']} spoken)")
     if doc.get("brain_route") == brain_bench.AH_ACP_ROUTE:
         build = doc["ah_build"]
         print(f"brain route: {brain_bench.AH_ACP_ROUTE} (ah's account selection), ah {build['version']!r}, "

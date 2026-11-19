@@ -1130,6 +1130,18 @@ pub struct SimConfig {
     /// the next step) and asks again, until it binds or its departure comes
     /// (it is then abandoned, [`SimOutcome::abandoned`]).
     pub admission: Option<LaunchClass>,
+    /// Report-only modelling, not a production reading (the EWS6 Notes of
+    /// 2026-11-17): the accounts named here are gated on their weekly window.
+    /// The selection library's gate reads only the account-wide `rolling_5h`
+    /// row (`gate_input_from_limits`, windows of 24 hours or less, `OD-5`),
+    /// so the simulator hands it the account's weekly reading in that row's
+    /// place (its used share, its reset, its 7-day length): the gate then
+    /// tests the account's live sessions at the rung-4 burn of the cap over
+    /// the time left to the weekly reset. The score's 5-hour risk term reads
+    /// the same row, so for these accounts it reads the weekly headroom. Use
+    /// it only for accounts with no 5-hour window of their own. Empty (the
+    /// default) changes nothing.
+    pub weekly_gate: Vec<String>,
 }
 
 impl SimConfig {
@@ -1141,6 +1153,7 @@ impl SimConfig {
             telemetry: Telemetry::Fresh,
             measures: MeasureDefinition::default(),
             admission: None,
+            weekly_gate: Vec::new(),
         }
     }
 }
@@ -1502,14 +1515,21 @@ impl Run<'_> {
                     observed_at: time(at as f64),
                     ..RateLimitInfo::default()
                 });
+            let weekly = state
+                .seen_weekly
+                .clone()
+                .filter(|_| account.weekly.as_ref().is_some_and(|m| m.reported));
+            // `SimConfig::weekly_gate`: the weekly reading in the gate's row.
+            let rolling_5h = if self.config.weekly_gate.contains(&account.name) {
+                weekly.clone()
+            } else {
+                state.seen_five.clone()
+            };
             snapshot.candidates.push(AccountCandidate {
                 account: registry,
                 limits: AccountLimits {
-                    weekly: state
-                        .seen_weekly
-                        .clone()
-                        .filter(|_| account.weekly.as_ref().is_some_and(|m| m.reported)),
-                    rolling_5h: state.seen_five.clone(),
+                    weekly,
+                    rolling_5h,
                     limit_reached: hold,
                     limit_reached_beyond_five_hour: beyond_five_hour,
                     ..AccountLimits::default()

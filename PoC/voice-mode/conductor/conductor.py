@@ -28,6 +28,7 @@ import numpy as np
 from audio_io import (FRAME, FRAME_BYTES, IN_RATE, OUT_RATE, ClockOutput, Player, Recorder, load_wav_16k,
                       voiced_span)
 from brain_client import BrainClient
+from notes import NOTE_TEMPLATE
 from scheduler import Conditions, NoteScheduler
 from screen import HelperSources, ScreenContext, TokenCounter, capped_item, stt_prompt
 from timeline import Timeline, short
@@ -43,7 +44,6 @@ A silent assistant, the agent, follows the same conversation. It can read the us
 
 Messages that begin with "[from the agent]" are the agent's findings, not the user's words. When one arrives, tell the user the finding right away, briefly and in your own words, as if you had found it yourself. Do not add facts it does not contain.{persona}"""
 
-NOTE_TEMPLATE = "[from the agent] {note}\n(Tell the user this now, briefly and in your own words.)"
 
 SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
                   "about what they are looking at):\n{text}")

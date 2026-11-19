@@ -80,6 +80,14 @@ OPTIONS
   --offline                  Enroll on this machine only, provisionally
   --name <NAME>              Workspace name (default: .ah-workspace name, else
                              the root directory's name)
+  --materializer <ID>        The project materializer that plans the
+                             workspace's membership: the id of a materializer
+                             the server has registered (plain-git,
+                             reprobuild, ...). The workspace feed's sweep and
+                             execution profile previews plan the workspace
+                             through it. Recorded with the accepted source and
+                             revision (Workspace Repositories → Tracked
+                             branches). Default: the built-in plain Git one
 ```
 
 ### ah workspace register

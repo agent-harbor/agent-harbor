@@ -1,0 +1,144 @@
+#+TITLE: macOS has no supported flow to sign a managed browser profile in to Google interactively so that the voice browser (or the engine) can use the session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: VMP-M7 on m1-mini (macOS, arm64), 2026-11-15 to 2026-11-16, managed profile =default=; code read at agent-harbor =origin/agents= @ b5947acfbe
+  :area: crates/ah-cli/src/browser_profiles/commands.rs (=cmd_login=, =find_chromium_binary=), electron-app/src/main/browser-automation/managed-session-store.ts (store rule), electron-app/src/main/browser-automation/voice/managed-profile.ts, specs/Agent-Browsers/Agent-Browser-Profiles.md "Login Acquisition Workflow"
+  :END:
+
+* Observed
+
+  The operator was asked to sign in to Gemini interactively. No product
+  command fits on macOS, so the campaign built two ad hoc launchers. Neither
+  produced a session the voice browser accepts.
+
+  1. *Launcher v1, 2026-11-16 ~05:35Z.* It ran Chrome for Testing 147
+     visible, with its profile directory set to a symlink to the managed
+     store.
+     - Chrome wrote no =Cookies= file, so the session lived in memory only.
+     - The m4 VMP manager reproduced this on m4 with the same binary and
+       flags, no account and a local page: a real profile directory wrote
+       =Cookies= and a symlinked one wrote none.
+     - About 80 profile files (sync data, =Login Data=, =History=) were left
+       in the store.
+     - A 2026-11-15 run on the same symlinked layout under Playwright's
+       =--no-sandbox= did write cookies in place. This suggests, but does
+       not verify, that the macOS network-service sandbox does not follow the
+       symlinked profile path.
+  2. *Launcher v2, 2026-11-16 21:15Z.* It ran the same binary on a copy of
+     the store in a real temporary directory, and on exit copied back only
+     =Cookies=.
+     - The cookies arrived: 76 Google rows, every session cookie present.
+     - The voice browser, the installed Chrome 157 in the end-user posture,
+       still found gemini.google.com signed out. The cause is open; see the
+       related issue.
+     - The signing binary differed from the voice browser's binary and is
+       ad-hoc signed, so it cannot hold a device-bound (DBSC) key.
+     - Everything but =Cookies= was discarded.
+
+  The product's own =ah browser-profiles login= does not fill the gap on
+  macOS (=commands.rs= =cmd_login=):
+  - It launches the installed Chrome (=find_chromium_binary=) with
+    =--user-data-dir=<profile>/browsers/chromium=, so the session lands in
+    =Default/=. The engine and the voice path ignore =Default/= while the
+    root store has cookies (=managed-session-store.ts=
+    =chooseManagedSessionStore=); on m1-mini the root has 198 rows.
+  - It passes neither =--use-mock-keychain= nor =--password-store=basic=, so
+    on macOS the cookies are encrypted with the login Keychain's
+    "Chrome Safe Storage" key. The mock-keychain voice browser cannot read
+    them, and reading them elsewhere raises a Keychain prompt.
+
+  The import path does not fill it either:
+  - The 2026-11-15 =import-cookies= from the everyday Chrome produced
+    plaintext rows that Google did not accept.
+  - The everyday Chrome 157 holds a =Device Bound Sessions= database with
+    1 session, and its cookies are useless without that session's Secure
+    Enclave key.
+
+* Expected
+
+  specs/Agent-Browsers/Agent-Browser-Profiles.md, "Login Acquisition
+  Workflow":
+  - Step 4: Gemini, an OAuth-gated provider, signs in through a real,
+    non-Electron browser.
+  - Step 5: on the user's own machine the login browser opens as a real
+    top-level window in the desktop session.
+  - Step 6: the confirmed session is persisted into the managed profile the
+    automation drives, or needs no transfer when the login browser is the
+    managed profile's browser on the same profile directory.
+  - The OSCrypt section, rule 2: "Prefer same-browser login."
+
+  The status note says "macOS interactive login surfacing remains deferred to
+  M9", and no command implements it. Proposed, for a human to decide:
+  - A macOS login path that runs the same signed browser the voice and engine
+    paths use (the installed Chrome, given DBSC), on a real directory that is
+    the store the engine reads (no symlink, no cookies-only copy-back), with
+    the mock keychain and =--password-store=basic=.
+  - The path keeps the whole profile state, =Device Bound Sessions= included.
+  - The path confirms the result with the adapter's =verifyLogin=, in the
+    same browser, before it reports success.
+  - Until that exists, =ah browser-profiles login= on macOS refuses, or says
+    which store it wrote and that the engine will not read it, instead of
+    reporting "authenticated" from a cookie-name check.
+
+* Evidence
+
+  - m1-mini =~/.local/state/vmp-m7-signin-launch.sh= (the v2 header records
+    the v1 symlink result) and =~/.local/state/vmp-m7-signin-retry-20261116.log=.
+  - m1-mini =~/.local/state/vmp-m7-signin-evidence-20261116/= (v1 file
+    listings, =version.txt= "Google Chrome for Testing 147.0.7727.15").
+  - The m4 manager's transcript, 2026-11-16 05:40Z–05:46Z:
+    - v1: no =Cookies= written; the account-level sign-in;
+    - m4 repro: real directory vs symlink;
+    - 21:18Z: the v2 copy-back counts.
+  - =git show origin/agents:crates/ah-cli/src/browser_profiles/commands.rs=
+    lines 575–697 (=cmd_login=, =find_chromium_binary=).
+  - Everyday Chrome =Default/Device Bound Sessions=: =dbsc_session_tbl=,
+    1 row (row contents not read).
+
+* Update 2026-11-17 (VMP-M7 O1): a manual same-browser sign-in works
+
+  The operator chose option O1 (decided 2026-11-17 by Zahary Karadjov): the
+  flow this issue proposes, run by hand because the product has none.
+  - A new managed profile =gemini=, made with =ah browser-profiles create
+    gemini=. A campaign launcher (m1-mini
+    =~/.local/state/vmp-m7-o1-launch.sh=) started the installed Google
+    Chrome 157.0.8103.79 with =--user-data-dir=<base>/gemini/browsers/chromium=,
+    a real directory, the mock keychain and =--password-store=basic=. The
+    operator signed in on the Gemini page only and quit with Cmd-Q; the
+    launcher exited 0. The operator reports that no Keychain dialog
+    appeared.
+  - The whole profile stayed in place: =Default/Cookies= 50 rows, 39 of
+    them Google's, among them the SID family, =__Secure-1PSID= and
+    =__Secure-3PSID=, the PSIDTS and SIDCC cookies, =LSID= and
+    =__Host-*PLSID=, and =OSID= / =__Secure-OSID= on gemini.google.com
+    (names only); =Default/Device Bound Sessions= exists with 0 sessions,
+    so the session is not device-bound.
+  - A read-only probe on a per-run copy (=copyManagedSessionStore=, then
+    =launchVoiceBrowser= in the same installed Chrome, end-user posture,
+    nothing clicked, no navigation to accounts.google.com) found
+    gemini.google.com signed in: login =authenticated=, 0 sign-in controls,
+    1 account button.
+
+  So the flow proposed above works when run by hand on macOS: the same
+  signed browser the voice path uses, on a real directory, with the whole
+  profile kept. The product still has no command for it, and the
+  hand-made profile is refused by the voice path's profile lookup, because
+  nothing recorded a login expectation for it (new issue, below). The
+  operator decided (decided 2026-11-17 by Zahary Karadjov) to keep the
+  signed-in =gemini= profile on m1-mini.
+
+  Signed in, the page offers no Live or voice-conversation control, only
+  "Dictate", so Gemini web voice is still not measured (the plan's VMP-M7
+  Implementation Details, "Gemini O1: a same-browser sign-in
+  (2026-11-17)"). That is a provider limit, not part of this issue.
+
+* Related
+
+  - issues/2026-11-17-a-google-session-copied-cookies-only-into-the-managed-profile-reads-as-signed-out-in-the-voice-browser.org
+  - issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org
+  - issues/2026-11-03-ah-ask-non-interactive-raises-a-keychain-prompt-from-its-session-import-on-macos.org
+  - issues/2026-11-17-a-managed-browser-profile-made-by-ah-browser-profiles-create-has-no-login-expectation-so-the-voice-path-refuses-it.org
+  - issues/2026-11-17-the-end-user-voice-browser-reports-a-linux-mesa-intel-webgl-renderer-on-macos.org

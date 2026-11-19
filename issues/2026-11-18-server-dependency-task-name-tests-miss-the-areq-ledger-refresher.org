@@ -1,0 +1,59 @@
+#+TITLE: The server's dependency-task name tests do not list the AREQ ledger refresher that Server::with_state now owns
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ b35f6468a0 (on `agents`; also its parent 5f0641f387)
+  :area: crates/ah-rest-server/src/server.rs (tests server_new_owns_and_aborts_dependency_tasks_on_drop, branch_maintenance_worker_is_owned_and_aborted_with_server)
+  :END:
+
+* Observed
+
+  Both unit tests compare =server.dependency_tasks.names()= with a fixed
+  list (=expected_dependency_task_names=) and fail, because the server
+  owns one task the list does not name:
+
+  #+begin_example
+  server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop
+    assertion `left == right` failed: local Server::new must own exactly these dependency tasks
+      left: ["AREQ ledger refresher", "GitHub pause sweeper", ...
+     right: ["GitHub pause sweeper", ...
+  server::tests::branch_maintenance_worker_is_owned_and_aborted_with_server
+    assertion `left == right` failed: injected local state must own exactly these dependency tasks
+      left: ["AREQ ledger refresher", "GitHub pause sweeper", ...
+     right: ["GitHub pause sweeper", ...
+  #+end_example
+
+  =Server::with_state= pushes =task_names::AREQ_LEDGER_REFRESHER= (FM-AREQ40,
+  "the AREQ ledger converges without events"), added by =ef17577f39=
+  (feat(manager): AREQ ledger, initiatives and Manager conversations); the
+  two tests' expected lists were not extended with it.
+
+* Expected
+
+  Not specified. Proposed: the tests' own contract (each says the server
+  "must own exactly these dependency tasks") lists every task the server
+  owns, so a task added to =Server::with_state= is added to both lists in
+  the same change.
+
+* Evidence
+
+  macOS arm64, debug build, a clean detached worktree of =origin/agents= at
+  =b35f6468a0=, own target directory:
+
+  #+begin_example
+  env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-rest-server --no-fail-fast --lib --test <batch of targets>
+  #+end_example
+
+  Both tests fail the same way at =b35f6468a0^= (=5f0641f387=), with
+  =-E 'not kind(lib) | test(/^server::tests::/)'=, so the AQ6 change
+  (=b35f6468a0=) is not the cause.
+
+* Related
+
+  The same class was recorded before for the history-retention task:
+  =issues/2026-10-26-server-dependency-task-count-tests-miss-the-history-retention-task.org=
+  (added in =6f9e426606=, since removed from the tree; fixed by
+  =0c2123f41f=, "test(rest-server): name the dependency tasks a server
+  owns").

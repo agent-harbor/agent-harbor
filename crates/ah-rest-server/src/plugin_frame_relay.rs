@@ -39,6 +39,7 @@ mod tests {
             html: "<div class=\"hello-panel\"><h2>Hello, Panel!</h2><p>tick 0</p></div>"
                 .to_string(),
             morph: Some("outer".to_string()),
+            span: None,
             extra: Default::default(),
         }
     }

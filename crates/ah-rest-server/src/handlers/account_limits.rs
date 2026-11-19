@@ -3629,3 +3629,55 @@ mod ingest_tests {
         );
     }
 }
+
+/// `GET /api/v1/account-limits/plan-worth` (AL-AREQ12): what each priced Claude
+/// plan of this server's accounts is worth a month in API-equivalent dollars,
+/// with the estimate's basis and interval. Reads this server's own store
+/// (`ReadMode::Local`), so the accounts, the readings and the served usage
+/// come from one place. An account whose tier is unpriced, or that has no
+/// estimate, has no row.
+pub async fn get_plan_worth(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> ServerResult<Json<crate::account_limits::plan_worth::PlanWorthList>> {
+    use crate::account_limits::plan_worth;
+    let org_id = tenant.org_id().as_str();
+    let list = read_limits_list(
+        &state,
+        &tenant,
+        &AccountLimitsQuery::default(),
+        ReadMode::Local,
+    )
+    .await?;
+    let priors = ah_llm_cost::plan_priors::PlanPriors::builtin().map_err(anyhow::Error::from)?;
+    let served = plan_worth::served_requests(&state.db, org_id).await?;
+    let today = chrono::Utc::now().date_naive();
+    let mut rows = Vec::new();
+    for account in &list.accounts {
+        let Some(tier) = account.plan_tier.as_deref() else {
+            continue;
+        };
+        if account.limit_provider != "anthropic" {
+            continue;
+        }
+        let readings = plan_worth::window_readings(
+            &state.db,
+            org_id,
+            &account.account_id,
+            ah_account_limits::model::WindowKind::Weekly,
+            "",
+            5_000,
+        )
+        .await?;
+        let usage = plan_worth::engine_usage(&served, &account.account_id);
+        if let Some(row) =
+            plan_worth::plan_worth_row(&priors, &account.account_id, tier, &usage, &readings, today)
+        {
+            rows.push(row);
+        }
+    }
+    Ok(Json(plan_worth::PlanWorthList {
+        now_ms: now_ms(),
+        rows,
+    }))
+}

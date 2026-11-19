@@ -11,6 +11,11 @@ import type { TaskDetailsStartingPointSummaryVM } from '../../viewmodel/task-det
 export interface StartingPointSummaryProps {
   summary: TaskDetailsStartingPointSummaryVM | null | undefined;
   class?: string;
+  /**
+   * One short chip (the title and the state); the details stay in the
+   * tooltip. For the page status bar.
+   */
+  compact?: boolean;
 }
 
 export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Element {
@@ -34,6 +39,7 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
             inline-flex max-w-full min-w-0 items-center gap-1.5 rounded border
             border-cyan-500/25 bg-cyan-500/10 px-2 py-1 text-[11px]
             leading-none text-secondary
+            ${props.compact ? 'flex-none whitespace-nowrap [&>*:not(:first-child):not([data-keep])]:hidden' : ''}
             ${props.class ?? ''}
           `}
           title={title()}

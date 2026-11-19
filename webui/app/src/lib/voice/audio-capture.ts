@@ -307,3 +307,36 @@ function bytesToBase64(bytes: Uint8Array): string {
 
   throw new VoiceCaptureUnavailableError('No base64 encoder is available');
 }
+
+/**
+ * A voice-message recorder over {@link startBrowserVoiceCapture}: the chunks
+ * captured between start and stop make one clip (the task page composer's
+ * `VoiceRecorder`).
+ */
+export function createBrowserVoiceRecorder(): {
+  start(): Promise<{
+    stop(): Promise<{ name: string; sizeBytes: number; durationMs: number } | null>;
+  }>;
+} {
+  let clips = 0;
+  return {
+    start: async () => {
+      const chunks: VoiceCaptureChunk[] = [];
+      const controller = await startBrowserVoiceCapture({ onChunk: chunk => chunks.push(chunk) });
+      return {
+        stop: async () => {
+          const last = await controller.stop();
+          if (last) chunks.push(last);
+          const samples = chunks.reduce((n, c) => n + c.sampleCount, 0);
+          if (samples === 0) return null;
+          const rate = chunks[0]!.sampleRateHz;
+          return {
+            name: `voice-${++clips}.wav`,
+            sizeBytes: WAV_HEADER_BYTES + samples * PCM_BYTES_PER_SAMPLE,
+            durationMs: Math.round((samples / rate) * 1000),
+          };
+        },
+      };
+    },
+  };
+}

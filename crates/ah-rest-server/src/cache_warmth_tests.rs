@@ -15,6 +15,10 @@
 //!   registry on disk and the daemon database's limit windows; the
 //!   usage-credits rule itself is ah-credentials' own
 //!   (`LimitSnapshotSource::draws_on_usage_credits`).
+//! - Histories come from [`GatedHistory`] in the list test: a source whose
+//!   loads wait on a gate the test opens, so the test can hold loads in
+//!   flight and count how many run at once, which a real store answering
+//!   in microseconds would never show.
 //! - Events are handed to the tracker as the session store would
 //!   ([`SessionEventObserver::observe`]); everything after that is the real
 //!   tracker, catalog, price table and `ah_llm_cost::warmth`.
@@ -776,5 +780,197 @@ async fn test_warmth_store_reads_a_selection_as_the_model_it_names() {
     assert_eq!(
         only_update(&mut updates).cache_warmth.state,
         CacheWarmthState::Cold
+    );
+}
+
+/// A history source whose loads wait until the test opens its gate, and
+/// which counts how many it serves and how many run at once: the stand-in
+/// for a session store whose histories take seconds to read.
+struct GatedHistory {
+    gate: tokio::sync::Semaphore,
+    sessions: HashMap<String, Session>,
+    /// The sessions whose history has been asked for, in order.
+    asked: StdMutex<Vec<String>>,
+    history: Vec<SessionEvent>,
+    loads: std::sync::atomic::AtomicUsize,
+    running: std::sync::atomic::AtomicUsize,
+    most_at_once: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl SessionHistorySource for GatedHistory {
+    async fn session(&self, session_id: &str) -> Option<Session> {
+        self.sessions.get(session_id).cloned()
+    }
+
+    async fn history(&self, session_id: &str) -> Vec<SessionEvent> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.asked.lock().unwrap().push(session_id.to_string());
+        self.loads.fetch_add(1, SeqCst);
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.most_at_once.fetch_max(now, SeqCst);
+        // Each load waits for one permit, which it gives back.
+        drop(self.gate.acquire().await.expect("the gate stays open"));
+        self.running.fetch_sub(1, SeqCst);
+        self.history.clone()
+    }
+}
+
+/// A session list does not wait for the histories the tracker has not read
+/// (`specs/Inbox-Prioritization.md` § Where it lives): `attach_held` answers
+/// at once, listing those sessions without an estimate, and rebuilds them in
+/// the background a few at a time, each once however often it is listed;
+/// the next list carries their estimates.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#where-it-lives
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_list_never_waits_for_a_history_and_rebuilds_a_few_at_a_time() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(30))));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock)
+        .auth_modes(Arc::new(FixedAuthModes(HashMap::from([(
+            "claude:sub".to_string(),
+            AuthMode::Subscription,
+        )]))))
+        .build();
+    let mut listed: Vec<Session> =
+        (0..6).map(|n| claude_session(&format!("s-listed-{n}"), false)).collect();
+    let source = Arc::new(GatedHistory {
+        gate: tokio::sync::Semaphore::new(0),
+        sessions: listed.iter().map(|s| (s.id.clone(), s.clone())).collect(),
+        history: vec![llm_request(0, false, Some("sub"))],
+        asked: Default::default(),
+        loads: Default::default(),
+        running: Default::default(),
+        most_at_once: Default::default(),
+    });
+    tracker.set_history_source(source.clone());
+
+    // A request for the whole table queues nothing.
+    tracker.attach_held(&mut listed, false);
+    tracker.settled().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        source.loads.load(SeqCst),
+        0,
+        "a full-table list rebuilds nothing"
+    );
+
+    // `attach_held` is synchronous, so it cannot wait on a history (the
+    // gate is shut); it lists the page without estimates.
+    tracker.attach_held(&mut listed, true);
+    assert!(listed.iter().all(|s| s.activity.cache_warmth.is_none()));
+    // Listing the same page again while they load starts no second load.
+    tracker.attach_held(&mut listed, true);
+
+    // The background loads start, at most the list's share at once.
+    for _ in 0..500 {
+        if source.running.load(SeqCst) >= LISTED_HYDRATIONS_AT_ONCE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(source.running.load(SeqCst), LISTED_HYDRATIONS_AT_ONCE);
+
+    // Open the gate: every session is rebuilt, once.
+    source.gate.add_permits(listed.len());
+    for _ in 0..500 {
+        if listed.iter().all(|s| tracker.estimate(&s.id).is_some()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tracker.settled().await;
+    assert_eq!(
+        source.loads.load(SeqCst),
+        listed.len(),
+        "one load per session"
+    );
+    assert!(source.most_at_once.load(SeqCst) <= LISTED_HYDRATIONS_AT_ONCE);
+
+    // The next list carries every estimate, again without any load.
+    tracker.attach_held(&mut listed, true);
+    for session in &listed {
+        let warmth = session.activity.cache_warmth.as_ref().expect("an estimate");
+        assert_eq!(warmth.state, CacheWarmthState::Warm, "{}", session.id);
+        assert_eq!(warmth.anchor, Some(at(0)), "{}", session.id);
+    }
+    assert_eq!(source.loads.load(SeqCst), listed.len());
+}
+
+/// A live event of a session a list queued rebuilds it at once, outside the
+/// list's queue (whose permits are all taken here), and the queued rebuild
+/// then skips it: the session's history is read once.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#where-it-lives
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_live_event_takes_over_a_rebuild_a_list_queued() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(30))));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock)
+        .auth_modes(Arc::new(FixedAuthModes(HashMap::from([(
+            "claude:sub".to_string(),
+            AuthMode::Subscription,
+        )]))))
+        .build();
+    let mut listed: Vec<Session> = (0..LISTED_HYDRATIONS_AT_ONCE + 1)
+        .map(|n| claude_session(&format!("s-queued-{n}"), false))
+        .collect();
+    let source = Arc::new(GatedHistory {
+        gate: tokio::sync::Semaphore::new(0),
+        sessions: listed.iter().map(|s| (s.id.clone(), s.clone())).collect(),
+        history: vec![llm_request(0, false, Some("sub"))],
+        asked: Default::default(),
+        loads: Default::default(),
+        running: Default::default(),
+        most_at_once: Default::default(),
+    });
+    tracker.set_history_source(source.clone());
+    tracker.attach_held(&mut listed, true);
+    for _ in 0..500 {
+        if source.running.load(SeqCst) >= LISTED_HYDRATIONS_AT_ONCE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Every permit is held by a load the shut gate stops; one session waits
+    // in the queue. Its live event rebuilds it now.
+    let asked = source.asked.lock().unwrap().clone();
+    let last = listed
+        .iter()
+        .map(|s| s.id.clone())
+        .find(|id| !asked.contains(id))
+        .expect("a session still queued");
+    tracker.observe(&last, &llm_request(20, true, Some("sub")));
+    for _ in 0..500 {
+        if source.running.load(SeqCst) > LISTED_HYDRATIONS_AT_ONCE {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        source.running.load(SeqCst),
+        LISTED_HYDRATIONS_AT_ONCE + 1,
+        "the live event's rebuild does not wait for a list permit"
+    );
+    source.gate.add_permits(listed.len() + 1);
+    for _ in 0..500 {
+        if listed.iter().all(|s| tracker.estimate(&s.id).is_some()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tracker.settled().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tracker.settled().await;
+    assert!(listed.iter().all(|s| tracker.estimate(&s.id).is_some()));
+    assert_eq!(
+        source.loads.load(SeqCst),
+        listed.len(),
+        "one history read per session"
     );
 }

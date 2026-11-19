@@ -176,3 +176,17 @@
   commit =72c11a36f55= (a worktree on the same target directory): the M7 route
   is built in =account_switch_routes()=, an =#[inline(never)]= function, and adds
   no abort.
+
+* Additional evidence, 2026-11-18 (=3206ad67a3d=, RMODE-AREQ1 review)
+
+  =ah-cli='s =daemon_server_pool daemon_pools_catalog_servers_and_reports_them_over_the_control_socket=
+  aborts after about 3 s with "thread 'tokio-rt-worker' has overflowed its
+  stack" (SIGABRT). The overflowing thread is a worker of the =ah server start=
+  daemon the test spawns (its stderr is the test's): a server task, not the test
+  thread. Measured on macOS (m3), debug test profile, with
+  =just test-rust-package-focused ah-cli --test daemon_server_pool= in the dev
+  shell, on a clean =origin/agents= at =3206ad67a3d= and again with the
+  uncommitted RMODE-AREQ1 change (inline API keys moved into =keys/=; the
+  daemon's catalog reads are read-only in it): the same abort both times, so it
+  is not that change. The test's other case,
+  =servers_status_without_a_daemon_prints_json_and_exits_zero=, passes.

@@ -1,0 +1,30 @@
+#+TITLE: A switch-coordinator test expects Claude Code 2.1.317 to be outside the measured range, and it is inside it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= =ad46d9264b6= (clean detached worktree, no local change), =just test-rust-package-focused llm-api-proxy -E 'test(unmeasured_claude_code_and_grok_versions_get_no_401)'=, exit 100; also at the =lsm2-zero-born-monotone= branch, which holds no commit beyond =agents= in this file
+  :area: =crates/llm-api-proxy/src/remote/switch_coordinator.rs= (test =unmeasured_claude_code_and_grok_versions_get_no_401=, line 1823)
+  :END:
+
+* Expected
+
+  The test's own comment: Claude Code and grok versions outside the measured
+  ranges are substituted without an order, with no =401= and nothing written.
+  Its fixture uses Claude =2.1.317= as the out-of-range version. Not specified
+  which of the two is stale; proposed: either the measured range in the code
+  or the fixture's version is out of date, and whoever owns the measured ranges
+  (the credential-switching spec's version table) says which.
+
+* Observed
+
+  #+begin_example
+  assertion `left == right` failed: Claude 2.1.317
+    left: CredentialError(RetryableAnswer { status: 401, ... "OAuth token has expired." ... })
+   right: Substitute(Strategy)
+  #+end_example
+
+  Fails alone on a clean =agents= checkout, and identically in the full package
+  run of an unrelated change. The coordinator answers a =401= for 2.1.317, i.e.
+  it treats that version as measured.

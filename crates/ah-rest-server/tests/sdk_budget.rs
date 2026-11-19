@@ -178,6 +178,15 @@ impl SessionStore for CountingSessionStore {
         self.inner.update_session(session_id, session).await
     }
 
+    async fn transition_session_status(
+        &self,
+        session_id: &str,
+        from: &[SessionStatus],
+        to: SessionStatus,
+    ) -> anyhow::Result<bool> {
+        self.inner.transition_session_status(session_id, from, to).await
+    }
+
     async fn insert_session(
         &self,
         session: InternalSession,
@@ -418,11 +427,20 @@ async fn stop(server: RunningServer) {
 }
 
 async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
+    start_server_with_key(temp, None).await
+}
+
+/// [`start_server`], with the shared API key `api_key` (every request then
+/// presents it).
+async fn start_server_with_key(
+    temp: &Path,
+    api_key: Option<&str>,
+) -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.join("recordings")),
-        api_key: None,
+        api_key: api_key.map(str::to_string),
         enable_cors: true,
         ..ServerConfig::default()
     };
@@ -3408,6 +3426,324 @@ async fn test_paused_by_budget_creates_smart_inbox_item_and_routes_escalation() 
     assert!(
         budget_pages(&db_path, CONTRIBUTOR_ACCOUNT).await?.is_empty(),
         "a contributor outside the spend.approve chain is not paged"
+    );
+
+    stop(server).await;
+    Ok(())
+}
+
+/// The shared API key of [`test_an_approval_raises_the_ceiling_the_policy_holds_now`]'s
+/// server: a solo workspace's operator (no `[org]`).
+const SOLO_OPERATOR_KEY: &str = "m5c-solo-operator-key";
+
+/// A client that presents [`SOLO_OPERATOR_KEY`] on every request.
+fn operator_client() -> anyhow::Result<Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("ApiKey {SOLO_OPERATOR_KEY}").parse()?,
+    );
+    Ok(Client::builder().default_headers(headers).no_proxy().build()?)
+}
+
+/// Approve `body` for `session_id`: the status and the response body.
+async fn approve_session(
+    http: &Client,
+    server: &RunningServer,
+    session_id: &str,
+    body: Value,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let response = http
+        .post(server.api_url(&format!("/sessions/{session_id}/approve-budget")))
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+/// A solo workspace's campaign whose `$10.00` `per_campaign_usd` cap tripped at
+/// `$10.04`: the server (the operator presents [`SOLO_OPERATOR_KEY`]), its
+/// database, the task and its session, which the server has paused by budget.
+struct SoloPausedCampaign {
+    server: RunningServer,
+    db: ah_local_db::Database,
+    db_path: std::path::PathBuf,
+    org_id: String,
+    task_id: String,
+    session_id: String,
+}
+
+const SOLO_CAP: u64 = 10_000_000;
+const SOLO_SPENT: u64 = 10_040_000;
+
+/// One settled turn in the ledger, as the proxy records it.
+#[allow(clippy::too_many_arguments)]
+async fn record_campaign_turn(
+    db: &ah_local_db::Database,
+    org_id: &str,
+    campaign: &str,
+    session_id: &str,
+    request_id: &str,
+    model: &str,
+    usage: ah_domain_types::spend::SpendTurnUsage,
+    cost_microdollars: u64,
+) -> anyhow::Result<()> {
+    ah_local_db::SpendLedgerStore::new(db.pool())
+        .record_turn(&ah_local_db::SpendTurn {
+            scopes: ah_local_db::SpendTurnScopes {
+                org_id: org_id.to_string(),
+                team_id: None,
+                campaign_id: Some(campaign.to_string()),
+                session_id: session_id.to_string(),
+                role: "implementation".to_string(),
+            },
+            request_id: request_id.to_string(),
+            provider: "anthropic".to_string(),
+            model: model.to_string(),
+            credential_account: None,
+            usage,
+            cost_microdollars: Some(cost_microdollars),
+            recorded_at_ms: chrono::Utc::now().timestamp_millis(),
+        })
+        .await?;
+    Ok(())
+}
+
+async fn solo_paused_campaign(temp: &Path) -> anyhow::Result<SoloPausedCampaign> {
+    let server = start_server_with_key(temp, Some(SOLO_OPERATOR_KEY)).await?;
+    let db_path = temp.join("rest.sqlite");
+    install_org_caps(&db_path, json!({ "spend": { "per_campaign_usd": 10 } })).await?;
+
+    let workspace = temp.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let client = RestClient::from_url(
+        &server.base_url,
+        AuthConfig::with_api_key(SOLO_OPERATOR_KEY),
+    )?;
+    let created: CreateTaskResponse = client.create_task(&task_request(&workspace, None)).await?;
+    let task_id = created.task_id.clone();
+    let session_id = created
+        .session_ids
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))?;
+
+    // The proxy settled a $10.04 turn of the campaign, and its recorder
+    // wrote the trip; the server pauses the session.
+    let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let db = open_server_db(&db_path).await?;
+    record_campaign_turn(
+        &db,
+        &org_id,
+        &task_id,
+        &session_id,
+        "turn-1",
+        "claude-sonnet-4-5",
+        ah_domain_types::spend::SpendTurnUsage {
+            uncached_input: 1_000,
+            output: 1_000,
+            ..Default::default()
+        },
+        SOLO_SPENT,
+    )
+    .await?;
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::BudgetCircuitBreakerTripped(
+                ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                    "campaign",
+                    "per_campaign",
+                    "usd",
+                    SOLO_CAP,
+                    SOLO_SPENT,
+                    100,
+                    u64::try_from(chrono::Utc::now().timestamp_millis())?,
+                ),
+            ),
+        )
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while server.session_status(&session_id).await != "paused_by_budget" {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "session {session_id} was not paused by budget"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(SoloPausedCampaign {
+        server,
+        db,
+        db_path,
+        org_id,
+        task_id,
+        session_id,
+    })
+}
+
+/// The approval transaction recomputes the effective ceiling as
+/// `base_policy_ceiling + sum(active_overrides)`
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail",
+/// step 3) from the policy as it stands at the approval, not from the ceiling
+/// the trip recorded. The campaign trips its $10.00 `per_campaign_usd` cap at
+/// $10.04, and the operator then tightens the cap to $5.00. A +$1.00 top-up
+/// leaves a $6.00 ceiling below the spend, so it is refused and writes
+/// nothing; a +$6.00 top-up makes the ceiling $11.00 ($5.00 + $6.00), which
+/// is the ceiling the gates weigh (`GET /tasks/{id}/budget`). Against the
+/// trip's recorded $10.00, the +$1.00 would have been approved and the
+/// +$6.00 would have reported $16.00.
+#[tokio::test]
+async fn test_an_approval_raises_the_ceiling_the_policy_holds_now() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        db_path,
+        task_id,
+        session_id,
+        ..
+    } = solo_paused_campaign(temp.path()).await?;
+    let http = operator_client()?;
+
+    // The operator tightens the campaign default since the trip.
+    install_org_caps(&db_path, json!({ "spend": { "per_campaign_usd": 5 } })).await?;
+
+    // +$1.00 on the $5.00 now in force is $6.00, below the $10.04 spent.
+    let (status, body) = approve_session(
+        &http,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 1_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "spend_top_up_invalid", "{body}");
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("$6.00"),
+        "the refusal names the recomputed ceiling: {body}"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spend_budget_overrides")
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(rows, 0, "a refused approval writes no audit row");
+    assert_eq!(server.session_status(&session_id).await, "paused_by_budget");
+
+    // +$6.00 makes it $11.00: approved, and the session resumes.
+    let (status, body) = approve_session(
+        &http,
+        &server,
+        &session_id,
+        json!({ "unit": "usd", "mode": "add", "amount": 6_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["newLimit"], 11_000_000, "{body}");
+    assert_eq!(body["spent"], SOLO_SPENT, "{body}");
+    assert_ne!(server.session_status(&session_id).await, "paused_by_budget");
+
+    // The gates weigh the same ceiling: the campaign's per_campaign row of
+    // the budget report is $11.00.
+    let report = read_budget(&http, &server, &server.manager_token(&task_id), &task_id).await?;
+    let campaign = report["scopes"]
+        .as_array()
+        .and_then(|scopes| {
+            scopes.iter().find(|scope| {
+                scope["scope"] == "campaign"
+                    && scope["window"] == "per_campaign"
+                    && scope["unit"] == "usd"
+            })
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("the report has the campaign's usd row: {report}"));
+    assert_eq!(campaign["limit"].as_f64(), Some(11.0), "{campaign}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// The budget item carries what consumed the tripped window, from the spend
+/// ledger: its tokens by category (the three cache-write lifetimes summed),
+/// its cost, and the sessions and models that spent most of it, by cost for
+/// a USD cap. A turn of another campaign is not in the window.
+#[tokio::test]
+async fn test_the_budget_item_breaks_down_the_tripped_window() -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendTurnUsage;
+    let temp = tempfile::tempdir()?;
+    let SoloPausedCampaign {
+        server,
+        db,
+        org_id,
+        task_id,
+        session_id,
+        ..
+    } = solo_paused_campaign(temp.path()).await?;
+    // A sibling branch of the campaign spent less, on another model, with
+    // cache writes of two lifetimes and cache reads.
+    record_campaign_turn(
+        &db,
+        &org_id,
+        &task_id,
+        "sibling-branch",
+        "turn-1",
+        "claude-haiku-4-5",
+        SpendTurnUsage {
+            uncached_input: 10,
+            cache_read: 5_000,
+            cache_write_5m: 300,
+            cache_write_1h: 200,
+            output: 40,
+            ..Default::default()
+        },
+        250_000,
+    )
+    .await?;
+    // Another campaign's turn: not in this window.
+    record_campaign_turn(
+        &db,
+        &org_id,
+        "another-campaign",
+        "elsewhere",
+        "turn-1",
+        "claude-opus-4-5",
+        SpendTurnUsage {
+            uncached_input: 99_999,
+            ..Default::default()
+        },
+        99_000_000,
+    )
+    .await?;
+
+    server.cache_warmth.settled().await;
+    let inbox: Value =
+        operator_client()?.get(server.api_url("/inbox")).send().await?.json().await?;
+    let item = inbox["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["kind"] == "budget_approval_required"))
+        .cloned()
+        .unwrap_or_else(|| panic!("the paused campaign is an item: {inbox}"));
+    let spend = &item["budget"]["spend"];
+    assert_eq!(
+        spend["tokens"],
+        json!({ "uncachedInput": 1_010, "cacheRead": 5_000, "cacheWrite": 500, "output": 1_040 }),
+        "{item}"
+    );
+    assert_eq!(spend["costMicrodollars"], SOLO_SPENT + 250_000, "{item}");
+    assert_eq!(spend["unpricedTurns"], 0, "{item}");
+    assert_eq!(
+        spend["topSessions"],
+        json!([
+            { "id": session_id, "tokens": 2_000, "costMicrodollars": SOLO_SPENT },
+            { "id": "sibling-branch", "tokens": 5_550, "costMicrodollars": 250_000 }
+        ]),
+        "a USD cap ranks by cost: {item}"
+    );
+    assert_eq!(spend["topModels"][0]["id"], "claude-sonnet-4-5", "{item}");
+    assert_eq!(
+        spend["topModels"].as_array().map(Vec::len),
+        Some(2),
+        "{item}"
     );
 
     stop(server).await;

@@ -403,6 +403,7 @@ async fn scenario(
                     kind: "root".to_string(),
                     repository: Some(".".to_string()),
                     path: Some(".agents/workspace.toml".to_string()),
+                    materializer: None,
                 },
                 revision: Some(commit.to_string()),
             },

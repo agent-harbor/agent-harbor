@@ -35,8 +35,8 @@ describe('responsive app chrome', () => {
         `navbar_wraps=${navbar.includes('flex flex-wrap items-center gap-2')}`,
         `nav_uses_hamburger=${navbar.includes('<HamburgerMenu')}`,
         `executor_label_hides=${executor.includes('hidden text-gray-300 sm:inline')}`,
-        `footer_wraps=${footer.includes('flex flex-wrap items-center justify-between')}`,
-        `footer_mobile_shortcuts_hidden=${footer.includes('class="hidden flex-wrap justify-center gap-x-4 gap-y-1 sm:flex"')}`,
+        `footer_one_row=${footer.includes('flex h-8 min-w-0 flex-none flex-nowrap items-center justify-between')}`,
+        `footer_mobile_shortcuts_hidden=${footer.includes("props.pageBar ? '2xl:flex' : 'sm:flex'")}`,
       ].join('\n'),
     );
 
@@ -45,9 +45,12 @@ describe('responsive app chrome', () => {
     // Destinations live in the hamburger menu, so the bar has no labels to hide (TDP-AREQ8).
     expect(navbar, `log: ${logPath}`).toContain('<HamburgerMenu');
     expect(executor, `log: ${logPath}`).toContain('hidden text-gray-300 sm:inline');
-    expect(footer, `log: ${logPath}`).toContain('flex flex-wrap items-center justify-between');
+    // One row (the operator, 2026-11-19): it never wraps; the shortcuts hide on
+    // phones, and beside a page's bar until the widest windows.
     expect(footer, `log: ${logPath}`).toContain(
-      'class="hidden flex-wrap justify-center gap-x-4 gap-y-1 sm:flex"',
+      'flex h-8 min-w-0 flex-none flex-nowrap items-center justify-between',
     );
+    expect(footer, `log: ${logPath}`).toContain('hidden flex-none flex-nowrap justify-center');
+    expect(footer, `log: ${logPath}`).toContain("props.pageBar ? '2xl:flex' : 'sm:flex'");
   });
 });

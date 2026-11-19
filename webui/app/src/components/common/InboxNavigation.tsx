@@ -17,21 +17,98 @@
  * item 3, specs/Agent-Harbor-GUI.md): a hub item names its server, and a
  * server the daemon could not read is named, so an unreachable hub does not
  * look like an empty inbox.
+ *
+ * Neither does a read that is slow or failed: until the first order arrives,
+ * and while a re-read takes longer than a few seconds, the bell says the inbox
+ * is loading and for how long (a cold hub reads every session's history and
+ * took minutes); a failed read says why and offers a retry
+ * (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
+ *
+ * The pages put it at the right end of their status bar (operator,
+ * 2026-11-18: "Let's try placing the prev <inbox> next buttons in the bottom
+ * status bar, right aligned"): `compact` fits the bar's one line, and
+ * `placement="above"` opens the list upward, fixed to the viewport so the
+ * bar (which scrolls sideways, and so clips) does not cut it, and no taller
+ * than the room above the bar.
  */
 
-import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
-import { useInbox } from '../../contexts/InboxContext';
+import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
+import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 
 const buttonClass =
   'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
 
-export function InboxNavigation() {
+/** How long a re-read of an order already shown runs before the bell says so. */
+export const SLOW_READ_MS = 3_000;
+
+/** The read status line, or `null` when the order shown is current. */
+export function readStatusText(
+  status: InboxReadStatus,
+  loaded: boolean,
+  nowMs: number,
+): { kind: 'loading' | 'failed'; text: string; hint?: string } | null {
+  if (status.state === 'failed') {
+    return { kind: 'failed', text: `The inbox could not be read: ${status.message}` };
+  }
+  if (status.state !== 'loading') return null;
+  const elapsedMs = Math.max(0, nowMs - status.sinceMs);
+  if (loaded && elapsedMs < SLOW_READ_MS) return null;
+  const seconds = Math.floor(elapsedMs / 1000);
+  const text = `Loading the inbox… ${seconds} s`;
+  // The server gives no progress; after a while the hint says what the wait is.
+  return seconds >= 10
+    ? {
+        kind: 'loading',
+        text,
+        hint: 'The server is reading every session’s history (after a restart this can take minutes).',
+      }
+    : { kind: 'loading', text };
+}
+
+const compactButtonClass =
+  'h-5 rounded px-1 font-mono text-[11px] leading-none text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
+
+/** The gap between the status bar and the list opened above it, and the list's margin from the viewport's edges. */
+const LIST_GAP_PX = 4;
+const LIST_MARGIN_PX = 8;
+
+export interface InboxNavigationProps {
+  /** Where the list opens: under the controls (a top bar), or above them (the status bar). */
+  placement?: 'below' | 'above';
+  /** The status bar's size. */
+  compact?: boolean;
+}
+
+export function InboxNavigation(props: InboxNavigationProps = {}) {
   const inbox = useInbox();
   const [open, setOpen] = createSignal(false);
+  // Above, the list is fixed to the viewport where the controls are when it opens.
+  const [anchor, setAnchor] = createSignal<{ bottom: number; right: number; maxHeight: number }>();
   let root: HTMLDivElement | undefined;
+  const above = () => props.placement === 'above';
+  const button = () => (props.compact ? compactButtonClass : buttonClass);
+  const place = () => {
+    if (!above() || !root) return;
+    const rect = root.getBoundingClientRect();
+    setAnchor({
+      bottom: Math.max(0, window.innerHeight - rect.top + LIST_GAP_PX),
+      right: Math.max(LIST_MARGIN_PX, window.innerWidth - rect.right),
+      maxHeight: Math.max(120, rect.top - LIST_GAP_PX - LIST_MARGIN_PX),
+    });
+  };
+  const toggle = () => {
+    if (!open()) place();
+    setOpen(value => !value);
+  };
+  const listStyle = (): JSX.CSSProperties | undefined => {
+    const a = anchor();
+    if (!above() || !a) return undefined;
+    return { bottom: `${a.bottom}px`, right: `${a.right}px`, 'max-height': `${a.maxHeight}px` };
+  };
 
   onMount(() => {
     // A click elsewhere, or Escape, closes the list.
@@ -39,13 +116,24 @@ export function InboxNavigation() {
       if (open() && root && !root.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      // Consumed only when it closed something, so a page-level Escape (a
+      // widened sidebar's narrowing) does not also act on the same press.
+      if (event.key === 'Escape' && open()) {
+        setOpen(false);
+        event.preventDefault();
+      }
+    };
+    // The fixed list follows the controls when the window resizes.
+    const onResize = () => {
+      if (open()) place();
     };
     document.addEventListener('pointerdown', onPointer);
     document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointer);
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
     });
   });
 
@@ -57,42 +145,99 @@ export function InboxNavigation() {
             .items()
             .filter(item => item.kind !== 'async_feedback').length;
         const feedback = () => inbox().items().length - stopped();
+        const status = () =>
+          readStatusText(inbox().readStatus(), inbox().loaded(), inbox().localNow());
+        const statusLine = (where: 'bar' | 'list') => (
+          <Show when={status()}>
+            {line => (
+              <span
+                class={`flex items-center gap-2 text-xs ${
+                  line().kind === 'failed' ? 'text-amber-400' : 'text-muted'
+                } ${where === 'list' ? 'px-3 py-2' : 'px-1'}`}
+                role="status"
+                data-testid={`inbox-read-${line().kind}${where === 'list' ? '-list' : ''}`}
+                title={line().hint ?? line().text}
+              >
+                <span class={where === 'bar' ? 'max-w-[16rem] truncate' : ''}>{line().text}</span>
+                <Show when={where === 'list' && line().hint}>
+                  {hint => <span class="text-[11px] text-muted">{hint()}</span>}
+                </Show>
+                <Show when={line().kind === 'failed'}>
+                  <button
+                    type="button"
+                    class={button()}
+                    onClick={() => inbox().refresh()}
+                    data-testid={`inbox-retry${where === 'list' ? '-list' : ''}`}
+                  >
+                    Retry
+                  </button>
+                </Show>
+              </span>
+            )}
+          </Show>
+        );
         return (
-          <div class="relative flex items-center gap-0.5" data-testid="inbox-navigation" ref={root}>
+          <div
+            class="relative flex items-center gap-0.5"
+            data-testid="inbox-navigation"
+            data-placement={above() ? 'above' : 'below'}
+            ref={root}
+          >
             <button
               type="button"
-              class={buttonClass}
+              class={button()}
               disabled={!inbox().canPrev()}
               onClick={() => inbox().prev()}
               title="Previous visited item ([)"
               aria-label="Previous inbox item"
+              aria-keyshortcuts="["
               data-testid="inbox-prev"
             >
-              ‹ Prev
+              {/* In the status bar, the key as the footer shows its hints ("Ctrl+N New task"). */}
+              <Show when={props.compact} fallback="‹ Prev">
+                <span class="font-bold text-secondary" data-testid="inbox-prev-key">
+                  [
+                </span>{' '}
+                Prev
+              </Show>
             </button>
+            {statusLine('bar')}
             <InputRequiredIndicator
               blockedCount={stopped()}
               feedbackCount={feedback()}
-              onActivate={() => setOpen(value => !value)}
+              onActivate={toggle}
+              {...(props.compact ? { compact: true } : {})}
             />
             <button
               type="button"
-              class={buttonClass}
+              class={button()}
               disabled={!inbox().canNext()}
               onClick={() => inbox().next()}
               title="Next item waiting for you (])"
               aria-label="Next inbox item"
+              aria-keyshortcuts="]"
               data-testid="inbox-next"
             >
-              Next ›
+              <Show when={props.compact} fallback="Next ›">
+                <span class="font-bold text-secondary" data-testid="inbox-next-key">
+                  ]
+                </span>{' '}
+                Next
+              </Show>
             </button>
             <Show when={open()}>
               <div
-                class="absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl"
+                class={
+                  above()
+                    ? 'fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
+                    : 'absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
+                }
+                style={listStyle()}
                 role="menu"
                 aria-label="Waiting for you"
                 data-testid="inbox-list"
               >
+                {statusLine('list')}
                 <For each={inbox().degraded()}>
                   {missing => (
                     <p
@@ -107,49 +252,64 @@ export function InboxNavigation() {
                 <Show
                   when={inbox().items().length > 0}
                   fallback={
-                    <Show when={inbox().degraded().length === 0}>
+                    <Show when={inbox().degraded().length === 0 && inbox().loaded()}>
                       <p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>
                     </Show>
                   }
                 >
                   <For each={inbox().items()}>
                     {item => (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        class="flex w-full flex-col items-start gap-0.5 rounded px-3 py-2 text-left hover:bg-surface-hover/50"
-                        data-testid="inbox-list-item"
-                        data-session-id={item.session.id}
-                        onClick={() => {
-                          setOpen(false);
-                          inbox().open(item);
-                        }}
-                      >
-                        <span class="flex w-full min-w-0 items-baseline gap-2 text-xs text-primary">
-                          <span class="font-mono text-muted">{item.position}.</span>
-                          <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
-                            {inboxSessionLabel(item.session)}
+                      <div data-testid="inbox-list-entry" data-kind={item.kind}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="flex w-full flex-col items-start gap-0.5 rounded px-3 py-2 text-left hover:bg-surface-hover/50"
+                          data-testid="inbox-list-item"
+                          data-session-id={item.session.id}
+                          onClick={() => {
+                            setOpen(false);
+                            inbox().open(item);
+                          }}
+                        >
+                          <span class="flex w-full min-w-0 items-baseline gap-2 text-xs text-primary">
+                            <span class="font-mono text-muted">{item.position}.</span>
+                            <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
+                              {inboxSessionLabel(item.session)}
+                            </span>
+                            <Show when={item.server}>
+                              {server => (
+                                <span
+                                  class="shrink-0 font-mono text-[11px] text-muted"
+                                  data-testid="inbox-list-item-server"
+                                >
+                                  on {server()}
+                                </span>
+                              )}
+                            </Show>
                           </span>
-                          <Show when={item.server}>
-                            {server => (
-                              <span
-                                class="shrink-0 font-mono text-[11px] text-muted"
-                                data-testid="inbox-list-item-server"
-                              >
-                                on {server()}
-                              </span>
+                          <span class="text-[11px] text-secondary">
+                            {liveExplanation(item, inbox().serverNow())}
+                          </span>
+                          <Show when={item.question}>
+                            {question => (
+                              <span class="line-clamp-2 text-[11px] text-muted">{question()}</span>
                             )}
                           </Show>
-                        </span>
-                        <span class="text-[11px] text-secondary">
-                          {liveExplanation(item, inbox().serverNow())}
-                        </span>
-                        <Show when={item.question}>
-                          {question => (
-                            <span class="line-clamp-2 text-[11px] text-muted">{question()}</span>
-                          )}
+                        </button>
+                        {/* A budget pause is approved from the list too: the
+                          one-click top-ups beside its item (the actions are
+                          not inside the item's button). */}
+                        <Show when={item.kind === 'budget_approval_required' && item.budget}>
+                          <BudgetPauseCard
+                            compact
+                            sessionId={item.session.id}
+                            item={item}
+                            serverNowMs={inbox().serverNow()}
+                            approve={request => inbox().approveBudget(item.session.id, request)}
+                            onStale={() => inbox().refresh()}
+                          />
                         </Show>
-                      </button>
+                      </div>
                     )}
                   </For>
                 </Show>
@@ -160,4 +320,12 @@ export function InboxNavigation() {
       }}
     </Show>
   );
+}
+
+/**
+ * The inbox as the pages' status bar draws it (PageStatusBar's `trailing`):
+ * compact, its list opening upward. One placement for every page with the bar.
+ */
+export function StatusBarInbox(): JSX.Element {
+  return <InboxNavigation placement="above" compact />;
 }

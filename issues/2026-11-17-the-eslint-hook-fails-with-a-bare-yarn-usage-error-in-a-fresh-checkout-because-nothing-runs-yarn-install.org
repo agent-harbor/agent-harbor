@@ -1,0 +1,57 @@
+#+TITLE: The eslint hook fails with a bare yarn usage error in a fresh checkout, because nothing in the landing setup runs =yarn install=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= @ b84cf04206 (detached) in =~/ah/vmp-land= on home-pc (Linux), a workspace created 2026-11-17 by =git clone= of the workspace root, =repro ws enable --default=, =repro switch --unstable --yes=, =repro hooks ensure --vcs=, =direnv allow=, =git submodule update --init platform=, =scripts/install-git-hooks.sh=, inside agent-harbor's dev shell (=direnv exec=, prek 0.3.11, yarn 4.13.0, =repro= 0.2.24)
+  :area: =scripts/hooks/run-eslint.py= (the =eslint= prek hook), the agent-harbor dev shell's =shellHook=, the landing procedure
+  :END:
+
+* Observed
+
+  =prek run --stage pre-commit --from-ref b84cf04206^1 --to-ref b84cf04206=
+  exited 1. Every hook passed or was skipped except =eslint=:
+
+  #+begin_example
+  eslint......................................................................................Failed
+  - hook id: eslint
+  - duration: 1.71s
+  - exit code: 1
+
+    Usage Error: Couldn't find the node_modules state file - running an install might help (findPackageLocation)
+
+    $ yarn run [--inspect] [--inspect-brk] [-T,--top-level] [-B,--binaries-only] [--require #0] <scriptName> ...
+  #+end_example
+
+  The checkout had no =node_modules=: no step of the workspace setup, of
+  =scripts/install-git-hooks.sh= or of the dev shell's =shellHook= runs
+  =yarn install=. After =yarn install --immutable= (exit 0, 33 s, tree still
+  clean) the same =prek run= exited 0 with =eslint= Passed. So the first
+  TypeScript commit landed from a fresh landing workspace fails its eslint gate
+  for an environment reason, and the message names yarn's internals rather
+  than the missing step.
+
+  =prettier= passed in the same run, so the two JavaScript hooks do not share
+  one prerequisite, which makes the failure look like a content defect at first.
+
+* Expected
+
+  The shared instructions require running the gates locally on =agents=
+  (=metacraft-dev-guidelines/agents/shared-agent-instructions.md=, "Product
+  repos with an =agents= branch"), so the gates must be runnable in a freshly
+  set-up checkout. =just ci-lint= runs =yarn install= before prek, which shows
+  the hook depends on it. Proposed: =run-eslint.py= detects a missing
+  install (no =node_modules/.yarn-state.yml=) and fails with one line naming
+  =yarn install --immutable=, or the dev shell / hook installer installs the
+  locked dependencies; and the landing procedure lists the step.
+
+* Evidence
+
+  - =vmp-land-recheck/logs/2-prek-pre-commit.before-yarn-install.log= (the
+    failing run), =07-yarn-install.log=, =2-prek-pre-commit.log= (the passing
+    re-run), in the VMP session scratchpad on m4.
+
+* Related
+
+  - issues/2026-11-17-prek-hooks-are-not-installed-in-a-repro-created-landing-workspace-so-git-commit-runs-none-of-agent-harbors-pre-commit-hooks.org

@@ -12,6 +12,12 @@ if [ -z "${REPO_ROOT:-}" ]; then
   unset SCRIPT_DIR_FOR_CONFIG
 fi
 
+# Every script that sources this file works on the test filesystems and the
+# test snapshots daemon, so it selects this checkout's per-worktree daemon
+# paths below: a test selects the test daemon itself, the dev shell does not
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+export AH_DEV_MODE=1
+
 # Cache directory for test filesystem backing files
 CACHE_DIR="$HOME/.cache/agent-harbor"
 

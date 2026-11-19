@@ -74,6 +74,12 @@ export interface SiteModeRule {
 export interface SitePolicy {
   default: SiteMode;
   sites: SiteModeRule[];
+  /**
+   * Set only on the policy a site pack's run follows ({@link sitePackPolicy}):
+   * the pack whose declared domains are its `sites`. A request the rules do
+   * not cover is outside those domains, and its refusal says so.
+   */
+  pack?: { name: string; domains: string[] };
 }
 
 /** The mode in force for a host and the rule that set it (`null`: the default). */
@@ -97,6 +103,13 @@ export interface SiteModeRefusal {
    * label) and the policy's most restrictive mode applied instead.
    */
   unmatchableHost?: true;
+  /**
+   * `outside-pack-domains` when a site pack's run was refused a host its
+   * pack does not declare (SITE-AREQ3, {@link sitePackPolicy}).
+   */
+  reason?: 'outside-pack-domains';
+  /** The site pack whose run was refused, with `reason`. */
+  pack?: string;
 }
 
 /** Methods RFC 9110 §9.2.1 defines as safe. */
@@ -318,11 +331,19 @@ export function siteModeRefusal(
     site: matched.site,
     host: normalizedUrlHost(url) ?? networkHostname(url) ?? '',
     ...(matched.unmatchableHost === true ? { unmatchableHost: true as const } : {}),
+    // In a pack's policy every declared domain has a rule, so a request no
+    // rule covers is outside the pack's domains.
+    ...(policy.pack !== undefined && matched.site === null
+      ? { reason: 'outside-pack-domains' as const, pack: policy.pack.name }
+      : {}),
   };
 }
 
 /** The agent-facing message for a refusal. */
 export function describeSiteModeRefusal(refusal: SiteModeRefusal): string {
+  if (refusal.reason === 'outside-pack-domains') {
+    return `refused ${refusal.method} ${refusal.url}: host ${refusal.host} is outside the domains site pack ${refusal.pack ?? ''} declares; a pack's scripts may reach only its declared domains`;
+  }
   const scope =
     refusal.unmatchableHost === true
       ? `host ${refusal.host} cannot be matched against this profile's site modes, so the most restrictive one (${refusal.mode}) applies`
@@ -345,6 +366,271 @@ export function sitePoliciesEqual(a: SitePolicy, b: SitePolicy): boolean {
     a.sites.length === b.sites.length &&
     a.sites.every((rule, idx) => rule.site === b.sites[idx].site && rule.mode === b.sites[idx].mode)
   );
+}
+
+/**
+ * The policy a page follows while the person signs it in during
+ * `ah browser real-sites sign-in` (specs/Browser-Automation/Browser-Command.md
+ * § The real-site suite, Consoles): `policy` with the one explicit rule for
+ * `site` turned from `read-only` to `agent`, so the sign-in form the person
+ * submits through the remote view may post. Nothing else changes: other
+ * sites, subdomains with rules of their own and the default keep their
+ * modes.
+ *
+ * Only a `read-only` rule is widened. A site without an explicit rule (the
+ * default would govern it), an `operator-only` site (the agent may not even
+ * load it) and an `agent` site (nothing to widen) are refused, as is a
+ * missing policy, so a caller cannot use the override to widen anything the
+ * operator did not name read-only. Throws {@link SitePolicyError}.
+ */
+export function personSignInSitePolicy(policy: SitePolicy | undefined, site: unknown): SitePolicy {
+  if (policy === undefined) {
+    throw new SitePolicyError('personSignIn: the profile restricts no site');
+  }
+  if (typeof site !== 'string' || !isNormalizedSite(site)) {
+    throw new SitePolicyError(
+      `personSignIn.site must be a normalized host (got ${JSON.stringify(site)})`,
+    );
+  }
+  const rule = policy.sites.find(candidate => candidate.site === site);
+  if (rule === undefined || rule.mode !== 'read-only') {
+    throw new SitePolicyError(
+      `personSignIn.site '${site}' is not a read-only site of this profile's site modes`,
+    );
+  }
+  return {
+    default: policy.default,
+    sites: policy.sites.map(candidate =>
+      candidate === rule ? { site: candidate.site, mode: 'agent' } : { ...candidate },
+    ),
+  };
+}
+
+/**
+ * Parse `options.personSignIn` of a `sessionEvalScript` call: `undefined`,
+ * or an object with only a string `site`, on a run whose caller answers
+ * `requestHumanAttention` (`hostRequests`): the widening exists only while
+ * a handoff of the run waits on the person. The site itself is checked
+ * against the instance's policy when the run starts
+ * ({@link personSignInSitePolicy}). Throws {@link SitePolicyError}.
+ */
+export function parsePersonSignInOption(
+  raw: unknown,
+  hostRequests: readonly string[],
+): { site: string } | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    Array.isArray(raw) ||
+    typeof (raw as Record<string, unknown>).site !== 'string' ||
+    Object.keys(raw).some(key => key !== 'site')
+  ) {
+    throw new SitePolicyError('personSignIn must be an object with only a string site');
+  }
+  if (!hostRequests.includes('requestHumanAttention')) {
+    throw new SitePolicyError('personSignIn needs a caller that answers requestHumanAttention');
+  }
+  return { site: (raw as { site: string }).site };
+}
+
+// ============================================================================
+// Site packs (specs/Extensions.md § "Site packs", SITE-AREQ3)
+// ============================================================================
+
+/** The most domains a site pack may declare (`MAX_SITE_PACK_DOMAINS` in Rust). */
+export const MAX_SITE_PACK_DOMAINS = 64;
+
+/**
+ * `options.sitePack` of a `sessionEvalScript` call: the run is a site pack's
+ * script, confined to the pack's declared domains. `ah browser run-script
+ * --pack` sends it after the pack passed the trust gate.
+ */
+export interface SitePackScope {
+  /** `<extension>/<pack>`. */
+  name: string;
+  /** The declared domains, normalized. */
+  domains: string[];
+  /** The site's default mode the pack declares (SITE-AREQ4). */
+  defaultMode: SiteMode;
+}
+
+/**
+ * Parse `options.sitePack`: `undefined`, or an object with exactly `name`
+ * (a non-empty string), `domains` (1 to {@link MAX_SITE_PACK_DOMAINS}
+ * distinct normalized hosts) and `defaultMode`. A pack's run is never a
+ * sign-in run (`personSignIn`). Throws {@link SitePolicyError}.
+ */
+export function parseSitePackOption(
+  raw: unknown,
+  personSignIn: boolean,
+): SitePackScope | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new SitePolicyError('sitePack must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const unknown = Object.keys(obj).filter(key => !['name', 'domains', 'defaultMode'].includes(key));
+  if (unknown.length > 0) {
+    throw new SitePolicyError(`sitePack has unknown keys: ${unknown.join(', ')}`);
+  }
+  if (personSignIn) {
+    throw new SitePolicyError('sitePack cannot be combined with personSignIn');
+  }
+  if (typeof obj.name !== 'string' || obj.name.trim() === '' || obj.name.length > 200) {
+    throw new SitePolicyError('sitePack.name must be a non-empty string');
+  }
+  if (
+    !Array.isArray(obj.domains) ||
+    obj.domains.length === 0 ||
+    obj.domains.length > MAX_SITE_PACK_DOMAINS
+  ) {
+    throw new SitePolicyError(
+      `sitePack.domains must be an array of 1 to ${MAX_SITE_PACK_DOMAINS} hosts`,
+    );
+  }
+  const domains: string[] = [];
+  obj.domains.forEach((domain: unknown, idx: number) => {
+    if (typeof domain !== 'string' || !isNormalizedSite(domain)) {
+      throw new SitePolicyError(
+        `sitePack.domains[${idx}] must be a normalized host (got ${JSON.stringify(domain)})`,
+      );
+    }
+    if (domains.includes(domain)) {
+      throw new SitePolicyError(`sitePack.domains[${idx}] '${domain}' is a duplicate`);
+    }
+    domains.push(domain);
+  });
+  if (!isSiteMode(obj.defaultMode)) {
+    throw new SitePolicyError(`sitePack.defaultMode must be one of: ${SITE_MODES.join(', ')}`);
+  }
+  return { name: obj.name, domains, defaultMode: obj.defaultMode };
+}
+
+function stricterMode(a: SiteMode, b: SiteMode): SiteMode {
+  return MODE_ORDER.indexOf(b) > MODE_ORDER.indexOf(a) ? b : a;
+}
+
+/**
+ * The policy a site pack's run follows: the profile's site modes confined to
+ * the pack's declared domains (SITE-AREQ3), with the pack's default mode as
+ * the starting point for a domain the operator did not name (SITE-AREQ4).
+ *
+ * - Every host outside the pack's domains is `operator-only` (the policy's
+ *   default), so no request of the run reaches it, by any path the profile's
+ *   modes are enforced on (the network layer, the navigation gate, the
+ *   `goto`/`fetch` pre-checks).
+ * - A declared domain covered by an explicit rule of the profile keeps the
+ *   operator's mode for it; otherwise it gets the stricter of the profile's
+ *   default and the pack's default mode.
+ * - An explicit rule of the profile for a host inside a declared domain
+ *   (a subdomain) keeps its mode.
+ *
+ * The pack never loosens what the operator configured: an operator's
+ * `operator-only` or `read-only` rule holds inside the pack's domains too.
+ */
+export function sitePackPolicy(profile: SitePolicy | undefined, scope: SitePackScope): SitePolicy {
+  const base: SitePolicy = profile ?? { default: 'agent', sites: [] };
+  const sites: SiteModeRule[] = [];
+  for (const domain of scope.domains) {
+    const explicit = explicitSiteRuleFor(base, `http://${domain}/`);
+    const mode = explicit !== null ? explicit.mode : stricterMode(base.default, scope.defaultMode);
+    sites.push({ site: domain, mode });
+  }
+  for (const rule of base.sites) {
+    const inside = scope.domains.some(
+      domain => rule.site !== domain && ruleCovers(domain, rule.site),
+    );
+    if (inside && !sites.some(existing => existing.site === rule.site)) {
+      sites.push({ ...rule });
+    }
+  }
+  return {
+    default: 'operator-only',
+    sites,
+    pack: { name: scope.name, domains: [...scope.domains] },
+  };
+}
+
+/**
+ * The longest any `sessionEvalScript` run may last (`options.timeoutMs`):
+ * five minutes. Every agent script is held to it.
+ */
+export const MAX_SCRIPT_TIMEOUT_MS = 300_000;
+
+/**
+ * The longest a sign-in run (`options.personSignIn`) may last: an hour, so a
+ * person who works asynchronously can arrive well after the request is
+ * raised (specs/Browser-Automation/Browser-Command.md § The real-site suite,
+ * Consoles). Only a run that carries `personSignIn` gets it, and that option
+ * reaches only the Electron host `ah browser real-sites sign-in` starts for
+ * itself, with its own fixed script ({@link parsePersonSignInOption}); a
+ * durable instance's host refuses the option, so no agent script can ask for
+ * this limit.
+ */
+export const MAX_PERSON_SIGN_IN_TIMEOUT_MS = 3_600_000;
+
+/**
+ * Environment variable that LOWERS {@link MAX_SCRIPT_TIMEOUT_MS} (a positive
+ * integer of milliseconds), so a test can show that a sign-in run outlasts
+ * the general limit without waiting five minutes. A value at or above the
+ * built-in limit, or one that is not a positive integer, is ignored: it can
+ * never raise any limit, and it does not touch the sign-in limit.
+ */
+export const SCRIPT_TIMEOUT_LIMIT_ENV = 'AH_AUTOMATION_MAX_SCRIPT_TIMEOUT_MS';
+
+/**
+ * The largest `options.timeoutMs` a `sessionEvalScript` call may ask for:
+ * {@link MAX_PERSON_SIGN_IN_TIMEOUT_MS} for a sign-in run (`personSignIn`
+ * parsed from the same call), else {@link MAX_SCRIPT_TIMEOUT_MS}, lowered by
+ * {@link SCRIPT_TIMEOUT_LIMIT_ENV} when that names a smaller limit.
+ */
+export function maxScriptTimeoutMs(
+  personSignIn: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  if (personSignIn) return MAX_PERSON_SIGN_IN_TIMEOUT_MS;
+  const raw = env[SCRIPT_TIMEOUT_LIMIT_ENV];
+  const lowered = raw !== undefined && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : undefined;
+  return lowered !== undefined && lowered < MAX_SCRIPT_TIMEOUT_MS ? lowered : MAX_SCRIPT_TIMEOUT_MS;
+}
+
+/**
+ * The policy that decides one request of an Electron session, given the
+ * instance deciding it (`decider`, the one whose window sent it or, for a
+ * request no window owns, the session's latest agent-driven instance) and
+ * whether that instance's own window sent it (`ownsRequest`): the
+ * instance's sign-in widening (`personSignInPolicy`, set only while a
+ * sign-in run's handoff waits on the person) for a request of its own
+ * window, else the profile's configured modes. A request no window owns
+ * (a service worker's) never gets the widening.
+ */
+export function requestSitePolicy(
+  decider: {
+    sitePolicy?: SitePolicy;
+    personSignInPolicy?: SitePolicy;
+    sitePackPolicy?: SitePolicy;
+  },
+  ownsRequest: boolean,
+): SitePolicy | undefined {
+  // A site pack's run confines every request the instance decides, its own
+  // windows' and those no window owns (a service worker's) alike.
+  if (decider.sitePackPolicy !== undefined) return decider.sitePackPolicy;
+  return ownsRequest && decider.personSignInPolicy !== undefined
+    ? decider.personSignInPolicy
+    : decider.sitePolicy;
+}
+
+/**
+ * The policy an agent-driven instance's own calls and navigations follow:
+ * the site pack's while a pack's script runs ({@link sitePackPolicy}), else
+ * the profile's modes.
+ */
+export function agentSitePolicy(instance: {
+  sitePolicy?: SitePolicy;
+  sitePackPolicy?: SitePolicy;
+}): SitePolicy | undefined {
+  return instance.sitePackPolicy ?? instance.sitePolicy;
 }
 
 // ============================================================================

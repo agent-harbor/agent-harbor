@@ -8,8 +8,10 @@
  * chevrons) to indicate the priority. Clicking on it brings a menu to set the
  * priority. This can be just in front of the task name in the top bar."
  *
- * Three upward chevrons, the lit ones showing the level, with a glow in the
- * level's tone. A menu button (the WAI-ARIA menu button pattern,
+ * Three chevrons in a row (horizontal since 2026-11-19), the lit ones showing
+ * the level, between the progress ring and the task's title, drawn as the other
+ * crumb icons are (monochrome, 14 px, the same hover and focus ring), with a
+ * small dot in the level's colour as its only accent. A menu button (the WAI-ARIA menu button pattern,
  * https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/): the button has
  * `aria-haspopup="menu"` and `aria-expanded`; the menu is a `menu` of
  * `menuitemradio` entries with the current level checked. ArrowUp/ArrowDown
@@ -38,32 +40,53 @@ export interface PriorityLightProps {
   onChange: (level: SessionPriority) => Promise<SessionPriority>;
   /** Disables the control, e.g. while a session is not known yet. */
   disabled?: boolean;
+  /** 24 px tall, as the breadcrumb's small icons (share, open in IDE); 28 px otherwise. */
+  compact?: boolean;
 }
 
-const TONE_CLASS: Record<PriorityLightTone, string> = {
-  urgent: 'text-red-300 drop-shadow-[0_0_4px_rgba(248,113,113,0.7)]',
-  high: 'text-amber-300 drop-shadow-[0_0_4px_rgba(252,211,77,0.55)]',
-  normal: 'text-cyan-300',
-  low: 'text-muted',
+/**
+ * The level's small colour accent: a dot at the glyph's corner. The glyph
+ * itself is monochrome, like the other crumb icons (operator, 2026-11-18:
+ * "The priority button still looks too different from the others").
+ */
+const ACCENT_CLASS: Record<PriorityLightTone, string> = {
+  urgent: 'fill-red-400',
+  high: 'fill-amber-300',
+  normal: 'fill-cyan-400',
+  low: 'fill-transparent',
 };
 
-/** One upward chevron; `lit` chevrons use the tone, the others are dim. */
-function Chevron(props: { lit: boolean; class: string }): JSX.Element {
+/**
+ * Three chevrons side by side, pointing right (the operator, 2026-11-19: "make
+ * it horizontal instead of vertical … the individual chevrons would be a bit
+ * bolder"), in the crumb icons' 14 px box with a 2.75 stroke; the lit ones
+ * (from the left) in the icon's colour, the others faint, so the level reads
+ * left to right as it rises.
+ */
+function PriorityGlyph(props: {
+  lit: number;
+  total: number;
+  tone: PriorityLightTone;
+}): JSX.Element {
+  const columns = () => Array.from({ length: props.total }, (_, index) => index);
+  const x = (index: number) => 3.5 + index * 6.5;
   return (
-    <svg
-      viewBox="0 0 12 8"
-      class="h-2 w-3"
-      classList={{ [props.class]: props.lit, 'text-muted/30': !props.lit }}
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
-      data-chevron
-      data-lit={props.lit ? 'true' : 'false'}
-    >
-      <path d="M1 7l5-5 5 5" />
+    <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <For each={columns()}>
+        {index => (
+          <path
+            d={`M${x(index)} 8.5l4.5 5-4.5 5`}
+            stroke="currentColor"
+            stroke-width="2.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-opacity={index < props.lit ? 1 : 0.3}
+            data-chevron
+            data-lit={index < props.lit ? 'true' : 'false'}
+          />
+        )}
+      </For>
+      <circle cx="20.5" cy="3.5" r="3" class={ACCENT_CLASS[props.tone]} data-accent={props.tone} />
     </svg>
   );
 }
@@ -175,7 +198,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
       <button
         ref={button}
         type="button"
-        class="flex flex-col items-center gap-px rounded px-1.5 py-1 transition-colors hover:bg-surface-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+        class={`inline-flex ${props.compact ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50`}
         aria-label={light().label}
         title={`${light().label} (click to change)`}
         aria-haspopup="menu"
@@ -193,12 +216,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           }
         }}
       >
-        {/* Drawn top to bottom, so the lit chevrons are the lower ones and read as a rising level. */}
-        <For each={Array.from({ length: light().total }, (_, index) => index)}>
-          {index => (
-            <Chevron lit={light().total - index <= light().lit} class={TONE_CLASS[light().tone]} />
-          )}
-        </For>
+        <PriorityGlyph lit={light().lit} total={light().total} tone={light().tone} />
       </button>
 
       <Show when={open()}>

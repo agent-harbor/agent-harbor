@@ -11,7 +11,8 @@
 //! its credentials account's auth mode and plan state. It recomputes the
 //! estimate on every `LlmRequest` event, status change and plan-state
 //! change, publishes it as `cacheWarmth` on session list and detail
-//! responses ([`CacheWarmthTracker::session_warmth`]), and broadcasts a
+//! responses ([`CacheWarmthTracker::session_warmth`] for a detail read,
+//! [`CacheWarmthTracker::attach_held`] for a list), and broadcasts a
 //! `cache_warmth` SSE event ([`SessionCacheWarmthEvent`]) whenever its state
 //! or deadline changes, including the timed `warm → expiring → cold`
 //! transitions: each session has exactly one pending wake-up, at the next
@@ -76,6 +77,14 @@ pub const MAX_GAP_SAMPLES_PER_ORG: usize = 5_000;
 
 /// How many times a history install that raced live events is retried.
 const MAX_INSTALL_RETRIES: u32 = 3;
+
+/// How many histories the tracker reads at once for sessions a list asked
+/// about ([`CacheWarmthTracker::attach_held`]). A page of sessions the server
+/// has not read since it started is rebuilt a few at a time, so it never
+/// becomes a burst of whole-history reads against a busy store. A detail
+/// read is not gated, and a live event of a queued session rebuilds it at
+/// once, outside the queue, which then skips it.
+const LISTED_HYDRATIONS_AT_ONCE: usize = 2;
 
 // ---------------------------------------------------------------------------
 // Clock
@@ -641,6 +650,10 @@ struct TrackedSession {
     hydrated: bool,
     /// A hydration is under way.
     hydrating: bool,
+    /// The hydration under way is a list's, still waiting for a permit
+    /// ([`LISTED_HYDRATIONS_AT_ONCE`]): a live event takes it over. Cleared
+    /// once the list's load starts.
+    queued_by_list: bool,
     /// Live events observed so far: a history install loaded before the
     /// latest of them would miss it and is retried.
     live_events: u64,
@@ -868,6 +881,7 @@ impl CacheWarmthTrackerBuilder {
                 receiver,
                 plan_changes: self.plan_changes,
             })),
+            listed_hydrations: Arc::new(tokio::sync::Semaphore::new(LISTED_HYDRATIONS_AT_ONCE)),
         });
         CacheWarmthTracker { inner }
     }
@@ -896,6 +910,9 @@ struct Inner {
     updates: broadcast::Sender<SessionCacheWarmthEvent>,
     commands: mpsc::UnboundedSender<Command>,
     pending: Mutex<Option<PendingWorker>>,
+    /// The permits of the background rebuilds a list asked for
+    /// ([`LISTED_HYDRATIONS_AT_ONCE`]).
+    listed_hydrations: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Default)]
@@ -919,6 +936,11 @@ enum Command {
         attempt: u32,
         reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
     },
+    /// Rebuild a session a list showed without its estimate, in the
+    /// background (at `generation` live events), from the record the list
+    /// showed: the store may not hold it (a connected server's session, one
+    /// known only from its recording).
+    Hydrate { session: Box<Session> },
     /// An account's plan state may have changed (`None`: any).
     PlanChanged {
         org_id: Option<String>,
@@ -1069,16 +1091,47 @@ impl CacheWarmthTracker {
         answer.await.ok().flatten()
     }
 
-    /// Attach [`Self::session_warmth`] to each of `sessions` (`cacheWarmth`).
-    pub async fn attach<F, Fut>(&self, sessions: &mut [Session], history: F)
-    where
-        F: Fn(String) -> Fut,
-        Fut: Future<Output = Vec<SessionEvent>>,
-    {
-        for session in sessions {
-            let id = session.id.clone();
-            session.activity.cache_warmth =
-                self.session_warmth(session, || history(id.clone())).await;
+    /// Attach to each of `sessions` the estimate the tracker already holds,
+    /// without waiting for any history (`specs/Inbox-Prioritization.md`
+    /// § "Where it lives"): the session list's path.
+    ///
+    /// A session the tracker has not rebuilt yet is left without
+    /// `cacheWarmth` and rebuilt in the background, at most
+    /// [`LISTED_HYDRATIONS_AT_ONCE`] at a time; a later read shows its
+    /// estimate and its `cache_warmth` SSE frame announces it. Waiting here
+    /// instead made a page cost one whole-history read per session, one
+    /// after another, on every page the server had not served since it
+    /// started.
+    ///
+    /// `rebuild_missing` is `false` for a request of the whole table
+    /// (`perPage=0`): a request for every session must not queue a rebuild
+    /// of every history in the store.
+    pub fn attach_held(&self, sessions: &mut [Session], rebuild_missing: bool) {
+        self.ensure_worker();
+        // With no history source a rebuild could only install an empty
+        // history and mark the session rebuilt for good.
+        let rebuild_missing = rebuild_missing
+            && self.inner.history.read().unwrap_or_else(|p| p.into_inner()).is_some();
+        let mut rebuild = Vec::new();
+        {
+            let mut tracked_sessions =
+                self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            for session in sessions.iter_mut() {
+                let tracked = tracked_sessions.entry(session.id.clone()).or_default();
+                session.activity.cache_warmth = if tracked.hydrated {
+                    self.inner.current(tracked)
+                } else {
+                    if rebuild_missing && !tracked.hydrating {
+                        tracked.hydrating = true;
+                        tracked.queued_by_list = true;
+                        rebuild.push(Box::new(session.clone()));
+                    }
+                    None
+                };
+            }
+        }
+        for session in rebuild {
+            self.send(Command::Hydrate { session });
         }
     }
 
@@ -1492,6 +1545,7 @@ impl Worker {
             } => {
                 self.install(session_id, session, history, generation, attempt, reply).await;
             }
+            Command::Hydrate { session } => self.hydrate_listed(session),
             Command::PlanChanged { org_id, account_id } => {
                 self.plan_changed(org_id, account_id).await;
             }
@@ -1527,10 +1581,13 @@ impl Worker {
             if tracked.hydrated {
                 let sample = inner.apply(&session_id, tracked, &event);
                 (sample, None)
-            } else if tracked.hydrating {
+            } else if tracked.hydrating && !tracked.queued_by_list {
                 (None, None)
             } else {
+                // A session a list queued is rebuilt now, outside the
+                // list's queue, which then skips it.
                 tracked.hydrating = true;
+                tracked.queued_by_list = false;
                 (None, Some(tracked.live_events))
             }
         };
@@ -1554,6 +1611,53 @@ impl Worker {
         }
     }
 
+    /// Rebuild a session a list showed without its estimate
+    /// ([`CacheWarmthTracker::attach_held`]), behind the list's permits.
+    ///
+    /// The generation is read once the permit is held, so live events that
+    /// arrived while the session waited do not make the load stale; a
+    /// session rebuilt meanwhile (a detail read, a live event that took the
+    /// rebuild over) is skipped.
+    fn hydrate_listed(&self, session: Box<Session>) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let gate = inner.listed_hydrations.clone();
+        let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let commands = self.commands.clone();
+        let weak = self.inner.clone();
+        tokio::spawn(async move {
+            // The semaphore is never closed, so an error here cannot happen.
+            let _permit = gate.acquire_owned().await.ok();
+            let generation = {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+                match sessions.get_mut(&session.id) {
+                    Some(tracked) if !tracked.hydrated && tracked.queued_by_list => {
+                        // Loading now: a live event no longer takes it over.
+                        tracked.queued_by_list = false;
+                        tracked.live_events
+                    }
+                    _ => return,
+                }
+            };
+            let history = match source {
+                Some(source) => source.history(&session.id).await,
+                None => Vec::new(),
+            };
+            let _ = commands.send(Command::Install {
+                session_id: session.id.clone(),
+                session: Some(session),
+                history,
+                generation,
+                attempt: 0,
+                reply: None,
+            });
+        });
+    }
+
     fn spawn_hydration(
         &self,
         inner: &Arc<Inner>,
@@ -1561,15 +1665,31 @@ impl Worker {
         generation: u64,
         attempt: u32,
     ) {
+        self.spawn_known_hydration(inner, session_id, None, generation, attempt);
+    }
+
+    /// Load the session's history, and its record unless `known` is given,
+    /// and install them.
+    fn spawn_known_hydration(
+        &self,
+        inner: &Arc<Inner>,
+        session_id: String,
+        known: Option<Box<Session>>,
+        generation: u64,
+        attempt: u32,
+    ) {
         let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
         let commands = self.commands.clone();
         tokio::spawn(async move {
             let (session, history) = match source {
-                Some(source) => (
-                    source.session(&session_id).await.map(Box::new),
-                    source.history(&session_id).await,
-                ),
-                None => (None, Vec::new()),
+                Some(source) => {
+                    let session = match known {
+                        Some(session) => Some(session),
+                        None => source.session(&session_id).await.map(Box::new),
+                    };
+                    (session, source.history(&session_id).await)
+                }
+                None => (known, Vec::new()),
             };
             let _ = commands.send(Command::Install {
                 session_id,
@@ -1641,6 +1761,7 @@ impl Worker {
                 }
                 tracked.published = rebuilt.published;
                 tracked.hydrating = true;
+                tracked.queued_by_list = false;
                 Some(tracked.live_events)
             } else {
                 rebuilt.hydrated = true;
@@ -1652,7 +1773,9 @@ impl Worker {
             }
         };
         if let Some(generation) = retry {
-            self.spawn_hydration(&inner, session_id, generation, attempt + 1);
+            // Load again from the same record: one the store does not hold
+            // (a listed connected-server session) keeps its profile.
+            self.spawn_known_hydration(&inner, session_id, session, generation, attempt + 1);
             return;
         }
         for sample in samples {

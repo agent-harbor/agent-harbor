@@ -1479,7 +1479,7 @@ mod tests {
     //! Unit tests of the Workspace Index generator over real temporary
     //! directory trees. No mocks: discovery, rendering and publication run
     //! against the real filesystem, and the standing state is validated by the
-    //! shipped `ah-lib/specs/manager-journal.schema.toml` through oq-core.
+    //! shipped `ah-lib/specs/manager-journal.schema.toml` through `oq_core`.
 
     use super::*;
     use ah_config_types::manager::ManagerContextConfig;
@@ -2078,13 +2078,22 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             use std::os::unix::fs::PermissionsExt;
             let odd = root.join("specs").join(OsStr::from_bytes(b"bad-\xFF.md"));
-            fs::write(&odd, "# Odd\n").unwrap();
-            let error = bootstrap_index(&request(&root, None, &context)).unwrap_err();
-            assert!(
-                matches!(&error, BootstrapIndexError::NotUtf8 { path, .. } if *path == odd),
-                "{error}"
-            );
-            fs::remove_file(&odd).unwrap();
+            // APFS (macOS) refuses a file name that is not valid UTF-8 with
+            // EILSEQ, so discovery can never meet one there and the case has
+            // nothing to check. Any other failure to create the fixture is a
+            // test failure; ext4, btrfs and the like accept the name.
+            match fs::write(&odd, "# Odd\n") {
+                Err(create) if create.raw_os_error() == Some(libc::EILSEQ) => {}
+                created => {
+                    created.unwrap();
+                    let error = bootstrap_index(&request(&root, None, &context)).unwrap_err();
+                    assert!(
+                        matches!(&error, BootstrapIndexError::NotUtf8 { path, .. } if *path == odd),
+                        "{error}"
+                    );
+                    fs::remove_file(&odd).unwrap();
+                }
+            }
 
             let locked = root.join("specs/Locked.md");
             fs::write(&locked, "# Locked\n").unwrap();
@@ -2680,7 +2689,11 @@ mod tests {
         write(&root, "README.org", "#+TITLE: Org title\n\nOrg prose.\n");
         fs::write(root.join("README.pdf"), b"%PDF-1.7\n\xFF\xFE\x00binary").unwrap();
         write(&root, "README.markdown", "# Long form\n");
-        write(&root, "Readme.md", "# Not a README\n");
+        // `Readme.md` lives in a repository of its own: on a case-insensitive
+        // file system (APFS, NTFS) it and `README.md` are one file, and the
+        // later write would replace the root README's content.
+        mkdir(&root, "mixed/.git");
+        write(&root, "mixed/Readme.md", "# Not a README\n");
         mkdir(&root, "org-only/.git");
         write(
             &root,
@@ -2734,8 +2747,11 @@ mod tests {
                 && !index.contains("Org prose"),
             "{index}"
         );
+        assert!(index.contains("## `mixed`\n\n- README: none\n"), "{index}");
         assert!(
-            !index.contains("Readme.md") && !index.contains("Long form"),
+            !index.contains("Readme.md")
+                && !index.contains("Not a README")
+                && !index.contains("Long form"),
             "{index}"
         );
         #[cfg(unix)]

@@ -110,9 +110,11 @@ fn gated_recording_ah(dir: &Path) -> anyhow::Result<PathBuf> {
          dir=\"$(dirname \"$0\")\"\n\
          for arg in \"$@\"; do\n\
            if [ \"$arg\" = --print-launch-secret-needs ]; then\n\
+             if [ -e \"$dir/needs.json\" ]; then cat \"$dir/needs.json\"; exit 0; fi\n\
              echo '{\"vault_passphrase\":false,\"platform_token\":false}'; exit 0\n\
            fi\n\
          done\n\
+         if [ -n \"$AH_LAUNCH_SECRETS_FD\" ]; then cat \"/proc/self/fd/$AH_LAUNCH_SECRETS_FD\" > \"$dir/secrets\"; fi\n\
          if [ \"$1\" = branch ] && [ \"$2\" = create ]; then\n\
            printf '%s\\n' \"$@\" > \"$dir/branch-create-args\"\n\
            if [ -e \"$dir/fail-branch-create\" ]; then echo 'injected branch create failure' >&2; exit 1; fi\n\
@@ -433,8 +435,10 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
         ),
     ])
     .await?;
-    // `CursorCli` still takes its provider key on argv (`--llm-api-key`), so
-    // the same launch also exercises the argv redaction.
+    // Cursor CLI's provider key travels as `CURSOR_API_KEY`, never on argv
+    // (M2 P9b; no agent a REST launch admits takes `--llm-api-key` any more).
+    // The capsule's removal of an argv credential is proven where the
+    // redaction is defined, `ah-local-db` `session_obligations.rs`.
     let prompt = format!("deploy with the key {PLANTED_PROMPT_SECRET} please");
     let session_id = fixture
         .create_session_with_prompt(
@@ -450,10 +454,14 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
     // Control: the secrets really were handed to the launched process.
     let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
     assert!(child_env.contains(PLANTED_OVERRIDE_SECRET));
+    assert!(
+        child_env.contains(&format!("CURSOR_API_KEY={PLANTED_PROVIDER_SECRET}")),
+        "the provider key reaches the launcher in its environment"
+    );
     let child_args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
     assert!(
-        child_args.contains(PLANTED_PROVIDER_SECRET),
-        "the compatibility argv transport still carries the key to the launcher"
+        !child_args.contains(PLANTED_PROVIDER_SECRET),
+        "the provider key is on no command line"
     );
 
     assert!(
@@ -493,6 +501,132 @@ async fn test_session_supervision_rest_capsule_never_holds_secret_values() -> an
     assert!(
         capsule.credential_references.is_empty(),
         "an unregistered one-off key has no credential reference to record"
+    );
+    Ok(())
+}
+
+/// The secret shield's values (`AH_SHIELD_SECRET`) reach a server-launched `ah`
+/// only through its launch-secrets descriptor (`ah_proc_contain::launch_secrets`),
+/// when it says it shields secrets: never through the environment it inherits,
+/// and never in the durable launch capsule. The stand-in `ah` answers the needs
+/// question from `needs.json` and copies what the descriptor holds to `secrets`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_shield_values_reach_the_launch_only_through_its_descriptor() -> anyhow::Result<()> {
+    const SHIELD_VALUE: &str = "planted-shield-value-2f8e61c0";
+    // SAFETY: serialized with every other test that touches the environment.
+    unsafe {
+        std::env::set_var("AH_SECRET_SHIELD_MODE", "on");
+        std::env::set_var("AH_SHIELD_SECRET", SHIELD_VALUE);
+    }
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var("AH_SECRET_SHIELD_MODE");
+                std::env::remove_var("AH_SHIELD_SECRET");
+            }
+        }
+    }
+    let _unset = Unset;
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    std::fs::write(
+        fixture.launcher_dir.path().join("needs.json"),
+        r#"{"vault_passphrase":false,"platform_token":false,"shield":true}"#,
+    )?;
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key("sk-unrelated")),
+        )
+        .await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let handed = std::fs::read_to_string(fixture.launcher_dir.path().join("secrets"))?;
+    let handed: ah_proc_contain::launch_secrets::LaunchSecrets = serde_json::from_str(&handed)?;
+    assert_eq!(
+        handed.shield_value("AH_SHIELD_SECRET"),
+        Some(SHIELD_VALUE),
+        "the descriptor carries the shield's values"
+    );
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    assert!(
+        child_env.contains("AH_SECRET_SHIELD_MODE=on"),
+        "vacuity: the mode is the child's"
+    );
+    assert!(
+        !child_env.contains(SHIELD_VALUE) && !child_env.contains("AH_SHIELD_SECRET="),
+        "the launch inherited the shield's values"
+    );
+    assert!(
+        !fixture.persisted_text(&session_id).await?.contains(SHIELD_VALUE),
+        "the shield's values reached the durable supervision record"
+    );
+    Ok(())
+}
+
+/// A launch that needs nothing is handed nothing: while this server holds a
+/// launch secret (so it asks the launch what it needs), a launch that answers
+/// that it needs none gets no launch-secrets descriptor and no socket, the
+/// variables naming neither, and the secret is in neither its environment nor
+/// anything it was handed (`ah_proc_contain::launch_secrets`).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_a_launch_that_needs_nothing_is_handed_no_descriptor() -> anyhow::Result<()> {
+    const PASSPHRASE: &str = "planted-passphrase-91c4e7";
+    // SAFETY: serialized with every other test that touches the environment.
+    unsafe {
+        std::env::set_var("AH_VAULT_PASSPHRASE", PASSPHRASE);
+    }
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe {
+                std::env::remove_var("AH_VAULT_PASSPHRASE");
+            }
+        }
+    }
+    let _unset = Unset;
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    std::fs::write(
+        fixture.launcher_dir.path().join("needs.json"),
+        r#"{"vault_passphrase":false,"platform_token":false,"shield":false}"#,
+    )?;
+    let session_id = fixture
+        .create_session(
+            AgentSoftware::CursorCli,
+            Some(provider_with_key("sk-unrelated")),
+        )
+        .await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+    let child_env = std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?;
+    assert!(
+        child_env.contains("PATH="),
+        "vacuity: the launch's environment was read"
+    );
+    for name in [
+        ah_proc_contain::launch_secrets::FD_ENV,
+        ah_proc_contain::launch_secrets::SOCKET_ENV,
+    ] {
+        assert!(
+            !child_env.contains(&format!("{name}=")),
+            "a launch that needs nothing was handed {name}"
+        );
+    }
+    assert!(
+        !fixture.launcher_dir.path().join("secrets").exists(),
+        "a launch that needs nothing was handed a descriptor"
+    );
+    assert!(
+        !child_env.contains(PASSPHRASE),
+        "the launch inherited the passphrase"
     );
     Ok(())
 }
@@ -1512,6 +1646,386 @@ async fn test_session_supervision_rest_launch_probes_its_agent_without_the_serve
     assert!(
         !probed.contains(PLANTED_PASSPHRASE) && !probed.contains("AH_VAULT_PASSPHRASE="),
         "the capability probe inherited the server's vault passphrase"
+    );
+    Ok(())
+}
+
+/// A canary provider key for the Supported-launch credential tests below.
+#[cfg(target_os = "linux")]
+const CANARY_PROVIDER_KEY: &str = "sk-canary-launch-argv-3f8e2d1c0b9a4e57";
+
+/// What one Supported software's REST first launch and dormant relaunch
+/// produced, collected before its fixture (and its directories) is dropped.
+#[cfg(target_os = "linux")]
+struct SupportedLaunch {
+    software: AgentSoftware,
+    /// The secret environment variables the entry's resume recipe declares
+    /// (`CURSOR_API_KEY` for Cursor CLI); empty when it declares none.
+    declared: Vec<String>,
+    session_id: String,
+    first_args: String,
+    first_env: Vec<(String, String)>,
+    relaunch: ResumedLaunchInputs,
+    /// Whether the relaunch resumed a recorded id (`false`: the registry
+    /// cannot resume this software from a session Agent Harbor holds, so the
+    /// relaunch is a fresh launch replaying the prompts).
+    relaunch_resumes_an_id: bool,
+    /// The durable supervision record of the session (capsule and row).
+    persisted: String,
+    /// Every regular file the launch left in the fixture's directories (the
+    /// stand-in launcher's recorded argv, the AH home, the socket directory,
+    /// the workspace), except the launcher's `env`: the child environment, the
+    /// one place the key belongs. `(path, contents)`.
+    files: Vec<(PathBuf, String)>,
+}
+
+/// Every regular file under `root`, read as lossy UTF-8.
+#[cfg(target_os = "linux")]
+fn files_under(
+    root: &Path,
+    skip: &[&Path],
+    out: &mut Vec<(PathBuf, String)>,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        if skip.iter().any(|skipped| *skipped == path) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            files_under(&path, skip, out)?;
+        } else if meta.is_file() {
+            let bytes = std::fs::read(&path)?;
+            out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Launch, through the REST executor, one session of every software that has
+/// a Supported native-CLI recovery entry with the canary provider key, and
+/// compute its dormant relaunch: the real `TaskExecutor::start_task` and the
+/// real `resumed_launch_inputs`, both through `apply_session_llm_provider`.
+#[cfg(target_os = "linux")]
+async fn launch_every_supported_native_entry() -> anyhow::Result<Vec<SupportedLaunch>> {
+    use ah_recovery_capability::{Backend, EnvValue, registry};
+
+    let mut supported: Vec<AgentSoftware> = registry()
+        .entries()
+        .iter()
+        .filter(|entry| entry.key.backend == Backend::NativeCli && entry.supervision_promised())
+        .map(|entry| entry.key.software)
+        .collect();
+    supported.sort_by_key(|software| software.cli_arg());
+    supported.dedup();
+    // Vacuity guard: the Supported set holds both agents whose key used to
+    // travel as `--llm-api-key` (Cursor CLI, agy) and the env-only ones.
+    for required in [
+        AgentSoftware::CursorCli,
+        AgentSoftware::AntiGravity,
+        AgentSoftware::Claude,
+    ] {
+        anyhow::ensure!(
+            supported.contains(&required),
+            "{required:?} must be a Supported entry: {supported:?}"
+        );
+    }
+
+    let provider: LlmProviderConfig = serde_json::from_value(serde_json::json!({
+        "baseUrl": "http://127.0.0.1:9/v1",
+        "apiKey": CANARY_PROVIDER_KEY,
+        // Copilot BYOK refuses to launch without an explicit model.
+        "model": "canary-model",
+    }))?;
+    let mut launches = Vec::new();
+    for software in supported {
+        let declared: Vec<String> = registry()
+            .native_resume(software)
+            .map(|resume| {
+                resume
+                    .recipe
+                    .env
+                    .iter()
+                    .filter(|binding| matches!(binding.value, EnvValue::SecretRef { .. }))
+                    .map(|binding| binding.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // The first launch.
+        let fixture = LaunchFixture::new(Vec::new()).await?;
+        let session_id = fixture.create_session(software, Some(provider.clone())).await?;
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+        let first_args = std::fs::read_to_string(fixture.launcher_dir.path().join("args"))?;
+        let first_env: Vec<(String, String)> =
+            std::fs::read_to_string(fixture.launcher_dir.path().join("env"))?
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+
+        // The dormant relaunch of the same session.
+        let agent_type = ah_core::AgentType::from_software(software)
+            .with_context(|| format!("{software:?} has an agent type"))?;
+        let mut config = ah_core::AgentLaunchConfig::new_for_fork(
+            agent_type,
+            fixture.workspace_path.clone(),
+            fixture.workspace_path.join("session"),
+        )
+        .with_resume_identifier("0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
+        let relaunch_resumes_an_id = resumed_agent_cli_args(&config).is_ok();
+        if !relaunch_resumes_an_id {
+            // The registry cannot resume this software from a session Agent
+            // Harbor holds (agy: no session writer for its classified entry),
+            // so its relaunch is a fresh launch that replays the prompts.
+            config.resume_mode = false;
+            config.resume_identifier = None;
+            config.replay_turns = vec!["hello".to_string()];
+        }
+        let relaunch = fixture.executor.resumed_launch_inputs(&session_id, &config).await?;
+
+        let persisted = fixture.persisted_text(&session_id).await?;
+        let child_env = fixture.launcher_dir.path().join("env");
+        let mut files = Vec::new();
+        for root in [
+            fixture.launcher_dir.path(),
+            fixture._ah_home.path(),
+            fixture._sockets.path(),
+            fixture.workspace_path.as_path(),
+        ] {
+            files_under(root, &[child_env.as_path()], &mut files)?;
+        }
+        launches.push(SupportedLaunch {
+            software,
+            declared,
+            session_id,
+            first_args,
+            first_env,
+            relaunch,
+            relaunch_resumes_an_id,
+            persisted,
+            files,
+        });
+    }
+    anyhow::ensure!(
+        launches.len() >= 3,
+        "checked {} Supported software",
+        launches.len()
+    );
+    Ok(launches)
+}
+
+#[cfg(target_os = "linux")]
+impl SupportedLaunch {
+    /// Whether `env` holds the canary, under a variable the recipe declares
+    /// when it declares one.
+    fn canary_in(&self, env: &[(String, String)]) -> bool {
+        env.iter().any(|(name, value)| {
+            value == CANARY_PROVIDER_KEY
+                && (self.declared.is_empty() || self.declared.iter().any(|d| d == name))
+        })
+    }
+}
+
+/// Agent Session Supervision M2 deliverable 2 (no credential exposure,
+/// `specs/Agent-Session-Supervision.md` §3.1 rule 1 and §6): for every
+/// software with a Supported native recovery entry, neither the REST first
+/// launch's argv nor the dormant relaunch's argv carries the session's
+/// provider key, which any local user can read from a process's command line;
+/// the key reaches the launched process in its environment instead, under the
+/// variable the registry entry's resume recipe declares when it declares one
+/// (`CURSOR_API_KEY` for Cursor CLI).
+///
+/// The launcher is the recording stand-in `ah` of [`LaunchFixture`] (see the
+/// module header for why); the launches are [`launch_every_supported_native_entry`].
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_supported_launch_argv_carries_no_credential()
+-> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for launch in launch_every_supported_native_entry().await? {
+        let software = launch.software;
+        let declared = &launch.declared;
+        if launch.first_args.contains(CANARY_PROVIDER_KEY) {
+            failures.push(format!(
+                "{software:?}: first-launch argv holds the key: {:?}",
+                launch.first_args
+            ));
+        }
+        if launch.first_args.lines().any(|arg| arg == "--llm-api-key") {
+            failures.push(format!("{software:?}: first-launch argv has --llm-api-key"));
+        }
+        if !launch.canary_in(&launch.first_env) {
+            failures.push(format!(
+                "{software:?}: the key is not in the launched environment under {declared:?}"
+            ));
+        }
+        let relaunch_args = &launch.relaunch.extra_cli_args;
+        if relaunch_args.iter().any(|arg| arg.contains(CANARY_PROVIDER_KEY))
+            || relaunch_args.iter().any(|arg| arg == "--llm-api-key")
+        {
+            failures.push(format!(
+                "{software:?}: relaunch argv holds the key: {relaunch_args:?}"
+            ));
+        }
+        if !relaunch_args.iter().any(|arg| arg == "--llm-api") {
+            failures.push(format!(
+                "{software:?}: the relaunch lost the provider endpoint: {relaunch_args:?}"
+            ));
+        }
+        if !launch.canary_in(&launch.relaunch.env_vars) {
+            failures.push(format!(
+                "{software:?}: the key is not in the relaunch environment under {declared:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+/// A `tracing` writer that keeps everything written to it in memory.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(target_os = "linux")]
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("captured log lock poisoned"))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Agent Session Supervision M2 deliverable 2, and §3 ("Logs, events, API
+/// projections, and recovery messages never expose secret values"): for the
+/// same launches as the argv test (every Supported native-CLI software,
+/// Cursor CLI and agy among them, each first launch and dormant relaunch),
+/// the canary provider key appears in no log output and in nothing
+/// the launch wrote down, while it still reaches the child environment.
+///
+/// "Log output" is every `tracing` event at every level (TRACE and up) from
+/// every thread of the test process: the subscriber is the process-global
+/// default, because the multi-thread runtime runs the launch's tasks on
+/// worker threads a thread-local default would miss. nextest runs each test
+/// in its own process, so the global default is this test's alone; if one
+/// is already installed the test fails rather than silently capturing
+/// nothing. "Written down" is the durable supervision record (capsule column
+/// and decoded row) and every regular file in the fixture's launcher, AH
+/// home, socket and workspace directories except the child's recorded
+/// environment.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_supported_launch_logs_carry_no_credential()
+-> anyhow::Result<()> {
+    let captured = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|error| anyhow::anyhow!("installing the log capture: {error}"))?;
+
+    let launches = launch_every_supported_native_entry().await?;
+    let log = String::from_utf8_lossy(
+        &captured.0.lock().map_err(|_| anyhow::anyhow!("captured log lock poisoned"))?,
+    )
+    .into_owned();
+    let log_path = std::env::temp_dir().join(format!(
+        "ah-rest-server-supported-launch-logs-{}.log",
+        std::process::id()
+    ));
+    std::fs::write(&log_path, &log)?;
+
+    let mut failures = Vec::new();
+    // Vacuity guard: both relaunch shapes are covered. Claude Code's relaunch
+    // resumes the recorded id through its seeded resume recipe. Cursor CLI's
+    // and agy's are prompt replays: neither is an AHR import target, so the
+    // registry has no seeded resume for a session Agent Harbor holds, and the
+    // REST relaunch replays the prompts. (Cursor CLI's native-id resume
+    // recipe, `--resume <id>` with the key as `CURSOR_API_KEY`, is rendered
+    // with a canary credential by `resume_argv_golden` in
+    // `ah-recovery-capability`.)
+    for (software, resumes) in [
+        (AgentSoftware::Claude, true),
+        (AgentSoftware::CursorCli, false),
+        (AgentSoftware::AntiGravity, false),
+    ] {
+        let launch = launches
+            .iter()
+            .find(|launch| launch.software == software)
+            .with_context(|| format!("{software:?} was launched"))?;
+        anyhow::ensure!(
+            launch.relaunch_resumes_an_id == resumes,
+            "{software:?}'s relaunch resumes an id: {}, expected {resumes}",
+            launch.relaunch_resumes_an_id
+        );
+    }
+    for launch in &launches {
+        let software = launch.software;
+        // Controls: the key really was in this launch, and the capture really
+        // saw this launch's provider configuration being logged (an INFO
+        // event of `apply_session_llm_provider`, once per launch and relaunch).
+        if !launch.canary_in(&launch.first_env) || !launch.canary_in(&launch.relaunch.env_vars) {
+            failures.push(format!(
+                "{software:?}: control: the key is not in the child environment"
+            ));
+        }
+        let configured = log
+            .lines()
+            .filter(|line| {
+                line.contains("Configured LLM provider environment variables for agent")
+                    && line.contains(&launch.session_id)
+            })
+            .count();
+        if configured < 2 {
+            failures.push(format!(
+                "{software:?}: control: the capture saw {configured} provider-configuration \
+                 events of session {}, expected the first launch's and the relaunch's",
+                launch.session_id
+            ));
+        }
+        if !launch.files.iter().any(|(path, _)| path.ends_with("args")) {
+            failures.push(format!(
+                "{software:?}: control: the launcher's recorded argv was not scanned"
+            ));
+        }
+        if launch.persisted.contains(CANARY_PROVIDER_KEY) {
+            failures.push(format!(
+                "{software:?}: the durable supervision record holds the key"
+            ));
+        }
+        for (path, contents) in &launch.files {
+            if contents.contains(CANARY_PROVIDER_KEY) {
+                failures.push(format!("{software:?}: {} holds the key", path.display()));
+            }
+        }
+    }
+    for line in log.lines().filter(|line| line.contains(CANARY_PROVIDER_KEY)) {
+        failures.push(format!("a log event holds the key: {line}"));
+    }
+    assert!(
+        failures.is_empty(),
+        "{failures:#?}\nfull log: {} ({} bytes)",
+        log_path.display(),
+        log.len()
     );
     Ok(())
 }

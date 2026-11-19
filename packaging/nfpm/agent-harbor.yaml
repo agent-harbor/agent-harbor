@@ -20,6 +20,7 @@
 #   /usr/bin/ah                        - Stable launcher for activated payload
 #   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
 #   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
+#   /usr/bin/oq                        - Stable launcher for activated payload
 #   /usr/bin/agentharborfs-fuse              - Stable launcher for activated payload
 #   /usr/bin/agentharborfs-daemon            - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
@@ -160,6 +161,15 @@ contents:
     file_info:
       mode: 0755
 
+  # oq on PATH, as in the Nix packages (operator decision 2026-11-17). A
+  # distribution package that also installs /usr/bin/oq (Alpine's community
+  # `oq`, the unrelated jq wrapper for YAML/XML) conflicts with this file;
+  # specs/Packaging.md § Package Components states that risk.
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/oq
+    file_info:
+      mode: 0755
+
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/agentharborfs-fuse
     file_info:
@@ -184,6 +194,22 @@ contents:
 
   - src: ${BINDIR}/llm-api-proxy
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/llm-api-proxy
+    file_info:
+      mode: 0755
+
+  # oq (Org query/schema CLI) beside `ah`, which names it in AH_OQ_BIN for
+  # the processes it starts; /usr/bin/oq above launches this payload.
+  - src: ${BINDIR}/oq
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/oq
+    file_info:
+      mode: 0755
+
+  # ah-mcp-connector, the built-in SaaS connector server, beside `ah`: the
+  # Connector Tool Gateway starts it only from there, never from PATH
+  # (decision S, specs/Department-SaaS-Connectors.md § The connector server),
+  # so it has no /usr/bin launcher.
+  - src: ${BINDIR}/ah-mcp-connector
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-mcp-connector
     file_info:
       mode: 0755
 

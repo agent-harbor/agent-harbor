@@ -39,7 +39,7 @@
     "@types/node": "^22.10.2",
     "@typescript-eslint/eslint-plugin": "^8.18.1",
     "@typescript-eslint/parser": "^8.18.1",
-    "electron": "33.4.11",
+    "electron": "41.10.7",
     "electron-builder": "26.18.1",
     "esbuild": "^0.25.11",
     "eslint": "9.37.0",

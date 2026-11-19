@@ -4,8 +4,8 @@
  *
  * PMON-P1: the promotion panel on the Analytics screen, below the screen's own
  * tiles (the reference it must look like it belongs with), over the real
- * 2026-11-04 snapshot: across the grid row as the operator chose, and in one
- * cell as a panel is placed today. The first story is the reference alone. The
+ * 2026-11-04 snapshot: across the grid row, as its `span: "row"` asks, and in
+ * one cell, as a panel without `span` is placed. The first story is the reference alone. The
  * tiles' figures are hand-made; the panel is the plugin's own `renderWeb`
  * frame (see PromotionInContext).
  */
@@ -34,6 +34,6 @@ export const FullRow: Story = {
 };
 
 export const OneCell: Story = {
-  name: "One cell, today's placement (real snapshot)",
+  name: 'One cell, a panel without span (real snapshot)',
   args: { state: REAL, span: 'cell' },
 };

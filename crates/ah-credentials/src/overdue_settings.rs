@@ -13,7 +13,7 @@
 //! [`OverdueBoostSettings::apply_to_candidates`], so the same configuration
 //! orders accounts the same way at both.
 //!
-//! Defaults stay what [`PolicyWeights::default`] says: 2 days, 1 day and the
+//! Defaults stay what [`PolicyWeights::default`] says: 2 days, half a day and the
 //! dominant scale. A setting never weakens what `MAS-INV28` and `MAS-INV10`
 //! require: `B` stays finite (the config type refuses a non-finite or
 //! non-positive scale, and [`PolicyWeights::overdue_scale`] still lifts a `B`
@@ -186,7 +186,7 @@ mod tests {
         OverdueBoostSettings::from_config(selection.overdue_boost.as_ref())
     }
 
-    /// Unset, nothing changes: the shipped defaults of 2 days, 1 day and the
+    /// Unset, nothing changes: the shipped defaults of 2 days, half a day and the
     /// dominant scale, and no per-account target.
     #[test]
     fn t_unset_settings_keep_the_defaults() {
@@ -195,7 +195,7 @@ mod tests {
         let defaults = PolicyWeights::default();
         let weights = unset.weights_for(defaults, &AgentSoftware::Claude);
         assert_eq!(weights.overdue_target_seconds, 2.0 * 86_400.0);
-        assert_eq!(weights.overdue_tau_seconds, 86_400.0);
+        assert_eq!(weights.overdue_tau_seconds, 43_200.0);
         assert_eq!(weights.w_overdue, defaults.w_overdue);
         assert_eq!(
             unset.account_target(&Account::new("work".into(), AgentSoftware::Claude)),
@@ -213,7 +213,7 @@ mod tests {
             r#"
             [overdue-boost.agents.claude]
             target = "3d"
-            time-constant = "12h"
+            time-constant = "6h"
             scale = 4000
             [overdue-boost.agents.codex]
             target = "1d"
@@ -225,7 +225,7 @@ mod tests {
         let base = PolicyWeights::default();
         let claude = resolved.weights_for(base, &AgentSoftware::Claude);
         assert_eq!(claude.overdue_target_seconds, 3.0 * 86_400.0);
-        assert_eq!(claude.overdue_tau_seconds, 43_200.0);
+        assert_eq!(claude.overdue_tau_seconds, 21_600.0);
         assert_eq!(claude.w_overdue, 4000.0);
         // Everything else is the base's.
         assert_eq!(claude.w_pressure, base.w_pressure);

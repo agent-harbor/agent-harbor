@@ -38,6 +38,8 @@ import { hasActivityLinks } from '../../../lib/linkify.js';
  * Props for the ThoughtCard component.
  */
 export interface ThoughtCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** The thought text content (may contain markdown) */
   thought: string;
   /** Timestamp string for display */
@@ -282,6 +284,7 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
       type="thought"
       title="Thinking..."
       senderName={props.senderName}

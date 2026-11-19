@@ -817,3 +817,263 @@ fn test_session_supervision_no_resume_flag_literal_outside_the_registry() {
     }
     log.finish(&failures);
 }
+
+/// Production writers that are no AHR import target, each with its reason.
+/// Every other production writer must be a registry AHR import target.
+const WRITERS_WITHOUT_AN_AHR_IMPORT: &[(&str, &str)] = &[(
+    "AntiGravity",
+    "agy resumes only its own `conversations/<id>.db` (§7.3), so a fork is restored by \
+     prompt replay; the transcript its writer produces keeps the history readable by \
+     Agent Harbor",
+)];
+
+/// @tag session-supervision
+/// @spec specs/Agent-Session-Supervision.md#6-versioned-recovery-capability-contract
+///
+/// The two hand-written session writer maps, `ah session-file convert`'s
+/// (`session_file_cmd::writer_for_agent`) and the forker's
+/// (`ah_agents::session_writer_registry`), name the same agents, and those
+/// are the recovery capability registry's AHR import targets plus the
+/// writers named in [`WRITERS_WITHOUT_AN_AHR_IMPORT`].
+#[test]
+fn test_session_supervision_registry_writer_maps_agree() {
+    let mut log = TestLog::new("test_session_supervision_registry_writer_maps_agree");
+    let mut failures = Vec::new();
+    let names = |agents: &[AgentType]| -> BTreeSet<String> {
+        agents.iter().map(|agent| format!("{agent:?}")).collect()
+    };
+    let session_file = names(&ah_cli::session_file_cmd::session_file_writer_agent_types());
+    let forker =
+        names(&ah_agents::session_writer_registry::production_session_writer_agent_types());
+    // Read from the registry's entries directly, not through a function that
+    // already consults a writer map.
+    let imports: BTreeSet<String> = registry()
+        .entries()
+        .iter()
+        .filter(|entry| entry.ahr_import.is_some())
+        .map(|entry| {
+            let agent = AgentType::from_software(entry.key.software)
+                .unwrap_or_else(|| panic!("{}: an AHR import has an agent type", entry.key));
+            format!("{agent:?}")
+        })
+        .collect();
+    let excused: BTreeSet<String> =
+        WRITERS_WITHOUT_AN_AHR_IMPORT.iter().map(|(name, _)| name.to_string()).collect();
+    let _ = writeln!(
+        log.text,
+        "session_file={session_file:?}\nforker={forker:?}\nahr_import={imports:?}\nexcused={excused:?}"
+    );
+
+    // Vacuity guard: both kinds of writer are present.
+    if imports.len() < 7 || excused.is_empty() {
+        failures.push(format!(
+            "expected at least seven AHR import targets and one excused writer: {imports:?}"
+        ));
+    }
+    if session_file != forker {
+        failures.push(format!(
+            "the writer maps disagree: session-file only {:?}, forker only {:?}",
+            session_file.difference(&forker).collect::<Vec<_>>(),
+            forker.difference(&session_file).collect::<Vec<_>>()
+        ));
+    }
+    let expected: BTreeSet<String> = imports.union(&excused).cloned().collect();
+    if forker != expected {
+        failures.push(format!(
+            "the production writers are not the AHR import targets plus the excused writers: \
+             writers only {:?}, expected only {:?}",
+            forker.difference(&expected).collect::<Vec<_>>(),
+            expected.difference(&forker).collect::<Vec<_>>()
+        ));
+    }
+    if !imports.is_disjoint(&excused) {
+        failures.push(format!(
+            "an excused writer is an AHR import target: {:?}",
+            imports.intersection(&excused).collect::<Vec<_>>()
+        ));
+    }
+    log.finish(&failures);
+}
+
+/// @tag session-supervision
+/// @spec specs/Agent-Session-Supervision.md#6-versioned-recovery-capability-contract
+///
+/// Every `capability_key` of the hand-written recovery inventory
+/// (`ah_session_supervision::AGENT_RECOVERY_INVENTORY`) names a Supported
+/// registry entry of the same software, and every software the registry
+/// supports is a Supported row.
+#[test]
+fn test_session_supervision_registry_inventory_keys_resolve() {
+    use ah_session_supervision::inventory::{AGENT_RECOVERY_INVENTORY, CapabilityEvidence};
+    let mut log = TestLog::new("test_session_supervision_registry_inventory_keys_resolve");
+    let mut failures = Vec::new();
+    let mut resolved = 0;
+    for row in AGENT_RECOVERY_INVENTORY {
+        let CapabilityEvidence::Supported { capability_key, .. } = row.evidence else {
+            continue;
+        };
+        let entry = registry()
+            .entries()
+            .iter()
+            .find(|entry| entry.key.to_string() == capability_key);
+        let ok = entry.is_some_and(|entry| {
+            entry.key.software == row.software && entry.supervision_promised()
+        });
+        log.line(format!(
+            "{} {:?} {capability_key}",
+            if ok { "ok  " } else { "FAIL" },
+            row.software
+        ));
+        if ok {
+            resolved += 1;
+        } else {
+            failures.push(format!(
+                "{:?}: inventory key {capability_key} names no Supported registry entry of it",
+                row.software
+            ));
+        }
+    }
+    let rows: HashSet<AgentSoftware> = AGENT_RECOVERY_INVENTORY
+        .iter()
+        .filter(|row| matches!(row.evidence, CapabilityEvidence::Supported { .. }))
+        .map(|row| row.software)
+        .collect();
+    for entry in registry().entries().iter().filter(|entry| entry.supervision_promised()) {
+        if !rows.contains(&entry.key.software) {
+            failures.push(format!(
+                "{}: a Supported registry entry whose software has no Supported inventory row",
+                entry.key
+            ));
+        }
+    }
+    // Vacuity guard: the Supported rows were all compared.
+    if resolved < 10 || resolved != rows.len() {
+        failures.push(format!(
+            "resolved {resolved} of {} Supported rows",
+            rows.len()
+        ));
+    }
+    log.finish(&failures);
+}
+
+/// The deprecated hand-written resume booleans of `AgentSoftware`
+/// (`ah-domain-types` `agent.rs`), which drift from the registry.
+const DEPRECATED_BOOLEANS: &[&str] = &["supports_resume", "has_session_writer"];
+
+/// Whether `code` (a line without its `//` comment) calls or names one of
+/// [`DEPRECATED_BOOLEANS`] as a method or path: `.supports_resume(`,
+/// `::supports_resume`. A longer name that merely ends in one
+/// (`has_production_session_writer`) is not a call of it.
+fn names_a_deprecated_boolean(code: &str) -> bool {
+    DEPRECATED_BOOLEANS.iter().any(|name| {
+        [format!(".{name}("), format!("::{name}")].iter().any(|form| {
+            code.match_indices(form.as_str()).any(|(at, _)| {
+                let end = at + form.len();
+                form.ends_with('(')
+                    || !code[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        })
+    })
+}
+
+/// @tag session-supervision
+/// @spec specs/Agent-Session-Supervision.md#6-versioned-recovery-capability-contract
+///
+/// No Rust source outside their definition calls the deprecated
+/// `AgentSoftware::supports_resume` or `has_session_writer`: not production
+/// code, not a crate's tests and not the e2e tests. Each asks the registry
+/// (`native_resume`, `seeded_resume`) or the production writer registry
+/// (`has_production_session_writer`) instead.
+#[test]
+fn test_session_supervision_registry_deprecated_booleans_have_no_caller() {
+    let mut log =
+        TestLog::new("test_session_supervision_registry_deprecated_booleans_have_no_caller");
+    let root = repository_root();
+    // The definition, whose own unit tests pin the unchanged values under
+    // `#[allow(deprecated)]`, and this file, whose matcher examples spell
+    // the calls.
+    let definition = "crates/ah-domain-types/src/agent.rs";
+    let this_file = "crates/ah-cli/tests/session_supervision_registry_single_source.rs";
+    let mut offenders = Vec::new();
+    let mut scanned = 0;
+    let mut stack = vec![root.join("crates"), root.join("tests")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if !matches!(name, "target" | "node_modules" | ".git") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !name.ends_with(".rs") {
+                continue;
+            }
+            let relative = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
+            if relative == definition || relative == this_file {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            scanned += 1;
+            for (number, line) in source.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if names_a_deprecated_boolean(code) {
+                    offenders.push(format!("{relative}:{}: {}", number + 1, line.trim()));
+                }
+            }
+        }
+    }
+    let _ = writeln!(log.text, "scanned={scanned} offenders={}", offenders.len());
+    for offender in &offenders {
+        log.line(offender);
+    }
+    let mut failures = offenders;
+    // Vacuity guards: the scan reached the e2e tests and many crates, the
+    // matcher recognises a call and a path and ignores a longer name, and the
+    // definition still declares both functions deprecated.
+    if scanned < 1000
+        || !root
+            .join("tests/e2e-tests/acp-client-runs-scenario/tests/cross_client_resume.rs")
+            .is_file()
+    {
+        failures.push(format!("the scan read only {scanned} files"));
+    }
+    for (code, expected) in [
+        ("AgentSoftware::Claude.supports_resume()", true),
+        ("assert!(gui.has_session_writer());", true),
+        ("let f = AgentSoftware::supports_resume;", true),
+        ("has_production_session_writer(&agent)", false),
+        ("fn supports_resume_from_ahr(", false),
+        ("x::has_session_writer_registry", false),
+    ] {
+        if names_a_deprecated_boolean(code) != expected {
+            failures.push(format!("matcher wrong on {code:?}"));
+        }
+    }
+    let definition_source = fs::read_to_string(root.join(definition)).unwrap_or_default();
+    for name in DEPRECATED_BOOLEANS {
+        let declared = definition_source.split("#[deprecated(").skip(1).any(|after| {
+            after.split(")]").nth(1).is_some_and(|rest| {
+                rest.trim_start().starts_with(&format!("pub fn {name}(&self) -> bool"))
+            })
+        });
+        if !declared {
+            failures.push(format!("{definition} no longer declares {name} deprecated"));
+        }
+    }
+    if !failures.is_empty() {
+        failures.insert(
+            0,
+            "ask ah_recovery_capability::registry() (or has_production_session_writer), not the \
+             deprecated AgentSoftware booleans"
+                .to_string(),
+        );
+    }
+    log.finish(&failures);
+}

@@ -29,12 +29,15 @@ for f in "${schemas[@]}"; do
 done
 
 # Golden documents of a versioned protocol must validate against its schema.
-# The Rust test `test_materializer_schema_golden_v1` additionally checks each
-# one against exactly its own definition.
-for golden in specs/Schemas/project-materializer.v1.golden/*.json; do
-  echo "Validating $golden"
-  $AJV validate --spec=draft2020 --strict=false \
-    -s specs/Schemas/project-materializer.v1.schema.json -d "$golden"
+# The Rust tests `test_materializer_schema_golden_v1` and
+# `test_backend_wire_form_golden` additionally check each one against exactly
+# its own definition.
+for protocol in project-materializer.v1 cache-backend.v1; do
+  for golden in "specs/Schemas/$protocol.golden"/*.json; do
+    echo "Validating $golden"
+    $AJV validate --spec=draft2020 --strict=false \
+      -s "specs/Schemas/$protocol.schema.json" -d "$golden"
+  done
 done
 
 echo All schemas valid.

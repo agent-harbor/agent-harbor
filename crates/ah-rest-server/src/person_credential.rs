@@ -56,11 +56,18 @@
 //! which it can raise but not answer (on macOS and Windows it names the
 //! request; polkit's dialog shows the action's fixed message).
 //!
-//! On a multi-tenant deployment there is no person's operating system to ask
-//! and no UI credential (`person_ui_credential` answers `None` there); the
-//! decision keeps telling a person from an agent by the credential the
-//! tenant middleware validated, and such a deployment does not meet APR-AREQ6,
-//! so the payment capability cannot be granted on it ([`apr_areq6_status`]).
+//! On a multi-tenant (hosted) deployment there is no person's operating system
+//! to ask and no UI credential (`person_ui_credential` answers `None` there).
+//! There the person credential is a WebAuthn passkey assertion with user
+//! verification, bound to the request (APR-AREQ6, operator 2026-11-17;
+//! [`crate::person_passkey`]): an assertion whose challenge carries the
+//! request id earns a confirmation of that request, kept here like the OS
+//! confirmation and bound to the digest of the credential the caller
+//! presented ([`crate::person_passkey::hosted_person_credential`]), which the
+//! same routes require. Such a deployment meets APR-AREQ6 when it has a
+//! passkey relying party ([`apr_areq6_status`]), and the payment capability is
+//! granted there only by a person with a registered passkey, confirmed by an
+//! assertion each time ([`require_person_for_payment`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -97,6 +104,9 @@ pub struct Refusal(pub String);
 pub struct PersonCredentials {
     presence: Arc<dyn UserPresence>,
     confirmations: Mutex<HashMap<(String, String), Vec<Confirmation>>>,
+    /// The hosted person credential's challenges and act confirmations
+    /// ([`crate::person_passkey`]).
+    passkeys: crate::person_passkey::PasskeyCeremonies,
 }
 
 impl std::fmt::Debug for PersonCredentials {
@@ -122,7 +132,13 @@ impl PersonCredentials {
         Self {
             presence,
             confirmations: Mutex::new(HashMap::new()),
+            passkeys: Default::default(),
         }
+    }
+
+    /// The hosted person credential's ceremonies ([`crate::person_passkey`]).
+    pub(crate) fn passkeys(&self) -> &crate::person_passkey::PasskeyCeremonies {
+        &self.passkeys
     }
 
     /// Whether this host can confirm the person.
@@ -163,6 +179,25 @@ impl PersonCredentials {
         reason: &str,
     ) -> Result<(), Refusal> {
         self.confirm_now(reason).await?;
+        self.record(org, request_id, credential)
+    }
+
+    /// Bind a confirmation for `request_id` of `org` to `credential` that the
+    /// person gave another way than through this host's operating system: a
+    /// passkey assertion with user verification on a hosted deployment
+    /// ([`crate::person_passkey`]), already verified by the caller.
+    pub(crate) fn bind(&self, org: &str, request_id: &str, credential: &UiCredentialId) {
+        if let Err(refusal) = self.record(org, request_id, credential) {
+            tracing::warn!(request_id, reason = %refusal.0, "a passkey confirmation could not be kept");
+        }
+    }
+
+    fn record(
+        &self,
+        org: &str,
+        request_id: &str,
+        credential: &UiCredentialId,
+    ) -> Result<(), Refusal> {
         let now = Instant::now();
         let mut confirmations = self
             .confirmations
@@ -224,12 +259,22 @@ impl PersonCredentials {
 /// the person. `Err` says what is missing; a payment capability is refused
 /// with it (APR-AREQ6: "Until a deployment meets this requirement, the payment
 /// capability (APR-AREQ5) cannot be granted there").
+///
+/// A multi-tenant deployment confirms the person with a passkey: it meets
+/// APR-AREQ6 when it has a passkey relying party (an `https` canonical
+/// origin, [`crate::person_passkey::hosted_relying_party`]); each person then
+/// needs a registered passkey and an assertion to grant the payment capability
+/// ([`require_person_for_payment`]).
 pub fn apr_areq6_status(state: &AppState) -> Result<(), String> {
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
-        return Err(
-            "a multi-tenant deployment has no person credential confirmed by the person's operating system"
-                .to_string(),
-        );
+        return match crate::person_passkey::hosted_relying_party(state) {
+            Some(_) => Ok(()),
+            None => Err(
+                "a multi-tenant deployment confirms the person with a passkey, and this one has \
+                 no passkey relying party (an https canonical origin)"
+                    .to_string(),
+            ),
+        };
     }
     match state.person_credentials.availability() {
         Availability::Available => Ok(()),
@@ -287,13 +332,24 @@ pub fn require_person_ui_credential(
 /// REST authentication is off could grant its own session the payment
 /// capability and skip every decision the person credential guards. `Err` is
 /// the refusal, naming APR-AREQ6; the caller audits it.
+///
+/// On a hosted deployment `person` of `org` must have a registered passkey
+/// and the call must carry the credential that a passkey assertion with user
+/// verification for [`ah_rest_api_contract::PersonPasskeyPurpose::PaymentCapability`]
+/// was given with; that confirmation is used up by this grant
+/// ([`crate::person_passkey`]).
 pub async fn require_person_for_payment(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     method: &axum::http::Method,
+    org: &str,
+    person: &str,
     what: &str,
 ) -> Result<(), String> {
     apr_areq6_status(state).map_err(|why| payment_refusal(&why))?;
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return require_hosted_person_for_payment(state, headers, org, person).await;
+    }
     if crate::data_auth::person_ui_credential(state, headers, method).is_none() {
         return Err(payment_refusal(
             "granting it needs the person credential, a signed-in Agent Harbor UI confirmed by \
@@ -305,6 +361,45 @@ pub async fn require_person_for_payment(
         .confirm_now(&format!("confirm it is you {what}"))
         .await
         .map_err(|refusal| payment_refusal(&refusal.0))
+}
+
+/// [`require_person_for_payment`] on a hosted deployment: a registered
+/// passkey, and an assertion confirming this grant, taken now.
+async fn require_hosted_person_for_payment(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    org: &str,
+    person: &str,
+) -> Result<(), String> {
+    let has_passkey = async {
+        let mut tx = state.db.begin_tenant_tx(org).await?;
+        ah_local_db::PersonPasskeys::has_active(tx.as_mut(), org, person).await
+    }
+    .await
+    .map_err(|error| payment_refusal(&format!("the person's passkeys cannot be read: {error}")))?;
+    if !has_passkey {
+        return Err(payment_refusal(
+            "on a hosted deployment it is granted only by a person with a registered passkey, \
+             and this person has none (register one: POST /api/v1/person-passkeys/registration)",
+        ));
+    }
+    let confirmed =
+        crate::person_passkey::hosted_person_credential(headers).is_some_and(|credential| {
+            state.person_credentials.passkeys().take_act(
+                org,
+                person,
+                &credential,
+                ah_rest_api_contract::PersonPasskeyPurpose::PaymentCapability,
+            )
+        });
+    if !confirmed {
+        return Err(payment_refusal(
+            "granting it needs a passkey assertion with user verification for it, given with \
+             this credential (POST /api/v1/person-passkeys/assertion/options with purpose \
+             payment_capability, then POST /api/v1/person-passkeys/assertion)",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

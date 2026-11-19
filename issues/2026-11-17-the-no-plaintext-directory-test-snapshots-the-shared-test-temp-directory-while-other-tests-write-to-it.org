@@ -1,0 +1,85 @@
+#+TITLE: The no-plaintext-directory test snapshots the shared test temp directory while other tests write to it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ b5947acfbe77 (branch lsm4-cold-cache-loss merged with origin/agents)
+  :area: crates/llm-api-proxy/tests/t_m20_data_handling.rs (=t_binding_without_a_resolved_directory_creates_nothing=), scripts/rust-test-binary-env.sh (the per-run temporary directory)
+  :milestone: milestones/2026-11-15-Loss-Metrics.milestones.org LSM4 (found while verifying it; unrelated to it)
+  :END:
+
+* Observed
+
+  The test passes alone and fails when other tests run at the same time,
+  because it asserts that the process temporary directory is unchanged across a
+  =TlsMitmProxy::bind=, and that directory is shared by every test process of
+  the run. Real output, 2026-11-17, from the second run of the four binaries
+  =t_m20_data_handling=, =remote_held_logins=, =device_relay= and
+  =admin_surface= together (34 tests, 32 passed, 2 failed; the other failure is
+  =remote_held_logins= =two_devices_share_held_logins_over_many_refresh_cycles_without_reuse=,
+  a different known flake, not this defect):
+
+  #+begin_example
+  FAIL [   0.649s] (30/34) llm-api-proxy::t_m20_data_handling t_binding_without_a_resolved_directory_creates_nothing
+  thread 't_binding_without_a_resolved_directory_creates_nothing' panicked at crates/llm-api-proxy/tests/t_m20_data_handling.rs:763:5:
+  assertion `left == right` failed: binding with no resolved plaintext directory created something in /home/zahary/.aht-4fe17c01/run-1748179
+    left: {".1fecbfddfd9eebff-00000000.so", ".tmp2wolc3", ".tmpKSLzgp", ".tmpPKtbev", "agentharbor", "ah-ci-pg-sock.V9JYAV", ..., "xdg-state"}
+   right: {".1fecbfddfd9eebff-00000000.so", ".tmp2wolc3", ".tmpKSLzgp", ".tmpPKtbev", ".tmpQXIbrL", "agentharbor", "ah-ci-pg-sock.V9JYAV", ..., "xdg-state"}
+  #+end_example
+
+  =left= is the directory after the bind and =right= the snapshot before it:
+  the only difference is a =.tmp*= entry (=tempfile='s name pattern) that
+  another test removed while this one ran. A test that creates its temporary
+  directory in the same place during the window should make the assertion fail
+  the other way (an entry appears); that direction was not observed. The earlier observations were the same: running
+  =binary(t_m20_data_handling) | binary(remote_held_logins)= gave 10 passed and
+  1 failed, and the full =just test-rust-package llm-api-proxy= run failed it
+  too. In the five runs of the two binaries I made on 2026-11-17 it did not
+  fail; it failed in the second run of the four binaries, so the window is
+  small and the failure depends on what else is running. Alone, with
+  =-E 'test(t_binding_without_a_resolved_directory_creates_nothing)'=, it passed
+  (exit 0, "1 test run: 1 passed") each time.
+
+* Expected
+
+  [[file:../ah-lib/guides/Testing-Architecture.md][Testing-Architecture.md]] ("Flaky tests are worse than no tests"): use
+  per-test isolation (fresh temp dirs), never a retry or a sleep. The test's
+  own documentation says what it means to prove: with no resolved directory,
+  binding creates nothing anywhere, by snapshotting the two directories a
+  recorder could be pointed at. The proof must not depend on a directory that
+  other tests write to. Not specified further. Proposed: the snapshot is of a
+  directory only this test uses.
+
+* Evidence
+
+  #+begin_example
+  CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 \
+    nix develop -c just test-rust-package-focused llm-api-proxy --no-fail-fast \
+    -E 'binary(t_m20_data_handling) | binary(remote_held_logins) | binary(device_relay) | binary(admin_surface)'
+  #+end_example
+
+  Repeat until the =FAIL= line for the test shows (exit code 100). The test is
+  =t_binding_without_a_resolved_directory_creates_nothing=; the cause is read
+  from =entry_set(&std::env::temp_dir())= in it (a snapshot of the shared
+  directory) and confirmed by the =.tmp*= entry that is the only difference in
+  the output above. The archive search (=git log --diff-filter=D --name-only --
+  issues/=, pickaxe on the test name) found no earlier record.
+
+* Suggested direction
+
+  Two options, with different costs. (1) Run the bind in a child process whose
+  =TMPDIR= is a private empty directory and snapshot that: it keeps the general
+  property ("nowhere") and needs a helper binary or test-mode subcommand.
+  (2) Ignore entries that match =.tmp*= and are not created by the bind: cheap,
+  but it weakens the property for a recorder that falls back to a =tempfile=
+  directory, which is exactly the mutation the test exists to catch (census row
+  =X06int=), so it should not be chosen without that in mind. Setting =TMPDIR=
+  in-process is not an option, because the test binary's other tests share its
+  environment.
+
+* Related
+
+  - issues/2026-11-17-the-device-relay-single-flight-test-reads-requests-jsonl-before-the-proxy-has-appended-its-line.org
+    is a separate test-isolation flake found in the same verification.
+  - milestones/2026-11-15-Loss-Metrics.milestones.org LSM4, "Review 2026-11-16".
