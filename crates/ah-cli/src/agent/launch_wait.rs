@@ -68,9 +68,10 @@ mod libc {
 pub(crate) struct StopGrace {
     /// Until the row is settled even though the agent still runs: short,
     /// because whoever signalled the launch may follow up with `SIGKILL`
-    /// soon — the recorder's PTY supervisor gives the tree it retires two
-    /// seconds — and a launch killed before it settles leaves the row to the
-    /// daemon's startup sweep.
+    /// soon — the recorder's PTY supervisor gives the tree it retires five
+    /// seconds (`ah_proc_contain::command_supervisor::GRACE`), in which the
+    /// settlement must also finish — and a launch killed before it settles
+    /// leaves the row to the daemon's startup sweep.
     pub(crate) settle: Duration,
     /// Until the agent, still running after the stop signal, is killed.
     pub(crate) exit: Duration,

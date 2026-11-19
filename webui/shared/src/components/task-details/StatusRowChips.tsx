@@ -80,8 +80,9 @@ export interface StatusRowChipsProps {
   /**
    * One rounded chip of segments (the instructions card's centre group, the
    * operator 2026-11-19: "[model | $spent ◔]"): `leading` (the model's
-   * button), then the spend (the rate is in its popup) and the context as a
-   * small pie whose figure is its tooltip. Absent: separate chips.
+   * button), then the spend and its rate apart, as the TUI's session viewer
+   * shows them (`$12.34` and `$4.20/h`), and the context as a small pie whose
+   * figure is its tooltip. Absent: separate chips.
    */
   grouped?: { leading?: JSX.Element };
   /** A popup open from the start (a story's). */
@@ -449,15 +450,13 @@ const SEGMENT_CLASS =
 export function StatusRowChips(props: StatusRowChipsProps) {
   const id = `status-row-${++instanceCounter}`;
   const chips = (): StatusChip[] => {
-    const shown = props.chips
-      .filter(chip => (props.grouped && chip.id === 'rate' ? false : true))
-      .filter(chip =>
-        props.only === 'spend'
-          ? POPUP_OF_CHIP[chip.id] === 'cost'
-          : props.only === 'context'
-            ? POPUP_OF_CHIP[chip.id] === 'context'
-            : true,
-      );
+    const shown = props.chips.filter(chip =>
+      props.only === 'spend'
+        ? POPUP_OF_CHIP[chip.id] === 'cost'
+        : props.only === 'context'
+          ? POPUP_OF_CHIP[chip.id] === 'context'
+          : true,
+    );
     const spend = props.only !== 'context';
     if (spend && props.costPopupExtra && !shown.some(chip => chip.id === 'cost')) {
       return [NO_SPEND_CHIP, ...shown];
@@ -594,7 +593,15 @@ export function StatusRowChips(props: StatusRowChipsProps) {
           <button
             type="button"
             ref={element => chipRefs.set(chip().id, element)}
-            class={props.grouped ? SEGMENT_CLASS : CHIP_CLASS}
+            class={
+              props.grouped
+                ? // In the instructions card the rate gives up its room before
+                  // the whole group does (a container query on the card).
+                  chip().id === 'rate'
+                  ? SEGMENT_CLASS.replace('inline-flex', 'hidden @min-[600px]:inline-flex')
+                  : SEGMENT_CLASS
+                : CHIP_CLASS
+            }
             data-testid={`status-chip-${chip().id}`}
             aria-label={chip().ariaLabel}
             title={props.grouped && chip().id === 'context' ? chip().text : undefined}

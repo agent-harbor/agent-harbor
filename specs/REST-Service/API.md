@@ -5160,14 +5160,14 @@ Response `200 OK`:
 
 <a id="areq-ledger-and-manager-conversations"></a>
 
-☐ Proposed (operator, 2026-11-18; shapes by ux-ledger). The REST surface of
+Decided (operator, 2026-11-18; amended for the operator's decisions of 2026-11-19;
+shapes by ux-ledger). The REST surface of
 [Manager-Agent.md → The AREQ Ledger](../Manager-Agent.md#the-areq-ledger)
-(`FM-AREQ39`..`FM-AREQ44`),
+(`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`),
 [Manager-Agent.md → Manager Conversations](../Manager-Agent.md#manager-conversations)
-(`FM-AREQ45`..`FM-AREQ49`) and the home tree's initiatives
-([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives)).
-The links to those sections resolve once the `manager-ux-spec` branch, which
-adds them, lands on `agents`. The `ah agent areq` and `ah agent conversation`
+(`FM-AREQ45`..`FM-AREQ49`) and the home tree's active branches
+([WebUI-PRD.md → WHOME-AREQ2](../WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches)).
+The `ah agent areq` and `ah agent conversation`
 commands ([CLI/manager.md](../CLI/manager.md)) print the same shapes with
 `--json`. Field names are camelCase, timestamps RFC 3339 UTC, errors
 Problem+JSON.
@@ -5175,8 +5175,9 @@ Problem+JSON.
 ##### AREQ Ledger
 
 The ledger is computed (level-triggered) from the spec files of every workspace
-repository at its branch roles, the `.ah/areqs/` records in the workspace root
-repository, milestones files and release tags. The server recomputes it on
+repository on its agentic mainline and the active branches (proposed cards
+included; there is no separate record store), milestones files, the Manager
+Journal's `ah agent areq track` entries and release tags. The server recomputes it on
 start, every `areq-ledger.refresh-interval` (5 min) and after every write
 through this API. Clients poll (suggested 15 s) and compare `revision`.
 
@@ -5191,18 +5192,23 @@ and the terminal `rejected`, `superseded`, `withdrawn`.
 
 Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 
-- committed AREQ: `<repo>:<ID>`, e.g. `agent-harbor:FM-AREQ39`;
-- proposal (no spec file yet): `proposal:<slug>`, e.g. `proposal:areq-ledger-in-tui`.
+- an AREQ on its repository's agentic mainline: `<repo>:<ID>`, e.g.
+  `agent-harbor:FM-AREQ39`;
+- an AREQ only on an active branch: `<repo>:<ID>@<branch>`.
+
+Every AREQ, proposed or not, is a card in a spec file, so every entry has an id.
+(Until 2026-11-19 a proposal without a spec file had a `proposal:<slug>` key; the
+server answers such a key with `404`.)
 
 ###### `AreqEntry`
 
 ```text
 {
   "key": "agent-harbor:FM-AREQ39",
-  "id": "FM-AREQ39",                     // null for a proposal
+  "id": "FM-AREQ39",
   "namespace": "FM",
   "repo": "agent-harbor",
-  "specPath": "specs/Manager-Agent.md",  // governing spec file (a proposal: its target file)
+  "specPath": "specs/Manager-Agent.md",  // governing spec file
   "title": "Every operator requirement can be found and followed to delivery",
   "text": "From the moment a Manager proposes an AREQ ...",  // card body, Markdown, no heading line
   "stage": "approved",
@@ -5210,17 +5216,20 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
   "stuck": false,
   "supersededBy": null,                  // "FM-AREQ50" when stage = superseded
   "global": true,                        // shown in every session's changes sidebar
-  "branches": ["agents"],                // the role branches whose spec files hold the heading
+  "branches": ["agents"],                // the agentic mainline and active branches whose spec files hold the card
   "milestones": [
     { "file": "milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
       "id": "FM15", "title": "The AREQ Ledger", "status": "planned" }
   ],
-  "sessions": ["ux-ledger"],             // record :SESSIONS: (aliases or ids)
-  "initiative": "Manager UX",            // record :INITIATIVE:, or null
-  "conversationId": "conv_01JD...",      // the conversation it was proposed in, or null
-  "origin": "the operator's words ...",  // record :ORIGIN:, or null
-  "proposedBy": "manager",               // proposals only, else null
-  "proposedAt": "2026-11-18T01:10:00Z",  // proposals only, else null
+  "sessions": ["ux-ledger"],             // computed from the milestones, plus `areq track` journal entries
+  "activeBranch": "manager-ux",          // its milestones files' landing target, or the branch it was proposed on; null on the mainline
+  "conversationId": "conv_01JD...",      // from the card's Origin: line, or null
+  "origin": "the operator's words ...",  // the card's Origin: text, or null
+  "provenance": "developer",             // "developer" (operator-stated) | "agent" (agent-added) | null while proposed
+  "approvedBy": { "person": "zahary", "role": "founder" },  // or { "policy": "judgement" }; null while proposed
+  "overrides": [],                       // [{ "by": {person, role}, "over": {person, role}, "at": "...", "message": "..." }]
+  "proposedBy": "manager",               // proposed cards, else null
+  "proposedAt": "2026-11-18T01:10:00Z",  // proposed cards, else null
   "approval": null,                      // see below
   "rejection": null                      // { "reason": "...", "at": "..." } when rejected
 }
@@ -5231,7 +5240,6 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 ```text
 {
   "at": "2026-11-18T09:00:00Z",
-  "assignedId": "FM-AREQ50",             // the number approval assigned (proposals)
   "landing": {
     "state": "pending" | "queued" | "landed" | "pr_open" | "merged" | "failed",
     "repo": "agent-harbor",
@@ -5244,10 +5252,10 @@ Every entry has a `key`, used in URLs (URL-encode it; it contains `:`):
 ```
 
 The AREQ shows `stage: "approved"` as soon as the approval is recorded. The server
-then prepares the spec edit at once: one commit adding the card
-(`### <ID>: <Title> [status:approved]`) after the last card of its namespace, on a
-branch `areq/approve-<id>` on top of the repo's integration branch, built without
-touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
+then prepares the spec edit at once: one commit that flips the card in place from
+`[status:proposed]` to `[status:approved] [origin:developer] [approved-by:<person>/<role>]`
+(with the edited text, if any), on a branch `areq/approve-<id>` on top of the branch
+that holds the card, built without touching any checkout (`landing.state: "pending"`, `branch` set, `message` says how it
 lands). `ah agent areq land <KEY> --session <handle>`, run in the repo's dev shell,
 registers it with the landing queue and pushes it (`queued`), or for a spec repo pushes
 it and opens a PR to `latest` (`pr_open`, `url`). Once the card is on the integration
@@ -5261,6 +5269,8 @@ Query (all optional, combinable):
 - `stage=<stage>` repeatable, or comma-separated;
 - `repo=<repo>`; `conversation=<conversationId>`;
 - `undelivered=true` (approved..reviewed..landed_on_mainline, not shipped/terminal);
+- `approvedByPolicy=true` (agent-added AREQs awaiting post-hoc review, FM-AREQ50);
+- `branch=<branch>`;
 - `stuck=true`;
 - `global=true` (only what the sidebar shows from every session);
 - `q=<text>` substring over id, title and text.
@@ -5288,13 +5298,13 @@ Query (all optional, combinable):
 
 Body: `{ "title"?: string, "text"?: string }` (at least one).
 `200 AreqEntry`. Allowed while `stage = proposed`; `409 Conflict` for any other
-stage (its `detail` names the stage). For a proposal it rewrites the proposal
-record, which the Manager's next fork reads. For a committed heading tagged
-`[status:proposed]` the reworded text is a spec edit and lands the way approval's
-does, through the landing queue or a pull request to `latest`
+stage (its `detail` names the stage), except that an agent-added AREQ
+(`provenance: "agent"`) may be edited too. The edited text is a spec edit of the
+card and lands the way approval's does, through the landing queue or a pull
+request to `latest`
 ([Manager-Agent.md → Approving, rewording and rejecting](../Manager-Agent.md#approving-rewording-and-rejecting)).
-☐ TODO (ux-ledger): the committed-heading path is not implemented yet; until it
-is, the server answers it with `409`.
+☐ TODO (ux-ledger): the in-place card edit replaces the proposal-record path,
+which the operator struck on 2026-11-19.
 
 ###### `POST /api/v1/areqs/{key}/approve`
 
@@ -5309,7 +5319,7 @@ completely (no number can be assigned safely; `detail` names what failed). The M
 authentication as implemented). Approve, reject and reword are the operator's: they
 need an organization `owner` or `operator`, and a request carrying an agent session's
 credential (`AhSessionToken` or `AhSdkToken`) is refused with `403` whatever role the
-deployment grants. The conversation routes and the AREQ and initiative reads
+deployment grants. The conversation routes and the AREQ and active-branch reads
 are allowlisted on the daemon's token-only session listener for a live session's
 capability token, so a sandboxed Manager can use them. A conversation turn's author,
 and whether a caller may start or post as the Manager, derive from that token (its
@@ -5423,27 +5433,29 @@ Body: `{ "seq"?: number }` (default: the last turn). Marks turns read for the
 
 Body: `{ "title": string }`. `200 ConversationSummary`.
 
-##### Initiatives
+##### Active branches
 
-No spec declares where an initiative lives yet (open question). Until it does: a
-**campaign** is a `.milestones.org` plan of any workspace repository, read at its
-unstable branch (or mainline); an **initiative** is the plans whose `* Document`
-carries the same `:initiative:`, or one plan alone. State is computed from the
-milestones (most plans keep no document `:status:`).
+An **active branch** ([Glossary](../Glossary.md), operator, 2026-11-19, replacing
+the initiative) groups the `.milestones.org` plans whose `* Document` declares it
+with `:landing_branch:`; a plan without one belongs to its repository's agentic
+mainline. A **campaign** is one such plan, read at its branch. State is computed
+from the milestones (most plans keep no document `:status:`).
 
-###### `GET /api/v1/initiatives?state=active|all`
+###### `GET /api/v1/active-branches?state=active|all`
 
-Default `active`: initiatives with a running or planned campaign. `200`:
+`GET /api/v1/initiatives` is a deprecated alias with the same answer, kept until
+the WebUI moves to the new path. Default `active`: branches with a running or
+planned campaign or a live session. `200`:
 
 ```text
 {
   "computedAt": "...",
   "items": [
     {
-      "id": "initiative:Manager UX",            // or the campaign id for a lone plan
-      "title": "Manager UX",
+      "id": "branch:manager-ux",                // the branch name
+      "title": "manager-ux",                    // the branch, with its repository when two repositories differ
       "state": "planned" | "running" | "completed",   // running first, then planned, then completed
-      "undeliveredAreqs": 4,                    // undelivered AREQs whose record names this initiative
+      "undeliveredAreqs": 4,                    // undelivered AREQs whose activeBranch is this branch
       "campaigns": [
         {
           "id": "agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org",
@@ -5456,7 +5468,7 @@ Default `active`: initiatives with a running or planned campaign. `200`:
           "milestonesTotal": 19,
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
-          "sessionIds": []                      // sessions the AREQ records name for its milestones
+          "sessionIds": []                      // sessions working on its milestones
         }
       ]
     }
@@ -5465,7 +5477,7 @@ Default `active`: initiatives with a running or planned campaign. `200`:
 ```
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
-ux-home planned. Sessions in no initiative go under **Other sessions**.
+ux-home planned; every live session goes under its branch (no "Other sessions" group).
 
 ##### Changes (owned by ux-changes)
 
@@ -7131,11 +7143,14 @@ by an admin removal), surfaced here from the merged configuration.
     or starting with `.`) is `400`; a name no Extension has is `404`; an
     installed Extension whose manifest cannot be read is `422`, with the
     reason.
-  - **Which vault entry.** Until operator decision H gives `[[credentials]]`
-    a `service`, a declared credential is matched as a launch matches it
-    (`ah-extra-credential:<name>`): the vault's service credentials whose
-    sealed `name` equals the declared `name`, whatever their service.
-    `state` is `sealed` for exactly one match, `missing` for none and
+  - **Which vault entry.** A declared credential is matched as a launch
+    matches it. When the manifest declares its `service` (operator decision
+    H, approved 2026-11-19; every `saas-connector` credential declares one),
+    the match is the vault service credential whose sealed `name` and
+    `service` both equal the declared ones; an entry of that name under
+    another service is not a match. When it declares none, the match is
+    every entry whose sealed `name` equals the declared `name`, whatever its
+    service. `state` is `sealed` for exactly one match, `missing` for none and
     `ambiguous` for several (a launch refuses both); it is `unknown` when
     `vault` is not `readable`. `service` is the matched entry's vault
     service, present only when `sealed`.

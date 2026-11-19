@@ -1,0 +1,395 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Record REAL session data for the WebUI Storybook stand-ins of the task page's
+# central column (GUI activity feed / TUI terminal replay / RAW LLM traffic).
+# See webui/app/src/stories/fixtures/recorded/README.md. The recordings are not
+# committed: the Vite plugin `ah-recording` (webui/app/vite/ah-recording-plugin.ts)
+# runs this script once per scenario and caches the result under
+# target/webui-recordings/ (specs/WebUI-Testing-Architecture.md, WTA-AREQ13).
+#
+# One run per scenario. Each run is the production pipeline, minus the model:
+#
+#   llm-api-proxy test-server   the scenario mock LLM (plays the scenario YAML)
+#        ^
+#   llm-api-proxy proxy         the forwarding proxy, with
+#        ^                      --record-llm-traffic-in-ahr: every request and
+#        |                      response, redacted, goes to the recorder
+#   codex exec / claude -p      the real agent CLI; it executes the scripted
+#        |                      tool calls for real in a scratch workspace
+#   ah agent record             the recorder: PTY + session events + LLM
+#                               traffic, written to one .ahr file
+#
+# Afterwards the agent's native session file is converted with the production
+# importer (`ah session import`) for the conversation events (user input,
+# thoughts, tool use/result) that a bare `ah agent record` does not fuse, and
+# scripts/ahr-to-webui-fixtures.py turns both into the WebUI's wire shapes.
+#
+# No provider credentials are involved: the agent's key is the placeholder
+# `test-key-main_agent` (the mock routes on it), the upstream is the loopback
+# mock, and HOME/AH_HOME/CODEX_HOME are scratch directories.
+#
+# Usage: scripts/record-webui-fixtures.sh [scenario-name...]
+#          (default: every recordable scenario, see --list)
+#        scripts/record-webui-fixtures.sh --list
+#          prints each recordable scenario as `name<TAB>agent<TAB>scenario-file`
+#
+# The scenarios are data, not a table here: every
+# tests/scenarios/webui-state/<name>.yaml whose `server.llmApiStyle` names the
+# agent's API (`openai`: Codex CLI, `anthropic`: Claude Code) and whose timeline
+# has a user prompt, plus the session-format parity scenarios
+# (tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/
+# <agent-prefix>all_events.yaml) of the agents the recorder runs.
+#
+# Env:   AH (default: `ah` on PATH), LLM_API_PROXY (default: next to `ah`),
+#        CODEX / CLAUDE (default: on PATH), FIXTURE_SCRATCH (default: mktemp;
+#        kept afterwards for inspection), SKIP_RECORD=1 (re-export an
+#        existing FIXTURE_SCRATCH without recording again),
+#        WEBUI_RECORDING_OUT (the output directory of the one scenario named;
+#        default: target/webui-recordings/manual/<name>).
+# Needs: curl, git, python3 with PyYAML (all in the nix dev shell).
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_ROOT="$ROOT/target/webui-recordings/manual"
+SESSION_FORMAT="$ROOT/tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format"
+WEBUI_STATE="$ROOT/tests/scenarios/webui-state"
+
+# The agent a scenario is recorded with, from its own `server.llmApiStyle`.
+agent_for_api() {
+  case "$1" in
+  openai) echo codex ;;
+  anthropic) echo claude ;;
+  *) return 1 ;;
+  esac
+}
+# The parity scenario of each agent the recorder runs: session_format/<prefix>all_events.yaml.
+declare -A PARITY_PREFIX=([codex]=codex_ [claude]=claude_code_)
+
+# The two keys the recorder reads from a scenario, as `api<TAB>prompt` per file
+# named (the prompt on one line; an empty field when absent or unreadable).
+# PyYAML comes with the dev shell's python3 (nix/package-sets/python-env.nix),
+# on its PYTHONPATH: `-P` keeps the current directory off sys.path, not -I.
+scenario_keys() { # scenario.yaml...
+  python3 -P -c '
+import sys, yaml
+for path in sys.argv[1:]:
+    api = prompt = ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = yaml.safe_load(f) or {}
+        server = doc.get("server") or {}
+        api = str(server.get("llmApiStyle") or "")
+        for step in doc.get("timeline") or []:
+            inputs = step.get("userInputs") if isinstance(step, dict) else None
+            if inputs:
+                first = inputs[0].get("input") if isinstance(inputs[0], dict) else None
+                prompt = " ".join(str(first or "").split())
+                break
+    except Exception:
+        api = prompt = ""
+    print(f"{api}\t{prompt}")
+' "$@"
+}
+
+# Prints `name<TAB>agent<TAB>file` for each scenario file the recorder can play.
+recordable() { # scenario.yaml...
+  local file api prompt agent
+  for file in "$@"; do
+    IFS=$'\t' read -r api prompt || break
+    agent=$(agent_for_api "$api") || continue
+    [[ -n $prompt ]] || continue
+    printf '%s\t%s\t%s\n' "$(basename "$file" .yaml)" "$agent" "$file"
+  done < <(scenario_keys "$@")
+}
+
+list_scenarios() {
+  local agent files=() file
+  for file in "$WEBUI_STATE"/*.yaml; do [[ -f $file ]] && files+=("$file"); done
+  for agent in "${!PARITY_PREFIX[@]}"; do
+    file="$SESSION_FORMAT/${PARITY_PREFIX[$agent]}all_events.yaml"
+    [[ -f $file ]] && files+=("$file")
+  done
+  recordable "${files[@]}" | sort
+}
+
+if ! python3 -P -c 'import yaml' 2>/dev/null; then
+  echo "$0: python3 has no PyYAML (the nix dev shell's has it: run inside \`nix develop\`)" >&2
+  exit 1
+fi
+
+if [[ ${1:-} == --list ]]; then
+  list_scenarios | sed "s#\t$ROOT/#\t#"
+  exit 0
+fi
+
+AH="${AH:-$(command -v ah)}"
+LLM_API_PROXY="${LLM_API_PROXY:-$(dirname "$(readlink -f "$AH")")/llm-api-proxy}"
+CODEX="${CODEX:-$(command -v codex || true)}"
+CLAUDE="${CLAUDE:-$(command -v claude || true)}"
+# A mise shim re-resolves under the scratch HOME and stops at a trust prompt:
+# run the installed binary it points at instead.
+if [[ $CLAUDE == */mise/shims/* ]]; then
+  CLAUDE="$(ls -1d "${MISE_DATA_DIR:-$HOME/.local/share/mise}"/installs/claude/latest/claude 2>/dev/null || echo "$CLAUDE")"
+fi
+SCRATCH="${FIXTURE_SCRATCH:-$(mktemp -d -t ah-webui-fixtures.XXXXXX)}"
+
+declare -A agent_bin=([codex]="$CODEX" [claude]="$CLAUDE")
+
+# name -> "agent:scenario-file", from the scenarios themselves.
+declare -A SCENARIOS=()
+while IFS=$'\t' read -r n a f; do SCENARIOS[$n]="$a:$f"; done < <(list_scenarios)
+
+# The variables an enclosing Agent Harbor session exports (a recorder started
+# with them would report into that session instead of recording its own), and
+# anything that would steer the agent away from the loopback mock.
+ENCLOSING_ENV=(AH_BIN AH_SESSION_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
+  AH_CMDTRACE_SOCKET AH_CMDTRACE_LOG AH_NOTIFICATION_SOCKET AH_NOTIFICATION_SINK_SOCKET
+  AH_SESSION_FORK_SOCKET AH_DAEMON_SPAWN_SOCKET AH_DAEMON_SPAWN_PID_FILE
+  AH_DAEMON_SPAWN_OWNER_PID AH_RUNTIME_ROOT AH_RUNTIME_ROOT_CHANNEL AH_ACTIVATION_STORE
+  AH_MONITORING AH_MONITORING_CAPABILITIES AH_REQUEST_CAPTURE_ACTIVE AH_LOG_FILE
+  AH_NIX_STORE_BIN AH_NIX_GC_ROOTS_DIR AH_CONTINUOUS_SNAPSHOTS
+  AH_STATIC_SYSCALL_INTERCEPTION_METHOD AH_CLAUDE_BINARY AH_RUNNER_AGENT_FILE
+  AH_SANDBOX_TOOLS_DIR AH_SAFETY_EXEC_VETO_SOCKET AH_NOTIFICATION_USAGE_TIMING
+  AH_THIRD_PARTY_GRANT AH_API_BASE_URL
+  OPENAI_BASE_URL OPENAI_API_BASE CODEX_API_BASE OPENAI_API_KEY CODEX_API_KEY
+  ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CONFIG_DIR CODEX_HOME
+  CLAUDE_CODE_OAUTH_TOKEN CLAUDECODE CLAUDE_CODE_ENTRYPOINT
+  HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy NO_PROXY no_proxy)
+unset_args=()
+for v in "${ENCLOSING_ENV[@]}"; do unset_args+=(-u "$v"); done
+
+PIDS=()
+stop_started() {
+  local p
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${PIDS[@]}"; do wait "$p" 2>/dev/null || true; done
+  PIDS=()
+}
+trap stop_started EXIT
+
+wait_port() { # file needle
+  local i
+  for i in $(seq 1 300); do
+    if [[ -f $1 ]] && grep -q "$2" "$1"; then
+      grep -o "$2 *[0-9]*" "$1" | head -1 | grep -o '[0-9]*$'
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "timed out waiting for '$2' in $1" >&2
+  return 1
+}
+
+commit_workspace() {
+  git -C "$1" init -q -b main && git -C "$1" add -A &&
+    git -C "$1" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
+}
+
+# The workspaces session_file_ahr_agreement.rs gives each agent.
+init_codex_workspace() {
+  local d=$1
+  mkdir -p "$d/src"
+  cat >"$d/Cargo.toml" <<'EOF'
+[package]
+name = "data-pipeline"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+regex = "1.10"
+EOF
+  printf 'fn main() {\n    println!("data pipeline");\n}\n' >"$d/src/main.rs"
+  printf '//! Data pipeline library.\n\npub mod config;\npub mod transform;\n\npub use config::Config;\n' >"$d/src/lib.rs"
+  cat >"$d/src/config.rs" <<'EOF'
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub name: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: "data-pipeline".to_string(),
+        }
+    }
+}
+EOF
+  printf 'pub fn normalize_record(input: &str) -> String {\n    input.trim().to_string()\n}\n' >"$d/src/transform.rs"
+  commit_workspace "$d"
+}
+
+init_claude_workspace() {
+  local d=$1
+  mkdir -p "$d/src"
+  cat >"$d/project.toml" <<'EOF'
+[project]
+name = "example-project"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+tokio = { version = "1", features = ["full"] }
+EOF
+  printf '[package]\nname = "example-project"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n' >"$d/Cargo.toml"
+  printf 'pub fn main() {\n    println!("example project");\n}\n' >"$d/src/main.rs"
+  cat >"$d/src/lib.rs" <<'EOF'
+pub mod config;
+pub mod utils;
+
+pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+EOF
+  printf 'pub struct Config {\n    pub name: String,\n}\n' >"$d/src/config.rs"
+  commit_workspace "$d"
+}
+
+first_prompt() { # scenario.yaml
+  scenario_keys "$1" | cut -f2-
+}
+
+record_one() {
+  local name=$1 agent=$2 scen=$3
+  local dir="$SCRATCH/$name"
+  rm -rf "$dir"
+  mkdir -p "$dir"/{home/.config,home/.cache,home/.local/share,home/.local/state,ah-home,work}
+  "init_${agent}_workspace" "$dir/work"
+
+  local mock_log="$dir/mock.log" proxy_log="$dir/proxy.log"
+  (cd "$dir/work" && exec "$LLM_API_PROXY" test-server --port 0 --scenario-file "$scen" \
+    --agent-type "$agent" --scenario-define "workspace_root=$dir/work" \
+    --request-log "$dir/upstream-requests.jsonl" --log-headers --log-body \
+    --log-responses --minimize-logs) >"$mock_log" 2>&1 &
+  PIDS+=($!)
+  local mock_port
+  mock_port=$(wait_port "$mock_log" "listening on port")
+
+  local sockdir
+  sockdir=$(mktemp -d /tmp/ahfx-XXXX) # a unix socket path must stay short
+  local sock="$sockdir/n.sock"
+  "$LLM_API_PROXY" proxy --port 0 --api-key placeholder --notification-socket "$sock" \
+    --record-llm-traffic-in-ahr --capture-all-llm-requests >"$proxy_log" 2>&1 &
+  PIDS+=($!)
+  local proxy_port
+  proxy_port=$(wait_port "$proxy_log" "listening on port")
+
+  local provider base pattern model
+  if [[ $agent == codex ]]; then
+    provider=openai base="http://127.0.0.1:$mock_port/v1" pattern=gpt model=gpt-5.1-codex
+  else
+    provider=anthropic base="http://127.0.0.1:$mock_port" pattern=claude model=claude-sonnet-4-5
+  fi
+  # The upstream header carries the same placeholder key: the mock routes the
+  # main agent's role on it (`matchApiKey: true`).
+  curl -sf --noproxy '*' -X POST "http://127.0.0.1:$proxy_port/prepare-session" \
+    -H 'content-type: application/json' -d @- >/dev/null <<EOF
+{"api_key":"test-key-main_agent",
+ "providers":[{"name":"$provider","base_url":"$base",
+               "headers":{"authorization":"Bearer test-key-main_agent","x-api-key":"test-key-main_agent"}}],
+ "model_mappings":[{"source_pattern":"$pattern","provider":"$provider","model":"$model"}],
+ "default_provider":"$provider","auto_switch_enabled":false}
+EOF
+
+  local prompt
+  prompt=$(first_prompt "$scen")
+  local -a child agent_env
+  if [[ $agent == codex ]]; then
+    mkdir -p "$dir/codex-home"
+    printf '[features]\nplugins = false\n' >"$dir/codex-home/config.toml"
+    agent_env=(CODEX_HOME="$dir/codex-home" OPENAI_API_KEY=test-key-main_agent
+      CODEX_API_KEY=test-key-main_agent)
+    child=("$CODEX" exec
+      -c "model_providers.ah={ name = \"ah\", base_url = \"http://127.0.0.1:$proxy_port/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\", supports_websockets = false }"
+      -c 'model_provider="ah"' -c "model=$model"
+      --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "$prompt")
+  else
+    agent_env=(ANTHROPIC_BASE_URL="http://127.0.0.1:$proxy_port" ANTHROPIC_API_KEY=test-key-main_agent
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1
+      DISABLE_ERROR_REPORTING=1)
+    child=("$CLAUDE" -p --model "$model" --dangerously-skip-permissions "$prompt")
+  fi
+
+  local rc=0
+  (cd "$dir/work" && env "${unset_args[@]}" \
+    HOME="$dir/home" _AH_TEST_HOME="$dir/home" AH_HOME="$dir/ah-home" \
+    XDG_CONFIG_HOME="$dir/home/.config" XDG_CACHE_HOME="$dir/home/.cache" \
+    XDG_DATA_HOME="$dir/home/.local/share" XDG_STATE_HOME="$dir/home/.local/state" \
+    "${agent_env[@]}" AH_TUI_MINIMAL_TERMINAL=1 AH_CMDTRACE_LOG=0 STACKABLE_HOOKS_LOG=0 \
+    timeout 600 "$AH" agent record --headless --out-file "$dir/session.ahr" \
+    --notification-socket "$sock" --session-id "fixture-$name" --cols 120 --rows 36 -- \
+    "${child[@]}") >"$dir/record.log" 2>&1 || rc=$?
+  stop_started
+  rm -rf "$sockdir"
+  # A recording that failed halfway is never exported: the plugin would cache it.
+  if [[ $rc != 0 ]]; then
+    echo "$name: \`ah agent record\` exited $rc (see $dir/record.log)" >&2
+    exit 1
+  fi
+
+  # The native session file -> AHR, through the production importer.
+  local native
+  if [[ $agent == codex ]]; then
+    native=$(ls -1 "$dir"/codex-home/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -1 || true)
+  else
+    native=$(ls -1t "$dir"/home/.claude/projects/*/*.jsonl 2>/dev/null | tail -1 || true)
+  fi
+  if [[ -z $native ]]; then
+    echo "$name: the agent wrote no native session file (see $dir/record.log)" >&2
+    exit 1
+  fi
+  env "${unset_args[@]}" "$AH" session import --agent "${agent/claude/claude-code}" \
+    --output "$dir/native.ahr" "$native" >"$dir/import.log" 2>&1 || {
+    echo "$name: \`ah session import\` failed (see $dir/import.log)" >&2
+    exit 1
+  }
+}
+
+export_one() {
+  local name=$1 agent=$2 scen=$3 dir="$SCRATCH/$1" out="${WEBUI_RECORDING_OUT:-$OUT_ROOT/$1}"
+  local X=(env "${unset_args[@]}")
+  "${X[@]}" "$AH" agent replay --print-llm-traffic --json "$dir/session.ahr" >"$dir/llm-traffic.report.json"
+  "${X[@]}" "$AH" --json session traffic --ahr "$dir/session.ahr" --list >"$dir/llm-traffic.list.json"
+  "${X[@]}" "$AH" session-file inspect-ahr --json --events --limit 1000000 "$dir/session.ahr" >"$dir/session.events.json"
+  if [[ -f $dir/native.ahr ]]; then
+    "${X[@]}" "$AH" session-file inspect-ahr --json --events --limit 1000000 "$dir/native.ahr" >"$dir/native.events.json"
+  else
+    echo '[]' >"$dir/native.events.json"
+  fi
+  rm -rf "$out"
+  mkdir -p "$out"
+  python3 -I "$ROOT/scripts/ahr-to-webui-fixtures.py" \
+    --session-events "$dir/session.events.json" --native-events "$dir/native.events.json" \
+    --traffic "$dir/llm-traffic.report.json" --traffic-list "$dir/llm-traffic.list.json" \
+    --agent-version "$("${X[@]}" "${agent_bin[$agent]}" --version 2>/dev/null | head -1)" \
+    --ah-version "$("$AH" --version 2>/dev/null | head -1)" --scenario "${scen#"$ROOT"/}" \
+    --name "$name" --agent "$agent" --workdir "$dir/work" --scratch "$SCRATCH" --out "$out"
+}
+
+names=("$@")
+[[ ${#names[@]} -eq 0 ]] && mapfile -t names < <(printf '%s\n' "${!SCENARIOS[@]}" | sort)
+if [[ -n ${WEBUI_RECORDING_OUT:-} && ${#names[@]} -ne 1 ]]; then
+  echo "WEBUI_RECORDING_OUT takes exactly one scenario name" >&2
+  exit 2
+fi
+echo "scratch: $SCRATCH"
+for n in "${names[@]}"; do
+  [[ -n ${SCENARIOS[$n]:-} ]] || {
+    echo "unknown scenario $n (not recordable: see $0 --list)" >&2
+    exit 2
+  }
+  spec=${SCENARIOS[$n]}
+  agent=${spec%%:*} scen=${spec#*:}
+  [[ -n ${SKIP_RECORD:-} ]] || record_one "$n" "$agent" "$scen"
+  export_one "$n" "$agent" "$scen"
+  du -sh "${WEBUI_RECORDING_OUT:-$OUT_ROOT/$n}"
+done

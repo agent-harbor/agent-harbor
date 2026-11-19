@@ -1043,6 +1043,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -5316,14 +5317,17 @@ impl TaskExecutor {
         )
     }
 
-    /// Department SaaS Connectors M7f (operator decision E): refuse a session
-    /// whose task's Extension set has a connector declaring `shield_patterns`,
-    /// before its workspace is provisioned and before its launch is routed
-    /// (local, a remote REST executor or a delegated VM). No route from this
-    /// server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]). A session
-    /// whose task named no Extensions is not consumed and so not checked.
-    async fn refuse_unshielded_connector_shield_patterns(
+    /// Department SaaS Connectors M7f (operator decision E) and decision F3:
+    /// refuse a session whose task's Extension set has a connector declaring
+    /// `shield_patterns`, or, under a third-party grant, a connector declaring
+    /// a credential, before its workspace is provisioned and before its launch
+    /// is routed (local, a remote REST executor or a delegated VM). No route
+    /// from this server hands the patterns to the session's LLM proxy
+    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// may hold a third-party session's connector credential until M8. A
+    /// session whose task named no Extensions is not consumed and so not
+    /// checked.
+    async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
@@ -5333,12 +5337,15 @@ impl TaskExecutor {
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unshielded_connector_shield_patterns(
+        crate::extras_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
+            // The grant marker of this process, as the gateway this path
+            // wraps connector servers in is told (`translate_and_materialize`).
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
         )
         .await
         .with_context(|| format!("refusing to launch session {session_id}"))
@@ -6054,13 +6061,13 @@ impl TaskExecutor {
             }
         };
 
-        // Department SaaS Connectors M7f (decision E): a task whose
-        // connectors declare `shield_patterns` cannot run from this server,
+        // Department SaaS Connectors M7f (decision E) and decision F3: a task
+        // whose connectors declare `shield_patterns`, or a third-party task
+        // whose connectors declare credentials, cannot run from this server,
         // whichever way it would be routed below; it is refused before its
         // workspace is provisioned, and its own record says why.
-        if let Err(error) = self
-            .refuse_unshielded_connector_shield_patterns(session_id, &internal_session)
-            .await
+        if let Err(error) =
+            self.refuse_unlaunchable_connector_set(session_id, &internal_session).await
         {
             error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
             let _ = self

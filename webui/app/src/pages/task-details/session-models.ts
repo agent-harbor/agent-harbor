@@ -21,6 +21,9 @@
 
 import { createSignal, type Accessor } from 'solid-js';
 
+import type { SessionUsageSummary } from '@agent-harbor/rest-client';
+import { formatMicroUsd } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+
 /** One model an agent software can run. */
 export interface ModelChoice {
   id: string;
@@ -50,14 +53,37 @@ export interface ModelSpend {
 }
 
 export interface SessionModelsService {
+  /**
+   * Whether the server lists the models and switches them: false until a
+   * route serves them, and the model name is then plain text, not a trigger
+   * of a dialog that can only fail.
+   */
+  available(): boolean;
   /** The catalog for a session: its agent and model, the agents and their models. */
   catalog(sessionId: string): Promise<ModelCatalog>;
   /** Switches the model within the session's agent software (live). */
   switchModel(sessionId: string, modelId: string): Promise<void>;
   /** Stops the session and resumes it under another agent software and model. */
   switchAgent(sessionId: string, agentId: string, modelId: string): Promise<void>;
-  /** The spend per model of the session and its sub-agents; null when unknown. */
+  /**
+   * The spend per model of the session and its sub-agents (the spend popup's
+   * one per-model table); null when unknown.
+   */
   spendByModel(sessionId: string): Promise<ModelSpend[] | null>;
+}
+
+/**
+ * The per-model table from the session's usage summary alone: one row per
+ * model with its API-equivalent total. The summary does not split a model's
+ * cost between the main session and the sub-agents, so the rows have no
+ * parts until a route serves that split.
+ */
+export function spendByModelFromSummary(summary: SessionUsageSummary): ModelSpend[] {
+  return summary.cost.byModel.map(row => ({
+    model: row.key,
+    total: formatMicroUsd(row.apiEquivalentMicroUsd),
+    parts: [],
+  }));
 }
 
 export type ModelDialogStep = 'choose' | 'confirm' | 'switching';
@@ -89,7 +115,7 @@ export function createModelSwitchVM(
 
   const load = async () => {
     const id = sessionId();
-    if (!service || !id) return;
+    if (!service || !service.available() || !id) return;
     try {
       const read = await service.catalog(id);
       setCatalog(read);
@@ -184,7 +210,7 @@ export function createModelSwitchVM(
   };
 
   return {
-    available: () => !!service,
+    available: () => !!service && service.available(),
     load,
     loadSpend,
     catalog,

@@ -685,6 +685,16 @@ impl AgentStatusArgs {
                     e.state.as_str()
                 );
             }
+            SessionEvent::SessionPullRequestMergeObserved(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PULL REQUEST MERGE OBSERVED: {} #{} ({})",
+                    timestamp,
+                    e.forge_kind.as_str(),
+                    e.pr_number,
+                    e.evidence.as_str()
+                );
+            }
             SessionEvent::SessionRepoInventorySample(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

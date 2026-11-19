@@ -579,6 +579,21 @@ async fn validate_notification_schema(
     Ok(())
 }
 
+/// A process-wide adjustment of the connect options
+/// [`NotificationStore::open_at_url`] opens a file with: given the file and
+/// the options, the options to use.
+pub type SqliteConnectHook = fn(&std::path::Path, SqliteConnectOptions) -> SqliteConnectOptions;
+
+static SQLITE_CONNECT_HOOK: std::sync::OnceLock<SqliteConnectHook> = std::sync::OnceLock::new();
+
+/// Install this process's [`SqliteConnectHook`], once; a second install is
+/// ignored. `ah` installs one at start that keys the daemon's encrypted
+/// `daemon.sqlite` when the process holds its key (SDS3 decision 3c,
+/// `ah_local_db::daemon_db_key`), so this crate needs no knowledge of keys.
+pub fn install_sqlite_connect_hook(hook: SqliteConnectHook) {
+    let _ = SQLITE_CONNECT_HOOK.set(hook);
+}
+
 /// sqlx-backed CRUD store for notification routes (and stubs for
 /// notifications + deliveries; those operations land in A.2).
 ///
@@ -712,6 +727,9 @@ impl NotificationStore {
     ///   * `/path/to/file.db`
     ///   * `sqlite::memory:` (NOT recommended; see WhatsApp M2 for the
     ///     shared-cache aliasing bug).
+    ///
+    /// The process's [`install_sqlite_connect_hook`], when one is installed,
+    /// configures the connect options of the file (SDS3: the daemon key).
     pub async fn open_at_url(url: &str) -> Result<Self, StoreError> {
         let sqlite_url = if url.starts_with("sqlite:") {
             url.to_string()
@@ -726,6 +744,13 @@ impl NotificationStore {
             .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5));
+        let options = match SQLITE_CONNECT_HOOK.get() {
+            Some(hook) => {
+                let file = options.get_filename().to_path_buf();
+                hook(&file, options)
+            }
+            None => options,
+        };
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(4)

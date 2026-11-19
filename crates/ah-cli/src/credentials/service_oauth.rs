@@ -1088,14 +1088,13 @@ pub fn collect_egress_hosts(flags: &[String]) -> Result<Vec<String>> {
 
 /// Whether `name` can be one component of a broker placeholder
 /// (`ah_broker_ref:<svc>:<cred>`): 1 to 64 ASCII letters, digits, `_` or `-`.
-/// The same rule as `ah_credential_broker::destination::is_valid_ref_component`,
-/// duplicated here only because that crate is Unix-only and acquisition must
-/// compile on Windows; a unit test in `service_credentials` pins the two
-/// together on Unix.
+/// The rule is `ah_domain_types::egress_host::is_valid_broker_ref_component`,
+/// the one the broker parses placeholders with and the manifest validator
+/// checks a connector's declared `service` with; it lives in a crate that
+/// builds on Windows, where acquisition must compile and the Unix-only broker
+/// does not.
 pub fn is_valid_ref_component(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    ah_domain_types::egress_host::is_valid_broker_ref_component(name)
 }
 
 /// The OAuth acquisition options of `ah credentials add|import --service`,

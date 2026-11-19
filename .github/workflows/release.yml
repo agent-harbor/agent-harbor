@@ -4,7 +4,8 @@
 # Release Pipeline
 #
 # Triggered on version tags (v*). Builds and publishes:
-# - Linux: .deb, .rpm, AppImage packages via Nix bundlers
+# - Linux: .deb, .rpm, .apk and Arch packages (nfpm; agent-harbor-fs also via Nix bundlers)
+# - Linux: Electron desktop app (AppImage, .deb, .rpm)
 # - Linux: Portable binaries tarball (ah, agentharborfs-fuse, ah-fs-snapshots-daemon)
 # - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
@@ -143,7 +144,7 @@ jobs:
         run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
 
   # --------------------------------------------------------------------------
-  # Linux Packages (.deb, .rpm, AppImage)
+  # Linux Packages (.deb, .rpm, .apk, Arch)
   #
   # M18: Two package variants are built:
   #   1. Lightweight packages (~15-20MB): Built with nfpm from portable binaries
@@ -151,12 +152,13 @@ jobs:
   #      - Use system dynamic linker, declare fuse3 dependency
   #      - Recommended for standard distribution
   #
-  #   2. Nix bundler packages (~77MB): Built with NixOS/bundlers
-  #      - Named: agent-harbor-nix_*.deb, agent-harbor-nix_*.rpm
-  #      - Fully self-contained with Nix store closure
-  #      - Use for offline/air-gapped environments
+  #   2. Nix bundler package: agent-harbor-fs only (~23 MB), NixOS/bundlers
+  #      - Named: agent-harbor-fs-nix_*.deb, agent-harbor-fs-nix-*.rpm
+  #      - Fully self-contained with its Nix store closure
+  #      - No agent-harbor bundle and no AppImage since BPP-M2n: at 2.2-3.26 GB
+  #        they were over GitHub's 2 GiB asset limit and no channel carried them
   #
-  # Lightweight packages output directly to dist/. Nix bundler packages create
+  # Lightweight packages output directly to dist/. The Nix bundler packages create
   # symlinks (result-*-nix) that are dereferenced into dist/ for upload.
   # --------------------------------------------------------------------------
   build-linux:
@@ -265,8 +267,8 @@ jobs:
 
       # Build + git-add the WebUI CSR bundle before every other package build.
       # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
-      # the Nix bundler deb/rpm/AppImage, the portable + musl tarballs, and the
-      # Homebrew tarball that reuses the portable build) embeds
+      # the portable + musl tarballs, and the Homebrew tarball that reuses the
+      # portable build) embeds
       # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
       # Nix builds use that directory when it exists and is git-tracked
       # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
@@ -342,7 +344,7 @@ jobs:
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
       # =======================================================================
-      # Nix bundler packages (M18) - Fully self-contained (~77MB)
+      # Nix bundler packages (M18) - agent-harbor-fs only, fully self-contained (~23 MB)
       # These bundle the entire Nix store closure for offline/air-gapped use.
       # =======================================================================
       - name: Build Nix bundler agent-harbor-fs .deb package
@@ -351,28 +353,19 @@ jobs:
       - name: Build Nix bundler agent-harbor-fs .rpm package
         run: just bundle-rpm-fs-nix
 
-      # Note: there is intentionally no Nix-bundler agent-harbor-cli package. The
-      # standalone agent-harbor-cli was merged into the unified `agent-harbor`
-      # package in M2 and is no longer a flake output (see nix/packages.nix), so
-      # `nix bundle .#agent-harbor-cli` no longer resolves. The lightweight nfpm
-      # agent-harbor-cli package (built above from portable binaries) still exists
-      # for CLI-only installs; the Nix-bundler variant is covered by `agent-harbor`.
-
-      - name: Build Nix bundler agent-harbor .deb package
-        run: just bundle-deb-nix
-
-      - name: Build Nix bundler agent-harbor .rpm package
-        run: just bundle-rpm-nix
-
-      - name: Build agent-harbor AppImage (Nix bundler)
-        run: just bundle-appimage
+      # No Nix-bundler agent-harbor .deb/.rpm or AppImage (operator decisions of
+      # 2026-11-18, BPP-M2n): at 2.2, 3.26 and 3.19 GB (v0.6.17) they were over
+      # GitHub's 2 GiB asset limit, and the repositories exclude Nix-bundler
+      # packages, so no channel ever carried them. specs/Packaging.md, "1. Nix
+      # Bundler Packages".
 
       # The amd64 Docker image is built here and handed to build-docker-amd64
       # as an artifact (BPP-M2l). Its `ah` is `ah-binary` (nix/packages.nix
-      # `docker-image`), the same derivation as the `ah` of the `agent-harbor`
-      # package the Nix-bundler steps above just built from this tree, after
-      # this job's WebUI embed, so this step compiles no CLI: it only
-      # assembles the image (tests/electron_linux_release_channels.py,
+      # `docker-image`), which this step compiles from this job's tree after
+      # its WebUI embed: the run's only build of `ah-binary`, now that the
+      # Nix-bundler `agent-harbor` packages that compiled it first are gone
+      # (BPP-M2n). The Docker job compiles nothing
+      # (tests/electron_linux_release_channels.py,
       # `docker_amd64_reuses_build_linux_cli`). Built in the Docker job, the
       # image needed its own WebUI embed, whose bundle is not byte-identical to
       # this job's, so its `ah` was a different derivation that an ephemeral
@@ -526,7 +519,7 @@ jobs:
           retention-days: 7
 
       # Upload portable binaries as a separate artifact to keep them distinct
-      # from the distribution packages (.deb, .rpm, AppImage).
+      # from the distribution packages (.deb, .rpm, .apk, Arch).
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
         with:
@@ -2271,7 +2264,9 @@ jobs:
   # to verify each package format works correctly:
   #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
   #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
-  #   - AppImage in Ubuntu 24.04: run, ah --version, ah webui
+  #
+  # The Electron AppImage is checked by verify-electron-linux, and its runtime
+  # by `verify-release` in the Electron build jobs.
   #
   # These tests catch issues like missing dependencies, broken binaries, or
   # packaging errors before the release is published.
@@ -2305,7 +2300,7 @@ jobs:
       - name: Find package files
         id: find-packages
         run: |
-          # Find the .deb, .rpm, and AppImage files.
+          # Find the .deb and .rpm files.
           # Use agent-harbor-fs-* for .deb/.rpm: it is self-contained (no
           # inter-package dependencies) so it can be installed standalone.
           # The -cli package depends on -fs and would fail without it.
@@ -2320,16 +2315,13 @@ jobs:
           # package, which is the one this job verifies.
           DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
           RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
-          APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
-          echo "appimage_file=${APPIMAGE_FILE}" >> $GITHUB_OUTPUT
 
           echo "Found packages:"
           echo "  DEB: ${DEB_FILE:-not found}"
           echo "  RPM: ${RPM_FILE:-not found}"
-          echo "  AppImage: ${APPIMAGE_FILE:-not found}"
 
           if [[ -z "${DEB_FILE}" ]]; then
             echo "Error: agent-harbor-fs .deb package not found in dist/" >&2
@@ -2339,19 +2331,12 @@ jobs:
             echo "Error: agent-harbor-fs .rpm package not found in dist/" >&2
             exit 1
           fi
-          if [[ -z "${APPIMAGE_FILE}" ]]; then
-            echo "Error: AppImage not found in dist/" >&2
-            exit 1
-          fi
 
       - name: Verify .deb package (Ubuntu 24.04)
         run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
 
       - name: Verify .rpm package (Fedora 40)
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
-
-      - name: Verify AppImage (Ubuntu 24.04)
-        run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------
   # Build and Upload APT/YUM Repositories
@@ -2696,43 +2681,18 @@ jobs:
     name: Generate install script
     needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 120
+    # The bundler (scripts/bundle-install-script.sh) is bash, sed and grep over
+    # install/: it evaluates nothing (IS-M2: no Nix store paths), so this job
+    # needs no Nix, no submodules and no store reclamation.
+    timeout-minutes: 10
 
     steps:
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
       - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
 
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
-
-      - name: Reclaim runner disk space
-        run: |
-          echo "=== Disk space before reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
-          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
-          echo "=== Disk space after reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      - name: Generate install script with embedded store paths
+      - name: Generate install script
         run: |
           mkdir -p dist
-          just generate-install-script dist
+          scripts/bundle-install-script.sh dist
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html
@@ -2899,6 +2859,26 @@ jobs:
       - name: List release artifacts
         run: ls -la dist/
 
+      # GitHub refuses a release asset of 2 GiB or more
+      # (https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas).
+      # Until BPP-M2n this step moved such files out of dist/ and carried on.
+      # That hid the Nix-bundler `agent-harbor` .deb, .rpm and AppImage
+      # (2.2, 3.26 and 3.19 GB in v0.6.17) from every release, while the
+      # repositories exclude Nix-bundler packages (PKG-AREQ1), so no channel
+      # carried them. They are no longer built, and no asset now comes near
+      # the limit. An oversized asset fails the release here, before anything
+      # is published, instead of disappearing (specs/Packaging.md,
+      # "1. Nix Bundler Packages").
+      - name: Refuse oversized release assets
+        run: |
+          # -size +2147483647c: 2,147,483,648 bytes (2 GiB) or more.
+          oversized="$(find dist -maxdepth 1 -type f -size +2147483647c -printf '%s bytes  %f\n')"
+          if [[ -n "${oversized}" ]]; then
+            echo "::error::release assets of 2 GiB or more, which GitHub refuses; nothing was published:"
+            printf '%s\n' "${oversized}"
+            exit 1
+          fi
+
       # Track package sizes over time using github-action-benchmark
       - name: Collect package size metrics
         run: |
@@ -2922,20 +2902,6 @@ jobs:
           fail-on-alert: false
           auto-push: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # GitHub release assets must be < 2 GiB. The Nix-bundler full-closure
-      # packages (versioned 1.0, carrying the whole /nix/store closure) can
-      # exceed that; they are distributed via the apt/yum repositories on R2
-      # instead. Move any oversized file out of dist/ so neither this release
-      # upload nor the public-repository mirror below fails on it.
-      - name: Exclude oversized assets from the GitHub release
-        run: |
-          mkdir -p dist-oversized
-          # -size +2147483647c matches files strictly larger than 2 GiB - 1 byte
-          # (i.e. >= 2147483648, GitHub's hard limit).
-          find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
-          echo "Release assets retained for the GitHub release:"
-          ls -la dist/ || true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

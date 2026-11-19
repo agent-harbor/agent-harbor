@@ -15,7 +15,9 @@ headers (including the 404s) of the download paths and release redirects. The
 state they record is the real one of that day: the website and the release
 repository answer 404 anonymously, APT and YUM carry stale `1.0` packages, the
 cask is missing, the install script maps an Intel Mac, and the nixpkgs package
-is at 0.6.16. The test builds its "all channels current", "lagging" and
+is at 0.6.16. One file was recorded later: `arch.agent-harbor.com__x86_64__agent-harbor.db.head`
+(HTTP 404, 2026-11-19), taken when the probe began to read `agent-harbor.db`, the file pacman
+fetches; that file was never uploaded, so the Arch row of that day was unreadable too. The test builds its "all channels current", "lagging" and
 "unreadable" scenarios by copying this directory and editing the copy.
 
 Only cookies, the content-security-policy header and per-request ids are

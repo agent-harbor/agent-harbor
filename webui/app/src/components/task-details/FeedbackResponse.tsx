@@ -2,388 +2,61 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { Present } from '../../lib/Present';
+import { Component, Index, Show, For, createMemo, createSignal } from 'solid-js';
 import {
-  Accessor,
-  Component,
-  Index,
-  Show,
-  For,
-  createMemo,
-  createSignal,
-  onCleanup,
-  onMount,
-} from 'solid-js';
-import type { AnnotationMark } from '@agent-harbor/rest-client';
-import {
-  ANNOTATION_TOOLS,
   FeedbackAnnotationVM,
   appendAnnotationsToResponse,
-  annotationReferenceSize,
   attachmentAnnotationKey,
   isAnnotatableAttachment,
-  markPoints,
-  type PixelBox,
-  type PixelPoint,
 } from '@agent-harbor/webui-shared/viewmodel/feedback-annotation-vm';
 import {
   presentFeedbackAttachment,
   requestMockupDisclaimer,
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
+import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import {
-  ImageLightbox,
-  type LightboxImage,
-} from '@agent-harbor/webui-shared/components/task-details/ImageLightbox';
+  feedbackPresentedItems,
+  resolveFeedbackContentSrc,
+  variantCandidates,
+} from '@agent-harbor/webui-shared/viewmodel/feedback-presentation-vm';
 import {
-  createFeedbackMessageHandler,
-  FEEDBACK_PARENT_INIT_TYPE,
-  FEEDBACK_PROTOCOL,
-} from './feedback-postmessage';
-
-const SANDBOXED_IFRAME_ORIGIN = 'null';
-
-interface FeedbackAttachment {
-  /** Stable id annotations use to name this attachment (falls back to src). */
-  id?: string;
-  type: 'image' | 'video' | 'url';
-  src: string;
-  width?: number;
-  height?: number;
-  caption?: string;
-  /** The captured screen a derived mockup was built from (implies `derived`). */
-  sourceCapture?: { screen: string; src: string };
-  /** Marks a mockup derived from the user's own product, with its disclaimer. */
-  derived?: { disclaimer: string };
-}
-
-interface FeedbackOption {
-  id: string;
-  label: string;
-  description?: string;
-  attachments?: FeedbackAttachment[];
-}
+  AnnotatableAttachment,
+  AnnotationTools,
+  MARK_LABELS,
+  type AnnotationContext,
+  type FeedbackAttachment,
+  type FeedbackOption,
+} from './feedback-attachments';
+import { FeedbackFormFrame } from './FeedbackFormFrame';
+import { FeedbackFullScreen } from './FeedbackFullScreen';
 
 interface FeedbackResponseProps {
   feedbackId: string;
   taskId?: string;
   feedbackType: 'confirmation' | 'options' | 'question' | 'information' | 'custom_form';
   question: string;
+  /** Who asks (the session or agent name), shown after the kind in the form's header. */
+  asker?: string;
   options?: FeedbackOption[];
   attachments?: FeedbackAttachment[];
   context?: unknown;
   contentUrl?: string;
   expiresAt?: string;
   onRespond: (feedbackId: string, response: unknown) => void;
+  /** The agent's page cancelled (`ah.feedback.cancel`): close the form, the request stays open. */
+  onCancel?: () => void;
 }
-
-function resolveAttachmentSrc(contentUrl: string | undefined, src: string): string {
-  if (/^(https?:|data:|blob:)/i.test(src) || !contentUrl) {
-    return src;
-  }
-  const base = contentUrl.endsWith('/') ? contentUrl : `${contentUrl}/`;
-  return `${base}${src.replace(/^\/+/, '')}`;
-}
-
-/** Shared state an attachment list needs to let the user annotate attachments. */
-interface AnnotationContext {
-  vm: FeedbackAnnotationVM;
-  /** Bumped by the VM on every change; read to subscribe to it. */
-  version: Accessor<number>;
-}
-
-const MARK_LABELS: Record<AnnotationMark['kind'], string> = {
-  pin: 'Comment',
-  freehand: 'Drawing',
-  rectangle: 'Box',
-  ellipse: 'Ellipse',
-  arrow: 'Arrow',
-  strikethrough: 'Strike-through',
-};
-
-/**
- * One mark drawn in the attachment's own coordinate space. The overlay SVG
- * uses `viewBox="0 0 1 1"` with `preserveAspectRatio="none"`, so stored
- * fractions are drawn directly and stay on their spot at any rendered size;
- * `non-scaling-stroke` keeps the line weight constant.
- */
-const MarkShape: Component<{ mark: AnnotationMark; draft?: boolean }> = props => {
-  const common = () => ({
-    fill: 'none',
-    stroke: props.mark.kind === 'strikethrough' ? '#f87171' : '#f59e0b',
-    'stroke-width': 3,
-    'stroke-linecap': 'round' as const,
-    'stroke-linejoin': 'round' as const,
-    'vector-effect': 'non-scaling-stroke',
-    opacity: props.draft ? 0.6 : 1,
-    'data-testid': props.draft ? 'feedback-annotation-draft' : 'feedback-annotation-mark',
-    'data-kind': props.mark.kind,
-  });
-  const points = () => markPoints(props.mark);
-  const first = () => points()[0] ?? { x: 0, y: 0 };
-  const last = () => points()[points().length - 1] ?? first();
-  return (
-    <>
-      <Show when={props.mark.kind === 'freehand'}>
-        <polyline
-          {...common()}
-          points={points()
-            .map(p => `${p.x},${p.y}`)
-            .join(' ')}
-        />
-      </Show>
-      <Show when={props.mark.kind === 'rectangle'}>
-        <rect
-          {...common()}
-          x={Math.min(first().x, last().x)}
-          y={Math.min(first().y, last().y)}
-          width={Math.abs(last().x - first().x)}
-          height={Math.abs(last().y - first().y)}
-        />
-      </Show>
-      <Show when={props.mark.kind === 'ellipse'}>
-        <ellipse
-          {...common()}
-          cx={(first().x + last().x) / 2}
-          cy={(first().y + last().y) / 2}
-          rx={Math.abs(last().x - first().x) / 2}
-          ry={Math.abs(last().y - first().y) / 2}
-        />
-      </Show>
-      <Show when={props.mark.kind === 'arrow' || props.mark.kind === 'strikethrough'}>
-        <line {...common()} x1={first().x} y1={first().y} x2={last().x} y2={last().y} />
-      </Show>
-    </>
-  );
-};
-
-/**
- * Rendered HTML laid out at its annotation reference frame and scaled to fit.
- *
- * specs/Agent-Feedback.md § "Coordinate contract" makes a `url` attachment's
- * extent its `width` x `height` reference frame, and requires a renderer that
- * lets the user annotate it to lay the page out at exactly that size. The
- * iframe is therefore always `reference.width` CSS pixels wide (so the page
- * sees the same viewport on a phone, a laptop and an editor panel) and a CSS
- * transform scales it down to the space available. Reflow can never move
- * content under a mark, because the page never reflows.
- *
- * The page is agent-authored and runs sandboxed without same-origin access,
- * exactly like a `custom_form` iframe. It does not receive pointer events: the
- * annotation surface laid over it does, and the link beside it opens the page
- * for interactive use.
- */
-const RenderedHtmlFrame: Component<{
-  src: string;
-  title: string;
-  reference: PixelBox;
-}> = props => {
-  let container: HTMLDivElement | undefined;
-  // Scale 1 until the container is first measured on mount (the container
-  // clips the overflow meanwhile); the observer keeps it current on resize.
-  // Pointer input never depends on it: marks are measured against the
-  // overlay, whose box is the container's.
-  const [scale, setScale] = createSignal(1);
-  onMount(() => {
-    const update = () => {
-      const width = container?.getBoundingClientRect().width ?? 0;
-      if (width > 0) {
-        setScale(width / props.reference.width);
-      }
-    };
-    update();
-    if (typeof ResizeObserver === 'undefined' || !container) {
-      return;
-    }
-    const observer = new ResizeObserver(update);
-    observer.observe(container);
-    onCleanup(() => observer.disconnect());
-  });
-  return (
-    <div
-      ref={container}
-      class="relative overflow-hidden rounded border border-gray-700 bg-white"
-      style={{
-        width: '100%',
-        'max-width': `${props.reference.width}px`,
-        'aspect-ratio': `${props.reference.width} / ${props.reference.height}`,
-      }}
-      data-testid="feedback-rendered-html"
-      data-reference-width={props.reference.width}
-      data-reference-height={props.reference.height}
-    >
-      <iframe
-        src={props.src}
-        title={props.title}
-        sandbox="allow-scripts"
-        scrolling="no"
-        tabIndex={-1}
-        class="pointer-events-none absolute left-0 top-0 block border-0"
-        style={{
-          width: `${props.reference.width}px`,
-          height: `${props.reference.height}px`,
-          transform: `scale(${scale()})`,
-          'transform-origin': '0 0',
-        }}
-      />
-    </div>
-  );
-};
-
-/**
- * An annotatable attachment — an image, or rendered HTML laid out at its
- * reference frame — with a drawing surface over it. Pointer positions are
- * measured against the box the attachment occupies right now and handed to
- * the shared VM, which stores them in the attachment's coordinate space.
- * Both media kinds share this one surface, so a mark means the same thing on
- * either.
- */
-const AnnotatableAttachment: Component<{
-  attachment: FeedbackAttachment;
-  src: string;
-  annotation: AnnotationContext;
-}> = props => {
-  let surface: SVGSVGElement | undefined;
-  const key = () => attachmentAnnotationKey(props.attachment);
-  const label = () => props.attachment.caption ?? key();
-  const reference = () => annotationReferenceSize(props.attachment);
-  const entries = createMemo(() => {
-    props.annotation.version();
-    return props.annotation.vm.forAttachment(key());
-  });
-  const draft = createMemo(() => {
-    props.annotation.version();
-    return props.annotation.vm.draftFor(key());
-  });
-  const measure = (event: PointerEvent): { point: PixelPoint; box: PixelBox } | null => {
-    const rect = surface?.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) {
-      return null;
-    }
-    return {
-      point: { x: event.clientX - rect.left, y: event.clientY - rect.top },
-      box: { width: rect.width, height: rect.height },
-    };
-  };
-
-  return (
-    <div
-      class="relative max-w-full align-top"
-      classList={{ 'inline-block': !reference(), block: !!reference() }}
-      data-testid="feedback-annotatable"
-      data-attachment-id={key()}
-      data-attachment-type={props.attachment.type}
-    >
-      <Present
-        when={reference()}
-        fallback={
-          <img
-            src={props.src}
-            alt={props.attachment.caption ?? ''}
-            width={props.attachment.width}
-            height={props.attachment.height}
-            draggable={false}
-            class="block h-auto max-w-full select-none rounded border border-gray-700 bg-gray-950"
-          />
-        }
-      >
-        {frame => (
-          <RenderedHtmlFrame src={props.src} title={`Rendered ${label()}`} reference={frame()} />
-        )}
-      </Present>
-      <svg
-        ref={surface}
-        viewBox="0 0 1 1"
-        preserveAspectRatio="none"
-        class="absolute inset-0 h-full w-full cursor-crosshair touch-none"
-        data-testid="feedback-annotation-surface"
-        role="img"
-        aria-label={`Annotate ${label()}`}
-        onPointerDown={event => {
-          const measured = measure(event);
-          if (!measured || event.button !== 0) return;
-          event.preventDefault();
-          surface?.setPointerCapture?.(event.pointerId);
-          props.annotation.vm.pointerDown(key(), measured.point, measured.box);
-        }}
-        onPointerMove={event => {
-          const measured = measure(event);
-          if (measured && event.buttons !== 0) {
-            props.annotation.vm.pointerMove(measured.point, measured.box);
-          }
-        }}
-        onPointerUp={event => {
-          const measured = measure(event);
-          if (measured) {
-            props.annotation.vm.pointerUp(measured.point, measured.box);
-          } else {
-            props.annotation.vm.pointerUp();
-          }
-        }}
-        onPointerCancel={() => props.annotation.vm.cancelStroke()}
-      >
-        <For each={entries()}>
-          {entry => (
-            <Show when={entry.annotation.mark.kind !== 'pin'}>
-              <MarkShape mark={entry.annotation.mark} />
-            </Show>
-          )}
-        </For>
-        <Present when={draft()}>{mark => <MarkShape mark={mark()} draft />}</Present>
-      </svg>
-      <For each={entries()}>
-        {entry => {
-          const mark = entry.annotation.mark;
-          return (
-            <Present when={mark.kind === 'pin' ? mark : null}>
-              {pin => (
-                <span
-                  class="pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-amber-500 text-[10px] font-bold text-gray-950 shadow"
-                  style={{ left: `${pin().at.x * 100}%`, top: `${pin().at.y * 100}%` }}
-                  data-testid="feedback-annotation-pin"
-                >
-                  {entry.index + 1}
-                </span>
-              )}
-            </Present>
-          );
-        }}
-      </For>
-    </div>
-  );
-};
 
 /** Tool picker plus the list of marks with their anchored comments. */
 const AnnotationPanel: Component<{ annotation: AnnotationContext }> = props => {
-  const tool = createMemo(() => {
-    props.annotation.version();
-    return props.annotation.vm.tool;
-  });
   const items = createMemo(() => {
     props.annotation.version();
     return [...props.annotation.vm.all];
   });
   return (
     <div class="mt-3 rounded border border-gray-700 p-2" data-testid="feedback-annotation-panel">
-      <div class="flex flex-wrap items-center gap-1" role="toolbar" aria-label="Annotation tools">
-        <span class="mr-1 text-xs text-gray-400">Mark the design:</span>
-        <For each={ANNOTATION_TOOLS}>
-          {entry => (
-            <button
-              type="button"
-              aria-pressed={tool() === entry.tool}
-              onClick={() => props.annotation.vm.setTool(entry.tool)}
-              data-testid={`feedback-annotation-tool-${entry.tool}`}
-              class="rounded px-2 py-0.5 text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-              classList={{
-                'bg-amber-500 text-gray-950': tool() === entry.tool,
-                'bg-gray-800 text-gray-300 hover:bg-gray-700': tool() !== entry.tool,
-              }}
-            >
-              {entry.label}
-            </button>
-          )}
-        </For>
-      </div>
+      <AnnotationTools annotation={props.annotation} />
       <Show when={items().length > 0}>
         <ol class="mt-2 space-y-1 pl-0" data-testid="feedback-annotation-list">
           <Index each={items()}>
@@ -449,16 +122,24 @@ const MockupDisclaimerBanner: Component<{
   </div>
 );
 
-/** The full-screen button under an image (the operator, 2026-11-19). */
-const FullScreenButton: Component<{ label: string; onClick: () => void }> = props => (
+/**
+ * The full-screen button under every presented item: images, videos, rendered
+ * pages and the agent's form (Agent-Feedback.md § WebUI presentation).
+ */
+const FullScreenButton: Component<{
+  label: string;
+  onClick: () => void;
+  testId?: string;
+  text?: string;
+}> = props => (
   <button
     type="button"
     class="mt-1 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-cyan-400 hover:bg-cyan-500/10 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
     aria-label={`View ${props.label} full screen`}
-    data-testid="feedback-attachment-fullscreen"
+    data-testid={props.testId ?? 'feedback-attachment-fullscreen'}
     onClick={() => props.onClick()}
   >
-    <span aria-hidden="true">⤢</span> Full screen
+    <span aria-hidden="true">⤢</span> {props.text ?? 'Full screen'}
   </button>
 );
 
@@ -466,7 +147,7 @@ const AttachmentList: Component<{
   attachments?: FeedbackAttachment[] | undefined;
   contentUrl?: string | undefined;
   annotation?: AnnotationContext | undefined;
-  /** Opens an image in the full-screen viewer. */
+  /** Opens an attachment in the full-screen viewer. */
   onFullScreen?: ((attachment: FeedbackAttachment) => void) | undefined;
 }> = props => (
   <Show when={props.attachments?.length}>
@@ -487,7 +168,7 @@ const AttachmentList: Component<{
             </Present>
             <Show when={attachment.type === 'image' && !props.annotation}>
               <img
-                src={resolveAttachmentSrc(props.contentUrl, attachment.src)}
+                src={resolveFeedbackContentSrc(props.contentUrl, attachment.src)}
                 alt={attachment.caption ?? ''}
                 width={attachment.width}
                 height={attachment.height}
@@ -498,25 +179,15 @@ const AttachmentList: Component<{
               {annotation => (
                 <AnnotatableAttachment
                   attachment={attachment}
-                  src={resolveAttachmentSrc(props.contentUrl, attachment.src)}
+                  src={resolveFeedbackContentSrc(props.contentUrl, attachment.src)}
                   annotation={annotation()}
                 />
               )}
             </Present>
-            <Show when={attachment.type === 'image' && props.onFullScreen}>
-              {open => (
-                <div>
-                  <FullScreenButton
-                    label={attachment.caption ?? 'the image'}
-                    onClick={() => open()(attachment)}
-                  />
-                </div>
-              )}
-            </Show>
             <Show when={attachment.type === 'video'}>
               <video
                 controls
-                src={resolveAttachmentSrc(props.contentUrl, attachment.src)}
+                src={resolveFeedbackContentSrc(props.contentUrl, attachment.src)}
                 width={attachment.width}
                 height={attachment.height}
                 class="max-w-full rounded border border-gray-700 bg-gray-950"
@@ -524,13 +195,26 @@ const AttachmentList: Component<{
             </Show>
             <Show when={attachment.type === 'url'}>
               <a
-                href={resolveAttachmentSrc(props.contentUrl, attachment.src)}
+                href={resolveFeedbackContentSrc(props.contentUrl, attachment.src)}
                 target="_blank"
                 rel="noopener noreferrer"
                 class="text-cyan-400 text-sm hover:text-cyan-300 break-all"
               >
                 {attachment.caption ?? attachment.src}
               </a>
+            </Show>
+            <Show when={props.onFullScreen}>
+              {open => (
+                <div>
+                  <FullScreenButton
+                    label={
+                      attachment.caption ??
+                      `the ${attachment.type === 'url' ? 'page' : attachment.type}`
+                    }
+                    onClick={() => open()(attachment)}
+                  />
+                </div>
+              )}
             </Show>
             <Show when={attachment.caption && attachment.type !== 'url'}>
               <figcaption class="text-xs text-gray-400 mt-1">{attachment.caption}</figcaption>
@@ -546,29 +230,38 @@ const AttachmentList: Component<{
 export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
   const [textResponse, setTextResponse] = createSignal('');
   const [selectedOption, setSelectedOption] = createSignal<string | null>(null);
-  const [iframeHeight, setIframeHeight] = createSignal(360);
   const [annotationError, setAnnotationError] = createSignal<string | null>(null);
   const [annotationVersion, setAnnotationVersion] = createSignal(0);
   const feedbackType = () => props.feedbackType.toLowerCase().replace('customform', 'custom_form');
-  let iframeRef: HTMLIFrameElement | undefined;
 
-  // The request's images (its own, then each option's), viewed full screen in
-  // one set the arrows walk.
-  const images = createMemo(() =>
-    [...(props.attachments ?? []), ...(props.options ?? []).flatMap(o => o.attachments ?? [])]
-      .filter(attachment => attachment.type === 'image')
-      .map(attachment => ({
-        attachment,
-        image: {
-          src: resolveAttachmentSrc(props.contentUrl, attachment.src),
-          caption: attachment.caption,
-        } satisfies LightboxImage,
-      })),
+  // Everything the request presents (the form, its attachments, then each
+  // option's), in the order full screen walks it.
+  const presented = createMemo(() =>
+    feedbackPresentedItems({
+      type: feedbackType(),
+      contentUrl: props.contentUrl,
+      attachments: props.attachments,
+      options: props.options,
+    }),
   );
-  const [lightbox, setLightbox] = createSignal<number | null>(null);
+  const candidates = createMemo(() =>
+    variantCandidates({
+      type: feedbackType(),
+      contentUrl: props.contentUrl,
+      attachments: props.attachments,
+      options: props.options,
+    }),
+  );
+  const [fullScreen, setFullScreen] = createSignal<{ index: number; sideBySide: boolean } | null>(
+    null,
+  );
   const openFullScreen = (attachment: FeedbackAttachment) => {
-    const index = images().findIndex(entry => entry.attachment === attachment);
-    setLightbox(index < 0 ? 0 : index);
+    const index = presented().findIndex(item => item.attachment === attachment);
+    setFullScreen({ index: index < 0 ? 0 : index, sideBySide: false });
+  };
+  const openFormFullScreen = () => {
+    const index = presented().findIndex(item => item.kind === 'form');
+    setFullScreen({ index: index < 0 ? 0 : index, sideBySide: false });
   };
 
   // A request whose mockup is marked derived without its disclaimer is not
@@ -611,43 +304,6 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
     props.onRespond(props.feedbackId, merged.response);
   };
 
-  onMount(() => {
-    if (feedbackType() !== 'custom_form' || !props.contentUrl || typeof window === 'undefined') {
-      return;
-    }
-    const handler = createFeedbackMessageHandler({
-      expectedOrigin: SANDBOXED_IFRAME_ORIGIN,
-      feedbackId: props.feedbackId,
-      iframeWindow: () => iframeRef?.contentWindow,
-      onReady: () => {
-        iframeRef?.contentWindow?.postMessage(
-          {
-            protocol: FEEDBACK_PROTOCOL,
-            version: '1.0.0',
-            type: FEEDBACK_PARENT_INIT_TYPE,
-            feedbackId: props.feedbackId,
-            payload: {
-              taskId: props.taskId,
-              feedbackId: props.feedbackId,
-              locale: navigator.language,
-              theme: document.documentElement.dataset['theme'] ?? 'dark',
-              context: props.context,
-            },
-          },
-          '*',
-        );
-      },
-      onResize: size => {
-        if (size.height && size.height >= 120 && size.height <= 1200) {
-          setIframeHeight(size.height);
-        }
-      },
-      onSubmit: response => respond(response),
-    });
-    window.addEventListener('message', handler);
-    onCleanup(() => window.removeEventListener('message', handler));
-  });
-
   const handleConfirm = (confirmed: boolean) => {
     respond({ confirmed });
   };
@@ -665,7 +321,15 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
   return (
     <div class="bg-gray-900 border border-amber-500/30 rounded-lg p-4">
-      <p class="text-gray-200 font-semibold mt-0">{props.question}</p>
+      {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
+          2026-11-19, later): the user's side of a feedback request. */}
+      <p class="m-0 text-xs text-gray-400" data-testid="feedback-response-kind">
+        <span class="font-semibold text-amber-300">
+          {feedbackRequestKindLabel(props.feedbackType)}
+        </span>
+        <Show when={props.asker}>{asker => <span> · {asker()}</span>}</Show>
+      </p>
+      <p class="text-gray-200 font-semibold mt-1">{props.question}</p>
       <Show
         when={!disclaimerRefusal()}
         fallback={
@@ -680,13 +344,38 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
           annotation={annotatable() ? annotation : undefined}
           onFullScreen={openFullScreen}
         />
-        <Show when={lightbox() !== null && images().length > 0}>
-          <ImageLightbox
-            images={images().map(entry => entry.image)}
-            index={lightbox() ?? 0}
-            onIndex={setLightbox}
-            onClose={() => setLightbox(null)}
-          />
+        <Show when={fullScreen()}>
+          {view => (
+            <FeedbackFullScreen
+              title={props.question}
+              items={presented()}
+              index={Math.min(view().index, presented().length - 1)}
+              onIndex={index => setFullScreen({ ...view(), index })}
+              onClose={() => setFullScreen(null)}
+              annotation={annotatable() ? annotation : undefined}
+              candidates={candidates()}
+              sideBySide={view().sideBySide}
+              selectedOption={selectedOption()}
+              onChoose={setSelectedOption}
+              {...(feedbackType() === 'options' ? { onSendChoice: handleOptionSelect } : {})}
+              form={fit => (
+                <FeedbackFormFrame
+                  src={props.contentUrl!}
+                  feedbackId={props.feedbackId}
+                  taskId={props.taskId}
+                  context={props.context}
+                  title={`Feedback form ${props.feedbackId}, full screen`}
+                  onSubmit={respond}
+                  onCancel={() => {
+                    setFullScreen(null);
+                    props.onCancel?.();
+                  }}
+                  fit={fit}
+                  testId="feedback-fullscreen-form"
+                />
+              )}
+            />
+          )}
         </Show>
 
         <Show when={annotatable()}>
@@ -699,14 +388,25 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
         </Show>
 
         <Show when={feedbackType() === 'custom_form' && props.contentUrl}>
-          <iframe
-            ref={iframeRef}
-            src={props.contentUrl}
-            title={`Feedback form ${props.feedbackId}`}
-            sandbox="allow-scripts"
-            style={{ height: `${iframeHeight()}px` }}
-            class="mt-3 w-full rounded border border-gray-700 bg-white"
-          />
+          {src => (
+            <>
+              <FeedbackFormFrame
+                src={src()}
+                feedbackId={props.feedbackId}
+                taskId={props.taskId}
+                context={props.context}
+                title={`Feedback form ${props.feedbackId}`}
+                onSubmit={respond}
+                onCancel={() => props.onCancel?.()}
+                testId="feedback-form-frame"
+              />
+              <FullScreenButton
+                label="the agent's form"
+                onClick={openFormFullScreen}
+                testId="feedback-form-fullscreen"
+              />
+            </>
+          )}
         </Show>
 
         {/* Confirmation: Approve / Reject */}
@@ -730,6 +430,15 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
         {/* Options: Radio buttons */}
         <Show when={feedbackType() === 'options' && props.options}>
           <div class="mt-2">
+            {/* A variant comparison: the candidates side by side, full screen. */}
+            <Show when={candidates().length >= 2}>
+              <FullScreenButton
+                label="the candidates side by side"
+                onClick={() => setFullScreen({ index: 0, sideBySide: true })}
+                testId="feedback-compare-side-by-side"
+                text="Compare side by side"
+              />
+            </Show>
             <For each={props.options}>
               {opt => (
                 <div class="py-1">
@@ -738,6 +447,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                       type="radio"
                       name={`feedback-${props.feedbackId}`}
                       value={opt.id}
+                      checked={selectedOption() === opt.id}
                       onChange={() => setSelectedOption(opt.id)}
                       class="mr-1"
                     />{' '}

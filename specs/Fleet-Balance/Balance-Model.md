@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-15
+last_updated: 2026-11-19
 ---
 
 # Balance Model
@@ -111,7 +111,7 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   relying on it ([Fleet-Capacity.md → Know the quota before using it](../Fleet-Capacity.md#know-the-quota-before-using-it)).
 
 `I` is the sum over accounts. The breakdown keeps one row per account so that the
-popup and the remedies can name the accounts that matter.
+CLI and the remedies can name the accounts that matter.
 
 ### Backlog supply `B`
 
@@ -231,46 +231,169 @@ turns into recommendations.
   `ah_executor_idle_seconds_total{executor,ownership}` (counter).
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
 
-Snapshot shape:
+Snapshot shape. The JSON Schema is
+[`fleet-balance-snapshot.v1.schema.json`](../Schemas/fleet-balance-snapshot.v1.schema.json);
+the REST body and the `balance` event's data are both one snapshot. The
+example includes the proposed additions below:
 
 ```json
 {
   "at": "2026-11-09T10:15:00Z",
   "horizon_hours": 5,
+  "sample_interval_seconds": 300,
   "pools": [
     {
       "pool": "any",
+      "label": "Any",
       "compute": 14,
       "inference": 22,
       "backlog": 6,
       "throughput": 6,
       "state": "backlog",
       "deficit_sessions": 8,
-      "waiting_on_operator": { "specs": 1, "plans": 2, "inbox": 3 },
-      "unknown": { "executors": 0, "accounts": 1 }
+      "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
+      "unknown": { "executors": 1, "accounts": 1 }
     },
     {
-      "pool": "os=macos,arch=arm64",
+      "pool": "macos-arm64",
+      "label": "macOS",
       "compute": 2,
-      "inference": 4,
+      "inference": 18.33,
       "backlog": 5,
       "throughput": 2,
       "state": "compute",
-      "deficit_sessions": 2,
-      "waiting_on_operator": { "specs": 0, "plans": 0, "inbox": 0 },
-      "unknown": { "executors": 0, "accounts": 0 }
+      "deficit_sessions": 3,
+      "waiting_on_operator": { "specs": 0, "plans": 0, "initiatives": 0, "inbox": 0, "issues": 0 },
+      "unknown": { "executors": 0, "accounts": 1 }
     }
   ],
+  "total": {
+    "compute": 16,
+    "inference": 40.33,
+    "backlog": 11,
+    "throughput": 8,
+    "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
+    "unknown": { "executors": 1, "accounts": 1 }
+  },
   "perishable": [
     {
       "kind": "quota_resetting_unused",
       "account": "acc_01H…",
+      "window": "weekly",
       "session_hours": 31.5,
       "resets_at": "2026-11-10T07:00:00Z"
     }
-  ]
+  ],
+  "fleet": {
+    "machines": {
+      "room": 3,
+      "ok": 0,
+      "full": 1,
+      "unknown": 0,
+      "offline": 1,
+      "executors": [
+        { "name": "mac-1", "status": "room" },
+        { "name": "linux-1", "status": "room" },
+        { "name": "linux-2", "status": "room" },
+        { "name": "linux-3", "status": "full" },
+        { "name": "linux-4", "status": "offline" }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 7,
+      "exhausted": 1,
+      "soonest_reset_at": "2026-11-09T14:10:00Z",
+      "needs_login": 0
+    },
+    "work": { "running": 8, "ready": 3, "waiting_on_operator": 6 }
+  }
 }
 ```
+
+### Snapshot additions `[status:proposed]`
+
+Proposed 2026-11-19 for the operator's approval together with the rest of
+this file. They add what the approved [Fleet popup](Fleet-Popup.md#layout)
+shows and the shape before 2026-11-19 lacked, and they settle points the text
+above leaves open. The tray header's numbers and its `degraded` suffix are not
+added: they stay on the tray feed, so the popup and the icon read one source
+for them.
+
+- **`sample_interval_seconds`** is `fleet.balance.sample-interval`. The popup
+  shows the snapshot's age once it is older than one interval
+  ([Fleet-Popup.md → Data feed](Fleet-Popup.md#data-feed)).
+- **Pools.** `pool` is the pool's identifier, `any` or a name the server
+  derives deterministically from the class's normalized set of required
+  features, so it is the same on every server and across restarts. History
+  (`?pool=`), the deficit condition key and the daemon's aggregation of
+  connected servers key on it. Clients compare and link with it and do not
+  parse it.
+  `label` is its name for display ("Any", "macOS"). The pool `any` is always
+  present, because the popup's headline reads it.
+- **`total`** is the fleet total the [Capacity pools](#capacity-pools) section
+  requires. Its supplies are sums over the pools, which count each executor
+  once because spare capacity is split. Its `throughput` is the sum of each
+  pool's throughput, not the minimum of the summed supplies, because work is
+  not fungible across pools. It has no state and no deficit: those are per
+  pool, and the headline reads the pool `any`.
+- **`unknown`.** `executors` counts the executors that satisfy the pool and
+  whose host-room verdict is `unknown`, offline ones included. `accounts` is
+  fleet-wide, because inference is: it is the same in every pool and in the
+  total, and the total's value is not a sum. In the total, `executors` counts
+  each executor once.
+- **States** that name two resources join them with `+` in alphabetical order
+  (`backlog+compute`), so each state has one spelling.
+- **`deficit_sessions`** is the supply of the next resource to bind minus
+  `throughput`, so `throughput + deficit_sessions` is always the throughput
+  the next resource would allow, the second number of the popup's headline.
+  For one binding resource this is the [Deficits](#deficits) formula. For two
+  binding resources the next resource is the third. It is `null` exactly
+  when the state is `balanced` or `unknown`.
+- **Hysteresis and numbers.** `state` is the reported state, which has held
+  for `fleet.balance.window`. The supplies and `throughput` are current
+  values, so while a new state is not yet reported they can disagree with
+  `state`. `deficit_sessions` is then computed for the reported state's
+  binding resources from the current supplies, floored at 0.
+- **`waiting_on_operator`** carries one count for each kind the
+  [Backlog supply](#backlog-supply-b) section names: `specs`, `plans`,
+  `initiatives`, `inbox` and `issues`. The example before 2026-11-19 showed
+  only the first three.
+- **Perishable entries.** A `quota_resetting_unused` entry names its
+  `account` and its `window` (the window kind of the account limits store),
+  because one account can have two windows resetting unused, and gives
+  `session_hours` and `resets_at`. A `rented_compute_idling` entry names its
+  `executor` and its `ownership` (`managed` or `cloud`) and gives
+  `idle_hours` and `auto_stop_at` (`null` without an auto-stop). The two
+  measures are in different units, so the list holds the quota entries first,
+  largest `session_hours` first, then the compute entries, largest
+  `idle_hours` first. The popup shows the first entry that qualifies (quota
+  resetting within 24 hours, or rented compute idle for more than an hour).
+- **Breakdown rows.** The one row per account that
+  [Inference supply](#inference-supply-i) keeps, and one row per executor, are
+  not in the default snapshot. `GET /api/v1/fleet/balance?detail=accounts,executors`
+  adds them as `accounts` (account, its sessions, its Signal 2 verdict) and
+  `executors` (executor, its sessions, its host-room verdict with `offline`
+  split out, its ownership). `ah fleet balance --accounts` and `--executors`
+  read them. `detail` takes `accounts`, `executors` or both, comma-separated,
+  and each adds its own array. Without `detail` both arrays are absent, and
+  the `balance` event never carries them. An executor row's `verdict` takes
+  the same values as `status` in `fleet.machines.executors`.
+- **`fleet.machines`** counts executors by
+  [host-room verdict](../Fleet-Capacity.md#signal-1-host-room), each once.
+  `offline` and `unknown` together are Signal 1's `unknown` verdict: `offline`
+  is the part with no heartbeat within the liveness window, which the popup
+  draws hollow, and `unknown` is the rest. `executors` lists every executor
+  by name and status when there are six or fewer in all, and is `null`
+  otherwise.
+- **`fleet.accounts`**: `in_rotation` counts the accounts the selection policy
+  may pick, exhausted ones included. `exhausted` counts those among them whose
+  verdict is `exhausted`, and `soonest_reset_at` is the soonest of their
+  resets. `needs_login` counts the accounts that are signed out
+  ([Credentials-Management.md → Accounts known to be at a limit](../Credentials-Management.md#accounts-known-to-be-at-a-limit),
+  rule 6), which are not in rotation.
+- **`fleet.work`** is `running_work`, `ready_work` and the work waiting on
+  the operator, each counted once across pools. A session blocked in the
+  inbox counts as waiting and not as running.
 
 ## Testing Strategy
 

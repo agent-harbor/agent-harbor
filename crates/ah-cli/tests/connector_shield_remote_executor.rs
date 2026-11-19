@@ -3,7 +3,9 @@
 
 //! Department SaaS Connectors **M7f** (operator decision E): a launch on a
 //! remote executor (`--sandbox-type devcontainer` or `vm`) whose connectors
-//! declare `shield_patterns` is refused before any side effect.
+//! declare `shield_patterns` is refused before any side effect. So is (M7d,
+//! operator decision F3) one under a third-party grant whose connectors
+//! declare credentials.
 //!
 //! The patterns run only in the session's `llm-api-proxy`, which only the
 //! local launch hands them to. A remote executor receives the Extension set as
@@ -111,6 +113,19 @@ fn launch(
     kind: &str,
     connector: &str,
 ) -> (bool, String) {
+    launch_with_grant(log, home, repo, kind, connector, false)
+}
+
+/// [`launch`], under a third-party grant (`AH_THIRD_PARTY_GRANT=1`) when
+/// `grant`.
+fn launch_with_grant(
+    log: &mut TestLog,
+    home: &Path,
+    repo: &Path,
+    kind: &str,
+    connector: &str,
+    grant: bool,
+) -> (bool, String) {
     let repo_arg = repo.to_string_lossy().to_string();
     let args = [
         "agent",
@@ -141,10 +156,14 @@ fn launch(
     ] {
         command.env_remove(key);
     }
+    if grant {
+        command.env("AH_THIRD_PARTY_GRANT", "1");
+    }
     let output = command.reliable_output().expect("run the ah binary");
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     log.record(format!(
-        "$ ah {}\nstatus: {}\nstdout:\n{}\nstderr:\n{stderr}\n",
+        "$ {}ah {}\nstatus: {}\nstdout:\n{}\nstderr:\n{stderr}\n",
+        if grant { "AH_THIRD_PARTY_GRANT=1 " } else { "" },
         args.join(" "),
         output.status,
         String::from_utf8_lossy(&output.stdout)
@@ -196,5 +215,65 @@ fn a_remote_executor_launch_with_a_shield_pattern_connector_is_refused() {
             stderr.contains(PAST_THE_CHECK),
             "{kind}: past the check:\n{stderr}"
         );
+    }
+}
+
+/// Operator decision F3 on the remote-executor route (Department SaaS
+/// Connectors M7d): under a third-party grant a connector declaring a
+/// credential (read-only, no shield patterns) is refused on both remote
+/// executor kinds before argument validation, naming the connector and M8.
+/// Controls: the same connector without the grant, and a connector without a
+/// credential under the grant, both pass the check and stop at argument
+/// validation.
+#[test]
+fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session() {
+    let mut log = TestLog::new("remote-executor-third-party-credentials");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".agents")).expect("create the repository");
+    install_connector(&home.join("extensions"), "ledger-keyed", &[]);
+    let manifest = home.join("extensions").join("ledger-keyed").join("extension.toml");
+    let mut text = fs::read_to_string(&manifest).expect("read the manifest");
+    text.push_str(
+        "\n[[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+         inject_as = { env = \"LEDGER_API_KEY\" }\n",
+    );
+    fs::write(&manifest, text).expect("add the credential");
+    install_connector(&home.join("extensions"), "ledger-plain", &[]);
+
+    for kind in ["vm", "devcontainer"] {
+        let (ok, stderr) = launch_with_grant(&mut log, &home, &repo, kind, "ledger-keyed", true);
+        assert!(!ok, "{kind}: the launch is refused");
+        for needle in [
+            "this is a third_party_no_store session",
+            "connector(s) [\"ledger-keyed\"] declare credentials",
+            "(Department SaaS Connectors M8)",
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "{kind}: missing {needle:?} in:\n{stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains(PAST_THE_CHECK),
+            "{kind}: refused before argument validation:\n{stderr}"
+        );
+
+        for (connector, grant) in [("ledger-keyed", false), ("ledger-plain", true)] {
+            let (ok, stderr) = launch_with_grant(&mut log, &home, &repo, kind, connector, grant);
+            assert!(
+                !ok,
+                "{kind} {connector}: the control stops at argument validation"
+            );
+            assert!(
+                !stderr.contains("third_party_no_store session"),
+                "{kind} {connector} (grant {grant}): not refused:\n{stderr}"
+            );
+            assert!(
+                stderr.contains(PAST_THE_CHECK),
+                "{kind} {connector} (grant {grant}): past the check:\n{stderr}"
+            );
+        }
     }
 }

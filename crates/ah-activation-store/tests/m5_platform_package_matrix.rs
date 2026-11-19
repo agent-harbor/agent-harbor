@@ -822,9 +822,13 @@ fn e2e_docker_upgrade_strategy_requires_rolling_replacement() {
     );
 }
 
+/// Portable tarball installs keep each version in its own extracted root and
+/// move a current pointer; cleanup must refuse the root a live runner still
+/// uses. Until 2026-11-18 this test also staged AppImage extraction roots, for
+/// the hot-upgrade Linux AppImage activation channel retired in BPP-M2n.
 #[test]
-fn e2e_portable_and_appimage_side_by_side_upgrade() {
-    let log = TestLog::new("e2e_portable_and_appimage_side_by_side_upgrade");
+fn e2e_portable_side_by_side_upgrade() {
+    let log = TestLog::new("e2e_portable_side_by_side_upgrade");
     let temp = TempDir::new().expect("tempdir");
     let store = ActivationStore::open(temp.path().join("portable-state")).expect("store");
 
@@ -851,25 +855,6 @@ fn e2e_portable_and_appimage_side_by_side_upgrade() {
     assert_file_eq(portable_v1.join("bin/ah"), "portable-v1-ah\n", &log);
     assert_file_eq(portable_v2.join("bin/ah"), "portable-v2-ah\n", &log);
 
-    let appimage_v1 = temp.path().join("Agent-Harbor-1.0.0.AppImage.extract");
-    let appimage_v2 = temp.path().join("Agent-Harbor-1.1.0.AppImage.extract");
-    stage_external_payload(&appimage_v1, "appimage-v1");
-    stage_external_payload(&appimage_v2, "appimage-v2");
-    store
-        .write_live_reference(&LiveReference::immutable_package_root(
-            "appimage-runner-v1",
-            LiveReferenceKind::Runner,
-            Some(std::process::id()),
-            "appimage-extract",
-            appimage_v1.clone(),
-        ))
-        .expect("write appimage reference");
-    assert_live_blockers_exactly(
-        store.cleanup_external_root(&appimage_v1),
-        &[("appimage-runner-v1", LiveReferenceKind::Runner)],
-        &log,
-    );
-
     let unsafe_same_path = temp.path().join("unsafe-live-extract");
     stage_external_payload(&unsafe_same_path, "unsafe-v1");
     fs::write(unsafe_same_path.join("bin/ah"), "unsafe-v2-ah\n").expect("overwrite unsafe root");
@@ -884,7 +869,7 @@ fn e2e_portable_and_appimage_side_by_side_upgrade() {
         packaging
             .contains("Hot upgrade requires user-managed side-by-side extraction/current pointer")
             && packaging.contains("Overwriting an extracted live directory voids the guarantee"),
-        "Packaging.md must document portable/AppImage side-by-side requirements and same-path overwrite boundary; {}",
+        "Packaging.md must document portable side-by-side requirements and same-path overwrite boundary; {}",
         log.failure_hint()
     );
 }

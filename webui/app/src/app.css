@@ -24,6 +24,10 @@
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one background of the page's sections: top bar, sidebars, centre
+     column and status bar (the operator, 2026-11-19: "consistent background
+     color with very subtle borders"), the centre column's colour. */
+  --surface-section: #111a2e;
 
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
@@ -75,6 +79,21 @@
   --scrollbar-thumb: #2d3a54;
   --scrollbar-thumb-hover: #475c85;
   --scrollbar-thumb-active: #8ff5ff;
+
+  /* The sidebar's prose cards (requirements, spec changes, implementation
+     details), in `ch` of their 12 px text so that they follow its size:
+     - --card-min: the narrowest a card gets; a further column opens as soon
+       as one of at least this width fits, so a card in two or more columns
+       is from --card-min to about twice it (40 to 80 characters, around the
+       45 to 75 of Bringhurst's The Elements of Typographic Style; WCAG 1.4.8
+       asks for at most 80);
+     - --card-split: below this sidebar width the cards are one column that
+       fills it. Container queries cannot read custom properties: the
+       `.prose-card-grid` query below repeats it in px (66ch of 12 px text,
+       6.67 px a character, is 440 px); the two must agree.
+     Not for code or diffs. */
+  --card-min: 40ch;
+  --card-split: 66ch;
 }
 
 /* =============================================================================
@@ -89,6 +108,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-section: #ffffff;
 
   /* Text */
   --text-primary: #111827;
@@ -147,6 +167,7 @@
   --color-surface-page: var(--surface-page);
   --color-surface-card: var(--surface-card);
   --color-surface-overlay: var(--surface-overlay);
+  --color-surface-section: var(--surface-section);
   --color-surface-hover: var(--surface-hover);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
@@ -160,6 +181,26 @@
   --color-text-heading: var(--text-heading);
   --color-text-inverse: var(--text-inverse);
   --color-text-ghost: var(--text-ghost);
+
+  /* The short colour names most of the WebUI's markup uses (`text-muted`,
+     `text-secondary`, `text-primary`, `text-heading`, `placeholder-muted`,
+     `bg-secondary`, `border-muted`, …). Without them Tailwind 4 generated no
+     CSS for those classes and the text fell back to its inherited colour.
+     Each is the token its name says. */
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --color-heading: var(--text-heading);
+  --color-inverse: var(--text-inverse);
+  --color-on-brand: var(--text-inverse);
+  --color-danger: var(--status-error);
+  --color-warning: var(--status-warning);
+  --color-accent: var(--brand-primary);
+  --color-brand-subtle: color-mix(in oklab, var(--brand-primary) 15%, transparent);
+  --color-default: var(--border-default);
+  --color-subtle: var(--border-subtle);
+  --color-surface: var(--surface-card);
+  --color-surface-muted: var(--surface-inset);
 
   /* Border colors: use 'bdr-*' prefix to avoid Tailwind 4 collision with 'border-default' */
   --color-bdr: var(--border-default);
@@ -234,11 +275,13 @@
 /* Scrollbars that show only while the pointer is over their area (the
    operator, 2026-11-19), for every scroll area inside the element that has
    the class: the shell's sidebars and centre column. Keyboard focus inside an
-   area shows its bar too. */
+   area shows its bar too, and so does a drag of the bar that leaves the area
+   (`data-scrollbar-active`, set by trackScrollbarActivity). */
 .scrollbars-autohide,
 .scrollbars-autohide * {
   scrollbar-color: transparent transparent;
 }
+.scrollbars-autohide [data-scrollbar-active],
 .scrollbars-autohide:hover,
 .scrollbars-autohide *:hover,
 .scrollbars-autohide:focus-within,
@@ -586,5 +629,35 @@ h3 {
     border: 1px solid var(--border-popup);
     background-color: var(--surface-popup);
     box-shadow: var(--shadow-popup);
+  }
+}
+
+/* =============================================================================
+ * Prose cards
+ * =============================================================================
+ * The sidebar's prose cards (requirements, spec changes, implementation
+ * details) fill the sidebar: one column below --card-split, then as many
+ * columns of at least --card-min as fit, each growing (1fr) until the next
+ * one fits, so no room is left at the right or inside a card. The grid's
+ * font size is the cards' text size so that `ch` is the cards' character
+ * width; every card sets its own text sizes.
+ */
+@layer components {
+  .prose-card-grid {
+    display: grid;
+    gap: 0.5rem;
+    font-size: 0.75rem;
+    /* auto-fit, not auto-fill: a tab with fewer cards than columns stretches
+       them instead of leaving empty columns at the right (the operator,
+       2026-11-19, on empty space beside the cards). */
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--card-min)), 1fr));
+  }
+  /* --card-split (66ch of the cards' 12 px text), literally: the two must agree.
+     It only matters when it exceeds two --card-min columns (about 81ch);
+     with today's values the split happens there. */
+  @container (width < 440px) {
+    .prose-card-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 }

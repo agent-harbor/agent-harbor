@@ -33,6 +33,7 @@ import { A, useLocation } from '@solidjs/router';
 import { createEffect, createSignal, createUniqueId, For, on, onCleanup, Show } from 'solid-js';
 
 import type { NavSection } from '../../lib/nav-registry';
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 
 export interface HamburgerMenuProps {
   /** The sections to list, already filtered for the current capabilities. */
@@ -150,15 +151,9 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
         ref={button}
         type="button"
         class={`
-          inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
-          transition-all duration-200 sm:px-4
-          focus-visible:ring-2 focus-visible:ring-cyan-400
-          focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
+          inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium sm:px-4
+          ${barIconToneClass()} ${isOpen() ? 'bg-surface-hover text-heading' : ''}
         `}
-        classList={{
-          'bg-surface-hover text-heading': isOpen(),
-          'text-secondary hover:text-heading hover:bg-surface-hover/50': !isOpen(),
-        }}
         aria-expanded={isOpen()}
         aria-controls={panelId}
         aria-label="Menu"

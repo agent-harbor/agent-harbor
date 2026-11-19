@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The attached viewer's chrome (Live-Upgrades LU-M3): the status row, the
-//! `Ctrl+^` palette and the screen repaint that follows the AH TUI.
+//! `Ctrl+^` palette, the version popup and the screen repaint that follows
+//! the AH TUI.
 //!
 //! The viewer owns the terminal's last row, outside the agent's scrolling
-//! region, so the agent's output never overwrites the row. The palette draws
-//! over the agent's rows, and closing it repaints the agent's screen from the
-//! screen model (`crate::attach_screen`).
+//! region, so the agent's output never overwrites the row. The palette and
+//! the version popup draw over the agent's rows, and closing them repaints
+//! the agent's screen from the screen model (`crate::attach_screen`).
 
 /// The text the status row shows; the same caption as the in-process viewer's
 /// in its plain form (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
@@ -115,6 +116,101 @@ pub fn palette(rows: u16, cols: u16, filter: &str, shown: &[Row]) -> Vec<u8> {
         );
     }
     bytes.extend_from_slice(b"\x1b8");
+    bytes
+}
+
+/// Escape stream that draws the version popup
+/// (`specs/Session-Viewer-Status-Bar.md` § The version popup in the attach
+/// viewer) over a `rows` by `cols` window: the shared status-row popup
+/// (`popup`, with the version popup's content from `versions` and the default
+/// theme) drawn into an off-screen ratatui buffer the size of the window,
+/// then the popup's rectangle of that buffer written row by row, each row
+/// positioned with `CUP`, each cell's colors and modifiers as SGR, the
+/// attributes reset at the end. The frame, title, padding, size, scroll
+/// markers and colors are the shared popup's; nothing outside the rectangle
+/// is written, and the cursor is restored to where the agent left it.
+///
+/// The attach row draws no item the popup belongs to, so it is anchored at
+/// the status row's right end: its right edge at the window's right edge and
+/// its bottom border on the row above the status row. The attach viewer has
+/// no usage source, so its `Model` row reads `unknown`. `popup` keeps the
+/// layout drawn, which its keys and clicks act on.
+pub fn version_popup(
+    popup: &mut ah_tui::view::status_popup::StatusPopup,
+    versions: &ah_tui::view_model::version_popup::VersionPopupModel,
+    rows: u16,
+    cols: u16,
+) -> Vec<u8> {
+    let Some((buffer, rect)) = version_popup_buffer(popup, versions, rows, cols) else {
+        return Vec::new();
+    };
+    let mut bytes = b"\x1b7".to_vec(); // save the cursor
+    bytes.extend_from_slice(&cells_as_escapes(&buffer, rect));
+    bytes.extend_from_slice(b"\x1b8"); // restore it
+    bytes
+}
+
+/// The off-screen frame [`version_popup`] writes from: the whole window's
+/// buffer with the popup drawn, and the popup's rectangle in it. `None` only
+/// if ratatui's in-memory backend fails, which it does not.
+pub fn version_popup_buffer(
+    popup: &mut ah_tui::view::status_popup::StatusPopup,
+    versions: &ah_tui::view_model::version_popup::VersionPopupModel,
+    rows: u16,
+    cols: u16,
+) -> Option<(ratatui::buffer::Buffer, ratatui::layout::Rect)> {
+    let theme = ah_tui::theme::Theme::default();
+    let usage = ah_tui::view_model::context_breakdown::SessionUsage::default();
+    // ratatui hands out a `Frame` only through a `Terminal`; its in-memory
+    // backend is the off-screen buffer (nothing is drawn to a terminal).
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows))
+        .inspect_err(|error| tracing::warn!(%error, "attach: no off-screen frame"))
+        .ok()?;
+    let mut rect = ratatui::layout::Rect::default();
+    let drawn = terminal.draw(|frame| {
+        let content = ah_tui::view::version_popup::version_popup_content(
+            versions,
+            &usage,
+            frame.area().width,
+            &theme,
+        );
+        rect = popup.render(frame, frame.area(), None, &content, &theme).rect;
+    });
+    if let Err(error) = drawn {
+        tracing::warn!(%error, "attach: could not draw the version popup");
+        return None;
+    }
+    Some((terminal.backend().buffer().clone(), rect))
+}
+
+/// The cells of `buffer` inside `rect` as an escape stream: each row
+/// positioned with `CUP`, each cell's colors and modifiers as SGR, the
+/// attributes reset at the end. The cells a wide symbol covers after its
+/// first are skipped, as ratatui's own diff skips them, so the terminal's
+/// wide character is not overwritten.
+fn cells_as_escapes(buffer: &ratatui::buffer::Buffer, rect: ratatui::layout::Rect) -> Vec<u8> {
+    use ratatui::backend::Backend as _;
+    use unicode_width::UnicodeWidthStr as _;
+    let rect = rect.intersection(buffer.area);
+    let mut cells = Vec::with_capacity(usize::from(rect.width) * usize::from(rect.height));
+    for y in rect.top()..rect.bottom() {
+        let mut skip = 0usize;
+        for x in rect.left()..rect.right() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let cell = &buffer[(x, y)];
+            skip = cell.symbol().width().saturating_sub(1);
+            cells.push((x, y, cell));
+        }
+    }
+    let mut bytes = Vec::new();
+    // Writing into a `Vec` cannot fail.
+    if let Err(error) = ratatui::backend::CrosstermBackend::new(&mut bytes).draw(cells.into_iter())
+    {
+        tracing::warn!(%error, "attach: could not encode the version popup");
+    }
     bytes
 }
 
@@ -375,6 +471,201 @@ mod tests {
         let clear_at = bytes.find("\x1b[2K").expect("clear");
         let draw_at = bytes.find("> clos").expect("filter line");
         assert!(clear_at < draw_at, "clearing must come before drawing");
+    }
+
+    /// The vt100 color a ratatui color is written as: crossterm's SGR for it
+    /// (`ratatui::backend::CrosstermBackend`), read back by the screen model.
+    fn vt_color(color: ratatui::style::Color) -> vt100::Color {
+        use ratatui::style::Color;
+        match color {
+            Color::Reset => vt100::Color::Default,
+            Color::Rgb(r, g, b) => vt100::Color::Rgb(r, g, b),
+            Color::Indexed(index) => vt100::Color::Idx(index),
+            Color::Black => vt100::Color::Idx(0),
+            Color::Red => vt100::Color::Idx(1),
+            Color::Green => vt100::Color::Idx(2),
+            Color::Yellow => vt100::Color::Idx(3),
+            Color::Blue => vt100::Color::Idx(4),
+            Color::Magenta => vt100::Color::Idx(5),
+            Color::Cyan => vt100::Color::Idx(6),
+            Color::Gray => vt100::Color::Idx(7),
+            Color::DarkGray => vt100::Color::Idx(8),
+            Color::LightRed => vt100::Color::Idx(9),
+            Color::LightGreen => vt100::Color::Idx(10),
+            Color::LightYellow => vt100::Color::Idx(11),
+            Color::LightBlue => vt100::Color::Idx(12),
+            Color::LightMagenta => vt100::Color::Idx(13),
+            Color::LightCyan => vt100::Color::Idx(14),
+            Color::White => vt100::Color::Idx(15),
+        }
+    }
+
+    /// The version popup's sources for a session whose record names
+    /// `claude` `9.8.7-fixture`, a version no default produces.
+    fn fixture_versions() -> ah_tui::view_model::version_popup::VersionPopupModel {
+        ah_tui::view_model::version_popup::VersionPopupModel::new(
+            crate::session_attach_terminal::attach_version_sources(
+                &crate::session_attach_terminal::AttachAgentRecord::Recorded {
+                    software: ah_domain_types::AgentSoftware::Claude,
+                    version: "9.8.7-fixture".to_string(),
+                },
+            ),
+        )
+    }
+
+    /// § The version popup in the attach viewer, "Drawing" and "Placement":
+    /// the escape stream writes exactly the cells the shared `StatusPopup`
+    /// draws with the version popup's content at the same size on
+    /// `TestBackend` (symbol, colors and modifiers of every cell of its
+    /// rectangle), at the status row's right end, and nothing outside it.
+    /// At 120x40 the whole content shows, its bottom border on row 39 of 40;
+    /// on a 50x10 window the 9 content rows do not fit in the 9 rows above
+    /// the status row, so the content scrolls and the bottom border carries
+    /// the `↓` marker. (At 50x12 the attach content fits exactly.)
+    #[test]
+    fn the_version_popup_writes_the_shared_popups_cells_and_nothing_else() {
+        use ah_tui::view::status_popup::{MORE_BELOW_MARKER, render_status_popup};
+        for (cols, rows, scrolls) in [(120u16, 40u16, false), (50, 10, true)] {
+            let versions = fixture_versions();
+            // The reference: the shared popup as every ratatui view draws it.
+            let mut reference_popup = ah_tui::view::version_popup::version_popup();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows))
+                    .expect("terminal");
+            terminal
+                .draw(|frame| {
+                    render_status_popup(
+                        frame,
+                        &mut reference_popup,
+                        None,
+                        &ah_tui::view_model::context_breakdown::SessionUsage::default(),
+                        &mut ah_tui::status_widgets::StatusWidgetHost::default(),
+                        Some(&versions),
+                        &ah_tui::theme::Theme::default(),
+                    );
+                })
+                .expect("draw");
+            let reference = terminal.backend().buffer().clone();
+            let layout = reference_popup.layout().expect("drawn");
+            let rect = layout.rect;
+            let title: String =
+                (rect.x + 1..rect.x + 11).map(|x| reference[(x, rect.y)].symbol()).collect();
+            assert_eq!(title, " Versions ", "{cols}x{rows}");
+            assert_eq!(
+                rect.x + rect.width,
+                cols,
+                "{cols}x{rows}: right edge at the window's"
+            );
+            assert_eq!(
+                rect.y + rect.height,
+                rows - 1,
+                "{cols}x{rows}: bottom border on the row above the status row"
+            );
+            let marker = reference[(rect.x + rect.width - 2, rect.y + rect.height - 1)].symbol();
+            assert_eq!(
+                marker == MORE_BELOW_MARKER,
+                scrolls,
+                "{cols}x{rows}: {layout:?}"
+            );
+
+            let mut popup = ah_tui::view::version_popup::version_popup();
+            let bytes = version_popup(&mut popup, &versions, rows, cols);
+            assert_eq!(popup.layout().map(|l| l.rect), Some(rect));
+            let mut screen = vt100::Parser::new(rows, cols, 0);
+            screen.process(&bytes);
+            let screen = screen.screen();
+            for y in 0..rows {
+                for x in 0..cols {
+                    let cell = screen.cell(y, x).expect("cell");
+                    if !rect.contains((x, y).into()) {
+                        assert!(
+                            !cell.has_contents()
+                                && cell.bgcolor() == vt100::Color::Default
+                                && cell.fgcolor() == vt100::Color::Default,
+                            "{cols}x{rows}: ({x},{y}) outside the popup was written: {cell:?}"
+                        );
+                        continue;
+                    }
+                    let want = &reference[(x, y)];
+                    let got = if cell.has_contents() {
+                        cell.contents()
+                    } else {
+                        " "
+                    };
+                    assert_eq!(got, want.symbol(), "{cols}x{rows}: symbol at ({x},{y})");
+                    assert_eq!(
+                        (cell.fgcolor(), cell.bgcolor()),
+                        (vt_color(want.fg), vt_color(want.bg)),
+                        "{cols}x{rows}: colors at ({x},{y})"
+                    );
+                    use ratatui::style::Modifier;
+                    assert_eq!(
+                        (
+                            cell.bold(),
+                            cell.dim(),
+                            cell.italic(),
+                            cell.underline(),
+                            cell.inverse()
+                        ),
+                        (
+                            want.modifier.contains(Modifier::BOLD),
+                            want.modifier.contains(Modifier::DIM),
+                            want.modifier.contains(Modifier::ITALIC),
+                            want.modifier.contains(Modifier::UNDERLINED),
+                            want.modifier.contains(Modifier::REVERSED)
+                        ),
+                        "{cols}x{rows}: modifiers at ({x},{y})"
+                    );
+                }
+            }
+            // The rows that name the session's agent, as the record does.
+            let text: Vec<String> = (rect.y..rect.y + rect.height)
+                .map(|y| screen.contents_between(y, rect.x, y, rect.x + rect.width))
+                .collect();
+            if !scrolls {
+                assert!(
+                    text.iter()
+                        .any(|row| row.contains("Claude Code") && row.contains("9.8.7-fixture")),
+                    "{text:#?}"
+                );
+            }
+            // Each row is positioned on its own, and the attributes and the
+            // cursor are restored at the end.
+            let stream = String::from_utf8_lossy(&bytes);
+            assert!(stream.starts_with("\x1b7"), "{stream:?}");
+            assert!(stream.ends_with("\x1b[0m\x1b8"), "{stream:?}");
+            for y in rect.y..rect.y + rect.height {
+                let cup = format!("\x1b[{};{}H", y + 1, rect.x + 1);
+                assert!(stream.contains(&cup), "{cols}x{rows}: no {cup:?}");
+            }
+        }
+    }
+
+    /// The popup keeps the layout it was drawn with, so its keys and clicks
+    /// act on what the window shows: `Down` scrolls the 50x10 popup, a click
+    /// outside closes it.
+    #[test]
+    fn the_drawn_popup_takes_its_keys_and_clicks() {
+        use ah_tui::view::status_popup::{PopupClickOutcome, PopupKeyOutcome};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let versions = fixture_versions();
+        let mut popup = ah_tui::view::version_popup::version_popup();
+        version_popup(&mut popup, &versions, 10, 50);
+        assert_eq!(popup.scroll(), 0);
+        assert_eq!(
+            popup.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            PopupKeyOutcome::Taken
+        );
+        assert_eq!(popup.scroll(), 1);
+        let bytes =
+            String::from_utf8_lossy(&version_popup(&mut popup, &versions, 10, 50)).to_string();
+        assert!(bytes.contains(ah_tui::view::status_popup::MORE_ABOVE_MARKER));
+        let rect = popup.layout().expect("drawn").rect;
+        assert_eq!(popup.handle_click(rect.x, rect.y), PopupClickOutcome::Taken);
+        // The popup fills the 50 columns above the status row: the status row
+        // is outside it.
+        assert_eq!(rect, ratatui::layout::Rect::new(0, 0, 50, 9));
+        assert_eq!(popup.handle_click(0, 9), PopupClickOutcome::Close);
     }
 
     /// The agent gets every row but the status row, and never zero rows.

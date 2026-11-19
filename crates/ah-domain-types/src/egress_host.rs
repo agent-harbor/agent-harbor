@@ -5,7 +5,8 @@
 //! manifest validator (`ah-extensions`) and the credential broker
 //! (`ah-credential-broker`), so the broker re-applies to a sealed policy
 //! precisely the rule the manifest was validated with and the two cannot
-//! drift.
+//! drift. The name rule of a broker placeholder's components lives here for
+//! the same reason.
 
 /// The longest DNS name, in bytes, an `allowed_egress_hosts` entry may have
 /// (RFC 1035 §2.3.4).
@@ -98,6 +99,31 @@ pub fn validate_egress_host(host: &str) -> Result<(), String> {
         return Err("looks like an IP address; list a DNS host name".to_string());
     }
     Ok(())
+}
+
+/// The longest service or credential name a broker placeholder
+/// (`ah_broker_ref:<svc>:<cred>`) may carry.
+pub const MAX_BROKER_REF_COMPONENT_LEN: usize = 64;
+
+/// Whether `name` can be one component of a broker placeholder
+/// `ah_broker_ref:<svc>:<cred>`: 1 to [`MAX_BROKER_REF_COMPONENT_LEN`] ASCII
+/// letters, digits, `_` and `-`.
+///
+/// The alphabet has no `:` (the placeholder's own separator), no `.` (a
+/// trailing sentence period must not become part of a credential name) and no
+/// whitespace, so a placeholder's extent in a header value is unambiguous.
+///
+/// It is the one rule for every name a placeholder carries: the broker parses
+/// placeholders with it (`ah-credential-broker`), `ah credentials add
+/// --service` checks the service and credential names it seals with it, and
+/// the manifest validator (`ah-extensions`) checks a connector's declared
+/// `[[credentials]]` `service` and `name` with it, so a manifest cannot
+/// declare a credential the vault and the broker would not accept
+/// (`specs/Department-SaaS-Connectors.md` § "Extension Manifest Schema").
+pub fn is_valid_broker_ref_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_BROKER_REF_COMPONENT_LEN
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// How a sealed service credential was stored, as far as its host list is

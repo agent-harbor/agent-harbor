@@ -20,6 +20,7 @@
  */
 
 import { createSignal, createMemo, For, Show, onMount, onCleanup, type JSX } from 'solid-js';
+import { barIconButtonClass } from './bar-icon-button.js';
 import type {
   ShareMode,
   ShareScope,
@@ -467,11 +468,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         onClick={toggleMenu}
         class={
           props.compact
-            ? `relative inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
-                hasActiveShare() || menuOpen()
-                  ? 'bg-brand/10 text-brand hover:bg-brand/15'
-                  : 'text-secondary hover:bg-surface-hover hover:text-heading'
-              }`
+            ? `relative ${barIconButtonClass({ size: props.small ? 'sm' : 'md', on: hasActiveShare() || menuOpen() })}`
             : `flex flex-shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors ${
                 hasActiveShare()
                   ? 'border-cyan-400/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/15'

@@ -1,0 +1,45 @@
+#+TITLE: The install bundler carries its own dispatcher, which disagrees with install/install.sh
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f)
+  :area: =scripts/bundle-install-script.sh=, =install/install.sh=
+  :END:
+
+* Observed
+
+  =scripts/bundle-install-script.sh= did not use =install/install.sh='s
+  dispatcher. Under "PART 4: Dispatcher and main entry point" it wrote a
+  hand-copied =usage=, =parse_args()= and =main= of its own, so the served
+  script and =bash install/install.sh= were different programs:
+  - the bundle answered =Unknown option: -v=; =install/install.sh= accepted
+    =-v= for =--verbose=;
+  - they disagreed on =--auto= and on what happens when =ah= is already
+    installed.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Install Script
+  Specification" names =install/install.sh= as the canonical script, and
+  the bundle is that script, served. The operator's decision of 2026-11-19:
+  "Make the codebase DRY."
+
+* Resolution
+
+  c04e819ff2f makes the bundler embed =install/install.sh='s =usage=,
+  =parse_args= and =main=, and deletes the PART 4 heredoc. =--auto= and the
+  existing-install check move into =install/install.sh=. The bundler now
+  defines no shell function of its own.
+
+  Test: =tests/install-script-one-dispatcher-test= (=just
+  test-install-script-one-dispatcher=, run by ci.yml). It checks that the
+  bundler defines no function, that the bundle's =--help= equals =bash
+  install/install.sh --help=, and that the bundle accepts every option
+  =install/install.sh='s =parse_args= accepts. It failed 6 of 90 checks on
+  the old tree, and passes 93 of 93 at HEAD d9b57eca664 (run 2026-11-19).
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M1.

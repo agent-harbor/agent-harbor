@@ -27,6 +27,7 @@ pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
+pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -151,6 +152,31 @@ pub enum Error {
     #[error("{0}")]
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 
+    /// SDS3: the SQLite file is not plaintext (it is a SQLCipher file, the
+    /// daemon's encrypted `daemon.sqlite`) and the open carries no key.
+    /// Nothing was opened, created or changed. Only the daemon holds the
+    /// daemon key (decision 3c): a process that meets this reaches the
+    /// database through the daemon, or is handed the key by it.
+    #[error(
+        "{} is encrypted and this process has no key for it; only the Agent Harbor daemon \
+         opens it (reach it through the daemon)",
+        path.display()
+    )]
+    EncryptedWithoutKey {
+        /// The file the open refused.
+        path: std::path::PathBuf,
+    },
+
+    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
+    /// encrypted one because another connection has it open. Nothing changed.
+    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
+    DatabaseInUse {
+        /// The file left plaintext.
+        path: std::path::PathBuf,
+        /// What SQLite reported.
+        reason: String,
+    },
+
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
     /// of the same scope, and the claim did not ask to take it over. Nothing
     /// was written.
@@ -181,10 +207,10 @@ impl Error {
 
 /// Database connection and management.
 pub use connection::{
-    Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
-    PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext, SslMode,
-    TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
-    sqlite_file_is_plaintext,
+    DaemonDatabaseKeying, Database, DatabaseBackend, HealthCheckResult, MigrationLockWait,
+    PoolConfig, PoolStats, PostgresConfig, ReadConsistency, RoutedReads, SingleOwnerTenantContext,
+    SslMode, TenantTransactionContext, is_lock_timeout_message, migrate_postgres_to_current,
+    sqlite_file_is_plaintext, sqlite_file_of_url,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -501,11 +527,12 @@ pub use session_workspace_cleanups::{
 /// settings, the per-user deduplicated commit / request ledger, and the
 /// materialized per-user rollup.
 pub use telemetry_badges::{
-    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
-    BadgeOwnedSessionRow, BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome,
-    HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope,
-    MaterializedBadgeRollup, PullRequestLedgerOutcome, StoredTelemetryBadgeConfig,
-    TelemetryBadgeConfigStore, connect_badge_service_pool, hosted_badge_service_role,
+    BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
+    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeRequestEventPayload, BadgeSessionOwnership,
+    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
+    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
+    connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-

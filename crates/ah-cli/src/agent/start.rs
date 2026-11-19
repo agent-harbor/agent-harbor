@@ -8975,7 +8975,8 @@ impl AgentStartArgs {
         self.enforce_extension_enablement_gate()?;
         // Department SaaS Connectors M7f (decision E): a remote executor
         // cannot apply connector shield patterns, so such a launch is refused
-        // here, before the executor is booted or anything is delivered. See
+        // here, before the executor is booted or anything is delivered; so is
+        // a third-party session's credentialed connector (decision F3). See
         // `refuse_remote_executor_shield_patterns`.
         self.refuse_remote_executor_shield_patterns()?;
 
@@ -13131,6 +13132,11 @@ impl AgentStartArgs {
     /// connectors' data would reach the provider untokenized. Runs before
     /// argument validation and every side effect of the launch; a resolution
     /// failure is left to the place in the launch that reports it.
+    ///
+    /// The same early check refuses a third-party session's credentialed
+    /// connectors ([`Self::refuse_third_party_connector_credentials_remotely`]),
+    /// which the local launch refuses in its materialization step, a step a
+    /// remote launch does not run here.
     fn refuse_remote_executor_shield_patterns(&self) -> anyhow::Result<()> {
         if !self.is_remote_executor_launch() {
             return Ok(());
@@ -13138,7 +13144,24 @@ impl AgentStartArgs {
         let Ok(Some((_, _, resolved, _))) = self.resolve_effective_extras() else {
             return Ok(());
         };
+        self.refuse_third_party_connector_credentials_remotely(&resolved)?;
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)
+    }
+
+    /// Operator decision F3 on the remote-executor route: under a third-party
+    /// grant (the session is `third_party_no_store`), no connector declaring a
+    /// credential is delivered to an executor, until the out-of-uid broker
+    /// serves connector hosts (M8). The shared refusal the local launch
+    /// (`extras_launch`) and the REST server apply.
+    fn refuse_third_party_connector_credentials_remotely(
+        &self,
+        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+    ) -> anyhow::Result<()> {
+        ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
+            resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        )?;
+        Ok(())
     }
 
     /// The refusal of [`Self::refuse_remote_executor_shield_patterns`] over an
@@ -13187,7 +13210,9 @@ impl AgentStartArgs {
             return Ok(None);
         };
         // M7f: never deliver a pattern-declaring connector to an executor that
-        // cannot shield its data (refused earlier in `run` too).
+        // cannot shield its data, nor (decision F3) a credentialed connector
+        // in a third-party session (both refused earlier in `run` too).
+        self.refuse_third_party_connector_credentials_remotely(&resolved)?;
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)?;
         let caps = agent_software.extra_translation_capability();
 
