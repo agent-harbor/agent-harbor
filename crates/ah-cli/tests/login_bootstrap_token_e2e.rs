@@ -20,12 +20,42 @@
 //!   durable key authenticates, the per-user daemon self-enrolls as the hub's
 //!   first executor, and the token cannot be used a second time.
 //!
-//! Nothing is stubbed. The state and runtime directories are temp directories
+//! * `test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint` is the
+//!   `tls_mode = "internal-ca"` half (One-Click-Cloud-Launchers.md M2). The
+//!   internal CA, the server certificate (SAN: the loopback IP the test
+//!   dials) and the pinned token come from the real `ah server tls-internal`
+//!   and `ah server bootstrap-token --init --tls-ca-cert-file`; the hub is the
+//!   real `ah server start`; the client is the real `ah login`. In front of the
+//!   hub sits an HTTPS endpoint on an IP address, [`TlsFront`], presenting the
+//!   appliance's real `server-chain.crt`. The test checks that the pin is
+//!   honoured (the genuine endpoint succeeds, the CA is saved and referenced
+//!   by the catalog entry, the daemon self-enrolls and later logins verify
+//!   TLS cleanly) and that it fails closed (an endpoint with another root, a
+//!   chain without the pinned root and a token with a wrong fingerprint are
+//!   each refused before any HTTP request, leaving the hub unclaimed and the
+//!   workstation untouched).
+//!
+//! Nothing is stubbed except the TLS terminator, and that one is stated
+//! plainly: the appliance terminates TLS in nginx
+//! (`nix/nixos-modules/ah-load-balancer.nix`), which this test cannot start
+//! without root and a NixOS host. [`TlsFront`] is a tokio-rustls acceptor that
+//! presents the same certificate chain and copies the decrypted bytes to the
+//! hub. What it stands in for is only the TLS framing: the certificate, the
+//! hub, the token and the client are the production artefacts, so the code
+//! under test (the pin verifier, the CA persistence, the catalog reference) is
+//! exercised exactly as on an appliance. The nginx side is covered by
+//! `nix/nixos-modules/tests/ah-load-balancer-tls-modes-eval-test.nix`.
+//!
+//! The state and runtime directories are temp directories
 //! standing in for `/var/lib/ah` and `/run/ah-bootstrap`, because the
 //! production paths need root and the appliance's data volume; the `ah`
 //! binaries take them as `--state-dir` / `--runtime-dir`.
 
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_enroll_config::EnrollmentSource;
@@ -404,6 +434,442 @@ async fn test_login_with_bootstrap_token_enrolls_workstation() -> Result<()> {
     assert_eq!(
         login_json(&relogin, &log)?["auth"].as_str(),
         Some("api_key")
+    );
+
+    if let Some(mut child) = platform.server.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M2: TLS fingerprint pinning on an IP endpoint
+// ---------------------------------------------------------------------------
+
+/// An HTTPS endpoint on a loopback IP address in front of the hub: it presents
+/// the certificate chain in `chain_file` and forwards the decrypted bytes to
+/// `upstream`. Counts the connections whose TLS handshake completed, which is
+/// how a test shows that a refused client never got as far as sending a byte
+/// of HTTP.
+struct TlsFront {
+    addr: SocketAddr,
+    completed_handshakes: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TlsFront {
+    async fn start(chain_file: &Path, key_file: &Path, upstream: SocketAddr) -> Result<Self> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let chain: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut std::fs::read(chain_file)?.as_slice())
+                .collect::<Result<_, _>>()
+                .context("parse the certificate chain")?;
+        let key: PrivateKeyDer<'static> =
+            rustls_pemfile::private_key(&mut std::fs::read(key_file)?.as_slice())
+                .context("parse the private key")?
+                .context("the key file holds no private key")?;
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .context("TLS versions")?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .context("TLS server configuration")?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let completed_handshakes = Arc::new(AtomicUsize::new(0));
+        let counter = completed_handshakes.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    // A client that refuses the certificate never completes
+                    // the handshake, so this returns an error and nothing is
+                    // forwarded.
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut hub) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut hub).await;
+                });
+            }
+        });
+        Ok(Self {
+            addr,
+            completed_handshakes,
+            task,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+
+    fn handshakes(&self) -> usize {
+        self.completed_handshakes.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TlsFront {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The first certificate of a PEM chain, as a PEM file of its own (a chain
+/// that does not carry the root).
+fn write_leaf_only(chain_file: &Path, out: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(chain_file)?;
+    let end = "-----END CERTIFICATE-----";
+    let first = text.find(end).context("the chain holds no certificate")? + end.len();
+    std::fs::write(out, format!("{}\n", &text[..first]))?;
+    Ok(())
+}
+
+/// What `ah login` must not have left behind after a refusal.
+fn assert_workstation_untouched(user: &UserHost, log: &TestLog) -> Result<()> {
+    let config_path = user.ah_home.join("config.toml");
+    assert!(
+        ah_cli::server_catalog::load_catalog(&config_path)?.is_empty(),
+        "a refused claim writes no catalog entry; {}",
+        log.context()
+    );
+    for dir in ["certs", "keys"] {
+        let path = user.ah_home.join(dir);
+        let entries = std::fs::read_dir(&path).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(
+            entries,
+            0,
+            "a refused claim leaves {dir}/ empty; {}",
+            log.context()
+        );
+    }
+    Ok(())
+}
+
+/// The hub still holds its unredeemed verifier: the refused attempt consumed
+/// nothing.
+fn assert_hub_unclaimed(state_dir: &Path, log: &TestLog) {
+    assert!(
+        state_dir.join("bootstrap/bootstrap-token.hash").exists()
+            && !state_dir.join("bootstrap/redeemed.marker").exists(),
+        "a refused claim must leave the token unredeemed; {}",
+        log.context()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+
+    // --- First boot, internal-ca mode: the real commands ---------------------
+    let admin_home = root.join("hub-admin-home");
+    std::fs::create_dir_all(&admin_home)?;
+    let tls = std::process::Command::new(ah_bin())
+        .args([
+            "server",
+            "tls-internal",
+            "--print-fingerprint",
+            "--tls-san",
+            "127.0.0.1",
+        ])
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .env("HOME", &admin_home)
+        .env("AH_HOME", &admin_home)
+        .env_remove("AH_HUB_STATE_DIR")
+        .env_remove("AH_TLS_SANS")
+        .stdin(Stdio::null())
+        .output()
+        .context("run ah server tls-internal")?;
+    assert!(
+        tls.status.success(),
+        "tls-internal must succeed: {}",
+        String::from_utf8_lossy(&tls.stderr)
+    );
+    let fingerprint = String::from_utf8_lossy(&tls.stdout).trim().to_string();
+    assert_eq!(fingerprint.len(), 64, "a SHA-256 in hex: {fingerprint}");
+    let tls_dir = state_dir.join("identity/tls-internal");
+    let root_ca = tls_dir.join("root-ca.crt");
+    let init = run_bootstrap_token(
+        &root,
+        &state_dir,
+        &runtime_dir,
+        &[
+            "--init",
+            "--tls-ca-cert-file",
+            root_ca.to_str().context("utf-8 path")?,
+        ],
+        &mut log,
+    )?;
+    assert!(
+        init.status.success(),
+        "--init must succeed; {}",
+        log.context()
+    );
+    let shown = run_bootstrap_token(&root, &state_dir, &runtime_dir, &[], &mut log)?;
+    let token = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+    assert!(
+        token.ends_with(&format!("_fp_{fingerprint}")),
+        "internal-ca mode embeds the root's SPKI fingerprint in the token: {token}"
+    );
+
+    // --- The hub, and three HTTPS endpoints on a loopback IP ----------------
+    let mut platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[],
+        },
+    )
+    .await?;
+    let upstream: SocketAddr = platform
+        .rest_base
+        .trim_start_matches("http://")
+        .parse()
+        .context("the hub's REST address")?;
+    let chain = tls_dir.join("server-chain.crt");
+    let key = tls_dir.join("server.key");
+    let genuine = TlsFront::start(&chain, &key, upstream).await?;
+
+    // Another hub's internal CA: well-formed, SAN 127.0.0.1, different root.
+    let other_dir = root.join("other-tls");
+    ah_rest_server::tls_internal::ensure_internal_tls(&other_dir, &["127.0.0.1".to_string()])?;
+    let impostor = TlsFront::start(
+        &other_dir.join("server-chain.crt"),
+        &other_dir.join("server.key"),
+        upstream,
+    )
+    .await?;
+    // The right server certificate, sent without the root that vouches for it.
+    let leaf_only_chain: PathBuf = root.join("leaf-only.crt");
+    write_leaf_only(&chain, &leaf_only_chain)?;
+    let rootless = TlsFront::start(&leaf_only_chain, &key, upstream).await?;
+
+    // Control: the endpoint is a genuine HTTPS server that no system root
+    // vouches for, so a client that trusts only the system roots refuses it.
+    assert!(
+        reqwest::Client::new()
+            .get(format!("{}/api/v1/executors", genuine.url()))
+            .send()
+            .await
+            .is_err(),
+        "the internal CA is unknown to the system trust store"
+    );
+
+    let user = UserHost::new(&root)?;
+    let _daemon_stop = DaemonStop(&user);
+    let claim = |server: String, token: String| {
+        // `--json` keeps stdout machine-readable; failures go to stderr.
+        move |user: &UserHost, log: &mut TestLog| {
+            user.run_ah(
+                &[
+                    "login",
+                    "--server",
+                    &server,
+                    "--bootstrap-token",
+                    &token,
+                    "--device-name",
+                    "workstation-1",
+                    "--json",
+                ],
+                log,
+            )
+        }
+    };
+
+    // --- Fail closed: another root ------------------------------------------
+    let refused = claim(impostor.url(), token.clone())(&user, &mut log)?;
+    assert!(!refused.status.success(), "{}", log.context());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("does not contain the root CA pinned"),
+        "the refusal names the pin: {stderr}"
+    );
+    assert!(
+        !stderr.contains(&token),
+        "the token is never echoed: {stderr}"
+    );
+    assert_eq!(
+        impostor.handshakes(),
+        0,
+        "the client abandoned the handshake"
+    );
+    assert_hub_unclaimed(&state_dir, &log);
+    assert_workstation_untouched(&user, &log)?;
+
+    // --- Fail closed: the right certificate, but no root in the chain -------
+    let refused = claim(rootless.url(), token.clone())(&user, &mut log)?;
+    assert!(!refused.status.success(), "{}", log.context());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("does not contain the root CA pinned"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(rootless.handshakes(), 0);
+    assert_hub_unclaimed(&state_dir, &log);
+
+    // --- Fail closed: the genuine endpoint, a token with another fingerprint --
+    let flipped = {
+        let mut bytes = fingerprint.clone().into_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
+        let wrong = String::from_utf8(bytes)?;
+        token.replace(&fingerprint, &wrong)
+    };
+    assert_ne!(flipped, token);
+    let refused = claim(genuine.url(), flipped)(&user, &mut log)?;
+    assert!(!refused.status.success(), "{}", log.context());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("does not contain the root CA pinned"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(genuine.handshakes(), 0, "no byte of HTTP reached the hub");
+    assert_hub_unclaimed(&state_dir, &log);
+    assert_workstation_untouched(&user, &log)?;
+
+    // --- Fail closed: a malformed pin ----------------------------------------
+    let malformed = token.replace(&fingerprint, "not-a-fingerprint");
+    let refused = claim(genuine.url(), malformed)(&user, &mut log)?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not a SHA-256 fingerprint"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_hub_unclaimed(&state_dir, &log);
+
+    // --- The match: the pin is verified and the claim succeeds ---------------
+    let login = claim(genuine.url(), token.clone())(&user, &mut log)?;
+    assert!(
+        login.status.success(),
+        "a matching pin must succeed; {}",
+        log.context()
+    );
+    assert!(genuine.handshakes() >= 1);
+    let json = login_json(&login, &log)?;
+    assert_eq!(json["auth"].as_str(), Some("bootstrap_token"));
+    assert_eq!(json["server"].as_str(), Some(genuine.url().as_str()));
+    let server_name = json["server_name"].as_str().context("server_name")?.to_string();
+    assert_eq!(server_name, format!("127.0.0.1-{}", genuine.addr.port()));
+
+    // The CA is stored under <config dir>/certs/<name>.crt and the catalog
+    // entry references it.
+    let config_path = user.ah_home.join("config.toml");
+    let catalog = ah_cli::server_catalog::load_catalog(&config_path)?;
+    let entry = catalog.get(&server_name).context("the catalog holds the hub")?;
+    assert_eq!(entry.url, genuine.url());
+    let ca_file = entry.ca_cert_file.clone().context("the entry references the pinned CA")?;
+    assert_eq!(
+        ca_file,
+        user.ah_home.join("certs").join(format!("{server_name}.crt"))
+    );
+    let saved = std::fs::read(&ca_file).context("the CA certificate was stored")?;
+    assert_eq!(
+        ah_rest_server::tls_internal::spki_sha256_hex_of_pem(&saved)?,
+        fingerprint,
+        "the stored certificate is the pinned root"
+    );
+    assert!(
+        !std::fs::read_to_string(&config_path)?.contains("BEGIN CERTIFICATE"),
+        "config.toml references the file; it does not embed the certificate"
+    );
+    let api_key_file = entry.api_key_file.clone().context("key file")?;
+    let api_key = std::fs::read_to_string(&api_key_file)?.trim().to_string();
+
+    // Later connections verify cleanly. Without the saved CA the endpoint is
+    // refused; with it the durable key authenticates over TLS.
+    let executors = format!("{}/api/v1/executors", genuine.url());
+    assert!(reqwest::Client::new().get(&executors).send().await.is_err());
+    let trusting = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(&saved)?)
+        .build()?;
+    assert_eq!(
+        trusting
+            .get(&executors)
+            .header(reqwest::header::AUTHORIZATION, format!("ApiKey {api_key}"))
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::OK,
+        "the stored root verifies the hub's certificate for the IP address"
+    );
+
+    // `ah login --server <name>` (the API-key exchange, over TLS verified
+    // against the catalog's CA) works from the saved entry.
+    let relogin = user.run_ah(&["login", "--server", &server_name, "--json"], &mut log)?;
+    assert!(
+        relogin.status.success(),
+        "a later login verifies the hub through the saved CA; {}",
+        log.context()
+    );
+    assert_eq!(
+        login_json(&relogin, &log)?["auth"].as_str(),
+        Some("api_key")
+    );
+
+    // The workstation's daemon trusts the CA too: it self-enrolls as the hub's
+    // first executor over the same HTTPS address.
+    wait_for_pid_file(&user.pid_file, READY_TIMEOUT, false).await.with_context(|| {
+        format!(
+            "`ah login` must spawn the per-user daemon; {}",
+            log.context()
+        )
+    })?;
+    let has_auto = wait_until(ENROLL_TIMEOUT, || {
+        user.registry()
+            .enrollments
+            .iter()
+            .any(|row| row.source == EnrollmentSource::Auto)
+    })
+    .await;
+    assert!(
+        has_auto,
+        "the daemon must self-enroll over the pinned HTTPS endpoint; registry={:?}; {}",
+        user.registry().enrollments,
+        log.context()
+    );
+    let registry = user.registry();
+    let auto = registry
+        .enrollments
+        .iter()
+        .find(|row| row.source == EnrollmentSource::Auto)
+        .expect("just asserted");
+    assert_eq!(auto.remote_server, genuine.url());
+    let pool = server_db(&platform.db_path).await?;
+    wait_for_claimed_gateway(&pool, ENROLL_TIMEOUT, &log).await?;
+
+    // --- Single use, still: the pin does not weaken redemption ---------------
+    let replay = claim(genuine.url(), token.clone())(&user, &mut log)?;
+    assert!(!replay.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay.stderr).contains("410"),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
     );
 
     if let Some(mut child) = platform.server.take() {
