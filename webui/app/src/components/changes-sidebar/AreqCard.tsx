@@ -263,7 +263,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="prose-measure line-clamp-3 cursor-pointer text-xs leading-relaxed text-secondary"
+                class="line-clamp-3 cursor-pointer text-xs leading-relaxed text-secondary"
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -276,7 +276,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`prose-measure space-y-1.5 text-xs leading-relaxed text-secondary outline-offset-2 ${editable()}`}
+              class={`space-y-1.5 text-xs leading-relaxed text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}

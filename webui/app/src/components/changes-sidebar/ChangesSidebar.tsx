@@ -550,7 +550,7 @@ function SpecSummaries(props: { groups: readonly ScopeGroup[] }): JSX.Element {
                   </Show>
                   <span class="flex-none text-[10px] text-muted">{group.label}</span>
                 </div>
-                <p class="prose-measure mt-0.5 text-xs text-secondary">{summary.summary}</p>
+                <p class="mt-0.5 text-xs text-secondary">{summary.summary}</p>
                 <Show when={summary.areqs.length > 0}>
                   <div class="mt-1 flex flex-wrap gap-1">
                     <For each={summary.areqs}>
@@ -667,7 +667,7 @@ function ImplementationByMilestone(props: {
                   <span class="flex-none text-[10px] text-muted">{m.status}</span>
                 </h4>
                 <Show when={m.implementationDetails}>
-                  <div class="prose-measure whitespace-pre-wrap text-xs leading-relaxed text-secondary">
+                  <div class="whitespace-pre-wrap text-xs leading-relaxed text-secondary">
                     {m.implementationDetails}
                   </div>
                 </Show>
@@ -787,7 +787,7 @@ function ChangesFilterPanel(props: {
 }
 
 const CARD_GRID = 'grid grid-cols-1 gap-2 @xl:grid-cols-2 @4xl:grid-cols-3 @7xl:grid-cols-4';
-/** The prose cards' grid: each card at the reading measure (--measure-prose in app.css). */
+/** The prose cards' grid: columns of at least --card-min, one below --card-split (app.css). */
 const PROSE_CARD_GRID = 'prose-card-grid';
 
 function SectionHeading(props: { children: JSX.Element; count: number }): JSX.Element {
