@@ -411,6 +411,9 @@ jobs:
       - name: Build portable ah-mcp-connector binary (bundled beside ah)
         run: just build-portable-ah-mcp-connector
 
+      - name: Build portable llm-api-proxy binary (bundled beside ah)
+        run: just build-portable-llm-api-proxy
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -451,9 +454,11 @@ jobs:
       #     bin/ah
       #     bin/oq
       #     bin/ah-mcp-connector
+      #     bin/llm-api-proxy
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
+      #     share/polkit-1/actions/org.agentharbor.approval.policy  (APR-AREQ6)
       # Run tarball creation inside nix develop to ensure tools like `file`
       # are available on NixOS runners.
       # Package the portable + musl-static CLI tarballs (logic in scripts/, run via
@@ -693,6 +698,9 @@ jobs:
       - name: Build portable ah-mcp-connector binary (bundled beside ah)
         run: just build-portable-ah-mcp-connector
 
+      - name: Build portable llm-api-proxy binary (bundled beside ah)
+        run: just build-portable-llm-api-proxy
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -711,6 +719,10 @@ jobs:
 
       - name: Create portable binaries tarball
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
+
+      # IS-M2: the agent-harbor/nixpkgs package repackages this tarball too.
+      - name: Verify portable tarball contents (IS-M2)
+        run: just verify-portable-linux-tarball-contents "${GITHUB_REF_NAME#v}" aarch64
 
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
