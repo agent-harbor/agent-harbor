@@ -133,6 +133,7 @@ pub mod mock_control_store;
 pub mod mock_dependencies;
 pub mod mock_spend_ledger;
 pub mod models;
+pub mod named_starting_point_maintenance;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;
