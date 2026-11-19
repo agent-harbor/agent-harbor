@@ -13,7 +13,9 @@
 //! * a REST request is in flight, counted until its response body has been
 //!   sent or dropped, so an open SSE stream counts
 //!   ([`DaemonActivity`] implements the REST server's
-//!   [`RequestActivityObserver`]);
+//!   [`RequestActivityObserver`]). The tray's own feed and polls, tagged
+//!   `X-AH-Client: tray`, never reach the observer: the REST middleware
+//!   excludes them (`ah_rest_server::request_activity::is_tray_traffic`);
 //! * an [`IdleHold`] reports a reason to stay up: a running session the
 //!   daemon's REST executor launched, or an active fleet enrollment
 //!   (the product owner's 2026-11-04 decision, "Enrolled stays up").
