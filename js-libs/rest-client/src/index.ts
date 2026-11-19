@@ -357,6 +357,7 @@ export type {
   LaunchExecutionProfile,
   LaunchCallerKind,
   ContractLlmPolicy,
+  ContractContraction,
   ContractRepository,
   ExecutionContract,
   ExecutionContractRecord,
