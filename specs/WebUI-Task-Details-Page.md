@@ -847,14 +847,14 @@ row, never two, in three groups as the reference design's footer
   important global shortcuts go to the left, changing contextual shortcuts
   go to the right." Following the stated rule, the bell is at the **left**
   edge (reading "right edge" as a slip; operator may revise).
-  - **Left (global):** the bell with its count, then `⌥] Next input` (the
-    shorter label; disabled when nothing waits), then `⌘N New conversation`
+  - **Left (global):** the bell with its count, then `⌥] Next in inbox` (disabled when nothing waits;
+    operator on "Next input": "very unclear"), then `⌘N New conversation`
     (Ctrl on Linux and Windows).
   - **Right-aligned (contextual):** the focused element's shortcut hints.
   - The "Your input needed" text and the Prev button leave the bar. Alt+[
     still goes to the previous item and is in the help.
   - **Narrow:** the contextual hints go first, then New conversation. The
-    bell and Next input stay.
+    bell and Next in inbox stay.
   - _Observed by:_ a component test of the order and the drop order; stories
     with 0, 1 and 12 waiting items.
 - _Observed by:_ a component test of the three groups and the absent items; a
