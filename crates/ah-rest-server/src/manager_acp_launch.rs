@@ -25,7 +25,8 @@ use ah_agents::agent_fork::acp_host::{AcpForkHost, AcpHostConfig};
 use async_trait::async_trait;
 
 use crate::manager_acp_host::{
-    AcpTurn, HostSessionRegistry, ManagerAcpAgent, ManagerAcpAgentStarter, StartedAgent,
+    AcpTurn, HostSessionRegistry, ManagerAcpAgent, ManagerAcpAgentStarter, ManagerSessionRecorder,
+    StartedAgent,
 };
 
 /// How long a stopping agent is given to exit after its stdin closes,
@@ -45,7 +46,7 @@ pub enum ManagerAcpAgentKind {
 }
 
 /// Starts the Manager's ACP agent with `ah agent start --acp-stdio`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AhAgentStartStarter {
     /// The `ah` binary.
     pub ah: PathBuf,
@@ -64,6 +65,9 @@ pub struct AhAgentStartStarter {
     /// The limit on one ACP request. The host bounds its own requests
     /// separately; this one only has to be no shorter than a fork's turn.
     pub request_timeout: Duration,
+    /// Makes the Manager session's row before the launch, which reads it
+    /// ([`ManagerSessionRecorder::open_manager`]); `None` makes none.
+    pub recorder: Option<Arc<dyn ManagerSessionRecorder>>,
 }
 
 impl AhAgentStartStarter {
@@ -144,6 +148,29 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
         if self.kind == ManagerAcpAgentKind::ClaudeCodeAcp {
             create_private_dir(&self.feed_state_dir(&session))?;
         }
+        if let Some(recorder) = &self.recorder {
+            recorder
+                .open_manager(&session)
+                .await
+                .map_err(|error| error.context("could not record the Manager session"))?;
+        }
+        match self.launch(&session).await {
+            Ok(started) => Ok(started),
+            Err(error) => {
+                // The row was made for a launch that did not happen.
+                if let Some(recorder) = &self.recorder {
+                    recorder.close(&session, ah_rest_api_contract::SessionStatus::Failed).await;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl AhAgentStartStarter {
+    /// Launch the process whose Manager session is `session`.
+    async fn launch(&self, session: &str) -> anyhow::Result<StartedAgent> {
+        let session = session.to_string();
         std::fs::create_dir_all(&self.log_dir).map_err(|error| {
             anyhow::anyhow!("could not create {}: {error}", self.log_dir.display())
         })?;
@@ -307,6 +334,7 @@ mod tests {
             feed_state_root: "/var/lib/ah/manager-acp-host".into(),
             log_dir: "/var/log/ah/manager-acp-host".into(),
             request_timeout: Duration::from_secs(1800),
+            recorder: None,
         }
     }
 

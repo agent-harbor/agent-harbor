@@ -678,6 +678,10 @@ fn command(repo: &Path) -> Command {
     #[cfg(test)]
     GIT_COMMANDS.with(|count| count.set(count.get() + 1));
     let mut command = Command::new("git");
+    // Git runs as the server's child: it gets none of the server's secrets
+    // (ah_core::server_secrets), and keeps everything else it needs (HOME,
+    // PATH, SSH_AUTH_SOCK, the locale); the GIT_* settings below follow.
+    ah_core::server_secrets::scrub_std(&mut command);
     command.stdin(std::process::Stdio::null());
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
     command
@@ -2006,6 +2010,64 @@ impl Inspection {
         events
     }
 
+    /// The merges a finalized inspection's checkout shows
+    /// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git"): for
+    /// every repository whose end was captured, a
+    /// `SessionPullRequestMergeObserved` event for each of `candidates` (the
+    /// session owner's open requests) whose repository is one of its remotes
+    /// and whose default branch, as the checkout last fetched it, contains
+    /// the request. A request is observed at most once, by the first
+    /// repository that shows it merged.
+    ///
+    /// Best effort per repository, like [`Self::badge_attribution`]: one that
+    /// cannot be read is logged and skipped.
+    pub(crate) fn badge_merge_observations(
+        &self,
+        candidates: &[ah_badge_attribution::MergeCandidate],
+    ) -> Vec<ah_rest_api_contract::SessionEvent> {
+        let timestamp = ah_badge_attribution::unix_now();
+        let mut pending: Vec<ah_badge_attribution::MergeCandidate> = candidates.to_vec();
+        let mut events = Vec::new();
+        for repository in &self.repositories {
+            if pending.is_empty() {
+                break;
+            }
+            if repository.capture_error.is_some() {
+                continue;
+            }
+            let Ok(repo) = repo_path(&self.workspace, &repository.path) else {
+                continue;
+            };
+            match ah_badge_attribution::merge_observations(
+                &self.session_id,
+                &repo,
+                &pending,
+                timestamp,
+            ) {
+                Ok(observed) => {
+                    pending.retain(|candidate| {
+                        !observed.iter().any(|event| {
+                            matches!(
+                                event,
+                                ah_rest_api_contract::SessionEvent::SessionPullRequestMergeObserved(e)
+                                    if e.repo_fingerprint == candidate.repo_fingerprint.as_bytes()
+                                        && e.forge_kind == candidate.forge_kind
+                                        && e.pr_number == candidate.number
+                            )
+                        })
+                    });
+                    events.extend(observed);
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    path = ?repository.path,
+                    "session repository merge observation unavailable"
+                ),
+            }
+        }
+        events
+    }
+
     /// Read the frozen end tree. Git symlink blobs are deliberately refused,
     /// matching the REST fallback's no-follow rule for live files.
     pub(crate) fn terminal_content(&self, path: &str) -> Result<Option<Vec<u8>>> {
@@ -2268,6 +2330,20 @@ pub async fn record_end(
     workspace: &Path,
     session_id: &str,
 ) -> Result<Vec<ah_rest_api_contract::SessionEvent>> {
+    let Some(winner) = finalize_end(store, workspace, session_id).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(tokio::task::spawn_blocking(move || winner.badge_attribution()).await?)
+}
+
+/// Record the session's end ([`record_end`]'s capture and publication) and
+/// return the finalized inspection when this call is the one that finalized
+/// it, `None` otherwise; the published end is pinned either way.
+async fn finalize_end(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    workspace: &Path,
+    session_id: &str,
+) -> Result<Option<Inspection>> {
     let cleanup_workspace = workspace.to_path_buf();
     let cleanup_id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -2276,11 +2352,11 @@ pub async fn record_end(
     .await??;
 
     let Some(expected) = store.inspection_load(session_id).await? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut inspection: Inspection = serde_json::from_str(&expected)?;
     if inspection.finalized {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     match inspection.status() {
         BaselineStatus::Ready => {}
@@ -2323,17 +2399,77 @@ pub async fn record_end(
         )
         .await?;
     let Some(winner) = load(store, session_id).await? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    tokio::task::spawn_blocking(move || -> Result<Vec<ah_rest_api_contract::SessionEvent>> {
+    tokio::task::spawn_blocking(move || -> Result<Option<Inspection>> {
         winner.pin()?;
-        Ok(if won && winner.finalized {
-            winner.badge_attribution()
-        } else {
-            Vec::new()
-        })
+        Ok((won && winner.finalized).then_some(winner))
     })
     .await?
+}
+
+/// The session owner's requests that no session has seen merged yet, as
+/// merge candidates for the finalizing session's checkout
+/// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git"): the
+/// requests the owner's sessions opened, folded from their stored events as
+/// the ledger folds them ([`ah_analytics::open_pull_requests`]). Best
+/// effort: a store that cannot read them yields none, and the session's
+/// finalization goes on.
+async fn open_badge_requests<S>(
+    store: &S,
+    session_id: &str,
+) -> Vec<ah_badge_attribution::MergeCandidate>
+where
+    S: crate::models::SessionStore + ?Sized,
+{
+    let sessions = match store.badge_owner_session_events(session_id).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(
+                session_id,
+                "could not read the session owner's open requests: {error:#}"
+            );
+            return Vec::new();
+        }
+    };
+    let observations: Vec<ah_analytics::BadgeObservations> = sessions
+        .iter()
+        .map(|(id, events)| ah_analytics::ledger_observations(id, events))
+        .collect();
+    ah_analytics::open_pull_requests(&observations)
+        .into_iter()
+        .filter_map(|request| {
+            Some(ah_badge_attribution::MergeCandidate {
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::parse(&request.forge_kind)?,
+                repo_fingerprint: request.repo_fingerprint,
+                number: request.pr_number,
+                head_sha: request.head_sha,
+            })
+        })
+        .collect()
+}
+
+/// [`record_end`], and for the call that finalized the inspection also the
+/// merges of the session owner's open requests that its checkout shows
+/// ([`Inspection::badge_merge_observations`]), after the attribution events.
+async fn record_end_with_merges<S>(
+    store: &S,
+    workspace: &Path,
+    session_id: &str,
+) -> Result<Vec<ah_rest_api_contract::SessionEvent>>
+where
+    S: ah_local_db::session_git_state::Store + crate::models::SessionStore + ?Sized,
+{
+    let Some(winner) = finalize_end(store, workspace, session_id).await? else {
+        return Ok(Vec::new());
+    };
+    let candidates = open_badge_requests(store, session_id).await;
+    Ok(tokio::task::spawn_blocking(move || {
+        let mut events = winner.badge_attribution();
+        events.extend(winner.badge_merge_observations(&candidates));
+        events
+    })
+    .await?)
 }
 
 /// Record `session`'s Git inspection: its baseline while it runs, its end
@@ -2358,7 +2494,7 @@ where
         return;
     }
     let result = if session.status.is_terminal() {
-        match record_end(store, workspace, &session.id).await {
+        match record_end_with_merges(store, workspace, &session.id).await {
             Ok(events) => {
                 for event in events {
                     if let Err(error) = store.add_session_event(&session.id, event).await {
@@ -2384,6 +2520,58 @@ mod tests {
     use ah_local_db::session_git_state::Store;
     use ah_process_output::ReliableOutput;
     use std::io::Write;
+
+    /// The session's Git commands inherit none of the server's secrets, and
+    /// keep what Git needs from the server's environment.
+    #[test]
+    fn a_session_git_command_inherits_no_server_secret() {
+        let git = command(Path::new("."));
+        assert!(
+            ah_core::server_secrets::command_is_scrubbed(&git),
+            "a session Git command inherits the server's secrets"
+        );
+        for kept in ["HOME", "PATH", "SSH_AUTH_SOCK", "LANG"] {
+            assert!(
+                !git.get_envs().any(|(name, value)| name == kept && value.is_none()),
+                "{kept} is removed from Git's environment"
+            );
+        }
+    }
+
+    /// What a real Git child of this process sees: an alias that runs `env`
+    /// prints the environment Git was started with.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_real_session_git_child_holds_no_server_secret() {
+        let repo = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(repo.path())
+            .reliable_output()
+            .unwrap();
+        assert!(init.status.success());
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_VAULT_PASSPHRASE", "planted-passphrase");
+            std::env::set_var("AH_SHIELD_SECRET", "planted-shield");
+            std::env::set_var("AH_SESSION_ID", "kept-session");
+        }
+        let output = command(repo.path())
+            .args(["-c", "alias.environment=!env", "environment"])
+            .reliable_output()
+            .unwrap();
+        unsafe {
+            std::env::remove_var("AH_VAULT_PASSPHRASE");
+            std::env::remove_var("AH_SHIELD_SECRET");
+            std::env::remove_var("AH_SESSION_ID");
+        }
+        let seen = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            seen.contains("AH_SESSION_ID=kept-session"),
+            "vacuity: {seen}"
+        );
+        assert!(!seen.contains("planted"), "{seen}");
+    }
 
     struct Fixture {
         directory: tempfile::TempDir,

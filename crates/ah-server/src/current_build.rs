@@ -34,6 +34,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use crate::pidfile::{DaemonPidFile, ExecutableIdentity};
+
 /// The environment variable that names the host's activation store, as the
 /// Home Manager module and the systemd units set it.
 pub const ACTIVATION_STORE_ENV: &str = "AH_ACTIVATION_STORE";
@@ -397,49 +399,162 @@ pub enum Replacement {
 /// derive it.
 pub const RUNTIME_ROOT_ENV: &str = "AH_RUNTIME_ROOT";
 
-/// Whether the process `pid` runs the package this client would start: the
-/// same executable file (device and inode of `/proc/<pid>/exe`, which the
-/// kernel resolves to the binary actually running, past every wrapper
-/// script) and the same runtime root (`AH_RUNTIME_ROOT` in its
+/// The daemon's own `AH_RUNTIME_ROOT`, as it publishes it in its PID file
+/// ([`DaemonPidFile::runtime_root`]); `None` when unset or empty.
+pub fn own_runtime_root() -> Option<PathBuf> {
+    own_env_path(RUNTIME_ROOT_ENV)
+}
+
+/// The daemon's own `AH_ACTIVATION_STORE`, as it publishes it in its PID
+/// file ([`DaemonPidFile::activation_store`]); `None` when unset or empty.
+pub fn own_activation_store() -> Option<PathBuf> {
+    own_env_path(ACTIVATION_STORE_ENV)
+}
+
+/// The non-empty value of this process's environment variable `name`.
+fn own_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// Whether the daemon `daemon` describes runs the package this client would
+/// start: the same executable file (device and inode of `/proc/<pid>/exe`,
+/// which the kernel resolves to the binary actually running, past every
+/// wrapper script) and the same runtime root (`AH_RUNTIME_ROOT` in its
 /// `/proc/<pid>/environ`, against `client_runtime_root`, the value the
-/// client's spawn would pass). `None` where that cannot be read (another
-/// user's process, a pid of another namespace, not Linux).
+/// client's spawn would pass).
+///
+/// The kernel refuses those entries (`EACCES`) for a non-dumpable daemon
+/// (APR-AREQ6), even to a process of the same user. The daemon publishes
+/// both values in its PID file ([`DaemonPidFile::executable`],
+/// [`DaemonPidFile::runtime_root`]), and they stand in for an entry that is
+/// refused, provided the process runs as the client's user (the real uid in
+/// `/proc/<pid>/status`, which the kernel shows for any process): the kernel
+/// refuses the entries of another user's process too, and a stale PID file
+/// whose pid was reused by one must not speak for it. `None` where neither
+/// can be read (a pid of another namespace or of another user, a refused
+/// entry in a PID file that predates the fields, not Linux).
+///
+/// Trusting the published values trusts the PID file, which only the
+/// client's own user can write (it lives in that user's runtime directory):
+/// whoever can forge it can already run the client's own binaries as that
+/// user. A client keeps the daemon only while a daemon holds the instance
+/// lock, and keeping it means talking to that lock holder.
 ///
 /// The binary alone does not name the package: two Nix packages may wrap one
 /// unchanged binary with different libraries and sandbox tools, which the
 /// runtime root tells apart. A rebuilt binary is a new file (cargo and Nix
 /// write new inodes), so a stale development daemon is told apart too. A
 /// client with no runtime root (one run without its wrapper) never matches.
-pub fn runs_this_package(pid: u32, client_runtime_root: Option<&OsStr>) -> Option<bool> {
+pub fn runs_this_package(
+    daemon: &DaemonPidFile,
+    client_runtime_root: Option<&OsStr>,
+) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
-        let theirs = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
-        let ours = std::fs::metadata("/proc/self/exe").ok()?;
-        if theirs.dev() != ours.dev() || theirs.ino() != ours.ino() {
-            return Some(false);
-        }
-        let Some(client_root) = client_runtime_root.filter(|root| !root.is_empty()) else {
-            return Some(false);
-        };
-        let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-        let prefix = format!("{RUNTIME_ROOT_ENV}=");
-        let daemon_root = environ
-            .split(|byte| *byte == 0)
-            .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-            .filter(|root| !root.is_empty());
-        Some(daemon_root.is_some_and(|daemon_root| {
-            same_file_path(
-                Path::new(OsStr::from_bytes(daemon_root)),
-                Path::new(client_root),
-            )
-        }))
+        let pid = daemon.pid;
+        compare_package(
+            ProcessView {
+                executable: ExecutableIdentity::of_path(Path::new(&format!("/proc/{pid}/exe"))),
+                environ: &|| std::fs::read(format!("/proc/{pid}/environ")),
+                same_user: &|| runs_as_this_user(pid),
+            },
+            daemon,
+            ExecutableIdentity::of_current_process()?,
+            client_runtime_root,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (pid, client_runtime_root);
+        let _ = (daemon, client_runtime_root);
         None
+    }
+}
+
+/// Whether process `pid` runs as this process's user: the real uid on the
+/// `Uid:` line of `/proc/<pid>/status` (proc_pid_status(5)), which the kernel
+/// shows for a non-dumpable process too. Not the owner of `/proc/<pid>`,
+/// which is root for a non-dumpable process (proc(5)).
+#[cfg(target_os = "linux")]
+fn runs_as_this_user(pid: u32) -> bool {
+    // SAFETY: getuid(2) has no preconditions.
+    let own_uid = unsafe { libc::getuid() };
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|uids| uids.split_whitespace().next())
+            .and_then(|uid| uid.parse::<u32>().ok())
+            == Some(own_uid)
+    })
+}
+
+/// What a client read of a daemon process through `/proc`: its executable's
+/// identity and, read only when needed, its environment block and whether it
+/// runs as the client's user.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ProcessView<'a> {
+    executable: std::io::Result<ExecutableIdentity>,
+    environ: &'a dyn Fn() -> std::io::Result<Vec<u8>>,
+    same_user: &'a dyn Fn() -> bool,
+}
+
+/// [`runs_this_package`] over what was read of the process (`process`), the
+/// PID file it published (`daemon`) and the client's own executable
+/// (`ours`). Separate so that tests can refuse the `/proc` reads.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compare_package(
+    process: ProcessView<'_>,
+    daemon: &DaemonPidFile,
+    ours: ExecutableIdentity,
+    client_runtime_root: Option<&OsStr>,
+) -> Option<bool> {
+    // A refusal the published identity may stand in for: that of a process
+    // of the client's own user (a non-dumpable daemon), not another user's.
+    let refused = |error: &std::io::Error| {
+        error.kind() == std::io::ErrorKind::PermissionDenied && (process.same_user)()
+    };
+    let theirs = match process.executable {
+        Ok(identity) => identity,
+        Err(error) if refused(&error) => daemon.executable?,
+        Err(_) => return None,
+    };
+    if theirs != ours {
+        return Some(false);
+    }
+    let Some(client_root) = client_runtime_root.filter(|root| !root.is_empty()) else {
+        return Some(false);
+    };
+    let daemon_root: Option<PathBuf> = match (process.environ)() {
+        Ok(environ) => runtime_root_in_environ(&environ),
+        // The published root is the one of the process the published
+        // executable names; a file that publishes none predates the fields,
+        // and one that publishes another file is not this process's.
+        Err(error) if refused(&error) => match daemon.executable {
+            Some(published) if published == theirs => daemon.runtime_root.clone(),
+            _ => return None,
+        },
+        Err(_) => return None,
+    };
+    Some(
+        daemon_root.is_some_and(|daemon_root| same_file_path(&daemon_root, Path::new(client_root))),
+    )
+}
+
+/// The non-empty `AH_RUNTIME_ROOT` in a `/proc/<pid>/environ` block.
+fn runtime_root_in_environ(environ: &[u8]) -> Option<PathBuf> {
+    let prefix = format!("{RUNTIME_ROOT_ENV}=");
+    let root = environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+        .filter(|root| !root.is_empty())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(OsStr::from_bytes(root)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8_lossy(root).into_owned()))
     }
 }
 
@@ -624,15 +739,337 @@ mod tests {
         let client_root = Some(ours.as_os_str());
         let results: Vec<_> = children
             .iter()
-            .map(|child| runs_this_package(child.id(), client_root))
+            .map(|child| runs_this_package(&pid_file_of(child.id()), client_root))
             .collect();
-        let without_client_root = runs_this_package(children[0].id(), None);
+        let without_client_root = runs_this_package(&pid_file_of(children[0].id()), None);
         for child in &mut children {
             let _ = child.kill();
             let _ = child.wait();
         }
         assert_eq!(results, [Some(true), Some(false), Some(false), Some(false)]);
         assert_eq!(without_client_root, Some(false));
+    }
+
+    /// A PID file that names `pid` and publishes nothing else, as one written
+    /// by a daemon that predates [`DaemonPidFile::executable`].
+    fn pid_file_of(pid: u32) -> DaemonPidFile {
+        DaemonPidFile {
+            pid,
+            ..Default::default()
+        }
+    }
+
+    const OURS: ExecutableIdentity = ExecutableIdentity {
+        device: 7,
+        inode: 42,
+    };
+
+    fn refused<T>() -> std::io::Result<T> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
+    /// `/proc/<pid>/exe` and `/proc/<pid>/environ` both refused, as for a
+    /// non-dumpable daemon (APR-AREQ6).
+    fn refused_process() -> ProcessView<'static> {
+        ProcessView {
+            executable: refused(),
+            environ: &refused::<Vec<u8>>,
+            same_user: &|| true,
+        }
+    }
+
+    fn publishing(
+        executable: Option<ExecutableIdentity>,
+        runtime_root: Option<&Path>,
+    ) -> DaemonPidFile {
+        DaemonPidFile {
+            pid: 1234,
+            executable,
+            runtime_root: runtime_root.map(Path::to_path_buf),
+            ..Default::default()
+        }
+    }
+
+    /// Issue `2026-11-17-a-client-cannot-tell-that-a-non-dumpable-daemon-runs-its-own-package`:
+    /// when `/proc` refuses, the identity the daemon published in its PID
+    /// file decides, so a non-dumpable daemon of the client's own package is
+    /// the same package, and with no current build it is kept.
+    #[test]
+    fn a_refused_proc_falls_back_to_the_published_identity_of_the_same_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pkg");
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon = publishing(Some(OURS), Some(&root));
+        let same = compare_package(refused_process(), &daemon, OURS, Some(root.as_os_str()));
+        assert_eq!(same, Some(true));
+        assert_eq!(
+            decide_replacement(
+                &CurrentLookup::None,
+                "0.6.16|bin:/pkg/bin/ah:1:2:3:4:5",
+                Some(Path::new("/pkg/bin/.ah-wrapped")),
+                same.unwrap_or(false),
+            ),
+            Replacement::KeepSamePackage
+        );
+    }
+
+    /// The published identity is compared as `/proc` would be: another
+    /// binary, another runtime root, a daemon without one, or a client
+    /// without one is not the same package.
+    #[test]
+    fn a_refused_proc_with_a_mismatched_published_identity_is_another_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        let other_binary = ExecutableIdentity {
+            device: OURS.device,
+            inode: OURS.inode + 1,
+        };
+        let client_root = Some(ours.as_os_str());
+        let cases = [
+            (
+                "another binary",
+                publishing(Some(other_binary), Some(&ours)),
+                client_root,
+            ),
+            (
+                "another runtime root",
+                publishing(Some(OURS), Some(&theirs)),
+                client_root,
+            ),
+            (
+                "a daemon without a runtime root",
+                publishing(Some(OURS), None),
+                client_root,
+            ),
+            (
+                "a client without a runtime root",
+                publishing(Some(OURS), Some(&ours)),
+                None,
+            ),
+        ];
+        for (case, daemon, client_root) in cases {
+            assert_eq!(
+                compare_package(refused_process(), &daemon, OURS, client_root),
+                Some(false),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            decide_replacement(
+                &CurrentLookup::None,
+                "0.6.16|bin:/pkg/bin/ah:1:2:3:4:5",
+                Some(Path::new("/pkg/bin/.ah-wrapped")),
+                false,
+            ),
+            Replacement::Replace
+        );
+    }
+
+    /// A refused `/proc` with a PID file that predates the published
+    /// identity cannot be decided, as before; neither can a refused process of
+    /// another user, or an error other than a refusal (a pid of another
+    /// namespace), whatever the file publishes.
+    /// A readable `/proc` still decides over what the file publishes.
+    #[test]
+    fn the_published_identity_stands_in_only_for_a_refused_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        let client_root = Some(ours.as_os_str());
+        assert_eq!(
+            compare_package(refused_process(), &pid_file_of(1234), OURS, client_root),
+            None,
+            "a PID file without the fields"
+        );
+        // The kernel refuses another user's process too; a stale PID file
+        // whose pid that process reused does not speak for it.
+        let another_users = ProcessView {
+            same_user: &|| false,
+            ..refused_process()
+        };
+        assert_eq!(
+            compare_package(
+                another_users,
+                &publishing(Some(OURS), Some(&ours)),
+                OURS,
+                client_root
+            ),
+            None,
+            "another user's process"
+        );
+        let missing = ProcessView {
+            executable: Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            environ: &|| Err::<Vec<u8>, _>(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            same_user: &|| true,
+        };
+        assert_eq!(
+            compare_package(
+                missing,
+                &publishing(Some(OURS), Some(&ours)),
+                OURS,
+                client_root
+            ),
+            None,
+            "a pid /proc does not show"
+        );
+        let environ = format!("PATH=/bin\0{RUNTIME_ROOT_ENV}={}\0", theirs.display()).into_bytes();
+        let readable = ProcessView {
+            executable: Ok(OURS),
+            environ: &move || Ok::<_, std::io::Error>(environ.clone()),
+            same_user: &|| true,
+        };
+        assert_eq!(
+            compare_package(
+                readable,
+                &publishing(Some(OURS), Some(&ours)),
+                OURS,
+                client_root
+            ),
+            Some(false),
+            "the process's own environment over the published root"
+        );
+        // Only `environ` refused: the published root stands in only when the
+        // file publishes the very executable `/proc` showed.
+        let environ_refused = |executable| ProcessView {
+            executable: Ok(executable),
+            environ: &refused::<Vec<u8>>,
+            same_user: &|| true,
+        };
+        assert_eq!(
+            compare_package(
+                environ_refused(OURS),
+                &publishing(Some(OURS), Some(&ours)),
+                OURS,
+                client_root
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            compare_package(environ_refused(OURS), &pid_file_of(1234), OURS, client_root),
+            None,
+            "a PID file without the fields"
+        );
+    }
+
+    /// A real non-dumpable daemon stand-in: a child running this test binary
+    /// makes itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) and then
+    /// publishes the identity a daemon writes into its PID file. A client of
+    /// the same package recognizes it, whether or not the kernel refuses its
+    /// `/proc` entries; an unprivileged run also checks that it refuses them,
+    /// so the published identity is what decided.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_dumpable_child_of_this_package_runs_this_package() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        let mut child = std::process::Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "current_build::tests::helper_non_dumpable_publish_and_wait",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RUNTIME_ROOT_ENV, &ours)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The libtest harness prints its own text around the helper's, on the
+        // same line (`test <name> ... PIDFILE {…}`), so the marker is looked
+        // for anywhere in a line. The read runs on its own thread, bounded: a
+        // helper that never publishes waits on its stdin, which this test
+        // holds open, and would otherwise hang the test.
+        let stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some((_, json)) = line.split_once("PIDFILE ") {
+                    let _ = sender.send(serde_json::from_str::<DaemonPidFile>(json).ok());
+                    return;
+                }
+            }
+            let _ = sender.send(None);
+        });
+        let published = receiver.recv_timeout(std::time::Duration::from_secs(60)).ok().flatten();
+        if published.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let published = published.expect("the helper publishes its PID file");
+        let same = runs_this_package(&published, Some(ours.as_os_str()));
+        let other_root = runs_this_package(&published, Some(theirs.as_os_str()));
+        let unpublished = runs_this_package(&pid_file_of(published.pid), Some(ours.as_os_str()));
+        let exe_read =
+            ExecutableIdentity::of_path(Path::new(&format!("/proc/{}/exe", published.pid)));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(published.pid, child.id());
+        // Without CAP_SYS_PTRACE the kernel refuses the non-dumpable child's
+        // `/proc/<pid>/exe`, so the published identity is what decided: a PID
+        // file without it cannot be decided at all.
+        if !has_cap_sys_ptrace() {
+            assert_eq!(
+                exe_read.map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::PermissionDenied)
+            );
+            assert_eq!(unpublished, None);
+        }
+        assert_eq!(
+            published.executable,
+            ExecutableIdentity::of_current_process()
+        );
+        assert_eq!(published.runtime_root.as_deref(), Some(ours.as_path()));
+        assert_eq!(same, Some(true));
+        assert_eq!(other_root, Some(false));
+    }
+
+    /// Whether this process has `CAP_SYS_PTRACE` (bit 19 of `CapEff` in
+    /// `/proc/self/status`), which lets it read a non-dumpable process's
+    /// `/proc` entries.
+    #[cfg(target_os = "linux")]
+    fn has_cap_sys_ptrace() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let effective = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .map(|caps| u64::from_str_radix(caps.trim(), 16).unwrap())
+            .unwrap();
+        // capability(7): CAP_SYS_PTRACE is capability number 19.
+        const CAP_SYS_PTRACE: u32 = 19;
+        effective & (1 << CAP_SYS_PTRACE) != 0
+    }
+
+    /// Helper process for [`a_non_dumpable_child_of_this_package_runs_this_package`]:
+    /// becomes non-dumpable, prints the identity fields a daemon publishes,
+    /// and waits until its stdin closes. Ignored, so it never runs on its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "helper process of a_non_dumpable_child_of_this_package_runs_this_package"]
+    fn helper_non_dumpable_publish_and_wait() {
+        // SAFETY: `prctl(PR_SET_DUMPABLE)` takes only integer arguments and
+        // touches no memory of this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        let published = DaemonPidFile {
+            pid: std::process::id(),
+            executable: ExecutableIdentity::of_current_process(),
+            runtime_root: own_runtime_root(),
+            ..Default::default()
+        };
+        let line = format!("\nPIDFILE {}\n", serde_json::to_string(&published).unwrap());
+        let mut stdout = std::io::stdout();
+        std::io::Write::write_all(&mut stdout, line.as_bytes()).unwrap();
+        std::io::Write::flush(&mut stdout).unwrap();
+        let mut sink = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut sink);
     }
 
     /// Helper process for [`runs_this_package_compares_the_binary_and_the_runtime_root`]:

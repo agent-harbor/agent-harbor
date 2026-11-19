@@ -30,12 +30,22 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+# NSP3: preparation end to end (`tests/nsp3_preparation_e2e.rs`): the shipped
+# cache backends, WA3's baselines on real ZFS through the snapshots daemon,
+# and a session's first command in the session sandbox.
+ah-cache-algebra = { workspace = true }
+ah-domain-types = { workspace = true }
 # WA3's contract preparation (`ah_execution_profiles::preparation`) is
 # tested here, where the plain Git adapter's binary is built
 # (`tests/wa3_contract_preparation.rs`), with the contract types it reads.
 ah-execution-profiles = { workspace = true }
+ah-fs-snapshots-daemon = { workspace = true }
+# NSP1: named starting-point definitions resolved through this adapter's
+# binary (`tests/nsp1_named_starting_points_e2e.rs`).
+ah-named-starting-points = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+ah-session-view = { workspace = true }
 # Locates `ah-materializer-conformance`, the suite's runner built by
 # `ah-project-materializer` (another package's binary).
 ah-test-paths = { workspace = true }
@@ -43,3 +53,6 @@ ci-skip-tracker = { workspace = true }
 nix = { workspace = true, features = ["sched"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sandbox-core = { workspace = true }

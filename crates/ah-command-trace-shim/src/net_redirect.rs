@@ -346,14 +346,18 @@ fn log_connect(requested: SocketAddr, redirected: Option<SocketAddr>, result: &s
     let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
-    let _ = writeln!(
-        file,
-        "{{\"event\":\"connect\",\"pid\":{},\"requested\":\"{}\",\"redirected\":{},\"result\":\"{}\"}}",
+    // One `write(2)` per line: the file is shared by every shimmed process of
+    // a launch, and `O_APPEND` keeps a single small write whole, while
+    // `writeln!` on a `File` may split a line into several writes that
+    // another process's line can land between.
+    let line = format!(
+        "{{\"event\":\"connect\",\"pid\":{},\"requested\":\"{}\",\"redirected\":{},\"result\":\"{}\"}}\n",
         std::process::id(),
         requested,
         redirected,
         result
     );
+    let _ = file.write_all(line.as_bytes());
 }
 
 #[cfg(test)]

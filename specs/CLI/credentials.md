@@ -117,8 +117,8 @@ DESCRIPTION
   vault objects. Runs the M2 provider login adapter (Codex, Grok, Gemini, Copilot, Cursor) over a
   CDP-driven tab: it types into the sign-in pages as a person would, follows the redirects, and
   reads the pages and cookies the adapter's contract names. The browser is launched with the login
-  posture (AutomationControlled off, no --enable-automation, a user agent without HeadlessChrome /
-  Electron tokens, login hosts outside any proxy). Only your own accounts, on this workstation, with
+  posture (AutomationControlled off, no --enable-automation, a user agent and client hints of a
+  regular browser, login hosts outside any proxy). Only your own accounts, on this workstation, with
   you present. Behaviour: [Credential-Automation.md § Product Path](../Credential-Automation.md#product-path-ah-credentials-login-m2).
 
   The page contracts are those of the hermetic vendor fixtures: a real vendor whose pages differ
@@ -1240,6 +1240,10 @@ the requirement is `MAS-AREQ8` of [Credentials-Management.md](../Credentials-Man
 `ah credentials note` is unchanged: a host-local free-text note, no state. `retire` is not a
 disable: it removes the secret from every device. As for the group's other verbs, `--json` is also
 accepted before the subcommand (`ah credentials --json disable <ACCOUNT>`).
+`enable --from-vault` takes the vault passphrase from `AH_VAULT_PASSPHRASE` or the prompt on a
+terminal, never from a flag (unlike `pull`'s `--passphrase`), registers the account through the
+registration `pull` runs, and `--dry-run` with it previews and changes nothing; `--force` with
+`--from-vault`, and `--dry-run` without it, are usage errors.
 `ah credentials list` shows a non-active account's standing in place of its status word, and
 `ah credentials status` shows it in place of its availability (`no: payment_expired since Nov 14,
 by operator: card expired`); both add `standing` to `--json`.

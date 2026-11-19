@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-harbor.com/starting-point-definition.v1.schema.json",
+  "title": "Named starting-point definition, version 1",
+  "description": "The JSON form of one [starting-points.<name>] table (specs/Named-Starting-Points.md, Definition). Whether the materializer is registered is decided against the registry, not by this schema.",
+  "type": "object",
+  "properties": {
+    "description": {
+      "type": "string"
+    },
+    "source": {
+      "$ref": "#/$defs/source"
+    },
+    "materializer": {
+      "$ref": "#/$defs/id"
+    },
+    "recipe": {
+      "$ref": "#/$defs/recipe"
+    },
+    "cache": {
+      "$ref": "#/$defs/cache"
+    },
+    "track": {
+      "description": "Repository id to the branches kept warm. Absent: the plan's track of each closure repository.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/tracked_branch"
+        },
+        "uniqueItems": true
+      }
+    }
+  },
+  "required": [
+    "source"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "id": {
+      "description": "A definition name, repository id, subset name or materializer id.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "workspace_id": {
+      "description": "A workspace identity: ws_ and a ULID (26 Crockford base-32 characters).",
+      "type": "string",
+      "pattern": "^ws_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "path_prefix": {
+      "description": "A path inside the repository: relative, '/'-separated, no empty, '.', '..' or '.git' component; one trailing '/' is allowed.",
+      "type": "string",
+      "pattern": "^[^/\\\\\u0000]+(/[^/\\\\\u0000]+)*/?$",
+      "not": {
+        "pattern": "(^|/)(\\.|\\.\\.|\\.git)(/|$)"
+      }
+    },
+    "tracked_branch": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "^(refs/|-)|[*?\\[\\s~^:\\\\]"
+      }
+    },
+    "source": {
+      "description": "The workspace and exactly one selection form.",
+      "type": "object",
+      "properties": {
+        "workspace": {
+          "$ref": "#/$defs/workspace_id"
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 1
+        },
+        "paths": {
+          "description": "Path prefixes of one repository. Focus-only in version 1 (NSP-AREQ11): the whole repository is present.",
+          "type": "object",
+          "properties": {
+            "repository": {
+              "$ref": "#/$defs/id"
+            },
+            "prefixes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/path_prefix"
+              },
+              "minItems": 1
+            },
+            "isolation": {
+              "const": "focus-only"
+            }
+          },
+          "required": [
+            "repository",
+            "prefixes"
+          ],
+          "additionalProperties": false
+        },
+        "subset": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": [
+        "workspace"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "repositories"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "paths"
+                ]
+              },
+              {
+                "required": [
+                  "subset"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "paths"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "repositories"
+                ]
+              },
+              {
+                "required": [
+                  "subset"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "subset"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "repositories"
+                ]
+              },
+              {
+                "required": [
+                  "paths"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "recipe": {
+      "type": "object",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "prefixItems": [
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ]
+          }
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "cache": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "composable",
+            "whole-workspace"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

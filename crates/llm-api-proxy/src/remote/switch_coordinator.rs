@@ -176,6 +176,10 @@ pub(crate) enum SwitchReason {
     /// The account is not active (disabled, retired, or its credential is
     /// held by another device): moved the same way (decision Q118).
     AccountInactive,
+    /// The operator moved the session (`POST /api/v1/sessions/{id}/account-
+    /// switch`, `specs/Remote-LLM-Proxy-Account-Selection.md` § Operator-
+    /// initiated switch): before any fault, for the session's next request.
+    Operator,
 }
 
 impl SwitchReason {
@@ -188,6 +192,7 @@ impl SwitchReason {
             Self::AuthFailure => "auth_failure",
             Self::AccountRemoved => "account_removed",
             Self::AccountInactive => "account_inactive",
+            Self::Operator => "operator",
         }
     }
 }
@@ -1070,6 +1075,7 @@ mod tests {
                 SwitchReason::AuthFailure,
                 SwitchReason::AccountRemoved,
                 SwitchReason::AccountInactive,
+                SwitchReason::Operator,
             ]
             .map(SwitchReason::as_str),
             [
@@ -1079,6 +1085,7 @@ mod tests {
                 "auth_failure",
                 "account_removed",
                 "account_inactive",
+                "operator",
             ]
         );
     }

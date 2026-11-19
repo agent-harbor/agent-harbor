@@ -1,0 +1,893 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The task details page's top bar, view switch and status bar after the
+ * redesign of 2026-11-18 (operator: "the header has gone overcrowded"), over
+ * the fake services, as the Storybook page story renders it:
+ *  - the breadcrumb has its workspace crumb, then the milestone ring that opens
+ *    the progress viewer, the priority light and the title (operator,
+ *    2026-11-19), the live agents, a divider and the share / IDE icons; the
+ *    branch is in the status bar (the copy-branch button is gone);
+ *  - the session's activity strip is the bar's top edge, above the row;
+ *  - the informational chips are in the status bar, the health chips only when
+ *    they have something to count;
+ *  - the Terminal view downloads the terminal's text, built in the browser.
+ */
+
+import { richFeedbackRequests } from '../../stories/fixtures/feedback';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { Suspense, createSignal } from 'solid-js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { StorybookProviders } from '../../stories/MockProviders';
+import {
+  createMockTaskDetailsServices,
+  defaultTaskDetailsFixture,
+  type TaskDetailsFixture,
+} from '../../stories/pages/task-details-mock-services';
+import {
+  createTaskDetailsPageVM,
+  terminalTranscriptText,
+  type TaskDetailsPageVM,
+} from '../task-details/task-details-page-vm';
+import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
+import type { TaskDetailsServices } from '../task-details/services';
+import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
+import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`the page reached the network: ${String(input)}`);
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function renderPage(
+  fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
+  tweak: (services: TaskDetailsServices) => void = () => undefined,
+) {
+  const navigated: string[] = [];
+  const services = createMockTaskDetailsServices(fixture, navigated);
+  tweak(services);
+  const history = createMemoryHistory();
+  history.set({ value: `/tasks/${fixture.taskId}` });
+  let vm: TaskDetailsPageVM | undefined;
+  render(() => (
+    <StorybookProviders>
+      <MemoryRouter history={history}>
+        <Route
+          path="/tasks/:id"
+          component={() => {
+            vm = createTaskDetailsPageVM(services);
+            return (
+              <Suspense fallback={<p data-testid="loading">loading</p>}>
+                <TaskDetailsPageView vm={vm} />
+              </Suspense>
+            );
+          }}
+        />
+      </MemoryRouter>
+    </StorybookProviders>
+  ));
+  return { navigated, history, vm: () => vm! };
+}
+
+describe('the task details top bar', () => {
+  it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const crumbs = within(header).getByTestId('task-details-header-crumbs');
+
+    // The workspace switcher is the first crumb; it lists the services' workspaces and switches.
+    const switcher = within(crumbs).getByTestId('workspace-switcher');
+    expect(
+      switcher.compareDocumentPosition(within(crumbs).getByTestId('session-breadcrumbs')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
+    expect(trigger.textContent).toContain('agent-harbor');
+    fireEvent.click(trigger);
+    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
+    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    fireEvent.click(within(list).getByText('Open Source'));
+    expect(trigger.textContent).toContain('Open Source');
+    // The services' template picker offers Create Workspace.
+    fireEvent.click(trigger);
+    expect(within(switcher).getByText('Create Workspace', { exact: false })).toBeTruthy();
+    fireEvent.click(trigger);
+
+    // No copy-branch button in the crumbs, and no branch in the status bar
+    // (the operator, 2026-11-19): the branch is the pie popup's.
+    expect(within(header).queryByTestId('copy-branch-button')).toBeNull();
+    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain(
+      'feature/oauth2',
+    );
+
+    // The pie in front of the task name (no progress bar) opens the milestones and sessions.
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    expect(
+      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
+    ).toBe('0.4');
+    expect(progress.textContent).not.toContain('2/5');
+    const crumbName = within(header)
+      .getByTestId('session-breadcrumbs')
+      .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    // Ring › priority › title.
+    const light = within(header).getByTestId('priority-light');
+    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      light.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // The title's ▾ lists the task's sessions.
+    expect(crumbName.getAttribute('title')).toBe('Sessions of this task');
+    expect(crumbName.getAttribute('aria-label')).toMatch(/: sessions of this task$/);
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    fireEvent.click(progress);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
+    let copied: string[] = [];
+    renderPage(defaultTaskDetailsFixture(), services => {
+      copied = (services.clipboard as unknown as { copied: string[] }).copied;
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    fireEvent.click(progress);
+    const viewer = await screen.findByTestId('task-progress-viewer');
+    // A popup in the pie's box, no full-screen backdrop.
+    expect(viewer.hasAttribute('data-anchored')).toBe(true);
+    expect(viewer.className).toContain('absolute');
+    expect(viewer.className).not.toContain('inset-0');
+    expect(progress.parentElement!.contains(viewer)).toBe(true);
+    expect(progress.getAttribute('aria-expanded')).toBe('true');
+    // The top row: the switch and the branch, not the task's title.
+    expect(within(viewer).getByTestId('task-progress-branch-name').textContent).toBe(
+      'feature/oauth2',
+    );
+    expect(viewer.textContent).not.toContain('Implement OAuth2');
+    const copy = within(viewer).getByTestId('task-progress-branch-copy');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));
+    expect(copied).toEqual(['feature/oauth2']);
+    // Escape closes it; so does a click outside.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+    fireEvent.click(progress);
+    await screen.findByTestId('task-progress-viewer');
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
+  });
+
+  it('drops the search completions under the box from the stand-in index, no modal', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const input = within(header).getByTestId('semantic-search-toggle-input');
+    await waitFor(() => expect((input as HTMLInputElement).disabled).toBe(false));
+    fireEvent.input(input, { target: { value: 'auth' } });
+    const list = await within(header).findByTestId('semantic-search-toggle-results', undefined, {
+      timeout: 3000,
+    });
+    await waitFor(() =>
+      expect(within(list).getAllByTestId('top-bar-search-result').length).toBeGreaterThan(0),
+    );
+    expect(screen.queryByTestId('semantic-search-panel')).toBeNull();
+  });
+
+  it("says when the clipboard refuses the pie popup's copy", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), clipboardRefuses: true });
+    const header = await screen.findByTestId('task-details-header');
+    fireEvent.click(await within(header).findByTestId('breadcrumb-progress'));
+    const copy = await screen.findByTestId('task-progress-branch-copy');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.textContent).toBe('Copy failed'));
+  });
+
+  it('puts the live agents right of the title, before the divider and the icons', async () => {
+    const base = defaultTaskDetailsFixture();
+    const session = (id: string, role: string) => ({
+      id,
+      role,
+      status: 'running',
+      started_at: '2026-01-26T10:22:00Z',
+      prompt: base.session.prompt,
+    });
+    renderPage({
+      ...base,
+      sessions: {
+        task_id: base.taskId,
+        total: 3,
+        sessions: [
+          session('mgr-1', 'manager'),
+          session(base.session.id, 'implementation'),
+          session('rev-sec', 'reviewer'),
+        ],
+      } as TaskDetailsFixture['sessions'],
+    });
+    const header = await screen.findByTestId('task-details-header');
+    const pill = await within(header).findByTestId('active-agents-row');
+    expect(within(header).getByTestId('session-breadcrumbs').contains(pill)).toBe(false);
+    const title = within(header)
+      .getByTestId('session-breadcrumbs')
+      .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
+    expect(title.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const divider = within(header).getByTestId('breadcrumb-actions-divider');
+    expect(pill.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      divider.compareDocumentPosition(within(header).getByTestId('breadcrumb-actions')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('ends the crumbs with share and IDE; the priority leads the title; the search stays on the right', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const controls = within(header).getByTestId('task-details-header-controls');
+    expect(within(controls).getByTestId('semantic-search-toggle')).toBeTruthy();
+    expect(within(controls).queryByTestId('share-button')).toBeNull();
+    expect(within(controls).queryByTestId('open-ide-button')).toBeNull();
+    expect(within(controls).queryByTestId('priority-light')).toBeNull();
+    const actions = await within(header).findByTestId('breadcrumb-actions');
+    // Outside the crumbs' nav, which clips sideways: their menus are never cut off.
+    expect(within(header).getByTestId('session-breadcrumbs').contains(actions)).toBe(false);
+    await waitFor(() => expect(within(actions).getByTestId('share-button')).toBeTruthy());
+    const ide = within(actions).getByTestId('open-ide-button');
+    expect(ide.getAttribute('aria-label')).toMatch(/^Open in IDE/);
+    expect(within(actions).queryByTestId('priority-light')).toBeNull();
+    const light = within(header).getByTestId('priority-light');
+    const share = within(actions).getByTestId('share-button');
+    // In order: priority, share, IDE; all 24 px.
+    const order = [light, share, ide];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    for (const control of order) expect(control.className).toContain('h-6');
+    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    for (const cls of [
+      'rounded',
+      'text-muted',
+      'hover:bg-surface-hover',
+      'focus-visible:ring-brand/60',
+    ]) {
+      expect(light.className.split(/\s+/)).toContain(cls);
+    }
+    // The editor stays reachable from the IDE icon's own caret.
+    fireEvent.click(within(actions).getByTestId('open-ide-editor-toggle'));
+    expect(within(actions).getByTestId('open-ide-editor-menu')).toBeTruthy();
+    // The fixture's timeline draws the strip, with a marker per event.
+    const strip = await within(header).findByTestId('task-details-activity-strip');
+    await waitFor(() => expect(within(strip).getByTestId('activity-strip')).toBeTruthy());
+    // Flush with the top of the page: the bar's first child, above the row.
+    const edge = within(header).getByTestId('task-details-header-edge');
+    expect(edge.getAttribute('data-placement')).toBe('top');
+    expect(header.firstElementChild).toBe(edge);
+    expect(
+      edge.compareDocumentPosition(within(header).getByTestId('task-details-header-main')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("offers Sign out in the menu only while signed in to a hub, as the app's Navbar", async () => {
+    const [signedIn, setSignedIn] = createSignal(false);
+    const { vm } = renderPage(undefined, services => {
+      services.platform = { ...services.platform, signedInToHub: signedIn };
+    });
+    await screen.findByTestId('task-details-header');
+    const names = () =>
+      vm()
+        .menuSections()
+        .flatMap(section => section.items.map(i => i.name));
+    expect(names()).not.toContain('Sign out');
+    setSignedIn(true);
+    expect(names()).toContain('Sign out');
+  });
+
+  it('without a plan or a branch, the breadcrumb has no progress and the status bar no branch', async () => {
+    const base = defaultTaskDetailsFixture();
+    const { milestones: _plan, ...withoutPlan } = base;
+    renderPage({ ...withoutPlan, session: { ...base.session, vcs: {} } });
+    const header = await screen.findByTestId('task-details-header');
+    await within(header).findByTestId('session-breadcrumbs');
+    expect(within(header).queryByTestId('breadcrumb-progress')).toBeNull();
+    expect(screen.queryByTestId('task-details-branch-name')).toBeNull();
+  });
+});
+
+describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-11-19)', () => {
+  it("heads the agent's rows with its name and the operator's with You, flush, every other row tinted", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    const feed = await screen.findByTestId('activity-timeline-scroll-container');
+    await waitFor(() =>
+      expect(within(feed).getAllByTestId('activity-card').length).toBeGreaterThan(3),
+    );
+    // No gaps between the rows: a transcript, not separate cards.
+    expect(feed.className).not.toMatch(/space-y-/);
+    // The feed's rows (the starting point leads them, outside the rows).
+    const cards = [
+      ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
+    ];
+    const senders = cards.map(
+      card => card.querySelector('[data-testid="card-sender"]')?.textContent,
+    );
+    expect(senders).toContain('Opus 4.7');
+    // The fallback type label (EDITED · …) is gone from the agent's rows.
+    for (const card of cards) {
+      if (['thought', 'ran', 'edited', 'read'].includes(card.getAttribute('data-card-type')!)) {
+        expect(card.querySelector('[data-testid="card-sender"]')?.textContent).toBe('Opus 4.7');
+      }
+    }
+    // Alternating tint, as in c09a6c019.
+    const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
+    expect(tinted.slice(0, 4)).toEqual([true, false, true, false]);
+  });
+
+  it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    const feed = await screen.findByTestId('activity-timeline-scroll-container');
+    const pipeline = await waitFor(() => {
+      const found = within(feed)
+        .getAllByTestId('command-display')
+        .find(display => display.textContent?.includes('grep'));
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    // The byte labels on the pipes: 1.2K out of cat, 186 out of grep.
+    expect(pipeline.querySelector('[title="1240 bytes"]')).toBeTruthy();
+    expect(pipeline.querySelector('[title="186 bytes"]')).toBeTruthy();
+  });
+});
+
+describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
+  it('leads with the view switch, centres the usage group, ends with the composer buttons and Go', async () => {
+    renderPage();
+    const row = await screen.findByTestId('instructions-bottom-row');
+    const tabs = within(row).getByTestId('center-view-tabs');
+    await waitFor(() =>
+      expect(
+        within(tabs)
+          .getAllByRole('tab')
+          .map(tab => tab.textContent?.trim()),
+      ).toEqual(['GUI', 'TUI', 'RAW LLM']),
+    );
+    const center = within(row).getByTestId('instructions-center');
+    const order = [
+      tabs,
+      within(center).getByTestId('usage-model'),
+      await within(center).findByTestId('status-chip-cost'),
+      await within(center).findByTestId('status-chip-context'),
+      within(row).getByTestId('composer-attach'),
+      within(row).getByTestId('composer-record'),
+      within(row).getByTestId('submit-button'),
+    ];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        `element ${i} precedes element ${i + 1}`,
+      ).toBeTruthy();
+    }
+    // One rounded chip: model | spend | context pie; the rate is in the popup.
+    const group = within(center).getByTestId('usage-chip-group');
+    expect(group.className).toContain('rounded-full');
+    expect(within(group).queryByTestId('status-chip-rate')).toBeNull();
+    // The context is a pie; its figure is the tooltip.
+    const context = within(group).getByTestId('status-chip-context');
+    expect(within(context).getByTestId('context-pie')).toBeTruthy();
+    expect(context.getAttribute('title')).toMatch(/% ctx$/);
+    expect(context.textContent).toBe('');
+    // The group is dropped on a narrow card, the halts chip before it (container queries).
+    expect(center.className).toContain('hidden');
+    expect(center.className).toContain('@min-[540px]:flex');
+    expect(row.className).toContain('flex-nowrap');
+    // The halts prevented are the group's, not the status bar's.
+    const halts = await within(row).findByTestId('usage-halts');
+    expect(halts.className).toContain('@min-[680px]:flex');
+    expect(halts.textContent).toContain('2 halts prevented');
+    expect(
+      screen.getByTestId('task-details-status-bar').querySelector('[data-testid^="status-chip-"]'),
+    ).toBeNull();
+    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain('halts');
+  });
+
+  it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, models: { multiModelSpend: true } });
+    const card = await screen.findByTestId('instructions-card');
+    await waitFor(() =>
+      expect(within(card).getByTestId('status-chip-cost').textContent).not.toBe('$ —'),
+    );
+    fireEvent.click(within(card).getByTestId('status-chip-cost'));
+    const popup = await screen.findByTestId('cost-popup');
+    const rows = await within(popup).findAllByTestId('spend-by-model-row');
+    expect(rows.map(row => row.textContent)).toEqual([
+      expect.stringContaining('Opus 4.7'),
+      expect.stringContaining('Haiku 4.5'),
+      expect.stringContaining('Sonnet 4.6'),
+    ]);
+    expect(rows[1]!.textContent).toContain('Explore: token storage');
+    // One per-model table: the summary's own "By model" section is not drawn too.
+    expect(within(popup).getAllByText(/^By model/)).toHaveLength(1);
+    // The choice of agents left the spend popup for the model dialog.
+    expect(within(popup).queryByTestId('composer-agents')).toBeNull();
+  });
+
+  it('shows the model as plain text when the server does not list the models', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), models: { unavailable: true } });
+    const model = await screen.findByTestId('usage-model');
+    expect(model.tagName).toBe('SPAN');
+    expect(model.getAttribute('aria-haspopup')).toBeNull();
+    fireEvent.click(model);
+    expect(screen.queryByTestId('model-switch-dialog')).toBeNull();
+  });
+
+  it("switches the model from the model's dialog; another agent asks to stop and resume first", async () => {
+    const holder: { switches?: string[] } = {};
+    renderPage(defaultTaskDetailsFixture(), services => {
+      holder.switches = (services.models as unknown as { switches: string[] }).switches;
+    });
+    const model = await screen.findByTestId('usage-model');
+    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    fireEvent.click(model);
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    // The session's agent software first, its models listed.
+    expect(
+      within(dialog).getByTestId('model-switch-agent-claude-code').getAttribute('aria-checked'),
+    ).toBe('true');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-sonnet-4-6'));
+    expect(within(dialog).getByTestId('model-switch-apply').textContent).toBe('Switch model');
+    fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
+    await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(holder.switches).toEqual(['model:claude-sonnet-4-6']);
+    await waitFor(() => expect(screen.getByTestId('usage-model').textContent).toBe('Sonnet 4.6'));
+
+    // Another agent software: a confirmation, then the stop-and-resume.
+    fireEvent.click(screen.getByTestId('usage-model'));
+    const again = await screen.findByTestId('model-switch-dialog');
+    fireEvent.click(within(again).getByTestId('model-switch-agent-codex'));
+    expect(within(again).getByTestId('model-switch-agent-note')).toBeTruthy();
+    fireEvent.click(within(again).getByTestId('model-switch-apply'));
+    const confirm = await within(again).findByTestId('model-switch-confirm');
+    expect(confirm.textContent).toContain('stopped');
+    expect(confirm.textContent).toContain('resumed under Codex');
+    expect(confirm.textContent).toContain('fidelity');
+    expect(holder.switches).toHaveLength(1);
+    fireEvent.click(within(again).getByTestId('model-switch-apply'));
+    await waitFor(() => expect(screen.queryByTestId('model-switch-dialog')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(holder.switches).toEqual(['model:claude-sonnet-4-6', 'agent:codex/gpt-5.2-codex']);
+  });
+
+  it('keeps the model dialog open and says why when the switch fails', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), models: { switchFails: 'the agent refused' } });
+    const model = await screen.findByTestId('usage-model');
+    await waitFor(() => expect(model.textContent).toBe('Opus 4.7'));
+    fireEvent.click(model);
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    fireEvent.click(within(dialog).getByTestId('model-switch-model-claude-haiku-4-5'));
+    fireEvent.click(within(dialog).getByTestId('model-switch-apply'));
+    const alert = await within(dialog).findByTestId('model-switch-error', undefined, {
+      timeout: 3000,
+    });
+    expect(alert.textContent).toContain('the agent refused');
+    expect(screen.getByTestId('usage-model').textContent).toBe('Opus 4.7');
+  });
+
+  it('attaches picked files and recorded voice clips as chips, and sends them with the message', async () => {
+    const { vm } = renderPage();
+    const row = await screen.findByTestId('instructions-bottom-row');
+    const input = screen.getByTestId('composer-file-input') as HTMLInputElement;
+    const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() => expect(screen.getAllByTestId('composer-attachment')).toHaveLength(1));
+    expect(screen.getByTestId('composer-attachment').textContent).toContain('notes.txt');
+    // Record, then stop: the clip is attached.
+    fireEvent.click(within(row).getByTestId('composer-record'));
+    await waitFor(() =>
+      expect(within(row).getByTestId('composer-record').getAttribute('aria-pressed')).toBe('true'),
+    );
+    fireEvent.click(within(row).getByTestId('composer-record'));
+    await waitFor(() => expect(screen.getAllByTestId('composer-attachment')).toHaveLength(2));
+    const voice = screen
+      .getAllByTestId('composer-attachment')
+      .find(chip => chip.getAttribute('data-kind') === 'voice')!;
+    expect(voice.textContent).toContain('voice-1.wav');
+    // A chip can be removed.
+    fireEvent.click(within(voice).getByTestId('composer-attachment-remove'));
+    expect(screen.getAllByTestId('composer-attachment')).toHaveLength(1);
+    expect(
+      vm()
+        .composer.attachments()
+        .map(a => a.name),
+    ).toEqual(['notes.txt']);
+  });
+
+  it('collapses to its bottom row in the Terminal view', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'terminal' });
+    const host = await screen.findByTestId('instructions-card-host');
+    await waitFor(() => expect(host.hasAttribute('data-collapsed')).toBe(true));
+    expect(within(host).queryByTestId('instructions-input')).toBeNull();
+    expect(within(host).queryByTestId('submit-button')).toBeNull();
+    expect(within(host).getByTestId('center-view-tabs')).toBeTruthy();
+    fireEvent.click(within(host).getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(within(host).getByTestId('instructions-input')).toBeTruthy());
+  });
+
+  it('puts the downloads in the Share popup', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    fireEvent.click(await within(header).findByTestId('share-button'));
+    const downloads = within(header).getByTestId('share-downloads');
+    expect(within(downloads).getByTestId('export-markdown-button')).toBeTruthy();
+    expect(within(downloads).getByTestId('export-html-button')).toBeTruthy();
+  });
+});
+
+describe("the task page's feedback requests (operator, 2026-11-19)", () => {
+  it('lists the open requests as rows at the top of the centre; a click opens the form over the feed, an answer removes the row', async () => {
+    renderPage();
+    const rows = await screen.findByTestId('feedback-requests');
+    const center = screen.getByTestId('task-details-activity-panel');
+    // The very top of the centre column, before the feed.
+    const feed = await screen.findByTestId('center-view-activity-host');
+    expect(center.contains(rows)).toBe(true);
+    expect(rows.compareDocumentPosition(feed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const question = within(rows).getByTestId('feedback-request-fb-rotation-window');
+    expect(within(rows).getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+    expect(question.textContent).toContain('How long may a rotated refresh token');
+    expect(question.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(question);
+    expect(question.getAttribute('aria-expanded')).toBe('true');
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    // An overlay that drops down from the rows: the feed below does not move.
+    expect(form.className).toContain('absolute');
+    expect(form.className).toContain('top-full');
+    expect(rows.className).toContain('relative');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
+    );
+    expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+  });
+
+  it('keeps the form open and says why when the answer is not recorded', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), feedbackRespondFails: 'the hub is unreachable' });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-window'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    const alert = await within(form).findByTestId('feedback-request-error');
+    expect(alert.textContent).toContain('the hub is unreachable');
+    expect(screen.getByTestId('feedback-request-fb-rotation-window')).toBeTruthy();
+  });
+
+  it('shows a failed answer on its row, and Retry sends it again', async () => {
+    renderPage({
+      ...defaultTaskDetailsFixture(),
+      feedbackRespondFails: 'the hub is unreachable',
+      feedbackRespondFailsTimes: 1,
+    });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-window'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
+      target: { value: 'Ten seconds.' },
+    });
+    fireEvent.click(within(form).getByTestId('feedback-response-submit'));
+    const rowError = await screen.findByTestId('feedback-request-row-error-fb-rotation-window');
+    expect(rowError.textContent).toContain('the hub is unreachable');
+    // Closing the form keeps the error on the row.
+    fireEvent.click(screen.getByTestId('feedback-request-fb-rotation-window'));
+    expect(screen.getByTestId('feedback-request-row-error-fb-rotation-window')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('feedback-request-retry-fb-rotation-window'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
+    );
+  });
+
+  it("opens a request's mockups full screen: arrows move between them, Escape closes", async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-signin-mockup'));
+    const form = screen.getByTestId('feedback-request-form-fb-signin-mockup');
+    const buttons = within(form).getAllByTestId('feedback-attachment-fullscreen');
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[1]!);
+    const box = await screen.findByTestId('image-lightbox');
+    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('2 / 2');
+    fireEvent.keyDown(document, { key: 'ArrowRight' });
+    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('1 / 2');
+    expect(within(box).getByTestId('image-lightbox-image').getAttribute('alt')).toBe(
+      'Mockup A: passkey first',
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('image-lightbox')).toBeNull();
+    // The request's form stays open behind it.
+    expect(screen.getByTestId('feedback-request-form-fb-signin-mockup')).toBeTruthy();
+  });
+
+  it("renders an agent's own HTML form in a sandboxed iframe", async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({ ...base, feedback: richFeedbackRequests(base.session.id) });
+    fireEvent.click(await screen.findByTestId('feedback-request-fb-rotation-policy'));
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-policy');
+    const frame = form.querySelector('iframe')!;
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(decodeURIComponent(frame.getAttribute('src')!)).toContain('<table>');
+  });
+
+  it('shows no rows without open requests', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), feedback: [] });
+    await screen.findByTestId('instructions-card-host');
+    expect(screen.queryByTestId('feedback-requests')).toBeNull();
+  });
+});
+
+describe("the task page's sidebars at the full width", () => {
+  it("maximizes the left sidebar in place from its toggle's double click and restores it: no navigation, the URL stays", async () => {
+    const { navigated, history } = renderPage();
+    const toggle = await screen.findByTestId('task-details-left-sidebar-toggle');
+    const shell = screen.getByTestId('task-details-shell');
+    const before = history.get();
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    fireEvent.dblClick(toggle);
+    expect(shell.getAttribute('data-expanded')).toBe('left');
+    // Widened, the sidebar shows the dashboard's cards.
+    expect(screen.getByTestId('left-sidebar').hasAttribute('data-cards')).toBe(true);
+    // Maximized, a (keyboard) click restores the normal width.
+    fireEvent.click(toggle);
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+    fireEvent.dblClick(toggle);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(navigated).toEqual([]);
+    expect(history.get()).toBe(before);
+  });
+
+  it('maximizes the Files view from the right toggle (Shift+Enter), with no full-width button', async () => {
+    renderPage();
+    const toggle = await screen.findByTestId('task-details-right-sidebar-toggle');
+    const shell = screen.getByTestId('task-details-shell');
+    expect(screen.queryByTestId('task-details-files-fullscreen')).toBeNull();
+    fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    // Maximized, Shift+Enter (the double click) hides it completely.
+    fireEvent.keyDown(toggle, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+  });
+
+  it('toggling the left sidebar while the Files view is maximized restores both', async () => {
+    renderPage();
+    const right = await screen.findByTestId('task-details-right-sidebar-toggle');
+    const shell = screen.getByTestId('task-details-shell');
+    fireEvent.keyDown(right, { key: 'Enter', shiftKey: true });
+    expect(shell.getAttribute('data-expanded')).toBe('right');
+    fireEvent.click(screen.getByTestId('task-details-left-sidebar-toggle'));
+    expect(shell.getAttribute('data-expanded')).toBeNull();
+    expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+    expect(screen.getByTestId('task-details-task-list-panel')).toBeTruthy();
+  });
+});
+
+/** The fake API, counting calls of the named methods before they answer. */
+function countReads(
+  api: TaskDetailsServices['api'],
+  counters: Record<string, () => void>,
+): TaskDetailsServices['api'] {
+  return new Proxy(api, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      const count = typeof property === 'string' ? counters[property] : undefined;
+      if (!count || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        count();
+        return (value as (...a: unknown[]) => unknown)(...args);
+      };
+    },
+  });
+}
+
+describe('the starting point (the operator, 2026-11-18: "The starting point is a timeline event")', () => {
+  it('is the first event of the activity timeline, with its build and image, read once', async () => {
+    let maintenanceReads = 0;
+    let imageGcReads = 0;
+    renderPage(defaultTaskDetailsFixture(), services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => maintenanceReads++,
+        getStartingPointImageGcStatus: () => imageGcReads++,
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    const feed = screen.getByTestId('activity-timeline-scroll-container');
+    // At the top: before every session event.
+    expect(
+      feed.querySelector('[data-testid="activity-card"]')?.getAttribute('data-card-type'),
+    ).toBe('started');
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    await waitFor(() =>
+      expect(within(event).getByTestId('starting-point-headline').textContent).toContain(
+        'build oauth2-build built',
+      ),
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).toContain('image');
+    // The fixture's cleanup has an unfinished intent: raised as pending.
+    expect(
+      within(event).getByTestId('starting-point-alert-image-cleanup').getAttribute('data-tone'),
+    ).toBe('pending');
+    // The build is healthy: not raised.
+    expect(within(event).queryByTestId('starting-point-alert-build')).toBeNull();
+    // The details the old chips' tooltips carried, behind the expand control.
+    fireEvent.click(within(event).getByTestId('card-expand-button'));
+    expect(within(event).getByTestId('starting-point-details').textContent).toContain(
+      'sha256:oauth2-layer4-selected',
+    );
+    // Read once for the session, not polled.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(maintenanceReads).toBe(1);
+    expect(imageGcReads).toBe(1);
+  });
+
+  it('does not wait on its build and image reads: the timeline and the event show while they are unanswered', async () => {
+    renderPage(defaultTaskDetailsFixture(), services => {
+      const never = () => new Promise<never>(() => undefined);
+      services.api = new Proxy(services.api, {
+        get(target, property, receiver) {
+          if (
+            property === 'getStartingPointBranchMaintenanceStatus' ||
+            property === 'getStartingPointImageGcStatus'
+          )
+            return never;
+          return Reflect.get(target, property, receiver) as unknown;
+        },
+      });
+    });
+    const event = await screen.findByTestId('starting-point-event');
+    expect(screen.getByTestId('activity-timeline-scroll-container')).toBeTruthy();
+    expect(screen.queryByTestId('loading')).toBeNull();
+    expect(within(event).getByTestId('starting-point-name').textContent).toBe(
+      'sp-oauth2-layer4-clean',
+    );
+    expect(within(event).getByTestId('starting-point-headline').textContent).not.toContain(
+      'build oauth2-build',
+    );
+  });
+
+  it('is absent, and nothing is read, for a session that did not start from one', async () => {
+    const fixture = defaultTaskDetailsFixture();
+    const {
+      baseSnapshot: _base,
+      startingPointSelection: _selection,
+      startingPointFallbackReason: _fallback,
+      ...plain
+    } = fixture.session;
+    let reads = 0;
+    renderPage({ ...fixture, session: plain as typeof fixture.session }, services => {
+      services.api = countReads(services.api, {
+        getStartingPointBranchMaintenanceStatus: () => reads++,
+        getStartingPointImageGcStatus: () => reads++,
+      });
+    });
+    await screen.findByTestId('activity-timeline-scroll-container');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(screen.queryByTestId('starting-point-event')).toBeNull();
+    expect(reads).toBe(0);
+  });
+});
+
+describe('the task details status bar', () => {
+  it('is one line without the agent, priority, starting-point and editor chips; health only when counted', async () => {
+    renderPage();
+    const status = await screen.findByTestId('task-details-status-bar');
+    const header = screen.getByTestId('task-details-header');
+    await within(status).findByTestId('inbox-item-strip');
+    // The agent is the chat's avatars, the priority the breadcrumb's light, the
+    // editor the IDE icon's caret; the starting point is the timeline's first event.
+    for (const id of [
+      'task-details-agent-badge',
+      'priority-control',
+      'task-details-starting-point-summary',
+      'open-ide-preference',
+      'open-ide-editor-select',
+    ]) {
+      expect(within(status).queryByTestId(id)).toBeNull();
+    }
+    expect(within(header).queryByTestId('task-details-starting-point-summary')).toBeNull();
+    expect(status.className).toContain('h-8');
+    // No halts and no snapshots in the fixture: neither chip.
+    expect(within(status).queryByTestId('task-health-chip-halts-prevented')).toBeNull();
+    expect(within(status).queryByTestId('task-health-chip-changes-recorded')).toBeNull();
+  });
+});
+
+describe('the Terminal view download', () => {
+  it('downloads the terminal text built from the recording', async () => {
+    const blobs: Blob[] = [];
+    // jsdom has no object URLs; record the blob instead.
+    Object.assign(URL, {
+      createObjectURL: (blob: Blob) => {
+        blobs.push(blob);
+        return 'blob:mock';
+      },
+      revokeObjectURL: () => undefined,
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const { vm } = renderPage();
+    await screen.findByTestId('task-details-status-bar');
+    await waitFor(() => expect(vm().focusedSessionId()).toBeTruthy());
+
+    await vm().handleTerminalTextExport();
+    expect(vm().exportError()).toBeNull();
+    expect(click).toHaveBeenCalled();
+    expect(blobs).toHaveLength(1);
+    // jsdom's Blob has no text(); read it the way a browser page could.
+    const text = await new Promise<string>(resolve => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.readAsText(blobs[0]!);
+    });
+    expect(text).toContain('$ npx vitest run tests/auth.test.ts');
+    expect(text.endsWith('Tests  12 passed (12)\n')).toBe(true);
+  });
+
+  it('says so when the terminal recorded no text', async () => {
+    const { vm } = renderPage({ ...defaultTaskDetailsFixture(), terminalLines: [] });
+    await screen.findByTestId('task-details-status-bar');
+    await waitFor(() => expect(vm().focusedSessionId()).toBeTruthy());
+    await vm().handleTerminalTextExport();
+    expect(vm().exportError()).toBe('The terminal recorded no text');
+  });
+
+  it('terminalTranscriptText trims trailing blanks and ends with one newline', () => {
+    expect(terminalTranscriptText(['a  ', 'b', '', '   '])).toBe('a\nb\n');
+    expect(terminalTranscriptText([])).toBe('\n');
+  });
+});
+
+describe('the RAW LLM view (TDP-AREQ24)', () => {
+  it('shows the session traffic in the centre column and collapses the card', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
+    const tab = await screen.findByTestId('center-view-tab-raw-llm');
+    await waitFor(() => expect(tab.getAttribute('role')).toBe('tab'));
+    expect(screen.queryByTestId('center-view-raw-llm')).toBeNull();
+    fireEvent.click(tab);
+    const center = await screen.findByTestId('center-view-raw-llm');
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+    // The recorded exchanges, listed by the shared traffic view.
+    await waitFor(() =>
+      expect(
+        within(center).getByLabelText('Exchanges').querySelectorAll('li').length,
+      ).toBeGreaterThan(1),
+    );
+    expect(within(center).queryByTestId('llm-traffic-empty')).toBeNull();
+    expect(screen.getByTestId('center-view-activity-host').hasAttribute('inert')).toBe(true);
+    expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(true);
+    // Back to GUI: the traffic stays mounted, hidden.
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(center.hasAttribute('inert')).toBe(true));
+    expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(false);
+  });
+});

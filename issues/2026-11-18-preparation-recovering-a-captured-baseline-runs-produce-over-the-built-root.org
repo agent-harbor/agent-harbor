@@ -1,0 +1,47 @@
+#+TITLE: Preparation recovering a captured but unpublished baseline runs produce over the built root
+
+* Issue
+  :PROPERTIES:
+  :status: open (latent with the shipped backends; to be resolved before another backend is wired, NSP8)
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =nsp3= (NSP3 review)
+  :area: crates/ah-named-starting-points/src/prepare.rs (=Preparer::prepare_locked=, =built_before=)
+  :END:
+
+* Observed
+
+  =Preparer::prepare_locked= skips materializing when the key's baseline id
+  already has a baseline record (=built_before=): the case of a pass that
+  crashed at the =before-publication= abort point, whose captured baseline
+  the next pass publishes. It still calls =produce= with that baseline's
+  root as =workspace_root=, and that root is the one the recipe already
+  built in. So in this recovery path =produce= runs over a root that holds
+  build outputs, which =specs/Named-Starting-Points.md= § "Preparation"
+  step 3 rules out ("over the freshly materialized sources, before the
+  recipe writes into the root: =produce= is deterministic only over its
+  inputs").
+
+  With the shipped backends it does not show. The whole-workspace default
+  knows an entry's identity before building and reuses an entry its store
+  holds, and the crashed pass produced that entry before it captured the
+  baseline. The composable backend's members are reused from
+  =member-artifacts/=, which the crashed pass wrote after each =produce=.
+  Only a backend that builds every time, or a store that lost the entry,
+  reaches the build: then the artifact's content would include the
+  recipe's outputs, and the record store would refuse it as a different
+  content digest for the same identity (fail-closed, not silent).
+
+* Expected
+
+  =produce= always runs over sources as the materializer left them: in the
+  recovery path, either over a fresh materialization into a scratch root,
+  or not at all when the backend still holds the artifact the crashed pass
+  produced (checked, not assumed). =e2e_nsp3_crash_at_the_new_stages= covers
+  the =before-publication= recovery with the shipped backend only.
+
+* Evidence
+
+  - =prepare.rs=: =let built_before = self.views.has_baseline(&baseline_id)?;=
+    guards =materialize= and =build_baseline=, but not =self.produce(…, &root)=.
+  - =crates/ah-cache-algebra/src/reference/mod.rs= =produce_whole= (reuse by
+    identity) and =produce_composable= (always builds).

@@ -1,0 +1,72 @@
+#+TITLE: The ACP client's daemon-client route loses its launch's daemon to the AH_HOME scrub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =aa57f5c3667= (=session-migration=), =nixos-ci-bare-001=, =e2e_goose_consent_round_trip= of =crates/ah-cli/tests/remote_agent_matrix.rs= traced from =/proc=
+  :area: =crates/ah-cli/src/agent/start.rs= (=INTERNAL_ENV_VARS= scrub, =RecordedAcpEventRoute::DaemonClient=); =crates/ah-tui/src/acp_client.rs= (=daemon_route_options=)
+  :related: found while fixing the goose consent cell's leaked daemon (its issue is resolved and deleted)
+  :END:
+
+* Observed
+
+  A recorded ACP launch (=ah agent record … -- ah agent start --agent acp=)
+  whose launcher runs with =AH_HOME= and =AH_DAEMON_PID_FILE= set (here the
+  test suite's run home, =~/.aht-…/run-…/ah-home/server.pid=) keeps the
+  daemon-client event route ("its task-manager socket is not the daemon's").
+  =ah agent start= then removes =AH_HOME=, =AH_DAEMON_PID_FILE=,
+  =AH_DAEMON_CONTROL_SOCK= and =AH_DAEMON_DB_PATH= from its own environment
+  (=INTERNAL_ENV_VARS=) before it starts the trusted =ah tui acp-client=, so the
+  ACP client resolves the platform default instead
+  (=$XDG_STATE_HOME/agent-harbor/server.pid=), finds no daemon there, and
+  starts a second daemon for its session events, while the session's recorder
+  reports to the launch's own daemon. The ACP client's environment still names
+  the launch's daemon in =AH_DAEMON_SPAWN_PID_FILE=, the recorder's spawn
+  route, which it does not consult for discovery.
+
+  On macOS the same cell's ACP client cannot start that second daemon at all:
+  its default state directory is =$HOME/Library/Application Support/agent-harbor=
+  of the launch's =HOME=, which the daemon's primary-state guard refuses under
+  the test harness ("refusing to start the daemon under the test harness: its
+  state directory … is the per-user primary state directory"), so all five
+  spawn attempts exit during initialisation and the client's session events
+  have no daemon to go to (m3, 2026-11-18, the cell still passes).
+
+  On Linux that second daemon has no =AH_HOME= or =AH_SOCKET_DIR= either, so
+  it binds its task-manager socket at the per-user default,
+  =$XDG_RUNTIME_DIR/ah/task-manager.sock= (seen on =nixos-ci-bare-001=:
+  "daemon recording aggregator listening path=/run/user/1004/ah/task-manager.sock"
+  from the goose cell's daemon), the takeover of
+  [[file:2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org][2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub]]
+  by another route. The matrix cells now give the local chain a runtime
+  directory under their throwaway home (=isolated_runtime_dir= in
+  =crates/ah-cli/tests/remote_agent_matrix.rs=), which keeps the test's
+  daemon off the developer's socket but does not route the events to the
+  launch's daemon.
+
+  Traced first-hand (=/proc= environments of the chain): the recorder and
+  =ah agent start= carry =AH_DAEMON_PID_FILE=/home/…/run-…/ah-home/server.pid=;
+  =ah tui acp-client= carries neither it nor =AH_HOME=, and logs "ACP client
+  task events take the daemon-client route" with
+  =pid_file=/tmp/.tmp…/isolated-home/.local/state/agent-harbor/server.pid=.
+
+* Expected
+
+  An ACP client's session events reach the daemon its launch reports to,
+  whatever =AH_HOME= the launch runs with, as =ah agent start= already does for
+  the browser-session daemon (AQ6: resolved before the scrub, "resolved after,
+  it would name the default daemon of this user instead of this launch's").
+  Only the third-party agent is meant to lose the daemon coordinates
+  (=agent_env_vars_do_not_expose_recorder_daemon_discovery_env=), not the
+  trusted client that forwards the session's events. Without an =AH_HOME= the
+  two resolve the same default, which is why production launches do not show
+  it.
+
+* Suggested direction
+
+  Resolve the daemon-client route's PID file and control socket in
+  =ah agent start= before the scrub and hand them to the ACP client the way
+  =RecordedAcpEventRoute::DirectToDaemon= hands it
+  =TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV=, without passing them on to
+  the agent.

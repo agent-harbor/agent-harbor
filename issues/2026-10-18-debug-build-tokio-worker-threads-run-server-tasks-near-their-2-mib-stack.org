@@ -162,3 +162,48 @@
   =just test-rust-package-focused ah-rest-server --test account_limits_api= on
   =4840fd2ce3= (an =origin/agents= ancestor 15 commits behind its tip, without
   the AQ9 work), after 26 s. So it is not the AQ9 change.
+
+* Additional evidence, 2026-11-17 (=72c11a36f55=, M7 review)
+
+  The full =just test-rust-package-focused ah-rest-server= run of the M7 working
+  copy (3854 tests) has 30 aborts with "has overflowed its stack" (SIGABRT):
+  14 in =tenant_isolation=, 5 in =complete_rest_m17_feedback=, 4 in
+  =feedback_channel_symmetry=, 4 in =gw_script_action_wait=, and one each in
+  =account_limits_api=, =complete_rest_m8_branches=, =email_first_message=,
+  =ep1_session_repository_layer=, =gw_operations=, =hosted_boot_pg=,
+  =telemetry_otel_api=, =wa1_task_workspace_scope= and =wa5_admission=. Every one
+  of the 40 non-hosted failing names also fails in the same run at the base
+  commit =72c11a36f55= (a worktree on the same target directory): the M7 route
+  is built in =account_switch_routes()=, an =#[inline(never)]= function, and adds
+  no abort.
+
+* Additional evidence, 2026-11-18 (=3206ad67a3d=, RMODE-AREQ1 review)
+
+  =ah-cli='s =daemon_server_pool daemon_pools_catalog_servers_and_reports_them_over_the_control_socket=
+  aborts after about 3 s with "thread 'tokio-rt-worker' has overflowed its
+  stack" (SIGABRT). The overflowing thread is a worker of the =ah server start=
+  daemon the test spawns (its stderr is the test's): a server task, not the test
+  thread. Measured on macOS (m3), debug test profile, with
+  =just test-rust-package-focused ah-cli --test daemon_server_pool= in the dev
+  shell, on a clean =origin/agents= at =3206ad67a3d= and again with the
+  uncommitted RMODE-AREQ1 change (inline API keys moved into =keys/=; the
+  daemon's catalog reads are read-only in it): the same abort both times, so it
+  is not that change. The test's other case,
+  =servers_status_without_a_daemon_prints_json_and_exits_zero=, passes.
+
+* Additional evidence, 2026-11-19 (=7e5bed28770=, NSP3 maintenance-trigger review)
+
+  Six of the thirteen =feedback_channel_symmetry= tests abort with "has
+  overflowed its stack" / "fatal runtime error: stack overflow" (SIGABRT)
+  after 80 to 113 s, with
+  =just test-rust-package-focused ah-rest-server -j 4 --test feedback_channel_symmetry=
+  on a clean =agents= checkout at =7e5bed28770= (13 run, 7 passed, 6
+  failed): =test_a_channel_store_blip_defers_delivery_instead_of_failing_it=,
+  =test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart=,
+  =test_a_handed_off_task_returns_its_requests_on_the_originating_channel=,
+  =test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read=,
+  =test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds= and
+  =test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice=. The same six
+  fail the same way on branch =nsp3b= (the NSP3 maintenance trigger, which
+  grows =ServerConfig= by one boxed field), so the overflow predates it. The
+  set has grown from the two recorded on 2026-11-13.

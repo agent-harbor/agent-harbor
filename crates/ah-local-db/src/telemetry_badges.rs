@@ -430,8 +430,14 @@ pub enum PullRequestLedgerOutcome {
     /// An `updated` observation refreshed the head of a request the ledger
     /// already has.
     HeadUpdated,
+    /// A merge observed in Git marked the observer's row of the request
+    /// merged (or moved its merge time earlier).
+    MergeObserved,
     /// An `updated` observation of a request no session opened or merged:
-    /// the ledger admits no request on an update alone.
+    /// the ledger admits no request on an update alone. Likewise a merge
+    /// observed in Git that changes nothing: the observer has no row of the
+    /// request, the observed head is not one their sessions produced or saw
+    /// on it, or the row already says merged no later than the observation.
     Ignored,
 }
 
@@ -453,9 +459,10 @@ const PULL_REQUEST_COLUMNS: &str = "org_id, repo_fingerprint, forge_kind, pr_num
 /// hidden.
 ///
 /// An observer whose own organization is excluded (a session of an
-/// organization the owner hid, recorded at recording ingest so that showing
-/// it again counts it) records new rows under that organization, where the
-/// rollup does not count them while it stays excluded, and takes no row over.
+/// organization that opted out or that the owner hid, recorded at recording
+/// ingest so that opting back in or showing it again counts it) records new
+/// rows under that organization, where the rollup does not count them while
+/// it stays excluded, and takes no row over.
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeObserver<'a> {
     /// The badge owner's user id.
@@ -841,6 +848,14 @@ impl<'a> BadgeLedgerStore<'a> {
     /// Deduplication Ledger": the ledger's states are `opened` and
     /// `merged`). A row whose organization no longer feeds the badge moves to
     /// the observer's ([`BadgeObserver`]).
+    ///
+    /// `merge_observed` (§ "Merges observed in Git") is update-only too: it
+    /// marks the observer's own row of the request (same user, repository,
+    /// forge and number) `merged` when the observed head is the row's
+    /// `latest_head_sha` or a commit of that user's commit ledger in the
+    /// repository, keeping the earliest merge time. It leaves
+    /// `forge_verified`, the head and the organization as they are, inserts
+    /// nothing, and a repeat changes nothing.
     pub async fn record_pull_request(
         &self,
         observer: &BadgeObserver<'_>,
@@ -854,6 +869,14 @@ impl<'a> BadgeLedgerStore<'a> {
         let status = match request.action {
             BadgePullRequestAction::Opened => BadgePullRequestStatus::Opened,
             BadgePullRequestAction::Merged => BadgePullRequestStatus::Merged,
+            BadgePullRequestAction::MergeObserved => {
+                let Some(head) = head else {
+                    return Ok(PullRequestLedgerOutcome::Ignored);
+                };
+                return self
+                    .record_merge_observation(user_id, request, number, head, observed_at)
+                    .await;
+            }
             BadgePullRequestAction::Updated => {
                 let Some(head) = head else {
                     return Ok(PullRequestLedgerOutcome::Ignored);
@@ -972,6 +995,60 @@ impl<'a> BadgeLedgerStore<'a> {
         }
         query.execute(self.pool).await?;
         Ok(PullRequestLedgerOutcome::Recorded)
+    }
+
+    /// The `merge_observed` branch of [`Self::record_pull_request`]: one
+    /// guarded `UPDATE` of `user_id`'s row of the request, so the guard on
+    /// the current state makes a repeat a no-op and the row count says
+    /// whether anything changed. The head must be one the user's sessions
+    /// produced or last saw on the request, as for a forge confirmation
+    /// ([`Self::confirm_forge_merge`]), so an observation of another head
+    /// (another request reusing the number, a head no session of the user
+    /// saw) changes nothing.
+    async fn record_merge_observation(
+        &self,
+        user_id: &str,
+        request: &BadgePullRequestObservation,
+        number: i64,
+        head: &str,
+        observed_at: i64,
+    ) -> Result<PullRequestLedgerOutcome> {
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE badge_attributed_prs SET
+                status = 'merged',
+                merged_at = CASE
+                    WHEN merged_at IS NULL OR merged_at > ? THEN ?
+                    ELSE merged_at END
+            WHERE user_id = ? AND repo_fingerprint = ? AND forge_kind = ? AND pr_number = ?
+              AND (status <> 'merged' OR merged_at IS NULL OR merged_at > ?)
+              AND (latest_head_sha = ?
+                   OR EXISTS (
+                       SELECT 1 FROM badge_attributed_commits AS commits
+                       WHERE commits.user_id = badge_attributed_prs.user_id
+                         AND commits.repo_fingerprint = badge_attributed_prs.repo_fingerprint
+                         AND commits.commit_sha = ?))
+            "#,
+        )
+        .await?;
+        let updated = sqlx::query(&sql)
+            .bind(observed_at)
+            .bind(observed_at)
+            .bind(user_id)
+            .bind(&request.repo_fingerprint)
+            .bind(&request.forge_kind)
+            .bind(number)
+            .bind(observed_at)
+            .bind(head)
+            .bind(head)
+            .execute(self.pool)
+            .await?;
+        Ok(if updated.rows_affected() > 0 {
+            PullRequestLedgerOutcome::MergeObserved
+        } else {
+            PullRequestLedgerOutcome::Ignored
+        })
     }
 
     /// Apply a forge's signed merge confirmation (§ "Optional Forge Webhook

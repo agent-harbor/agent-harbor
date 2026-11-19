@@ -118,13 +118,18 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// installs are created by the install callbacks, read by the install routes
 /// and the chat-install placement info, and given new metadata or revoked
 /// (an UPDATE), in their organization's signed transaction; nothing deletes
-/// one, and their inserts need only USAGE on `chat_org_installs_id_seq`.
+/// one, and their inserts need only USAGE on `chat_org_installs_id_seq`. The
+/// schema owner reads them through the SELECT-only policy of the webhook
+/// install resolvers ([`CHAT_ORG_INSTALLS_OWNER_ACCESS`]).
+/// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
+/// and given a new counter or disabled by the person-passkey routes; nothing
+/// deletes one (no DELETE, no sequence).
 /// The chat history's sync state ([`ah_local_db::SYNC_STATE_TABLES`], FSA12)
 /// is read, written, rewritten and removed by its member alone, in a
 /// transaction signed for the organization and the member: all four
 /// privileges, no sequence, and the RESTRICTIVE owner policy
 /// ([`RelationAccess::member_owner`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 28] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -158,6 +163,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 27] = [
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
+    ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
@@ -178,7 +184,8 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
-/// tokens, device revocations and registrations: their routes are mounted on
+/// tokens, device revocations, registrations and usage bindings
+/// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
@@ -210,7 +217,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
     "agents",
     "runtimes",
     "operations",
@@ -222,6 +229,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "llm_proxy_usage_bindings",
     "account_limit_windows",
     "account_limit_observations",
     "account_credential_facts",
@@ -299,6 +307,86 @@ const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "enrolled_at:UPDA
      unenrolled_at:UPDATE,unenrolled_by:UPDATE";
 const REAL_HOSTED_WORKSPACES_REQUEST_SEQUENCE_PRIVILEGES: &str = "USAGE";
 
+/// The SQLite URL of the file the notification store opens, or `None` when the
+/// server wires no notification routing (in-memory database, or a PostgreSQL
+/// `database_path` outside the single-owner mode).
+///
+/// Out of line, not inline in [`DefaultServerDependencies::build`]: that
+/// function's frame is near the 2 MiB test-thread stack in debug builds, where
+/// every temporary of an inline branch costs stack
+/// (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
+fn notification_store_sqlite_url(
+    config: &ServerConfig,
+    per_host_database_path: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(if config.database_path == ":memory:" {
+        // In-memory + a separate pool would be a different database
+        // (sqlite memory isolation).  Skip notification-routing
+        // wiring for the in-memory dev path; tests that exercise it
+        // pass a file path.
+        None
+    } else if config.single_owner_postgres {
+        // Single-owner PostgreSQL mode: the routing store is in the hub's
+        // PostgreSQL (attached below), while the inbox tables and the
+        // agent-notification queue are per-host state in the machine's own
+        // SQLite file (`specs/One-Click-Cloud-Launchers.md`, "Single-owner
+        // PostgreSQL mode"). A server in this mode with no such file cannot
+        // build the store, and answering 503 for a store the operator asked
+        // for would hide that, so it is refused.
+        let path = per_host_database_path.ok_or_else(|| {
+            anyhow::anyhow!(
+                "single-owner PostgreSQL mode needs the machine's per-host database path \
+                 (DefaultServerDependencies::new_single_owner_postgres), the SQLite file for the notification inbox and queue"
+            )
+        })?;
+        Some(if path.starts_with("sqlite:") {
+            path.to_string()
+        } else {
+            format!("sqlite:{path}")
+        })
+    } else if config.database_path.starts_with("postgres:")
+        || config.database_path.starts_with("postgresql:")
+    {
+        None
+    } else if config.database_path.starts_with("sqlite:") {
+        Some(config.database_path.clone())
+    } else {
+        Some(format!("sqlite:{}", config.database_path))
+    })
+}
+
+/// Opens the notification-routing store at the per-host SQLite `url`.
+///
+/// In the single-owner PostgreSQL mode (`single_owner_postgres`) the routing
+/// store moves to the hub's PostgreSQL (`hub_database_url`); the per-host file
+/// stays the home of the inbox tables and the agent-notification queue. Both
+/// steps are part of that mode's contract, so a failure of either is returned
+/// as the outer error and stops the server build, never degrading to a store
+/// that answers 503. Otherwise a failed open is the inner `Err`, which the
+/// caller logs: the notification routes answer 503 until a store is wired.
+async fn open_notification_routing_store(
+    url: &str,
+    single_owner_postgres: bool,
+    hub_database_url: &str,
+) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
+{
+    let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
+    if !single_owner_postgres {
+        return Ok(opened);
+    }
+    let store = opened.map_err(|err| {
+        anyhow::Error::new(err)
+            .context("opening the per-host notification store in single-owner PostgreSQL mode")
+    })?;
+    let store = store.with_postgres_hub_at_url(hub_database_url).await.with_context(|| {
+        format!(
+            "opening the routing store in the hub's PostgreSQL database {}",
+            crate::config::redact_url_credentials(hub_database_url)
+        )
+    })?;
+    Ok(Ok(store))
+}
+
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
 /// rediscovered from environment or process-global state.
@@ -326,6 +414,29 @@ impl TenantTransactionContext for PlatformTenantTransactionContext {
         user_id: &str,
     ) -> std::result::Result<(), sqlx::Error> {
         ah_platform_api::security::set_user_context(tx, &self.signer, user_id).await
+    }
+
+    /// The vault's membership guard (`ah_vault_sync::auth`): an **active**
+    /// `org_members` row in an **active** organization, read inside the
+    /// transaction signed for both (`org_members` is forced-RLS). Both ids
+    /// are compared as text: `org_members.org_id` is a UUID on PostgreSQL.
+    async fn active_member(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+        user_id: &str,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT 1 FROM org_members om \
+               JOIN orgs t ON CAST(t.id AS TEXT) = CAST(om.org_id AS TEXT) \
+              WHERE CAST(om.org_id AS TEXT) = $1 AND om.user_id = $2 \
+                AND om.status = 'active' AND t.status = 'active' LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(tx.as_mut())
+        .await?;
+        Ok(row.is_some())
     }
 }
 
@@ -2163,6 +2274,14 @@ async fn validate_real_hosted_session_delivery_posture(
                 worker: None,
                 member_owner: false,
             }
+        } else if tenant_table == "chat_org_installs" {
+            // The webhook install resolvers read the installs as the schema
+            // owner.
+            RelationAccess {
+                owner: Some(CHAT_ORG_INSTALLS_OWNER_ACCESS),
+                worker: None,
+                member_owner: false,
+            }
         } else if ah_local_db::SYNC_STATE_TABLES.contains(&tenant_table) {
             RelationAccess {
                 member_owner: true,
@@ -2218,6 +2337,7 @@ async fn validate_real_hosted_session_delivery_posture(
     )
     .await?;
     validate_real_hosted_share_grant_resolver(pool, names, delivery_worker_role).await?;
+    validate_real_hosted_chat_install_resolvers(pool, names, delivery_worker_role).await?;
 
     // `resource_intents` (the Task-Resource-Management ledger) is keyed by
     // its nullable `owner_org_id`: a drift that widens the tenant policy to
@@ -3327,6 +3447,54 @@ async fn validate_real_hosted_share_grant_resolver(
     .await
 }
 
+/// Assert the hosted webhook install resolvers
+/// [`ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION`] (keyed by the forge
+/// installation id of an App-signed GitHub delivery) and
+/// [`ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION`] (keyed by the hook
+/// URL's install id and routing secret) carry exactly the hardening ah-migrate
+/// converges (see [`validate_real_hosted_request_definer`]): the exact
+/// arguments, the `(install_id, org_id)` result only, the exact body, and not
+/// executable by the delivery worker.
+async fn validate_real_hosted_chat_install_resolvers(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    for (label, function, arguments, body) in [
+        (
+            "GitHub webhook install resolver",
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS,
+            ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_BODY,
+        ),
+        (
+            "GitLab webhook install resolver",
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_ARGUMENTS,
+            ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_BODY,
+        ),
+    ] {
+        validate_real_hosted_request_definer(
+            pool,
+            names,
+            label,
+            &RequestDefinerSpec {
+                function,
+                arguments,
+                result: ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_RESULT,
+                search_path: ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_SEARCH_PATH,
+                body,
+                language: "sql",
+                volatility: "s",
+            },
+            &names.request,
+            &[delivery_worker_role],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Assert the hosted resource-ledger clearing function
 /// [`ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION`] carries exactly
 /// the hardening ah-migrate converges (see
@@ -3472,6 +3640,16 @@ fn normalize_owner_policy_expression(expression: &str) -> String {
 /// resolver's constant-`true` policy.
 const SHARE_GRANTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
     policy: Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
+    policy_using: "true",
+    table_privileges: "SELECT",
+    column_privileges: "",
+    update_policy: None,
+};
+
+/// The schema owner's posture on `chat_org_installs`: SELECT through the
+/// webhook install resolvers' constant-`true` policy.
+const CHAT_ORG_INSTALLS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
+    policy: Some(ah_local_db::HOSTED_CHAT_INSTALL_RESOLVER_POLICY),
     policy_using: "true",
     table_privileges: "SELECT",
     column_privileges: "",
@@ -4435,6 +4613,18 @@ struct BuildOptions {
     /// Where the host installs the backend the `cloud-vm-image` route launches
     /// through once it has one (the daemon, after its cloud launcher).
     cloud_vm_image_backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
+    /// The SQLite file of the machine's per-host daemon state, which the
+    /// notification store (inbox tables and the agent-notification queue) keeps
+    /// there while [`ServerConfig::single_owner_postgres`] moves the hub's shared
+    /// state, the routing store included, to PostgreSQL
+    /// (`specs/One-Click-Cloud-Launchers.md`, "Single-owner PostgreSQL mode").
+    /// Required in that mode (the build refuses without it); ignored otherwise,
+    /// where `database_path` is that file. It is a build option, not a
+    /// [`ServerConfig`] field: `ServerConfig` is copied into every frame of a
+    /// debug-build test's server start-up, and 24 more bytes of it tipped
+    /// tests already at the 2 MiB stack limit into overflowing
+    /// (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
+    per_host_database_path: Option<String>,
 }
 
 impl BuildOptions {
@@ -4446,6 +4636,7 @@ impl BuildOptions {
             #[cfg(feature = "test-support")]
             insert_probe: None,
             cloud_vm_image_backend: Default::default(),
+            per_host_database_path: None,
         }
     }
 
@@ -4482,6 +4673,23 @@ impl DefaultServerDependencies {
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.cloud_vm_image_backend = backend;
+        Self::build_boxed(config, options)
+    }
+
+    /// [`Self::new_with_cloud_vm_image_backend`] for the single-owner PostgreSQL
+    /// mode ([`ServerConfig::single_owner_postgres`]): the notification store's
+    /// inbox tables and agent-notification queue live in the SQLite file
+    /// `per_host_database_path` (the machine's per-host state) while its routes
+    /// and inbox go to the hub's PostgreSQL. A server in that mode built through
+    /// any other constructor refuses to build.
+    pub fn new_single_owner_postgres(
+        config: ServerConfig,
+        backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
+        per_host_database_path: String,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::serving();
+        options.cloud_vm_image_backend = backend;
+        options.per_host_database_path = Some(per_host_database_path);
         Self::build_boxed(config, options)
     }
 
@@ -4532,21 +4740,8 @@ impl DefaultServerDependencies {
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
-        let nr_sqlite_url: Option<String> = if config.database_path == ":memory:" {
-            // In-memory + a separate pool would be a different database
-            // (sqlite memory isolation).  Skip notification-routing
-            // wiring for the in-memory dev path; tests that exercise it
-            // pass a file path.
-            None
-        } else if config.database_path.starts_with("postgres:")
-            || config.database_path.starts_with("postgresql:")
-        {
-            None
-        } else if config.database_path.starts_with("sqlite:") {
-            Some(config.database_path.clone())
-        } else {
-            Some(format!("sqlite:{}", config.database_path))
-        };
+        let nr_sqlite_url: Option<String> =
+            notification_store_sqlite_url(&config, options.per_host_database_path.as_deref())?;
 
         let real_hosted = matches!(
             config.deployment_mode,
@@ -4800,7 +4995,18 @@ impl DefaultServerDependencies {
             match nr_sqlite_url {
                 None => None,
                 Some(url) => {
-                    match ah_notification_routing::NotificationStore::open_at_url(&url).await {
+                    // Boxed and out of line: this function's frame is already near
+                    // the 2 MiB test-thread stack in debug builds, and the inline
+                    // PostgreSQL attach made `tenant_isolation`,
+                    // `feedback_channel_symmetry` and others overflow it
+                    // (issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org).
+                    let opened = Box::pin(open_notification_routing_store(
+                        &url,
+                        config.single_owner_postgres,
+                        &config.database_path,
+                    ))
+                    .await?;
+                    match opened {
                         Ok(store) => Some(Arc::new(store)),
                         Err(err) => {
                             tracing::warn!(
@@ -4943,9 +5149,11 @@ impl DefaultServerDependencies {
         // A hosted deployment never runs Git in a session's workspace on this
         // server: the path is the tenant's, on its executor. The background
         // store below shares this setting.
-        let session_store = session_store.with_server_workspace_inspection(
-            crate::hosted_placement::local_execution_allowed(&config),
-        );
+        let session_store = session_store
+            .with_server_workspace_inspection(crate::hosted_placement::local_execution_allowed(
+                &config,
+            ))
+            .with_badge_deployment_mode(config.deployment_mode);
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {
@@ -5559,6 +5767,19 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The facts the credential status reads (operator decision R): the
+        // same vault, read through a cache, unless the configuration names a
+        // reader.
+        if config.service_credential_facts.is_none() {
+            config.service_credential_facts =
+                config.credential_registry.as_ref().and_then(|registry| {
+                    let dir = registry.storage_dir().ok()?;
+                    Some(Arc::new(
+                        crate::service_credential_status::VaultServiceCredentialFacts::from_environment(dir),
+                    )
+                        as crate::service_credential_status::SharedServiceCredentialFacts)
+                });
+        }
         let state = AppState {
             db,
             background_db,
@@ -5615,6 +5836,7 @@ impl DefaultServerDependencies {
             cache_warmth,
             proxy_usage: Default::default(),
             context_asks: Default::default(),
+            account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
@@ -7540,5 +7762,57 @@ mod tests {
         assert_eq!(row.finalized_at, None);
 
         Ok(())
+    }
+}
+
+/// `notification_store_sqlite_url`: which SQLite file the notification store
+/// opens, and the refusal of the single-owner PostgreSQL mode without its
+/// per-host file. Pure functions of a `ServerConfig`: no mock, no database.
+#[cfg(test)]
+mod notification_store_url_tests {
+    use super::*;
+
+    fn config(database_path: &str, single_owner_postgres: bool) -> ServerConfig {
+        ServerConfig {
+            database_path: database_path.to_string(),
+            single_owner_postgres,
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_sqlite_server_opens_its_own_database_file() {
+        let url = notification_store_sqlite_url(&config("/var/ah/state.db", false), None).unwrap();
+        assert_eq!(url.as_deref(), Some("sqlite:/var/ah/state.db"));
+        let url = notification_store_sqlite_url(&config("sqlite:/x.db", false), None).unwrap();
+        assert_eq!(url.as_deref(), Some("sqlite:/x.db"));
+    }
+
+    #[test]
+    fn test_in_memory_and_plain_postgres_servers_wire_no_notification_store() {
+        for path in [":memory:", "postgres://u@h/db", "postgresql://u@h/db"] {
+            let url = notification_store_sqlite_url(&config(path, false), None).unwrap();
+            assert_eq!(url, None, "{path}");
+        }
+    }
+
+    #[test]
+    fn test_single_owner_postgres_uses_the_per_host_file_not_the_hub_url() {
+        let config = config("postgres://u@h/db", true);
+        let url =
+            notification_store_sqlite_url(&config, Some("/home/u/.local/ah/lease.db")).unwrap();
+        assert_eq!(url.as_deref(), Some("sqlite:/home/u/.local/ah/lease.db"));
+        let url = notification_store_sqlite_url(&config, Some("sqlite:/y.db")).unwrap();
+        assert_eq!(url.as_deref(), Some("sqlite:/y.db"));
+    }
+
+    #[test]
+    fn test_single_owner_postgres_without_a_per_host_file_is_refused() {
+        let err = notification_store_sqlite_url(&config("postgres://u@h/db", true), None)
+            .expect_err("a 503 for a store the operator asked for would hide the omission");
+        assert!(
+            err.to_string().contains("per-host database path"),
+            "the refusal names what is missing: {err}"
+        );
     }
 }

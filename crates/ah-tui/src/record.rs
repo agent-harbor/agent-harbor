@@ -1119,7 +1119,14 @@ fn recorder_status_event(status: ah_domain_types::TaskState) -> SessionEvent {
     SessionEvent::status(status.into(), recorder_event_timestamp())
 }
 
-fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
+/// The `session_metadata` event the recorder writes at the start of a
+/// recording (an `EVENT_TAG_SESSION_INFO` record) and sends the daemon: the
+/// agent the launch names (`agent.agent.software`, and the launcher's probed
+/// `agent.agent.version`, `latest` without one), its model and its workspace.
+/// `None` when the launch names no agent. Public so a test can write the
+/// record exactly as the recorder does; the `.ahr` replay viewer's version
+/// popup reads it back (`crate::replay::recorded_agent`).
+pub fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     let software = args
         .agent_software
         .as_deref()
@@ -1299,7 +1306,7 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
 /// AH-managed home, where such an agent writes nothing, and the session's
 /// transcript content never reached the event store.
 use crate::record_native_sessions::{
-    listing_recorded_native_sessions, prepare_native_session_lease,
+    launch_fork_of, listing_recorded_native_sessions, prepare_native_session_lease,
 };
 
 fn watcher_env_with_agent_home(
@@ -1943,6 +1950,8 @@ mod session_metadata_tests {
             follow_native_session: None,
             follow_native_session_in_place: false,
             resume_native_session: None,
+            fork_native_session: None,
+            fork_native_origin: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -4313,7 +4322,15 @@ fn deliver_recorded_child_signal(
     }
 }
 
-const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// The recorder's own escalation after a graceful stop of the recorded tree:
+/// the command supervisor's grace, which it backs up (the supervisor already
+/// escalates by itself; this covers a supervisor that does not).
+#[cfg(unix)]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration =
+    ah_proc_contain::command_supervisor::GRACE;
+/// The same grace where there is no command supervisor (Windows).
+#[cfg(not(unix))]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.
@@ -4952,6 +4969,37 @@ pub struct RecordArgs {
         conflicts_with = "follow_native_session"
     )]
     pub resume_native_session: Option<String>,
+
+    /// The new native session the recorded agent forks into, under this id
+    /// its own arguments name (Claude Code's `--resume S --fork-session
+    /// --session-id F`), which the launcher read. The fork's transcript,
+    /// `F.jsonl`, opens with the copied history of the session it forks; the
+    /// recorder follows it from the fork's own records when it is new, born
+    /// during the launch and declares the launch's workspace
+    /// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant",
+    /// rule 4, the fork exception). Without it, the recorder reads the fork
+    /// from the recorded command's own arguments after its first `--` (the
+    /// `ah claude … --` passthrough). Hidden: plumbing between a launcher and
+    /// the recorder.
+    #[arg(
+        long = "fork-native-session",
+        value_name = "ID",
+        hide = true,
+        requires = "agent_software",
+        conflicts_with_all = ["follow_native_session", "resume_native_session"]
+    )]
+    pub fork_native_session: Option<String>,
+
+    /// The session the `--fork-native-session` fork copies (Claude Code's
+    /// `--resume S`), whose records open the fork's transcript and may
+    /// declare it. Hidden: plumbing between a launcher and the recorder.
+    #[arg(
+        long = "fork-native-origin",
+        value_name = "ID",
+        hide = true,
+        requires = "fork_native_session"
+    )]
+    pub fork_native_origin: Option<String>,
 
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
@@ -9118,7 +9166,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             args.resume_native_session.as_deref(),
         )?
         .map(|plan| listing_recorded_native_sessions(plan, &args))
-        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+        .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -12025,7 +12074,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 args.resume_native_session.as_deref(),
             )?
             .map(|plan| listing_recorded_native_sessions(plan, &args))
-            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+            .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
             None => None,
         };
 
@@ -12965,6 +13015,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             daemon_pid_file: None,
             agent_software: facts.agent_software,
             agent_version: args.agent_version.clone(),
+            agent_pending: false,
+            replay: false,
         });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
@@ -20267,14 +20319,8 @@ mod daemon_session_client_migration_tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -20584,14 +20630,8 @@ mod daemon_session_client_migration_tests {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 started_at: Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
                 task_manager_sock: Some(task_manager_sock.clone()),
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });

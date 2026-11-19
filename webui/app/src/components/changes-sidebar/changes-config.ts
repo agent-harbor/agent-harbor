@@ -27,15 +27,5 @@ export const CHANGES_POLL_MS = 5000;
 /** RS-AREQ14: the review record's route for one branch session; `{id}` is the session id. */
 export const SESSION_CHANGES_PATH = '/api/v1/sessions/{id}/changes';
 
-/**
- * Until `ux-ledger`'s REST routes land the sidebar runs on the in-memory mock.
- * `?mock=0` in the page URL forces the real client; `?mock=1` forces the mock.
- * Flip this to `false` when the routes are on `agents`.
- */
-export const USE_MOCK_CHANGES_API_BY_DEFAULT = true;
-
-/** Which panel the task-details page's right sidebar opens on. */
-export const TASK_PAGE_DEFAULT_RIGHT_PANEL: 'files' | 'changes' = 'files';
-
 export type BranchGrouping = 'milestone' | 'commit';
 export type UndeliveredGrouping = 'stage' | 'initiative';

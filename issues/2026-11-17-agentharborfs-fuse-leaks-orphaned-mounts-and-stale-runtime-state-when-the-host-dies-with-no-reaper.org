@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-17
+  :resolved: 2026-11-19
   :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah 0.6.17-dev=. The leaked state was created on 2026-11-12/14 by the per-user on-demand FUSE daemon and was still present (days later) on 2026-11-17. Code read at =agents= =bfb585d1e59=.
   :area: =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (host supervisor: restart/backoff, unmount, and the =status.json= it writes under =fuse-runtime/=), plus the absence of a startup/periodic reaper for stale =agentharborfs-*= mount points
   :END:
@@ -82,6 +83,41 @@
   =fusermount -u -z= + rmdir), make host-exit transition =status.json= to a
   terminal state instead of leaving =starting=, and wire FUSE mounts into the
   same =cleanup_token= / reaper discipline the ZFS provider already follows.
+
+* Resolution
+
+  Fixed on =agents= (branch =fix/agentharborfs-fuse-packaging-and-reaper=).
+
+  =crates/ah-fs-snapshots-daemon= now runs a **startup reaper**
+  (=fuse_manager::reap_stale_agentharborfs_mounts=, called once from
+  =server::Server::run= before the serve loop):
+
+  - It sweeps =/proc/self/mountinfo= for =agentharborfs-*= FUSE mount points and
+    lazily unmounts (=fusermount -u -z=, =umount -l= fallback) + =rmdir=s every
+    one whose endpoint reports =ENOTCONN= ("transport endpoint is not
+    connected") **and** which no live process serves. A live host always answers
+    =statfs=, so a responsive mount is never =ENOTCONN= and is never touched —
+    this is why it is safe to run at startup on a host carrying other live
+    mounts.
+  - It transitions this daemon's own =status.json= out of a non-terminal state
+    (=starting=/=running=/=backing-off=) to a terminal =failed= with
+    =restart_count= reset, and removes the stale
+    =agentharborfs-fuse-host.pid=, when the recorded mount is gone and the
+    recorded pid is dead. A min-age guard spares a status a concurrent/just-
+    started instance may be mid-write on, mirroring the ZFS temporary-mount
+    sweep's "younger than a few minutes … never touched" guard.
+
+  The dead-endpoint (=ENOTCONN=) + no-owning-process predicate is the
+  FUSE-mount analogue of the ZFS reaper's "clone no longer exists"; the spec's
+  cleanup model was silent on FUSE-mount reaping, and
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= gains a
+  "Reaping orphaned AgentHarborFS FUSE mounts" subsection to close that gap.
+
+  Unit tests (=reap_stale_runtime_status_*=, =unescape_mountinfo_*=) cover the
+  status transition, the min-age guard and the mountinfo parser; the mount
+  teardown is validated end to end by the create→close→verify-no-leak
+  acceptance run and by killing a host and confirming the next daemon start
+  reaps the orphaned mount.
 
 * Cross-references
   - =issues/2026-10-27-ah-gc-zfs-snapshots-destroys-a-clone-but-leaks-its-mount-point-directory.org=

@@ -3350,7 +3350,12 @@ fn spawn_native_session_event_uploader(
 }
 
 async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
-    if worker.config.drop_target.is_some() {
+    // SDS3: the watchers parse the third-party agents' SQLite stores, which a
+    // process that holds the history key must never do (the daemon declares
+    // `require_isolation`). With a drop target the reader already runs in a
+    // child as the agent's user; in an isolated process it runs in a child of
+    // the same user when there is none.
+    if worker.config.drop_target.is_some() || ah_foreign_helper::isolation_required() {
         run_native_session_event_uploader_via_child(worker).await;
         return;
     }
@@ -3530,9 +3535,6 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
         upload_seq,
         drop_target,
     } = config;
-    let Some(drop_target) = drop_target else {
-        return;
-    };
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
     let projection_state: NativeSessionApiProjectionState =
         Arc::new(AsyncMutex::new(HashMap::new()));
@@ -3542,7 +3544,7 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
         agent,
         &session_root,
         NativeSessionEventsMode::Follow,
-        Some(&drop_target),
+        drop_target.as_ref(),
         std::process::Stdio::piped(),
         replay_cutoff_ms,
         expected_cwd.as_deref(),
@@ -3637,7 +3639,7 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
         upload_seq: upload_seq.as_ref(),
         seen_events,
         projection_state,
-        drop_target: &drop_target,
+        drop_target: drop_target.as_ref(),
         replay_cutoff_ms,
         expected_cwd: expected_cwd.as_deref(),
     })
@@ -4446,7 +4448,9 @@ struct NativeSessionReplayViaChildConfig<'a> {
     upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
     projection_state: NativeSessionApiProjectionState,
-    drop_target: &'a AgentPrivilegeWrapper,
+    /// The agent's user to read as; `None` reads as this process's user, in a
+    /// child all the same (an isolated process never parses the stores).
+    drop_target: Option<&'a AgentPrivilegeWrapper>,
     replay_cutoff_ms: Option<u64>,
     expected_cwd: Option<&'a Path>,
 }
@@ -4459,7 +4463,7 @@ async fn replay_native_session_files_via_child(
         config.agent,
         config.session_root,
         NativeSessionEventsMode::Snapshot { pinned: &pinned },
-        Some(config.drop_target),
+        config.drop_target,
         std::process::Stdio::piped(),
         config.replay_cutoff_ms,
         config.expected_cwd,
@@ -4871,6 +4875,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionRepoInventorySample(_)
         | RestSessionEvent::SessionGitCommitPatchId(_)
         | RestSessionEvent::SessionGitCommitMessageDigest(_)
+        | RestSessionEvent::SessionPullRequestMergeObserved(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)

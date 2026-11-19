@@ -331,19 +331,39 @@ async fn sync_state_is_scoped_to_the_tenant_and_the_member_under_the_request_log
     let a1 = Member {
         label: "a1",
         org: org_a.clone(),
-        user: "user-fsa12-invented-a1".to_string(),
+        user: uuid::Uuid::new_v4().to_string(),
     };
     let a2 = Member {
         label: "a2",
         org: org_a.clone(),
-        user: "user-fsa12-invented-a2".to_string(),
+        user: uuid::Uuid::new_v4().to_string(),
     };
     let b1 = Member {
         label: "b1",
         org: org_b.clone(),
-        user: "user-fsa12-invented-b1".to_string(),
+        user: uuid::Uuid::new_v4().to_string(),
     };
     let members = [a1.clone(), a2.clone(), b1.clone()];
+
+    // The member transaction re-checks membership (FSA12, manager decision
+    // 2026-11-17): every member holds an active membership of its active
+    // organization, written as the migration owner into the platform catalog.
+    for org in [&org_a, &org_b] {
+        sqlx::query(&format!(
+            "INSERT INTO {}.orgs (id, name, slug, status, plan) \
+             VALUES ($1::uuid, $2, $3, 'active', 'team')",
+            names.schema
+        ))
+        .bind(org)
+        .bind(format!("fsa12-org-{org}"))
+        .bind(format!("fsa12-{org}"))
+        .execute(&owner)
+        .await
+        .expect("create an invented organization");
+    }
+    for member in &members {
+        seed_active_member(&owner, &names.schema, member).await;
+    }
 
     // Each member writes its row of every relation, with the same natural key.
     for member in &members {
@@ -500,7 +520,69 @@ async fn sync_state_is_scoped_to_the_tenant_and_the_member_under_the_request_log
         "every cross-tenant and cross-member write was refused; own rows only"
     ));
 
+    // A removed membership ends access at once: the next member transaction
+    // is refused, while another member of the same organization keeps it.
+    sqlx::query(&format!(
+        "UPDATE {}.org_members SET status = 'removed' WHERE user_id = $1",
+        names.schema
+    ))
+    .bind(&a2.user)
+    .execute(&owner)
+    .await
+    .expect("remove a2's membership");
+    match db.begin_tenant_member_tx(&a2.org, &a2.user).await {
+        Err(ah_local_db::Error::MembershipInactive) => {}
+        Err(other) => panic!("a removed member got another error: {other}"),
+        Ok(_) => panic!("a removed member opened a member transaction"),
+    }
+    db.begin_tenant_member_tx(&a1.org, &a1.user)
+        .await
+        .expect("a1 keeps its membership")
+        .rollback()
+        .await
+        .expect("roll back");
+    log.record(format_args!(
+        "a removed membership refuses the member transaction; others are unaffected"
+    ));
+
     db.pool().close().await;
     owner.close().await;
     fixture.release().await;
+}
+
+/// A user and its active membership of `member.org`, as the migration owner.
+/// `users.email_verified` is a boolean or an integer depending on the
+/// prepared storage, as in `hosted_boot_pg`.
+async fn seed_active_member(owner: &sqlx::AnyPool, schema: &str, member: &Member) {
+    let verified_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'email_verified'",
+    )
+    .bind(schema)
+    .fetch_one(owner)
+    .await
+    .expect("inspect users storage");
+    let verified = if verified_type == "boolean" {
+        "true"
+    } else {
+        "1"
+    };
+    sqlx::query(&format!(
+        "INSERT INTO {schema}.users (id, email, name, email_verified) VALUES ($1, $2, $3, {verified})"
+    ))
+    .bind(&member.user)
+    .bind(format!("{}@fsa12.example.test", member.label))
+    .bind(format!("FSA12 invented {}", member.label))
+    .execute(owner)
+    .await
+    .expect("create an invented user");
+    sqlx::query(&format!(
+        "INSERT INTO {schema}.org_members (id, org_id, user_id, role) VALUES ($1, $2::uuid, $3, 'viewer')"
+    ))
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&member.org)
+    .bind(&member.user)
+    .execute(owner)
+    .await
+    .expect("add the invented membership");
 }

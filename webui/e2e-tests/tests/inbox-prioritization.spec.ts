@@ -229,19 +229,18 @@ test.describe('Inbox Prioritization M5', () => {
     // leads somewhere: back to WARM, which nobody answered.
     await expect(page.locator('[data-testid="inbox-next"]:visible')).toBeEnabled();
 
-    // `]` and `[` walk the inbox outside text fields. A task page opens on
-    // the session's terminal, whose keys are the session's, so they are
-    // pressed on the dashboard: `]` opens the top item (nothing is on screen
-    // there), `[` the item visited last. A fresh load starts a new inbox
+    // Alt+] and Alt+[ walk the inbox (in text fields too, matched on the
+    // physical key). They are pressed on the dashboard: Alt+] opens the top
+    // item (nothing is on screen there), Alt+[ the item visited last. A fresh load starts a new inbox
     // pass, so the way back to the dashboard is in the app.
     await open(page, context);
-    await step(page, () => page.locator('body').press(']'), WARM);
+    await step(page, () => page.locator('body').press('Alt+BracketRight'), WARM);
     // The way back to the dashboard is the top bar's menu (TDP-AREQ8): the task
     // page has no global navbar (TDP-AREQ2).
     await page.locator('[data-testid="nav-hamburger-menu"]:visible').click();
     await page.locator('[data-testid="nav-menu-dashboard"]:visible').click();
     await expect(page).not.toHaveURL(/\/tasks\//);
-    await step(page, () => page.locator('body').press('['), WARM);
+    await step(page, () => page.locator('body').press('Alt+BracketLeft'), WARM);
     // No modal exists, and no money is shown anywhere.
     await expect(page.locator('[data-testid="input-required-modal"]:visible')).toHaveCount(0);
     const text = await page.locator('body').innerText();
@@ -283,7 +282,7 @@ test.describe('Inbox Prioritization M5', () => {
 
     // The inline question card is on the Activity tab (a coding session
     // opens on its native terminal).
-    await page.getByRole('tab', { name: 'Activity' }).click();
+    await page.getByRole('tab', { name: 'GUI' }).click();
 
     // Negative control: digits typed into the answer field change nothing,
     // and no priority change is sent.

@@ -13,6 +13,8 @@
  * glyphs + styling and forwards activation as a navigation intent.
  */
 
+import { Show } from 'solid-js';
+
 import type {
   TaskHealthChips as TaskHealthChipsVM,
   HealthChipNavIntent,
@@ -28,6 +30,16 @@ export interface TaskHealthChipsProps {
   chips: TaskHealthChipsVM;
   /** Called when a chip is activated, with its deep-link navigation intent. */
   onActivate: (intent: HealthChipNavIntent) => void;
+  /**
+   * Show a chip only when its count is above zero (the status bar shows the
+   * halts prevented and the snapshots recorded only when relevant).
+   */
+  hideEmpty?: boolean;
+  /**
+   * Only one of the chips: the instructions card's centre group shows the
+   * halts prevented, the status bar the snapshots (the operator, 2026-11-19).
+   */
+  only?: 'halts' | 'changes';
 }
 
 export const TaskHealthChips = (props: TaskHealthChipsProps) => {
@@ -39,32 +51,44 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
       class="flex min-w-0 flex-shrink-0 flex-wrap items-center gap-1 sm:gap-2"
       data-testid="task-health-chips"
     >
-      <button
-        type="button"
-        class={chipClass}
-        data-testid={props.chips.haltsPrevented.testId}
-        data-nav-target={props.chips.haltsPrevented.nav.target}
-        data-nav-route={props.chips.haltsPrevented.nav.route}
-        title="View prevented halts in Session Analytics"
-        aria-label={props.chips.haltsPrevented.label}
-        onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
+      <Show
+        when={
+          props.only !== 'changes' && (!props.hideEmpty || props.chips.haltsPrevented.count > 0)
+        }
       >
-        <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
-        <span class="hidden sm:inline">{props.chips.haltsPrevented.label}</span>
-      </button>
-      <button
-        type="button"
-        class={chipClass}
-        data-testid={props.chips.changesRecorded.testId}
-        data-nav-target={props.chips.changesRecorded.nav.target}
-        data-nav-route={props.chips.changesRecorded.nav.route}
-        title="Manage recorded changes and reclaim disk space"
-        aria-label={props.chips.changesRecorded.label}
-        onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
+        <button
+          type="button"
+          class={chipClass}
+          data-testid={props.chips.haltsPrevented.testId}
+          data-nav-target={props.chips.haltsPrevented.nav.target}
+          data-nav-route={props.chips.haltsPrevented.nav.route}
+          title="View prevented halts in Session Analytics"
+          aria-label={props.chips.haltsPrevented.label}
+          onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
+        >
+          <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
+          <span class={props.only === 'halts' ? '' : 'hidden sm:inline'}>
+            {props.chips.haltsPrevented.label}
+          </span>
+        </button>
+      </Show>
+      <Show
+        when={props.only !== 'halts' && (!props.hideEmpty || props.chips.changesRecorded.count > 0)}
       >
-        <span aria-hidden="true">{CHIP_GLYPH['changes-recorded']}</span>
-        <span class="hidden sm:inline">{props.chips.changesRecorded.label}</span>
-      </button>
+        <button
+          type="button"
+          class={chipClass}
+          data-testid={props.chips.changesRecorded.testId}
+          data-nav-target={props.chips.changesRecorded.nav.target}
+          data-nav-route={props.chips.changesRecorded.nav.route}
+          title="Manage recorded changes and reclaim disk space"
+          aria-label={props.chips.changesRecorded.label}
+          onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
+        >
+          <span aria-hidden="true">{CHIP_GLYPH['changes-recorded']}</span>
+          <span class="hidden sm:inline">{props.chips.changesRecorded.label}</span>
+        </button>
+      </Show>
     </div>
   );
 };

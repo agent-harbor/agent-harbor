@@ -1,0 +1,19 @@
+{
+  "protocol_version": 1,
+  "operation": "compatible",
+  "result": {
+    "compatible": false,
+    "explanation": [
+      {
+        "input": "configuration.features",
+        "repository": "lib",
+        "left": [
+          "fast"
+        ],
+        "right": [
+          "verbose"
+        ]
+      }
+    ]
+  }
+}

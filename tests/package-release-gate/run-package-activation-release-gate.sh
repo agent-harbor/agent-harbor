@@ -76,7 +76,7 @@ REQUIRED = [
     ("rpm-native-linux", "rpm", "rpm-native-package-gate", "container"),
     ("apk-native-linux", "apk", "apk-native-package-gate", "container"),
     ("pacman-native-linux", "pacman", "pacman-native-package-gate", "container"),
-    ("linux-portable-tarball-appimage", "portable-appimage", "linux-portable-appimage-gate", "container"),
+    ("linux-portable-tarball", "portable", "linux-portable-gate", "container"),
     ("homebrew", "homebrew", "homebrew-activation-gate", "disposable-host"),
     ("macos-app-bundle-dmg-cask", "macos-dmg-cask", "macos-app-bundle-cask-gate", "disposable-host"),
     ("windows-nsis", "windows-nsis", "windows-nsis-activation-gate", "vm"),
@@ -216,7 +216,7 @@ linux_families = {
     "rpm-native-linux",
     "apk-native-linux",
     "pacman-native-linux",
-    "linux-portable-tarball-appimage",
+    "linux-portable-tarball",
     "docker-rolling-replacement",
 }
 case("release-linux-only", [item for item in good_summaries() if item["family"] in linux_families], False)
@@ -338,7 +338,7 @@ REQUIRED = [
     RequiredFamily("rpm-native-linux", "rpm", "RPM native Linux", "rpm-native-package-gate"),
     RequiredFamily("apk-native-linux", "apk", "APK native Linux", "apk-native-package-gate"),
     RequiredFamily("pacman-native-linux", "pacman", "Pacman native Linux", "pacman-native-package-gate"),
-    RequiredFamily("linux-portable-tarball-appimage", "portable-appimage", "Linux portable tarball/AppImage", "linux-portable-appimage-gate"),
+    RequiredFamily("linux-portable-tarball", "portable", "Linux portable tarball", "linux-portable-gate"),
     RequiredFamily("homebrew", "homebrew", "Homebrew", "homebrew-activation-gate"),
     RequiredFamily("macos-app-bundle-dmg-cask", "macos-dmg-cask", "macOS app bundle/DMG or cask", "macos-app-bundle-cask-gate"),
     RequiredFamily("windows-nsis", "windows-nsis", "Windows NSIS", "windows-nsis-activation-gate"),

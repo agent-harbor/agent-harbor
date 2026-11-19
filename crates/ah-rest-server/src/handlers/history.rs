@@ -33,8 +33,8 @@ use ah_domain_types::conversation::{
 };
 use ah_local_db::TenantContext;
 use ah_local_db::history::{
-    ContentFilter, EncryptedHistoryStore, HistoryError, HistoryFilter, HistoryStore, Unfiltered,
-    filter_conversation, filter_transcript, query::HistoryQuery,
+    ContentFilter, HistoryError, HistoryFilter, HistoryStore, Unfiltered, filter_conversation,
+    filter_transcript, query::HistoryQuery,
 };
 use axum::{
     Extension, Json,
@@ -43,7 +43,8 @@ use axum::{
 use serde::Deserialize;
 
 use super::chat_history::{
-    audit_org, index_recorded_sessions, map_chat_history_err, open_store_for_tenant, response_bytes,
+    audit_org, index_recorded_sessions, map_chat_history_err, open_backend_for_tenant,
+    response_bytes,
 };
 use crate::data_access::{ContentRead, ReadKind, ReadRequest, budget::Charge, masking};
 use crate::data_auth::DataPrincipal;
@@ -266,12 +267,12 @@ async fn open_history(
     principal: Option<&DataPrincipal>,
     tenant: Option<&Extension<TenantContext>>,
     sources: &[&str],
-) -> ServerResult<EncryptedHistoryStore> {
-    let store = open_store_for_tenant(state, tenant, principal).await?;
+) -> ServerResult<Box<dyn HistoryStore>> {
+    let backend = open_backend_for_tenant(state, tenant, principal).await?;
     if sources.contains(&SESSION_HISTORY_SOURCE) {
-        let _ = index_recorded_sessions(state, store.scope().org_id()).await;
+        let _ = index_recorded_sessions(state, backend.sessions().scope().org_id()).await;
     }
-    Ok(EncryptedHistoryStore::new(store))
+    Ok(backend.history())
 }
 
 fn map_history_err(error: HistoryError) -> ServerError {
@@ -743,10 +744,10 @@ pub async fn post_sync(
         };
     // `sync` stays daemon-only: on a multi-tenant server this answers `501`
     // (Encrypted-Chat-History-Database.md "Tenant-scoped history", "Routes").
-    let store = EncryptedHistoryStore::new(
-        open_store_for_tenant(&state, tenant.as_ref(), Some(&principal)).await?,
-    );
-    let reports = state.data_access.history_sync().sync(&store, &selected).await;
+    let store = open_backend_for_tenant(&state, tenant.as_ref(), Some(&principal))
+        .await?
+        .history();
+    let reports = state.data_access.history_sync().sync(store.as_ref(), &selected).await;
     let org = audit_org(tenant.as_ref());
     let audited = crate::data_access::audit_principal(&principal);
     for report in &reports {

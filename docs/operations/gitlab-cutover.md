@@ -35,8 +35,8 @@ An AH server reachable from GitLab at a stable HTTPS URL. Verify:
     handler can compose the webhook URL when registering group hooks.
 - The AH server is reachable from GitLab's outbound IPs. Test via:
   ```sh
-  curl -i https://<ah-instance>/api/v1/chat/gitlab/webhook/test
-  # → 404 (no install with secret "test") is OK; non-2xx-non-4xx means egress issue
+  curl -i https://<ah-instance>/api/v1/chat/gitlab/webhook/0/test
+  # → 404 (no install 0 with secret "test") is OK; non-2xx-non-4xx means egress issue
   ```
 - `chat_org_installs`, `chat_user_bindings`, `chat_project_bindings`,
   `chat_webhook_deliveries`, and `start_token_uses` migrations have
@@ -444,15 +444,30 @@ or revoking the bot user disables the integration cleanly.
 
 ## Appendix B: Webhook URL conventions
 
-The webhook URL embeds a per-install secret:
+The server registers each install's hook itself, at a URL that names
+the install and embeds its routing secret:
 
 ```
-${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/webhook/${WEBHOOK_SECRET}
+${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/webhook/${INSTALL_ID}/${WEBHOOK_SECRET}
 ```
 
-The `${WEBHOOK_SECRET}` portion is minted on install and persisted
-in `chat_org_installs.install_metadata.webhook_secret`. This is OUR
-routing token — GitLab does not validate it. The canonical signature
+`${INSTALL_ID}` is the `chat_org_installs` row id; `${WEBHOOK_SECRET}`
+is minted on install and persisted in
+`chat_org_installs.install_metadata.webhook_secret`. Both must match an
+active GitLab install; GitLab does not validate either. The install id
+is what lets the hosted (multi-tenant PostgreSQL) deployment resolve a
+delivery before any organization is known (the
+`chat_install_for_gitlab_webhook` SECURITY DEFINER resolver).
+
+This is the only GitLab hook URL the server accepts. The former
+one-segment
+`${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/webhook/${WEBHOOK_SECRET}`
+is refused with `404` on every deployment, single-database ones
+included, so a hook registered before 2026-11-18 delivers nothing.
+**Operator step on upgrade:** re-register every existing GitLab hook to
+the per-install URL, with the webhook rescue (`POST
+/api/v1/chat/gitlab/webhook-rescue/<install_id>`, Section 8) or by
+storing the Group Access Token again. The canonical signature
 gate is the `webhook-signature` header (HMAC-SHA256 over the raw body
 with the install's `signing_secret`), enforced by the AH server
 BEFORE the dispatcher runs. Legacy `X-Gitlab-Token` shared-secret
@@ -467,7 +482,8 @@ Re-run the canary whenever any of the following change:
 
 - The GitLab OAuth application's redirect URIs / scopes (re-register).
 - The webhook signature verification logic.
-- The `find_by_webhook_secret` install-resolution chain.
+- The `find_for_gitlab_webhook` install-resolution chain (and the
+  hosted `chat_install_for_gitlab_webhook` resolver).
 - Any DB migration touching `chat_org_installs`,
   `chat_user_bindings`, `chat_project_bindings`, or
   `chat_webhook_deliveries`.

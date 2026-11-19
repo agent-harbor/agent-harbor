@@ -557,6 +557,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionGitCommitMessageDigest(_)
+        | SessionEvent::SessionPullRequestMergeObserved(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // A usage record (LRC-AREQ1) restates the usage of the `LlmRequest` the
@@ -1354,6 +1355,7 @@ mod multi_server_tests {
             api_key_file: None,
             user_id: Some("alice".to_string()),
             enabled: true,
+            ca_cert_file: None,
         };
         let client = apply_subscription_headers(
             ClientBuilder::for_url(&url).unwrap(),
@@ -1571,6 +1573,7 @@ mod multi_server_tests {
                 api_key_file: None,
                 user_id: Some("private-account-identity".to_string()),
                 enabled: true,
+                ca_cert_file: None,
             };
             let builder = eventsource_client::ClientBuilder::for_url(&origin_url).unwrap();
             let client = apply_subscription_headers(builder, &server_auth_headers(&entry))
@@ -1623,6 +1626,7 @@ mod multi_server_tests {
                         api_key_file: None,
                         user_id: None,
                         enabled: *enabled,
+                        ca_cert_file: None,
                     },
                 )
             })

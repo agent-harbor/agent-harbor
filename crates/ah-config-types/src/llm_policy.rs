@@ -473,8 +473,9 @@ impl std::str::FromStr for SelectionStrategy {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CredentialSelectionConfig {
     /// Hard cap on the live sessions one account serves under
-    /// `SelectionStrategy::Balanced` (default 2). The remote LLM proxy host
-    /// applies it across every device's capture sessions
+    /// `SelectionStrategy::Balanced` (default 2). The local launcher applies
+    /// it to the sessions it knows of, and the remote LLM proxy host across
+    /// every device's capture sessions
     /// (`specs/Remote-LLM-Proxy-Account-Selection.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_per_account: Option<u32>,
@@ -483,7 +484,7 @@ pub struct CredentialSelectionConfig {
     /// constant `τ` and scale `B` of the expiry-weighted ordering, per agent,
     /// and the target per account (`MAS-AREQ7`,
     /// `specs/Credentials-Management.md` § Expiry-weighted ordering). Unset,
-    /// the defaults apply: 2 days, 1 day and the dominant scale.
+    /// the defaults apply: 2 days, half a day and the dominant scale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overdue_boost: Option<OverdueBoostConfig>,
 }

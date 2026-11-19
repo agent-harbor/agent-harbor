@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-foreign-helper"
+description = "Runs operations on foreign databases in a helper process for a process that must not parse them (SDS3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+# Separate from `ah-foreign-sqlite` on purpose: that crate is also resolved by
+# the platform workspace, and stays dependency-light; this one adds the
+# helper's process spawn and its JSON contract.
+[dependencies]
+ah-foreign-sqlite = { workspace = true }
+ah-process-output = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = { workspace = true }

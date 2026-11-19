@@ -2278,8 +2278,9 @@ scope always a host.
   <handle>") and the full handle as its text, never truncated in the middle (on
   a phone the info row wraps, TDP-AREQ9). The page title and the breadcrumb's
   current segment stay as they are. The chip follows the focused session.
-- _Session list and cards:_ the sidebar's session rows show the handle as a
-  second, muted monospace line under the title; the dashboard's session cards
+- _Session list and cards:_ the sidebar's session rows carry the handle in
+  their title's tooltip (the operator, 2026-11-19: a sidebar row shows only its
+  pie, its title and its sub-session count); the dashboard's session cards
   show it first in the meta line. A long handle truncates at its end with the
   whole handle in the `title` attribute. The description stays the title.
 - _Sidebar rows and the server:_ a row shows its handle when its record carries

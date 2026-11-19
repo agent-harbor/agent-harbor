@@ -970,6 +970,27 @@ fn shield_values(var: &str) -> Option<String> {
         .find(|(name, _)| name == var)
         .map(|(_, value)| value.clone())
         .or_else(|| std::env::var(var).ok())
+        // A server-launched `ah` has none in its environment: the server hands
+        // them over with the launch's secrets (`ah_proc_contain::launch_secrets`).
+        .or_else(|| {
+            ah_proc_contain::launch_secrets::held()
+                .and_then(|held| held.shield_value(var))
+                .map(str::to_string)
+        })
+}
+
+/// The secret shield's mode from `AH_SECRET_SHIELD_MODE`: `on` or `strict`, or
+/// `None` when it is unset, `off` or unrecognized (shielding inactive).
+pub(crate) fn secret_shield_mode() -> Option<&'static str> {
+    let mode = std::env::var("AH_SECRET_SHIELD_MODE")
+        .ok()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    match mode.as_deref() {
+        Some("on") => Some("on"),
+        Some("strict") => Some("strict"),
+        _ => None,
+    }
 }
 
 /// Keep `value` for the proxy's flags, out of this process's environment.
@@ -1141,16 +1162,8 @@ pub(crate) fn write_shield_secrets_file(values: &[String]) -> std::io::Result<Sh
 /// process of this user could read them. The returned guard is that file: the
 /// caller keeps it until the proxy has taken it (see [`ShieldSecretsFile`]).
 pub(crate) fn secret_shielding_launch_args() -> (Vec<String>, Option<ShieldSecretsFile>) {
-    let mode = std::env::var("AH_SECRET_SHIELD_MODE")
-        .ok()
-        .map(|m| m.trim().to_ascii_lowercase())
-        .filter(|m| !m.is_empty());
-    let mode = match mode.as_deref() {
-        Some("on") => Some("on"),
-        Some("strict") => Some("strict"),
-        // off / unset / unrecognized → shielding of local secrets inactive.
-        _ => None,
-    };
+    // off / unset / unrecognized → shielding of local secrets inactive.
+    let mode = secret_shield_mode();
     let department: Vec<String> = std::env::var(SHIELD_DEPARTMENT_PATTERNS_ENV)
         .map(|raw| {
             raw.split('\u{1f}')
@@ -4150,6 +4163,22 @@ impl AgentLaunch {
             // are never read from it.
             resume_native_session: matches!(agent, AgentSoftware::Claude)
                 .then(|| ah_agents::passthrough_args::claude_in_place_resume_id(&self.extra_args))
+                .flatten(),
+            // A Claude Code launch that forks a session under an id it names
+            // (`-- --resume S --fork-session --session-id F`, as the
+            // Manager's proxy-fed baseline forks) writes `F.jsonl`, which
+            // opens with S's copied history: the recorder follows it from
+            // the fork's own records only when it is told F
+            // (`specs/AHR-Event-Fusion.md`, rule 4, the fork exception).
+            fork_native_session: matches!(agent, AgentSoftware::Claude)
+                .then(|| ah_agents::passthrough_args::claude_fork_session_id(&self.extra_args))
+                .flatten(),
+            fork_native_origin: matches!(agent, AgentSoftware::Claude)
+                .then(|| {
+                    ah_agents::passthrough_args::claude_fork_session_id(&self.extra_args).and(
+                        ah_agents::passthrough_args::claude_continued_session_id(&self.extra_args),
+                    )
+                })
                 .flatten(),
             process_timeouts_mode: None,
             rows: None,
@@ -7570,6 +7599,36 @@ mod tests {
         values
     }
 
+    /// A server-launched `ah` has the shield's values in no environment: the
+    /// server hands them over with the launch's secrets, on the descriptor
+    /// `ah_proc_contain::launch_secrets` names, and they still reach the proxy
+    /// in its secrets file. (A person's own `AH_SHIELD_SECRET` is the test below.)
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_shield_values_handed_on_the_launch_descriptor_reach_the_proxy() {
+        use std::os::fd::IntoRawFd;
+        let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
+        let _secret = EnvGuard::unset("AH_SHIELD_SECRET");
+        let values = ah_proc_contain::launch_secrets::LaunchSecrets {
+            shield: vec![("AH_SHIELD_SECRET".into(), "handed-value".into())],
+            ..Default::default()
+        };
+        let read = ah_proc_contain::launch_secrets::open_descriptor(&values).unwrap();
+        let _fd = EnvGuard::set(
+            ah_proc_contain::launch_secrets::FD_ENV,
+            &read.into_raw_fd().to_string(),
+        );
+        ah_proc_contain::launch_secrets::take_at_process_start();
+        assert!(std::env::var_os(ah_proc_contain::launch_secrets::FD_ENV).is_none());
+        let (args, _secrets_file) = secret_shielding_launch_args();
+        assert_eq!(
+            handed_shield_values(&args),
+            vec!["handed-value"],
+            "{args:?}"
+        );
+    }
+
     /// The values leave the environment, so no child inherits them, and still
     /// reach the proxy, in its secrets file.
     #[test]
@@ -8812,6 +8871,7 @@ from-env = ["DATABASE_URL"]
         let spec = ah_domain_types::manager_feed::ManagerFeedSpec {
             role: ah_domain_types::manager_feed::ManagerFeedRole::Baseline,
             baseline_conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".into(),
+            fork_conversation: None,
             state_dir: "/var/lib/ah/feed/conv".into(),
             fork_margin_blocks: 5,
             never_warm: false,

@@ -210,6 +210,11 @@ pub struct RestClient {
     auth: AuthConfig,
     /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
     renewal: Option<RenewalHook>,
+    /// CA certificates trusted for this server besides the system roots
+    /// ([`crate::trust`]), kept so every rebuild of the HTTP transport
+    /// ([`Self::with_connect_timeout`], [`Self::with_persistent_transport`])
+    /// trusts them too.
+    server_anchors: Vec<reqwest::Certificate>,
 }
 
 /// A [`CredentialRenewal`] plus the credential it last produced.
@@ -239,8 +244,10 @@ impl std::fmt::Debug for RenewalHook {
 impl RestClient {
     /// Create a new REST client
     pub fn new(base_url: Url, auth: AuthConfig) -> Self {
-        let http_client =
-            Self::http_client_builder().build().expect("Failed to create HTTP client");
+        let anchors = crate::trust::anchors_for(&base_url);
+        let http_client = Self::http_client_builder(&anchors)
+            .build()
+            .expect("Failed to create HTTP client");
 
         Self {
             http_client,
@@ -248,6 +255,7 @@ impl RestClient {
             alternate_bases: Arc::new(Vec::new()),
             auth,
             renewal: None,
+            server_anchors: anchors,
         }
     }
 
@@ -463,8 +471,11 @@ impl RestClient {
     }
 
     /// The HTTP client settings every [`RestClient`] shares.
-    fn http_client_builder() -> reqwest::ClientBuilder {
-        HttpClient::builder().user_agent("ah-tui/1.0")
+    fn http_client_builder(anchors: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+        anchors.iter().cloned().fold(
+            HttpClient::builder().user_agent("ah-tui/1.0"),
+            reqwest::ClientBuilder::add_root_certificate,
+        )
     }
 
     /// Bound how long establishing a connection to the server may take
@@ -475,7 +486,9 @@ impl RestClient {
     /// the connection but never answers is bounded by the caller's own request
     /// timeout.
     pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> RestClientResult<Self> {
-        self.http_client = Self::http_client_builder().connect_timeout(timeout).build()?;
+        self.http_client = Self::http_client_builder(&self.server_anchors)
+            .connect_timeout(timeout)
+            .build()?;
         Ok(self)
     }
 
@@ -487,7 +500,8 @@ impl RestClient {
         mut self,
         transport: &PersistentTransport,
     ) -> RestClientResult<Self> {
-        self.http_client = transport.apply(Self::http_client_builder()).build()?;
+        self.http_client =
+            transport.apply(Self::http_client_builder(&self.server_anchors)).build()?;
         Ok(self)
     }
 
@@ -2051,6 +2065,21 @@ impl RestClient {
         self.get("/api/v1/extensions?category=department-preset").await
     }
 
+    /// The state of each credential an Extension declares in the server's
+    /// device vault (`GET /api/v1/extensions/{name}/credential-status`):
+    /// sealed, missing, ambiguous or unknown, with the OAuth expiry and the
+    /// intersected egress hosts. Never carries a secret or token.
+    pub async fn extension_credential_status(
+        &self,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExtensionCredentialStatusResponse> {
+        self.get(&format!(
+            "/api/v1/extensions/{}/credential-status",
+            encode_path_segment(name)
+        ))
+        .await
+    }
+
     /// Hold a write-gated connector tool call as an approval proposal
     /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
     pub async fn create_proposal(
@@ -3115,6 +3144,44 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// The named starting-point definitions of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/starting-points`).
+    pub async fn list_named_starting_points(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointList> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points"
+        ))
+        .await
+    }
+
+    /// One named starting-point definition of workspace `workspace_id`.
+    pub async fn get_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPoint> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}"
+        ))
+        .await
+    }
+
+    /// Resolve a named starting point of workspace `workspace_id` to its
+    /// descriptor (`GET .../starting-points/{name}/resolution`). Pure: the
+    /// server plans from a recorded snapshot and never fetches.
+    pub async fn resolve_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointResolution> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}/resolution"
+        ))
+        .await
     }
 
     /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`

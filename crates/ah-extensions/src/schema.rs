@@ -1465,6 +1465,13 @@ pub struct ExtraManifest {
     /// (`specs/Department-SaaS-Connectors.md`, `specs/Trigger-Bindings.md`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_adapters: Vec<TriggerAdapterSpec>,
+
+    /// `[[site_packs]]` — packaged knowledge of web sites: run-scripts plus the
+    /// descriptor of SITE-AREQ1 (`specs/Extensions.md` § "Site packs",
+    /// [`crate::site_pack`]). Code-bearing: a pack's scripts run in a
+    /// credentialed browser, so the Extension is privileged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_packs: Vec<crate::site_pack::SitePack>,
 }
 
 impl ExtraManifest {
@@ -1497,7 +1504,8 @@ impl ExtraManifest {
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
     /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]`,
-    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry, or a
+    ///   `[[active_proxy_plugins]]`, `[[project_materializers]]` or
+    ///   `[[site_packs]]` entry, or a
     ///   `[[prompt_fragments]]` entry in the `program` form (requests code
     ///   execution: a prompt program runs on the launching host when the
     ///   session's prompt is assembled).
@@ -1516,6 +1524,7 @@ impl ExtraManifest {
             || !self.ui_plugins.is_empty()
             || !self.active_proxy_plugins.is_empty()
             || !self.project_materializers.is_empty()
+            || !self.site_packs.is_empty()
             || self.prompt_fragments.iter().any(|fragment| fragment.program.is_some())
     }
 
@@ -1844,6 +1853,7 @@ impl ExtraManifest {
         }
 
         self.validate_prompt_fragments()?;
+        crate::site_pack::validate_site_packs(&self.name, &self.site_packs)?;
 
         if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
             return Err(ExtraError::Validation(
@@ -3191,6 +3201,17 @@ forbidden_tools = ["*"]
             let error = rejection(&stripe_with(from, to));
             assert!(error.contains("unknown field"), "{error}");
         }
+        // Operator decision G (2026-11-15): every connector credential is
+        // brokered, so `broker_only` is not a field. A manifest declaring it is
+        // refused, not read as an opt-out.
+        let error = rejection(&stripe_with(
+            "department = \"finance\"\n",
+            "department = \"finance\"\nbroker_only = false\n",
+        ));
+        assert!(
+            error.contains("unknown field") && error.contains("broker_only"),
+            "{error}"
+        );
     }
 
     #[test]

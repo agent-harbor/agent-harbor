@@ -23,7 +23,20 @@ import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
 
-export const Footer = () => {
+export interface FooterProps {
+  /**
+   * Receives the element that takes a page's status bar (PageStatusBar's
+   * StatusBarSlotContext): the footer and the page's bar are then ONE row,
+   * the hints at the left, the page's chips and the inbox at the right.
+   */
+  slotRef?: (element: HTMLElement) => void;
+  /** Receives the element of the left group that takes a page's `start` chips. */
+  startSlotRef?: (element: HTMLElement) => void;
+  /** Whether a page's bar is in the slot: the hints give way to it as the window narrows. */
+  pageBar?: boolean;
+}
+
+export const Footer = (props: FooterProps = {}) => {
   const { createDraft } = useDrafts();
   const { focusState } = useFocus();
   const { tokenUsage } = useTokenUsageContext();
@@ -144,33 +157,54 @@ export const Footer = () => {
   return (
     <footer
       class={`
-        flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-bdr/60
-        bg-surface-card px-3 py-2 font-mono text-[9px] text-muted sm:px-4
+        grid h-8 min-w-0 flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-4
+        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-[9px] text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
+      data-testid="app-footer"
+      data-page-bar={props.pageBar ? '' : undefined}
     >
-      {/* Left side - New task button */}
-      <div role="toolbar" aria-label="Actions">
+      {/* Three groups, as before 2026-11-19's one-row merge (the operator,
+          2026-11-19): the New conversation hint at the left, the context's
+          shortcuts in the middle, and at the right the page's bar (its chips
+          and the inbox) or the token usage. As the window narrows the page's
+          chips go first, then the shortcuts, then the hint; the inbox stays. */}
+      <div
+        role="toolbar"
+        aria-label="Actions"
+        class="flex h-full min-w-0 items-center justify-start"
+        data-testid="app-footer-left"
+      >
         <button
           onClick={() => void handleNewDraft()}
           class={`
-            cursor-pointer font-mono text-[9px] text-muted transition-colors
+            flex-none cursor-pointer whitespace-nowrap font-mono text-[9px] text-muted transition-colors
             hover:text-brand
             focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+            ${props.pageBar ? 'hidden md:block' : ''}
           `}
           aria-label={`New draft task (${modKey()}+N)`}
         >
           <span class="hidden text-secondary font-bold sm:inline">{modKey()}+N </span>
-          <span>New task</span>
+          {/* "New conversation", for consistency (the operator, 2026-11-19); it still drafts a task. */}
+          <span>New conversation</span>
         </button>
+        <div
+          ref={element => props.startSlotRef?.(element)}
+          class="ml-4 flex h-full min-w-0 items-center font-sans"
+          data-testid="app-footer-page-start"
+        />
       </div>
 
-      {/* Center - Context-sensitive shortcuts */}
+      {/* Middle - Context-sensitive shortcuts */}
       <div
-        class="hidden flex-wrap justify-center gap-x-4 gap-y-1 sm:flex"
+        class={`hidden flex-none flex-nowrap justify-center gap-x-4 whitespace-nowrap ${
+          props.pageBar ? 'lg:flex' : 'sm:flex'
+        }`}
         role="toolbar"
         aria-label="Keyboard shortcuts"
+        data-testid="app-footer-middle"
       >
         <Show when={footerContext() === 'task-feed'}>
           <span aria-label="Keyboard shortcut: Navigate between tasks">
@@ -211,9 +245,15 @@ export const Footer = () => {
         </Show>
       </div>
 
-      {/* Right side - Token usage (M5) */}
-      <div class="flex items-center gap-3">
-        <Show when={tokenUsage()}>
+      {/* Right - the page's status bar (its chips and the inbox), when the page
+          has one; else the token usage (M5). */}
+      <div class="flex h-full min-w-0 items-center justify-end" data-testid="app-footer-right">
+        <div
+          ref={element => props.slotRef?.(element)}
+          class="flex h-full min-w-0 flex-1 items-center justify-end font-sans"
+          data-testid="app-footer-page-bar"
+        />
+        <Show when={!props.pageBar && tokenUsage()}>
           {usage => (
             <span
               class={`font-mono font-bold ${tokenUsageColorClass()}`}

@@ -628,6 +628,18 @@ Configuration keys are therefore split into two classes:
     only add accounts to `exclude-accounts`, and its values of the other three
     are ignored (see
     [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[credentials] storage-path` and `[credentials.minting]
+on-demand-accounts` — honoured only from trusted scopes. A repository
+    could otherwise point the credentials registry at a directory it
+    controls, or opt accounts in to unattended minting, which
+    `Vault-Account-Credentials-Operations.md` restricts to this device's
+    user configuration. An untrusted value is ignored and reported by
+    `ah config --explain-security` (decided 2026-11-16).
+  - `[credentials.crypto] memory-kib`, `iterations` and `parallelism` — the
+    Argon2id cost of a written encrypted key. A lower-trust scope may only
+    raise them: a lower value is clamped to the strictest trusted value, or
+    to the default (64 MiB, 3, 1) when no trusted scope names one (decided
+    2026-11-16). The other `[credentials]` keys are ordinary preferences.
   - `[screen-activity] paused` and `[screen-activity.exclusions] deny-apps`
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
@@ -2254,6 +2266,34 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   that file's `[credentials.switching]` threshold, and applies both to every device's
   capture sessions
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  The local launcher applies the same cap: it reads `[credentials.selection]` from
+  the resolved configuration of the launch (`ah_cli::agent::credential_selection::configured_selection`)
+  and builds its weights through the same library function as the proxy host
+  (`PolicyWeights::with_configured_cap`), so one configuration places a launch in
+  the same account at both sites (`MAS-CON1`, `MAS-INV7`). A cap of 0 is read as 1.
+  A `[credentials.selection]` table that does not parse is reported by name only
+  and read as the defaults (cap 2) at both sites.
+- **`[credentials.selection.overdue-boost]`** (`ah_config_types::llm_policy::OverdueBoostConfig`,
+  resolved by `ah_credentials::OverdueBoostSettings`; `MAS-AREQ7`,
+  [Credentials-Management.md § Expiry-weighted ordering](Credentials-Management.md))
+  sets the exponential overdue boost of the scored selection. Under
+  `agents.<agent>` (the agent's name, such as `claude`): `target` (`N`, a duration:
+  how far into the weekly window the account should be depleted; default 2 days),
+  `time-constant` (`τ`, a duration above zero; default **0.5 days**, chosen by the
+  operator on 2026-11-17) and `scale` (`B`, finite and positive; default the
+  dominant scale, and a `B` below the other score terms' spread is raised to just
+  above it so the boost still dominates). Under `accounts."<agent>:<name>"`:
+  `target` (`N` for that one account; its agent's `τ` and `B` still apply). A key
+  that names no agent or no `<agent>:<name>`, a `time-constant` of zero and a key
+  set twice are unusable. The proxy host and the local launcher read the same table
+  through the same library (`MAS-INV7`): an unusable table keeps the defaults at the
+  proxy host (a warning names the key) and refuses the launch at the local launcher,
+  naming the key.
+  **Deploy order.** Every table rejects unknown keys, so a proxy build that predates
+  this table rejects `overdue-boost` as an unknown field and drops the whole
+  `[credentials.selection]` table, including `max-concurrent-per-account`, falling
+  back to a cap of 2. The table must not reach a machine before the proxy build that
+  understands it.
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
   values and malformed strings are schema/deserialization errors. Its default is
@@ -3360,6 +3400,30 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
 
+### `[named-starting-points]` Section (server)
+
+Starts the REST server's named starting-point maintenance worker, which keeps the
+named starting points of enrolled workspaces prepared and current when they are
+defined or a member's tracked branch moves
+([Named-Starting-Points.md §"Preparation"](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3),
+"What triggers maintenance"). The server reads the section from its own TOML file
+(`ah-rest-server --config`; `TomlNamedStartingPointsConfig`,
+`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) and refuses to start
+when a value is malformed. Without the section no worker runs.
+
+| Key                                          | Type          | Purpose                                                                                                                               | Default |
+| -------------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `named-starting-points.state-dir`            | absolute path | The preparation state root (`<state-dir>/<organization>/`), on the filesystem the snapshots daemon captures baselines from. Required. | none    |
+| `named-starting-points.environment`          | identifier    | The execution environment the starting points are prepared for (the updater key's environment)                                        | `local` |
+| `named-starting-points.refresh-cadence-secs` | integer       | Seconds between passes when no workspace feed sweep wakes the worker (a pass also follows every sweep). Positive.                     | `900`   |
+
+```toml
+[named-starting-points]
+state-dir = "/zpool/agent-harbor/named-starting-points"
+```
+
+- A multi-tenant server does not start the worker, and logs why.
+
 ### `[usage-summary]` Section (server)
 
 Tunes the usage-summary stream
@@ -3527,6 +3591,8 @@ kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profil
 
 Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
 
+`ca_cert_file` (optional, `ca-cert-file` accepted) names a PEM file holding the CA certificate the server's HTTPS endpoint is verified against **in addition to** the system roots (`~` is expanded). `ah login --bootstrap-token` writes it, to `<config dir>/certs/<name>.crt`, when it pinned a hub's internal TLS root (One-Click-Cloud-Launchers.md § "Mode 2"); a hand-written entry may name any CA file. The CLI registers the file when it loads the catalog and the daemon when it reads it, for the entry's `url` and each `fallback_urls` address, so the REST clients (`RestClient`, the session exchange and refresh, the fleet self-enroll mint) built for that origin trust it, and for no other origin. An unreadable or certificate-less file is logged and ignored: the connection then fails the TLS handshake instead of falling back to trusting anything. The fleet QUIC connection is unaffected: it authenticates with the hub's SVID CA, not with this certificate.
+
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
 
 ```toml
@@ -3543,7 +3609,7 @@ enroll = true
 
 `ah login --server <name>` and `ah logout --server <name>` resolve a name against the user file's catalog and the managed and system layers' entries, merged key by key, so a name the managed file declares resolves too.
 
-`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). Not yet implemented: today the key goes to `keys/` only when the user config is a symlink (or sits in a symlinked directory), and is written inline into a plain config file. `ah servers list` never prints key material.
+`ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
 The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
 
@@ -3667,6 +3733,12 @@ which today includes every task the REST server launches and every launch on a
 remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
 patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
+Separately, a session under a third-party grant (`third_party_no_store`) whose
+connectors declare credentials is refused on every launch path, whatever the
+`[secret-shielding]` settings, until the out-of-uid credential broker serves
+connector hosts (see
+[Department-SaaS-Connectors](Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials),
+item 3).
 
 #### Trust-tiered secret-shielding sources
 

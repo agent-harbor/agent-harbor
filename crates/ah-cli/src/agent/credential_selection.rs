@@ -15,9 +15,9 @@
 use ah_credentials::config::{ConfiguredAccount, EffectiveRepoLlmPolicy};
 use ah_credentials::{
     Account, AccountCandidate, AccountLimits, AccountRegistry, AdmissionInputs, AgentSoftware,
-    CredentialsConfig, LaunchClass, LimitSnapshotSource, LiveSessionCounts, PolicyWeights,
-    SelectionStrategy, SlotAdmission, advance_and_save, candidates_with_live_counts,
-    filter_candidates_by_repo_policy, load_rotation_state, reset_ordering_decided_admitted,
+    CredentialsConfig, LaunchClass, LimitSnapshotSource, LiveSessionCounts, SelectionStrategy,
+    SlotAdmission, advance_and_save, candidates_with_live_counts, filter_candidates_by_repo_policy,
+    load_rotation_state, reset_ordering_decided_admitted,
     select_assignments_admitted_with_repo_policy,
 };
 use anyhow::{Context, Result};
@@ -395,6 +395,42 @@ fn best_preferred_tier(
     accounts.iter().filter(|account| tier(account) == best).cloned().collect()
 }
 
+/// The `[credentials.selection]` table of the user's resolved configuration
+/// (`crate::config::load_config`, the same layers every other launcher read
+/// uses), which the scored selection needs: the cap on live sessions per
+/// account and the overdue-boost settings. The proxy host reads the same table
+/// through the same type ([`ah_credentials::config::selection_config_from_resolved`],
+/// `MAS-INV7`).
+///
+/// Absent, or a configuration that cannot be loaded, is `None`: the shipped
+/// defaults, as a launch behaved before the table was read, so a broken
+/// configuration never stops a launch that selection does not need. A table
+/// that does not parse warns (naming the table, never a value) and is `None`;
+/// so does a configuration that cannot be loaded.
+pub fn configured_selection() -> Option<ah_credentials::config::CredentialSelectionConfig> {
+    match crate::config::load_config(None, None, None) {
+        Ok(loaded) => ah_credentials::config::selection_config_from_resolved(&loaded.resolved_json),
+        Err(error) => {
+            // Loud on purpose: a silent fall back to the shipped cap of 2 is
+            // the hazard this read exists to remove. The error text is kept
+            // at debug, because a parse error may quote the file.
+            debug!(error = %format!("{error:#}"), "cannot load the configuration");
+            warn!(
+                "cannot load the configuration; selecting under the default \
+                 [credentials.selection] (cap and overdue boost)"
+            );
+            None
+        }
+    }
+}
+
+/// The credentials configuration of a launch as the launcher builds it: the
+/// storage location, and the operator's `[credentials.selection]`
+/// ([`configured_selection`]). The one entry the launcher and its tests use.
+pub fn launcher_credentials_config() -> Result<CredentialsConfig> {
+    super::start::AgentStartArgs::credentials_config_from_env()
+}
+
 /// Select an account via the scored-policy strategy
 /// (`SelectionStrategy::Balanced`). Wraps
 /// [`ah_credentials::select_assignments_admitted_with_repo_policy`] with
@@ -408,8 +444,10 @@ fn best_preferred_tier(
 /// accounts' usage windows (`limits`) and live counts; the clock is the one
 /// `now` of this call (`MAS-INV7`). A percent-only window is gated in
 /// percentage points (capacity 100); an account whose gate is unavailable is
-/// held to the shipped cap of 2; no closed-state row is kept locally (an
-/// absent row is open).
+/// held to the shipped cap of 2, except one with no binding window, which
+/// takes the configured cap (`[credentials.selection] max-concurrent-per-account`
+/// the launcher reads, 2 when unset); no closed-state row is kept locally (an absent row
+/// is open).
 ///
 /// Each candidate's `concurrent_sessions` is its live session count from the
 /// daemon session registry (`live_session_counts`, empty when no registry is
@@ -430,7 +468,10 @@ async fn select_via_policy(
     let overdue = config
         .overdue_boost_settings()
         .context("Invalid [credentials.selection.overdue-boost] setting")?;
-    let weights = overdue.weights_for(PolicyWeights::default(), agent);
+    // The base weights carry the configured
+    // `[credentials.selection] max-concurrent-per-account`, through the
+    // function the proxy host uses (`MAS-INV7`).
+    let weights = overdue.weights_for(config.selection_weights(), agent);
     let rotation = load_rotation_state(config)
         .await
         .context("Failed to load rotation state for scored-policy selection")?;
@@ -755,7 +796,7 @@ pub async fn peek_round_robin_selection(
 mod tests {
     use super::*;
     use ah_credentials::account_limits::WindowKind;
-    use ah_credentials::{AccountStatus, InMemoryLimitSnapshots, RateLimitInfo};
+    use ah_credentials::{AccountStatus, InMemoryLimitSnapshots, PolicyWeights, RateLimitInfo};
     use chrono::{DateTime, Utc};
     use tempfile::TempDir;
 
@@ -1934,6 +1975,267 @@ mod tests {
             selected.reason
         );
         assert!(selected.reason.to_string().contains("five-hour admission passed"));
+    }
+
+    /// Everything logged at WARN or above while `run` runs, as the launcher's
+    /// formatter writes it (no colours). The `tokio::test` runtime polls the
+    /// future on this thread, so `tracing`'s thread-local default subscriber
+    /// sees the launcher's events.
+    async fn warnings_while<T>(run: impl std::future::Future<Output = T>) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let value = run.await;
+        drop(guard);
+        let text = String::from_utf8_lossy(
+            &captured.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+        .into_owned();
+        (value, text)
+    }
+
+    /// SEL-T-133 at the local launcher (the manager's answer of 2026-11-17;
+    /// MUT-113): the interactive override is the documented way past the cap
+    /// and is logged at WARN; a scheduled launch never passes the cap. Both
+    /// accounts hold the launcher's cap of 2 live sessions on fresh, unspent
+    /// windows with 5 hours left: the rung-4 burn of the cap admits exactly 2,
+    /// so the gate denies both at their cap. An interactive launch proceeds on
+    /// one of them, its third session, with `five_hour_override` and the
+    /// warning in the log; a scheduled one gets the scheduler's `Wait` and
+    /// logs no warning.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_override_above_the_cap_is_logged_and_scheduled_launches_wait() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let mut limits = no_usage();
+        let accounts = vec![
+            seed_admission_windows(
+                &mut limits,
+                "x",
+                0,
+                chrono::Duration::hours(5),
+                chrono::Duration::days(6),
+            ),
+            seed_admission_windows(
+                &mut limits,
+                "y",
+                0,
+                chrono::Duration::hours(5),
+                chrono::Duration::days(5),
+            ),
+        ];
+        let cap = PolicyWeights::default().max_concurrent_per_account;
+        let live = LiveSessionCounts::from([("x".to_string(), cap), ("y".to_string(), cap)]);
+        let select = |class| {
+            select_credential_with_admission(
+                &config,
+                &AgentSoftware::Claude,
+                &accounts,
+                None,
+                &live,
+                &limits,
+                class,
+            )
+        };
+
+        let (selected, logged) = warnings_while(select(LaunchClass::Interactive)).await;
+        let selected = selected.expect("an interactive launch is never refused");
+        let SelectionReason::FiveHourOverride { admission } = selected.reason else {
+            panic!("not overridden: {:?}", selected.reason);
+        };
+        let SlotAdmission::Overridden { live_sessions, .. } = admission else {
+            panic!("not overridden: {admission:?}");
+        };
+        assert_eq!(
+            live_sessions, cap,
+            "the override binds a session above the cap"
+        );
+        let warning = admission.warning().expect("an override carries its warning");
+        let line = logged
+            .lines()
+            .find(|line| line.contains("five_hour_override"))
+            .unwrap_or_else(|| panic!("the override was not logged at WARN: {logged:?}"));
+        assert!(line.contains("WARN"), "{line}");
+        assert!(
+            line.contains(&format!("account={}", selected.account.name)),
+            "{line}"
+        );
+        assert!(line.contains(&warning), "{line}");
+
+        let (waited, logged) = warnings_while(select(LaunchClass::Scheduled)).await;
+        let error = waited.expect_err("a scheduled launch never passes the cap: it waits");
+        assert!(
+            error.downcast_ref::<AdmissionDeferredError>().is_some(),
+            "{error:#}"
+        );
+        assert!(logged.is_empty(), "a wait is no override: {logged:?}");
+    }
+
+    /// SEL-T-135 at the local launcher (`OD-40`, decided
+    /// 2026-11-17; MUT-115, MUT-116): `verified` reports only its weekly
+    /// window, so it has no binding window; the launcher's selection records
+    /// `Unavailable { NoBindingWindow }` for it and bounds it by the
+    /// launcher's configured cap (`[credentials.selection]
+    /// max-concurrent-per-account`, which the launcher reads; the shipped 2
+    /// when unset), so it takes a slot below the cap and none at it, at the
+    /// default cap and at a configured cap of 4. `stale`, whose 5-hour
+    /// reading is 20 minutes old, records `StaleReading` under the shipped
+    /// cap, whatever is configured.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_account_with_no_binding_window_takes_the_launchers_configured_cap() {
+        use ah_credentials::admission::UnavailableReason;
+        let temp_dir = TempDir::new().unwrap();
+        let config = balanced(&temp_dir).await;
+        let now = Utc::now();
+        let mut limits = no_usage();
+        limits.insert(
+            AgentSoftware::Claude,
+            "verified",
+            WindowKind::Weekly,
+            "",
+            RateLimitInfo {
+                usage_percent: Some(40),
+                reset_at: Some(now + chrono::Duration::days(3)),
+                window_seconds: Some(604_800),
+                observed_at: now,
+                ..RateLimitInfo::default()
+            },
+        );
+        let stale = seed_admission_windows(
+            &mut limits,
+            "stale",
+            0,
+            chrono::Duration::hours(5),
+            chrono::Duration::days(6),
+        );
+        limits.insert(
+            AgentSoftware::Claude,
+            "stale",
+            WindowKind::Rolling5h,
+            "",
+            RateLimitInfo {
+                requests_limit: Some(1_000),
+                requests_remaining: Some(1_000),
+                reset_at: Some(now + chrono::Duration::hours(5)),
+                window_seconds: Some(5 * 3_600),
+                observed_at: now - chrono::Duration::minutes(20),
+                ..RateLimitInfo::default()
+            },
+        );
+        let accounts = vec![make_account("verified", AgentSoftware::Claude), stale];
+        let cap = PolicyWeights::default().max_concurrent_per_account;
+        let mut configured = config.clone();
+        configured.selection = Some(ah_credentials::config::CredentialSelectionConfig {
+            max_concurrent_per_account: Some(4),
+            ..Default::default()
+        });
+        async fn select_under(
+            config: &CredentialsConfig,
+            accounts: &[Account],
+            limits: &InMemoryLimitSnapshots,
+            verified_live: u32,
+            stale_live: u32,
+        ) -> SelectedCredential {
+            let live = LiveSessionCounts::from([
+                ("verified".to_string(), verified_live),
+                ("stale".to_string(), stale_live),
+            ]);
+            select_credential_with_admission(
+                config,
+                &AgentSoftware::Claude,
+                accounts,
+                None,
+                &live,
+                limits,
+                LaunchClass::Scheduled,
+            )
+            .await
+            .expect("selects")
+        }
+        let select = |verified_live: u32, stale_live: u32| {
+            select_under(&config, &accounts, &limits, verified_live, stale_live)
+        };
+        let admission = |selected: &SelectedCredential| match &selected.reason {
+            SelectionReason::Policy { admission, .. } => *admission,
+            other => panic!("not the scored policy: {other:?}"),
+        };
+
+        let verified = select(cap - 1, cap).await;
+        assert_eq!(verified.account.name, "verified", "{}", verified.reason);
+        assert_eq!(
+            admission(&verified),
+            Some(SlotAdmission::Unavailable {
+                why: UnavailableReason::NoBindingWindow
+            })
+        );
+        let stale = select(cap, cap - 1).await;
+        assert_eq!(stale.account.name, "stale", "{}", stale.reason);
+        assert!(
+            matches!(
+                admission(&stale),
+                Some(SlotAdmission::Unavailable {
+                    why: UnavailableReason::StaleReading { .. }
+                })
+            ),
+            "{:?}",
+            stale.reason
+        );
+        let both_at_cap = select(cap, cap).await;
+        assert!(
+            matches!(
+                both_at_cap.reason,
+                SelectionReason::PolicyFallbackMostRecentlyUsed
+            ),
+            "{:?}",
+            both_at_cap.reason
+        );
+
+        // A configured cap of 4 is what the launcher applies to `verified`
+        // (EWS5): three live sessions still take a slot, which the shipped
+        // cap would refuse, and four do not. `stale` stays on the shipped 2.
+        let three = select_under(&configured, &accounts, &limits, 3, cap).await;
+        assert_eq!(three.account.name, "verified", "{}", three.reason);
+        assert_eq!(
+            admission(&three),
+            Some(SlotAdmission::Unavailable {
+                why: UnavailableReason::NoBindingWindow
+            })
+        );
+        let four = select_under(&configured, &accounts, &limits, 4, cap - 1).await;
+        assert_eq!(four.account.name, "stale", "{}", four.reason);
+        let both_full = select_under(&configured, &accounts, &limits, 4, cap).await;
+        assert!(
+            matches!(
+                both_full.reason,
+                SelectionReason::PolicyFallbackMostRecentlyUsed
+            ),
+            "{:?}",
+            both_full.reason
+        );
+        // The same three live sessions at the default cap exclude `verified`.
+        let default_cap = select(3, cap - 1).await;
+        assert_eq!(default_cap.account.name, "stale", "{}", default_cap.reason);
     }
 
     /// EWS8, the no-pass rule at the local launcher (SEL-T-110, W7): when the

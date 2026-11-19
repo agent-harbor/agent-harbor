@@ -51,9 +51,9 @@ const CRED_AAD: &[u8] = b"AH/credentials/v2";
 pub const KEY_LENGTH: usize = 32; // AES-256
 pub const NONCE_LENGTH: usize = 12; // Recommended size for AES-GCM
 pub const SALT_LENGTH: usize = 16;
-pub const DEFAULT_MEMORY_KIB: u32 = 64 * 1024; // 64 MiB
-pub const DEFAULT_ITERATIONS: u32 = 3;
-pub const DEFAULT_PARALLELISM: u32 = 1;
+pub const DEFAULT_MEMORY_KIB: u32 = ah_config_types::policy_floor::ARGON2ID_DEFAULT_MEMORY_KIB; // 64 MiB
+pub const DEFAULT_ITERATIONS: u32 = ah_config_types::policy_floor::ARGON2ID_DEFAULT_ITERATIONS;
+pub const DEFAULT_PARALLELISM: u32 = ah_config_types::policy_floor::ARGON2ID_DEFAULT_PARALLELISM;
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(15 * 60); // 15 minutes
 
 /// Parameters used for Argon2 key derivation.

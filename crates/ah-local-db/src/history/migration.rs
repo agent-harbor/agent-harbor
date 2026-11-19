@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use ah_domain_types::conversation::{ADAPTER_SOURCES, HISTORY_MODEL_SOURCES};
+use ah_domain_types::conversation::ADAPTER_SOURCES;
 use ah_vault_crypto::SymmetricKey;
 use sqlx::{ConnectOptions as _, Connection as _, Executor as _, Row as _};
 use zeroize::Zeroizing;
@@ -97,6 +97,11 @@ pub struct MigrationReport {
     /// again from the start, which rewrites nothing twice, because a
     /// conversation written again merges into the stored one.
     pub cursors_dropped: u64,
+    /// Chat-session records (`chat_sessions`: what a chat or coding session
+    /// keeps beside its transcript) copied into the target by this run.
+    pub sessions_copied: u64,
+    /// Chat-session records already present in the target and skipped.
+    pub sessions_skipped: u64,
 }
 
 /// How many conversations [`copy_conversations`] reads from the legacy store
@@ -165,8 +170,10 @@ pub async fn copy_conversations(
     target: &Fts5HistoryStore,
 ) -> HistoryResult<MigrationReport> {
     target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
-    // Every source the conversation model serves (SDS8 + SDS9 adapters).
-    let filter = HistoryFilter::of_sources(HISTORY_MODEL_SOURCES);
+    // The adapter sources (SDS9). Agent Harbor's own sources are chat-session
+    // records, carried by `copy_session_records`, and derived from them on
+    // read, as the SDS8 store derives them.
+    let filter = HistoryFilter::of_sources(ADAPTER_SOURCES);
     let ids = legacy.conversation_ids(&filter).await?;
     let mut report = MigrationReport::default();
     for page in ids.chunks(COPY_PAGE) {
@@ -185,7 +192,44 @@ pub async fn copy_conversations(
     let (copied, dropped) = copy_sync_cursors(legacy, target).await?;
     report.cursors_copied = copied;
     report.cursors_dropped = dropped;
+    let (copied, skipped) = copy_session_records(legacy.inner(), target).await?;
+    report.sessions_copied = copied;
+    report.sessions_skipped = skipped;
     Ok(report)
+}
+
+/// Copy every chat-session record of the legacy `chat_sessions` into
+/// `target`'s, skipping one already there. Returns how many were copied and
+/// skipped.
+///
+/// The record carries what the conversation model has no place for (the
+/// origin and surface, the profile, the account key and label, the source
+/// capture, the summary, the payload as written, the sizes as recorded and
+/// the session index's sequence), so every reader of the chat-session seam
+/// ([`super::ChatSessionStore`]) reads the same session from either store.
+/// The session's conversation is copied by [`copy_conversations`] from the
+/// same row, and the sync state (accounts, aliases, sync rows) stays in
+/// `daemon.sqlite`, which the migration does not drop.
+async fn copy_session_records(
+    legacy: &EncryptedChatHistoryStore,
+    target: &Fts5HistoryStore,
+) -> HistoryResult<(u64, u64)> {
+    let (mut copied, mut skipped) = (0u64, 0u64);
+    for id in legacy.all_session_ids().await? {
+        if target.has_session_record(&id).await? {
+            skipped += 1;
+            continue;
+        }
+        let Some(record) = legacy.session_record(&id).await? else {
+            continue;
+        };
+        if target.put_session_record(&record).await? {
+            copied += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((copied, skipped))
 }
 
 /// Copy the legacy store's sync cursors into `target`, keeping any cursor
@@ -283,10 +327,12 @@ pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> Hi
 /// Returns a report of what was copied. Safe to call repeatedly: a second call
 /// finds the legacy tables empty (recreated empty on open) and is a no-op.
 ///
-/// Not yet called by the daemon. It drops `chat_sessions`, which the
+/// Not yet called by the daemon. It drops `chat_sessions`, whose records it
+/// carries into `history.sqlite` ([`copy_session_records`]), but the
 /// `/api/v1/chat-history/*` tree, the WebUI sidebar and `ah chat-history`
-/// still read through `EncryptedChatHistoryStore`; running it before those
-/// readers move to `history.sqlite` would empty them
+/// are still served by `EncryptedChatHistoryStore` over `daemon.sqlite`, and
+/// some of them still read the table directly; running it before they all
+/// read through the seam and the seam is switched would empty them
 /// (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
 /// the history database (SDS2, SDS3)", "What the live cutover still needs").
 pub async fn migrate_history(

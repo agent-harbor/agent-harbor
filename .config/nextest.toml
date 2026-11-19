@@ -127,7 +127,9 @@ setup = 'build-mock-tui-dashboard'
 command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
-# WA3 `test_preparation_abort_points_absent_from_release_builds` judges a real
+# WA3 `test_preparation_abort_points_absent_from_release_builds` (and NSP3's
+# `test_new_abort_points_absent_from_release_builds`, the same probe for the
+# named starting-point stages) judges a real
 # release-configuration build of the preparer crate (`ah-session-view`): the
 # script builds its `abort_points_probe` example in the `release-check`
 # profile (release settings, LTO off; root `Cargo.toml`) and in the dev
@@ -139,7 +141,7 @@ command = ['bash', 'scripts/build-abort-points-probe-for-tests.sh']
 slow-timeout = { period = "300s", terminate-after = 12 }
 
 [[profile.default.scripts]]
-filter = 'package(=ah-session-view) & binary(=wa3_abort_points_release)'
+filter = 'package(=ah-session-view) & (binary(=wa3_abort_points_release) | binary(=nsp3_abort_points_release))'
 setup = 'build-abort-points-probe'
 
 [[profile.default.scripts]]
@@ -280,6 +282,14 @@ command = [
 ]
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+[scripts.setup.build-workspace-bin-agentharborfs-e2e-test-helper]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'agentharborfs-e2e-test-helper',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 [[profile.default.scripts]]
 # ah-cli's live Anti-Halting recording tests launch Claude Code stand-ins
 # through `ah agent start`, which starts them under `llm-api-proxy`'s request
@@ -315,6 +325,15 @@ setup = 'build-workspace-bin-fake-agent-cli'
 [[profile.default.scripts]]
 filter = 'package(=launcher-commands-e2e) & binary(=launcher_basic) & test(=launcher_forwards_passthrough_args_verbatim)'
 setup = 'build-workspace-bin-fake-agent-cli'
+
+# `ah-cli`'s remote agent matrix runs `agentharborfs-e2e-tests`'
+# `agentharborfs-e2e-test-helper` as the command its scenarios launch (the
+# canonical write and the remote-local read), another package's binary that
+# `-p ah-cli` (and so `just test-rust-package-focused`) never builds; the
+# tests take it from this script.
+[[profile.default.scripts]]
+filter = 'package(=ah-cli) & binary(=remote_agent_matrix)'
+setup = 'build-workspace-bin-agentharborfs-e2e-test-helper'
 
 # Account Limits AL43: the `ah tui` limits page's hub test
 # (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real
@@ -1996,7 +2015,7 @@ filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 setup = 'build-workspace-bin-ah'
 
 [[profile.single.scripts]]
-filter = 'package(=ah-session-view) & binary(=wa3_abort_points_release)'
+filter = 'package(=ah-session-view) & (binary(=wa3_abort_points_release) | binary(=nsp3_abort_points_release))'
 setup = 'build-abort-points-probe'
 
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]

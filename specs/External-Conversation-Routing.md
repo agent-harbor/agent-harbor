@@ -443,9 +443,10 @@ The webhook URL **must** include the network in the path because the
 URL is the contract the network operator (Telegram BotFather / Slack
 app config / Discord webhook config) is given to call. The shape is:
 
-| Method | Path                                      | Description                                                     |
-| ------ | ----------------------------------------- | --------------------------------------------------------------- |
-| POST   | `/api/v1/chat/{network}/webhook/{secret}` | Network-specific inbound delivery; secret resolves to a channel |
+| Method | Path                                                | Description                                                                |
+| ------ | --------------------------------------------------- | -------------------------------------------------------------------------- |
+| POST   | `/api/v1/chat/{network}/webhook/{secret}`           | Network-specific inbound delivery; secret resolves to a channel or install |
+| POST   | `/api/v1/chat/gitlab/webhook/{install_id}/{secret}` | GitLab delivery to the hook the server registered for install `install_id` |
 
 The `{network}` segment is `telegram` / `slack` / `discord`. The
 `{secret}` segment is a per-channel value stored on the
@@ -453,10 +454,79 @@ The `{network}` segment is `telegram` / `slack` / `discord`. The
 against another bot.
 
 For an org-having network the `{secret}` is the install's routing secret
-(`chat_org_installs.install_metadata.webhook_secret`). On the real-hosted
-plane the route is not reached (the tenant middleware answers `401`) and
-that resolution is refused, until the mechanism is decided; see
-[Hosted storage](#hosted-storage).
+(`chat_org_installs.install_metadata.webhook_secret`), except for the two
+forges below.
+
+**GitHub** (operator decision 2026-11-18). A GitHub App has a single
+App-level webhook URL for every installation (GitHub's REST API has only
+`GET`/`PATCH /app/hook/config`, with no installation parameter), and Agent
+Harbor runs one App that any tenant installs. So no per-install value can be
+in the URL, and every installation's deliveries arrive at
+`/api/v1/chat/github/webhook/{segment}`, where `{segment}` is the value fixed
+at App registration and is not read. The handler:
+
+1. verifies the App-level `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the
+   raw body under the App's webhook secret, the server's
+   `github_webhook_secret` setting) in constant time **before it reads
+   anything else** — the delivery id, the payload or any install. A missing
+   or wrong signature, or a server with no App secret configured, is answered
+   `401`;
+2. resolves the installs by the signed payload's `installation.id`: every
+   active GitHub install whose `install_metadata.installation_id` is that id.
+   A payload without an installation, or an id no active install carries,
+   resolves no install (the generic `404`). An id that several organizations'
+   active installs carry resolves to each of them (operator decision
+   2026-11-18, "apply in each, rows decide"): the delivery is processed once
+   per install, each install read in its own organization's scope (on the
+   real-hosted plane its signed transaction), and the rows decide what
+   changes. The badge confirmation is the same ledger statement in every
+   share: it confirms only the rows whose repository, number and merged head
+   match a commit their users' sessions produced or saw
+   ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3,
+   "Matching"), so an organization with no such row is untouched and a repeat
+   changes nothing. On a single-database deployment the conversation half
+   (delivery dedupe, management events, bindings, dispatch) runs per install
+   too: each install records its own delivery key
+   (`{delivery id}/install/{install id}`; with a single linked install the key
+   is the delivery id), and a share dispatches a comment only when the
+   repository's project binding belongs to that install's organization, so a
+   conversation is dispatched once, through the binding owner's install, and
+   never through another organization's (the pause sweeper re-dispatches a
+   queued copy under the same rule). Because the key depends on how many
+   installs link the installation, a redelivery that arrives after a link was
+   added or revoked can be processed once more. A failure in any install's
+   processing answers `500`, so GitHub redelivers, and the installs that
+   completed see a duplicate. The App signature is what proves the id is
+   GitHub's, so this is not a lookup by a token alone (Hosted-Tenant-Isolation
+   rule 4).
+
+A GitHub install therefore carries no per-install routing secret or signing
+secret: the install callback stores the installation id and mints neither.
+Installs that predate this still hold the two keys, which nothing reads.
+
+**GitLab** (operator decision 2026-11-17, option (a)). The server registers
+each install's group hook (and a per-project hook) itself, so the URL can name
+the install: `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`, built from
+the install's row id and its routing secret when the Group Access Token is
+stored and when the webhook rescue re-registers the hook. The install
+resolves only when both match an active GitLab install (the secret compared in
+constant time); then the hook's own signature is verified (`webhook-signature`,
+or the legacy `X-Gitlab-Token`). This is the only URL a GitLab delivery is
+accepted on (operator decision 2026-11-18): the former one-segment
+`/api/v1/chat/gitlab/webhook/{secret}`, resolved by the routing secret alone,
+is served on no deployment, single-database ones included, and is answered
+the generic `404`. A hook registered before the install id was in the URL
+therefore delivers nothing until it is re-registered to the per-install URL,
+an external step for the operator of each deployment (the webhook rescue, or
+storing the Group Access Token again; `docs/operations/gitlab-cutover.md`,
+Appendix B).
+
+Both forge routes carry no user credential and authenticate by themselves, so
+the tenant middleware exempts exactly those two shapes (the GitHub
+one-segment route and the GitLab two-segment route with a numeric id); every
+other chat webhook route still needs a tenant on a multi-tenant server. On the
+real-hosted plane each resolves its install through an id-keyed SECURITY
+DEFINER resolver; see [Hosted storage](#hosted-storage).
 
 ### Channel CRUD (existing surface, unchanged)
 
@@ -568,16 +638,33 @@ metadata updates and revocations, and
 `GET /api/v1/chat-installs/{id}/placement-info`. Another organization's
 install answers exactly as a missing one.
 
-The lookups that name no organization are refused on that plane: the webhook
-receivers' resolution by `{secret}`, the GitHub management events'
-resolution by installation id, the Slack event and slash-command
-resolution by team or enterprise, and the poll supervisors' cross-tenant
-listings. On a multi-tenant server the webhook receivers below are also not
-exempt from the tenant middleware, which answers a delivery `401` before its
-handler runs (a delivery carries no user credential). So on the real-hosted
-plane no delivery reaches an install. How the receivers are admitted and
-resolve their install there is an open decision
-([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#open-decisions)).
+A forge webhook delivery resolves its install before any organization is
+known through one of two SECURITY DEFINER resolvers converged by ah-migrate
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)):
+`chat_install_for_github_installation(p_installation_id)`, called only with
+the `installation.id` of a payload whose App signature the handler has
+verified, and `chat_install_for_gitlab_webhook(p_install_id, p_secret)`, keyed
+by the hook URL's pair. Each returns the install's id and organization only;
+the handler reads the install in that organization's signed transaction. Both
+forge routes are exempt from the tenant middleware ([Webhook
+receivers](#webhook-receivers-network--us)).
+
+The other lookups that name no organization are refused on that plane: the
+other networks' resolution by `{secret}`, the Slack event and slash-command resolution by team or enterprise, and
+the poll supervisors' cross-tenant listings. The other
+networks' webhook receivers are not exempt from the tenant middleware, which
+answers a delivery `401` before its handler runs.
+
+The conversation half of the GitHub and GitLab receivers has no hosted store:
+`chat_webhook_deliveries` (the delivery dedup) and `chat_project_bindings`
+exist only on single-database deployments. So on the real-hosted plane a
+verified, resolved delivery runs the forge merge confirmation of the public
+telemetry badges ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2
+item 3, idempotent without the dedup) and is then answered `200` with nothing
+dispatched, as a delivery for an unbound repository is on a single-database
+deployment. The GitHub management events (`installation.deleted`,
+`installation_repositories`, `repository.renamed`) are not applied there
+either, so an uninstall does not yet revoke the hosted install row.
 
 ### Per-tenant base URL handling
 

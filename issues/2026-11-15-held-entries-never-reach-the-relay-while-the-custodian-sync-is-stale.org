@@ -1,0 +1,64 @@
+#+TITLE: Held entries never reach the relay while the custodian sync is stale
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor @ credential-automation d9c653d9fc (merged agents tip), read-only checks from nixos-ci-bare-001
+  :area: the custodian's unattended sync (ah credentials sync on the store serve-remote serves); the registry relay pull on workstations
+  :spec: specs/Vault-Account-Registry.md § The custodian syncs unattended (Q75); § Observed under VAR-AREQ1 in specs/Credentials-Management.md
+  :END:
+
+* Observed
+
+  The custodian (macbook-2012, vault device =5b1e756dc00de23be69b33fd1beb1dc3=)
+  holds the codex and grok held entries, and they are healthy. Nothing carries
+  them to the shared relay, so a workstation lists none of the codex accounts.
+
+  - =ah servers proxy status= from nixos-ci-bare-001 names four held entries on
+    the custodian (three =codex:…= and one =grok:…=, each =ok=). Its =sync=
+    line reads =custodian sync stale (last 2026-11-15T05:01:07Z)=, about fifteen
+    hours before the report, while the spec runs the unit every five minutes.
+  - =ah credentials list= on nixos-ci-bare-001 shows no codex account at all.
+  - =ah credentials sync --dry-run= lists no codex credential or account object
+    on the relay. The only codex names are browser-profile objects. Its totals
+    read =pushed: 0 pulled: 159 conflicts: 159=, so the relay and this device's
+    vault have diverged on 159 objects.
+  - The manager reports the same pattern on m4: its =ah credentials list= shows
+    broken codex placeholders, and no entry for the held login.
+
+* Expected
+
+  The unattended sync runs every five minutes on the custodian and pushes its
+  held entries, so each enrolled device lists every held login with its
+  custodian (VAR-AREQ1: "a third enrolled device lists all of them"). Each
+  device's registry lists no account the vault does not list.
+
+* Analysis (not verified on the custodian)
+
+  The likeliest cause is that the custodian's unattended sync has stopped:
+  the timer, or its unlock through =agent-harbor.vault-passphrase=, which the
+  spec describes in Vault-Account-Registry.md § unattended unlock. The custodian
+  was not inspected from this host, so this is a hypothesis to check first.
+
+  The 159-object divergence is a separate problem. A bidirectional =ah
+  credentials sync= on a device would resolve each conflict by last writer wins,
+  so running it before the divergence is understood could overwrite the copy
+  that holds the only record of a login.
+
+* Repro
+
+  1. On a workstation: =ah servers proxy status= (the custodian's =sync= line).
+  2. On a workstation: =ah credentials list= (no codex accounts).
+  3. On a workstation: =ah credentials sync --dry-run= (the codex names are
+     absent from the relay, and conflicts = 159).
+
+* Next steps
+
+  1. On the custodian: =systemctl status ah-credentials-sync.timer=, its journal,
+     and whether the unlock credential is present. Record the result here.
+  2. Restore the sync, then confirm =sync:= reads recent and the codex held
+     entries appear on the relay.
+  3. Explain the 159 diverged objects before any bidirectional sync runs.
+  4. Remove the broken m4 placeholders only after the operator confirms each
+     name, because removal is destructive.

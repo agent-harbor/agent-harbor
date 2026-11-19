@@ -62,15 +62,19 @@ fn log_preload_hide_decision(skip_count: usize, action: &str) {
         .ok()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
-    let _ = writeln!(
-        file,
-        "{{\"event\":\"preload-hide\",\"pid\":{},\"action\":\"{}\",\"skip_count\":{},\"dyld_present\":{},\"executable\":\"{}\"}}",
+    // One `write(2)` per line: the file is shared by every shimmed process of
+    // a launch, and `O_APPEND` keeps a single small write whole, while
+    // `writeln!` on a `File` may split a line into several writes that
+    // another process's line can land between.
+    let line = format!(
+        "{{\"event\":\"preload-hide\",\"pid\":{},\"action\":\"{}\",\"skip_count\":{},\"dyld_present\":{},\"executable\":\"{}\"}}\n",
         std::process::id(),
         action,
         skip_count,
         dyld_present,
         executable.replace('"', "\\\"")
     );
+    let _ = file.write_all(line.as_bytes());
 }
 
 fn preload_hide_debug_log_path() -> Option<String> {

@@ -98,10 +98,12 @@ impl Sink for WebUiInboxSink {
     }
 
     async fn is_available(&self) -> bool {
-        // Cheapest possible reachability probe — a 1-row SELECT.  If
-        // the SQLite file went away we want is_available to flip
-        // false; if it's reachable, the sink is "available".
-        sqlx::query("SELECT 1").fetch_optional(self.store.pool()).await.is_ok()
+        // Cheapest possible reachability probe — a 1-row SELECT against the
+        // database the inbox is in.  If the SQLite file (or, in the
+        // single-owner PostgreSQL mode, the hub's PostgreSQL) went away we
+        // want is_available to flip false; if it's reachable, the sink is
+        // "available".
+        self.store.inbox_is_reachable().await
     }
 }
 

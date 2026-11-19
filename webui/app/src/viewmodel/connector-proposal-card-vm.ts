@@ -11,13 +11,27 @@
  * on approval, the requesting session, the required authority badge, the
  * approval route, the decision and the execution receipt.
  *
- * # Read-only
+ * # Deciding (operator decision Q)
  *
- * The cards decide nothing. How a WebUI may approve or reject a proposal is
- * open operator decision Q, so there are no Approve or Reject actions here.
- * The spec's "remaining role spend envelope" has no data source (decision
- * R), so the card shows only what the proposal records: each route level's
- * people and which of them cover the amount.
+ * A pending card offers **Approve & Execute** and **Reject with Feedback**
+ * (`specs/Department-SaaS-Connectors.md` "WebUI Surface"). On a single-user
+ * server the WebUI decides as the local owner with the Electron GUI's token,
+ * which the app adds. In a plain browser the request carries only the session
+ * cookie, which the server refuses for decisions pending the operator's ruling
+ * (the browser's cookie store is readable from a sandbox), and the card shows
+ * that refusal; see § Approval Proposals, "The WebUI decides as the local
+ * owner".
+ * The decision logic is here ({@link decideProposal}, {@link feedbackError},
+ * {@link approveConfirmation}); the component only renders it.
+ *
+ * # The role spend envelope
+ *
+ * Operator decision R: the envelope is a per-request ceiling with no
+ * cumulative ledger (`specs/Organizational-Context.md`), so there is no
+ * remaining balance. The card shows what the `Proposal` contract carries:
+ * for a proposal with an amount, whether each route level's role envelope
+ * covers it (`routing.levels[].role_covers`); the contract carries no
+ * envelope figure, so none is shown.
  */
 
 import type {
@@ -89,9 +103,27 @@ export interface RouteLevelRow {
   role: string;
   people: string[];
   covering: string[];
+  /** Whether the role's own per-request `[spend]` envelope covers the amount. */
+  roleCovers: boolean;
   /** Whether approvers were notified at this level. */
   notified: boolean;
 }
+
+/** One route level's role spend envelope, as the card states it. */
+export interface RoleEnvelopeRow {
+  role: string;
+  covers: boolean;
+  /** "finance_lead's per-request envelope covers $150.00", or "does not cover". */
+  label: string;
+}
+
+/**
+ * What the card says about the role spend envelope: none applies (no amount,
+ * or a workspace with no org configuration), or each level's coverage.
+ */
+export type SpendEnvelopeSummary =
+  | { kind: 'not-applicable'; reason: string }
+  | { kind: 'per-request'; amountUsd: number; levels: RoleEnvelopeRow[] };
 
 /** The state of the effect, reduced to what the card distinguishes. */
 export type ExecutionTone = 'idle' | 'running' | 'done' | 'failed' | 'unknown';
@@ -116,7 +148,19 @@ export interface ProposalCard {
   hiddenArgumentCount: number;
   routeOutcome: string;
   routeLevels: RouteLevelRow[];
-  decision?: { by: string; at: string; note?: string | undefined } | undefined;
+  /** The role spend envelope (operator decision R). */
+  spendEnvelope: SpendEnvelopeSummary;
+  decision?:
+    | {
+        by: string;
+        at: string;
+        note?: string | undefined;
+        /** How the local owner proved it ("the desktop app"), when recorded. */
+        credential?: string | undefined;
+      }
+    | undefined;
+  /** Whether the card offers Approve & Execute and Reject with Feedback. */
+  decidable: boolean;
   escalations: Array<{ from: string; to?: string | undefined; at: string }>;
   execution: {
     state: string;
@@ -157,6 +201,61 @@ export function executionTone(state: string): ExecutionTone {
   }
 }
 
+/** The routing level of a category with no chain: its people are the grant's holders. */
+const GRANT_HOLDERS_LEVEL = '(grant holders)';
+
+function formatUsd(amount: number): string {
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount);
+}
+
+/**
+ * The role spend envelope of a proposal: the per-request ceiling each route
+ * level's role carries, as far as the contract records it (whether it covers
+ * the amount). The grant-holders level has no role, so no role envelope.
+ */
+export function spendEnvelope(proposal: ConnectorProposal): SpendEnvelopeSummary {
+  const amount = proposal.amount_usd;
+  if (amount === undefined) {
+    return {
+      kind: 'not-applicable',
+      reason: 'No amount: no spend envelope applies to this call',
+    };
+  }
+  if (proposal.routing.outcome === 'unrestricted') {
+    return {
+      kind: 'not-applicable',
+      reason: 'No spend envelopes are configured (a workspace without an org); the owner approves',
+    };
+  }
+  const shown = formatUsd(amount);
+  return {
+    kind: 'per-request',
+    amountUsd: amount,
+    levels: proposal.routing.levels
+      .filter(level => level.role !== GRANT_HOLDERS_LEVEL)
+      .map(level => {
+        const covers = level.role_covers === true;
+        return {
+          role: level.role,
+          covers,
+          label: `${level.role}'s per-request envelope ${covers ? 'covers' : 'does not cover'} ${shown}`,
+        };
+      }),
+  };
+}
+
+/** How each recorded local-owner proof is named on the card. */
+const CREDENTIAL_LABELS: Record<string, string> = {
+  approver_token: 'the approver credential (ah proposals)',
+  gui_token: 'the desktop app',
+};
+
+/** The card's name for a decision's `credential`; an unknown one is shown as sent. */
+export function credentialLabel(credential: string | undefined): string | undefined {
+  if (credential === undefined) return undefined;
+  return CREDENTIAL_LABELS[credential] ?? credential;
+}
+
 /** Build the card of one proposal. */
 export function proposalCard(proposal: ConnectorProposal): ProposalCard {
   // The arguments are shown as they will run. The amount row is marked only
@@ -186,15 +285,19 @@ export function proposalCard(proposal: ConnectorProposal): ProposalCard {
       role: level.role,
       people: level.people,
       covering: level.covering,
+      roleCovers: level.role_covers === true,
       notified: routing.notify_level === index,
     })),
+    spendEnvelope: spendEnvelope(proposal),
     decision: proposal.decision
       ? {
           by: proposal.decision.person ?? proposal.decision.subject,
           at: proposal.decision.at,
           note: proposal.decision.note,
+          credential: credentialLabel(proposal.decision.credential),
         }
       : undefined,
+    decidable: proposal.status === 'pending',
     escalations: (proposal.escalations ?? []).map(escalation => ({
       from: escalation.from_person ?? escalation.from_subject,
       to: escalation.to_role,
@@ -268,6 +371,110 @@ export async function loadProposalQueue(
     return {
       kind: 'error',
       message: error instanceof Error ? error.message : 'Failed to load proposals',
+    };
+  }
+}
+
+// =============================================================================
+// Decisions (operator decision Q)
+// =============================================================================
+
+/** Decides proposals: `approveConnectorProposal` / `rejectConnectorProposal`. */
+export interface DecideConnectorProposals {
+  approve: (id: string, request: { note?: string }) => Promise<ConnectorProposal>;
+  reject: (id: string, note: string) => Promise<ConnectorProposal>;
+}
+
+/** What the card asks the server for. */
+export type ProposalDecisionRequest =
+  | { verdict: 'approve'; note?: string | undefined }
+  | { verdict: 'reject'; feedback: string };
+
+/** What a decision produced. Never a rejected promise: failures are states. */
+export type ProposalDecisionOutcome =
+  /** The server's answer, rebuilt as a card. */
+  | { kind: 'decided'; card: ProposalCard }
+  /**
+   * Refused. `reload` when the queue no longer matches what the card shows
+   * (another decision came first), so the queue should be loaded again.
+   */
+  | { kind: 'refused'; status?: number | undefined; message: string; reload: boolean };
+
+/**
+ * Why the feedback cannot be sent, or `undefined` when it can. The server
+ * requires a non-blank note to reject (`400`), so the action stays disabled
+ * until there is one.
+ */
+export function feedbackError(feedback: string): string | undefined {
+  return feedback.trim() === '' ? 'Say why, for the agent that proposed it' : undefined;
+}
+
+/** The confirmation an approval asks for: the call runs as soon as it is approved. */
+export function approveConfirmation(card: ProposalCard): string {
+  const amount = card.amountUsd !== undefined ? ` for ${formatUsd(card.amountUsd)}` : '';
+  return `Approve and run ${card.tool}${amount} now? It runs once, exactly as shown.`;
+}
+
+/** The server's reason, when the error carries one beyond its status line. */
+function errorDetail(error: unknown): string | undefined {
+  if (error !== null && typeof error === 'object') {
+    // `ApiClientError.apiError`: the server's Problem+JSON body.
+    const body = (error as { apiError?: { detail?: unknown } }).apiError;
+    if (body && typeof body.detail === 'string' && body.detail !== '') {
+      return body.detail;
+    }
+  }
+  return error instanceof Error && error.message !== '' ? error.message : undefined;
+}
+
+/** What a refusal says, by status, followed by the server's reason. */
+export function refusalMessage(status: number | undefined, detail: string | undefined): string {
+  const lead = (() => {
+    switch (status) {
+      case 400:
+        return 'The server refused the request';
+      case 401:
+      case 403:
+        return 'Not allowed to decide this proposal';
+      case 404:
+        return 'This proposal is not served here';
+      case 409:
+        return 'Already decided: another decision came first';
+      case 422:
+        return 'It cannot run: no integration action is registered for the tool';
+      default:
+        return 'The decision failed';
+    }
+  })();
+  return detail ? `${lead}: ${detail}` : lead;
+}
+
+/**
+ * Send a decision. A reject with blank feedback is refused here, without a
+ * request, as the server would refuse it.
+ */
+export async function decideProposal(
+  services: DecideConnectorProposals,
+  id: string,
+  request: ProposalDecisionRequest,
+): Promise<ProposalDecisionOutcome> {
+  if (request.verdict === 'reject') {
+    const problem = feedbackError(request.feedback);
+    if (problem) return { kind: 'refused', message: problem, reload: false };
+  }
+  try {
+    const proposal =
+      request.verdict === 'approve'
+        ? await services.approve(id, request.note?.trim() ? { note: request.note.trim() } : {})
+        : await services.reject(id, request.feedback.trim());
+    return { kind: 'decided', card: proposalCard(proposal) };
+  } catch (error) {
+    const status = errorStatus(error);
+    return {
+      kind: 'refused',
+      status,
+      message: refusalMessage(status, errorDetail(error)),
+      reload: status === 409 || status === 404,
     };
   }
 }

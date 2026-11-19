@@ -243,9 +243,18 @@ pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<Aut
                 "change",
             )?;
             refuse_unregistrable(&engine.status(&spec))?;
+            // A test that has not redirected the home is refused here, before
+            // the setting is written, and not only by the registration below:
+            // the setting would otherwise be saved for a change that cannot
+            // happen.
+            if let Some(guard) = engine.real_host_guard() {
+                let operation = if desired { "register" } else { "remove" };
+                guard
+                    .check(operation, || engine.registration_id().unwrap_or_default())
+                    .map_err(naming_error)?;
+            }
             let target = config.paths.user.clone();
-            crate::config_commands::write_config_key(&target, key, toml::Value::Boolean(desired))
-                .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
+            write_mode_setting(&target, key, desired)?;
             start_deferred = desired && daemon_running();
             let start_now = desired && !start_deferred;
             // The setting is already written (the service reads it the moment
@@ -299,6 +308,88 @@ pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<Aut
         mode_status,
         status,
     })
+}
+
+/// Record a mode's setting (`key = desired`) in the user configuration file
+/// `target`, the one write both mode commands — and the onboarding wizard's
+/// autostart answer (`onboard::record_autostart_intent`) — make.
+///
+/// A test process may not make it into the developer's own configuration
+/// ([`refuse_real_user_config_write`]): the onboarding backend and these
+/// commands load the configuration the environment names, so a test that
+/// left `AH_HOME`, `HOME` and `XDG_CONFIG_HOME` alone switched the
+/// developer's real `daemon.autostart` or `daemon.accept-remote-tasks`.
+pub(crate) fn write_mode_setting(target: &std::path::Path, key: &str, desired: bool) -> Result<()> {
+    write_mode_setting_with(
+        target,
+        key,
+        desired,
+        ah_domain_types::test_harness::under_test_process(),
+        ah_core::user_home::resolve_os_account_home().as_deref(),
+    )
+}
+
+/// [`write_mode_setting`] with the test-process verdict and the OS account's
+/// home injected, so a test can prove the refusal over a temporary "real
+/// home" instead of the developer's own.
+pub(crate) fn write_mode_setting_with(
+    target: &std::path::Path,
+    key: &str,
+    desired: bool,
+    under_test: bool,
+    os_home: Option<&std::path::Path>,
+) -> Result<()> {
+    refuse_real_user_config_write(target, under_test, os_home)?;
+    crate::config_commands::write_config_key(target, key, toml::Value::Boolean(desired))
+        .with_context(|| format!("record {key} = {desired} in {}", target.display()))
+}
+
+/// The directories the developer's own Agent Harbor configuration lives in
+/// below the OS account's home `os_home`, on any platform
+/// (`config_core::paths::platform_user_config_path` and
+/// `xdg_user_config_path`, resolved with the real home).
+fn real_user_config_dirs(os_home: &std::path::Path) -> [PathBuf; 3] {
+    [
+        os_home.join(".config").join("agent-harbor"),
+        os_home.join("Library").join("Application Support").join("agent-harbor"),
+        os_home.join("AppData").join("Roaming").join("agent-harbor"),
+    ]
+}
+
+/// Refuse, in a test process, a write of the user configuration file
+/// `target` when it lies in the developer's own configuration directory
+/// below `os_home` ([`real_user_config_dirs`]). A pure decision, so a test can
+/// exercise it with a home of its own.
+///
+/// The comparison is lexical and, where both exist, through canonical paths,
+/// so a symlinked spelling of the real directory is caught too. A per-test
+/// directory elsewhere below the real home (a test-run temporary root may
+/// live there) is not the configuration and stays writable.
+pub(crate) fn refuse_real_user_config_write(
+    target: &std::path::Path,
+    under_test: bool,
+    os_home: Option<&std::path::Path>,
+) -> Result<()> {
+    let Some(os_home) = os_home.filter(|_| under_test) else {
+        return Ok(());
+    };
+    let canonical_parent = target.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
+    let inside = |dir: &PathBuf| {
+        target.starts_with(dir)
+            || canonical_parent.as_ref().is_some_and(|parent| {
+                std::fs::canonicalize(dir).is_ok_and(|dir| parent.starts_with(dir))
+            })
+    };
+    if real_user_config_dirs(os_home).iter().any(inside) {
+        anyhow::bail!(
+            "refusing to write {} from a test process: it is the real user's configuration. \
+             Point AH_HOME (or HOME and XDG_CONFIG_HOME) at a per-test directory, and set {} \
+             there too so the login registration is redirected with it",
+            target.display(),
+            ah_core::user_home::AH_TEST_HOME_ENV
+        );
+    }
+    Ok(())
 }
 
 /// Refuse a change the platform cannot honour, before anything is written.
@@ -416,8 +507,7 @@ pub(crate) async fn run_remote_tasks(
                 "change",
             )?;
             let target = config.paths.user.clone();
-            crate::config_commands::write_config_key(&target, key, toml::Value::Boolean(desired))
-                .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
+            write_mode_setting(&target, key, desired)?;
             config_file = Some(target);
 
             // Poke the running daemon so the change takes effect now rather
@@ -608,6 +698,70 @@ mod tests {
             db_workspace: None,
             builtin_defaults: Vec::new(),
         }
+    }
+
+    /// In a test process, a mode setting is never written into the real
+    /// user's configuration directory, on any platform's spelling of it; a
+    /// per-test file — even one elsewhere below the real home — and any write
+    /// outside a test are allowed.
+    ///
+    /// Regression: the onboarding REST test drove `autostart disable` through
+    /// the real backend and wrote `daemon.autostart = false` into whichever
+    /// user configuration its environment named. The decision is exercised
+    /// over a temporary "real home", so a broken guard cannot touch the
+    /// developer's own.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_test_process_never_writes_the_real_users_configuration() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let os_home = home.path();
+        let mut refused = Vec::new();
+        for dir in real_user_config_dirs(os_home) {
+            let target = dir.join("config.toml");
+            refused.push((
+                target.clone(),
+                refuse_real_user_config_write(&target, true, Some(os_home))
+                    .err()
+                    .map(|e| e.to_string()),
+                refuse_real_user_config_write(&target, false, Some(os_home)).is_ok(),
+            ));
+        }
+        let allowed_in_test = [
+            os_home.join(".aht-0123/run-1/ah-home/config.toml"),
+            os_home.join("scratch/.config/agent-harbor/config.toml"),
+        ]
+        .map(|target| {
+            let ok = refuse_real_user_config_write(&target, true, Some(os_home)).is_ok();
+            (target, ok)
+        });
+        // Nothing was written by any of these decisions.
+        let written = std::fs::read_dir(os_home).map(|entries| entries.count()).unwrap_or(0);
+        crate::unit_test_log::logged(
+            "a_test_process_never_writes_the_real_users_configuration",
+            |log| {
+                for (target, error, allowed_outside_test) in &refused {
+                    log.ensure(
+                        error.as_deref().is_some_and(|e| {
+                            e.contains("real user's configuration")
+                                && e.contains("AH_HOME")
+                                && e.contains(ah_core::user_home::AH_TEST_HOME_ENV)
+                        }),
+                        format!("{} is refused in a test: {error:?}", target.display()),
+                    )?;
+                    log.ensure(
+                        *allowed_outside_test,
+                        format!("{} is writable outside a test", target.display()),
+                    )?;
+                }
+                for (target, ok) in &allowed_in_test {
+                    log.ensure(*ok, format!("{} is a per-test file", target.display()))?;
+                }
+                log.ensure(
+                    written == 0,
+                    format!("the decision wrote nothing ({written})"),
+                )
+            },
+        );
     }
 
     /// `ah server remote-tasks enable|disable` refuses to write

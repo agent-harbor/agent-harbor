@@ -10,7 +10,6 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-ah-process-output = { workspace = true }
 
 # Anti-halting diagnostic crates
 ah-background-proc = { path = "../ah-background-proc" }
@@ -24,6 +23,7 @@ ah-loop-detector = { path = "../ah-loop-detector" }
 ah-output-guard = { path = "../ah-output-guard" }
 ah-proc-contain = { path = "../ah-proc-contain" }
 ah-proc-inspect = { path = "../ah-proc-inspect" }
+ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-stall-detector = { path = "../ah-stall-detector" }
 # SSZ serialization (matching agentharborfs-proto)

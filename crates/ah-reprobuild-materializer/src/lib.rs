@@ -301,6 +301,10 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
             // Fragments declare no credential references, so only the fetch.
             capabilities: vec![capability::NETWORK_FETCH.to_string()],
             config_schema: config_schema(),
+            // Schema version 1: no path-prefix selections
+            // (`specs/Workspace-Repositories.md` § "Path-prefix selections"),
+            // so the preparer never sends this materializer `paths`.
+            schema_version: None,
         })
     }
 
@@ -434,6 +438,15 @@ impl ProjectMaterializerAdapter for ReprobuildMaterializer {
 
     fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
         config_of(config)?;
+        if params.paths.is_some() {
+            // A schema-version-1 materializer: a path selection is refused,
+            // never ignored, so a caller that skipped the preparer's version
+            // check cannot get a plan that does not answer its request.
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "path-prefix selections need schema version 2; this materializer reports 1",
+            ));
+        }
         let data = data_of(&params.snapshot)?;
         plan_from(
             &data,
@@ -539,6 +552,7 @@ pub fn plan_from(
         build_inputs: Vec::new(),
         required_credentials: Vec::new(),
         required_capabilities: vec![capability::NETWORK_FETCH.to_string()],
+        path_selection: None,
     })
 }
 

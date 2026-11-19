@@ -574,14 +574,9 @@ pub async fn install_gat(
     // success, record the webhook id + scope = "group".  On Free-tier
     // 403/404, record scope = "project" — per-project webhooks will
     // be registered at binding time instead.
-    let webhook_url = format!(
-        "{}/api/v1/chat/gitlab/webhook/{}",
-        state
-            .config
-            .public_base_url
-            .as_deref()
-            .unwrap_or("https://example.test")
-            .trim_end_matches('/'),
+    let webhook_url = gitlab_hook_url(
+        &state,
+        install.id,
         map.get("webhook_secret").and_then(|v| v.as_str()).unwrap_or(""),
     );
     let signing_secret =
@@ -627,6 +622,25 @@ pub async fn install_gat(
         group_webhook_registered,
         message,
     }))
+}
+
+/// The URL the server registers for install `install_id`'s GitLab hook:
+/// `{public_base_url}/api/v1/chat/gitlab/webhook/{install_id}/{webhook_secret}`
+/// (`specs/External-Conversation-Routing.md`, "Webhook receivers"; operator
+/// decision 2026-11-17, option (a)). The install id in the URL is what lets a
+/// delivery resolve its install before any organization is known, on the
+/// real-hosted plane through an id-keyed resolver; the routing secret beside
+/// it keeps the URL unguessable.
+pub fn gitlab_hook_url(state: &AppState, install_id: i64, webhook_secret: &str) -> String {
+    format!(
+        "{}/api/v1/chat/gitlab/webhook/{install_id}/{webhook_secret}",
+        state
+            .config
+            .public_base_url
+            .as_deref()
+            .unwrap_or("https://example.test")
+            .trim_end_matches('/'),
+    )
 }
 
 /// Try to register a group-level webhook.  Returns
@@ -709,7 +723,8 @@ async fn try_register_group_webhook(
 }
 
 /// Try to register a per-project webhook.  Called at project binding
-/// time when the install's `webhook_scope == "project"`.  Returns
+/// time when the install's `webhook_scope == "project"`; `webhook_url` is
+/// the install's [`gitlab_hook_url`].  Returns
 /// `Ok(hook_id)` on success; `Err` on any non-2xx response.  Caller
 /// logs but does not fail the binding when registration fails (the
 /// admin can re-run the rescue endpoint in M3).
@@ -1167,7 +1182,8 @@ pub struct WebhookRescueResponse {
 /// 3. Calls `DELETE /groups/{id}/hooks/{hook_id}` (404 is tolerated
 ///    — the hook may already have been deleted on the GitLab side).
 /// 4. Mints a fresh signing secret + posts a new
-///    `POST /groups/{id}/hooks` carrying it.
+///    `POST /groups/{id}/hooks` carrying it, at the install's
+///    [`gitlab_hook_url`] with a fresh routing secret.
 /// 5. Updates `install_metadata.webhook_secret`,
 ///    `install_metadata.signing_secret`, and
 ///    `install_metadata.group_webhook_id` with the new values.
@@ -1253,16 +1269,7 @@ pub async fn webhook_rescue(
         }
     }
 
-    let webhook_url = format!(
-        "{}/api/v1/chat/gitlab/webhook/{}",
-        state
-            .config
-            .public_base_url
-            .as_deref()
-            .unwrap_or("https://example.test")
-            .trim_end_matches('/'),
-        new_webhook_secret,
-    );
+    let webhook_url = gitlab_hook_url(&state, install.id, &new_webhook_secret);
     let new_hook_id = client
         .create_group_webhook(
             &org,

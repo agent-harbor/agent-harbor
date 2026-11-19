@@ -1589,6 +1589,17 @@
               }
             ]
           },
+          "runway": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunways",
+                "description": "How long until the account's windows need rotating at the rate the\nwhole fleet is using them now (`specs/Account-Limits-Dashboard.md`\nAL-AREQ13, milestone M7 of the status-row plan): the burn rate of the\nlast 30 minutes of every device's observations of each account-wide\n`rolling_5h` and `weekly` window, and the runway it gives, computed by\n`ah_account_limits::runways_with` at the response's `now_ms`. The\nsession viewer and the WebUI render what is served here and hold no\nrate rule of their own. Omitted by a server that predates it, and for\nan account with neither window."
+              }
+            ]
+          },
           "signed_in": {
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
@@ -2802,6 +2813,70 @@
           }
         }
       },
+      "AccountRunway": {
+        "type": "object",
+        "description": "One window's runway to rotation (`specs/Account-Limits-Dashboard.md`\nAL-AREQ13): where the window stands if the fleet keeps using the account\nat the rate of the last 30 minutes.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `exhausts_at`, the projected exhaustion; for `limited`, the reset\nthe limit holds until; `null` otherwise. Unix milliseconds."
+          },
+          "rate_pct_per_hour": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The fleet's burn rate of the window, in percentage points of the\nwindow per hour; `0` for `idle`, `null` while it is not known\n(`unknown`: fewer than two observations in 30 minutes)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`\n([`limit_eta_state`] spells the same five); a client reads a state it\ndoes not know as `unknown`."
+          }
+        }
+      },
+      "AccountRunways": {
+        "type": "object",
+        "description": "The runways of an account's account-wide `rolling_5h` and `weekly`\nwindows and the window that binds (AL-AREQ13).",
+        "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`rolling_5h` or `weekly`: the window with the earliest `exhausts_at`;\n`null` when no window exhausts before it resets."
+          },
+          "rolling_5h": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunway",
+                "description": "The account-wide `rolling_5h` window's; omitted without one."
+              }
+            ]
+          },
+          "weekly": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRunway",
+                "description": "The account-wide `weekly` window's; omitted without one."
+              }
+            ]
+          }
+        }
+      },
       "AccountSubscriptionView": {
         "type": "object",
         "description": "An account's plan as the subscription model reads it\n(`specs/Account-Limits-Dashboard.md` § \"Plans and subscriptions\", AL31):\nthe subscription family, the tier by its canonical id when the model\nknows it, and always the provider's own tier string, verbatim.",
@@ -2833,6 +2908,79 @@
               "null"
             ],
             "description": "The tier's canonical id in the subscription model's vocabulary\n(`x.premium_plus`, `SuperGrok Heavy`) when the model knows it; `None`\nfor a tier it does not know or no stated tier. A stable spelling:\nclients map it to a display name."
+          }
+        }
+      },
+      "AccountSwitchRefusal": {
+        "type": "object",
+        "description": "The `409` body of a refused switch.",
+        "required": [
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The reason in words, for a person (the session stays on its account)."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AccountSwitchRefusalReason",
+            "description": "Why."
+          }
+        }
+      },
+      "AccountSwitchRefusalReason": {
+        "type": "string",
+        "description": "Why a switch is refused with `409`.",
+        "enum": [
+          "pinned",
+          "no_alternate",
+          "target_not_permitted"
+        ]
+      },
+      "AccountSwitchRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/sessions/{id}/account-switch`: the account to\nswitch to, or the automatic strategy that chooses it; never both, and\nneither means the default strategy `balanced`.",
+        "properties": {
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The automatic strategy that chooses the account: `balanced` (the\ndefault), `highest-limit` or `round-robin`; `auto` is accepted as an\nalias of `balanced`."
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account to move the session to (it must be one the session's\npolicy permits and that is not limited)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AccountSwitchResponse": {
+        "type": "object",
+        "description": "The `200` answer of a switch.",
+        "required": [
+          "previous_account",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account the session's next request uses."
+          },
+          "previous_account": {
+            "type": "string",
+            "description": "The account the session was on."
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The strategy that chose `account`, when the choice was automatic\n(`auto` is answered as `balanced`); absent for a named target."
           }
         }
       },
@@ -5271,7 +5419,8 @@
           "transfer",
           "payment",
           "contract",
-          "captcha"
+          "captcha",
+          "site_pack"
         ]
       },
       "ApprovalSurface": {
@@ -5733,6 +5882,15 @@
           "gitlab",
           "gitea",
           "other"
+        ]
+      },
+      "BadgeMergeEvidence": {
+        "type": "string",
+        "description": "Which Git check showed that a pull/merge request was merged into its\nrepository's default branch (`specs/Public-Telemetry-Badges.md` §\n\"Merges observed in Git\").",
+        "enum": [
+          "ancestor",
+          "patch_ids",
+          "combined_patch_id"
         ]
       },
       "BadgePullRequestState": {
@@ -10023,6 +10181,43 @@
           }
         }
       },
+      "CredentialOAuthStatus": {
+        "type": "object",
+        "description": "The secret-free facts of a sealed OAuth bundle.",
+        "required": [
+          "expired",
+          "refreshTokenStored"
+        ],
+        "properties": {
+          "expired": {
+            "type": "boolean",
+            "description": "Whether `expires_at` is at or before the server's clock."
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the sealed access token expires, Unix seconds; absent when the\nbundle records no expiry.",
+            "minimum": 0
+          },
+          "refreshTokenStored": {
+            "type": "boolean",
+            "description": "Whether a refresh token is sealed beside the access token (whether,\nnever which)."
+          }
+        }
+      },
+      "CredentialVaultState": {
+        "type": "string",
+        "description": "Whether the daemon could read its device vault for a credential status.",
+        "enum": [
+          "readable",
+          "absent",
+          "locked",
+          "unreadable"
+        ]
+      },
       "DecideProposalRequest": {
         "type": "object",
         "description": "An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).",
@@ -10033,6 +10228,67 @@
               "null"
             ],
             "description": "The approver's note. Required to reject."
+          }
+        }
+      },
+      "DeclaredCredentialState": {
+        "type": "string",
+        "description": "Where a declared credential stands in the vault.",
+        "enum": [
+          "sealed",
+          "missing",
+          "ambiguous",
+          "unknown"
+        ]
+      },
+      "DeclaredCredentialStatus": {
+        "type": "object",
+        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "required": [
+          "name",
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "intersectedHosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "For a sealed credential of a `saas-connector`: the hosts the egress\nbroker would release it to (the sealed list intersected with the\nmanifest's `allowed_egress_hosts`). Empty: released nowhere."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The declared kind: `api_key`, `oauth_subscription` or `bearer_token`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The declared credential name (the vault entry's sealed name)."
+          },
+          "oauth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CredentialOAuthStatus",
+                "description": "Present when the matched entry is an OAuth bundle."
+              }
+            ]
+          },
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The vault service of the matched entry; present only when `sealed`."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeclaredCredentialState",
+            "description": "Its state in the vault."
           }
         }
       },
@@ -12175,6 +12431,39 @@
           }
         ],
         "description": "The answer of `GET /api/v1/extensions?category=…`: its shape is the\nrequested category's. Serialized without a tag, so the document is exactly\nthe category's own response; a client knows which category it asked for\nand reads that type ([`WorkspaceTemplateCatalogResponse`] or\n[`ConnectorCatalogResponse`]), so this enum is not deserialized."
+      },
+      "ExtensionCredentialStatusResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions/{name}/credential-status`.",
+        "required": [
+          "name",
+          "vault",
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeclaredCredentialStatus"
+            },
+            "description": "Each declared credential, in manifest order."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name."
+          },
+          "vault": {
+            "$ref": "#/components/schemas/CredentialVaultState",
+            "description": "Whether the vault could be read."
+          },
+          "vaultProblem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the vault is `locked` or `unreadable`; never a secret."
+          }
+        }
       },
       "ExtraCredentialInfo": {
         "type": "object",
@@ -15821,6 +16110,143 @@
         },
         "additionalProperties": false
       },
+      "LlmProxySwitchAnswer": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/llm-proxy/switch-requests/{id}`: a result or an\nerror.",
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxySwitchError",
+                "description": "Why it was not."
+              }
+            ]
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxySwitched",
+                "description": "The switch that was performed."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchError": {
+        "type": "object",
+        "description": "A switch the proxy did not perform.",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`pinned`, `no_alternate`, `target_not_permitted` (the `409` reasons),\n`unknown_strategy` (the host serves no such strategy) or\n`session_unknown` (the proxy holds no such capture session); another\nvalue is a holder error."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The strategy names the host serves (`unknown_strategy`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchRequest": {
+        "type": "object",
+        "description": "One switch the hub hands a polling proxy.",
+        "required": [
+          "id",
+          "ah_session_id",
+          "capture_session_id",
+          "deadline_ms"
+        ],
+        "properties": {
+          "ah_session_id": {
+            "type": "string",
+            "description": "The Agent Harbor session."
+          },
+          "capture_session_id": {
+            "type": "string",
+            "description": "The capture session the proxy holds the binding under (the one its\nusage items named for the session)."
+          },
+          "deadline_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the ask expires (Unix ms, the hub's clock); the proxy does not\nperform it after it.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The ask's id, which the answer names."
+          },
+          "strategy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The strategy that chooses the account, canonical (`balanced`,\n`highest-limit`, `round-robin`); absent for a named target."
+          },
+          "target_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account to switch to; absent for an automatic choice."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxySwitchRequests": {
+        "type": "object",
+        "description": "The answer to [`LLM_PROXY_SWITCH_REQUESTS_PATH`].",
+        "required": [
+          "requests"
+        ],
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxySwitchRequest"
+            },
+            "description": "At most [`LLM_PROXY_SWITCH_REQUESTS_MAX`] switches; empty when the wait\nelapsed with none."
+          }
+        }
+      },
+      "LlmProxySwitched": {
+        "type": "object",
+        "description": "A switch that was performed.",
+        "required": [
+          "previous_account",
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account its next request uses."
+          },
+          "previous_account": {
+            "type": "string",
+            "description": "The account the session was on."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account's upstream provider, when known (for the recorded event)."
+          }
+        },
+        "additionalProperties": false
+      },
       "LlmProxyTokenKind": {
         "type": "string",
         "description": "The kind of a proxy token.",
@@ -17718,6 +18144,201 @@
           "reject_always"
         ]
       },
+      "PersonPasskeyAssertion": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionCredential",
+            "description": "The credential `navigator.credentials.get()` returned."
+          }
+        }
+      },
+      "PersonPasskeyAssertionCredential": {
+        "type": "object",
+        "description": "The credential an assertion used (`AuthenticationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAssertionResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAssertionOptionsRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/assertion/options`.",
+        "required": [
+          "purpose"
+        ],
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What the assertion will confirm."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request, for [`PersonPasskeyPurpose::ApprovalRequest`]\n(the challenge carries it); absent otherwise."
+          }
+        }
+      },
+      "PersonPasskeyAssertionResponse": {
+        "type": "object",
+        "description": "The `response` of an assertion (`AuthenticatorAssertionResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string",
+            "description": "The authenticator data, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          },
+          "signature": {
+            "type": "string",
+            "description": "The DER-encoded ECDSA signature, base64url."
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user handle, base64url, when the authenticator returned one."
+          }
+        }
+      },
+      "PersonPasskeyAttestationCredential": {
+        "type": "object",
+        "description": "The credential a registration created (`RegistrationResponseJSON`).",
+        "required": [
+          "id",
+          "response"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "response": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationResponse",
+            "description": "The authenticator's response."
+          },
+          "type": {
+            "type": "string",
+            "description": "`public-key`."
+          }
+        }
+      },
+      "PersonPasskeyAttestationResponse": {
+        "type": "object",
+        "description": "The `response` of a registration (`AuthenticatorAttestationResponseJSON`).",
+        "required": [
+          "clientDataJSON",
+          "attestationObject"
+        ],
+        "properties": {
+          "attestationObject": {
+            "type": "string",
+            "description": "The CBOR attestation object, base64url."
+          },
+          "clientDataJSON": {
+            "type": "string",
+            "description": "`clientDataJSON`, base64url."
+          }
+        }
+      },
+      "PersonPasskeyConfirmation": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/assertion`: the confirmation the\nserver now holds for the caller's credential.",
+        "required": [
+          "purpose",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When it lapses unused (RFC 3339)."
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/PersonPasskeyPurpose",
+            "description": "What it confirms."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approval request it is bound to, for\n[`PersonPasskeyPurpose::ApprovalRequest`]."
+          }
+        }
+      },
+      "PersonPasskeyOptions": {
+        "type": "object",
+        "description": "Response of the two options routes: the WebAuthn options to pass to\n`navigator.credentials.create()` or `.get()` as `publicKey`\n(`PublicKeyCredentialCreationOptionsJSON` or\n`PublicKeyCredentialRequestOptionsJSON`), whose `challenge` the server\nissued for this caller and this purpose, single use, for a few minutes.",
+        "required": [
+          "publicKey",
+          "expiresAt"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": "string",
+            "description": "When the challenge stops being accepted (RFC 3339)."
+          },
+          "publicKey": {
+            "type": "object",
+            "description": "The options, as the WebAuthn JSON types spell them."
+          }
+        }
+      },
+      "PersonPasskeyPurpose": {
+        "type": "string",
+        "description": "What a passkey assertion confirms.",
+        "enum": [
+          "approval_request",
+          "payment_capability",
+          "passkey_registration"
+        ]
+      },
+      "PersonPasskeyRegistered": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credentialId",
+          "nickname"
+        ],
+        "properties": {
+          "credentialId": {
+            "type": "string",
+            "description": "The credential id, base64url."
+          },
+          "nickname": {
+            "type": "string",
+            "description": "Its name."
+          }
+        }
+      },
       "PinnedSandboxProfile": {
         "type": "object",
         "description": "The sandbox profile a contract pins.",
@@ -18249,6 +18870,13 @@
           "at": {
             "type": "string",
             "description": "RFC 3339 time."
+          },
+          "credential": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which proof of the local owner decided: `approver_token` (the\n`X-AH-Proposal-Approver` header) or `gui_token` (`AhUiToken`). Absent\nfor a signed-in principal and for decisions recorded before it existed."
           },
           "note": {
             "type": [
@@ -19142,6 +19770,26 @@
           "rootBranchPath": {
             "type": "string",
             "description": "Absolute filesystem path that this editor window is rooted at."
+          }
+        }
+      },
+      "RegisterPersonPasskey": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/person-passkeys/registration`.",
+        "required": [
+          "credential"
+        ],
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonPasskeyAttestationCredential",
+            "description": "The credential `navigator.credentials.create()` returned."
+          },
+          "nickname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name for the passkey in the person's list (at most 64 characters)."
           }
         }
       },
@@ -23861,6 +24509,29 @@
               }
             ],
             "description": "Spend circuit-breaker: a budget approval raised the tripped ceiling\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit\nTrail\"). Appended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestMergeObservedEvent",
+                "description": "Badge attribution: the session's checkout showed that a request its\nowner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in\nGit\"). Appended last so every earlier SSZ union index is unchanged; a\nreader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_pull_request_merge_observed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the session's checkout showed that a request its\nowner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in\nGit\"). Appended last so every earlier SSZ union index is unchanged; a\nreader that does not know it drops it."
           }
         ]
       },
@@ -26299,6 +26970,68 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionPullRequestMergeObservedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a session's checkout showed that a pull/merge request\nits owner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\n\nEmitted at session finalization, after the session's commit attribution,\nfor each still-open request of the session owner in a workspace\nrepository whose default branch contains it. It only marks a request the\nowner's ledger already has as merged; it never makes the ledger admit\none. It carries no repository, branch or remote name and no patch id.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "evidence",
+          "timestamp"
+        ],
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/BadgeMergeEvidence",
+            "description": "Which check showed the merge."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The forge the request lives on."
+          },
+          "head_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The request head the check was made for: the latest head the owner's\nsessions observed on the request."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number on its forge.",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: the request's repository fingerprint (see\n[`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session whose finalization observed the merge. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the merge was observed, Unix seconds.",
             "minimum": 0
           }
         }
@@ -30702,6 +31435,32 @@
           "taskId": {
             "type": "string",
             "description": "The task."
+          }
+        }
+      },
+      "UnknownStrategyBody": {
+        "type": "object",
+        "description": "The `400` body of a switch that names a strategy the proxy host does not\nserve (`error` is `unknown_strategy`), or both a target and a strategy\n(`error` is `target_and_strategy`).",
+        "required": [
+          "error",
+          "message",
+          "strategies"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "`unknown_strategy` or `target_and_strategy`."
+          },
+          "message": {
+            "type": "string",
+            "description": "In words."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The strategy names the proxy host serves (`balanced`,\n`highest-limit`, `round-robin`)."
           }
         }
       },

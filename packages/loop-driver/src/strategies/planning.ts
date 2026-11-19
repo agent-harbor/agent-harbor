@@ -41,6 +41,7 @@ import {
 } from '@agent-harbor/milestones-file';
 import { collectSessionEventsWithStatusFallback } from '../session-events.js';
 import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
+import { ADDRESSED_LINE_RULE, formatDeliverableLines } from '../prompts/deliverables.js';
 import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
 import {
   readLearnedContext,
@@ -2164,9 +2165,7 @@ export class PlanningStrategy implements ExecutionStrategy {
     _statusFile: StatusFile,
     learnedContext = '',
   ): string {
-    const deliverables = milestone.deliverables
-      .map((d, i) => `${i + 1}. [${d.completed ? 'x' : ' '}] ${d.description}`)
-      .join('\n');
+    const deliverables = formatDeliverableLines(milestone);
 
     const verification = milestone.verification
       .map(v => `- ${v.testName}: ${v.description} (${v.status})`)
@@ -2197,6 +2196,7 @@ ${verification}
 ## Important
 - Update the status file (.status.org) as you complete deliverables
 - Mark deliverables as [x] when completed
+- ${ADDRESSED_LINE_RULE}
 - Ensure all verification tests pass before considering the milestone complete
 `;
   }

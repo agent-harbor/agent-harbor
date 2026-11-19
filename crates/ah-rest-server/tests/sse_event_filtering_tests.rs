@@ -83,6 +83,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
     let app_state = AppState {
         context_asks: Default::default(),
+        account_switches: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
@@ -613,6 +614,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "SessionDeepResearchCompleted",
         SessionEvent::SessionGitCommitPatchId(_) => "SessionGitCommitPatchId",
         SessionEvent::SessionGitCommitMessageDigest(_) => "SessionGitCommitMessageDigest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "SessionPullRequestMergeObserved",
         SessionEvent::AgentCacheReport(_) => "AgentCacheReport",
         SessionEvent::LlmUsage(_) => "LlmUsage",
         SessionEvent::AgentSessionReport(_) => "AgentSessionReport",

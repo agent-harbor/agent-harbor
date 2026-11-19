@@ -607,6 +607,21 @@ pub fn spawn_commit_sweep(
     source: Arc<dyn TrackedRepositorySource>,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_commit_sweep_notifying(producer, source, interval, None)
+}
+
+/// [`spawn_commit_sweep`], waking `swept` after every sweep that ran (a
+/// permit is stored when nobody waits, so a sweep that ends while its
+/// listener is busy is not lost). The named starting-point maintenance
+/// worker listens: it reads the heads each sweep recorded
+/// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
+/// maintenance").
+pub fn spawn_commit_sweep_notifying(
+    producer: Arc<CommitProducer>,
+    source: Arc<dyn TrackedRepositorySource>,
+    interval: Duration,
+    swept: Option<Arc<tokio::sync::Notify>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -616,6 +631,9 @@ pub fn spawn_commit_sweep(
                 Ok(declarations) => {
                     // The source logged why each workspace is unswept.
                     producer.sweep_declarations(&declarations).await;
+                    if let Some(swept) = &swept {
+                        swept.notify_one();
+                    }
                 }
                 Err(error) => {
                     warn!("workspace feed: cannot list the tracked repositories: {error:#}");

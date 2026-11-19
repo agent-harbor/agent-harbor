@@ -104,7 +104,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
 
           {/* Add channel dropdown */}
           <Show when={showAddMenu()}>
-            <div class="absolute right-0 top-full z-10 mt-1 w-44 rounded-lg border border-bdr-subtle bg-surface-card shadow-xl">
+            <div class="popup-surface absolute right-0 top-full z-10 mt-1 w-44">
               <For each={ALL_CHANNEL_TYPES}>
                 {type => (
                   <button
