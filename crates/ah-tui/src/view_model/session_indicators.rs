@@ -5,7 +5,7 @@
 //! (`specs/Session-Viewer-Status-Bar.md` § Segments).
 //!
 //! Two health indicators replace the former raw snapshot count:
-//! - **⛨ N halts prevented** — running count of prevented halts for the session
+//! - **N halts prevented** — running count of prevented halts for the session
 //!   (see `specs/Prevented-Halts-Metric.md`). Activating it deep-links
 //!   into the Analytics session view (destination screen lands in SA M5).
 //! - **◳ N changes recorded · S MB** — number of recorded changes (filesystem
@@ -112,9 +112,10 @@ impl SessionIndicatorsViewModel {
         self.disk_bytes / (1024 * 1024)
     }
 
-    /// Rendered halts-prevented label, e.g. `⛨ 3 halts prevented`.
+    /// Rendered halts-prevented label, e.g. `3 halts prevented` (no symbol
+    /// before the count, as the WebUI's instructions card).
     pub fn halts_label(&self) -> String {
-        format!("\u{26E8} {} halts prevented", self.halts_prevented)
+        format!("{} halts prevented", self.halts_prevented)
     }
 
     /// Rendered changes-recorded label, e.g. `◳ 5 changes recorded · 412 MB`.
@@ -126,10 +127,10 @@ impl SessionIndicatorsViewModel {
         )
     }
 
-    /// Compact halts-prevented label for a narrow footer: the glyph and the
-    /// count only, e.g. `⛨ 3`.
+    /// Compact halts-prevented label for a narrow footer: the count and
+    /// `halts`, e.g. `3 halts`.
     pub fn halts_label_compact(&self) -> String {
-        format!("\u{26E8} {}", self.halts_prevented)
+        format!("{} halts", self.halts_prevented)
     }
 
     /// Compact changes-recorded label for a narrow footer: the glyph, the
@@ -155,7 +156,7 @@ mod tests {
     fn labels_render_expected_text() {
         let vm =
             SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, FsSnapshotMode::Enabled);
-        assert_eq!(vm.halts_label(), "\u{26E8} 3 halts prevented");
+        assert_eq!(vm.halts_label(), "3 halts prevented");
         assert_eq!(
             vm.changes_label(),
             "\u{25F3} 5 changes recorded \u{00B7} 412 MB"
@@ -164,10 +165,10 @@ mod tests {
     }
 
     #[test]
-    fn compact_labels_keep_glyph_and_count() {
+    fn compact_labels_keep_the_count() {
         let vm =
             SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, FsSnapshotMode::Enabled);
-        assert_eq!(vm.halts_label_compact(), "\u{26E8} 3");
+        assert_eq!(vm.halts_label_compact(), "3 halts");
         assert_eq!(vm.changes_label_compact(true), "\u{25F3} 5 \u{00B7} 412 MB");
         assert_eq!(vm.changes_label_compact(false), "\u{25F3} 5");
     }

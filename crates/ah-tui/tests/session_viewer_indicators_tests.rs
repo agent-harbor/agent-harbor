@@ -165,7 +165,7 @@ fn test_status_bar_viewmodel_indicators() {
     assert_eq!(on.halts_prevented, 3);
     assert_eq!(on.changes_recorded, 5);
     assert_eq!(on.disk_mb(), 412);
-    assert_eq!(on.halts_label(), "\u{26E8} 3 halts prevented");
+    assert_eq!(on.halts_label(), "3 halts prevented");
     assert_eq!(
         on.changes_label(),
         "\u{25F3} 5 changes recorded \u{00B7} 412 MB"
