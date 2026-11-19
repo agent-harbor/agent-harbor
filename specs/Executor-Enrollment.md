@@ -1086,13 +1086,30 @@ platform-provisioned host, and only the platform makes an executor one:
          and its user-network gateway (`10.0.2.2`) are its own, the host's
          addresses reach nothing bound on the host's loopback, and the only
          port forwarded in is its SSH port on the host's `127.0.0.1`;
-         ordinary egress stays open. Its SSH host key is generated on the
+         ordinary egress stays open. `pasta`'s outbound sockets are bound to
+         the host's outbound interface (`--outbound-if4`/`--outbound-if6`,
+         the interface of the default route): a host socket would otherwise
+         reach the host's own other addresses (a bridge, a VPN, an extra
+         loopback address), and through them every service bound to the
+         wildcard. A family without a default route is off in the
+         namespace, and a host without any gets no guest. The guest's name
+         lookups are mapped to a resolver beyond the host too
+         (`--dns-forward`, `--dns-host`, port 53 only): the configured
+         `[enrollment.guest] dns-server`, else the host's first resolver that
+         is not one of its own addresses.
+         Its SSH host key is generated on the
          host before it boots and injected through cloud-init (`ssh_keys`,
          no generated key), so the host pins it from the first connection.
          Everything it owns on the host (its overlay, its key, its seed ISO,
          its suspended memory) is in its VM directory (mode 0700), written
          before QEMU starts so a daemon that dies mid-launch finds it at its
-         next start (adopt or reap), and removed when it is torn down.
+         next start (adopt or reap), and removed when it is torn down. The
+         launcher is the guest runtime's own, not `ah-vm`'s
+         `QemuKvmOrchestrator`: that one daemonizes QEMU (a guest's QEMU is
+         `pasta`'s foreground command), talks HMP (suspend needs QMP),
+         writes a serial log and shares host directories, and lets the guest
+         make its own host key. Consolidating the two is proposed in
+         `issues/2026-11-20-the-guest-session-qemu-launcher-duplicates-part-of-ah-vms-qemu-kvm-orchestrator.org`.
        - **The starting point's delta** (D10) is applied inside the guest
          (`GuestRequest::ApplyStartingPoint`, through `ah-repo` and
          `ah-workspace-delta`), before the bundle. Which image a session
@@ -1105,12 +1122,30 @@ platform-provisioned host, and only the platform makes an executor one:
          it gets no guest. The reaper ends a hosted session past it
          (`EndSession`) whether or not it has a `session_instance` lease.
        - **Capacity**: a finished session's guest (its run answered) is
-         suspended to disk (QEMU migration to a file in its VM directory)
-         after `suspend-idle-secs` without a call, or when the host is at
-         `max-guests` and a new session needs the room; a suspended guest
-         does not count toward `max-guests`, and the next call for its
-         session resumes it, its memory (and so its runner's state) intact.
-         Its session is not ended by any of this.
+         suspended to disk after `suspend-idle-secs` without a call, or when
+         the host is at `max-guests` and a new session needs the room; a
+         suspended guest does not count toward `max-guests`, and the next
+         call for its session resumes it, its memory (and so its runner's
+         state) intact. Its session is not ended by any of this.
+         - **The suspended memory is sealed.** It holds the session bundle
+           (the run's credentials and tokens, on the guest's tmpfs), so it
+           never reaches the host's disk in plaintext: QEMU migrates into a
+           pipe handed to it over QMP, and the daemon seals the stream
+           (XChaCha20-Poly1305 records, `memory.sealed` in the VM directory)
+           under a fresh key per suspend that only its memory holds.
+         - **A daemon restart cold-boots the guest.** The key does not
+           survive the daemon, so a restarted daemon that re-adopts a
+           suspended guest boots it again from its disk at the next call for
+           its session, discards the sealed memory, and primes a new runner
+           with a bundle without credentials (the run is over): the finished
+           session's diff and files are served from what the guest had
+           written to its disk.
+         - **The guest's disk is the guest's.** The overlay holds the
+           workspace and whatever the agent writes to its home, which
+           includes the credential files of its run (written into the
+           agent's home by the guest's executor). They stay in the VM
+           directory (0700) for as long as the guest lives and go with it;
+           keeping them on a tmpfs in the guest is the images' job (K2d).
        - **Host-only configuration**: the runtime's keys and
          `enrollment.workspace-roots` are read from the host's own layers
          only, never from a workspace file in the daemon's working
@@ -1122,10 +1157,16 @@ platform-provisioned host, and only the platform makes an executor one:
 
        The real-KVM tests (`guest_session_kvm_e2e`, gated on `/dev/kvm` and
        `AH_GUEST_E2E_IMAGE`) show root in a guest cannot read the host's
-       identity, reach the host or another guest, or reach the gateway, that
-       egress works, that teardown discards the key and the disk, that a
-       whole session writes nothing session-scoped to the host, and that a
-       suspended guest resumes with its finished session's diff.
+       identity, reach the host (its loopback, its wildcard-bound services
+       on any of its IPv4 or IPv6 addresses) or another guest, or reach the
+       gateway, that a session's credential grant is redeemed by the host,
+       once, over the real hosted gateway and never reaches a guest as a
+       reference, that egress and name resolution work, that teardown
+       discards the key and the disk, that a whole session writes nothing
+       session-scoped to the host, that a suspended guest resumes from its
+       memory with its finished session's diff and no plaintext credential
+       at rest in its VM directory, that a restarted daemon cold-boots it,
+       and that a launch cut off half way is reaped at the next start.
 
      - **K2c-3 (pending)**: workspace parity (the hosted-workspace corpus run
        through the router) and task state (D9): each guest session its own
