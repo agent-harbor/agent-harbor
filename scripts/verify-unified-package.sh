@@ -142,17 +142,27 @@ fi
 
 echo ""
 
-# 5. Check install script no longer references agent-harbor-cli variant
-echo "--- install.sh ---"
-install_file="$REPO_ROOT/install/install.sh"
-if [ -f "$install_file" ]; then
-  if grep -q 'agent-harbor-cli' "$install_file"; then
-    fail "install.sh still references agent-harbor-cli variant"
-  else
-    pass "install.sh does not reference agent-harbor-cli variant"
-  fi
+# 5. Check the install script offers exactly the published nfpm variants.
+# (This check used to assert that install.sh never names agent-harbor-cli.
+# agent-harbor-cli is still published, from packaging/nfpm/agent-harbor-cli.yaml,
+# and the one installer offers it as --variant agent-harbor-cli / --cli-only,
+# so the check now asserts the installer and the nfpm configs agree instead.)
+echo "--- install script variants ---"
+common_file="$REPO_ROOT/install/lib/common.sh"
+variants_line="$(grep -m1 '^PACKAGE_VARIANTS=' "$common_file" 2>/dev/null || true)"
+if [ -z "$variants_line" ]; then
+  fail "install/lib/common.sh defines no PACKAGE_VARIANTS"
 else
-  fail "install.sh not found: $install_file"
+  variants_line="${variants_line#PACKAGE_VARIANTS=}"
+  variants_line="${variants_line//\"/}"
+  for variant in $variants_line; do
+    nfpm_variant="$REPO_ROOT/packaging/nfpm/${variant}.yaml"
+    if [ -f "$nfpm_variant" ] && grep -qx "name: ${variant}" "$nfpm_variant"; then
+      pass "install script variant ${variant} is published (packaging/nfpm/${variant}.yaml)"
+    else
+      fail "install script variant ${variant} has no packaging/nfpm/${variant}.yaml"
+    fi
+  done
 fi
 
 echo ""

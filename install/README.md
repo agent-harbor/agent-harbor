@@ -11,10 +11,17 @@ This directory contains the installation scripts for Agent Harbor.
 **Usage:**
 
 ```bash
-curl -fsSL https://install.agent-harbor.com/install.sh | bash
+curl -fsSL https://install.agent-harbor.com/install.sh | sh
 ```
 
-The canonical install script (`install.sh`) serves as a dispatcher that:
+The served file is a bundle of this directory, made by
+`scripts/bundle-install-script.sh`: the POSIX `sh` entry (`posix-entry.sh`)
+followed by the bash installer, so it runs under whatever `sh` is (dash on
+Debian and Ubuntu, busybox on Alpine). Without bash it installs bash on Alpine,
+after confirmation, and stops elsewhere.
+
+The canonical install script (`install.sh`) is the one dispatcher, in this
+directory and in the bundle. It:
 
 1. Detects the user's platform (Linux distribution or macOS)
 2. Offers installation method choice on Linux (Nix or native package manager)
@@ -54,6 +61,7 @@ On macOS, installation is always via **DMG** (native app bundle):
 
 ### Scripts
 
+- **posix-entry.sh** - The bundle's POSIX `sh` entry, which finds bash and runs the installer
 - **install.sh** - Canonical dispatcher script
 - **install-native.sh** - Native package installation (Linux)
 - **install-nix.sh** - Nix-based installation (Linux, optional on macOS)
@@ -101,18 +109,21 @@ ls /var/run/agent-harbor/
 
 ## Testing
 
-Run the install script test suite:
+The install script's tests run the bundle and `install.sh` on faked hosts
+(fake package managers on a closed `PATH`; no packages are installed). They
+need the dev shell, which provides dash and busybox:
 
 ```bash
-./scripts/test-install.sh
+just test-install-script-posix-entry     # runs under dash, busybox sh and bash
+just test-install-script-one-dispatcher  # the bundle's dispatcher is install.sh's
+just test-install-script-native-routes   # distribution detection, plans, --dry-run, verification
+just test-install-script-ci-contract     # CI runs the served script
+just test-install-script-intel-macos     # an Intel Mac is refused
 ```
 
-This verifies:
-
-- Daemon installation function exists in common.sh
-- Daemon setup is called in install scripts
-- Daemon installation logic is valid (macOS)
-- Daemon status checks (manual verification)
+`scripts/verify-install-script-e2e.sh` pipes the bundle into `sh` in real
+distribution containers against test repositories (ci.yml "Verify the install
+script").
 
 ## Development
 
