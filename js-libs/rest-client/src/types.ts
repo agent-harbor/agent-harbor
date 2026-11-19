@@ -10067,7 +10067,9 @@ export type ApprovalStepKind =
   | 'payment'
   | 'contract'
   | 'captcha'
-  | 'site_pack';
+  | 'site_pack'
+  | 'site_pack_promotion'
+  | 'site_pack_publication';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {

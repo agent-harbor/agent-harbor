@@ -5272,7 +5272,9 @@
           "payment",
           "contract",
           "captcha",
-          "site_pack"
+          "site_pack",
+          "site_pack_promotion",
+          "site_pack_publication"
         ]
       },
       "ApprovalSurface": {

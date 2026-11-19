@@ -269,6 +269,12 @@ pub enum ExtrasCommands {
         #[arg(long = "as")]
         requester: Option<String>,
     },
+    /// Promote a workspace's site pack to the organization's set, or publish
+    /// it to a Marketplace, once a person approved its exact version
+    /// (`org.change` to promote, `publication.approve` to publish). An
+    /// Extension declaring site packs is refused by `publish`.
+    #[command(name = "site-pack", subcommand)]
+    SitePack(super::site_pack::SitePackCommands),
 }
 
 impl ExtrasArgs {
@@ -370,6 +376,7 @@ impl ExtrasArgs {
                 requester,
                 json,
             ),
+            ExtrasCommands::SitePack(command) => command.run(&repo_root(config), json).await,
         }
     }
 }

@@ -13,10 +13,13 @@
 //! effective set. The Marketplace fetch (`install` without `from`) and `publish`
 //! are honestly deferred to EX6.
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::{Extension, Json};
 
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
+use ah_local_db::TenantContext;
 use serde::Deserialize;
 
 use crate::error::{ServerError, ServerResult};
@@ -388,6 +391,15 @@ pub async fn install_extra(
 /// grant (resolved from the workspace `.ah/org/org.toml`); `orgInternal`
 /// publishes to `.ah/org/extras` without it. A denied publish is audit-logged
 /// and returns `403`.
+///
+/// An Extension that declares site packs takes neither path: it is promoted
+/// to `.ah/org/extras` (`orgInternal`) or published to `marketplace` only
+/// once a person approved each pack's exact version for it (`org.change`
+/// for the organization's set; for the Marketplace, that promotion first and
+/// then `publication.approve`; `specs/Extensions.md` § "Promotion and
+/// publication"). Until then the call raises the approval requests, writes
+/// nothing and returns `403` naming them (`SITE_PACK_UNAPPROVED`,
+/// `SITE_PACK_UNREVIEWED`); calling again after the approval publishes.
 #[utoipa::path(
     post,
     path = "/api/v1/extras/publish",
@@ -395,15 +407,32 @@ pub async fn install_extra(
     responses(
         (status = 200, description = "The Extra was published", body = PublishExtraResponse),
         (status = 400, description = "Invalid request or publish failure"),
-        (status = 403, description = "Requester lacks the publication.approve grant")
+        (status = 403, description = "Requester lacks the publication.approve grant, or a site pack's exact version waits for a person's approval")
     ),
     tag = "extras"
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn publish_extra(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
     Json(req): Json<PublishExtraRequest>,
 ) -> ServerResult<Json<PublishExtraResponse>> {
     let repo_root = std::env::current_dir()
         .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
+    let path = std::path::PathBuf::from(&req.path);
+    if ah_extras::load_extra(&path).is_ok_and(|extra| !extra.manifest.site_packs.is_empty()) {
+        let caller = super::approvals::resolve_caller(
+            &principal,
+            &tenant_principal,
+            sdk.as_ref().map(|sdk| &sdk.0),
+        );
+        return publish_site_pack_extension(&state, &tenant, &caller.id, &repo_root, &req)
+            .await
+            .map(Json);
+    }
     let org = OrgContext::load(&repo_root)
         .map_err(|err| ServerError::Internal(format!("failed to load org context: {err}")))?;
     let publisher =
@@ -423,7 +452,6 @@ pub async fn publish_extra(
         (PublishTarget::Outward, root)
     };
 
-    let path = std::path::PathBuf::from(&req.path);
     let audit = JsonlAuditSink::new(ah_extras::extras_store_root().join("publish-audit.jsonl"));
     let outcome = manage::publish_extra(
         PublishRequest {
@@ -443,6 +471,72 @@ pub async fn publish_extra(
         version_identity: outcome.version_identity.to_string(),
         artifact_dir: outcome.artifact_dir.display().to_string(),
     }))
+}
+
+/// The site-pack path of `POST /api/v1/extras/publish` (see
+/// [`publish_extra`]): the gates of `handlers/site_pack_approvals.rs` over the
+/// server's database, with the caller as the requester.
+async fn publish_site_pack_extension(
+    state: &AppState,
+    tenant: &TenantContext,
+    requested_by: &str,
+    repo_root: &std::path::Path,
+    req: &PublishExtraRequest,
+) -> ServerResult<PublishExtraResponse> {
+    use super::site_pack_approvals::{SitePackChange, promote_site_packs, publish_site_packs};
+    use ah_extras::site_pack_promotion::{CapturedSitePacks, OrgSitePackSet, RegistryPublisher};
+
+    let captured = CapturedSitePacks::capture(std::path::Path::new(&req.path))
+        .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    let org_set = OrgSitePackSet::for_workspace(repo_root);
+    let publisher = || {
+        PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), req.requester.clone())
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to load publisher identity: {err}"))
+            })
+    };
+    if req.org_internal {
+        let change = promote_site_packs(
+            state.db.as_ref(),
+            tenant,
+            &captured,
+            &org_set,
+            &publisher()?,
+            requested_by,
+        )
+        .await?;
+        return match change {
+            SitePackChange::Done(promotion) => Ok(PublishExtraResponse {
+                target: "org-internal".to_string(),
+                version_identity: promotion.version_identity.to_string(),
+                artifact_dir: promotion.artifact_dir.display().to_string(),
+            }),
+            SitePackChange::Refused(refusal) => Err(ServerError::Forbidden(refusal.to_string())),
+        };
+    }
+    let root = req.marketplace.as_ref().map(std::path::PathBuf::from).ok_or_else(|| {
+        ServerError::BadRequest(
+            "outward publish requires `marketplace` (or set `orgInternal`)".to_string(),
+        )
+    })?;
+    let target = RegistryPublisher::new(root, publisher()?);
+    match publish_site_packs(
+        state.db.as_ref(),
+        tenant,
+        &captured,
+        &org_set,
+        &target,
+        requested_by,
+    )
+    .await?
+    {
+        SitePackChange::Done(publication) => Ok(PublishExtraResponse {
+            target: "outward".to_string(),
+            version_identity: publication.version_identity,
+            artifact_dir: publication.location.unwrap_or_default(),
+        }),
+        SitePackChange::Refused(refusal) => Err(ServerError::Forbidden(refusal.to_string())),
+    }
 }
 
 /// Map a publish failure to an HTTP error: an authorization denial becomes
