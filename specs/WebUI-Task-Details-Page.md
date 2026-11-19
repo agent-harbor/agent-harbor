@@ -1062,7 +1062,9 @@ indicators in the middle" / "No, I meant that they should be dropped".
     in the same cases as the TUI's Changes segment (snapshots enabled,
     SVSB-AREQ1): "It's also not always displayed in the first place (the modes
     are already implemented correctly in the TUI session viewer)". It replaces
-    the status bar's recorded-changes chip (TDP-AREQ21).
+    the status bar's recorded-changes chip (TDP-AREQ21). It reads `N changes
+recorded · S`, with no symbol in front ("N changes recorded also doesn't
+    need the special clock-like symbol"), in the GUI and the TUI.
   - **Squeezed,** changes recorded goes first ("it should go out first when
     there is no space"), then halts prevented, then the whole group.
   - **Stable position.** Switching between GUI, TUI and RAW LLM does not move

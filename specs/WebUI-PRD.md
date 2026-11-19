@@ -2808,7 +2808,18 @@ Direction for the campaign's briefs (operator, 2026-11-19):
   established reading measure, about 66 characters per line within 45–75,
   not narrower (operator: the requirements cards' "ideal size for reading
   … is wider than their current max width. These should be established
-  human factors").
+  human factors"). Prose cards are laid out by two settings, not capped at
+  the measure (operator, 2026-11-19: capping "can leave a bit of empty space
+  in the sidebar when the sidebar is wider than the max-width of the card.
+  Previously, the cards were being split at this point. Perhaps, we need two
+  settings values governing the behavior - size over which splitting is
+  desired and min width for the card. Once a card is above the desired
+  width, it keeps growing until the container can take another column at
+  the min width."). Below the split width (about 66 characters of the
+  cards' text, default) one card fills the sidebar. Above it, cards grow
+  until another column of at least the minimum width (about 40 characters,
+  default) fits, and then they split. No empty space is left beside or
+  inside the cards.
 - **Consistent icon actions.** Icon buttons that sit together share one rest,
   hover and focus style (the share icon was a different colour at rest from
   the open-in-IDE and open-in-Agent-Harbor icons).

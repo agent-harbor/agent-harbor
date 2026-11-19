@@ -323,7 +323,7 @@ opens the editor pane, and a second click focuses it.
 the indicators are ordered model · spend (cost, then spending rate) · context ·
 halts prevented · changes recorded ("The TUI indicators can be re-ordered to
 match the GUI"), and the Halts segment loses its shield: `N halts prevented`,
-compact `N halts` (default; operator may revise) ("we don't need the shield-like symbol in front of N. It can
+compact `N halts` (default; operator may revise), and the Changes segment loses its `◳` the same way: `N changes recorded · S MB` ("we don't need the shield-like symbol in front of N. It can
 be removed from the TUI as well"). The table above lists the segments, not
 their order; when it and this note disagree, this note wins. The Shown-when
 rules do not change.
