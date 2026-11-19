@@ -76,13 +76,16 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
   const [formHeight, setFormHeight] = createSignal<number | null>(null);
   let root: HTMLDivElement | undefined;
 
-  // Opening a question (a row, the list, an inbox step) shows its page.
+  // Opening a question (a row, the list, an inbox step) shows its page. Only
+  // when the open question or its place changes: a refresh of the same list
+  // leaves the page the user turned to.
+  const openIndex = createMemo(() =>
+    props.openId ? props.questions.findIndex(item => item.id === props.openId) : -1,
+  );
   createEffect(
     on(
-      () => [props.openId, props.questions] as const,
-      ([openId, questions]) => {
-        if (!openId) return;
-        const index = questions.findIndex(item => item.id === openId);
+      () => [props.openId, openIndex()] as const,
+      ([, index]) => {
         if (index >= 0) setPage(questionPageOf(index, perPage()));
       },
     ),

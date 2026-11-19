@@ -11,7 +11,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { Suspense } from 'solid-js';
+import { Suspense, createSignal } from 'solid-js';
 import type { InboxItem } from '@agent-harbor/rest-client';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -28,6 +28,7 @@ import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
 } from '../../stories/pages/task-details-mock-services';
+import { QuestionStrip } from '../../components/task-details/QuestionStrip';
 import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 
@@ -192,6 +193,32 @@ describe("the task page's twelve questions", () => {
       'Questions 7–9 of 12',
     );
     expect(rowIds(strip)).toEqual(['fb-many-7', 'fb-many-8', 'fb-many-9']);
+  });
+
+  it('a refresh of the same questions keeps the page the user turned to', () => {
+    const base = twelve();
+    const [questions, setQuestions] = createSignal(base.feedback);
+    render(() => (
+      <QuestionStrip
+        questions={questions()}
+        openId="fb-many-1"
+        onOpen={() => {}}
+        asker={() => 'codex'}
+        form={() => <div />}
+      />
+    ));
+    const strip = screen.getByTestId('feedback-requests');
+    const header = () => within(strip).getByTestId('feedback-requests-header').textContent;
+    expect(header()).toBe('Questions 1–3 of 12');
+    fireEvent.click(within(strip).getByTestId('feedback-requests-next-page'));
+    fireEvent.click(within(strip).getByTestId('feedback-requests-next-page'));
+    expect(header()).toBe('Questions 7–9 of 12');
+    // The poll brings the same questions again (new objects, same order).
+    setQuestions(base.feedback.map(question => ({ ...question })));
+    expect(header()).toBe('Questions 7–9 of 12');
+    // The open question moves: its page shows.
+    setQuestions([...base.feedback.slice(1, 5), base.feedback[0]!, ...base.feedback.slice(5)]);
+    expect(header()).toBe('Questions 4–6 of 12');
   });
 
   it('three questions or fewer: no header, every row', async () => {
