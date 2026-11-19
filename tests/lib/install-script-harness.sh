@@ -50,7 +50,12 @@
 #   FAKE_REAL_BASH  the bash `apk add bash` links into the fake PATH;
 #   FAKE_READS_STDIN  non-empty: the installed commands read all of their stdin
 #                   (as a program that prompts might), to show the installer
-#                   gives them none of its own input.
+#                   gives them none of its own input;
+#   FAKE_NET_404    space-separated URL substrings: a curl or wget whose
+#                   arguments contain one fails as on HTTP 404 (curl -f exits
+#                   22, wget 8), after recording the request;
+#   FAKE_FAILS      space-separated tool names (apt-get, dnf, ...) that record
+#                   their call, then fail with exit status 100.
 #
 # Source this file after setting `root` (the repository root) and `work` (a
 # scratch directory the caller removes).
@@ -70,6 +75,13 @@ name="$(basename "$0")"
 bin="$(dirname "$0")"
 log="${FAKE_LOG:?}"
 is_missing() { case " ${FAKE_MISSING:-} " in *" $1 "*) return 0 ;; esac; return 1; }
+fails() { case " ${FAKE_FAILS:-} " in *" $name "*) return 0 ;; esac; return 1; }
+not_found() {
+  for pattern in ${FAKE_NET_404:-}; do
+    case "$*" in *"$pattern"*) return 0 ;; esac
+  done
+  return 1
+}
 create_installed() {
   for c in ${FAKE_INSTALLS-ah oq agentharborfs-fuse}; do
     printf '#!/bin/sh\nprintf "RUN %%s %%s\\n" "%s" "$*" >>"${FAKE_LOG:?}"\n[ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null\nprintf "%s 0.0.0-fake\\n"\n' "$c" "$c" >"${bin}/${c}"
@@ -131,6 +143,7 @@ apk)
   ;;
 apt-get | dnf | yum)
   printf 'MUT %s %s\n' "$name" "$*" >>"$log"
+  fails && exit 100
   case " $* " in *" install "*" tmux "*) create_installed ;; esac
   exit 0
   ;;
@@ -141,6 +154,10 @@ gpg)
   ;;
 curl | wget)
   printf 'NET %s %s\n' "$name" "$*" >>"$log"
+  if not_found "$@"; then
+    [ "$name" = curl ] && exit 22
+    exit 8
+  fi
   printf 'fake key material\n'
   exit 0
   ;;

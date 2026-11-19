@@ -10,11 +10,11 @@
 #      works whatever sh is (dash on Debian/Ubuntu, busybox ash on Alpine). It
 #      finds bash, offering `apk add bash` on Alpine, and runs
 #   2. the bash installer, carried as a quoted here-document: install/lib/common.sh,
-#      install/install-nix.sh, install/install-native.sh and install/install.sh,
-#      in that order, each without its `# >>> install-dev-only` block (the
-#      `source` lines and the backends' standalone entry points). The
-#      dispatcher is install/install.sh's own usage, parse_args and main; the
-#      bundler adds no shell function of its own.
+#      install/install-native.sh and install/install.sh, in that order, each
+#      without its `# >>> install-dev-only` block (the `source` lines and the
+#      backends' standalone entry points). The dispatcher is install/install.sh's
+#      own usage, parse_args and main; the bundler adds no shell function of its
+#      own.
 #
 # Usage:
 #   ./scripts/bundle-install-script.sh [options] [output-dir]
@@ -24,12 +24,12 @@
 #
 # Examples:
 #   ./scripts/bundle-install-script.sh
-#   STORE_PATH_x86_64_linux=/nix/store/... ./scripts/bundle-install-script.sh apps/docs/public
+#   GIT_COMMIT_SHA="$(git rev-parse HEAD)" ./scripts/bundle-install-script.sh dist
 #
-# Environment variables for build provenance (set by CI):
+# The bundle carries nothing built at bundle time except its provenance, which
+# the banner prints (set by CI):
 #   GIT_COMMIT_SHA      Git commit SHA (short or full)
 #   GIT_PR_URL          URL to the pull request (if applicable)
-#   GIT_IS_PR_BUILD     "true" for pull_request builds, otherwise "false"
 
 set -euo pipefail
 
@@ -39,6 +39,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # line equal to it would end the here-document early and run the rest of the
 # installer as sh, so the bundler refuses such a body.
 AH_BODY_TERMINATOR=AH_INSTALLER_BASH_BODY
+
+# The installer's files, in the order they are embedded: the library, the
+# backend, then the dispatcher (install/install.sh), whose main runs last.
+PARTS=(install/lib/common.sh install/install-native.sh install/install.sh)
 
 # Default configuration
 OUTPUT_DIR="apps/docs.agent-harbor.com/public"
@@ -54,13 +58,13 @@ while [[ $# -gt 0 ]]; do
     echo "Options:"
     echo "  -h, --help        Show this help message"
     echo ""
-    echo "Store paths are embedded via environment variables:"
-    echo "  STORE_PATH_x86_64_linux    Nix store path for x86_64-linux"
-    echo "  STORE_PATH_aarch64_darwin  Nix store path for aarch64-darwin"
+    echo "Build provenance, printed by the installer's banner:"
+    echo "  GIT_COMMIT_SHA    Git commit SHA"
+    echo "  GIT_PR_URL        URL of the pull request (if applicable)"
     echo ""
     echo "Examples:"
     echo "  $0"
-    echo "  STORE_PATH_x86_64_linux=/nix/store/... $0 apps/docs/public"
+    echo "  GIT_COMMIT_SHA=\"\$(git rev-parse HEAD)\" $0 dist"
     exit 0
     ;;
   -*)
@@ -98,30 +102,19 @@ embed() {
   printf '# Build provenance (embedded at bundle time)\n'
   printf 'BUILD_COMMIT_SHA=%q\n' "${GIT_COMMIT_SHA:-}"
   printf 'BUILD_PR_URL=%q\n' "${GIT_PR_URL:-}"
-  printf 'BUILD_IS_PR=%q\n' "${GIT_IS_PR_BUILD:-}"
-  for part in install/lib/common.sh install/install-nix.sh install/install-native.sh install/install.sh; do
+  for part in "${PARTS[@]}"; do
     embed "${ROOT_DIR}/${part}"
   done
 } >"$body"
 
 # Every dev-only block must have closed: an unclosed one drops the rest of
 # its file, silently.
-for part in install/lib/common.sh install/install-nix.sh install/install-native.sh install/install.sh; do
+for part in "${PARTS[@]}"; do
   opened="$(grep -c '^# >>> install-dev-only' "${ROOT_DIR}/${part}" || true)"
   closed="$(grep -c '^# <<< install-dev-only' "${ROOT_DIR}/${part}" || true)"
   if [[ "$opened" != "$closed" ]]; then
     echo "error: ${part} has ${opened} '# >>> install-dev-only' and ${closed} '# <<< install-dev-only' lines" >&2
     exit 1
-  fi
-done
-
-# Inject the Nix store paths the caller evaluated (just generate-install-script)
-# into their empty defaults in the embedded common.sh.
-for var in STORE_PATH_x86_64_linux STORE_PATH_aarch64_linux STORE_PATH_aarch64_darwin \
-  STORE_PATH_AGENTS_x86_64_linux STORE_PATH_AGENTS_aarch64_linux STORE_PATH_AGENTS_aarch64_darwin; do
-  val="${!var:-}"
-  if [[ -n "$val" ]]; then
-    sed -i "s|${var}=\"\${${var}:-}\"|${var}=\"\${${var}:-${val}}\"|" "$body"
   fi
 done
 

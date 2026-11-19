@@ -792,12 +792,13 @@ probe_homebrew() {
 
 # Channel 9: the install script. It embeds no version: the macOS path requests
 # macos/latest/AgentHarbor-latest-<arch>.dmg, so the alias must equal the
-# expected version's DMG; the Nix path installs store paths baked in at build
-# time, and the aarch64-darwin one is named after the version. A mapping of
-# the Intel Mac architecture to a build violates PKG-AREQ4.
+# expected version's DMG (the Linux path installs from channels 4 to 7, and on
+# NixOS it installs nothing). It bakes in no Nix store paths since IS-M2, and a
+# store path an older script still carries is not read. A mapping of the Intel
+# Mac architecture to a build violates PKG-AREQ4.
 probe_install_script() {
   local scratch="$1" expected="$2" script reason base dmg_latest verdict ver status detail
-  local store_ver mac_detail="" found
+  local mac_detail="" found
   script="$(mktemp "${scratch}/install.XXXXXX")"
   if ! reason="$(channel_get "$PC_INSTALL_URL" "$script")"; then
     pc_result install-script - "$PC_INSTALL_URL" UNREADABLE "$reason"
@@ -814,12 +815,6 @@ probe_install_script() {
   verdict="$(pc_download_pair "$expected" "${base%/}/v${expected}/AgentHarbor-${expected}-arm64.dmg" "$dmg_latest")"
   IFS=$'\t' read -r ver status detail <<<"$verdict"
   detail="${detail#-}"
-  store_ver="$(sed -n 's/^STORE_PATH_aarch64_darwin="[^"]*\/nix\/store\/[^-]*-agent-harbor-cli-\([0-9][^"}]*\)}".*/\1/p' "$script" | head -n 1)"
-  if [ -n "$store_ver" ] && [ "$store_ver" != "$expected" ]; then
-    status="$(pc_worst "$status" LAGS)"
-    detail="$(pc_join "$detail" "the baked-in aarch64-darwin Nix store path is version $store_ver")"
-    ver="$store_ver"
-  fi
   if grep -q 'x86_64-darwin' "$script"; then
     status="$(pc_worst "$status" MACOS)"
     mac_detail="PKG-AREQ4: maps an Intel Mac to x86_64-darwin and an x86_64 DMG that is not published"

@@ -295,9 +295,10 @@ ISH_ENV=()
 
 # --- no terminal means non-interactive ---------------------------------------
 # Every run of the harness has no controlling terminal (setsid): /dev/tty
-# exists but cannot be opened, as in CI or a detached session. With no method
-# given the installer must not ask; before, it took /dev/tty's mere presence
-# for a terminal and prompted.
+# exists but cannot be opened, as in CI or a detached session. The installer
+# must not ask; before, it took /dev/tty's mere presence for a terminal and
+# prompted. (IS-M2 removed the method prompt itself; the run proceeds to the
+# native route.)
 rm -f "${full_bin:?}/ah" "${full_bin:?}/oq" "${full_bin:?}/agentharborfs-fuse"
 probe="${work}/non-interactive-probe.sh"
 printf 'source "%s/install/lib/common.sh"\nif is_non_interactive; then echo NON-INTERACTIVE; else echo INTERACTIVE; fi\n' "$root" >"$probe"
@@ -305,6 +306,6 @@ ish_run "$full_bin" "$f" "file:bash" "$probe"
 expect_contains "no tty: is_non_interactive" "$out" "NON-INTERACTIVE"
 ish_run "$full_bin" "$f" "file:bash" "$dev"
 expect_lacks "no tty" "$out" "Choose Installation Method"
-expect_contains "no tty" "$out" "Mode: auto"
+expect_contains "no tty" "$out" "Variant: agent-harbor"
 
 ish_finish install-script-native-routes "derivatives, prerequisites, repository lines, refusals, hints and verification of the native route, under --dry-run and with faked package managers"

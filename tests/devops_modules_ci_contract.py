@@ -45,7 +45,9 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # `devshell`, which is not an attic input and which 17 reviewed calls already
 # pass -- neither `attic-cache` nor `attic-endpoint`, and no retired Cachix
 # marker.
-EXPECTED_SETUP_CALLS = 60
+# 59 since IS-M2: release.yml's generate-install-script only bundles install/
+# (bash and sed, no store paths to evaluate) and no longer sets up Nix.
+EXPECTED_SETUP_CALLS = 59
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
