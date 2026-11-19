@@ -1244,9 +1244,15 @@ mod tests {
             .await
             .expect("the silent peer connects");
 
-        // A second peer must still be served, promptly, while the first hangs.
+        // A second peer must still be served while the first hangs. The bound
+        // separates "served" from "never served": a wedged endpoint answers
+        // nothing at all and would sit here until nextest killed the test,
+        // which is the denial of service this guards. It is not a latency
+        // claim, and as one it failed -- 1 s expired on a runner finishing
+        // 22142 tests (run 44410708418, job 135556058931), reporting M6's
+        // denial of service where there was none.
         let served = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(30),
             request(
                 endpoint.socket_path(),
                 &SessionForkRequest {

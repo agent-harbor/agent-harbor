@@ -136,7 +136,12 @@ const FD_JOIN: RawFd = 12;
 const FD_PARK: libc::c_int = 64;
 
 /// How long the owner waits for an acknowledgement.
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// It has to stay above [`serve::SETTLE`], because a kill the reaper cannot
+/// prove costs the whole settle bound before it is answered at all: with
+/// SETTLE at 10 s, five seconds here would time the *answer* out and turn a
+/// slow proof into no answer, which fails the tree over instead.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the owner waits for the reaper's hello (an executable started
 /// under heavy load) and for it to take the plan.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);

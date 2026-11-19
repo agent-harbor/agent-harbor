@@ -304,7 +304,7 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             );
             // A killed process that is still an unreaped zombie of the reaper
             // (the root) has exited: the acknowledgement does not wait out
-            // the reaper's 2 s settle bound for it. (Generous for a loaded
+            // the reaper's settle bound for it. (Generous for a loaded
             // machine: `sh` and `sleep` exit within milliseconds.)
             //
             // That shortcut is the provable host's. Behind a restricted
