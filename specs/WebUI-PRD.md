@@ -1465,7 +1465,7 @@ Enhanced task header showing session information:
 │ Task: Implement user authentication with JWT              [▸] [⏸] [×]   │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Status: Running • Session 3 of 3 • 2h 15m elapsed • 🔔 1 pending        │
-│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB                     │
+│ 3 halts prevented • 5 changes recorded · 412 MB                         │
 │ Sessions: [Session 1 ✓] [Session 2 ✓] [Session 3 ▸ active]              │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -1477,12 +1477,12 @@ changes (TDP-AREQ21); neither is in the header.
 
 The status line carries two session-health chips:
 
-- **⛨ N halts prevented** — the running count of prevented halts for the session: every
+- **N halts prevented** — the running count of prevented halts for the session: every
   time Agent Harbor kept the session progressing via anti-halting, the LLM proxy's silent
   recovery, a loop-driver restart, or a Manager reply. Definition and counting in
   [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md); this chip replaces the former raw snapshot
   count. Clicking it opens the [Session Analytics](Session-Analytics.md) session view.
-- **◳ N changes recorded · S MB** — the session's recorded-change count (filesystem
+- **N changes recorded · S** — the session's recorded-change count (filesystem
   snapshots, one per top-level tool execution) and the disk space they consume (see
   [Session-Analytics.md](Session-Analytics.md) §Snapshots & disk footprint). Clicking it
   opens the recorded-changes management surface (the [AgentHarborFS Snapshot Browser](#agentharborfs-snapshot-browser),
@@ -3388,7 +3388,7 @@ Provides a management interface for browser automation profiles used by AI agent
 
 ### AgentHarborFS Snapshot Browser
 
-Provides a visual timeline and branch viewer for AgentHarborFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, create new branches from any snapshot, and **delete snapshots to reclaim disk space**. This is the surface opened by the **◳ N changes recorded · S MB** chip on the [Task Details Header](#task-details-header).
+Provides a visual timeline and branch viewer for AgentHarborFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, create new branches from any snapshot, and **delete snapshots to reclaim disk space**. This is the surface opened by the **N changes recorded · S** chip on the [Task Details Header](#task-details-header).
 
 **Layout:**
 
@@ -3399,7 +3399,7 @@ Provides a visual timeline and branch viewer for AgentHarborFS filesystem snapsh
   - "Create Branch" action button visible on branch-point snapshots
 - **Reclaim Disk Space**: Multi-select via row checkboxes; a footer shows the selected count and the bytes that will be freed, with a **Delete Selected** action.
   - **Pinned snapshots**: the current/active snapshot and branch points with live descendants are non-deletable (rendered dimmed, checkbox disabled) to protect time-travel and branch flows.
-  - Deletion requires confirmation and is irreversible; after a delete the storage bar, total count, and the Task Details **◳** chip update live.
+  - Deletion requires confirmation and is irreversible; after a delete the storage bar, total count, and the Task Details **N changes recorded** chip update live.
   - The per-snapshot disk-usage and reclaimable computation follows [Session-Analytics.md](Session-Analytics.md) §Snapshot Disk Accounting & Reclamation. The same data and operation back the TUI [Snapshot Management Modal](Agent-Activity-TUI-PRD.md#snapshot-management-modal).
 - **Branches Panel** (collapsible side panel): Lists all branches with head snapshot reference, snapshot count, and creation date
 - **Empty State**: "No snapshots available for this session."

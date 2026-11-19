@@ -454,18 +454,22 @@ Approved as written by the operator (operator decision, 2026-11-10; proposed
 equivalent of the WebUI task-details page, and offers the same means to decide
 (FM-AREQ17 in [Manager-Agent.md](Manager-Agent.md#fm-areq17-the-session-window-is-the-task-details-page-of-the-terminal)):
 
-- **Inbox controls.** A status-bar segment (placed per
-  [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)):
-  `‹ N ›` — the count of inbox items waiting for the
-  operator, between Prev and Next. They walk the server's inbox order with the user's
+- **Inbox controls.** Two widgets at the start of the status row's left group
+  (the global shortcuts, placed per
+  [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
+  SVSB-AREQ14): the bell with its count, `🔔 N`, the count of inbox items
+  waiting for the operator, then `Alt+] Next in inbox`. They walk the server's
+  inbox order with the user's
   default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
   the count takes the blocked accent while any item's agent is stopped. Keys:
-  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `‹` and `›` are
-  click targets doing what the keys do, and in the live recorder's native view
-  these two keys are the only Agent Harbor keys that need no leader; the
-  segment, its keys and its buttons are present only while inbox navigation is
-  available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
-  LRK-AREQ7).
+  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `Next in inbox`
+  is a click target doing what its key does; Prev stays a key, with no button.
+  In the live recorder's native view these two keys are the only Agent Harbor
+  keys that need no leader; the widgets and their keys are present only while
+  inbox navigation is available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
+  LRK-AREQ7). Under an external multiplexer, Next focuses the target's own
+  pane and this window keeps its session (the 2026-11-19 amendment under **What Next does to the screen**,
+  below).
 - **Progress trackers.** For a session working on a plan, `M4/9` with the current
   milestone's deliverables done/total, as the WebUI breadcrumb's progress bar.
   Activating it opens the **progress popup** — an `ah-mux-ah` overlay with the
@@ -663,8 +667,10 @@ same conventions as `MODAL_NAVIGATION_MODE`.
 
 ## Footer Shortcuts (`?` help modal)
 
-The shortcut hints are **not** shown inline in the status bar (see
-[Footer](#footer)).
+The status bar shows only its shortcut widgets: the global shortcuts at the
+left and the contextual ones at the right
+([Session-Viewer-Status-Bar.md → SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14);
+see [Footer](#footer)).
 Pressing `?` opens the keyboard-shortcut help modal, which lists the
 context-sensitive shortcuts with key labels sourced from the live keymap:
 
@@ -678,7 +684,7 @@ context-sensitive shortcuts with key labels sourced from the live keymap:
   editor in the task's workspace (leader `t`, `g`, `e`); the command palette's
   "Open another …" commands open a second one instead of focusing the open one ([TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
   These are also listed in the status row (Session-Viewer-Status-Bar.md
-  SVSB-AREQ13), the one exception to keeping shortcut hints out of it.
+  SVSB-AREQ13), as contextual shortcuts.
 - **Search Mode** footer: `keys:incremental-search-forward` Next •
   `keys:incremental-search-backward` Prev • `keys:activate-current-item` Select •
   `keys:dismiss-overlay` Cancel

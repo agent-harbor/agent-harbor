@@ -89,7 +89,9 @@ The session viewer's status row shows one clickable chip per configured tool, wi
 from the live keymap ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md),
 widget `tools`). _Why_: with no second pane in the window, the status row is where the
 tools are discovered. _Observed_: with only `terminal` and `editor` configured the row
-shows `Ctrl+6: t Shell  e Editor`, and a click on a chip does what its key does.
+shows `t Shell  e Editor` among its contextual shortcuts, the leader named once by the caption
+at the row's right end (SVSB-AREQ14), and a click on a chip does what its key does, without the
+leader.
 
 The tools:
 
