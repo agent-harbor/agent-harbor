@@ -348,6 +348,10 @@ mirrors the WebUI's status bar
     wording is the default; the operator may revise.
   - Example:
     `🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts     opus-4 • $3.12 • $4.20/h • 45% ctx     t Shell • e Editor • F4 Switch to Claude TUI • Ctrl+6 then key`
+  - Clicking a label runs its command, whether or not it needs the leader:
+    a click never needs the leader. Clicking the caption enters leader mode,
+    as before (operator: "all commands are still executable by clicking in
+    the terminal on the respective label").
   - The keys are the user's bindings (`keys:*`), never hard-coded.
 - The default templates become:
 
