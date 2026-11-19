@@ -9,6 +9,9 @@
 //! the claim's compare-and-set, handover per credential with its journals,
 //! retire and remove at both levels, and `merge`; phase 3: the migration of
 //! the current deployment end to end (Q91) and the holder's rows of Q76).
+//! VAR-AREQ3 (milestones M27.1 and M27.4): an account's pool of credentials,
+//! its members listed and refused as copies, and the claim owner's
+//! assignments checked against the vault's custody records.
 //!
 //! Three simulated devices of one vault, each its own `AH_HOME` / `HOME` in a
 //! temporary directory, run the real `ah` binary: the **custodian** (the store
@@ -34,6 +37,14 @@
 //!   runs the real `llm-api-proxy serve-remote` on the custodian's store and
 //!   opens capture sessions with a test device token. Justification: the
 //!   server that validates device tokens is not what the test is about.
+//!
+//! - **Claim transport and presenter of the pool's claim owner**
+//!   (`AcceptingTransport`, `AcceptingPresenter`): accept every request.
+//!   Justification: `one_holder_per_member_invariant` checks the vault's
+//!   custody records against the claim owner's stored assignments; the
+//!   holder's serving endpoint is not part of either. The claim path's own
+//!   ordering is tested against real databases in
+//!   `crates/ah-credentials/tests/pool_claims.rs`.
 //!
 //! No real provider is contacted. Every token is an invented test value; the
 //! ChatGPT and Google identities are unsigned JWTs built here.
@@ -4406,4 +4417,667 @@ async fn login_into_an_existing_account_is_refused_naming_the_commands_that_mint
             && !stderr.contains("Starting a"),
         format!("refused before a browser starts, naming add and mint: {stdout} {stderr}"),
     );
+}
+
+// ---------------------------------------------------------------------------
+// VAR-AREQ3, milestone M27.1: pool membership (Q124, Q126)
+// ---------------------------------------------------------------------------
+
+/// The pool members of `(agent, name)` in `host`'s `list --json`, by label:
+/// the credentials marked `pool_member` (VAR-AREQ3).
+fn pool_members_listed(
+    log: &TestLog,
+    host: &Host,
+    agent: &str,
+    name: &str,
+) -> BTreeMap<String, Value> {
+    listed_credentials(log, host, agent, name)
+        .into_iter()
+        .filter(|(_, credential)| credential["pool_member"] == true)
+        .collect()
+}
+
+/// `ah credentials mint --provider codex --account <name> --device-code` on
+/// `host`, against the simulated sign-in server: a sign-in Agent Harbor runs
+/// itself (Q85 path 2), the one way a pool grows (Q124).
+fn device_code_sign_in(log: &TestLog, host: &Host, auth_url: &str, name: &str) -> (bool, String) {
+    let (ok, stdout, stderr) = host.ah_env(
+        log,
+        &[
+            "credentials",
+            "mint",
+            "--provider",
+            "codex",
+            "--account",
+            name,
+            "--device-code",
+        ],
+        &[("AH_CODEX_AUTH_ISSUER", auth_url)],
+    );
+    (ok, format!("{stdout}{stderr}"))
+}
+
+/// The bytes of `host`'s key file of `(name, agent)`, as stored.
+fn key_bytes(host: &Host, name: &str, agent: &str) -> Vec<u8> {
+    std::fs::read(host.credentials().join(format!("keys/{name}/{agent}.json")))
+        .expect("the key file")
+}
+
+/// M27.1 `pool_refuses_member_with_recorded_family_hash` (Q124, Q84): A
+/// signs in to `pool`, so the vault records its family hash. B is handed a
+/// second credential carrying the same refresh token (a byte-identical copy
+/// of A's login file, as the agent's own login) and offers it as a new
+/// credential of the account on a terminal, the one path that would record
+/// an import into an existing account. It is refused with
+/// `refresh_token_shared`; the refusal names that reason and no token; B
+/// stores nothing; and after both devices sync the vault holds one credential
+/// object for the account, whose `family_sha256` is A's, and the pool lists
+/// one member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_refuses_member_with_recorded_family_hash() {
+    let log = TestLog::new("pool_refuses_member_with_recorded_family_hash");
+    let fleet = Fleet::new().await;
+    let auth = fake_codex_auth::FakeCodexAuth::start("acct-pool", "user-pool").await;
+
+    let (ok, output) = device_code_sign_in(&log, &fleet.a, &auth.base_url, "pool");
+    log.check(
+        ok,
+        format!("A's sign-in records the account's first member: {output}"),
+    );
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.b.sync(&log, &fleet.relay, "pull");
+
+    let a_login = fleet.a.key("pool", "codex").expect("A's key file");
+    let a_refresh = a_login["tokens"]["refresh_token"].as_str().expect("refresh").to_string();
+    let recorded = relay_credentials(&fleet, "pool", "Codex");
+    log.check(
+        recorded.len() == 1
+            && recorded[0]["credential"]["family_sha256"] == sha256_hex(&a_refresh).as_str(),
+        format!("the vault records A's family hash: {recorded:?}"),
+    );
+
+    // The candidate: a byte-identical copy of A's login file.
+    let copy_bytes = key_bytes(&fleet.a, "pool", "codex");
+    let candidate: Value = serde_json::from_slice(&copy_bytes).expect("A's login");
+    let native = fleet.b.write_native_codex_login(&candidate);
+    log.check(
+        std::fs::read(&native).is_ok_and(|bytes| {
+            serde_json::from_slice::<Value>(&bytes).ok().as_ref() == Some(&candidate)
+        }),
+        "B's candidate carries A's refresh token",
+    );
+    let run = fleet.b.ah_on_pty(&log, &["credentials", "import", "codex", "pool"], &[]);
+    log.check(!run.success, "the candidate is refused");
+    log.check(
+        run.terminal.contains("refresh_token_shared"),
+        format!("the refusal names the reason: {}", run.terminal),
+    );
+    log.check(
+        !run.terminal.contains(&a_refresh) && !run.stdout.contains(&a_refresh),
+        "the refusal names no token",
+    );
+    log.check(fleet.b.key("pool", "codex").is_none(), "B stored nothing");
+
+    fleet.b.sync(&log, &fleet.relay, "sync");
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    let recorded = relay_credentials(&fleet, "pool", "Codex");
+    log.check(
+        recorded.len() == 1
+            && recorded[0]["holder"]["device"] == fleet.a_device.as_str()
+            && recorded[0]["credential"]["family_sha256"] == sha256_hex(&a_refresh).as_str(),
+        format!("the vault holds one credential object, A's: {recorded:?}"),
+    );
+    for (device, host) in [("A", &fleet.a), ("B", &fleet.b)] {
+        let members = pool_members_listed(&log, host, "Codex", "pool");
+        log.check(
+            members.len() == 1,
+            format!("{device} lists one pool member: {members:?}"),
+        );
+    }
+}
+
+/// M27.1 `pool_grows_only_through_signin` (Q124, Q85): A signs in to
+/// `pool`. B first offers a copied credential file (a byte-identical copy of
+/// A's, so a byte-identical refresh token) and is refused; the pool stays at
+/// one member. B then signs in itself with the device-code flow, which yields
+/// a new token family: it is accepted, recorded with its own family hash and
+/// holder, and every device counts two pool members, held by A and by B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_grows_only_through_signin() {
+    let log = TestLog::new("pool_grows_only_through_signin");
+    let fleet = Fleet::new().await;
+    let auth = fake_codex_auth::FakeCodexAuth::start("acct-grow", "user-grow").await;
+
+    let (ok, output) = device_code_sign_in(&log, &fleet.a, &auth.base_url, "pool");
+    log.check(ok, format!("A's sign-in succeeds: {output}"));
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.b.sync(&log, &fleet.relay, "pull");
+    let a_refresh = fleet.a.key("pool", "codex").expect("A's key")["tokens"]["refresh_token"]
+        .as_str()
+        .expect("refresh")
+        .to_string();
+
+    // A copied credential file is never a way in.
+    let copy: Value =
+        serde_json::from_slice(&key_bytes(&fleet.a, "pool", "codex")).expect("A's login");
+    fleet.b.write_native_codex_login(&copy);
+    let run = fleet.b.ah_on_pty(&log, &["credentials", "import", "codex", "pool"], &[]);
+    log.check(
+        !run.success && run.terminal.contains("refresh_token_shared"),
+        format!("the copied file is rejected as a copy: {}", run.terminal),
+    );
+    log.check(fleet.b.key("pool", "codex").is_none(), "nothing was stored");
+    std::fs::remove_file(fleet.b.home.join(".codex/auth.json")).expect("drop the copy");
+    fleet.b.sync(&log, &fleet.relay, "sync");
+    log.check(
+        pool_members_listed(&log, &fleet.b, "Codex", "pool").len() == 1,
+        "the pool did not grow",
+    );
+
+    // A new sign-in is a new family: accepted and counted.
+    let (ok, output) = device_code_sign_in(&log, &fleet.b, &auth.base_url, "pool");
+    log.check(
+        ok && output.contains("existing account pool/codex"),
+        format!("B's own sign-in is minted into the account: {output}"),
+    );
+    let b_refresh = fleet.b.key("pool", "codex").expect("B's key")["tokens"]["refresh_token"]
+        .as_str()
+        .expect("refresh")
+        .to_string();
+    log.check(a_refresh != b_refresh, "B's sign-in is a new token family");
+    fleet.b.sync(&log, &fleet.relay, "sync");
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.custodian.sync(&log, &fleet.relay, "pull");
+
+    let recorded = relay_credentials(&fleet, "pool", "Codex");
+    let families: std::collections::BTreeSet<&str> = recorded
+        .iter()
+        .filter_map(|credential| credential["credential"]["family_sha256"].as_str())
+        .collect();
+    log.check(
+        recorded.len() == 2
+            && families
+                == [sha256_hex(&a_refresh), sha256_hex(&b_refresh)]
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+        format!("the vault records two families, A's and B's: {recorded:?}"),
+    );
+    for (device, host) in [
+        ("custodian", &fleet.custodian),
+        ("A", &fleet.a),
+        ("B", &fleet.b),
+    ] {
+        let members = pool_members_listed(&log, host, "Codex", "pool");
+        let holders: std::collections::BTreeSet<&str> = members
+            .values()
+            .filter_map(|member| member["holder"]["device"].as_str())
+            .collect();
+        log.check(
+            members.len() == 2
+                && holders
+                    == [fleet.a_device.as_str(), fleet.b_device.as_str()].into_iter().collect()
+                && members.values().all(|member| member["kind"] == "non-reusable"),
+            format!("{device} counts two pool members, held by A and B: {members:?}"),
+        );
+    }
+}
+
+/// M27.1 `pool_refusal_output_has_no_token_bytes` (Q124: "the record names
+/// the chosen member's id, never a token"): A's member carries a sentinel
+/// refresh token. B is handed a copy of it and offers it twice, once on a
+/// terminal and once with `--json` (refused before any prompt), each with
+/// debug logging to a file. Both are refused, and the sentinel's bytes are
+/// absent from stdout, stderr, the JSON answer and both log files, and from
+/// every other file on B except the planted candidate itself. The log files
+/// must exist and be non-empty, so the scan is never vacuous.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_refusal_output_has_no_token_bytes() {
+    const SENTINEL: &str = "fake-refresh-POOL-SENTINEL-7c1e9b44d2a0";
+    let log = TestLog::new("pool_refusal_output_has_no_token_bytes");
+    let fleet = Fleet::new().await;
+    let login = codex_login("acct-sentinel", "user-sentinel", SENTINEL);
+    store(
+        &fleet.a,
+        "pool",
+        AgentSoftware::Codex,
+        &login,
+        Some(CredentialKind::RotatingToken),
+        None,
+    )
+    .await;
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.b.sync(&log, &fleet.relay, "pull");
+    log.check(
+        relay_credentials(&fleet, "pool", "Codex").len() == 1,
+        "A's member is recorded",
+    );
+
+    let candidate = fleet.b.write_native_codex_login(&login);
+    let logs = fleet.b.home.join("refusal-logs");
+    std::fs::create_dir_all(&logs).expect("log dir");
+    let pty_log = logs.join("pty.log");
+    let json_log = logs.join("json.log");
+
+    let run = fleet.b.ah_on_pty(
+        &log,
+        &["credentials", "import", "codex", "pool"],
+        &[
+            ("RUST_LOG", "debug"),
+            ("AH_LOG_FILE", pty_log.to_str().expect("utf-8")),
+        ],
+    );
+    log.check(
+        !run.success && run.terminal.contains("refresh_token_shared"),
+        format!("the terminal import is refused as a copy: {}", run.terminal),
+    );
+    let (ok, stdout, stderr) = fleet.b.ah_env(
+        &log,
+        &["credentials", "--json", "import", "codex", "pool"],
+        &[
+            ("RUST_LOG", "debug"),
+            ("AH_LOG_FILE", json_log.to_str().expect("utf-8")),
+        ],
+    );
+    log.check(!ok, "the JSON import is refused");
+    log.check(
+        stdout.contains("import_into_existing_account")
+            || stderr.contains("import_into_existing_account"),
+        format!("the JSON refusal names its reason: {stdout}{stderr}"),
+    );
+    if !stdout.trim().is_empty() {
+        log.check(
+            serde_json::from_str::<Value>(&stdout).is_ok(),
+            format!("the JSON answer parses: {stdout}"),
+        );
+    }
+
+    for (what, text) in [
+        ("terminal (stdout and stderr)", run.terminal.as_str()),
+        ("terminal stdout", run.stdout.as_str()),
+        ("JSON stdout", stdout.as_str()),
+        ("JSON stderr", stderr.as_str()),
+    ] {
+        log.check(
+            !text.contains(SENTINEL),
+            format!("no token bytes in the {what}"),
+        );
+    }
+    for path in [&pty_log, &json_log] {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        log.check(
+            !bytes.is_empty(),
+            format!("{} was written, so the scan is not vacuous", path.display()),
+        );
+        log.check(
+            !contains(&bytes, SENTINEL),
+            format!("no token bytes in {}", path.display()),
+        );
+    }
+    let leaked: Vec<PathBuf> = fleet
+        .b
+        .all_files()
+        .into_iter()
+        .filter(|(path, bytes)| *path != candidate && contains(bytes, SENTINEL))
+        .map(|(path, _)| path)
+        .collect();
+    log.check(
+        leaked.is_empty(),
+        format!("no file on B but the planted candidate holds the token: {leaked:?}"),
+    );
+    log.check(fleet.b.key("pool", "codex").is_none(), "B stored nothing");
+}
+
+// ---------------------------------------------------------------------------
+// VAR-AREQ3, milestone M27.4: central assignment held by the claim owner
+// (Q122, Q84)
+// ---------------------------------------------------------------------------
+
+/// The two sentinel refresh tokens of the pool's members in the M27.4 tests.
+const POOL_SENTINEL_A: &str = "fake-refresh-POOL-MEMBER-A-5b2f0c7d91e3";
+const POOL_SENTINEL_B: &str = "fake-refresh-POOL-MEMBER-B-0e6a4d8c13f9";
+
+/// An account `pool` with a member on A and one on B, each a sign-in of its
+/// own (the same provider account, two token families with sentinel refresh
+/// tokens), recorded by each device's sync and seen by every device.
+async fn pool_with_members_on_a_and_b(log: &TestLog, fleet: &Fleet) {
+    for (host, refresh) in [(&fleet.a, POOL_SENTINEL_A), (&fleet.b, POOL_SENTINEL_B)] {
+        store(
+            host,
+            "pool",
+            AgentSoftware::Codex,
+            &codex_login("acct-pool-m27", "user-pool-m27", refresh),
+            Some(CredentialKind::RotatingToken),
+            None,
+        )
+        .await;
+        host.sync(log, &fleet.relay, "sync");
+    }
+    for host in [&fleet.a, &fleet.b, &fleet.custodian] {
+        host.sync(log, &fleet.relay, "sync");
+    }
+}
+
+/// M27.4 `member_holder_and_state_listed_without_token` (Q90, VAR-AREQ3
+/// "Visibility"): with members on A and B, `status --json` (the REST list
+/// shape) and `list --json` on every device list each pool member with its
+/// holder device and its state, and neither the output nor its errors
+/// carry either member's refresh token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_holder_and_state_listed_without_token() {
+    let log = TestLog::new("member_holder_and_state_listed_without_token");
+    let fleet = Fleet::new().await;
+    pool_with_members_on_a_and_b(&log, &fleet).await;
+    let holders: std::collections::BTreeSet<&str> =
+        [fleet.a_device.as_str(), fleet.b_device.as_str()].into();
+
+    for (device, host) in [
+        ("custodian", &fleet.custodian),
+        ("A", &fleet.a),
+        ("B", &fleet.b),
+    ] {
+        host.create_daemon_database().await;
+        let (ok, stdout, stderr) = host.ah(&log, &["credentials", "status", "--json"]);
+        log.check(ok, format!("{device}: `status --json` succeeds"));
+        let status: Value = serde_json::from_str(&stdout).expect("status JSON");
+        let account = status["accounts"]
+            .as_array()
+            .and_then(|accounts| {
+                accounts.iter().find(|account| account["account_id"] == "codex:pool")
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        let members: Vec<&Value> = account["vault_credentials"]
+            .as_array()
+            .map(|credentials| {
+                credentials
+                    .iter()
+                    .filter(|credential| credential["pool_member"] == true)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let listed_holders: std::collections::BTreeSet<&str> = members
+            .iter()
+            .filter_map(|member| member["holder"]["device"].as_str())
+            .collect();
+        log.check(
+            members.len() == 2
+                && listed_holders == holders
+                && members.iter().all(|member| {
+                    member["state"] == "active"
+                        && member["id"].as_str().is_some_and(|id| id.starts_with("c-"))
+                }),
+            format!("{device}: status lists both members with holder and state: {account}"),
+        );
+
+        let (ok, list_stdout, list_stderr) = host.ah(&log, &["credentials", "--json", "list"]);
+        log.check(ok, format!("{device}: `list --json` succeeds"));
+        let members = pool_members_listed(&log, host, "Codex", "pool");
+        log.check(
+            members.len() == 2
+                && members.values().all(|member| {
+                    member["holder"]["device"].as_str().is_some_and(|d| holders.contains(d))
+                        && member["state"] == "active"
+                }),
+            format!("{device}: list shows both members with holder and state: {members:?}"),
+        );
+        for (what, text) in [
+            ("status stdout", &stdout),
+            ("status stderr", &stderr),
+            ("list stdout", &list_stdout),
+            ("list stderr", &list_stderr),
+        ] {
+            log.check(
+                !text.contains(POOL_SENTINEL_A) && !text.contains(POOL_SENTINEL_B),
+                format!("{device}: no token bytes in the {what}"),
+            );
+        }
+    }
+}
+
+/// The claim transport of [`one_holder_per_member_invariant`]: every request
+/// is delivered and accepted. Justification (see the file's `# Mocks`): the
+/// holder's serving endpoint is not what the test is about; the invariant is
+/// over the vault's custody records and the claim owner's stored
+/// assignments.
+struct AcceptingTransport;
+
+impl ah_credentials::pool_claim::ClaimTransport for AcceptingTransport {
+    async fn send(
+        &self,
+        _request: &ah_credentials::pool_claim::ClaimRequest,
+    ) -> ah_credentials::pool_claim::SendOutcome {
+        ah_credentials::pool_claim::SendOutcome::Accepted
+    }
+    async fn lookup(&self, _id: &str) -> ah_credentials::pool_claim::LookupOutcome {
+        ah_credentials::pool_claim::LookupOutcome::NotReceived
+    }
+}
+
+/// The presenter of [`one_holder_per_member_invariant`]: accepts.
+struct AcceptingPresenter;
+
+impl ah_credentials::pool_claim::CredentialPresenter for AcceptingPresenter {
+    async fn present(
+        &self,
+        _assignment: &ah_credentials::pool_claim::Assignment,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Q84 and Q122 checked together after a step of
+/// [`one_holder_per_member_invariant`]: in the vault every recorded member
+/// has exactly one holder and its own family, every device lists each member
+/// once with that same holder, and the claim owner's store has at most one
+/// live claim per member (one computer).
+async fn assert_one_holder_per_member(
+    log: &TestLog,
+    fleet: &Fleet,
+    claims: &ah_local_db::Database,
+    org: &str,
+    step: &str,
+) {
+    for host in [&fleet.a, &fleet.b, &fleet.custodian] {
+        host.sync(log, &fleet.relay, "sync");
+    }
+    let recorded = relay_credentials(fleet, "pool", "Codex");
+    let mut holder_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut families = std::collections::BTreeSet::new();
+    for credential in &recorded {
+        if credential["entry"]["state"] != "active" {
+            continue;
+        }
+        let id = credential["credential"]["id"].as_str().unwrap_or_default().to_string();
+        let holder = credential["holder"]["device"].as_str().unwrap_or_default().to_string();
+        log.check(
+            !holder.is_empty() && holder_of.insert(id.clone(), holder).is_none(),
+            format!("{step}: member {id} is recorded once, with one holder"),
+        );
+        log.check(
+            families.insert(credential["credential"]["family_sha256"].to_string()),
+            format!("{step}: member {id} has a family of its own"),
+        );
+    }
+    for (device, host) in [
+        ("custodian", &fleet.custodian),
+        ("A", &fleet.a),
+        ("B", &fleet.b),
+    ] {
+        let report = host.ah_json(log, &["list"]);
+        let members: Vec<Value> = listed(&report, "Codex", "pool")
+            .and_then(|account| account["credentials"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|credential| credential["pool_member"] == true)
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for member in &members {
+            let id = member["id"].as_str().unwrap_or_default().to_string();
+            log.check(
+                seen.insert(id.clone())
+                    && member["holder"]["device"].as_str()
+                        == holder_of.get(&id).map(String::as_str),
+                format!("{step}: {device} lists {id} once, with the vault's one holder: {member}"),
+            );
+        }
+        log.check(
+            seen.len() == holder_of.len(),
+            format!("{step}: {device} lists every recorded member: {seen:?} / {holder_of:?}"),
+        );
+    }
+    let mut live: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for claim in ah_local_db::CredentialPoolClaimStore::new(claims.pool())
+        .claims_of_account(org, "codex:pool")
+        .await
+        .expect("read the claims")
+    {
+        if claim.state != ah_local_db::PoolClaimState::Released {
+            live.entry(claim.member_id).or_default().push(claim.computer);
+        }
+    }
+    log.check(
+        live.values().all(|computers| computers.len() == 1),
+        format!("{step}: each member is live in at most one claim: {live:?}"),
+    );
+    log.line(format!(
+        "{step}: holders {holder_of:?}, live claims {live:?}"
+    ));
+}
+
+/// M27.4 `one_holder_per_member_invariant` (Q84, Q122): a sequence of
+/// sign-ins (A, then B), claims by the claim owner (both members assigned,
+/// a third refused), a handover of A's member to the custodian, the release
+/// of one assignment and a new claim never leaves a member with two
+/// holders: after every step the vault records each member once with one
+/// holder and its own family, every device agrees on that holder, and the
+/// claim owner's store has at most one live claim per member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_holder_per_member_invariant() {
+    use ah_credentials::pool_claim::{ClaimAuthority, ClaimSite, PoolCandidate};
+
+    let log = TestLog::new("one_holder_per_member_invariant");
+    let fleet = Fleet::new().await;
+    let claims_dir = tempfile::tempdir().expect("claims dir");
+    let claims = ah_local_db::Database::open_sqlite_path(
+        &claims_dir.path().join("claims.db"),
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await
+    .expect("the claim owner's database");
+    let org = uuid::Uuid::new_v4().to_string();
+    let authority = ClaimAuthority::new(
+        claims.pool().clone(),
+        &org,
+        ClaimSite {
+            site_id: fleet.custodian_device.clone(),
+            claim_owner: Some(fleet.custodian_device.clone()),
+        },
+        AcceptingTransport,
+        AcceptingPresenter,
+    );
+    let candidates = |log: &TestLog| -> Vec<PoolCandidate> {
+        pool_members_listed(log, &fleet.custodian, "Codex", "pool")
+            .values()
+            .filter_map(|member| member["id"].as_str().map(PoolCandidate::usable))
+            .collect()
+    };
+
+    // Sign-ins.
+    for (host, refresh, step) in [
+        (&fleet.a, POOL_SENTINEL_A, "A signs in"),
+        (&fleet.b, POOL_SENTINEL_B, "B signs in"),
+    ] {
+        store(
+            host,
+            "pool",
+            AgentSoftware::Codex,
+            &codex_login("acct-pool-m27", "user-pool-m27", refresh),
+            Some(CredentialKind::RotatingToken),
+            None,
+        )
+        .await;
+        host.sync(&log, &fleet.relay, "sync");
+        assert_one_holder_per_member(&log, &fleet, &claims, &org, step).await;
+    }
+    log.check(
+        candidates(&log).len() == 2,
+        "two members after two sign-ins",
+    );
+
+    // Claims: both members assigned, a third claim refused.
+    let first = authority
+        .claim("codex:pool", &candidates(&log), "pc-1")
+        .await
+        .expect("the first claim assigns");
+    assert_one_holder_per_member(&log, &fleet, &claims, &org, "claim pc-1").await;
+    let second = authority
+        .claim("codex:pool", &candidates(&log), "pc-2")
+        .await
+        .expect("the second claim assigns");
+    log.check(
+        first.member_id != second.member_id,
+        "two computers that claim receive different members",
+    );
+    assert_one_holder_per_member(&log, &fleet, &claims, &org, "claim pc-2").await;
+    let third = authority.claim("codex:pool", &candidates(&log), "pc-3").await;
+    log.check(
+        third
+            .as_ref()
+            .err()
+            .and_then(|error| error.refusal())
+            .map(|refusal| refusal.code())
+            == Some(ah_credentials::pool_claim::POOL_NO_USABLE_MEMBER),
+        format!("a third computer finds no free member: {third:?}"),
+    );
+    assert_one_holder_per_member(&log, &fleet, &claims, &org, "claim pc-3 refused").await;
+
+    // A hands its member over to the custodian.
+    fleet.register();
+    let (ok, _, _) = fleet.a.ah_env(
+        &log,
+        &[
+            "credentials",
+            "--json",
+            "push",
+            "--server",
+            &fleet.relay.base_url,
+            "--include-rotating",
+            "--account",
+            "codex:pool",
+        ],
+        &[(
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+            "http://127.0.0.1:9/oauth/token",
+        )],
+    );
+    log.check(ok, "A hands its member over");
+    fleet.custodian.sync(&log, &fleet.relay, "pull");
+    assert_one_holder_per_member(&log, &fleet, &claims, &org, "handover A to custodian").await;
+    let a_member_holder = relay_credentials(&fleet, "pool", "Codex")
+        .into_iter()
+        .find(|credential| {
+            credential["credential"]["family_sha256"] == sha256_hex(POOL_SENTINEL_A).as_str()
+        })
+        .map(|credential| credential["holder"]["device"].clone());
+    log.check(
+        a_member_holder == Some(Value::String(fleet.custodian_device.clone())),
+        format!("the handover moved A's member to the custodian: {a_member_holder:?}"),
+    );
+
+    // Release one assignment and claim again.
+    log.check(
+        authority.release(&first.redeem_request_id).await.expect("release"),
+        "the first request ended",
+    );
+    assert_one_holder_per_member(&log, &fleet, &claims, &org, "release pc-1").await;
+    let again = authority
+        .claim("codex:pool", &candidates(&log), "pc-3")
+        .await
+        .expect("the released member is claimed again");
+    log.check(
+        again.member_id == first.member_id,
+        "the only free member is the released one",
+    );
+    assert_one_holder_per_member(&log, &fleet, &claims, &org, "claim pc-3").await;
 }

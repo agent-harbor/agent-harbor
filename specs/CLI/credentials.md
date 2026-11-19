@@ -662,7 +662,7 @@ DESCRIPTION
   `asserted` or `unknown`; never the hash), `plan`, `limits`, `in_vault`,
   `identity_shared_with` and `credentials[]` (`id`, `label`, `kind`, `credential_kind`,
   `state`, `minted_at`, `minted_by`, `holder`, `holder_state`, `secret_here`,
-  `active_here`, `local_copy`, `in_vault`, `conflict`)
+  `active_here`, `local_copy`, `in_vault`, `conflict`, `pool_member`)
   ([Vault-Account-Credentials-Operations.md § CLI presentation](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
   A login this device stores that the vault has not recorded is listed as a credential
   `not yet in the vault`.

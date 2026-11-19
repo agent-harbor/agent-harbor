@@ -669,7 +669,12 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `llm_proxy_usage_bindings`: the owner each session's usage items were
 ///   bound to, which the hub reloads when it restarts (migration
 ///   `20261118000100_llm_proxy_usage_bindings`; LLM-Request-Capture.md
-///   LRC-AREQ1, "A binding outlasts a hub restart").
+///   LRC-AREQ1, "A binding outlasts a hub restart");
+/// * `credential_pool_claims`: the claim authority's reserve-to-consume
+///   claims of credential pool members (migration
+///   `20261119000100_credential_pool_claims`; Credentials-Management.md
+///   VAR-AREQ3 and MAS-INV24), kept by the local daemon or open server that
+///   is the claim owner.
 ///
 /// Account limits dashboard state (Account-Limits-Dashboard.md; migration
 /// `20261021000100_account_limits`), whose stores run in the local daemon and
@@ -775,7 +780,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 37] = [
+const UNSERVED_TENANT_TABLES: [&str; 38] = [
     "agents",
     "runtimes",
     "operations",
@@ -788,6 +793,7 @@ const UNSERVED_TENANT_TABLES: [&str; 37] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
     "account_credential_facts",

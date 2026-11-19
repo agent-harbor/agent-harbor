@@ -758,6 +758,13 @@ pub struct AccountVaultCredential {
     /// another device before it saw the vault's entry); `None` normally.
     #[serde(default)]
     pub conflict: Option<String>,
+    /// Whether it is a member of the account's pool (VAR-AREQ3; decisions
+    /// Q124 and Q126 of `specs/Vault-Account-Credentials.md`): a
+    /// non-reusable credential, active and recorded in the vault. A reusable
+    /// credential (an API key, a setup token) never is. `false` from a
+    /// server that predates the pool.
+    #[serde(default)]
+    pub pool_member: bool,
 }
 
 /// The holder of a non-reusable credential.

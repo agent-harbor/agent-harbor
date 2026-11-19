@@ -186,7 +186,10 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
 /// tokens, device revocations, registrations and usage bindings
 /// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
-/// the open server only (`handlers::llm_proxy`). So are the account limits
+/// the open server only (`handlers::llm_proxy`). So are the claim authority's
+/// claims of credential pool members
+/// (`20261119000100_credential_pool_claims`), which only the claim owner, a
+/// local daemon or the open server, keeps. So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
@@ -217,7 +220,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 38] = [
     "agents",
     "runtimes",
     "operations",
@@ -230,6 +233,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 37] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
     "account_credential_facts",

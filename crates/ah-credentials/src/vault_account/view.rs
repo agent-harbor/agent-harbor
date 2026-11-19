@@ -850,6 +850,12 @@ pub struct CredentialListEntry {
     /// name made on another device before it saw the vault's entry; listed,
     /// never dropped). `None` normally.
     pub conflict: Option<String>,
+    /// Whether it is a member of the account's pool (VAR-AREQ3, Q124,
+    /// Q126; [`super::pool::is_pool_member`]): a non-reusable credential,
+    /// active and recorded in the vault. A reusable credential never is.
+    /// Absent (read as `false`) in a listing from a release before the pool.
+    #[serde(default)]
+    pub pool_member: bool,
 }
 
 /// The holder of a credential as listed.
@@ -959,6 +965,11 @@ pub fn credential_list_entries(
                 .map(|_| "retired".to_string()),
             in_vault: credential.in_vault,
             conflict: credential_conflict(account, credential),
+            pool_member: super::pool::is_pool_member(
+                credential.kind,
+                credential.state,
+                credential.in_vault,
+            ),
         })
         .collect()
 }
