@@ -1177,8 +1177,10 @@ the panel for it, so the panel popup never scrolls.
   implements. `crates/ah-tui/src/switchable.rs` (`SwitchableSession`) and
   `crates/ah-tui/src/viewer.rs` (`ViewerContextBreakdown`, the `.ahr` replay
   viewer) each hold the one open popup and route keys and clicks to it.
-  `viewer.rs` also holds the replay viewer's leader mode (LRK-AREQ9) and
-  hands its caption and leader-mode row to the view model;
+  `viewer.rs` also holds the replay viewer's leader mode (LRK-AREQ9) in
+  `ReplayViewer`, which routes its keys and mouse apart from the terminal
+  `ViewerEventLoop` draws on, and hands its caption and leader-mode row to the
+  view model;
   `crates/ah-tui/src/replay.rs` reads the recording's `session_metadata`
   event and receives the local version from the `ah` binary for the replay
   viewer's version popup.

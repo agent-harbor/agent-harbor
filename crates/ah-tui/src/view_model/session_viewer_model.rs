@@ -305,6 +305,26 @@ pub struct LiveStatusRow {
     pub inbox_count: Option<usize>,
 }
 
+/// What the `.ahr` replay viewer's status row shows of its leader
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9,
+/// `specs/Session-Viewer-Status-Bar.md` § Layout and § Leader mode). Set by
+/// the replay viewer before every render. Unlike [`LiveStatusRow`] it keeps
+/// the row on the post-record template, where the `{leader}` widget draws
+/// the caption.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayLeaderRow {
+    /// The caption's forms, widest first (`Ctrl+6 to execute AH commands`,
+    /// `Ctrl+6 AH commands`, `Ctrl+6`); empty when the leader has no
+    /// binding. A click on the caption enters leader mode.
+    pub captions: Vec<String>,
+    /// While leader mode is active: the replay viewer's followers
+    /// (`c Context`, `$ Cost`, `Esc Cancel`), which replace the whole row.
+    pub leader_followers: Option<Vec<String>>,
+    /// While leader mode is active: the version item's version, as for the
+    /// live recorder's row.
+    pub version_item: Option<String>,
+}
+
 /// UI messages for the SessionViewer interface
 #[derive(Debug, Clone)]
 pub enum SessionViewerMsg {
@@ -580,6 +600,11 @@ pub struct SessionViewerViewModel {
     /// followers, inbox segment); `None` elsewhere.
     pub live_status: Option<LiveStatusRow>,
 
+    /// The `.ahr` replay viewer's leader caption and leader-mode row
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9); `None` in every other
+    /// view. The row stays laid out from the post-record template.
+    pub replay_leader: Option<ReplayLeaderRow>,
+
     /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
     /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
     /// the left of the status row while the relay is degraded. `None` otherwise.
@@ -781,6 +806,7 @@ impl SessionViewerViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             live_status: None,
+            replay_leader: None,
             relay_notice: None,
             moment_notice: None,
             link_spans: Vec::new(),
