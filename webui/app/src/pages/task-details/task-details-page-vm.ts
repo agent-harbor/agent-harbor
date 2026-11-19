@@ -1664,11 +1664,15 @@ export function createTaskDetailsPageVM(
     const sessionId = focusedSessionId();
     if (!sessionId) return null;
     const footprint = sessionFootprint();
+    const snapshots = sessionFsSnapshotsData.latest;
     return deriveTaskHealthChips({
       sessionId,
       preventedHalts: preventedHaltsCount(),
       changesRecorded: footprint?.snapshotCount ?? recordedChanges().length,
       diskBytes: footprint?.totalNominalBytes ?? 0,
+      // The TUI's rule (SVSB-AREQ1): the chip follows whether the session
+      // takes snapshots, read from its recorded changes once they are in.
+      recordsChanges: snapshots != null && snapshots.snapshotsDisabled !== true,
     });
   });
 

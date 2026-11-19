@@ -5,7 +5,8 @@
  * TaskHealthChips component (Session-Analytics M4).
  *
  * Renders the two session-health chips on the Task Details header:
- * - **⛨ N halts prevented** — deep-links to the Session Analytics session view.
+ * - **N halts prevented** — deep-links to the Session Analytics session view
+ *   (no symbol before the count, the operator 2026-11-19, as the TUI's row).
  * - **◳ N changes recorded · S MB** — opens the AgentHarborFS Snapshot Browser.
  *
  * Pure view: all counts/labels/deep-link intents come from the
@@ -21,7 +22,6 @@ import type {
 } from '../../viewmodel/task-health-chips-vm.js';
 
 const CHIP_GLYPH = {
-  'halts-prevented': '⛨', // ⛨
   'changes-recorded': '◳', // ◳
 } as const;
 
@@ -36,8 +36,8 @@ export interface TaskHealthChipsProps {
    */
   hideEmpty?: boolean;
   /**
-   * Only one of the chips: the instructions card's centre group shows the
-   * halts prevented, the status bar the snapshots (the operator, 2026-11-19).
+   * Only one of the chips: the instructions card's centre group shows each
+   * in its own place (the operator, 2026-11-19).
    */
   only?: 'halts' | 'changes';
 }
@@ -66,10 +66,7 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           aria-label={props.chips.haltsPrevented.label}
           onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
         >
-          <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
-          <span class={props.only === 'halts' ? '' : 'hidden sm:inline'}>
-            {props.chips.haltsPrevented.label}
-          </span>
+          <span>{props.chips.haltsPrevented.label}</span>
         </button>
       </Show>
       <Show
@@ -86,7 +83,9 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           onClick={() => props.onActivate(props.chips.changesRecorded.nav)}
         >
           <span aria-hidden="true">{CHIP_GLYPH['changes-recorded']}</span>
-          <span class="hidden sm:inline">{props.chips.changesRecorded.label}</span>
+          <span class={props.only === 'changes' ? '' : 'hidden sm:inline'}>
+            {props.chips.changesRecorded.label}
+          </span>
         </button>
       </Show>
     </div>

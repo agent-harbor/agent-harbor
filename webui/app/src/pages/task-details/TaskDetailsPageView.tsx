@@ -737,11 +737,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </Show>
     </div>
   );
-  // The bottom row's centre group (the operator, 2026-11-19): one rounded chip
-  // "[model | $spent ◔]" and "[N halts prevented]". The model opens the model
-  // dialog; the spend the cost popup, with the spend per model and the
-  // sub-agents'; the pie the context popup (its figure is its tooltip). The
-  // halts chip goes first when the card narrows, then the whole group.
+  // The bottom row's centre group (the operator, 2026-11-19), in the TUI
+  // session viewer's order: model · spend · context · halts prevented ·
+  // changes recorded. One rounded chip "[model | $spent | $rate/h | ◔]", then
+  // "[N halts prevented]" and "[◳ N changes recorded · S]". The model opens
+  // the model dialog; the spend and its rate the cost popup, with the spend
+  // per model and the sub-agents'; the pie the context popup (its figure is
+  // its tooltip). As the card narrows the changes recorded go first, then the
+  // halts, the rate and the whole group (container queries on the card).
   // The model chip: the model dialog is anchored to it. The chip's JSX may be
   // built more than once (props read twice), so the anchor is the one on screen.
   const modelChips = new Set<HTMLButtonElement>();
@@ -834,12 +837,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         {...(usagePopup ? { initialOpen: usagePopup } : {})}
       />
       <Show when={healthChips() && healthChips()!.haltsPrevented.count > 0}>
-        <div class="hidden flex-none @min-[680px]:flex" data-testid="usage-halts">
+        <div class="hidden flex-none @min-[740px]:flex" data-testid="usage-halts">
           <TaskHealthChips
             chips={healthChips()!}
             onActivate={handleHealthChipActivate}
             only="halts"
             hideEmpty
+          />
+        </div>
+      </Show>
+      {/* Shown when the TUI shows it: while the session takes snapshots, at
+          any count (SVSB-AREQ1); it opens the Snapshot Browser. */}
+      <Show when={healthChips()?.changesRecorded.shown}>
+        <div class="hidden flex-none @min-[960px]:flex" data-testid="usage-changes">
+          <TaskHealthChips
+            chips={healthChips()!}
+            onActivate={handleHealthChipActivate}
+            only="changes"
           />
         </div>
       </Show>
@@ -1683,18 +1697,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             }
             end={
               <>
-                {/* Session-Analytics M4: halts prevented and snapshots recorded, each
-                    only when there is one. Halts deep-link to Session Analytics;
-                    changes open the Snapshot Browser. */}
-                <Show when={healthChips()}>
-                  {/* The halts prevented are the instructions card's (the operator, 2026-11-19). */}
-                  <TaskHealthChips
-                    chips={healthChips()!}
-                    onActivate={handleHealthChipActivate}
-                    only="changes"
-                    hideEmpty
-                  />
-                </Show>
+                {/* The halts prevented and the changes recorded are the
+                    instructions card's (the operator, 2026-11-19): the right
+                    group is the inbox's. */}
                 <ContextReconstructionHint
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"

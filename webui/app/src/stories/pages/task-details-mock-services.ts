@@ -38,6 +38,7 @@ import type {
   SessionEvent,
   SessionFileDocument,
   SessionFileMetadata,
+  SessionFsSnapshot,
   SessionTimelineResponse,
   SessionUsageSummary,
   ShareGrant,
@@ -114,6 +115,13 @@ export interface TaskDetailsFixture {
    * (`respondToFeedback`) marks it answered. Absent: none.
    */
   feedback?: FeedbackResponseItem[];
+  /**
+   * The session's recorded changes (`GET /api/v1/sessions/{id}/fs-snapshots`):
+   * its snapshots, and whether it runs with snapshots disabled. The footprint
+   * is their count and bytes. Absent: none yet, snapshots on (the instructions
+   * card's "0 snapshots recorded", as the TUI shows it).
+   */
+  recordedChanges?: { snapshots: SessionFsSnapshot[]; snapshotsDisabled?: boolean };
   /** The clipboard refuses every copy (the pie popup's "Copy failed"). */
   clipboardRefuses?: boolean;
   /** Answering a feedback request fails with this message (the form says so). */
@@ -410,11 +418,46 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
   ];
 }
 
+/**
+ * The recorded changes behind a timeline's snapshot moments: one snapshot per
+ * moment that names one, `bytesEach` on disk.
+ */
+export function snapshotsOfTimeline(
+  timeline: SessionTimelineResponse,
+  bytesEach: number,
+): SessionFsSnapshot[] {
+  return timeline.moments.flatMap(moment => {
+    const id = moment.fsSnapshotId ?? moment.snapshotId;
+    if (!id) return [];
+    return [
+      {
+        id,
+        ts: moment.ts,
+        label: moment.label,
+        provider: 'agentharborfs',
+        snapshot: {
+          id,
+          contentId: id,
+          sizeBytes: bytesEach,
+          createdAt: new Date(moment.ts).toISOString(),
+        },
+        nominalBytes: bytesEach,
+        reclaimableBytes: bytesEach,
+        reportability: 'exact',
+        branchable: true,
+        usedInBranches: [],
+        momentId: moment.id,
+      },
+    ];
+  });
+}
+
 /** The default fixture: the OAuth2 task of the Storybook design, running. */
 export function defaultTaskDetailsFixture(
   overrides: Partial<TaskDetailsFixture> = {},
 ): TaskDetailsFixture {
   const sessionId = mockSession.id;
+  const timeline = recentTimeline(sessionId);
   return {
     taskId: 'task-oauth2',
     // The checkout's path: the search (Ctrl+K) and Open in IDE need it.
@@ -447,7 +490,10 @@ export function defaultTaskDetailsFixture(
     binaryFiles: { [BINARY_FIXTURE_PATH]: { contentType: 'image/png', bytes: FIXTURE_PNG } },
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
-    timeline: recentTimeline(sessionId),
+    timeline,
+    // The snapshots of its timeline's snapshot moments: the instructions
+    // card's "◳ 3 changes recorded".
+    recordedChanges: { snapshots: snapshotsOfTimeline(timeline, 48 * 1024 * 1024) },
     milestones: oauth2Milestones,
     terminalLines: terminalTranscript,
     feedback: oauth2FeedbackRequests(sessionId),
@@ -554,10 +600,22 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       rows: 24,
       grid: fixture.terminalLines ?? [],
     }),
-    listSessionFsSnapshots: async () => ({
-      snapshots: [],
-      footprint: { snapshotCount: 0, totalNominalBytes: 0 },
-    }),
+    listSessionFsSnapshots: async () => {
+      const recorded = fixture.recordedChanges ?? { snapshots: [] };
+      const bytes = (pick: (snapshot: SessionFsSnapshot) => number) =>
+        recorded.snapshots.reduce((sum, snapshot) => sum + pick(snapshot), 0);
+      return {
+        snapshots: recorded.snapshots,
+        total: recorded.snapshots.length,
+        footprint: {
+          snapshotCount: recorded.snapshots.length,
+          totalNominalBytes: bytes(snapshot => snapshot.nominalBytes),
+          totalReclaimableBytes: bytes(snapshot => snapshot.reclaimableBytes ?? 0),
+          reclaimableReportable: true,
+        },
+        ...(recorded.snapshotsDisabled ? { snapshotsDisabled: true } : {}),
+      };
+    },
     getTaskMilestones: async () => fixture.milestones ?? { files: [] },
     listFeedback: async (_taskId: string, query?: { status?: string }) => {
       const items = feedback().filter(item => !query?.status || item.status === query.status);

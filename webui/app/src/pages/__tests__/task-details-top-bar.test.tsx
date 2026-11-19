@@ -364,11 +364,16 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
       ).toEqual(['GUI', 'TUI', 'RAW LLM']),
     );
     const center = within(row).getByTestId('instructions-center');
+    // The TUI session viewer's order: model · spend · context · halts
+    // prevented · changes recorded.
     const order = [
       tabs,
       within(center).getByTestId('usage-model'),
       await within(center).findByTestId('status-chip-cost'),
+      await within(center).findByTestId('status-chip-rate'),
       await within(center).findByTestId('status-chip-context'),
+      await within(center).findByTestId('usage-halts'),
+      await within(center).findByTestId('usage-changes'),
       within(row).getByTestId('composer-attach'),
       within(row).getByTestId('composer-record'),
       within(row).getByTestId('submit-button'),
@@ -379,27 +384,61 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         `element ${i} precedes element ${i + 1}`,
       ).toBeTruthy();
     }
-    // One rounded chip: model | spend | context pie; the rate is in the popup.
+    // One rounded chip: model | spend | rate | context pie. The spend and its
+    // rate apart, in the TUI's formats.
     const group = within(center).getByTestId('usage-chip-group');
     expect(group.className).toContain('rounded-full');
-    expect(within(group).queryByTestId('status-chip-rate')).toBeNull();
+    expect(within(group).getByTestId('status-chip-cost').textContent).toMatch(/^~?\$[\d,]+\.\d\d$/);
+    expect(within(group).getByTestId('status-chip-rate').textContent).toMatch(
+      /^~?\$[\d,]+\.\d\d\/h$/,
+    );
     // The context is a pie; its figure is the tooltip.
     const context = within(group).getByTestId('status-chip-context');
     expect(within(context).getByTestId('context-pie')).toBeTruthy();
     expect(context.getAttribute('title')).toMatch(/% ctx$/);
     expect(context.textContent).toBe('');
-    // The group is dropped on a narrow card, the halts chip before it (container queries).
+    // Squeezed, the changes recorded go first (below 960 px of card), then
+    // the halts (740 px), the spending rate (600 px) and the whole group
+    // (540 px): container queries, each where the group's next item no longer
+    // fits beside the view switch and the composer's buttons (measured with
+    // the default story's figures).
     expect(center.className).toContain('hidden');
     expect(center.className).toContain('@min-[540px]:flex');
+    expect(within(group).getByTestId('status-chip-rate').className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['hidden', '@min-[600px]:inline-flex']),
+    );
     expect(row.className).toContain('flex-nowrap');
-    // The halts prevented are the group's, not the status bar's.
     const halts = await within(row).findByTestId('usage-halts');
-    expect(halts.className).toContain('@min-[680px]:flex');
-    expect(halts.textContent).toContain('2 halts prevented');
-    expect(
-      screen.getByTestId('task-details-status-bar').querySelector('[data-testid^="status-chip-"]'),
-    ).toBeNull();
-    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain('halts');
+    expect(halts.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['hidden', '@min-[740px]:flex']),
+    );
+    const changes = await within(row).findByTestId('usage-changes');
+    expect(changes.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['hidden', '@min-[960px]:flex']),
+    );
+    // No symbol before the halts' count; the changes keep theirs (◳), as the TUI.
+    expect(halts.textContent!.trim()).toBe('2 halts prevented');
+    expect(changes.textContent!.trim()).toMatch(/^◳\s*3 changes recorded · 144 MB$/);
+    // The halts and the changes are the group's, not the status bar's.
+    const status = screen.getByTestId('task-details-status-bar');
+    expect(status.querySelector('[data-testid^="status-chip-"]')).toBeNull();
+    expect(status.querySelector('[data-testid^="task-health-chip-"]')).toBeNull();
+    expect(status.textContent).not.toContain('halts');
+    expect(status.textContent).not.toContain('recorded');
+  });
+
+  it('shows the changes recorded as the TUI does: at 0 while the session takes snapshots, never when it takes none', async () => {
+    renderPage(defaultTaskDetailsFixture({ recordedChanges: { snapshots: [] } }));
+    const row = await screen.findByTestId('instructions-bottom-row');
+    const changes = await within(row).findByTestId('usage-changes');
+    expect(changes.textContent).toContain('0 snapshots recorded');
+    cleanup();
+    renderPage(
+      defaultTaskDetailsFixture({ recordedChanges: { snapshots: [], snapshotsDisabled: true } }),
+    );
+    const off = await screen.findByTestId('instructions-bottom-row');
+    await within(off).findByTestId('usage-halts');
+    expect(within(off).queryByTestId('usage-changes')).toBeNull();
   });
 
   it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
@@ -817,7 +856,7 @@ describe('the task details status bar', () => {
     }
     expect(within(header).queryByTestId('task-details-starting-point-summary')).toBeNull();
     expect(status.className).toContain('h-8');
-    // No halts and no snapshots in the fixture: neither chip.
+    // The halts and the changes recorded are the instructions card's: neither chip here.
     expect(within(status).queryByTestId('task-health-chip-halts-prevented')).toBeNull();
     expect(within(status).queryByTestId('task-health-chip-changes-recorded')).toBeNull();
   });

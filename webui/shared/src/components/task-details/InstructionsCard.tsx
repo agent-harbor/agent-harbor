@@ -347,10 +347,11 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       {/* Action bar — one row that never wraps: [leading] [centre] [right controls]. The
-          centre (the usage group) is dropped below a card width of 540 px and its
-          halts chip below 680 px (container queries), so the view switch, the
-          composer's buttons and Go keep their room at every width (the operator,
-          2026-11-19, measured at 360, 480 and 640 px). */}
+          centre (the usage group) gives up, as the card narrows, its changes chip
+          below 960 px, its halts chip below 740 px, its spending rate below
+          600 px and itself below 540 px (container queries), so the view
+          switch, the composer's buttons and Go keep their room at every width
+          and the group is never clipped (the operator, 2026-11-19). */}
       <div
         class={`flex flex-nowrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
         data-testid="instructions-bottom-row"
