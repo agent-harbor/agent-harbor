@@ -1420,6 +1420,45 @@ category, and a `draft` capability can be settled by the session's own
 capability grant; see
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
 
+**The WebUI decides as the local owner.** On a single-user server the
+person's GUI token is a second proof of the local owner, beside the approver
+credential: a decision from a caller with no signed-in principal on the
+default tenant is also accepted when it carries a valid GUI token
+(`Authorization: AhUiToken <token>`, the Electron GUI's credential). A bearer
+header is never sent ambiently by a browser, so a cross-site page cannot ride
+it, and it needs no CSRF proof on top.
+
+The decider is the local owner, unrestricted as with the approver credential,
+and the decision records which proof was presented (`credential`:
+`approver_token` or `gui_token`; absent for a signed-in principal). An invalid
+or expired token is not a credential and changes nothing: without the approver
+credential the decision is `403`, as before. A multi-tenant server still
+answers `404` for every proposal route, whatever credential is presented. The
+GUI token is the person's and not an agent's: it is minted only over the
+daemon's control socket for a peer that attests unsandboxed, it is written to
+no file, and the server keeps only its digest, in memory
+([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
+`e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox` keeps
+proving that an agent in a real sandbox cannot mint one.
+
+**The WebUI's session cookie does not decide, pending the operator's ruling.**
+Decision Q also accepted the signed-in WebUI's `ah_ui_session` cookie, on the
+condition that no sandbox can reach it. That condition does not hold: the
+person's browser keeps the cookie in its cookie store, and the Linux sandbox
+does not hide browser profiles, so a sandboxed agent can read a live cookie and
+replay it with whatever headers it likes
+([issue](../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
+So a decision whose only UI credential is the cookie is refused with `403`,
+with or without the CSRF headers of the SDS5 rule, and nothing changes; the
+reason says the cookie is not accepted for decisions. In a plain browser the
+WebUI's actions show that refusal; the Electron app decides with its token.
+The remedy (hide browser profiles from the sandbox, bind the session to the
+browser, or withdraw the cookie from decisions for good) awaits the operator's
+ruling.
+_(Operator decision Q, approved 2026-11-15 by operator, relayed by fm-mgr:
+option (a); the cookie part is held back by the finding above. This wording is
+agent-proposed, approval pending.)_
+
 **Escalation, not approval.** An approval over the caller's envelope is refused
 (`403`), recorded on the proposal (`escalations[]` and an `## Escalation`
 section) and a `DraftApproval` notice goes to the next chain level whose envelope
@@ -2084,7 +2123,7 @@ the mode a launch uses unless an option value overrides it, marked as a
 default when an option selects it), its allowed egress hosts, and its
 read-only, write-gated (each with its approval category) and forbidden tools.
 Below the groups, the held write-gated calls of `GET /api/v1/proposals`
-(filtered by status, `pending` first) are shown as read-only cards: the exact
+(filtered by status, `pending` first) are shown as cards (decided by the actions below): the exact
 arguments that run on approval (one row per leaf, values as JSON), the
 requesting session, the approval-category badge, the amount, the approval
 route (`routing.levels` with their people, who covers the amount, and the
@@ -2131,10 +2170,40 @@ wording agent-proposed, pending human approval):
   envelopes are configured. The contract carries whether an envelope covers
   the amount, not the envelope's figure, so no dollar ceiling is shown.
 
-Not built, because open operator decisions govern them: the **Configure
-Credentials** wizard (decisions H and F), and any way to decide a proposal from
-the WebUI, including the **Approve & Execute** / **Reject with Feedback**
-actions (decision Q).
+✓ **Approve & Execute** and **Reject with Feedback**, built in M6 by operator
+decision Q (approved 2026-11-15: option (a); this wording agent-proposed,
+pending human approval). A **pending** proposal's card offers both actions,
+which call `POST /api/v1/proposals/{id}/approve` and `…/reject`
+([REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls))
+with the WebUI's own credential: the GUI token the Electron app adds. In a
+plain browser the request carries only the session cookie, which the server
+does not accept for decisions pending the operator's ruling, so the card shows
+that refusal; see [Approval Proposals](#approval-proposals), "The WebUI
+decides as the local owner". A decided card offers neither.
+
+- **Approve & Execute** asks for confirmation first, naming the tool and the
+  amount, because the held call runs as soon as it is approved. An optional
+  note goes with it.
+- **Reject with Feedback** opens a feedback field. The feedback is the
+  rejection's `note`, which the server requires, so the action stays
+  disabled until the field holds non-blank text. It is recorded on the
+  proposal and appended to its artifact, where the requesting agent reads
+  it.
+- While a decision is in flight both actions are disabled. The answer is
+  the updated proposal, and the card re-renders from it: its status, the
+  decision (who, which credential, when, the note) and the execution state
+  with its receipt, a failed or ambiguous execution included. The queue is
+  reloaded, so a proposal that left the current filter leaves the list.
+- A refusal is shown on the card, beside the actions, with the server's
+  reason: `403` (no credential the server accepts, the session cookie
+  included, or an approval over the approver's spend envelope, which the
+  server escalated), `409` (another
+  decision came first: the queue is reloaded), `422` (no integration action
+  is registered for the tool) and `400`. The card stays pending and can be
+  decided again.
+
+Not built, because an open operator decision governs it: the **Configure
+Credentials** wizard (decisions H and F).
 
 ## Cross-References
 

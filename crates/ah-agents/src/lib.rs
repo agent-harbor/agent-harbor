@@ -441,12 +441,13 @@ pub use session_watchers::{
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).
 pub use session_watchers::recorder_ingest::{
-    LaunchResume, MostRecentSessions, NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS,
+    LaunchFork, LaunchResume, MostRecentSessions, NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS,
     NativeSessionApiProjector, NativeSessionFileMetadata, NativeSessionWatchPlan,
-    agent_has_recorder_session_watcher, launch_resume, native_session_file_event_to_api_event,
-    native_session_file_matches_launch_filters, native_session_file_matching_metadata,
-    prepare_recorder_session_watcher, prepare_recorder_session_watcher_resuming,
-    prepare_recorder_session_watcher_resuming_id, spawn_recorder_session_watcher,
+    agent_has_recorder_session_watcher, launch_fork, launch_resume,
+    native_session_file_event_to_api_event, native_session_file_matches_launch_filters,
+    native_session_file_matching_metadata, prepare_recorder_session_watcher,
+    prepare_recorder_session_watcher_resuming, prepare_recorder_session_watcher_resuming_id,
+    spawn_recorder_session_watcher,
 };
 
 // Convenience constructors for each agent

@@ -29,6 +29,7 @@ use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
+use ah_local_db::history::ChatSessionStore;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
     DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope, SINGLE_USER_OWNER, SessionKind,
@@ -248,6 +249,22 @@ pub(crate) async fn open_store_for_tenant(
     store.for_scope(scope).await.map_err(map_chat_history_err)
 }
 
+/// [`open_store_for_tenant`] behind the chat-session seam
+/// (`ah_local_db::history::ChatSessionStore`, SDS3 cutover step 2): the
+/// readers that need only a session's record read through it, so they move
+/// to `history.sqlite` with the seam (`specs/Encrypted-Chat-History-Database.md`
+/// § "Page-level encryption of the history database (SDS2, SDS3)", "The
+/// chat-session records"). Until the cutover it is `daemon.sqlite`'s store.
+pub(crate) async fn open_session_store_for_tenant(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+) -> ServerResult<Box<dyn ChatSessionStore>> {
+    Ok(Box::new(
+        open_store_for_tenant(state, tenant, principal).await?,
+    ))
+}
+
 /// Bring the coding sessions of the history up to date: index the recorded
 /// sessions that have no entry before answering, and start the background
 /// task that indexes the rest of the backlog, stale entries included
@@ -374,7 +391,7 @@ pub async fn get_status(
     principal: Option<Extension<DataPrincipal>>,
     tenant: Option<Extension<TenantContext>>,
 ) -> ServerResult<Json<ChatHistoryStatusResponse>> {
-    let store = open_store_for_tenant(
+    let store = open_session_store_for_tenant(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
@@ -398,7 +415,11 @@ pub async fn get_status(
 
     let mut cursors = Vec::new();
     for provider in ["chatgpt", "claude", "gemini", "grok"] {
-        if let Ok(Some(cursor)) = store.get_backfill_cursor(provider, "default").await {
+        let cursor = match store.sync_state() {
+            Ok(sync) => sync.get_backfill_cursor(provider, "default").await,
+            Err(error) => Err(error),
+        };
+        if let Ok(Some(cursor)) = cursor {
             cursors.push(cursor);
         }
     }
@@ -533,7 +554,7 @@ pub async fn list_or_search_sessions(
             },
         )
         .await?;
-    let store = open_store_for_tenant(
+    let store = open_session_store_for_tenant(
         &state,
         tenant.as_ref(),
         principal.as_ref().map(|Extension(principal)| principal),
@@ -542,7 +563,7 @@ pub async fn list_or_search_sessions(
     if request.may_include_coding() {
         let _ = index_recorded_sessions(&state, store.scope().org_id()).await;
     }
-    let mut response = sessions_response(&store, &request, &store).await?;
+    let mut response = sessions_response(store.as_ref(), &request).await?;
     // A deleted session is in no channel; its entry is removed by the
     // deletion, and one a failed removal left behind is not served.
     let listed = response.items.len();
@@ -641,7 +662,7 @@ async fn find_session_detail(
     principal: Option<&DataPrincipal>,
     id: &str,
 ) -> ServerResult<ChatHistorySessionDetailResponse> {
-    let store = open_store_for_tenant(state, tenant, principal).await?;
+    let store = open_session_store_for_tenant(state, tenant, principal).await?;
     let _ = index_recorded_sessions(state, store.scope().org_id()).await;
     if crate::session_deletion::deleted_on(state, id) {
         return Err(ServerError::SessionNotFound(id.to_string()));

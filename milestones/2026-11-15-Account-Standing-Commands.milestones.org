@@ -322,6 +322,48 @@
       ASC4" block, and the § CLI synopsis gains =--dry-run=.
     - The =restore-me= label shape stands in for the operator's account; ASC5's data fix on the
       operator's Mac is the manager's.
+    - Review residuals (2026-11-18), resolved:
+      1. *The credentials' lifecycle.* A live account envelope whose secret is a credential the
+         vault records as retired or removed (the account entry and its credential entries
+         disagree) was written to the key file. The check lives in the model:
+         =VaultSnapshot::inactive_carried_credential= (=ah-credentials=, =vault_account/view.rs=)
+         names the credential the envelope carries (=entry.primary_credential=) when its effective
+         state is not =active=; =vault_bridge::register_account_object= refuses such an envelope
+         (=credential_not_active=, through =inactive_carried_credential_reason=, which opens only
+         that account's credential entries, =vault_accounts::read_account_snapshot=), for =pull=
+         as for the restore, and =project= lists the account without a secret (=active, no
+         credential=). Not done: an account filter on =apply_lifecycle=. That pass deletes the
+         secrets of registry entries whose credential has a =key_path=, and a retired credential
+         never gets one (=project= sets it only for the active primary), so after a registration
+         it would not have caught the dead secret; refusing before the key file is written does.
+      2. *Rotating login (Q60) and every other credential-less restore.* The spec lists an inert
+         rotating copy =unclaimed= (Q78) and an account with no active credential =active, no
+         credential= (Q89), so the restore registers the account and says why no credential was
+         written (exit =0=): =restore.noCredential= (=code=, =message=) in =--json=, =null= when the
+         credential was written, and "no credential is restored on this device (<code>):
+         <message>" in text, =--dry-run= included. Codes: =credential_not_active= (names the
+         credential and =ah credentials mint=), =single_holder_login_not_distributed= (names =ah
+         credentials add=), =held_elsewhere=, =no_credential_recorded=, =not_materialized= (the
+         registration's own reason, when the result differs from the plan).
+      3. *Only that account.* Found while testing: the restore recomputed the whole registry view,
+         which listed every other account of the vault without a secret here as a metadata entry.
+         =vault_accounts::refresh_view_of(…, Some((name, agent)))= projects only the restored
+         account; =refresh_view= is its =None= form, so =pull= is unchanged.
+      Spec amended (=specs/Account-Onboarding.md= § Restore, "Decided while implementing ASC4"):
+      the new bullet "The credentials' lifecycle", the scoped view in "The registration is
+      pull's", =noCredential= in "Output", =ASC-T-10= and =ASC-MUT-7= in § Verification.
+      Tests: =test_enable_from_vault_honours_the_vault_lifecycle= (=accounts_standing.rs=, the real
+      binary: a retired credential in both shapes, a sealed rotating copy, a removed and a merged
+      object refused byte for byte, no vault, exit =3=) and the =ah-credentials= unit test
+      =a_live_envelope_of_a_retired_credential_is_listed_without_its_secret=. Passing 2026-11-18:
+      the =just test-rust-package ah-cli= selection above plus the =standing_cmd=, =vault_bridge=
+      and =vault_accounts= lib tests (87 passed), =just test-rust-package-focused ah-credentials
+      standing= (8) and =… vault_account::view= (11). Mutations, each applied, run red and
+      reverted: the registration's refusal removed (red: the retired secret is in a key file;
+      =ASC-MUT-7=), =project= ignoring the dead secret (red in both tests), the rotating reason
+      dropped (red: =entry= is =credential=), the full view instead of the scoped one (red:
+      =cred-retired= "already in the registry"), the restore's exit =3= dropped, the removed
+      check dropped (red at its message), the no-vault check dropped (red: "did not unlock").
 
 ** ASC5: Land, pin, apply and the supervised data fix (the manager's)
    :PROPERTIES:

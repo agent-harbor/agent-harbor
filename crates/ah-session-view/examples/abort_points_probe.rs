@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A program linking the preparer crate (`ah-session-view`) that passes every
-//! preparation abort point and then prints `SURVIVED`.
+//! preparation abort point (WA3's session-view stages, then the named
+//! starting-point stages NSP3 added) and then prints `SURVIVED`.
 //!
-//! `tests/wa3_abort_points_release.rs` scans and runs it as built in the
+//! `tests/wa3_abort_points_release.rs` and
+//! `tests/nsp3_abort_points_release.rs` scan and run it as built in the
 //! `release-check` profile (the release configuration: no debug assertions,
 //! release `cfg` and features) and in the dev profile (the test build), so
 //! the claim "a release build of the preparer has no abort points" is
@@ -14,7 +16,10 @@
 use std::io::Write as _;
 
 fn main() {
-    for stage in ah_session_view::abort_points::STAGES {
+    let stages = ah_session_view::abort_points::STAGES
+        .iter()
+        .chain(ah_session_view::abort_points::PREPARATION_STAGES);
+    for stage in stages {
         ah_session_view::abort_points::abort_point(stage);
     }
     // The probe's result, read by the test: program output, not a log line

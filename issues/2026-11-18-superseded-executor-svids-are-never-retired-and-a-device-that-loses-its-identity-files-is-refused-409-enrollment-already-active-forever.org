@@ -1,0 +1,183 @@
+#+TITLE: Superseded executor SVIDs are never retired, and a device that loses its identity files is refused 409 enrollment_already_active forever
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ 66ae650c5d (on `agents`); a self-hosted OSS hub with its default (unbounded) executor SVID lifetime and one self-enrolled executor
+  :area: crates/ah-rest-server/src/handlers/executor_enrollment.rs (=self_enroll= "Idempotency" block, =issue_scoped_svid=, =record_issued_unless_scope_conflict=, =rotate_svid_for_identity=, =revoke_executor=); crates/ah-local-db/src/enrollment.rs (=IssuedSvidStore::record_issued_on=, =latest_valid_for_tenant_and_vm_on=); crates/ah-cli/src/fleet/mod.rs (=ensure_auto_row=, =mint_self_enroll_token=)
+  :spec: specs/Identity-Lifetimes.md §2 rule 2, §3.4 "Superseded serials that do not expire"; specs/REST-Service/API.md § =POST /api/v1/executors/self-enroll= ("Idempotency")
+  :END:
+
+* Observed
+
+  Two defects, seen together on one self-hosted hub.
+
+  1. *The valid SVID set of one executor grows without bound.* An operator
+     ran =POST /api/v1/executors/{id}/revoke= on one self-enrolled executor
+     about 3.3 days after it first enrolled. The answer was
+     =revoked_svids=358=: 358 rows in =issued_svids= for that executor were
+     unrevoked. The executor's certificates carry the unbounded =notAfter=
+     (=99991231235959Z=), so none of the 358 would ever have expired. Each
+     one stays accepted at the gateway, and renewable, until the executor is
+     revoked.
+
+  2. *A device that loses its local identity files cannot enroll again.* The
+     host's enrollment daemon had lost its identity directory (=cert.pem=,
+     =key.pem= and =ca.pem= under the enrollment's identity directory were
+     gone). Its reconcile pass therefore minted, and
+     =POST /api/v1/executors/self-enroll= answered every attempt with
+     =409 enrollment_already_active= and the existing =executor_id=. The
+     daemon records that on the enrollment row as a transient failure and
+     retries on every pass, and every retry gets the same answer. The 409
+     carries only the =executor_id=, and the daemon cannot use it: binding to
+     the existing row needs the certificate and key it no longer has. Only
+     the manual revoke above cleared it. On the next reconcile pass the host
+     enrolled again, under the *same* =executor_id=.
+
+* Expected
+
+  1. *At most a bounded number of live serials per executor.* When a newer
+     issuance of an executor's identity has been used by its holder, the
+     older ones are retired. "Used" may be any proof that the holder
+     received the newer serial: a renewal signed by it, a gateway
+     handshake or =Hello= presenting it, or the renewal announcement. This
+     honours §3.4's concern: a serial is never retired before its successor
+     is known to have arrived. After a renewal chain A → B → C, A is
+     retired, so at most the newest serial and the one it replaced remain
+     live.
+
+  2. *The owner can recover a device that lost its identity.* A self-enroll
+     request from the device's owner for its own =(tenant, device_id)= that
+     states that it holds no identity material gets a fresh capability, not
+     409. Redeeming that capability issues the SVID under the same
+     =executor_id= and retires every older serial of that executor. The
+     daemon sends that statement only from the paths where its identity
+     material is missing or unusable. A request without it keeps today's
+     =409 enrollment_already_active=, which still protects against a second
+     daemon instance minting over a live identity. A different principal
+     still gets =403 self_enroll_forbidden=, as today.
+
+* Evidence
+
+  From the code at 66ae650c5d:
+
+  - *No issuance path retires the identity's earlier rows.* The hub issues
+    an executor SVID on two paths:
+    - =issue_scoped_svid= (bootstrap-token redemption =jwt_token=, which is
+      how a self-enrolled device receives its SVID, and the IID and
+      workload-identity methods via =issue_svid_for=). It inserts the new row
+      through =record_issued_unless_scope_conflict=. That function only
+      refuses an issuance of the other /kind/ (session or managed scope). It
+      leaves rows of the same kind as they are.
+    - =rotate_svid_for_identity= (=svid_renewal=, and =rotate_svid_by_serial=,
+      which only tests call). It inserts the renewed row and leaves the
+      renewed serial unrevoked. It refuses to renew an /expired/ superseded
+      serial, but an unexpired one renews whether or not it is the newest.
+    The only automatic retirement is the presence reaper
+    (=executor_presence.rs=, =revoke_reaped_executor_svids=), which revokes
+    every serial of an executor when it is reaped. Otherwise only
+    =POST /api/v1/executors/{id}/revoke= retires anything.
+
+  - *This is the specified behavior, not an oversight in one handler.*
+    =specs/Identity-Lifetimes.md= §2 rule 2: "Renewing or re-enrolling does
+    not end the older serials of an SVID that does not expire." §3.4 records
+    it as an open decision, "Proposed: keep the older serial live for now",
+    because revoking at renewal strands an executor whose renewal response
+    was lost. The spec did not weigh the growth. Each superseded serial is a
+    key that stays good forever, so the attack surface of one executor
+    grows with every issuance.
+
+  - *Where the year-9999 =notAfter= comes from.* It is the default, not a
+    hub misconfiguration. =PlatformConfig::executor_svid_lifetime_secs= is
+    =None= unless =executor_svid_lifetime_secs= or
+    =AH_EXECUTOR_SVID_LIFETIME_SECS= is set. =svid_lifetime_secs= then
+    yields =i64::MAX=, which =SvidIssuer::issue_leaf= caps at
+    =UNBOUNDED_NOT_AFTER_UNIX= (=253402300799=, =9999-12-31T23:59:59Z=;
+    RFC 5280 §4.1.2.5, <https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5>).
+    This follows the operator decision of 2026-11-10 in
+    =specs/Identity-Lifetimes.md= §1.
+
+  - *Which path issued the 358 rows is not settled by the code.* With the
+    unbounded lifetime, =renewal_due_at= returns =None=, so the daemon never
+    renews on its own (=enrollment_pool::renew_identity= runs on a timer
+    only, and =renew_before_connect= only when due). The self-enroll mint
+    refuses while a valid SVID is outstanding. The paths that remain do not
+    obviously produce about 108 issuances a day for one device:
+    - the self-enroll gate is checked at /mint/, not at /redemption/, so
+      every capability minted before the first redemption redeems into its
+      own SVID;
+    - an operator-minted bootstrap token or an IID proof for the same
+      executor id is not gated at all;
+    - a renewal sent by any holder of an unexpired serial, including a
+      second auto row for the same hub (see Related).
+    The hub's =executor_svid_issued= audit lines carry =how= (=enrollment=,
+    =renewal=, =rotation=). They will attribute the rows the next time this
+    is seen.
+
+  - *Why the 409 is permanent.* =self_enroll='s "Idempotency" block calls
+    =latest_valid_svid_in_org= for the executor id derived from
+    =(tenant, device_id)=. Any unrevoked, unexpired row (all of them, with no
+    expiry) for the same owner yields =409 enrollment_already_active=. The
+    request has no way to say "I hold no identity for this device". The
+    daemon only mints when its identity material is missing or unusable
+    (=ensure_auto_row=, and the re-mint after a refused identity), so for
+    this daemon the 409 always means "stranded". It is not the duplicate
+    mint the 409 was meant to stop. The client classifies the 409 as
+    transient (=fleet::policy_denial=), so it retries indefinitely.
+
+  - *The owner cannot clear it either.* =revoke_executor= requires
+    =ManageExecutors= (=principal_can_manage_executors=), which a member who
+    self-enrolled their own machine does not hold. Recovery needs an
+    organization owner or operator.
+
+  - A redemption whose response is lost (a timeout on a saturated hub)
+    reaches the same state: the token is spent, the hub has recorded an SVID
+    the daemon never received, and every later mint is 409.
+
+  Minimized tests reproducing both defects against the real hub handlers:
+
+  In =crates/ah-rest-server/tests/executor_self_enroll.rs=, both
+  =#[ignore = "fails until issues/2026-11-18-superseded-executor-svids-are-never-retired-and-a-device-that-loses-its-identity-files-is-refused-409-enrollment-already-active-forever.org is fixed"]=:
+
+  - =test_owner_recovers_a_device_that_lost_its_identity= (Expected 2):
+    the device self-enrolls and redeems, discards its material and asks
+    again with =replace_existing=. Today: =409 enrollment_already_active=.
+  - =test_renewal_retires_the_serial_its_successor_superseded= (Expected 1):
+    renewal chain A → B → C through the real =svid_renewal= handler. Today
+    A is still unrevoked and all three serials are live.
+
+* Suggested direction
+
+  - Add an explicit field to =SelfEnrollRequest=, for example
+    =replace_existing: bool= (the tests use this spelling; a fix that picks
+    another updates them). With it set, the owner path of the Idempotency
+    block mints instead of answering 409, and records the decision as its
+    own allow reason, for example =self_enroll_replaced=. Carry a
+    "supersedes" marker on the minted token so that the redemption revokes
+    the executor's older serials in the same transaction as the insert
+    (=record_issued_unless_scope_conflict= already holds the identity lock).
+    Consider refusing the replacement while the outstanding identity holds a
+    live gateway connection (=executor_gateways=). That keeps a cloned
+    device id from evicting a live host, while a host that lost its files
+    is never connected.
+  - For renewal: retire the predecessor of the renewed serial when its
+    successor is first used. One option is to record on each row which serial it
+    replaced (§3.4 already names "recording which serial a renewal
+    replaced" as the way to have both properties). Amend
+    =specs/Identity-Lifetimes.md= §2 rule 2 and §3.4 accordingly.
+  - Optionally check the outstanding-identity gate at redemption as well
+    as at mint, so that capabilities minted before the first redemption
+    cannot fan out into several live SVIDs.
+  - Client side: =mint_self_enroll_token= should send the new field from
+    =ensure_auto_row= and from the re-mint after a refused identity. Until
+    the hub supports it, the row's =last_error= should say that only a
+    revoke by an organization owner or operator clears this.
+
+* Related
+
+  - issues/2026-11-14-two-sign-ins-to-one-hub-hold-one-executor-identity-and-the-stale-row-hammers-the-hub-with-an-expired-svid.org:
+    two auto rows renewing one executor. Superseded serials are one of the
+    preconditions there.
+  - specs/Identity-Lifetimes.md §3.4 "Superseded serials that do not
+    expire": the open decision this issue asks to settle.

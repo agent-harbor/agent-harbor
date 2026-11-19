@@ -64,7 +64,6 @@ async fn seed_github_install_and_binding(
     channel_store: &dyn ChannelStore,
     install_store: &ChatOrgInstallStore,
     project_store: &ChatProjectBindingStore,
-    webhook_secret: &str,
     workspace_id: &str,
 ) {
     let tenant = TenantContext::default();
@@ -98,8 +97,6 @@ async fn seed_github_install_and_binding(
             org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
-                "webhook_secret": webhook_secret,
-                "signing_secret": SIGNING_SECRET,
                 "installation_id": INSTALLATION_ID,
                 "bot_handle": BOT_HANDLE,
             })),
@@ -173,11 +170,12 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
             state.channel_store.as_ref(),
             state.chat_org_installs.as_ref(),
             state.chat_project_bindings.as_ref(),
-            &webhook_secret,
             workspace_id,
         )
         .await;
 
+        // Deliveries are verified with the App-level webhook secret.
+        state.config.github_webhook_secret = Some(SIGNING_SECRET.to_string());
         let mock = Arc::new(MockGitHubApiClient::new());
         let dispatcher = ScriptedGitHubDispatcher::new("matrix scripted reply");
         state.github_dispatcher = Some(dispatcher);

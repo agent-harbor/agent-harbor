@@ -2674,7 +2674,9 @@ roles, each `levels[]` entry with its `people`, the `covering` subset whose spen
 envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
 `unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
-`note`), `escalations[]`, and `execution`:
+`note`, and `credential`: which local-owner proof decided, `approver_token` or
+`gui_token`, absent for a signed-in principal and on decisions recorded before
+it existed), `escalations[]`, and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -2706,6 +2708,26 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   reads the credential: it is created with the directory by its owner before any
   session can launch (the daemon at startup), never by a request, and a request
   against a directory that does not exist fails without creating it.
+- **The GUI token (operator decision Q).** On a single-user server the
+  person's GUI token of SDS5 is a second proof of the local owner
+  ([Department-SaaS-Connectors.md → Approval Proposals](../Department-SaaS-Connectors.md#approval-proposals),
+  "The WebUI decides as the local owner"): a decision from a caller with no
+  signed-in principal is also accepted with a valid
+  `Authorization: AhUiToken <token>`, and records `credential: gui_token`. A
+  bearer header is not ambient, so it needs no CSRF proof. An invalid or
+  expired token is no credential: without the approver credential the
+  decision is `403`. The Electron GUI adds its token to these two `POST`s only.
+  A multi-tenant server answers `404` whatever is presented. _(Approved
+  2026-11-15 by operator, relayed by fm-mgr; this wording agent-proposed,
+  approval pending.)_
+- **Not the WebUI's session cookie, pending the operator's ruling.** Decision
+  Q also accepted the `ah_ui_session` cookie, on the condition that no sandbox
+  can reach it, and the browser's cookie store is readable from a Linux sandbox
+  ([issue](../../issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org)).
+  So a decision whose only UI credential is the cookie is `403`, with or
+  without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, and
+  changes nothing; the problem's `detail` says the cookie is not accepted for
+  decisions. This stands until the operator rules on that finding.
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
@@ -7713,6 +7735,44 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+
+  **The hub answers in time.** The proxy gives a post 10 seconds
+  (`DEFAULT_SERVER_TIMEOUT`), so the hub answers well within that while it is
+  busy writing. Every lookup the post makes reads through the database's read
+  pool (`Database::read_pool`, as introspection does): the service-token
+  check, each item's device token, and the launchers on record of all the
+  batch's sessions, which one statement reads (each of `sessions`, `tasks` and
+  `direct_sessions` by its key; `direct_sessions` only off a multi-tenant
+  server) in the organization's tenant read transaction. A read on the shared
+  pool would wait for every SQLite writer queued for the write lock, each
+  holding a pooled connection. Every read of one session's launch parameters
+  is an index search (`idx_task_launch_params_session`), never a scan.
+
+  **Re-posts.** The proxy posts a batch again when it got no answer (a
+  timeout, a refused or reset connection) or a transient one (`408`, `429`,
+  `5xx`): the same batch, at most five posts in all, 1, 2, 4 and 8 s apart.
+  Any other answer is final. It cannot tell whether the hub took a post it got
+  no answer for, so the hub takes a re-post idempotently, by the record's
+  `requestId`: a record whose request id the session's backlog already holds
+  is counted in `accepted` and neither queued nor forwarded again. Each
+  record is therefore forwarded once whether or not the hub took the first
+  post, or took part of it (the server drops a handler whose client went
+  away, and the items it attached stay). A record no longer in the backlog
+  (dropped off its front by the bounds, or lost with a restart) is not
+  recognized; readers still count each request id once. No field carries
+  this: every proxy sends a `requestId` and the hub has always required one,
+  so a proxy and a hub of either version work together, and against a hub
+  that does not de-duplicate a re-posted record is forwarded twice and
+  counted once.
+
+  **Diagnostics.** The proxy logs every post that got no answer with its
+  whole error chain (whether it timed out, was refused or was reset), every
+  transient answer with its status, and a batch it gives up on with its
+  record and notice counts, its last error and up to eight of its sessions.
+  The hub logs at warn level every post that fails (with its error), that
+  takes 2 seconds or longer (a fifth of the proxy's limit), or that it drops
+  unanswered because the client went away, each with its latency in
+  milliseconds and its item count; other posts at debug level.
 
 - `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]` (**proxy
   service token with the `llm-usage:write` scope**; tenant-exempt, the handler

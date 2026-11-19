@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ah_config_types::policy_floor::ConfigScopeTier;
 use ah_config_types::sandbox_profiles::EffectiveConfig;
 use ah_config_types::starting_point_definitions::STARTING_POINTS_KEY;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,13 @@ pub struct DefinitionOrigin {
     pub scope: String,
     /// The file path or database fragment, when known.
     pub source: Option<String>,
+    /// Whether the layer is trusted to have its recipe run: any tier but
+    /// `Untrusted` (`config_core`'s in-tree workspace file before it is proven
+    /// to be the enrolled revision). Preparation runs a recipe only from a
+    /// trusted definition (`specs/Named-Starting-Points.md` § "Preparation").
+    /// Absent in a serialized origin means untrusted.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 /// One named definition of the catalog: valid, or refused with reasons.
@@ -118,6 +126,7 @@ impl DefinitionCatalog {
                         DefinitionOrigin {
                             scope: scope.clone(),
                             source: layer.origin.clone(),
+                            trusted: layer.scope.tier != ConfigScopeTier::Untrusted,
                         },
                         body.clone(),
                     ),
@@ -173,7 +182,7 @@ mod tests {
     //! documents and scope tags).
 
     use super::*;
-    use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+    use ah_config_types::policy_floor::ScopeRef;
     use ah_config_types::sandbox_profiles::ConfigLayerView;
     use serde_json::json;
 
@@ -242,6 +251,10 @@ mod tests {
         let file_only = &catalog.entries["file-only"];
         assert_eq!(file_only.origin.scope, WORKSPACE_FILE_SCOPE);
         assert!(file_only.definition.is_some(), "{file_only:?}");
+        assert!(
+            catalog.entries["web"].origin.trusted,
+            "a configured layer is trusted"
+        );
 
         // Another workspace's definition is refused, never resolved.
         let elsewhere = &catalog.entries["elsewhere"];
@@ -256,5 +269,21 @@ mod tests {
         let theirs = DefinitionCatalog::from_config(&config, OTHER_WS, &known());
         assert!(theirs.definition("elsewhere").is_some());
         assert!(theirs.definition("web").is_none());
+    }
+
+    /// A definition from an `Untrusted` workspace-file layer (an in-tree
+    /// file not proven to be the enrolled revision) is read but marked
+    /// untrusted, so preparation does not run its recipe.
+    #[test]
+    fn an_untrusted_workspace_file_layer_marks_its_definitions_untrusted() {
+        let mut file = layer(
+            WORKSPACE_FILE_SCOPE,
+            json!({ "web": { "source": { "workspace": WS, "repositories": ["app"] } } }),
+        );
+        file.scope = ScopeRef::new(WORKSPACE_FILE_SCOPE, ConfigScopeTier::Untrusted);
+        let catalog =
+            DefinitionCatalog::from_config(&EffectiveConfig::new(vec![file]), WS, &known());
+        assert!(catalog.definition("web").is_some());
+        assert!(!catalog.entries["web"].origin.trusted);
     }
 }

@@ -530,6 +530,7 @@ fn feed_spec(role: ManagerFeedRole, state_dir: &Path) -> ManagerFeedSpec {
     ManagerFeedSpec {
         role,
         baseline_conversation: BASELINE.to_string(),
+        fork_conversation: None,
         state_dir: state_dir.to_path_buf(),
         fork_margin_blocks: ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS,
         never_warm: false,
