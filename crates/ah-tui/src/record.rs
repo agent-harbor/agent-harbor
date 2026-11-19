@@ -1119,7 +1119,14 @@ fn recorder_status_event(status: ah_domain_types::TaskState) -> SessionEvent {
     SessionEvent::status(status.into(), recorder_event_timestamp())
 }
 
-fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
+/// The `session_metadata` event the recorder writes at the start of a
+/// recording (an `EVENT_TAG_SESSION_INFO` record) and sends the daemon: the
+/// agent the launch names (`agent.agent.software`, and the launcher's probed
+/// `agent.agent.version`, `latest` without one), its model and its workspace.
+/// `None` when the launch names no agent. Public so a test can write the
+/// record exactly as the recorder does; the `.ahr` replay viewer's version
+/// popup reads it back (`crate::replay::recorded_agent`).
+pub fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     let software = args
         .agent_software
         .as_deref()
@@ -13008,6 +13015,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             daemon_pid_file: None,
             agent_software: facts.agent_software,
             agent_version: args.agent_version.clone(),
+            agent_pending: false,
+            replay: false,
         });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),

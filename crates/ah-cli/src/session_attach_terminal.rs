@@ -48,13 +48,19 @@ pub enum Command {
     /// `Ctrl+^ t` or `Ctrl+^ F4`: open the AH TUI in this terminal, and come
     /// back here when it exits.
     SwitchTui,
+    /// `Ctrl+^ v` or `Ctrl+^ V`: open the version popup
+    /// (`specs/Session-Viewer-Status-Bar.md` § The version popup in the
+    /// attach viewer).
+    Versions,
 }
 
 /// Each leader command and the keys that name it: the in-process viewer's
-/// mnemonic followers `h` and `t` (`specs/ah-agent-record.md` §6.0.5
+/// mnemonic followers `h`, `t` and `v` (`specs/ah-agent-record.md` §6.0.5
 /// LRK-AREQ2), which the palette rows name, and the commands' own keys. `F4`
 /// is named both ways a terminal sends it: SS3 (`ESC O S`, what tmux sends)
-/// and the xterm form the recorder re-encodes it to (`ESC [ 1 4 ~`).
+/// and the xterm form the recorder re-encodes it to (`ESC [ 1 4 ~`). A
+/// follower matches with or without Shift, so `v` and `V` both name the
+/// version popup.
 const LEADER_COMMANDS: &[(&[u8], Command)] = &[
     (b"\x1b[21~", Command::Close),
     (b"?", Command::Palette),
@@ -62,6 +68,8 @@ const LEADER_COMMANDS: &[(&[u8], Command)] = &[
     (b"t", Command::SwitchTui),
     (b"\x1bOS", Command::SwitchTui),
     (b"\x1b[14~", Command::SwitchTui),
+    (b"v", Command::Versions),
+    (b"V", Command::Versions),
 ];
 
 /// Splits a keystroke stream into "send this on", "the user detached" and "the
@@ -693,6 +701,79 @@ fn palette_step(chunk: &[u8], filter: &str) -> PaletteStep {
 /// that takes snapshots (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
 pub type SnapshotModeCell = std::sync::Arc<std::sync::OnceLock<ah_tui::view_model::FsSnapshotMode>>;
 
+/// The session's agent as the attach viewer learns it from the session record
+/// (`GET /api/v1/sessions/{id}`), for the version popup's agent row
+/// (`specs/Session-Viewer-Status-Bar.md` § The version popup in the attach
+/// viewer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AttachAgentRecord {
+    /// There is no server to ask, the answer failed or came too late: the
+    /// row reads `unknown`.
+    #[default]
+    Unknown,
+    /// The answer is awaited: the row reads `checking…`.
+    Checking,
+    /// The agent and version the session record names (`agent.agent`); a
+    /// stand-in or empty version still reads `unknown`.
+    Recorded {
+        software: ah_domain_types::AgentSoftware,
+        version: String,
+    },
+}
+
+/// Where the attach's background request writes the session record's agent.
+pub type AttachAgentCell = std::sync::Arc<std::sync::Mutex<AttachAgentRecord>>;
+
+/// What the attach viewer learns about its session in the background, never
+/// waited for: whether it takes snapshots (the palette's recorded-changes
+/// row) and its agent (the version popup's agent row).
+#[derive(Debug, Clone, Default)]
+pub struct AttachSessionFacts {
+    pub snapshots: SnapshotModeCell,
+    pub agent: AttachAgentCell,
+}
+
+impl AttachSessionFacts {
+    /// The agent record as known now.
+    pub fn agent(&self) -> AttachAgentRecord {
+        self.agent
+            .lock()
+            .map(|record| record.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// The version popup's sources as known now: this binary's version line
+    /// (`long_version_string`), this machine's daemon for the hubs, and the
+    /// agent the session record names.
+    pub fn version_sources(&self) -> ah_tui::view_model::version_popup::VersionSources {
+        attach_version_sources(&self.agent())
+    }
+}
+
+/// The version popup's sources in the attach viewer for the agent `record`.
+pub fn attach_version_sources(
+    record: &AttachAgentRecord,
+) -> ah_tui::view_model::version_popup::VersionSources {
+    use ah_tui::view_model::version_popup::{LocalVersion, VersionSources};
+    let (agent_software, agent_version) = match record {
+        AttachAgentRecord::Recorded { software, version } => {
+            (Some(*software), Some(version.clone()))
+        }
+        AttachAgentRecord::Unknown | AttachAgentRecord::Checking => (None, None),
+    };
+    VersionSources {
+        local: Some(LocalVersion::from_version_line(
+            &crate::version::long_version_string(),
+        )),
+        // This machine's daemon, found through its PID file and never started.
+        daemon_pid_file: None,
+        agent_software,
+        agent_version,
+        agent_pending: *record == AttachAgentRecord::Checking,
+        replay: false,
+    }
+}
+
 /// Show the palette and read keys until one of them closes it or names a
 /// command. `rest` holds keys that came in the same read as the leader;
 /// `snapshots` is the session's snapshot mode as known when the palette
@@ -738,6 +819,198 @@ async fn palette_session(
         ))
         .await;
     }
+}
+
+/// One input the version popup reads from the raw keys
+/// (`specs/Session-Viewer-Status-Bar.md` § The version popup in the attach
+/// viewer, "While it is open").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupInput {
+    /// A lone `ESC`: close the popup.
+    Close,
+    /// One of the shared popup's scroll keys (`Up`, `Down`, `PgUp`, `PgDn`,
+    /// `Home`, `End`), from its CSI or SS3 form.
+    Key(crossterm::event::KeyCode),
+    /// A left-button press reported by the terminal's mouse tracking, at
+    /// the zero-based cell (`column`, `row`).
+    LeftPress { column: u16, row: u16 },
+}
+
+/// The version popup's reading of one read of raw keys. `Esc` closes it only
+/// as an `ESC` byte alone in its read: a longer sequence starting with one is
+/// a key, not an `Esc`. Every other byte, the leader included, does nothing.
+pub fn popup_inputs(chunk: &[u8]) -> Vec<PopupInput> {
+    use crossterm::event::KeyCode;
+    if chunk == [0x1b] {
+        return vec![PopupInput::Close];
+    }
+    let mut inputs = Vec::new();
+    let mut index = 0;
+    while index < chunk.len() {
+        let rest = &chunk[index..];
+        if rest.len() < 3 || rest[0] != 0x1b || !matches!(rest[1], b'[' | b'O') {
+            index += 1;
+            continue;
+        }
+        // SS3 (`ESC O A`) and the plain CSI forms of the cursor keys.
+        let key = match rest[2] {
+            b'A' => Some(KeyCode::Up),
+            b'B' => Some(KeyCode::Down),
+            b'H' => Some(KeyCode::Home),
+            b'F' => Some(KeyCode::End),
+            _ => None,
+        };
+        if let Some(key) = key {
+            inputs.push(PopupInput::Key(key));
+            index += 3;
+            continue;
+        }
+        if rest[1] == b'O' {
+            index += 3;
+            continue;
+        }
+        // An SGR mouse report: `ESC [ < b ; x ; y M` (a press; `m` is a
+        // release), coordinates one-based.
+        if rest[2] == b'<' {
+            let end = rest.iter().position(|b| matches!(b, b'M' | b'm'));
+            if let Some(end) = end {
+                let fields: Vec<u16> = std::str::from_utf8(&rest[3..end])
+                    .unwrap_or_default()
+                    .split(';')
+                    .filter_map(|field| field.parse().ok())
+                    .collect();
+                if let [button, column, row] = fields[..] {
+                    // Bits 0-1 the button (0 left), 32 motion, 64 the wheel.
+                    if rest[end] == b'M' && button & (3 | 32 | 64) == 0 {
+                        inputs.push(PopupInput::LeftPress {
+                            column: column.saturating_sub(1),
+                            row: row.saturating_sub(1),
+                        });
+                    }
+                }
+                index += end + 1;
+                continue;
+            }
+            break;
+        }
+        // An X10 mouse report: `ESC [ M` and three bytes, each value + 32.
+        if rest[2] == b'M' {
+            if let [button, column, row] = rest.get(3..6).unwrap_or_default() {
+                if button.wrapping_sub(32) & (3 | 32 | 64) == 0 {
+                    inputs.push(PopupInput::LeftPress {
+                        column: u16::from(column.saturating_sub(33)),
+                        row: u16::from(row.saturating_sub(33)),
+                    });
+                }
+                index += 6;
+                continue;
+            }
+            break;
+        }
+        // `ESC [ <number> ~`: the page and Home/End keys.
+        let end = rest[2..].iter().position(|b| !b.is_ascii_digit()).map(|n| n + 2);
+        match end {
+            Some(end) if rest[end] == b'~' => {
+                let key = match &rest[2..end] {
+                    b"5" => Some(KeyCode::PageUp),
+                    b"6" => Some(KeyCode::PageDown),
+                    b"1" | b"7" => Some(KeyCode::Home),
+                    b"4" | b"8" => Some(KeyCode::End),
+                    _ => None,
+                };
+                inputs.extend(key.map(PopupInput::Key));
+                index += end + 1;
+            }
+            _ => index += 2,
+        }
+    }
+    inputs
+}
+
+/// Show the version popup and read keys until one closes it
+/// (`specs/Session-Viewer-Status-Bar.md` § The version popup in the attach
+/// viewer). `rest` holds keys that came in the same read as the command.
+/// Opening asks the daemon for its hubs and each hub for its version, and
+/// each answer draws the popup again, as does the session record's agent
+/// arriving and a change of the window's size; closing drops the requests
+/// still awaited. The caller holds the agent's output off the terminal and
+/// repaints the agent's screen afterwards.
+async fn version_popup_session(
+    mut rest: Vec<u8>,
+    stdin: &mut tokio::io::Stdin,
+    state: &ViewerState,
+    facts: &AttachSessionFacts,
+) {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use tokio::io::AsyncReadExt;
+    let mut agent = facts.agent();
+    let mut versions =
+        ah_tui::view_model::version_popup::VersionPopupModel::new(attach_version_sources(&agent));
+    let mut popup = ah_tui::view::version_popup::version_popup();
+    versions.open();
+    let mut window = current_viewport();
+    paint(&attach_chrome::version_popup(
+        &mut popup, &versions, window.1, window.0,
+    ))
+    .await;
+    let mut ticks = tokio::time::interval(Duration::from_millis(100));
+    let mut buf = [0u8; 1024];
+    loop {
+        let chunk = if rest.is_empty() {
+            tokio::select! {
+                read = stdin.read(&mut buf) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf[..n].to_vec(),
+                },
+                _ = ticks.tick() => Vec::new(),
+            }
+        } else {
+            std::mem::take(&mut rest)
+        };
+        let mut redraw = false;
+        for input in popup_inputs(&chunk) {
+            // Whether the input closes the popup.
+            let closes = match input {
+                PopupInput::Close => true,
+                PopupInput::Key(code) => {
+                    matches!(
+                        popup.handle_key(&KeyEvent::new(code, KeyModifiers::NONE)),
+                        ah_tui::view::status_popup::PopupKeyOutcome::Close
+                    )
+                }
+                PopupInput::LeftPress { column, row } => matches!(
+                    popup.handle_click(column, row),
+                    ah_tui::view::status_popup::PopupClickOutcome::Close
+                ),
+            };
+            if closes {
+                versions.close();
+                return;
+            }
+            redraw = true;
+        }
+        let now_agent = facts.agent();
+        if now_agent != agent {
+            agent = now_agent;
+            versions.set_sources(attach_version_sources(&agent));
+            redraw = true;
+        }
+        let now_window = current_viewport();
+        if now_window != window {
+            // The status row and the agent's screen moved with the window:
+            // they are drawn again under the popup.
+            window = now_window;
+            repaint_agent(state).await;
+            redraw = true;
+        }
+        if versions.changed() || redraw {
+            paint(&attach_chrome::version_popup(
+                &mut popup, &versions, window.1, window.0,
+            ))
+            .await;
+        }
+    }
+    versions.close();
 }
 
 /// Give the terminal to the AH TUI (`ah tui`, or the program
@@ -907,11 +1180,13 @@ pub struct Prediction {
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
 ///
-/// `snapshots` receives whether the session takes filesystem snapshots, asked
-/// in the background so the attach never waits for it: without them the
-/// palette does not offer the recorded-changes command
-/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). The status row shows
-/// only the leader caption, so it has no changes segment either way.
+/// `facts` receives whether the session takes filesystem snapshots and the
+/// agent its record names, asked in the background so the attach never waits
+/// for them: without snapshots the palette does not offer the
+/// recorded-changes command (`specs/Session-Viewer-Status-Bar.md`
+/// SVSB-AREQ1), and the version popup's agent row reads the record
+/// (§ The version popup in the attach viewer). The status row shows only the
+/// leader caption, so it has no changes segment either way.
 ///
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
@@ -932,7 +1207,7 @@ pub async fn run_attached_terminal<S>(
     read_only: bool,
     prediction: Prediction,
     on_close: Option<OnClose>,
-    snapshots: SnapshotModeCell,
+    facts: AttachSessionFacts,
     upgrade: Option<crate::viewer_upgrade::ViewerUpgrade>,
     reconnect: Option<Reconnect<S>>,
 ) -> Result<AttachExit>
@@ -1005,7 +1280,7 @@ where
                         }
                         // The placeholder owns the screen during an upgrade, the
                         // viewer's own or the agent's.
-                        Command::SwitchTui | Command::Palette
+                        Command::SwitchTui | Command::Palette | Command::Versions
                             if input_state.is_replacing() || !input_state.begin_interaction() => {}
                         Command::SwitchTui => run_tui(&input_state).await,
                         Command::Palette => {
@@ -1016,7 +1291,23 @@ where
                             next = palette_session(
                                 std::mem::take(&mut rest),
                                 &mut stdin,
-                                snapshots.get().copied().unwrap_or_default(),
+                                facts.snapshots.get().copied().unwrap_or_default(),
+                            )
+                            .await;
+                            input_state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
+                            repaint_agent(&input_state).await;
+                        }
+                        Command::Versions => {
+                            // As for the palette: the agent's output goes to the
+                            // screen model only while the popup is open, no key
+                            // reaches the session, and closing repaints the
+                            // agent's screen from the model.
+                            input_state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+                            version_popup_session(
+                                std::mem::take(&mut rest),
+                                &mut stdin,
+                                &input_state,
+                                &facts,
                             )
                             .await;
                             input_state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1943,5 +2234,109 @@ mod tests {
         let outcome = scanner.scan(b"\x1bOS");
         assert_eq!(outcome.command, None);
         assert_eq!(outcome.forward, b"\x1bOS".to_vec());
+    }
+
+    /// § The version popup in the attach viewer: the leader then `v` or `V`
+    /// names the version popup, in one read and split across reads, and the
+    /// keys after it in the same read are the popup's. A bare `v` is the
+    /// session's and names nothing.
+    #[test]
+    fn leader_v_names_the_version_popup() {
+        for follower in [b'v', b'V'] {
+            let mut scanner = DetachScanner::default();
+            let outcome = scanner.scan(&[b'a', 0x1e, follower, 0x1b, b'[', b'B']);
+            assert_eq!(outcome.command, Some(Command::Versions));
+            assert_eq!(outcome.forward, b"a".to_vec());
+            assert_eq!(outcome.rest, b"\x1b[B".to_vec());
+
+            let mut split = DetachScanner::default();
+            let first = split.scan(&[0x1e]);
+            assert_eq!(first.command, None);
+            assert!(first.forward.is_empty());
+            assert!(split.is_pending());
+            let second = split.scan(&[follower]);
+            assert_eq!(second.command, Some(Command::Versions));
+            assert!(second.forward.is_empty());
+        }
+        let mut scanner = DetachScanner::default();
+        let bare = scanner.scan(b"v");
+        assert_eq!(bare.command, None);
+        assert_eq!(bare.forward, b"v".to_vec());
+    }
+
+    /// § The version popup in the attach viewer, "While it is open": a lone
+    /// `ESC` closes the popup; the scroll keys in their CSI and SS3 forms
+    /// scroll it; an escape sequence never closes it; every other byte, the
+    /// leader included, does nothing; a left press reported by the mouse is
+    /// a click (SGR and X10 encodings), any other report is not.
+    #[test]
+    fn the_popup_reads_its_keys_from_the_raw_input() {
+        use crossterm::event::KeyCode;
+        assert_eq!(popup_inputs(b"\x1b"), vec![PopupInput::Close]);
+        for (bytes, key) in [
+            (&b"\x1b[B"[..], KeyCode::Down),
+            (b"\x1bOB", KeyCode::Down),
+            (b"\x1b[A", KeyCode::Up),
+            (b"\x1bOA", KeyCode::Up),
+            (b"\x1b[6~", KeyCode::PageDown),
+            (b"\x1b[5~", KeyCode::PageUp),
+            (b"\x1b[H", KeyCode::Home),
+            (b"\x1bOH", KeyCode::Home),
+            (b"\x1b[1~", KeyCode::Home),
+            (b"\x1b[F", KeyCode::End),
+            (b"\x1bOF", KeyCode::End),
+            (b"\x1b[4~", KeyCode::End),
+        ] {
+            assert_eq!(
+                popup_inputs(bytes),
+                vec![PopupInput::Key(key)],
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        assert_eq!(
+            popup_inputs(b"\x1b[B\x1b[B\x1bOA"),
+            vec![
+                PopupInput::Key(KeyCode::Down),
+                PopupInput::Key(KeyCode::Down),
+                PopupInput::Key(KeyCode::Up)
+            ]
+        );
+        for nothing in [
+            &b"\x1e"[..],
+            b"v",
+            b"q\r",
+            b"\x1b[21~",
+            b"\x1bOS",
+            b"\x1b\x1b",
+        ] {
+            assert!(
+                !popup_inputs(nothing).contains(&PopupInput::Close),
+                "{}",
+                String::from_utf8_lossy(nothing)
+            );
+        }
+        assert!(popup_inputs(b"\x1e").is_empty());
+        assert_eq!(
+            popup_inputs(b"\x1b[<0;5;3M"),
+            vec![PopupInput::LeftPress { column: 4, row: 2 }]
+        );
+        for not_a_press in [
+            &b"\x1b[<0;5;3m"[..], // a release
+            b"\x1b[<2;5;3M",      // the right button
+            b"\x1b[<64;5;3M",     // the wheel
+            b"\x1b[<32;5;3M",     // a drag
+        ] {
+            assert!(
+                popup_inputs(not_a_press).is_empty(),
+                "{}",
+                String::from_utf8_lossy(not_a_press)
+            );
+        }
+        assert_eq!(
+            popup_inputs(&[0x1b, b'[', b'M', 32, 33 + 4, 33 + 2]),
+            vec![PopupInput::LeftPress { column: 4, row: 2 }]
+        );
+        assert!(popup_inputs(&[0x1b, b'[', b'M', 32 + 64, 37, 35]).is_empty());
     }
 }

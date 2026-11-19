@@ -185,6 +185,7 @@ fn live_session(gutter: u16, line: &str, no_daemon: &tempfile::TempDir) -> Switc
         daemon_pid_file: Some(no_daemon.path().join("server.pid")),
         agent_software: Some(ah_domain_types::AgentSoftware::Claude),
         agent_version: Some("2.1.312".to_string()),
+        ..VersionSources::default()
     });
     session
 }
