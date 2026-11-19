@@ -207,7 +207,7 @@ export const StreamingFeed: Story = {
  * The Terminal view: the instructions card collapses to its bottom row (the
  * view switch with Watch only, the spend and the context indicators) and the
  * focus goes to the terminal, whose own input box takes the typing (the
- * operator, 2026-11-19). LLM Traffic is a page of its own (the switch's link).
+ * operator, 2026-11-19).
  */
 export const TerminalView: Story = {
   render: () => page(defaultTaskDetailsFixture({ centerView: 'terminal' })),
@@ -343,4 +343,19 @@ export const RecordedClaudeCodeTui: Story = {
 /** TUI over the feed-coverage run. */
 export const RecordedFeedCoverageTui: Story = {
   render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'terminal')),
+};
+
+/** RAW LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
+export const RecordedCodexRawLlm: Story = {
+  render: () => page(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'raw-llm')),
+};
+
+/** RAW LLM over the recorded Claude Code run. */
+export const RecordedClaudeCodeRawLlm: Story = {
+  render: () => page(recordedTaskDetailsFixture(CLAUDE_CODE_ALL_EVENTS, 'raw-llm')),
+};
+
+/** RAW LLM over the feed-coverage run. */
+export const RecordedFeedCoverageRawLlm: Story = {
+  render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'raw-llm')),
 };

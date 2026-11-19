@@ -34,14 +34,15 @@ function recordedModel(recorded: RecordedFixture): string | undefined {
 /**
  * The task page fixture of a recorded session, opening on `centerView`. The
  * event bus replays the wire events and then the run's end (`completed`), as
- * the server's stream of a session that has just finished. The TUI view
- * opens on the run once it has ended, its terminal replayed from `/pty`.
+ * the server's stream of a session that has just finished. The TUI and RAW
+ * LLM views open on the run once it has ended, its terminal replayed from
+ * `/pty`, its LLM traffic read from the recording.
  */
 export function recordedTaskDetailsFixture(
   recorded: RecordedFixture,
   centerView: CenterView,
 ): TaskDetailsFixture {
-  return centerView === 'terminal'
+  return centerView !== 'activity'
     ? endedRecordedFixture(recorded, centerView)
     : liveRecordedFixture(recorded, centerView);
 }
@@ -154,5 +155,6 @@ function liveRecordedFixture(
     centerView,
     capabilities: LOCAL_CAPABILITIES,
     changes: createRecordedBranchFixture({ sessionId, branch, fileDiffs }),
+    llmTraffic: { list: recorded.trafficList, exchanges: recorded.trafficExchanges },
   };
 }

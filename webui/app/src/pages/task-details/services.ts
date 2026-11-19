@@ -30,6 +30,7 @@ import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
 import type { SessionModelsService } from './session-models';
 import type { RecordingEventSource } from '../../components/task-details/TerminalPanel';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -118,6 +119,12 @@ export interface TaskDetailsServices {
    * shows as text only.
    */
   models?: SessionModelsService;
+  /**
+   * The session's LLM traffic (the RAW LLM view, TDP-AREQ24, and the view
+   * switch's availability check). Production: the REST routes; Storybook: a
+   * recorded run. Absent: read through `api`.
+   */
+  llmTraffic?: LlmTrafficServices;
   /**
    * The terminal's recording playback: opens the `GET …/pty` stream of a
    * session that has ended (the TUI view's replay). Production: absent, the

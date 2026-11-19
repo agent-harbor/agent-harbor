@@ -34,6 +34,8 @@ import {
 } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
+import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
+import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -354,12 +356,13 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     renderPage();
     const row = await screen.findByTestId('instructions-bottom-row');
     const tabs = within(row).getByTestId('center-view-tabs');
-    expect(
-      within(tabs)
-        .getAllByRole('tab')
-        .map(tab => tab.textContent),
-    ).toEqual(['GUI', 'TUI']);
-    expect(within(row).getByTestId('llm-traffic-link').textContent).toContain('RAW LLM');
+    await waitFor(() =>
+      expect(
+        within(tabs)
+          .getAllByRole('tab')
+          .map(tab => tab.textContent?.trim()),
+      ).toEqual(['GUI', 'TUI', 'RAW LLM']),
+    );
     const center = within(row).getByTestId('instructions-center');
     const order = [
       tabs,
@@ -827,5 +830,30 @@ describe('the Terminal view download', () => {
   it('terminalTranscriptText trims trailing blanks and ends with one newline', () => {
     expect(terminalTranscriptText(['a  ', 'b', '', '   '])).toBe('a\nb\n');
     expect(terminalTranscriptText([])).toBe('\n');
+  });
+});
+
+describe('the RAW LLM view (TDP-AREQ24)', () => {
+  it('shows the session traffic in the centre column and collapses the card', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
+    const tab = await screen.findByTestId('center-view-tab-raw-llm');
+    await waitFor(() => expect(tab.getAttribute('role')).toBe('tab'));
+    expect(screen.queryByTestId('center-view-raw-llm')).toBeNull();
+    fireEvent.click(tab);
+    const center = await screen.findByTestId('center-view-raw-llm');
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+    // The recorded exchanges, listed by the shared traffic view.
+    await waitFor(() =>
+      expect(
+        within(center).getByLabelText('Exchanges').querySelectorAll('li').length,
+      ).toBeGreaterThan(1),
+    );
+    expect(within(center).queryByTestId('llm-traffic-empty')).toBeNull();
+    expect(screen.getByTestId('center-view-activity-host').hasAttribute('inert')).toBe(true);
+    expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(true);
+    // Back to GUI: the traffic stays mounted, hidden.
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(center.hasAttribute('inert')).toBe(true));
+    expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(false);
   });
 });

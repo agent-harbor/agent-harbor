@@ -30,6 +30,8 @@ import {
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
+  LlmTrafficExchangeDetail,
+  LlmTrafficList,
   FeedbackResponseItem,
   MilestoneProgressResponse,
   Session,
@@ -51,6 +53,7 @@ import { createSessionLinkDirectoryStore } from '../../state/session-link-direct
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { RecordingEventSource } from '../../components/task-details/TerminalPanel';
 import type { RecordedPtyFrame } from '../fixtures/recorded';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
   SessionEvents,
@@ -128,6 +131,11 @@ export interface TaskDetailsFixture {
    * `EventSource` (which a story has no server for).
    */
   ptyFrames?: RecordedPtyFrame[];
+  /**
+   * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
+   * each exchange's detail by id. Absent: no traffic recorded.
+   */
+  llmTraffic?: StandInLlmTraffic;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -524,13 +532,6 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     getTaskSessions: async () => currentSessions(),
     getSession: async () => currentSession(),
     listSessions: async () => ({ items: [currentSession()], total: 1 }),
-    // The traffic button's check: no report, so the button stays the link to the traffic page.
-    getLlmTrafficAvailability: async () => ({
-      state: 'unknown',
-      reason: 'mock_services',
-      detail: 'The fake services have no traffic report.',
-      sources: [],
-    }),
     listAgentHarborFsBranches: async () => ({ branches: [] }),
     getSessionTimeline: async () =>
       fixture.timeline ?? {
@@ -955,6 +956,75 @@ export function createStandInSessionModels(
   };
 }
 
+/** A session's recorded LLM traffic: the list and each exchange's detail by id. */
+export interface StandInLlmTraffic {
+  list: LlmTrafficList;
+  exchanges: Record<string, LlmTrafficExchangeDetail>;
+}
+
+/**
+ * The RAW LLM view's stand-in services: the recorded list and details; the
+ * body search matches an exchange whose request or response holds the words;
+ * the stream sends the list as one snapshot and ends (the session is over).
+ * Without a recording: an empty list whose availability says none was read.
+ */
+export function createStandInLlmTraffic(
+  traffic: StandInLlmTraffic | undefined,
+  terminalLines: string[] = [],
+): LlmTrafficServices {
+  const empty = (sessionId: string): LlmTrafficList => ({
+    sessionId,
+    captured: false,
+    exchanges: [],
+    threads: [],
+    links: {},
+    availability: {
+      state: 'unknown',
+      reason: 'mock_services',
+      detail: 'The stand-in services have no traffic recording.',
+      sources: [],
+    },
+  });
+  const list = (sessionId: string) => traffic?.list ?? empty(sessionId);
+  return {
+    getLlmTrafficAvailability: async sessionId =>
+      list(sessionId).availability ?? empty(sessionId).availability!,
+    getLlmTraffic: async (sessionId, filter) => {
+      const all = list(sessionId);
+      const q = filter?.q?.trim().toLowerCase();
+      if (!q) return all;
+      return {
+        ...all,
+        exchanges: all.exchanges.filter(summary =>
+          JSON.stringify(traffic?.exchanges[summary.id] ?? {})
+            .toLowerCase()
+            .includes(q),
+        ),
+      };
+    },
+    getLlmTrafficExchange: async (_sessionId, exchangeId) => {
+      const detail = traffic?.exchanges[exchangeId];
+      if (!detail) throw new ApiClientError(`no exchange ${exchangeId}`, 404);
+      return detail;
+    },
+    // The download links: the summaries, as the export's lines.
+    exportUrl: (sessionId, format) =>
+      `data:${format === 'har' ? 'application/json' : 'application/x-ndjson'},${encodeURIComponent(
+        list(sessionId)
+          .exchanges.map(summary => JSON.stringify(summary))
+          .join('\n'),
+      )}`,
+    openStream: (sessionId, handlers) => {
+      const timer = setTimeout(() => {
+        handlers.onSnapshot(list(sessionId));
+        handlers.onEnd();
+      }, 0);
+      return () => clearTimeout(timer);
+    },
+    getTerminalAt: async () => ({ anchorByte: 0, cols: 80, rows: 24, grid: terminalLines }),
+  };
+}
+
 /** The longest pause the recorded terminal replay keeps between two frames. */
 const PTY_REPLAY_MAX_GAP_MS = 400;
 
@@ -1066,6 +1136,8 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
+    // The RAW LLM view: the recorded traffic, or none.
+    llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
     // The TUI view's replay of an ended session: the recorded frames, paced.
     ...(fixture.ptyFrames
       ? {

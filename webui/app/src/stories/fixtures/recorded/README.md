@@ -111,28 +111,24 @@ that directory without recording again.
 
 ### Feed card kinds (`ActivityCardType`)
 
-| Card kind        | Source event                            | codex_all_events | claude_code_all_events |       webui_feed_coverage        |
-| ---------------- | --------------------------------------- | :--------------: | :--------------------: | :------------------------------: |
-| `user`           | `user_input`                            |        ✓         |           ✓            |                ✓                 |
-| `thought`        | `thinking`                              |        ✓         |           ✓            |                ✓                 |
-| `ran`            | `tool_execution` (ok, failed, pipeline) |        ✓         |           ✓            |                ✓                 |
-| `edited`         | `file_edit` (+ `diff`)                  |        ✓         |           ✓            |                ✓                 |
-| `read`           | `file_read`                             |        –         |           ✓            |                ✓                 |
-| `sub-agent`      | `sub_agent`                             |        ✓         |           ✓            |                –                 |
-| `llm-request`    | `llm_request`                           |        ✓         |           ✓            |                ✓                 |
-| `orchestration`  | `orchestration`, `log`                  |        ✓         |           ✓            |                ✓                 |
-| `completed`      | `turn_complete`                         |        ✓         |           ✓            |                ✓                 |
-| `deleted`        | (no event maps to it, see below)        |        –         |           –            | file deleted (shows as `edited`) |
-| `plan`           | `plan`                                  |        –         |           –            |                –                 |
-| `delegation`     | `delegation`                            |        –         |           –            |                –                 |
-| `agent-question` | `agent_question`                        |        –         |           –            |                –                 |
+| Card kind        | Source event                            | codex_all_events | claude_code_all_events | webui_feed_coverage |
+| ---------------- | --------------------------------------- | :--------------: | :--------------------: | :-----------------: |
+| `user`           | `user_input`                            |        ✓         |           ✓            |          ✓          |
+| `thought`        | `thinking`                              |        ✓         |           ✓            |          ✓          |
+| `ran`            | `tool_execution` (ok, failed, pipeline) |        ✓         |           ✓            |          ✓          |
+| `edited`         | `file_edit` (+ `diff`)                  |        ✓         |           ✓            |          ✓          |
+| `read`           | `file_read`                             |        –         |           ✓            |          ✓          |
+| `sub-agent`      | `sub_agent`                             |        ✓         |           ✓            |          –          |
+| `llm-request`    | `llm_request`                           |        ✓         |           ✓            |          ✓          |
+| `orchestration`  | `orchestration`, `log`                  |        ✓         |           ✓            |          ✓          |
+| `completed`      | `turn_complete`                         |        ✓         |           ✓            |          ✓          |
+| `deleted`        | `file_edit` that deletes the file       |        –         |           –            |          ✓          |
+| `plan`           | `plan`                                  |        –         |           –            |          –          |
+| `delegation`     | `delegation`                            |        –         |           –            |          –          |
+| `agent-question` | `agent_question`                        |        –         |           –            |          –          |
 
-The four kinds with no fixture are missing for these reasons:
+The three kinds with no fixture are missing for these reasons:
 
-- **`deleted`:** `webui_feed_coverage` deletes `project.toml`, which yields a
-  `file_edit` with only removed lines. But no `SessionEvent` maps to a
-  `deleted` card in `convertSessionEventToCard`, so the view needs that mapping
-  first.
 - **`plan` and `agent-question`:** no one-shot agent can produce them.
   - Claude Code's print mode declares neither `TodoWrite` nor
     `AskUserQuestion`.
@@ -158,74 +154,32 @@ the `proxy_*` objective events, `dispatcher_restarted`,
 them needs a session launched through the daemon (`ah agent start` / the REST
 `POST /api/v1/tasks`), with its events read back from `/events`.
 
-## Integration note (not wired yet)
+## Integration
 
-The only task-page stand-in is
-`webui/app/src/stories/pages/task-details-mock-services.ts`
-(`createMockTaskDetailsServices(fixture)`), and the stories that use it are in
-`webui/app/src/stories/pages/TaskDetails.stories.tsx`. Import the JSON files
-statically: they are small, and Vite inlines them.
+`index.ts` imports every fixture statically (Vite inlines them) and types them
+as `RecordedFixture`. `stories/pages/recorded-task-details.ts`
+(`recordedTaskDetailsFixture(fixture, view)`) turns one into the task page's
+stand-in fixture, and `TaskDetails.stories.tsx` has one story per fixture and
+view (`Recorded…Gui`, `Recorded…Tui`, `Recorded…RawLlm`):
 
-### GUI
+- **GUI:** the stand-in event bus replays `events.wire.json`, then a
+  `completed` status. `convertSessionEventToCard` renders the wire types
+  (`thought`, `tool_use` paired with its `tool_result`); `llm_usage` and
+  `session_activity_observation` have no card. The changes sidebar is built
+  from the `diff_preview` of the `file_edit` events in `events.feed.json`, so
+  it agrees with the feed. A file edit that deletes the file is a `deleted`
+  card.
+- **TUI:** the session has ended (`completed`, its events in `recent_events`),
+  so the page plays `/pty`. The page services' `terminal.createEventSource`
+  hands `TerminalPanel` a stand-in that replays `pty-sse.json`, paced by the
+  recorded timestamps with each pause capped at 400 ms, then ends the stream.
+- **RAW LLM:** the `raw-llm` centre view renders `LlmTrafficView` through the
+  page services' `llmTraffic` (`LlmTrafficServices`), the same view model as
+  the `/traffic/{id}` page. The stand-in serves `llm-traffic.list.json` and
+  `llm-traffic.exchanges.json`. The details have no `conversation` or
+  `responseContent` (see above), so the Conversation tab says the request has
+  no parsable body; the Request and Response tabs show the recorded bodies.
 
-Set `TaskDetailsFixture.events = events.feed.json`. `createMockEventBus`
-already replays `fixture.events` to each subscriber. Also set
-`fixture.fileDiffs` from the `diff_preview` of the `file_edit` events, keyed
-by `file_path`, so the changes sidebar agrees with the feed. Nothing is
-missing for the kinds the fixtures cover.
-
-Two gaps need view work:
-
-- **Wire event types:** `convertSessionEventToCard` ignores the server's real
-  wire types, `thought`, `tool_use` and `tool_result` (`events.wire.json`).
-  Only `user_input`, `llm_request`, `log` and `orchestration` overlap. A
-  stand-in fed the wire file shows almost nothing. That is a real gap between the REST contract and the
-  feed, not a fixture problem.
-- **Deleted files:** no event maps to the `deleted` card.
-
-### TUI
-
-The page plays a finished session's recording from `GET …/pty`, as SSE with
-`event: pty`. `TerminalPanel` accepts `createEventSource(url) =>
-RecordingEventSource`, but `TaskDetailsPageView` never passes it, and the mock
-hands the panel a dead `ws://mock.invalid` socket. Three things are needed:
-
-1. Set the fixture session's `status` to a finished value, such as
-   `completed`, so the page picks the `/pty` path
-   (`task-details-page-vm.ts:~818`).
-2. Plumb a `createEventSource` (or `createSocket`) hook from the page services
-   to `TerminalPanel`.
-3. In the mock, give the panel a `RecordingEventSource` that dispatches each
-   element of `pty-sse.json` as a `pty` event with `data:
-JSON.stringify(frame)`, then fires `error` to end the stream (the panel
-   prints `[end of recording]`). The `timestamp` deltas give real pacing if
-   the mock wants it.
-
-`fixture.terminalLines` (which feeds `getTerminalAt` and the .txt download)
-could be derived from `terminal.cast`.
-
-### RAW LLM
-
-RAW LLM is not a centre-column mode yet. `CenterView` is
-`'activity' | 'terminal'` (`webui/app/src/viewmodel/center-view-vm.ts`), and
-`LlmTrafficTab` only links to the separate `/traffic/{id}` page. That page
-(`webui/app/src/routes/(app)/traffic/[id].tsx`) calls `apiClient` directly,
-with no injected services. The view itself, `LlmTrafficView`
-(`webui/app/src/components/llm-traffic/LlmTrafficView.tsx`), is pure props.
-To wire it up:
-
-- **Mock services:** add to the stand-in
-  - `getLlmTrafficAvailability`, returning `list.availability`;
-  - `getLlmTraffic`, returning `llm-traffic.list.json`;
-  - `getLlmTrafficExchange(id)`, returning `exchanges[id]`;
-  - optionally a `getLlmTrafficStream`, which sends one `snapshot` and then
-    `end`.
-- **Centre column:** a RAW LLM view mode needs a `CenterView` value, and
-  services injected into the traffic page or its view model.
-- **Storybook shortcut:** a story can render `LlmTrafficView` directly with
-  `data: {list, qMatches: …}` and `detail: exchanges[selectedId]`.
-- **Missing detail fields:** the details have no `conversation` or
-  `responseContent`, because the server's per-provider parser builds those. If
-  the view's conversation tab needs them, either build them in the stand-in
-  from `request.body`, or extend `ah session traffic --ahr` to emit full
-  details.
+`__tests__/recorded-fixtures.test.ts` checks WTA-AREQ13: each fixture's
+`meta.json` names a scenario file that exists, and the three views' stories
+load only these fixtures.

@@ -35,6 +35,7 @@ import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFiles
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
+import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -336,6 +337,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     capabilities,
     centerView,
     createTerminalEventSource,
+    rawLlm,
+    rawLlmOpened,
     clientMounted,
     contextFilesGrouped,
     contextFilesTotalCount,
@@ -642,18 +645,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           >
             TUI
           </button>
-        </div>
-        {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
+          {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
               with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-        <Present when={focusedSessionId()}>
-          {sessionId => (
-            <LlmTrafficTab
-              sessionId={sessionId()}
-              loadAvailability={loadLlmTrafficAvailability}
-              class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
-            />
-          )}
-        </Present>
+          <Present when={focusedSessionId()}>
+            {sessionId => (
+              <LlmTrafficTab
+                sessionId={sessionId()}
+                loadAvailability={loadLlmTrafficAvailability}
+                selected={centerView() === 'raw-llm'}
+                onSelect={() => switchCenterView('raw-llm')}
+                class={`${CENTER_TAB_CLASS} ${
+                  centerView() === 'raw-llm' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+                }`}
+              />
+            )}
+          </Present>
+        </div>
       </div>
       <Show when={centerView() === 'terminal' && !terminalEnded()}>
         <button
@@ -1338,10 +1345,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
-                    classList={{ hidden: centerView() === 'terminal' }}
+                    classList={{ hidden: centerView() !== 'activity' }}
                     data-testid="center-view-activity-host"
-                    ref={hiddenWhen(() => centerView() === 'terminal')}
-                    aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                    ref={hiddenWhen(() => centerView() !== 'activity')}
+                    aria-hidden={centerView() !== 'activity' ? 'true' : undefined}
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
@@ -1386,6 +1393,19 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
+                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                      time it is shown and then kept, hidden, like the terminal. */}
+                  <Show when={rawLlmOpened()}>
+                    <div
+                      class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                      classList={{ hidden: centerView() !== 'raw-llm' }}
+                      ref={hiddenWhen(() => centerView() !== 'raw-llm')}
+                      aria-hidden={centerView() !== 'raw-llm' ? 'true' : undefined}
+                      data-testid="center-view-raw-llm"
+                    >
+                      <LlmTrafficPanel vm={rawLlm} />
+                    </div>
+                  </Show>
                   <Show when={terminalOpened()}>
                     <div
                       class="min-h-0 min-w-0 flex-1 overflow-auto"
@@ -1504,13 +1524,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context) and the text area stays mounted but hidden, so a
-                  half-typed instruction survives a switch.
+                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div
                   class="border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
-                  data-collapsed={centerView() === 'terminal' ? '' : undefined}
+                  data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >
                   <InstructionsCard
                     flush
@@ -1523,7 +1543,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       : {})}
                     submissionState={promptSubmissionState()}
                     showModelSelector={false}
-                    collapsed={centerView() === 'terminal'}
+                    collapsed={centerView() !== 'activity'}
                     leading={viewSwitch()}
                     center={usageGroup()}
                     composerControls={composerControls()}
