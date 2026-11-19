@@ -2368,6 +2368,16 @@ const DEVELOPER_AGENT_HOME_OVERRIDES: &[&str] = &[
 /// these (the ACP agent's isolated `HOME`) still wins for that agent; these are
 /// what everything else inherits instead of the developer's. See also
 /// [`DEVELOPER_AGENT_HOME_OVERRIDES`].
+///
+/// Two settings that are not under `HOME` come with it, so that a daemon an
+/// `ah` of the cell starts (the ACP client's event route starts one in the
+/// throwaway home) reaches no real host: the host's managed configuration is
+/// replaced by a file that does not exist
+/// ([`ah_test_private_daemon::no_managed_config`]; a test host's managed file
+/// declares a real fleet server to enroll in, which such a daemon dialled on
+/// `nixos-ci-bare-001`, 2026-11-18), and the account-limits collectors are
+/// confined to loopback, as the daemon namespaces of
+/// `tests/common/private_daemon.rs` are.
 fn hermetic_agent_home_env(root: &Path) -> anyhow::Result<Vec<(String, String)>> {
     let entries: [(&str, PathBuf); 5] = [
         ("HOME", root.to_path_buf()),
@@ -2376,22 +2386,32 @@ fn hermetic_agent_home_env(root: &Path) -> anyhow::Result<Vec<(String, String)>>
         ("XDG_STATE_HOME", root.join(".local/state")),
         ("XDG_CACHE_HOME", root.join(".cache")),
     ];
-    entries
+    // The values travel through `ah agent record --env` and sshd_config,
+    // neither of which takes whitespace.
+    let checked = |key: &str, path: &Path| -> anyhow::Result<(String, String)> {
+        let value = path.to_str().with_context(|| format!("non-UTF-8 {key} {}", path.display()))?;
+        anyhow::ensure!(
+            !value.contains(char::is_whitespace),
+            "isolated {key} must not contain whitespace: {value:?}"
+        );
+        Ok((key.to_string(), value.to_string()))
+    };
+    let mut env = entries
         .into_iter()
         .map(|(key, dir)| {
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("create isolated {key} {}", dir.display()))?;
-            let value =
-                dir.to_str().with_context(|| format!("non-UTF-8 {key} {}", dir.display()))?;
-            // The values travel through `ah agent record --env` and sshd_config,
-            // neither of which takes whitespace.
-            anyhow::ensure!(
-                !value.contains(char::is_whitespace),
-                "isolated {key} must not contain whitespace: {value:?}"
-            );
-            Ok((key.to_string(), value.to_string()))
+            checked(key, &dir)
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (managed_key, managed_file) = ah_test_private_daemon::no_managed_config(root);
+    let managed_file = managed_file.context("no_managed_config names a file")?;
+    env.push(checked(managed_key, &managed_file)?);
+    env.push((
+        ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV.to_string(),
+        "1".to_string(),
+    ));
+    Ok(env)
 }
 
 /// Give `cmd` (the local `ah agent record` of a real-agent cell) the throwaway
@@ -2400,7 +2420,13 @@ fn hermetic_agent_home_env(root: &Path) -> anyhow::Result<Vec<(String, String)>>
 /// carries ([`is_provider_endpoint_variable`]), so none reaches the agent
 /// through inheritance (SRS-AREQ1); the cell's own agent environment is
 /// checked separately ([`provider_endpoint_override`]).
-fn apply_isolated_home(cmd: &mut Command, isolated_home_env: &[(String, String)]) {
+///
+/// On Linux the chain also gets a runtime directory of its own
+/// ([`isolated_runtime_dir`]).
+fn apply_isolated_home(
+    cmd: &mut Command,
+    isolated_home_env: &[(String, String)],
+) -> anyhow::Result<()> {
     for key in DEVELOPER_AGENT_HOME_OVERRIDES {
         cmd.env_remove(key);
     }
@@ -2410,6 +2436,52 @@ fn apply_isolated_home(cmd: &mut Command, isolated_home_env: &[(String, String)]
         }
     }
     cmd.envs(isolated_home_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if cfg!(target_os = "linux") {
+        let home = isolated_home_env
+            .iter()
+            .find(|(key, _)| key == "HOME")
+            .map(|(_, home)| Path::new(home))
+            .context("the isolated home environment names no HOME")?;
+        cmd.env("XDG_RUNTIME_DIR", isolated_runtime_dir(home)?);
+    }
+    Ok(())
+}
+
+/// A Linux runtime directory (`XDG_RUNTIME_DIR`) under the cell's throwaway
+/// `home`, created owner-only as the runtime directory must be
+/// (<https://specifications.freedesktop.org/basedir-spec/latest/#variables>).
+///
+/// `ah agent start` removes `AH_HOME` and `AH_SOCKET_DIR` from what its
+/// children inherit, so a daemon the ACP client below it starts binds its
+/// task-manager socket at the per-user default, `$XDG_RUNTIME_DIR/ah/`
+/// (`issues/2026-11-18-the-acp-clients-daemon-client-route-loses-its-launchs-daemon-to-the-ah-home-scrub.org`).
+/// With the developer's runtime directory that daemon would unlink and take
+/// over the socket of the developer's own daemon, and every concurrent cell's
+/// daemon the same one
+/// (`issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org`).
+/// Only the local chain gets it; the remote side's sockets are the loopback
+/// session's own business.
+fn isolated_runtime_dir(home: &Path) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = home.join("run");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("create isolated XDG_RUNTIME_DIR {}", dir.display()))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("make {} owner-only", dir.display()))?;
+    Ok(dir)
+}
+
+/// The local chain's runtime directory is under the throwaway home and
+/// owner-only, so a daemon below it binds no socket in the developer's.
+#[test]
+fn isolated_runtime_dir_is_owner_only_under_the_home() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("isolated-home");
+    let dir = isolated_runtime_dir(&home).expect("runtime dir");
+    assert!(dir.starts_with(&home), "{}", dir.display());
+    let mode = std::fs::metadata(&dir).expect("runtime dir metadata").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
 }
 
 #[test]
@@ -2429,7 +2501,14 @@ fn hermetic_agent_home_env_points_every_home_under_the_root() {
             "{key} is isolated: {env:?}"
         );
     }
-    for (key, value) in &env {
+    let home_keys = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ];
+    for (key, value) in env.iter().filter(|(key, _)| home_keys.contains(&key.as_str())) {
         let dir = Path::new(value);
         assert!(
             dir.starts_with(&root),
@@ -2437,6 +2516,22 @@ fn hermetic_agent_home_env_points_every_home_under_the_root() {
         );
         assert!(dir.is_dir(), "{key}={value} exists");
     }
+    // The host's managed configuration is replaced by a file that does not
+    // exist, and the account-limits collectors stay on loopback.
+    let managed = env
+        .iter()
+        .find(|(key, _)| key == ah_test_private_daemon::MANAGED_CONFIG_ENV)
+        .map(|(_, value)| Path::new(value))
+        .expect("the managed configuration is isolated");
+    assert!(managed.starts_with(&root), "{}", managed.display());
+    assert!(!managed.exists(), "{} must not exist", managed.display());
+    assert!(
+        env.iter().any(
+            |(key, value)| key == ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV
+                && value == "1"
+        ),
+        "{env:?}"
+    );
 }
 
 #[test]
@@ -2659,7 +2754,7 @@ fn run_real_agent_recorded(
     let mut cmd = Command::new(&ah);
     // Every process of the chain inherits the cell's throwaway home, not the
     // developer's (see `hermetic_agent_home_env`).
-    apply_isolated_home(&mut cmd, isolated_home_env);
+    apply_isolated_home(&mut cmd, isolated_home_env)?;
     cmd.current_dir(workdir)
         .arg("agent")
         .arg("record")
@@ -2769,12 +2864,24 @@ fn run_real_agent_recorded(
     std::fs::write(
         &output_log_path,
         format!(
-            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\nruntime_log={}\nruntime_log_bytes={}\nwatchdog_triggered={watchdog_triggered}\nruntime_command_exec_refused={runtime_command_exec_refused}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\nruntime_log={}\nruntime_log_bytes={}\nwatchdog_triggered={watchdog_triggered}\nruntime_command_exec_refused={runtime_command_exec_refused}\noutlived_and_ended={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
             output.status,
             output.stdout.len(),
             output.stderr.len(),
             runtime_log_path.display(),
             runtime_log.len(),
+            // What the chain left running after `ah agent record` exited,
+            // ended by the watch before it returned (see
+            // `socket_watcher::output_with_socket_watch`).
+            socket_report.as_ref().map_or_else(
+                || "unknown".to_string(),
+                |report| report
+                    .outlived
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ),
@@ -6381,7 +6488,7 @@ fn run_native_real_agent_recorded(
     let mut cmd = Command::new(&ah);
     // Every process of the chain inherits the cell's throwaway home, not the
     // developer's (see `hermetic_agent_home_env`).
-    apply_isolated_home(&mut cmd, isolated_home_env);
+    apply_isolated_home(&mut cmd, isolated_home_env)?;
     cmd.current_dir(workdir)
         .arg("agent")
         .arg("record")

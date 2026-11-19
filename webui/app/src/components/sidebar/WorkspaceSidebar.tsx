@@ -545,7 +545,9 @@ function CampaignRow(props: {
 
 /**
  * One row of Active branches (`InitiativeNode`): a branch with its plans (the
- * plans' title, the branch name as a muted second line, a pie per campaign),
+ * branch name, then the plans' title as a muted second line, the operator,
+ * 2026-11-19: "let the top level item be an actual branch name"; a pie per
+ * campaign),
  * a branch with sessions and no plan (titled by its name, a pie only when a
  * session reports progress), or the sessions of a working directory with no
  * known branch. Its live sessions no campaign names nest under it, with the
@@ -561,6 +563,11 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   const lone = () => (sessions().length === 1 ? sessions()[0] : undefined);
   const active = () => (lone() ? [] : activeSessions(sessions()));
   const hasPlan = () => props.node.campaigns.length > 0;
+  // The branch, repo-qualified when ambiguous; a plan whose campaigns name no
+  // one branch keeps its title.
+  const branch = () => props.node.branchLabel ?? props.node.branch;
+  const primary = () => (kind() === 'plan' ? (branch() ?? props.node.title) : props.node.title);
+  const planTitle = () => (kind() === 'plan' && branch() ? props.node.title : undefined);
   const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
   const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
   // A plan-less branch draws a pie only when a session under it reports progress.
@@ -593,9 +600,9 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
         <Row
           node="initiative"
           id={props.node.id}
-          title={props.node.title}
+          title={primary()}
           bold={kind() !== 'workdir'}
-          mono={kind() === 'branch'}
+          mono={kind() === 'branch' || planTitle() !== undefined}
           class={kind() === 'workdir' ? '[&_[data-row-title]]:text-muted' : ''}
           holdsSelection={holds()}
           attrs={{ 'data-state': props.node.state, 'data-kind': kind() }}
@@ -646,14 +653,14 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
             </>
           }
           second={
-            <Show when={kind() === 'plan' && (props.node.branchLabel ?? props.node.branch)}>
-              {branch => (
+            <Show when={planTitle()}>
+              {title => (
                 <div
-                  class="truncate pl-[1.125rem] font-mono text-[10px] text-muted"
-                  title={`Branch ${branch()}`}
-                  data-testid="branch-name"
+                  class="truncate pl-[1.125rem] text-[10px] text-muted"
+                  title={`Plan: ${title()}`}
+                  data-testid="initiative-plan-title"
                 >
-                  {branch()}
+                  {title()}
                 </div>
               )}
             </Show>

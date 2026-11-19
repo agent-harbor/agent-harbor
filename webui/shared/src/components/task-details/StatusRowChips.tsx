@@ -21,7 +21,7 @@
  * alternative.
  */
 
-import { Index, Show, createEffect, createSignal, onCleanup, untrack } from 'solid-js';
+import { Index, Show, createEffect, createSignal, onCleanup, untrack, type JSX } from 'solid-js';
 
 import type { BreakdownRow, ContextBreakdownView } from '../../viewmodel/context-breakdown-vm.js';
 import type {
@@ -55,6 +55,19 @@ export interface StatusRowChipsProps {
   onShowRealCostChange: (value: boolean) => void;
   /** Words for a refused write of the choice. */
   preferenceError?: string | null | undefined;
+  /**
+   * Draw only the spend chips (cost and rate, which open the cost popup) or
+   * only the context chip, where a page splits them (the instructions card's
+   * bottom row: the spend at its left, the context at its right). Absent: all.
+   */
+  only?: 'spend' | 'context';
+  /**
+   * More of the cost popup, after its figures: the instructions card puts the
+   * choice of agents there (the operator, 2026-11-19: "The choice of agents is
+   * nested inside the popup menu for the money spend"). With it, a spend chip
+   * shows even before the session has a usage source (`$ —`).
+   */
+  costPopupExtra?: JSX.Element;
 }
 
 type PopupKind = 'cost' | 'context';
@@ -365,8 +378,29 @@ function ContextPopupBody(props: {
 
 let instanceCounter = 0;
 
+/** The spend chip shown before a usage source exists, when the cost popup has more to offer. */
+const NO_SPEND_CHIP: StatusChip = {
+  id: 'cost',
+  text: '$ —',
+  ariaLabel: 'Session cost: none yet. Open the cost popup and the choice of agents',
+};
+
 export function StatusRowChips(props: StatusRowChipsProps) {
   const id = `status-row-${++instanceCounter}`;
+  const chips = (): StatusChip[] => {
+    const shown = props.chips.filter(chip =>
+      props.only === 'spend'
+        ? POPUP_OF_CHIP[chip.id] === 'cost'
+        : props.only === 'context'
+          ? POPUP_OF_CHIP[chip.id] === 'context'
+          : true,
+    );
+    const spend = props.only !== 'context';
+    if (spend && props.costPopupExtra && !shown.some(chip => chip.id === 'cost')) {
+      return [NO_SPEND_CHIP, ...shown];
+    }
+    return shown;
+  };
   const popupId = (kind: PopupKind) => `${id}-${kind}-popup`;
 
   const [open, setOpen] = createSignal<{ kind: PopupKind; chip: StatusChipId } | null>(null);
@@ -393,8 +427,9 @@ export function StatusRowChips(props: StatusRowChipsProps) {
   createEffect(() => {
     const current = open();
     if (!current) return;
-    const content = current.kind === 'cost' ? props.costPopup : props.contextPopup;
-    if (!content || props.chips.length === 0) setOpen(null);
+    const content =
+      current.kind === 'cost' ? (props.costPopup ?? props.costPopupExtra) : props.contextPopup;
+    if (!content || chips().length === 0) setOpen(null);
   });
 
   // While a popup is open: it takes the focus, Esc and an outside click close it, and the
@@ -476,7 +511,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
   };
 
   return (
-    <Index each={props.chips}>
+    <Index each={chips()}>
       {chip => (
         <>
           <button
@@ -521,6 +556,14 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                     onShowRealCostChange={props.onShowRealCostChange}
                     preferenceError={props.preferenceError}
                   />
+                </Show>
+                <Show when={current.kind === 'cost' && props.costPopupExtra}>
+                  <div
+                    class={props.costPopup ? 'mt-3 border-t border-bdr-subtle pt-2' : ''}
+                    data-testid="cost-popup-extra"
+                  >
+                    {props.costPopupExtra}
+                  </div>
                 </Show>
                 <Show when={current.kind === 'context' && props.contextPopup}>
                   <ContextPopupBody

@@ -81,6 +81,12 @@ export interface SessionBreadcrumbsProps {
 // Helpers
 // =============================================================================
 
+/**
+ * The current crumb's dropdown: the task's session graph (the operator,
+ * 2026-11-19, kept for now with a clearer name).
+ */
+export const SESSIONS_OF_THIS_TASK = 'Sessions of this task';
+
 function ChevronSeparator(): JSX.Element {
   return (
     <svg
@@ -190,7 +196,10 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
               {/* Last: current session with SessionGraph dropdown */}
               <Show when={isLast() && !isEllipsis()}>
-                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-none">
+                {/* The title takes up to 40rem (the operator, 2026-11-19: "increase the
+                    maximum length of title in the breadcrumb significantly") and
+                    shrinks, truncating, only when the bar has no room for it. */}
+                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
                   {props.leading}
                   <button
                     onClick={e => {
@@ -198,16 +207,20 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       setIsDropdownOpen(!isDropdownOpen());
                     }}
                     class={`
-                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[22rem]
+                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[40rem]
                       ${session.isActive ? 'text-cyan-300 font-medium' : 'text-secondary'}
                       hover:bg-surface-hover cursor-pointer
                     `}
-                    title="Session navigator"
+                    title={SESSIONS_OF_THIS_TASK}
+                    aria-label={`${session.name}: ${SESSIONS_OF_THIS_TASK.toLowerCase()}`}
                     aria-expanded={isDropdownOpen()}
                     aria-haspopup="true"
                     data-testid={`breadcrumb-dropdown-${session.id}`}
                   >
-                    <span class="min-w-0 flex-1 truncate">{session.name}</span>
+                    {/* The name's own tooltip is the whole name, when truncated. */}
+                    <span class="min-w-0 flex-1 truncate" title={session.name}>
+                      {session.name}
+                    </span>
 
                     <Show when={session.compactionSegment}>
                       <span class="text-[9px] text-muted font-normal">

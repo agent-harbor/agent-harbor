@@ -25,6 +25,16 @@
  * end)` is the term), matching DOM selection and `String` indexing.
  */
 
+import {
+  FILTER_TERM,
+  canonicalFilterQuery,
+  desugarFilterTerm,
+  parseValues,
+  splitTerms,
+  type FilterQueryErrorCode,
+  type FilterSigil,
+} from './filter-language.js';
+
 /** The filter keys of the query language, in canonical serialization order. */
 export const HISTORY_QUERY_KEYS = [
   'kind',
@@ -52,20 +62,8 @@ export type HistoryOriginValue = (typeof HISTORY_ORIGIN_VALUES)[number];
 export const HISTORY_HAS_VALUES = ['citations', 'attachments'] as const;
 export type HistoryHasValue = (typeof HISTORY_HAS_VALUES)[number];
 
-/** Machine-readable error categories, one per rule a term can break. */
-export type HistoryQueryErrorCode =
-  /** `key:` names no key of the language. */
-  | 'unknown_key'
-  /** A value is not accepted by its key (enumeration, date, comma, stray quote). */
-  | 'invalid_value'
-  /** `key:` with nothing after it, or an empty comma alternative. */
-  | 'missing_value'
-  /** A quoted value is not closed before the end of the query. */
-  | 'unterminated_quote'
-  /** A leading `-` on a key other than `provider`. */
-  | 'negation_unsupported'
-  /** A comma list, or a repetition, of `after` or `before`. */
-  | 'single_value_key';
+/** Machine-readable error categories (the shared language's). */
+export type HistoryQueryErrorCode = FilterQueryErrorCode;
 
 export interface HistoryQuerySpan {
   /** Offset of the first character of the term (its `-`, if negated). */
@@ -89,11 +87,22 @@ export interface HistoryTextTerm extends HistoryQuerySpan {
 /** A recognized filter, rendered as a chip. */
 export interface HistoryFilterTerm extends HistoryQuerySpan {
   type: 'filter';
+  /** As typed (`@claude`). */
   text: string;
   key: HistoryQueryKey;
   negated: boolean;
   /** Normalized values: lower-cased for enumerations and `provider`. */
   values: string[];
+  /** The term in canonical form (`provider:claude` for `@claude`). */
+  canonical: string;
+  /** The shortcut it was typed with, if any. */
+  sigil?: FilterSigil;
+}
+
+/** A `?` still choosing a key (the operator's `?` rule): no search term, no error. */
+export interface HistoryPendingTerm extends HistoryQuerySpan {
+  type: 'pending';
+  text: string;
 }
 
 /** A term that breaks a rule; excluded from both filters and free text. */
@@ -103,7 +112,20 @@ export interface HistoryInvalidTerm extends HistoryQuerySpan {
   error: HistoryQueryError;
 }
 
-export type HistoryQueryTerm = HistoryTextTerm | HistoryFilterTerm | HistoryInvalidTerm;
+export type HistoryQueryTerm =
+  | HistoryTextTerm
+  | HistoryFilterTerm
+  | HistoryInvalidTerm
+  | HistoryPendingTerm;
+
+/**
+ * The history's shortcuts (amended 2026-11-19): `@` is the provider, the
+ * agent or chat service (`@claude` = `provider:claude`). The history has no
+ * branch, plan, priority or status, so `#` and `!` are free text there.
+ * Negation (`-`) stays `provider`'s alone: the history route can exclude
+ * providers only (`not_provider`).
+ */
+export const HISTORY_SIGILS: Partial<Record<FilterSigil, HistoryQueryKey>> = { '@': 'provider' };
 
 /** A resolved `after:` or `before:` bound. */
 export interface HistoryDateBound {
@@ -173,137 +195,13 @@ export function emptyHistoryFilters(): HistoryFilters {
 // Tokenizer
 // =============================================================================
 
-const WHITESPACE = /\s/;
-
-interface RawTerm extends HistoryQuerySpan {
-  text: string;
-}
-
-/**
- * Splits the input into terms at whitespace outside double quotes. Inside
- * quotes a backslash escapes the next character, so `\"` does not close the
- * quote. A quote left open extends its term to the last non-whitespace
- * character of the input.
- */
-function splitTerms(input: string): RawTerm[] {
-  const terms: RawTerm[] = [];
-  const length = input.length;
-  let i = 0;
-  while (i < length) {
-    while (i < length && WHITESPACE.test(input.charAt(i))) i++;
-    if (i >= length) break;
-    const start = i;
-    let inQuote = false;
-    while (i < length) {
-      const ch = input.charAt(i);
-      if (inQuote) {
-        if (ch === '\\' && i + 1 < length) {
-          i += 2;
-          continue;
-        }
-        if (ch === '"') inQuote = false;
-      } else {
-        if (WHITESPACE.test(ch)) break;
-        if (ch === '"') inQuote = true;
-      }
-      i++;
-    }
-    // An open quote ran to the end of the input; trailing whitespace is not
-    // part of the term, so the span and the free text stay stable when the
-    // query is re-serialized (which drops trailing whitespace).
-    let end = i;
-    while (inQuote && end > start && WHITESPACE.test(input.charAt(end - 1))) end--;
-    terms.push({ start, end, text: input.slice(start, end) });
-  }
-  return terms;
-}
-
 /**
  * A filter term is an optional `-`, then a key (a letter followed by letters,
  * digits or `_`), then `:`. Anything else — including a term starting with a
  * quote, or with a digit like `12:30` — is free text.
  */
-const FILTER_TERM = /^(-?)([A-Za-z][A-Za-z0-9_]*):/;
 
 type TermFailure = { code: HistoryQueryErrorCode; message: string };
-type ValuesResult = { ok: true; values: string[] } | ({ ok: false } & TermFailure);
-
-/**
- * Parses the value part of a filter term (after `key:`) into its comma
- * alternatives. An alternative is a run of characters other than `,` and `"`,
- * or a double-quoted string with `\"` and `\\` escapes.
- *
- * A comma inside a value is rejected rather than accepted: the REST API
- * receives alternatives comma-joined, so a value containing one could not be
- * transmitted unambiguously (recorded in the spec).
- */
-function parseValues(key: string, text: string): ValuesResult {
-  const values: string[] = [];
-  const length = text.length;
-  let i = 0;
-  for (;;) {
-    let value = '';
-    if (text.charAt(i) === '"') {
-      i++;
-      let closed = false;
-      while (i < length) {
-        const ch = text.charAt(i);
-        if (ch === '\\' && i + 1 < length) {
-          value += text.charAt(i + 1);
-          i += 2;
-          continue;
-        }
-        if (ch === '"') {
-          closed = true;
-          i++;
-          break;
-        }
-        value += ch;
-        i++;
-      }
-      if (!closed) {
-        return { ok: false, code: 'unterminated_quote', message: `Unclosed quote in ${key}:` };
-      }
-      if (i < length && text.charAt(i) !== ',') {
-        return {
-          ok: false,
-          code: 'invalid_value',
-          message: `Unexpected text after the closing quote in ${key}:`,
-        };
-      }
-      if (value.includes(',')) {
-        return {
-          ok: false,
-          code: 'invalid_value',
-          message: `A ${key} value cannot contain a comma`,
-        };
-      }
-    } else {
-      while (i < length && text.charAt(i) !== ',') {
-        const ch = text.charAt(i);
-        if (ch === '"') {
-          return {
-            ok: false,
-            code: 'invalid_value',
-            message: `Quote a ${key} value as a whole: ${key}:"…"`,
-          };
-        }
-        value += ch;
-        i++;
-      }
-    }
-    if (value.trim() === '') {
-      return { ok: false, code: 'missing_value', message: `Empty ${key} value` };
-    }
-    values.push(value);
-    if (i >= length) return { ok: true, values };
-    // text.charAt(i) is a comma: another alternative follows.
-    i++;
-    if (i >= length) {
-      return { ok: false, code: 'missing_value', message: `Empty ${key} value after the comma` };
-    }
-  }
-}
 
 // =============================================================================
 // Dates in the viewer's time zone
@@ -625,13 +523,19 @@ export function parseHistoryQuery(
   const freeWords: string[] = [];
 
   for (const raw of splitTerms(input)) {
-    const match = FILTER_TERM.exec(raw.text);
+    // The shortcuts: `?`, `?key:`, `@` and the `-` before them.
+    const term = desugarFilterTerm(raw.text, HISTORY_SIGILS);
+    if (term.kind === 'pending') {
+      terms.push({ type: 'pending', ...raw });
+      continue;
+    }
+    const match = FILTER_TERM.exec(term.text);
     if (!match) {
       terms.push({ type: 'text', ...raw });
       freeWords.push(raw.text);
       continue;
     }
-    const result = parseFilterTerm(match, raw.text, filters, now, timeZone);
+    const result = parseFilterTerm(match, term.text, filters, now, timeZone);
     if (result.ok) {
       applyFilter(filters, result);
       terms.push({
@@ -640,6 +544,8 @@ export function parseHistoryQuery(
         key: result.key,
         negated: result.negated,
         values: result.values,
+        canonical: term.text,
+        ...(term.sigil ? { sigil: term.sigil } : {}),
       });
     } else {
       const error: HistoryQueryError = {
@@ -757,4 +663,15 @@ export function historyQueryToRestParams(
   set('has', filters.has);
   if (options.limit !== undefined) params['limit'] = String(options.limit);
   return params;
+}
+
+/**
+ * The query in canonical form (`@claude` → `provider:claude`, `?kind:chat` →
+ * `kind:chat`, a lone `?` dropped): what the box shows once it loses focus.
+ */
+export function canonicalHistoryQuery(
+  input: string,
+  options: HistoryQueryParseOptions = {},
+): string {
+  return canonicalFilterQuery(input, parseHistoryQuery(input, options).terms);
 }

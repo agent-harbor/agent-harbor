@@ -26,6 +26,14 @@
   outside the tested range and the cell fails as =version_outside_range=.
   Either way the cell's result depends on the host, not on the tree.
 
+  Seen on 2026-11-18 (M2 P10, origin/agents e6e5ebacd2 + P10): the host
+  user's profile had moved to Muse Code 1.4.15 (=1.4.15-R8339.1=), and the
+  Muse cell failed inside =nix develop= as
+  =GAP Muse version_outside_range: version 1.4.15 is outside the tested range
+  of muse/native_cli@1.4.14..=1.4.14= (11 of 12 passed, exit 100). With
+  =/nix/store/12h66bq78xs27xzcacnl6c593i7jyq2v-muse-code-1.4.14-R7309.1/bin=
+  first on =PATH= the same command passed 12/12.
+
 * Expected
 
   Not specified. No spec says which binaries the matrix may run. The other

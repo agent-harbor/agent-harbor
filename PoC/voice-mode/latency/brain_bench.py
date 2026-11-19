@@ -120,10 +120,12 @@ re-applies it.
 
 With --browser the conversations are paced like a person's (the operator's
 approval of the browser runs, 2026-11-18, Zahary Karadjov): before every
-conversation after the first, the bench waits a uniformly random number of
-seconds in --pace MIN-MAX (default PROVIDER_PACE for chatgpt and grok, 0-0
-for local-test), and only then the load guard's wait for a ready host. The
-export records the range (`pace`) and each run's pause (`paused_s`).
+conversation after the stamp's first, the bench waits a uniformly random
+number of seconds in --pace MIN-MAX (default PROVIDER_PACE for chatgpt and
+grok, 0-0 for local-test), and only then the load guard's wait for a ready
+host. A bench resumed on the same --stamp pauses before its own first
+conversation too, as the stamp has earlier ones. The export records the
+range (`pace`) and each run's pause (`paused_s`).
 """
 
 # cspell:ignore utts getloadavg ncpu
@@ -615,6 +617,13 @@ def accepted_runs(out, stamp):
     return found
 
 
+def stamp_conversations(out, stamp):
+    """How many conversations of `stamp` the cache holds: its runs and its
+    rejected attempts, the records export reads (and check_brain_results'
+    check_pace orders), whether a run was accepted or not."""
+    return sum(1 for d in (out / "runs", out / "runs" / "rejected") for _ in d.glob(f"{stamp}-brain-*.json"))
+
+
 def last_attempt(out, name):
     rejected = out / "runs" / "rejected"
     return max((int(p.stem.rsplit("-a", 1)[1]) for p in rejected.glob(f"{name}-a*.json")), default=0)
@@ -656,13 +665,15 @@ def bench_runs(args):
     done = accepted_runs(args.out, args.stamp)
     everyday = isinstance(threshold, guard.EverydayThreshold)
     pace = pace_of(args)
-    conversations = 0
+    # Resumed on the same --stamp (after exit 5, or any rerun), the bench
+    # continues the stamp's export: its first conversation is paced too.
+    conversations = stamp_conversations(args.out, args.stamp)
     for variant, utt, k in plan(args.repeat, cases_of(args), alternate=everyday):
         name = run_name(args.stamp, variant, utt, k)
         if name in done:
             continue
         for attempt in range(last_attempt(args.out, name) + 1, last_attempt(args.out, name) + args.attempts + 1):
-            # Paced like a person: a pause before every conversation after the first, then the load guard.
+            # Paced like a person: a pause before every conversation after the stamp's first, then the load guard.
             paused = None if pace is None else (pause(pace) if conversations else 0.0)
             conversations += 1
             try:

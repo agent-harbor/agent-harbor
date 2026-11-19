@@ -107,6 +107,14 @@ import {
  * Props for the ActivityTimeline component.
  */
 export interface ActivityTimelineProps {
+  /**
+   * The agent's display name (its model, else its agent), the sender of the
+   * agent's rows: the April chat-style feed (specs/WebUI-PRD.md, "Cards use a
+   * chat-style layout with sender avatar and name"), "Opus 4.7 · edited 3
+   * files". Absent: each row is headed by its type label (EDITED, RAN).
+   * The operator's rows are "You".
+   */
+  agentName?: string | undefined;
   /** Session ID to subscribe to for SSE events; explicit undefined clears route ownership. */
   sessionId?: string | undefined;
   /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
@@ -152,6 +160,8 @@ export interface ActivityTimelineProps {
  * Props for the ActivityTimelineView component (pure presentational).
  */
 export interface ActivityTimelineViewProps {
+  /** The sender of the agent's rows (see ActivityTimelineProps). */
+  agentName?: string | undefined;
   /** Session ID represented by this timeline; explicit undefined denotes no focused session. */
   sessionId?: string | undefined;
   /** The timeline ViewModel instance */
@@ -346,8 +356,13 @@ function renderCardContent(
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>,
   onOpenFileLink?: OpenFileLinkHandler,
   questionsResolved?: boolean,
+  row: { index?: number; agentName?: string | undefined } = {},
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
+  // The chat-style row: the agent's name heads its rows, and every other row
+  // gets a faint tint, so the feed reads as a transcript (April design).
+  const index = row.index;
+  const sender = row.agentName;
   const content = card.content as Record<string, unknown>;
   const linkSpans = content['linkSpans'] as LinkSpan[] | undefined;
 
@@ -358,7 +373,9 @@ function renderCardContent(
         thought: thoughtText,
         timestamp,
         isDimmed,
+        index,
       };
+      if (sender !== undefined) thoughtProps.senderName = sender;
       if (linkSpans !== undefined) thoughtProps.linkSpans = linkSpans;
       if (onOpenFileLink !== undefined) thoughtProps.onOpenFileLink = onOpenFileLink;
       return <ThoughtCard {...thoughtProps} />;
@@ -384,7 +401,9 @@ function renderCardContent(
         timestamp,
         isDimmed,
         isRunning,
+        index,
       };
+      if (sender !== undefined) ranProps.senderName = sender;
       if (output) ranProps.output = output;
       if (exitCode !== undefined) ranProps.exitCode = exitCode;
       if (pipelineStages !== undefined) ranProps.pipelineStages = pipelineStages;
@@ -407,7 +426,15 @@ function renderCardContent(
         linesAdded: f.additions,
         linesRemoved: f.deletions,
       }));
-      return <EditedCard files={editedFiles} timestamp={timestamp} isDimmed={isDimmed} />;
+      return (
+        <EditedCard
+          files={editedFiles}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+          {...(sender !== undefined ? { senderName: sender } : {})}
+        />
+      );
     }
 
     case 'read': {
@@ -421,13 +448,27 @@ function renderCardContent(
         path: f.path,
         ...(f.lineRange ? { startLine: f.lineRange.start, endLine: f.lineRange.end } : {}),
       }));
-      return <ReadCard files={readFiles} timestamp={timestamp} isDimmed={isDimmed} />;
+      return (
+        <ReadCard
+          files={readFiles}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+          {...(sender !== undefined ? { senderName: sender } : {})}
+        />
+      );
     }
 
     case 'deleted': {
       const files = (content['files'] as Array<{ path: string }>) ?? [];
       return (
-        <DeletedCard files={files.map(f => f.path)} timestamp={timestamp} isDimmed={isDimmed} />
+        <DeletedCard
+          files={files.map(f => f.path)}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+          senderName={sender}
+        />
       );
     }
 
@@ -443,6 +484,7 @@ function renderCardContent(
         content: message,
         inputType,
         timestamp,
+        index,
       };
       if (isDimmed) userProps.isDimmed = isDimmed;
       if (userName !== undefined) userProps.userName = userName;
@@ -453,7 +495,14 @@ function renderCardContent(
 
     case 'completed': {
       const summary = (content['summary'] as string) ?? 'Task completed';
-      return <TaskCompletedCard summary={summary} timestamp={timestamp} isDimmed={isDimmed} />;
+      return (
+        <TaskCompletedCard
+          summary={summary}
+          timestamp={timestamp}
+          isDimmed={isDimmed}
+          index={index}
+        />
+      );
     }
 
     case 'plan': {
@@ -928,7 +977,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         aria-label="Agent activity timeline"
         tabIndex={0}
         class={`
-          min-w-0 flex-1 space-y-3 overflow-y-auto overflow-x-hidden p-2 sm:space-y-4 sm:p-4
+          min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-2
           focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50 focus-visible:ring-inset
         `}
         classList={{
@@ -1015,6 +1064,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                       props.onOpenFileLink,
                       props.questionsResolved,
+                      { index, agentName: props.agentName },
                     )}
                   </div>
                 );
@@ -1069,6 +1119,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     props.onAnswerQuestion ? handleAnswerQuestion : undefined,
                     props.onOpenFileLink,
                     props.questionsResolved,
+                    { index, agentName: props.agentName },
                   )}
                 </div>
               );
@@ -1489,6 +1540,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     <div class="flex flex-col h-full">
       <div class="flex-1 min-h-0">
         <ActivityTimelineView
+          agentName={props.agentName}
           sessionId={props.sessionId}
           leading={props.leading}
           timeline={timeline()}
