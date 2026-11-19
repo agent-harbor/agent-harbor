@@ -74,8 +74,9 @@ pub struct LauncherImage {
     pub arch: CpuArch,
     /// Default machine type for this image.
     pub default_machine_type: &'static str,
-    /// What the template resolves to an image: an SSM parameter path (AWS) or
-    /// a GCE image-family name (GCP).
+    /// What the template resolves to an image: an SSM parameter path (AWS), a
+    /// GCE image-family name (GCP), a community-gallery image-definition path
+    /// (Azure) or an OCI custom-image display name.
     pub image_ref: &'static str,
 }
 
@@ -112,6 +113,35 @@ pub const LAUNCHER_IMAGES: &[LauncherImage] = &[
         default_machine_type: "t2a-standard-2",
         image_ref: "agent-harbor-oss-hub-arm64",
     },
+    // Azure: Gen2 / Trusted Launch capable sizes; the Community Gallery image
+    // definition holds one architecture, so there are two definitions
+    // (amended M4). The gallery's public name is provisional.
+    LauncherImage {
+        platform: Platform::Azure,
+        arch: CpuArch::X86_64,
+        default_machine_type: "Standard_B2s_v2",
+        image_ref: "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub/Versions/latest",
+    },
+    LauncherImage {
+        platform: Platform::Azure,
+        arch: CpuArch::Arm64,
+        default_machine_type: "Standard_D2ps_v5",
+        image_ref: "/CommunityGalleries/agent-harbor-images/Images/AgentHarborOssHub-arm64/Versions/latest",
+    },
+    // OCI: the shape decides the architecture; the custom image is looked up
+    // by display name in the stack's compartment (an OCID is per region).
+    LauncherImage {
+        platform: Platform::Oci,
+        arch: CpuArch::X86_64,
+        default_machine_type: "VM.Standard.E4.Flex",
+        image_ref: "agent-harbor-oss-hub-x86_64",
+    },
+    LauncherImage {
+        platform: Platform::Oci,
+        arch: CpuArch::Arm64,
+        default_machine_type: "VM.Standard.A1.Flex",
+        image_ref: "agent-harbor-oss-hub-arm64",
+    },
 ];
 
 /// The image a launcher for `platform` and `arch` boots, if one is mapped.
@@ -121,11 +151,15 @@ pub fn launcher_image(platform: Platform, arch: CpuArch) -> Option<&'static Laun
 
 /// The block device the data volume appears as, by platform. AWS exposes the
 /// `/dev/sdf` attachment as a symlink (an NVMe device on Nitro instances);
-/// GCP exposes a stable `google-<device_name>` link.
+/// GCP exposes a stable `google-<device_name>` link; Azure's udev rules link a
+/// data disk by its LUN (`lun = 0`); an OCI paravirtualized attachment made
+/// with `device = "/dev/oracleoci/oraclevdb"` appears under that name.
 pub fn default_data_volume_device(platform: Platform) -> Option<&'static str> {
     match platform {
         Platform::Aws => Some("/dev/sdf"),
         Platform::Gcp => Some("/dev/disk/by-id/google-ah-data"),
+        Platform::Azure => Some("/dev/disk/azure/scsi1/lun0"),
+        Platform::Oci => Some("/dev/oracleoci/oraclevdb"),
         _ => None,
     }
 }
@@ -383,6 +417,8 @@ impl LauncherParams {
         let method = match platform {
             Platform::Aws => EnrollmentMethod::IidAws,
             Platform::Gcp => EnrollmentMethod::IidGcp,
+            Platform::Azure => EnrollmentMethod::IidAzure,
+            Platform::Oci => EnrollmentMethod::IidOci,
             other => return Err(LauncherError::NoLauncher(other.id())),
         };
         Ok(BootstrapPayload::new(
@@ -499,7 +535,7 @@ pub fn render_launcher_cloud_config(
 }
 
 /// Render the launcher's UserData in the platform's carrier form (base64 on
-/// AWS, plain UTF-8 on GCP).
+/// AWS, Azure and OCI, plain UTF-8 on GCP).
 pub fn render_launcher_user_data(
     platform: Platform,
     params: &LauncherParams,
@@ -577,6 +613,18 @@ mod tests {
                 "tls.internalCa.extraSans"
             ]
         );
+    }
+
+    #[test]
+    fn azure_and_oci_launchers_are_mapped() {
+        for (platform, method) in [(Platform::Azure, "iid_azure"), (Platform::Oci, "iid_oci")] {
+            for arch in [CpuArch::X86_64, CpuArch::Arm64] {
+                assert!(launcher_image(platform, arch).is_some());
+            }
+            assert!(default_data_volume_device(platform).is_some());
+            let doc = render_launcher_cloud_config(platform, &base()).unwrap();
+            assert!(doc.contains(method), "{doc}");
+        }
     }
 
     #[test]

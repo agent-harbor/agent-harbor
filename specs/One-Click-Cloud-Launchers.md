@@ -458,7 +458,7 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
   - VPC firewall rules for TCP `22` (a required source range), `80`/`443` and UDP `9443`. A
     static external address is reserved and given to the instance for the same reason as on AWS.
 
-### First-boot UserData (AWS and GCP)
+### First-boot UserData (AWS, GCP, Azure and OCI)
 
 The launcher passes the instance a cloud-config document (AWS `UserData`, GCE `user-data`
 metadata) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
@@ -467,7 +467,7 @@ writes:
 
 - `/var/lib/ah/bootstrap.json`: the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md §2).
   The hub is its own server, so the payload enrolls over loopback (`https://127.0.0.1`, fleet
-  `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp`), an
+  `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp` / `iid_azure` / `iid_oci`), an
   empty TLS pin (the hub's certificate does not exist yet), tenant `self-hosted`, project
   `default`, and the operator's SSH public key as the creator credential (user `admin`, limited
   to the SSH source CIDR).
@@ -494,15 +494,32 @@ Operator-supplied certificates are given as file paths only; fetching them from 
 ### 3. Microsoft Azure
 
 - **Artifacts**:
-  - Azure Community Gallery image (`AgentHarborOssHub`, Gen2 VM `x86_64` and `arm64`).
+  - Azure Community Gallery image definitions `AgentHarborOssHub` (`x86_64`) and
+    `AgentHarborOssHub-arm64` (Gen2 VM; amended M4: a gallery image definition holds one
+    architecture, so there are two; the gallery's public name `agent-harbor-images` is
+    provisional).
   - ARM / Bicep template: `packaging/cloud-launchers/azure/main.bicep` and compiled
-    `packaging/cloud-launchers/azure/main.json` powering the **Deploy to Azure** 1-click
-    portal button.
+    `packaging/cloud-launchers/azure/azuredeploy.json` (amended M4: the file name the Deploy to
+    Azure button's `templateUri` points at) powering the **Deploy to Azure** 1-click portal
+    button.
   - Terraform module: `packaging/cloud-launchers/terraform/azure/`.
 - **Provisioned Resources**:
-  - Azure Linux VM (`Standard_B2s_v2` / `Standard_D2s_v5`) with Trusted Launch.
-  - Managed Disk (`Premium_LRS`, `100 GiB`, `lun = 0`) mounted at `/var/lib/ah`.
-  - Network Security Group + Standard Static Public IP + optional Azure DNS label.
+  - Azure Linux VM (`Standard_B2s_v2` default, `x86_64`; `Standard_D2s_v5`, or the Ampere
+    `Standard_D2ps_v5` with the arm64 image) with Trusted Launch (Secure Boot + vTPM) and
+    password login disabled. The admin account is `azureuser` (amended M4: Azure reserves
+    `admin`); the first-boot payload's `admin` break-glass user is created in the guest.
+  - Managed Disk (`Premium_LRS`, `100 GiB`, `lun = 0`) of its own, attached with
+    `deleteOption: Detach`, seen in the guest as `/dev/disk/azure/scsi1/lun0` and mounted at
+    `/var/lib/ah`. Retention: deleting the VM keeps the disk and the Terraform module sets
+    `prevent_destroy`; deleting the resource group deletes the disk (amended M4: the template
+    says so beside the disk and asks to delete the VM, not the group).
+  - Network Security Group (TCP `22` from the required `SshCidr`, `80`, `443`, UDP `9443`) +
+    Standard Static Public IP + optional Azure DNS label.
+  - The first-boot document is the VM's `customData` (base64). The Public IP's address is
+    known when the VM is created, so it leads `AH_TLS_SANS` as on AWS and GCP. Bicep has no
+    pattern constraint, so the Bicep/ARM template rejects values containing characters that
+    could break out of the document (a denylist, failing the deployment while it is evaluated);
+    the Terraform module uses the same allowlists as the other clouds.
 
 ### 4. Hetzner Cloud
 
@@ -531,13 +548,28 @@ Operator-supplied certificates are given as file paths only; fetching them from 
 
 - **Artifacts**:
   - OCI Resource Manager Stack archive (`packaging/cloud-launchers/oci/stack.zip` built from
-    `packaging/cloud-launchers/oci/main.tf` and `schema.yaml`) powering the **Deploy to Oracle
-    Cloud** 1-click button.
+    `packaging/cloud-launchers/oci/main.tf`, `schema.yaml` and a copy of
+    `packaging/cloud-launchers/terraform/oci/` as `module/`; amended M4: the resources live once,
+    in the module, and `main.tf` is the stack's thin root) powering the **Deploy to Oracle
+    Cloud** 1-click button. `schema.yaml` renders the Console form: dropdowns for the
+    compartment, the shape and the SSH public key, and an optional public domain with the
+    ACME email.
   - Supports `VM.Standard.A1.Flex` (`arm64`, 2–4 OCPUs, 12–24 GiB RAM — compatible with OCI Always
-    Free tier) and `VM.Standard.E4.Flex` (`x86_64`).
+    Free tier) and `VM.Standard.E4.Flex` (`x86_64`, the default). The image is the custom image
+    `agent-harbor-oss-hub-x86_64` or `agent-harbor-oss-hub-arm64` (looked up by display name in
+    the compartment, or given as an OCID; provisional until the image pipeline publishes it).
 - **Provisioned Resources**:
-  - Compute instance + Block Volume (`100 GiB` paravirtualized attachment mounted at `/var/lib/ah`) +
-    VCN + Internet Gateway + Security List opening TCP `22`, `80`, `443`, and UDP `9443`.
+  - Compute instance + Block Volume (`100 GiB`, at least `50 GiB`, paravirtualized attachment
+    at `/dev/oracleoci/oraclevdb`, mounted at `/var/lib/ah`) + VCN + Internet Gateway + Security
+    List opening TCP `22` (a required source range), `80`, `443`, and UDP `9443`. The Terraform
+    module sets `prevent_destroy` on the volume (a Resource Manager Destroy job therefore
+    refuses until the volume is removed from state on purpose); terminating the instance never
+    removes it.
+  - The first-boot document is the instance's `user_data` metadata (base64). OCI assigns the
+    public address after launch and offers no way to name it in advance, so it cannot lead
+    `AH_TLS_SANS` as on the other clouds (amended M4): the certificate covers the public address
+    only when it is listed in `tls_extra_sans` (a reserved public IP the operator created and
+    assigned), and a public domain with ACME needs no address at all.
 
 ---
 

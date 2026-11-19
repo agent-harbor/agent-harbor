@@ -310,28 +310,46 @@
 
 ** M4: Microsoft Azure (ARM/Bicep Deploy-to-Azure + Terraform) and Oracle Cloud (OCI Resource Manager Stack) launchers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author =packaging/cloud-launchers/azure/main.bicep=, compiled =packaging/cloud-launchers/azure/azuredeploy.json=, and =packaging/cloud-launchers/terraform/azure/= provisioning a Trusted Launch Linux VM, Premium LRS Managed Disk at =/var/lib/ah=, NSG, and Public IP.
-    - [ ] Author =packaging/cloud-launchers/oci/main.tf=, =packaging/cloud-launchers/oci/schema.yaml=, and =packaging/cloud-launchers/terraform/oci/= supporting both =VM.Standard.A1.Flex= (=arm64= Always Free compatible) and =VM.Standard.E4.Flex= (=x86_64=) with an attached Block Volume at =/var/lib/ah=.
+    - [X] Author =packaging/cloud-launchers/azure/main.bicep=, compiled =packaging/cloud-launchers/azure/azuredeploy.json=, and =packaging/cloud-launchers/terraform/azure/= provisioning a Trusted Launch Linux VM, Premium LRS Managed Disk at =/var/lib/ah=, NSG, and Public IP.
+    - [X] Author =packaging/cloud-launchers/oci/main.tf=, =packaging/cloud-launchers/oci/schema.yaml=, and =packaging/cloud-launchers/terraform/oci/= supporting both =VM.Standard.A1.Flex= (=arm64= Always Free compatible) and =VM.Standard.E4.Flex= (=x86_64=) with an attached Block Volume at =/var/lib/ah=.
 
 *** Verification
     - test_name: test_azure_and_oci_cloud_launcher_templates_validate
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: Azure ARM/Bicep and OCI Resource Manager stack templates validate schema invariants, persistent disk attachment at /var/lib/ah, and security rules for TCP 80/443 and UDP 9443
-      status: pending
+      status: passing (2026-11-19, just test-rust-package-focused ah-cloud-bootstrap, as a capped systemd-run --user unit: 37 tests run, 37 passed, including this test, test_aws_and_gcp_cloud_launcher_templates_validate and the launcher unit test azure_and_oci_launchers_are_mapped. The test uses real JSON (serde_json), YAML (serde_yaml) and HCL (hcl-rs) parsers and structural assertions; Azure customData and the Azure and OCI user-data templates are compared with the crate-rendered document in two scenarios; UserData under 4 KiB. Review found and fixed one defect the test had not covered: the Bicep denylist rejected '=' in the SSH key, which refused ECDSA keys (base64 padding); the key now has its own denylist, asserted by the test. Mutation check by the reviewer: the OCI security list's UDP 9443 changed to 9444 failed this test, restored. opentofu tofu fmt -check -recursive on packaging/cloud-launchers was reported clean by the implementer. NOT run: bicep build (CLI unavailable; azuredeploy.json hand-generated), terraform validate, ARM what-if, Resource Manager validation, any deployment to Azure or OCI; see Implementation Notes)
 
 *** Implementation Details
     - Provide =schema.yaml= in =packaging/cloud-launchers/oci/= so the OCI Console renders human-friendly dropdowns for shape, compartment, SSH public key, and optional public domain.
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Provider-Specific 1-Click Launchers (3. Microsoft Azure, 6. Oracle Cloud Infrastructure); First-boot UserData (heading and instance-identity methods)
+      summary: Azure: the compiled template is azuredeploy.json (was main.json); the gallery has two image definitions (AgentHarborOssHub, AgentHarborOssHub-arm64) because one holds one architecture; the admin account is azureuser because Azure reserves admin; the data disk is its own Premium_LRS disk attached at LUN 0 with deleteOption Detach (retained when the VM is deleted, lost with the resource group; Terraform prevent_destroy) and appears as /dev/disk/azure/scsi1/lun0; the first-boot document is customData; the Bicep template rejects unsafe characters with a denylist because Bicep has no pattern constraint. OCI: stack.zip is main.tf and schema.yaml plus a copy of terraform/oci as module/ (the resources live once, in the module); E4.Flex is the default; the image is looked up by display name or given as an OCID; the volume attaches paravirtualized at /dev/oracleoci/oraclevdb with prevent_destroy; OCI assigns the public address after launch, so it cannot lead AH_TLS_SANS and the certificate covers it only when listed in tls_extra_sans. First-boot UserData now names Azure and OCI and iid_azure / iid_oci.
+      commits: pending
+      approval: pending (the Azure and OCI amendments await human approval; M4 stays partially_completed until they are approved and the templates are validated with the real tools or on the real clouds)
+
+*** Implementation Notes
+    - =LauncherParams= gained Azure and OCI: =bootstrap_payload= (=iid_azure=, =iid_oci=), =default_data_volume_device= (=/dev/disk/azure/scsi1/lun0=, =/dev/oracleoci/oraclevdb=) and four =LAUNCHER_IMAGES= rows; =launcher.rs= has a unit test for them. The Azure and OCI Terraform user-data templates are the GCP one with the method and device changed; Azure =customData= and OCI =user_data= are =base64encode(templatefile(...))=.
+    - The Bicep CLI is not available offline (the nixpkgs =bicep= needs a from-source dotnet build, which was cancelled), so =azuredeploy.json= was generated by hand from =main.bicep= (a throwaway script embedding the Bicep document verbatim), NOT compiled. The test checks the two agree: the same parameters, the byte-identical embedded document, the same substitution chain and the same security rules; recompiling with =bicep build main.bicep --outfile azuredeploy.json= is the first thing to do where the CLI exists.
+    - Known limits. (1) Nothing was run against Azure or OCI; no =terraform validate=, =bicep build=, ARM what-if or Resource Manager validation result is claimed (the test uses real JSON, YAML and HCL parsers and structural assertions only; =tofu fmt -check= on the three Terraform trees is the only tool run). (2) The Bicep restricted-charset guard relies on =if= evaluating only the taken branch and on =int()= of a non-number failing the deployment; this is unverified against Azure. (3) =oci/main.tf= is the stack root and references =./module=; no script builds =stack.zip= (the release pipeline, M6, does), so =oci/= alone does not =terraform validate=. (4) The data disk and volume attach after the VM or instance exists in the Terraform modules (and OCI's attachment is a separate resource in any case), so cloud-init's =fs_setup= may run before the device appears; as on AWS, that ordering is image work. (5) Image names (gallery =agent-harbor-images=, the OCI custom image names) are provisional. (6) Azure =customData= needs the image's provisioning agent or cloud-init to read it; the NixOS image does not exist yet.
 
 *** Key Source Files
     - crates/ah-cloud-vm/src/azure.rs
     - crates/ah-cloud-vm/src/oci.rs
     - crates/ah-cloud-bootstrap/src/platforms.rs
+    - crates/ah-cloud-bootstrap/src/launcher.rs
+    - crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+    - packaging/cloud-launchers/azure/
+    - packaging/cloud-launchers/oci/
+    - packaging/cloud-launchers/terraform/azure/
+    - packaging/cloud-launchers/terraform/oci/
 
 ** M5: Hetzner Cloud (cloud-init + Terraform) and DigitalOcean (1-Click Droplet image + Terraform) launchers
    :PROPERTIES:
