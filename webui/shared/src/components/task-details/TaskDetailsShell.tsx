@@ -483,7 +483,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
       ref={root}
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
       data-expanded={props.expanded ?? undefined}
     >
@@ -545,7 +545,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
 function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >
       <Show when={props.layout.isTaskListVisible}>

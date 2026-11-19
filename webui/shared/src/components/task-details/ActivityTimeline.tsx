@@ -926,7 +926,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     <div
       class={`
         relative flex h-full min-w-0 flex-col overflow-hidden
-        bg-surface-page border border-bdr rounded-lg
+        bg-transparent
         ${props.class ?? ''}
       `}
       classList={{
@@ -1182,7 +1182,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               <div class="w-full border-t border-dashed border-cyan-400/50" />
             </div>
             <div class="relative flex justify-center">
-              <span class="bg-surface-page px-3 text-xs text-brand-primary font-medium">
+              <span class="bg-surface-overlay px-3 text-xs text-brand-primary font-medium">
                 Fork Point
               </span>
             </div>

@@ -1171,7 +1171,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     feed, so opening one does not move the centre's content. */}
                 <Show when={focusedFeedbackRequests().length > 0}>
                   <div
-                    class="relative z-30 flex-none border-b border-bdr px-3 py-1.5"
+                    class="relative z-30 flex-none border-b border-bdr-subtle px-3 py-1.5"
                     role="group"
                     data-testid="feedback-requests"
                     aria-label="Feedback requests"
@@ -1362,7 +1362,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </Show>
                 </Show>
                 <Show when={loginRequests.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="login-required-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="login-required-host"
+                  >
                     <LoginRequiredCard
                       vm={loginRequests.vm}
                       revision={loginRequests.requests}
@@ -1372,7 +1375,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={approvalRequests.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="approval-request-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="approval-request-host"
+                  >
                     <ApprovalRequestCard
                       vm={approvalRequests.vm}
                       revision={approvalRequests.requests}
@@ -1381,7 +1387,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={sudoApprovals.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="sudo-approval-host"
+                  >
                     <SudoApprovalCard
                       vm={sudoApprovals.vm}
                       onResolved={() => sudoApprovals.sync()}
@@ -1389,7 +1398,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={domainApprovals.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="domain-approval-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="domain-approval-host"
+                  >
                     <DomainApprovalCard
                       vm={domainApprovals.vm}
                       onResolved={() => domainApprovals.sync()}
@@ -1397,7 +1409,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={suggestions.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="suggestion-host">
+                  <div class="border-t border-bdr-subtle px-3 py-2" data-testid="suggestion-host">
                     <SuggestionCard
                       vm={suggestions.vm}
                       revision={suggestions.suggestions}
@@ -1413,11 +1425,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   half-typed instruction survives a switch.
                 */}
                 <div
-                  class="border-t border-bdr"
+                  class="border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
                   data-collapsed={centerView() === 'terminal' ? '' : undefined}
                 >
                   <InstructionsCard
+                    flush
                     onSubmit={text => void handleSubmitPrompt(text)}
                     onStop={() => void handleStopFocusedSession()}
                     isProcessing={false}

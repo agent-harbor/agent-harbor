@@ -115,6 +115,12 @@ export interface InstructionsCardProps {
    * gone (the Terminal view, whose own input box takes the operator's typing).
    */
   collapsed?: boolean;
+  /**
+   * Flush with the column it sits in: no border or rounding of its own, the
+   * column's background (the task page's centre, the operator 2026-11-19:
+   * one background with subtle borders between sections).
+   */
+  flush?: boolean;
 }
 
 // =============================================================================
@@ -225,15 +231,19 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     <div
       class={`
         relative
-        bg-surface-overlay border rounded-lg
+        ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
         font-mono text-[10px] leading-relaxed
         transition-all duration-200
         ${
           props.isForkMode
-            ? 'border-yellow-500/50 ring-1 ring-yellow-500/20'
-            : isFocused()
-              ? 'border-cyan-500/30'
-              : 'border-white/[0.08] hover:border-white/[0.12]'
+            ? props.flush
+              ? 'ring-1 ring-inset ring-yellow-500/40'
+              : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
+            : props.flush
+              ? ''
+              : isFocused()
+                ? 'border-cyan-500/30'
+                : 'border-white/[0.08] hover:border-white/[0.12]'
         }
       `}
       data-testid="instructions-card"
@@ -326,7 +336,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           the column is too narrow the right group wraps under it (right-aligned)
           rather than being clipped, so Go stays reachable. */}
       <div
-        class={`flex flex-wrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-white/[0.04]'}`}
+        class={`flex flex-wrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
         data-testid="instructions-bottom-row"
       >
         <Show when={props.leading}>

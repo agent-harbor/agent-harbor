@@ -187,9 +187,12 @@
  * Custom scrollbars using semantic tokens.
  */
 
+/* The rails blend into whatever they scroll over (the operator, 2026-11-19:
+   "scrollbar rails blend into the background"): a transparent track, the
+   thumb alone drawn. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -197,15 +200,16 @@
   height: 10px;
 }
 
-*::-webkit-scrollbar-track {
-  background: var(--scrollbar-track);
-  border-radius: 5px;
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 *::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
+  background-clip: padding-box;
   border-radius: 5px;
-  border: 2px solid var(--scrollbar-track);
+  border: 2px solid transparent;
 }
 
 *::-webkit-scrollbar-thumb:hover {
@@ -214,6 +218,30 @@
 
 *::-webkit-scrollbar-thumb:active {
   background: var(--scrollbar-thumb-active);
+}
+
+/* Scrollbars that show only while the pointer is over their area (the
+   operator, 2026-11-19), for every scroll area inside the element that has
+   the class: the shell's sidebars and centre column. Keyboard focus inside an
+   area shows its bar too. */
+.scrollbars-autohide,
+.scrollbars-autohide * {
+  scrollbar-color: transparent transparent;
+}
+.scrollbars-autohide:hover,
+.scrollbars-autohide *:hover,
+.scrollbars-autohide:focus-within,
+.scrollbars-autohide *:focus-within {
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.scrollbars-autohide::-webkit-scrollbar-thumb,
+.scrollbars-autohide *::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+.scrollbars-autohide:hover::-webkit-scrollbar-thumb,
+.scrollbars-autohide *:hover::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
 }
 
 /* Custom scrollbar for code blocks */
