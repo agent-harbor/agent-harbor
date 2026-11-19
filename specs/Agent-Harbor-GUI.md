@@ -1240,11 +1240,13 @@ quits.
   that the expected path "for an AppImage is inside its temporary mount", and
   §_Interaction with the login registration_ puts a registration that points
   at a missing path out of its scope.
-- [Packaging.md](Packaging.md) §_Canonical Locations_ gives the AppImage channel
+- [Packaging.md](Packaging.md) §_Canonical Locations_ gave the AppImage channel
   a side-by-side root under `~/.local/share/agent-harbor/versions/<version>/`
-  that exposes `bin/ah`. That row belongs to the CLI's hot-upgrade activation
-  store, does not list `ah-background`, and the electron-builder AppImage
-  creates no such root.
+  that exposes `bin/ah`. That row belonged to the CLI's hot-upgrade activation
+  store, did not list `ah-background`, and the electron-builder AppImage
+  creates no such root. The channel was retired on 2026-11-18 (BPP-M2n), and
+  Canonical Locations now says the Electron AppImage is not an activation
+  channel.
 
 ### Facts (2026-11-05)
 

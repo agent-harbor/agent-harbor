@@ -259,7 +259,7 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
               }
             }}
           >
-            <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-4 shadow-xl">
+            <div class="popup-surface w-full max-w-md p-4">
               <div class="mb-4 flex items-start justify-between gap-3">
                 <div>
                   <h2

@@ -512,6 +512,9 @@ pub(crate) fn no_sync_state() -> ChatHistoryError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatSessionRecord {
     pub(crate) columns: SessionColumns,
+    /// The record's tenant: tenant zero for a chat session, the server's
+    /// tenant for a coding-session index entry (FSA5).
+    pub(crate) org_id: String,
     pub(crate) last_synced_at: Option<String>,
     /// The recording sequence a recorded session's index entry covers
     /// (FSA5), carried for the session index.
@@ -546,7 +549,7 @@ impl EncryptedChatHistoryStore {
         session_id: &str,
     ) -> ChatHistoryResult<Option<ChatSessionRecord>> {
         let row = sqlx::query(&format!(
-            "SELECT {SESSION_COLUMNS}, last_synced_at, index_source_seq, \
+            "SELECT {SESSION_COLUMNS}, last_synced_at, index_source_seq, org_id, \
                     source_uncompressed_bytes, source_compressed_bytes, \
                     encrypted_summary_blob, encrypted_payload_blob \
              FROM chat_sessions WHERE session_id = ?"
@@ -561,6 +564,7 @@ impl EncryptedChatHistoryStore {
         let source = self.get_session_source(session_id).await?;
         Ok(Some(ChatSessionRecord {
             columns,
+            org_id: row.try_get("org_id")?,
             last_synced_at: row.try_get("last_synced_at")?,
             index_source_seq: row.try_get("index_source_seq")?,
             summary,
@@ -569,5 +573,316 @@ impl EncryptedChatHistoryStore {
             source_uncompressed_bytes: row.try_get("source_uncompressed_bytes")?,
             source_compressed_bytes: row.try_get("source_compressed_bytes")?,
         }))
+    }
+}
+
+/// The coding-session index of a server (`specs/Fleet-Session-Archive.md`
+/// §4 "Index"), behind one interface: the SDS8 store keeps its entries as
+/// `chat_sessions` rows of the database the caller's connection is on
+/// (`daemon.sqlite`, or PostgreSQL, whose content store is still SDS3's open
+/// item), the SDS3 store keeps them in `history.sqlite`
+/// (`fts_session_index`). Every method behaves as the
+/// [`EncryptedChatHistoryStore`] method of the same name; `conn` is the
+/// caller's signed tenant transaction and `db` the database it opens them on.
+#[async_trait::async_trait]
+pub trait SessionIndexStore: Send + Sync {
+    /// [`EncryptedChatHistoryStore::prepare_session_index`].
+    fn prepare_session_index(
+        &self,
+        doc: &crate::chat_history::session_index::SessionIndexDocument,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::PreparedSessionIndex>;
+
+    /// [`EncryptedChatHistoryStore::replace_session_index`].
+    async fn replace_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        doc: &crate::chat_history::session_index::SessionIndexDocument,
+    ) -> ChatHistoryResult<()>;
+
+    /// [`EncryptedChatHistoryStore::replace_session_index_in_batches`].
+    async fn replace_session_index_in_batches(
+        &self,
+        db: &crate::Database,
+        prepared: &crate::chat_history::session_index::PreparedSessionIndex,
+        batch_rows: usize,
+    ) -> ChatHistoryResult<()>;
+
+    /// [`EncryptedChatHistoryStore::append_session_index_retrying`].
+    async fn append_session_index_retrying(
+        &self,
+        db: &crate::Database,
+        append: &crate::chat_history::session_index::SessionIndexAppend,
+        attempts: usize,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexAppendOutcome>;
+
+    /// [`EncryptedChatHistoryStore::delete_session_index`].
+    async fn delete_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<()>;
+
+    /// [`EncryptedChatHistoryStore::session_index_entry`].
+    async fn session_index_entry(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<DecryptedChatSession>>;
+
+    /// The recording sequence the entry of `session_id` covers, if it has
+    /// an entry with one.
+    async fn session_index_source_seq(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<i64>>;
+
+    /// [`EncryptedChatHistoryStore::session_index_backlog_scoped`].
+    async fn session_index_backlog_scoped(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        include_rowless_recordings: bool,
+        scope: crate::chat_history::session_index::SessionIndexBacklogScope,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<crate::chat_history::session_index::SessionIndexBacklogItem>>;
+
+    /// [`EncryptedChatHistoryStore::search_session_index`].
+    async fn search_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        query: &crate::chat_history::session_index::SessionIndexQuery,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch>;
+
+    /// [`EncryptedChatHistoryStore::session_index_excerpt`].
+    #[allow(clippy::too_many_arguments)]
+    async fn session_index_excerpt(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+        query: &str,
+        context: usize,
+        max_windows: usize,
+    ) -> ChatHistoryResult<Option<crate::chat_history::session_index::SessionIndexExcerpt>>;
+}
+
+#[async_trait::async_trait]
+impl SessionIndexStore for EncryptedChatHistoryStore {
+    fn prepare_session_index(
+        &self,
+        doc: &crate::chat_history::session_index::SessionIndexDocument,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::PreparedSessionIndex> {
+        EncryptedChatHistoryStore::prepare_session_index(self, doc)
+    }
+
+    async fn replace_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        doc: &crate::chat_history::session_index::SessionIndexDocument,
+    ) -> ChatHistoryResult<()> {
+        EncryptedChatHistoryStore::replace_session_index(self, conn, doc).await
+    }
+
+    async fn replace_session_index_in_batches(
+        &self,
+        db: &crate::Database,
+        prepared: &crate::chat_history::session_index::PreparedSessionIndex,
+        batch_rows: usize,
+    ) -> ChatHistoryResult<()> {
+        EncryptedChatHistoryStore::replace_session_index_in_batches(self, db, prepared, batch_rows)
+            .await
+    }
+
+    async fn append_session_index_retrying(
+        &self,
+        db: &crate::Database,
+        append: &crate::chat_history::session_index::SessionIndexAppend,
+        attempts: usize,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexAppendOutcome> {
+        EncryptedChatHistoryStore::append_session_index_retrying(self, db, append, attempts).await
+    }
+
+    async fn delete_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<()> {
+        EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await
+    }
+
+    async fn session_index_entry(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<DecryptedChatSession>> {
+        EncryptedChatHistoryStore::session_index_entry(self, conn, org_id, session_id).await
+    }
+
+    async fn session_index_source_seq(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<i64>> {
+        let sql = crate::dialect::portable_conn(
+            conn,
+            "SELECT index_source_seq FROM chat_sessions WHERE session_id = ? AND org_id = ?",
+        );
+        let row = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(org_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(row.and_then(|row| row.try_get::<Option<i64>, _>("index_source_seq").ok().flatten()))
+    }
+
+    async fn session_index_backlog_scoped(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        include_rowless_recordings: bool,
+        scope: crate::chat_history::session_index::SessionIndexBacklogScope,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<crate::chat_history::session_index::SessionIndexBacklogItem>> {
+        EncryptedChatHistoryStore::session_index_backlog_scoped(
+            conn,
+            org_id,
+            include_rowless_recordings,
+            scope,
+            limit,
+        )
+        .await
+    }
+
+    async fn search_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        query: &crate::chat_history::session_index::SessionIndexQuery,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch> {
+        EncryptedChatHistoryStore::search_session_index(self, conn, org_id, query).await
+    }
+
+    async fn session_index_excerpt(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+        query: &str,
+        context: usize,
+        max_windows: usize,
+    ) -> ChatHistoryResult<Option<crate::chat_history::session_index::SessionIndexExcerpt>> {
+        EncryptedChatHistoryStore::session_index_excerpt(
+            self,
+            conn,
+            org_id,
+            session_id,
+            query,
+            context,
+            max_windows,
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionIndexStore for super::Fts5HistoryStore {
+    fn prepare_session_index(
+        &self,
+        doc: &crate::chat_history::session_index::SessionIndexDocument,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::PreparedSessionIndex> {
+        Ok(self.prepare_entry(doc))
+    }
+
+    async fn replace_session_index(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        doc: &crate::chat_history::session_index::SessionIndexDocument,
+    ) -> ChatHistoryResult<()> {
+        self.replace_entry(doc).await
+    }
+
+    async fn replace_session_index_in_batches(
+        &self,
+        _db: &crate::Database,
+        prepared: &crate::chat_history::session_index::PreparedSessionIndex,
+        batch_rows: usize,
+    ) -> ChatHistoryResult<()> {
+        self.replace_entry_in_batches(prepared, batch_rows).await
+    }
+
+    async fn append_session_index_retrying(
+        &self,
+        _db: &crate::Database,
+        append: &crate::chat_history::session_index::SessionIndexAppend,
+        attempts: usize,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexAppendOutcome> {
+        self.append_entry(append, attempts).await
+    }
+
+    async fn delete_session_index(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<()> {
+        self.delete_entry(org_id, session_id).await
+    }
+
+    async fn session_index_entry(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<DecryptedChatSession>> {
+        self.entry(org_id, session_id).await
+    }
+
+    async fn session_index_source_seq(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<i64>> {
+        self.entry_source_seq(org_id, session_id).await
+    }
+
+    async fn session_index_backlog_scoped(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        include_rowless_recordings: bool,
+        scope: crate::chat_history::session_index::SessionIndexBacklogScope,
+        limit: usize,
+    ) -> ChatHistoryResult<Vec<crate::chat_history::session_index::SessionIndexBacklogItem>> {
+        self.entry_backlog(conn, org_id, include_rowless_recordings, scope, limit).await
+    }
+
+    async fn search_session_index(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        query: &crate::chat_history::session_index::SessionIndexQuery,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch> {
+        self.search_entries(org_id, query).await
+    }
+
+    async fn session_index_excerpt(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+        query: &str,
+        context: usize,
+        max_windows: usize,
+    ) -> ChatHistoryResult<Option<crate::chat_history::session_index::SessionIndexExcerpt>> {
+        self.entry_excerpt(org_id, session_id, query, context, max_windows).await
     }
 }

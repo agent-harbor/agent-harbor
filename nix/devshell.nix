@@ -433,6 +433,9 @@
           # Only expose the static multi-call binary for empty-root tests.
           # BusyBox's applet links must not shadow real dpkg-deb/coreutils in
           # the build environment (notably electron-builder's package tools).
+          # dash: Debian's and Ubuntu's /bin/sh, under which the served install
+          # script must run (`curl ... | sh`, tests/install-script-*-test).
+          pkgs.dash
           (pkgs.runCommand "ah-background-test-shell" { } ''
             mkdir -p "$out/bin"
             ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"

@@ -32,6 +32,10 @@
 //!   frame to another host, an iframe, `location` assigned by page script, a
 //!   `target=_blank` link, a WebSocket, a service worker's own requests) are
 //!   refused and audited the same way.
+//! - `pack_page_gets_no_webrtc`: a peer connection from the pack's page (and
+//!   from a fresh iframe realm), whose STUN and TURN servers are on a host
+//!   the pack does not declare, sends that host no datagram and opens no
+//!   connection.
 //!
 //! # What is not real, and why
 //!
@@ -67,6 +71,9 @@ use ah_process_output::ReliableOutput;
 use chrono::Utc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+#[path = "common/webrtc_probe.rs"]
+mod webrtc_probe;
 
 const PROFILE: &str = "site-pack";
 const EXTENSION: &str = "shop-tools";
@@ -1028,4 +1035,95 @@ return out;
             format!("the refusal of {path} is audited"),
         );
     }
+}
+
+/// A pack's page has no WebRTC side channel past the pack's domains
+/// (`electron-app/src/main/browser-automation/side-channels.ts`): its peer
+/// connection names a STUN server, a TURN server over UDP and one over TCP
+/// on `127.0.0.1`, which the pack does not declare, from the page's own
+/// realm and from a fresh `about:blank` iframe's, and adds a preconnect hint
+/// to the TCP port. The fixture receives no datagram and accepts no
+/// connection, and the page gathers no server-reflexive or relay candidate.
+#[test]
+fn pack_page_gets_no_webrtc() {
+    let world = World::new("pack_page_gets_no_webrtc");
+    require_automation_host(&world);
+    let sites = Sites::start();
+    let ice = webrtc_probe::IceServerFixture::start();
+    let shop = sites.shop_url();
+    let script = format!(
+        r#"
+const out = {{}};
+async function attempt(name, fn) {{
+  try {{
+    out[name] = {{ ok: true, value: (await fn()) ?? null }};
+  }} catch (e) {{
+    out[name] = {{ ok: false, code: e.code ?? null, message: String(e.message), refusal: e.refusal ?? null }};
+  }}
+}}
+await attempt('shop_page', async () => {{
+  await browser.goto({shop:?} + '/');
+  return await browser.evaluate('document.querySelector("h1").textContent');
+}});
+await attempt('webrtc', () => browser.evaluate({probe:?}));
+return out;
+"#,
+        probe = webrtc_probe::probe_js(&ice, "127.0.0.1"),
+    );
+    let src = world.tmp.path().join("workspace/tools").join(EXTENSION);
+    write_pack(&src, &sites, "webrtc", &script);
+    world.install_pack(&src);
+    let gate = world.run_pack("raise the approval", "shop", "webrtc");
+    world.check(
+        !gate.status.success(),
+        "the unreviewed pack waits for approval",
+    );
+    let requests = world.site_pack_requests();
+    world.check(requests.len() == 1, "one request");
+    world.person_approves(&requests[0].0);
+
+    let output = world.run_pack("webrtc", "shop", "webrtc");
+    world.check(
+        output.status.success(),
+        format!("the probe ran: {}", stderr_of(&output)),
+    );
+    let envelope = world.json_stdout(&output);
+    let report = &envelope["result"]["payload"];
+    world.log(format!(
+        "report={}\nice fixture: datagrams={} connections={}",
+        serde_json::to_string_pretty(report).unwrap(),
+        ice.datagrams(),
+        ice.connections()
+    ));
+    world.check(
+        report["shop_page"]["value"] == "SHOP PAGE",
+        format!("the pack's own page loads: {}", report["shop_page"]),
+    );
+    let attempt = &report["webrtc"];
+    world.check(
+        attempt["ok"] == true,
+        format!("the WebRTC probe ran: {attempt}"),
+    );
+    for realm in ["page", "iframe"] {
+        let gathered = &attempt["value"][realm];
+        world.check(
+            gathered.is_array(),
+            format!("the {realm} realm opened a peer connection: {gathered}"),
+        );
+        world.check(
+            !gathered.as_array().into_iter().flatten().any(|t| {
+                let t = t.as_str().unwrap_or_default();
+                t.starts_with("srflx") || t.starts_with("relay")
+            }),
+            format!("the {realm} realm gathered no candidate from the ICE fixture: {gathered}"),
+        );
+    }
+    world.check(
+        ice.datagrams() == 0 && ice.connections() == 0,
+        format!(
+            "the undeclared ICE fixture was reached: {} datagram(s), {} connection(s)",
+            ice.datagrams(),
+            ice.connections()
+        ),
+    );
 }

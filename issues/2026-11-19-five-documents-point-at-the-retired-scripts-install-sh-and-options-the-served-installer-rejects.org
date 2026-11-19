@@ -1,0 +1,56 @@
+#+TITLE: Five documents point at the retired scripts/install.sh, and at options the served installer rejects
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M1 deliverable "Specs and docs as approved", draft D2 to D5 and S14, pending approval)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =docs/Install-Script-Testing.md=, =docs/contributors/how-to-set-up-install-script-hosting.md=, =docs/vm-provisioning.md=, =infra/devcontainer/reference/README.md=, =specs/Computer-Use/Computer-Use.md=
+  :END:
+
+* Observed
+
+  =scripts/install.sh= was deleted in c04e819ff2f (IS-M1). It is still named
+  as the install script in:
+  - =docs/Install-Script-Testing.md=: "1. *=scripts/install.sh=* - The main
+    installation script that users run via =curl | sh=", and
+    =SKIP_GPG_CHECK=true ./scripts/install.sh=;
+  - =docs/contributors/how-to-set-up-install-script-hosting.md=: "The
+    install script (=scripts/install.sh=) is a shell script that:", and
+    deployment steps such as =cp scripts/install.sh deploy-install-script/index.html=
+    and =rclone copyto scripts/install.sh r2:install-agent-harbor-com/index.html=.
+    The script is in fact deployed by =release.yml= =generate-install-script=
+    to Cloudflare Pages;
+  - =docs/vm-provisioning.md=: "[Install script source](../scripts/install.sh)",
+    a dead link;
+  - =infra/devcontainer/reference/README.md=: "See =scripts/install.sh= in
+    the repository root for all available options";
+  - =specs/Computer-Use/Computer-Use.md= § "System Dependencies" and §
+    "Install Script Integration": "The install script (=scripts/install.sh=)".
+
+  =infra/devcontainer/reference/README.md= also gives
+  =curl -fsSL https://install.agent-harbor.com | sh -s -- --with-gui= and
+  =... --no-ai-tools=. =install/install.sh='s =parse_args= has neither
+  option and dies with =Unknown option: --with-gui= (read from the code at
+  HEAD; =tests/install-script-one-dispatcher-test= checks that the bundle's
+  options are exactly =install/install.sh='s).
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Install Script
+  Specification": "*Canonical Script:* =install/install.sh=". Documents and
+  specs should name it, and give only options it accepts.
+
+* Plan
+
+  Fixed by IS-M1's deliverable "Specs and docs as approved: S1, S8, S12b,
+  S13, S14 and D2 to D5": the draft's D2 (=Install-Script-Testing.md=), D3
+  (the hosting guide), D4 (=vm-provisioning.md=), D5 (the devcontainer
+  reference) and S14 (=Computer-Use.md=). The text awaits the operator's
+  approval.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M1.
+  - =2026-11-19-ci-tests-scripts-install-sh-which-is-not-the-install-script-users-are-served.org=
+    (the code half; resolved).

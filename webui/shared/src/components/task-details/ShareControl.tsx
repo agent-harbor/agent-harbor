@@ -20,6 +20,7 @@
  */
 
 import { createSignal, createMemo, For, Show, onMount, onCleanup, type JSX } from 'solid-js';
+import { barIconButtonClass } from './bar-icon-button.js';
 import type {
   ShareMode,
   ShareScope,
@@ -106,8 +107,14 @@ export interface ShareControlProps {
   writeClipboard?: (text: string) => Promise<void>;
   /** Draw the trigger as a 28 px icon button (the page top bar); the label goes to its tooltip. */
   compact?: boolean;
-  /** With `compact`: 24 px, as the breadcrumb's small icons (the copy-branch button). */
+  /** With `compact`: 24 px, as the breadcrumb's small icons (share, open in IDE). */
   small?: boolean;
+  /**
+   * The Download section at the end of the popup: the page's downloads of
+   * what it shows (the conversation as Markdown / HTML / PDF, the terminal's
+   * text). Absent: none.
+   */
+  downloads?: JSX.Element;
 }
 
 // =============================================================================
@@ -461,11 +468,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         onClick={toggleMenu}
         class={
           props.compact
-            ? `relative inline-flex ${props.small ? 'h-6 w-6' : 'h-7 w-7'} flex-none items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 ${
-                hasActiveShare() || menuOpen()
-                  ? 'bg-brand/10 text-brand hover:bg-brand/15'
-                  : 'text-secondary hover:bg-surface-hover hover:text-heading'
-              }`
+            ? `relative ${barIconButtonClass({ size: props.small ? 'sm' : 'md', on: hasActiveShare() || menuOpen() })}`
             : `flex flex-shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs font-medium transition-colors ${
                 hasActiveShare()
                   ? 'border-cyan-400/40 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/15'
@@ -510,7 +513,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         <div
           // The breadcrumb's small trigger sits mid-bar: on a phone the menu spans
           // the viewport under the bar instead of running off its right edge.
-          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 rounded-lg border border-bdr bg-surface-card p-3 shadow-lg shadow-black/40`}
+          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 popup-surface p-3`}
           role="dialog"
           aria-label="Share session"
           data-testid="share-menu"
@@ -855,6 +858,20 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 </Show>
               </div>
             </Show>
+          </Show>
+          {/* The downloads of what the centre shows (the operator, 2026-11-19: "The
+              download buttons are nested under the share popup"). */}
+          <Show when={props.downloads}>
+            <section
+              class="mt-3 border-t border-bdr-subtle pt-2"
+              aria-label="Download"
+              data-testid="share-downloads"
+            >
+              <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                Download
+              </div>
+              <div class="flex flex-wrap items-center gap-1">{props.downloads}</div>
+            </section>
           </Show>
         </div>
       </Show>

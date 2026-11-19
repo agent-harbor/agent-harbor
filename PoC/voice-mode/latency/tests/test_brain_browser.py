@@ -387,3 +387,183 @@ def test_a_provider_bench_is_paced_like_a_person_by_default(tmp_path, monkeypatc
     for bad in ("60", "180-60", "-1-5", "a-b"):
         with pytest.raises(ValueError):
             brain_bench.parse_pace(bad)
+
+
+def provider_bench(tmp_path, monkeypatch, limited=()):
+    """brain_bench.main as a --browser grok bench, with run_one, the host wait
+    and the sleep as stand-ins (as in the test above). The stand-in writes
+    each conversation's record where the real run_one does (runs/<name>.json,
+    the bench record's paused_s and load_before, its start one conversation
+    later each time), so that a later invocation resumes from them and
+    brain_bench.reject moves a rejected attempt as it does a real one. A
+    conversation in `limited` (by name and attempt) meets the provider's usage
+    limit, so the bench stops with EXIT_PROVIDER_LIMIT. Returns a function
+    that runs one invocation on a stamp and returns its exit code and its
+    conversations, [(name, paused)], with what was slept."""
+    out = tmp_path / "out"
+    monkeypatch.setattr(bench, "BENCH_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(bench, "make_wav", lambda path, text: None)
+    monkeypatch.setattr(bench, "wait_until_idle", lambda args, talker, threshold: (dict(M1), {}, {}))
+    monkeypatch.setattr(bench, "wait_for_talker", tripwire("the gpu talker's probe"))
+    started, calls, slept = [], [], []
+    monkeypatch.setattr(brain_bench.time, "sleep", slept.append)
+
+    def run_one(name, variant, utt, k, args, env, threshold, ready, paused=None):
+        attempt = brain_bench.last_attempt(args.out, name) + 1
+        limit = ({"request": "r1", "message": LIMIT, "kind": "limit"} if (name, attempt) in limited else None)
+        record = {"variant": variant, "utt": utt, "repeat": k, "accepted": not limit, "paused_s": paused,
+                  "rejected": ["the provider's usage limit"] if limit else [], "limit": limit, "expected": None,
+                  "load_before": dict(ready[0], at=1000.0 + 300.0 * len(started))}
+        started.append(name)
+        calls.append((name, paused))
+        (args.out / "runs").mkdir(parents=True, exist_ok=True)
+        data = {"bench": record, "brain_trace": []}
+        (args.out / "runs" / f"{name}.json").write_text(json.dumps(data))
+        return None, data
+
+    monkeypatch.setattr(brain_bench, "run_one", run_one)
+
+    def invocation(stamp):
+        calls.clear()
+        slept.clear()
+        monkeypatch.setattr(sys, "argv", ["brain_bench.py", "--host-mode", "m1-mini", "--browser", "grok",
+                                          "--browser-profile", "p", "--variants", "early-facts", "--repeat", "1",
+                                          "--stamp", stamp, "--out", str(out)])
+        return brain_bench.main(), list(calls), list(slept)
+
+    return out, invocation
+
+
+def exported_pacing(out, stamp):
+    """`stamp`'s pacing records as brain_bench.export writes them: every
+    accepted run (runs/) and rejected attempt (runs/rejected/) of the stamp,
+    from both invocations, with the fields check_pace reads (run_line copies
+    them from the bench record)."""
+    def records(folder):
+        return [{"name": p.stem, "paused_s": b["paused_s"], "load_before": b["load_before"]}
+                for p in sorted(folder.glob(f"{stamp}-brain-*.json"))
+                for b in [json.loads(p.read_text())["bench"]]]
+    return {"pace": list(brain_bench.PROVIDER_PACE), "runs": records(out / "runs"),
+            "rejected": records(out / "runs" / "rejected")}
+
+
+# A bench stopped by the provider's usage limit (exit 5) and resumed on the
+# same --stamp, after the limit has reset: after an accepted run and the
+# rejected attempt that met the limit, or after that attempt alone.
+RESUMED = {"an accepted run and a rejected attempt": ("t-brain-early-facts-repos-r1", 1),
+           "a rejected attempt only": ("t-brain-early-facts-branch-r1", 1)}
+
+
+@pytest.mark.parametrize("earlier", RESUMED)
+def test_a_resumed_provider_bench_paces_its_first_conversation(tmp_path, monkeypatch, capsys, earlier):
+    """A provider bench resumed on a stamp with earlier conversations pauses
+    within PROVIDER_PACE before its first conversation too, and records it,
+    so the export built from both invocations passes the checker's pace check
+    (the issue "a resumed provider brain bench starts unpaused, so its export
+    fails the pace check"). A fresh stamp's first conversation is still
+    unpaused, although other stamps' conversations are in the same cache."""
+    lo, hi = brain_bench.PROVIDER_PACE
+    out, invocation = provider_bench(tmp_path, monkeypatch, limited={RESUMED[earlier]})
+    rc, first, slept = invocation("t")
+    assert rc == brain_bench.EXIT_PROVIDER_LIMIT, capsys.readouterr().out
+    assert first[0][1] == 0.0 and slept == [p for _, p in first[1:]], (first, slept)
+
+    rc, resumed, slept = invocation("t")
+    assert rc == 0, capsys.readouterr().out
+    assert resumed[0][0] == RESUMED[earlier][0], resumed
+    pauses = [p for _, p in resumed]
+    assert all(lo <= p <= hi for p in pauses) and slept == pauses, (resumed, slept)
+    doc = exported_pacing(out, "t")
+    assert len(doc["runs"]) + len(doc["rejected"]) == len(first) + len(resumed), doc
+    assert checker.check_pace(doc, "grok") == [], doc
+
+    # A fresh stamp in the same cache: its first conversation is not paused.
+    rc, fresh, slept = invocation("u")
+    assert rc == 0, capsys.readouterr().out
+    assert fresh[0][1] == 0.0 and slept == [p for _, p in fresh[1:]], (fresh, slept)
+    assert checker.check_pace(exported_pacing(out, "u"), "grok") == []
+
+# The checker's pacing rule (Q12, 2026-11-19, the operator: "The results
+# checker must enforce the 60-180 s pace between provider conversations, test
+# first, so an export with no pauses fails"). These build only the records the
+# rule reads, as brain_bench.export writes them: the accepted runs (`runs`),
+# the rejected attempts after them (`rejected`), each with its pause
+# (`paused_s`) and its start (`load_before.at`, taken after the pause), so
+# that the conversations' order is the bench's, not the lists'.
+PROVIDERS = ("chatgpt", "grok")
+
+
+def paced_doc(conversations, pace=brain_bench.PROVIDER_PACE):
+    """A browser export's pacing records. `conversations` lists, in the order
+    the bench ran them, (name, pause, accepted): a rejected attempt is named
+    as brain_bench.reject names it (`<run>-a<attempt>`)."""
+    runs, rejected = [], []
+    for i, (name, paused, accepted) in enumerate(conversations):
+        record = {"name": name, "paused_s": paused, "load_before": dict(M1, at=1000.0 + 300.0 * i)}
+        (runs if accepted else rejected).append(record)
+    return {"pace": list(pace), "runs": runs, "rejected": rejected}
+
+
+# The bench's first conversation unpaused, a retry (its first attempt
+# rejected) and every later conversation paused within 60-180 s.
+WELL_PACED = [("t-brain-early-facts-branch-r1", 0.0, True), ("t-brain-early-facts-repos-r1-a1", 60.0, False),
+              ("t-brain-early-facts-repos-r1", 180.0, True), ("t-brain-early-facts-branch-r2", 97.4, True)]
+
+
+@pytest.mark.parametrize("browser", PROVIDERS)
+def test_a_well_paced_provider_export_passes_the_pace_check(browser):
+    assert checker.check_pace(paced_doc(WELL_PACED), browser) == []
+    # The first conversation may be a rejected attempt: its retry is the second, and paused.
+    retried = [("t-brain-early-facts-branch-r1-a1", 0.0, False), ("t-brain-early-facts-branch-r1", 61.0, True)]
+    assert checker.check_pace(paced_doc(retried), browser) == []
+    # A narrower range within 60-180 s is a provider's pace too.
+    assert checker.check_pace(paced_doc(WELL_PACED[:1] + [WELL_PACED[2][:1] + (120.0, True)], pace=(90, 150)),
+                              browser) == []
+
+
+@pytest.mark.parametrize("browser", PROVIDERS)
+@pytest.mark.parametrize("pace", [(0, 0), (0, 180), (30, 90), (60, 240), (200, 300)])
+def test_a_provider_export_whose_pace_is_not_within_60_180_fails(browser, pace):
+    problems = checker.check_pace(paced_doc(WELL_PACED[:1], pace=pace), browser)
+    assert any(f"the pace {pace[0]:g}-{pace[1]:g} s is not within" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("browser", PROVIDERS)
+@pytest.mark.parametrize("bad", [0.0, 0.5, 59.9, 180.1, 600.0])
+def test_a_provider_conversation_after_the_first_must_pause_60_180(browser, bad):
+    # An accepted run, a rejected attempt and a retry: each conversation after the first counts.
+    for i in (1, 2, 3):
+        name, _, accepted = WELL_PACED[i]
+        conversations = list(WELL_PACED)
+        conversations[i] = (name, bad, accepted)
+        problems = checker.check_pace(paced_doc(conversations), browser)
+        assert any(p.startswith(f"{name}: paused {bad:g} s") for p in problems), (i, problems)
+        assert len(problems) == 1, problems
+
+
+@pytest.mark.parametrize("browser", PROVIDERS)
+def test_a_provider_export_with_no_pauses_fails(browser):
+    unpaused = [(name, 0.0, accepted) for name, _, accepted in WELL_PACED]
+    problems = checker.check_pace(paced_doc(unpaused), browser)
+    # The first conversation is not paused by the bench; each of the three after it must have been.
+    assert [p.split(":")[0] for p in problems] == [name for name, _, _ in WELL_PACED[1:]], problems
+    # The order is the bench's (load_before.at), not the export's lists': the
+    # unpaused conversation is the third here, though it is the export's first run.
+    late = paced_doc(WELL_PACED)
+    late["runs"][0]["load_before"]["at"] = 1000.0 + 300.0 * 2.5
+    problems = checker.check_pace(late, browser)
+    assert any(p.startswith("t-brain-early-facts-branch-r1: paused 0 s") for p in problems), problems
+    # A conversation without its start cannot be placed, nor one without its pause judged.
+    for change in (lambda r: r.pop("load_before"), lambda r: r.pop("paused_s")):
+        doc = paced_doc(WELL_PACED)
+        change(doc["runs"][1])
+        assert any(p.startswith("t-brain-early-facts-repos-r1:") for p in checker.check_pace(doc, browser))
+
+
+def test_the_local_test_page_is_exempt_from_the_provider_pace():
+    unpaused = [(name, 0.0, accepted) for name, _, accepted in WELL_PACED]
+    assert checker.check_pace(paced_doc(unpaused, pace=(0, 0)), "local-test") == []
+    quick = [("t-brain-early-facts-branch-r1", 0.0, True), ("t-brain-early-facts-repos-r1", 0.7, True)]
+    assert checker.check_pace(paced_doc(quick, pace=(0.5, 1)), "local-test") == []
+    # Its own range still holds.
+    assert checker.check_pace(paced_doc(quick, pace=(1, 2)), "local-test")

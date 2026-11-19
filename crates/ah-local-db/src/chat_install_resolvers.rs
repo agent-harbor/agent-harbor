@@ -19,8 +19,10 @@
 //!   in the signed payload. The handler verifies the App-level
 //!   `X-Hub-Signature-256` HMAC first; only then does it resolve by the
 //!   payload's `installation.id` through
-//!   [`HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION`]. The App signature is the
-//!   proof that the id is GitHub's, so this is never a lookup by a token alone.
+//!   [`HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION`], which returns every active
+//!   install linking that installation (one per organization that linked it).
+//!   The App signature is the proof that the id is GitHub's, so this is never
+//!   a lookup by a token alone.
 //! * GitLab (operator decision 2026-11-17, option (a)): the server registers
 //!   each install's hook with the URL
 //!   `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`, and
@@ -55,26 +57,24 @@ pub const HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENTS: &str = "p_installation_id bi
 /// The GitHub resolver's argument types, as `DROP`/`GRANT` name them.
 pub const HOSTED_GITHUB_INSTALL_RESOLVER_ARGUMENT_TYPES: &str = "bigint";
 
-/// The GitHub resolver's exact SQL body. It returns the active GitHub install
-/// whose `install_metadata.installation_id` is the delivery's, and only when
-/// exactly one active install carries it: when two organizations' installs
-/// name the same forge installation the delivery resolves to neither, so a
-/// delivery is never handed to an organization it may not belong to
-/// (`specs/External-Conversation-Routing.md`, "Webhook receivers"). The
+/// The GitHub resolver's exact SQL body. It returns every active GitHub
+/// install whose `install_metadata.installation_id` is the delivery's, one row
+/// per install, in install id order: when several organizations' installs link
+/// the same forge installation, the delivery is processed once per
+/// organization, each in that organization's own signed transaction, and the
+/// rows each organization holds decide what the delivery changes (operator
+/// decision 2026-11-18, "apply in each, rows decide";
+/// `specs/External-Conversation-Routing.md`, "Webhook receivers"). The
 /// metadata is JSON the server writes; a row whose metadata is not JSON makes
 /// the call fail, which the caller answers as an unresolved delivery.
 pub const HOSTED_GITHUB_INSTALL_RESOLVER_BODY: &str = "
-    WITH matching AS (
-        SELECT install_row.id, install_row.org_id
-        FROM public.chat_org_installs AS install_row
-        WHERE install_row.channel_type = 'github'
-          AND install_row.revoked_at IS NULL
-          AND (install_row.install_metadata::jsonb ->> 'installation_id')
-              = p_installation_id::text
-    )
-    SELECT matching.id, matching.org_id
-    FROM matching
-    WHERE (SELECT count(*) FROM matching) = 1
+    SELECT install_row.id, install_row.org_id
+    FROM public.chat_org_installs AS install_row
+    WHERE install_row.channel_type = 'github'
+      AND install_row.revoked_at IS NULL
+      AND (install_row.install_metadata::jsonb ->> 'installation_id')
+          = p_installation_id::text
+    ORDER BY install_row.id
 ";
 
 /// Name of the GitLab delivery resolver, keyed by the install id and the

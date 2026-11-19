@@ -467,7 +467,8 @@ fn daemon_spawned_in_an_agent_tree_outlives_the_session() -> Result<()> {
     let _cleanup = DaemonPid(daemon.pid);
 
     // The supervised command ends, its subreaper retires what it remembered
-    // (graceful signal, then SIGKILL after 2 s), and the recorder exits.
+    // (graceful signal, then SIGKILL after
+    // `ah_proc_contain::command_supervisor::GRACE`), and the recorder exits.
     let deadline = Instant::now() + Duration::from_secs(60);
     while matches!(recorder.0.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {

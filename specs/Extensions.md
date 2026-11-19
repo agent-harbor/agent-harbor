@@ -87,6 +87,7 @@ url  = "https://mcp.figma.com/mcp"
 
 [[credentials]]                # → vault-backed secrets, injected at launch
 name = "figma-pat"
+service = "figma"              # optional: the vault service it is sealed under
 kind = "bearer_token"          # reuses Credentials-Management auth classes
 scopes = ["file_content:read"]
 inject_as = { env = "FIGMA_API_KEY" }
@@ -679,6 +680,39 @@ type** (the Figma PAT/OAuth is the first beyond agent logins) is:
 At launch the resolved credential is materialized into the sandbox as the
 Extension declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
+
+**Which vault entry** (operator decision H, approved 2026-11-19; this wording
+is agent-proposed, pending approval). The vault keys a service credential by
+`(name, service)`, the `--credential` and `--service` of `ah credentials add`.
+A `[[credentials]]` entry may declare `service`, 1 to 64 ASCII letters,
+digits, `_` or `-`; the launch then opens exactly the entry `(name, service)`,
+and an entry of the same name under another service is a different
+credential. Without `service` the launch opens the one entry whose sealed name
+is `name`, under whatever service, and refuses none or several. Every
+credential of a `saas-connector` must declare `service` (its name obeys the
+same rule), because the service is the `<svc>` of the placeholder
+`ah_broker_ref:<svc>:<cred>` the session is given and the binding the egress
+broker looks up; the Extension's own name is never a vault service
+([Department-SaaS-Connectors](Department-SaaS-Connectors.md) § "Extension
+Manifest Schema"). The setup hints of `ah workspace init --with`, the
+WebUI's credential status and the broker's binding use the declared service
+too.
+
+**SaaS connector credentials are always brokered** (operator decision G,
+2026-11-15; [Department-SaaS-Connectors](Department-SaaS-Connectors.md)
+§ "Credential Vault Acquisition and Egress Brokering"). For an Extension in the
+`saas-connector` category the declared `inject_as` target receives the
+placeholder `ah_broker_ref:<svc>:<cred>`, never the sealed secret; the session's
+egress broker, outside the sandbox, substitutes the secret only on requests to
+the connector's allowed hosts. There is no per-connector switch: the
+`broker_only` field once proposed for `[connector_policy]` does not exist, and
+the table refuses it as an unknown key. The brokered launch path is not built
+yet (Department SaaS Connectors milestone M7d): until it is, a connector credential is materialized as above, and a
+write-gated connector with a credential is refused at launch rather than given
+it in cleartext. A session under a third-party grant (`third_party_no_store`)
+that enables any connector declaring a credential is refused at launch on every
+path (operator decision F3), until the out-of-uid broker serves connector
+hosts.
 
 ### Migrating the Figma setup off a plaintext `.mcp.json`
 
@@ -1296,6 +1330,14 @@ the field refuses it rather than running the pack unconfined.
 which confines it to the declared domains in the same choke point that
 enforces the profile's site modes
 ([Browser-Command.md § Site packs](Browser-Automation/Browser-Command.md#site-packs)).
+The confinement has no side channel a page opens on its own: the pack's pages
+send no WebRTC UDP, their HTTPS goes through the host's proxy for the run,
+which opens no tunnel a web request of the run did not ask for (so a peer
+connection's TURN over TCP reaches no host outside the declared domains), DNS
+prefetch is off, and a
+preconnect hint opens no socket
+([Browser-Command.md § Site modes](Browser-Automation/Browser-Command.md#site-modes),
+"Side channels").
 
 **Default mode.** Inside the pack's domains the operator's explicit site-mode
 rules hold; a declared domain the profile names no rule for gets the stricter

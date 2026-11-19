@@ -18,6 +18,14 @@ import {
   type ReviewRecord,
 } from './changes-api';
 import type { BranchGrouping, UndeliveredGrouping } from './changes-config';
+import {
+  clauseAdmits,
+  isEmptyChangesQuery,
+  parseChangesQuery,
+  queryAdmits,
+  wordsMatch,
+  type FilterableItem,
+} from './changes-query';
 
 export type SidebarTabId = 'areqs' | 'spec' | 'tests' | 'implementation' | 'code';
 
@@ -26,13 +34,17 @@ export interface SidebarTab {
   label: string;
 }
 
-/** RS-AREQ9: AREQs, Spec Changes, Tests, Implementation Details, Code. */
+/**
+ * RS-AREQ9's categories, with the operator's short labels and order
+ * (2026-11-19: "AReqs, Specs, Implementation Details, Tests, Code"; the
+ * first renamed "Requirements" the same day).
+ */
 export function sidebarTabs(options: { keepImplementationDetails: boolean }): SidebarTab[] {
   const tabs: SidebarTab[] = [
-    { id: 'areqs', label: 'AREQs' },
-    { id: 'spec', label: 'Spec Changes' },
-    { id: 'tests', label: 'Tests' },
+    { id: 'areqs', label: 'Requirements' },
+    { id: 'spec', label: 'Specs' },
     { id: 'implementation', label: 'Implementation Details' },
+    { id: 'tests', label: 'Tests' },
     { id: 'code', label: 'Code' },
   ];
   return options.keepImplementationDetails ? tabs : tabs.filter(t => t.id !== 'implementation');
@@ -438,4 +450,128 @@ export function toModifiedFile(file: FileChange): {
 export function uniqueFiles(files: readonly FileChange[]): FileChange[] {
   const seen = new Set<string>();
   return files.filter(f => (seen.has(f.path) ? false : (seen.add(f.path), true)));
+}
+
+// ---------------------------------------------------------------------------
+// The filter box (the operator, 2026-11-19: "a filter control at the top of the
+// sidebars"), in the filter language the left sidebar's search speaks
+// (`changes-query.ts`)
+// ---------------------------------------------------------------------------
+
+/** Whether `fields` contain every free word of `query` (an empty one: always). */
+export function matchesFilter(query: string, ...fields: (string | null | undefined)[]): boolean {
+  return wordsMatch(parseChangesQuery(query).words, { attrs: {}, text: fields });
+}
+
+/** What an AREQ offers the filter. */
+export function areqFilterItem(a: Areq): FilterableItem {
+  return {
+    attrs: {
+      status: [a.stage],
+      repo: [a.repo],
+      path: [a.specPath],
+      milestone: a.milestones.flatMap(m => [m.id, m.file]),
+      agent: a.sessions,
+    },
+    text: [a.key, a.id, a.title, a.text, a.initiative],
+  };
+}
+
+/** What a scope group offers the filter (its files are matched one by one). */
+export function groupFilterItem(g: ScopeGroup, branch?: string): FilterableItem {
+  return {
+    attrs: {
+      branch: [branch ?? g.label],
+      repo: [g.subtitle],
+      agent: [g.subtitle],
+      milestone: [g.key, g.label],
+      ...(g.stageLabel ? { status: [g.stageLabel] } : {}),
+    },
+    text: [g.label, g.subtitle],
+  };
+}
+
+/** What a milestone offers the filter. */
+export function milestoneFilterItem(m: MilestoneReview): FilterableItem {
+  return {
+    attrs: {
+      milestone: [m.id, m.title],
+      status: [m.status, ...m.verifications.map(v => v.status)],
+      path: [m.file, ...m.keySourceFiles, ...m.verifications.map(v => v.file)],
+      ...(m.branch ? { branch: [m.branch] } : {}),
+    },
+    text: [m.title, m.implementationDetails, ...m.verifications.map(v => v.name)],
+  };
+}
+
+/** The AREQs the filter admits. */
+export function filterAreqs(areqs: readonly Areq[], query: string): Areq[] {
+  const q = parseChangesQuery(query);
+  return isEmptyChangesQuery(q) ? [...areqs] : areqs.filter(a => queryAdmits(q, areqFilterItem(a)));
+}
+
+/**
+ * The scope's groups narrowed to what the filter admits: a group whose own
+ * values fail a clause shows nothing; otherwise its files (by `path:` and the
+ * free words, unless the group's label has them) and AREQ changes that match.
+ */
+export function filterScopeGroups(
+  groups: readonly ScopeGroup[],
+  query: string,
+  branch?: string,
+): ScopeGroup[] {
+  const q = parseChangesQuery(query);
+  if (isEmptyChangesQuery(q)) return [...groups];
+  const fileClauses = q.clauses.filter(c => c.key === 'path');
+  const groupClauses = q.clauses.filter(c => c.key !== 'path');
+  return groups.map(g => {
+    const item = groupFilterItem(g, branch);
+    const admitted = groupClauses.every(c => clauseAdmits(c, item));
+    const wholeGroup = wordsMatch(q.words, { attrs: {}, text: item.text });
+    const fileAdmitted = (path: string) =>
+      admitted &&
+      fileClauses.every(c => clauseAdmits(c, { attrs: { path: [path] }, text: [] })) &&
+      (wholeGroup || wordsMatch(q.words, { attrs: {}, text: [path] }));
+    const files = (list: FileChange[]) => list.filter(f => fileAdmitted(f.path));
+    const r = g.record;
+    return {
+      ...g,
+      record: {
+        areq_changes: r.areq_changes.filter(c => fileAdmitted(c.path) || fileAdmitted(c.id)),
+        wide_blast_radius: files(r.wide_blast_radius),
+        spec_files: files(r.spec_files),
+        test_files: files(r.test_files),
+        implementation_files: files(r.implementation_files),
+        other_files: files(r.other_files),
+      },
+    };
+  });
+}
+
+/** The milestones the filter admits. */
+export function filterMilestones(
+  milestones: readonly MilestoneReview[],
+  query: string,
+): MilestoneReview[] {
+  const q = parseChangesQuery(query);
+  return isEmptyChangesQuery(q)
+    ? [...milestones]
+    : milestones.filter(m => queryAdmits(q, milestoneFilterItem(m)));
+}
+
+/**
+ * The text an AREQ card's Comment button sends to the Manager (the operator,
+ * 2026-11-18): the selected text quoted, `Regarding "<quote>": <comment>`, or
+ * with no selection a comment about the whole AREQ.
+ */
+export function areqCommentText(input: {
+  areq: Pick<Areq, 'key' | 'title'>;
+  quote: string | null;
+  comment: string;
+}): string {
+  const quote = input.quote?.replace(/\s+/g, ' ').trim();
+  const comment = input.comment.trim();
+  return quote
+    ? `Regarding "${quote}": ${comment}`
+    : `Regarding AREQ ${input.areq.key} ("${input.areq.title}"): ${comment}`;
 }

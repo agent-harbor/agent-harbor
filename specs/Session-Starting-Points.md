@@ -501,6 +501,12 @@ per `(workspace, starting point, execution-environment, ref)`, and every tracked
 ref of the definition moves the one starting point it keeps current; the previous
 publication is served until its replacement is published
 ([Named Starting Points](Named-Starting-Points.md#preparation-serves-nsp-areq1-nsp-areq2-nsp-areq3--nsp3)).
+Its maintenance loop is the REST server's named starting-point maintenance
+worker, started beside this one and, like it, only when configured
+(`[named-starting-points]`): instead of fetching the tracked refs on its own
+schedule it reads the heads the workspace feed's commit sweep recorded, runs a
+pass after every sweep, and backs off failures with the same policy (one
+minute, doubled per further failure, at most thirty).
 
 ### Image Artifact Cleanup
 

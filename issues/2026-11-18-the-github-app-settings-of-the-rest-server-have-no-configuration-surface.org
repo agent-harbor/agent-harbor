@@ -36,3 +36,17 @@
   Found by the Public-Telemetry-Badges M3 implementation of the 2026-11-18
   webhook decision. Not fixed there: wiring the settings is outside that
   milestone and needs the deployment's secret plumbing (infra).
+
+* Ownership (2026-11-19)
+
+  Moved out of Public-Telemetry-Badges M3 by the operator's decision of
+  2026-11-19 (relayed by fm-mgr): the badges move to git-primary merge
+  detection and forge webhooks become optional for them, so this surface
+  belongs to the chat-integration area
+  ([[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]),
+  not to the badge milestone. Partial, unreviewed work (a =[github]= TOML
+  section, =AH_GITHUB_*= environment variables and =--github-*= flags of
+  =ah-rest-server=, the secrets from a private file or the environment only,
+  a draft =specs/Configuration.md= section and tests) is on the local branch
+  =badges-launchers-wip-github-app-config=; it is not landed and its spec
+  text is not approved.

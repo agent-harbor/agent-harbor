@@ -80,4 +80,13 @@ describe('center view', () => {
     expect(() => writeCenterViewPreference('terminal', throwing)).not.toThrow();
     expect(readCenterViewPreference(undefined)).toBeNull();
   });
+
+  it('RAW LLM is remembered and shown with or without a terminal (TDP-AREQ24)', () => {
+    const storage = memoryStorage();
+    writeCenterViewPreference('raw-llm', storage);
+    expect(readCenterViewPreference(storage)).toBe('raw-llm');
+    expect(centerViewFor({ hasTerminal: true, preference: 'raw-llm' })).toBe('raw-llm');
+    expect(centerViewFor({ hasTerminal: false, preference: 'raw-llm' })).toBe('raw-llm');
+    expect(centerViewFor({ hasTerminal: false, preference: 'terminal' })).toBe('activity');
+  });
 });

@@ -14,6 +14,8 @@
 
 import type { Accessor } from 'solid-js';
 
+import type { VoiceRecorder } from './composer-attachments';
+
 import type { apiClient } from '../../lib/api.js';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { StepUpRequirement } from '../../lib/data-access';
@@ -26,6 +28,12 @@ import type { ChatHistorySessionDetailDto } from './history-types';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import type { WorkspaceSidebarServices } from '../../components/sidebar/workspace-sidebar-services';
+import type { SessionModelsService } from './session-models';
+import type {
+  RecordingEventSource,
+  TerminalSocket,
+} from '../../components/task-details/TerminalPanel';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 
 /** The REST client; a fake implements the methods the page calls. */
 export type TaskDetailsApi = typeof apiClient;
@@ -60,6 +68,12 @@ export interface RouterService {
   ): void;
 }
 
+/** The clipboard, as the page writes it. */
+export interface ClipboardService {
+  /** Resolves once copied; rejects when the clipboard refuses (no permission). */
+  writeText(text: string): Promise<void>;
+}
+
 export interface TaskDetailsServices {
   api: TaskDetailsApi;
   events: SessionEvents;
@@ -88,6 +102,46 @@ export interface TaskDetailsServices {
    * milestones it changes. Production: the REST routes; Storybook: the stand-in.
    */
   changes: ChangesApi;
+  /**
+   * Records the composer's voice messages (the instructions card's microphone
+   * button). Production: the browser's microphone; Storybook: a stand-in clip.
+   * Absent: no microphone button.
+   */
+  voice?: VoiceRecorder;
+  /**
+   * Writes text to the clipboard (the pie popup's copy-branch button).
+   * Production: the browser's clipboard; Storybook: a stand-in that records
+   * the copies and can refuse. Absent: no copy button.
+   */
+  clipboard?: ClipboardService;
+  /**
+   * The main session's model: the catalog of agent software and models, the
+   * live model switch, the stop-and-resume agent switch, and the spend per
+   * model with the sub-agents (the instructions card's centre group).
+   * Production: the REST routes; Storybook: the stand-in. Absent: the model
+   * shows as text only.
+   */
+  models?: SessionModelsService;
+  /**
+   * The session's LLM traffic (the RAW LLM view, TDP-AREQ24, and the view
+   * switch's availability check). Production: the REST routes; Storybook: a
+   * recorded run. Absent: read through `api`.
+   */
+  llmTraffic?: LlmTrafficServices;
+  /**
+   * The terminal's recording playback: opens the `GET …/pty` stream of a
+   * session that has ended (the TUI view's replay). Production: absent, the
+   * browser's `EventSource`; Storybook: a stand-in replaying a recorded run.
+   */
+  terminal?: {
+    createEventSource(url: string): RecordingEventSource;
+    /**
+     * Opens the live terminal's socket of a running session (the TUI view).
+     * Production: absent, the browser's `WebSocket`; Storybook: a stand-in
+     * replaying a recorded run.
+     */
+    createSocket?(url: string): TerminalSocket;
+  };
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
     /** A browser signed in to a hub: the menu offers Sign out (WSIGN-AREQ3), as the Navbar's does. */

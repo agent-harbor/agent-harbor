@@ -20,6 +20,7 @@
  * to each subscriber, as the SSE manager would deliver them.
  */
 
+import type { AgentSoftware, SessionModelsService } from '../../pages/task-details/session-models';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
 import {
   createBranchSessionFixture,
@@ -29,22 +30,41 @@ import {
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
+  LlmTrafficExchangeDetail,
+  LlmTrafficList,
+  FeedbackResponseItem,
   MilestoneProgressResponse,
   Session,
   SessionEvent,
   SessionFileDocument,
   SessionFileMetadata,
+  SessionFsSnapshot,
   SessionTimelineResponse,
   SessionUsageSummary,
   ShareGrant,
   TaskSessionsResponse,
 } from '@agent-harbor/rest-client';
 import { ApiClientError } from '@agent-harbor/rest-client';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import type { StatusChipsServices } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 
 import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/stand-in';
+import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { CenterView } from '../../viewmodel/center-view-vm';
+import type {
+  RecordingEventSource,
+  TerminalSocket,
+} from '../../components/task-details/TerminalPanel';
+import {
+  DEFAULT_RECORDING,
+  recordedEventsWithFileEdits,
+  recordedFileDiffs,
+  recordedTerminalLines,
+  type RecordedFixture,
+  type RecordedPtyFrame,
+} from '../fixtures/recorded';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
   SessionEvents,
@@ -53,7 +73,6 @@ import type {
 } from '../../pages/task-details/services';
 import {
   mockBranchMaintenanceStatus,
-  mockEvents,
   mockFileDiffs,
   mockSession,
   mockStartingPointImageGcStatus,
@@ -99,6 +118,46 @@ export interface TaskDetailsFixture {
   binaryFiles?: Record<string, { contentType: string; bytes: Uint8Array }>;
   /** The right sidebar's data (the changes sidebar); none: the OAuth2 branch's. */
   changes?: MockChangesFixture;
+  /**
+   * The task's feedback requests (`GET /api/v1/tasks/{id}/feedback`); the
+   * pending ones show as rows above the instructions card, and answering one
+   * (`respondToFeedback`) marks it answered. Absent: none.
+   */
+  feedback?: FeedbackResponseItem[];
+  /**
+   * The session's recorded changes (`GET /api/v1/sessions/{id}/fs-snapshots`):
+   * its snapshots, and whether it runs with snapshots disabled. The footprint
+   * is their count and bytes. Absent: none yet, snapshots on (the instructions
+   * card's "0 snapshots recorded", as the TUI shows it).
+   */
+  recordedChanges?: { snapshots: SessionFsSnapshot[]; snapshotsDisabled?: boolean };
+  /** The clipboard refuses every copy (the pie popup's "Copy failed"). */
+  clipboardRefuses?: boolean;
+  /** Answering a feedback request fails with this message (the form says so). */
+  feedbackRespondFails?: string;
+  /** How many answers fail before one is recorded (the row's Retry). Absent: every one. */
+  feedbackRespondFailsTimes?: number;
+  /**
+   * The agent keeps working: a new thinking event every `streamMs` (the
+   * centre's follow-the-bottom, the operator 2026-11-19). Absent: no stream.
+   */
+  streamMs?: number;
+  /**
+   * The model service: a switch that fails, the spend of several models, or a
+   * server that does not list the models (the model is plain text).
+   */
+  models?: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean };
+  /**
+   * The terminal recording (`GET …/pty`'s frames) the TUI view replays for an
+   * ended session, paced by their timestamps. Absent: the browser's own
+   * `EventSource` (which a story has no server for).
+   */
+  ptyFrames?: RecordedPtyFrame[];
+  /**
+   * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
+   * each exchange's detail by id. Absent: no traffic recorded.
+   */
+  llmTraffic?: StandInLlmTraffic;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -305,19 +364,6 @@ export const oauth2Milestones: MilestoneProgressResponse = {
   ],
 };
 
-const terminalTranscript = [
-  '$ claude --continue',
-  '╭─ Claude Code ─────────────────────────────────╮',
-  '│ Implement OAuth2 authentication               │',
-  '╰───────────────────────────────────────────────╯',
-  '> Running the auth tests',
-  '$ npx vitest run tests/auth.test.ts',
-  ' ✓ tests/auth.test.ts (12 tests) 412ms',
-  '',
-  ' Test Files  1 passed (1)',
-  '      Tests  12 passed (12)',
-];
-
 export const LOCAL_CAPABILITIES: PlatformCapabilities = {
   mode: 'local',
   auth: false,
@@ -331,34 +377,80 @@ export const LOCAL_CAPABILITIES: PlatformCapabilities = {
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
 const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
 
-/** The events with the binary file's edit after the last file edit. */
-function withBinaryFileEdit(events: SessionEvent[], sessionId: string): SessionEvent[] {
-  let last = -1;
-  events.forEach((event, index) => {
-    if (event.type === 'file_edit') last = index;
+/** The events with two prevented halts appended (the halts the proxy absorbed). */
+function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionEvent[] {
+  return [
+    ...events,
+    {
+      type: 'proxy_rate_limit_absorbed',
+      sessionId,
+      upstreamRequestId: 'req-ratelimit-1',
+      ts: '2026-01-26T10:24:10Z',
+    } as unknown as SessionEvent,
+    {
+      type: 'proxy_credential_rotated',
+      sessionId,
+      upstreamRequestId: 'req-rotate-1',
+      accountRotatedTo: 'acct-2',
+      ts: '2026-01-26T10:24:20Z',
+    } as unknown as SessionEvent,
+  ];
+}
+
+/**
+ * The recorded changes behind a timeline's snapshot moments: one snapshot per
+ * moment that names one, `bytesEach` on disk.
+ */
+export function snapshotsOfTimeline(
+  timeline: SessionTimelineResponse,
+  bytesEach: number,
+): SessionFsSnapshot[] {
+  return timeline.moments.flatMap(moment => {
+    const id = moment.fsSnapshotId ?? moment.snapshotId;
+    if (!id) return [];
+    return [
+      {
+        id,
+        ts: moment.ts,
+        label: moment.label,
+        provider: 'agentharborfs',
+        snapshot: {
+          id,
+          contentId: id,
+          sizeBytes: bytesEach,
+          createdAt: new Date(moment.ts).toISOString(),
+        },
+        nominalBytes: bytesEach,
+        reclaimableBytes: bytesEach,
+        reportability: 'exact',
+        branchable: true,
+        usedInBranches: [],
+        momentId: moment.id,
+      },
+    ];
   });
-  const edit = {
-    type: 'file_edit',
-    sessionId,
-    file_path: BINARY_FIXTURE_PATH,
-    lines_added: 0,
-    lines_removed: 0,
-    ts: '2026-01-26T10:24:03Z',
-  } as SessionEvent;
-  return [...events.slice(0, last + 1), edit, ...events.slice(last + 1)];
 }
 
 /** The default fixture: the OAuth2 task of the Storybook design, running. */
 export function defaultTaskDetailsFixture(
   overrides: Partial<TaskDetailsFixture> = {},
+  recording: RecordedFixture = DEFAULT_RECORDING,
 ): TaskDetailsFixture {
   const sessionId = mockSession.id;
+  const timeline = recentTimeline(sessionId);
   return {
     taskId: 'task-oauth2',
     // The checkout's path: the search (Ctrl+K) and Open in IDE need it.
+    // Its recent events carry two prevented halts (a rate limit absorbed, a
+    // credential rotated): the instructions card's "2 halts prevented"
+    // (specs/Prevented-Halts-Metric.md).
     session: {
       ...mockSession,
       workspace: { snapshotProvider: 'agentharborfs', mountPath: '/workspaces/core' },
+      recent_events: withPreventedHalts(
+        ((mockSession as { recent_events?: SessionEvent[] }).recent_events ?? []) as SessionEvent[],
+        sessionId,
+      ),
     } as Session,
     sessions: {
       task_id: 'task-oauth2',
@@ -373,16 +465,59 @@ export function defaultTaskDetailsFixture(
         },
       ],
     } as TaskSessionsResponse,
-    events: withBinaryFileEdit(mockEvents, sessionId),
-    fileDiffs: { ...mockFileDiffs, [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF },
+    // The centre's three views serve a recorded run (WTA-AREQ13): its wire
+    // events (GUI), its terminal (TUI, replayed over the live socket while the
+    // session runs) and its LLM traffic (RAW LLM). No hand-written events.
+    events: recordedEventsWithFileEdits(recording),
+    ptyFrames: recording.ptyFrames,
+    terminalLines: recordedTerminalLines(recording),
+    llmTraffic: { list: recording.trafficList, exchanges: recording.trafficExchanges },
+    // The OAuth2 branch's diffs (its review categories), and the recorded
+    // run's own, so the Code category agrees with the feed.
+    fileDiffs: {
+      ...mockFileDiffs,
+      [BINARY_FIXTURE_PATH]: BINARY_FIXTURE_DIFF,
+      ...recordedFileDiffs(recording),
+    },
     binaryFiles: { [BINARY_FIXTURE_PATH]: { contentType: 'image/png', bytes: FIXTURE_PNG } },
     centerView: 'activity',
     capabilities: LOCAL_CAPABILITIES,
-    timeline: recentTimeline(sessionId),
+    timeline,
+    // The snapshots of its timeline's snapshot moments: the instructions
+    // card's "3 changes recorded".
+    recordedChanges: { snapshots: snapshotsOfTimeline(timeline, 48 * 1024 * 1024) },
     milestones: oauth2Milestones,
-    terminalLines: terminalTranscript,
+    feedback: oauth2FeedbackRequests(sessionId),
+    // The spend and context indicators of the instructions card's bottom row.
+    usageSummaries: [planSessionSummary()],
     ...overrides,
   };
+}
+
+/** The OAuth2 session's open feedback requests: a choice and a question. */
+export function oauth2FeedbackRequests(sessionId: string): FeedbackResponseItem[] {
+  return [
+    {
+      id: 'fb-token-store',
+      taskId: 'task-oauth2',
+      sessionId,
+      type: 'options',
+      question: 'Where should the refresh tokens be stored?',
+      options: [
+        { id: 'redis', label: 'Redis, with a TTL per token' },
+        { id: 'postgres', label: 'Postgres, in the sessions table' },
+      ],
+      status: 'pending',
+    },
+    {
+      id: 'fb-rotation-window',
+      taskId: 'task-oauth2',
+      sessionId,
+      type: 'question',
+      question: 'How long may a rotated refresh token still be accepted?',
+      status: 'pending',
+    },
+  ] as FeedbackResponseItem[];
 }
 
 /** A promise that rejects with a message naming the call the fixture does not answer. */
@@ -418,6 +553,15 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
   let branchCount = 0;
   let shareCount = 0;
   const shares: ShareGrant[] = [];
+  // The feedback requests answered here, and the answers that failed so far.
+  const answered = new Map<string, unknown>();
+  let feedbackFailures = 0;
+  const feedback = (): FeedbackResponseItem[] =>
+    (fixture.feedback ?? []).map(item =>
+      answered.has(item.id)
+        ? { ...item, status: 'answered', response: answered.get(item.id) }
+        : item,
+    );
   const now = () => new Date().toISOString();
   const momentSnapshot = (momentId: string | undefined) =>
     fixture.timeline?.moments.find(moment => moment.id === momentId)?.snapshotId ??
@@ -431,13 +575,6 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     getTaskSessions: async () => currentSessions(),
     getSession: async () => currentSession(),
     listSessions: async () => ({ items: [currentSession()], total: 1 }),
-    // The traffic button's check: no report, so the button stays the link to the traffic page.
-    getLlmTrafficAvailability: async () => ({
-      state: 'unknown',
-      reason: 'mock_services',
-      detail: 'The fake services have no traffic report.',
-      sources: [],
-    }),
     listAgentHarborFsBranches: async () => ({ branches: [] }),
     getSessionTimeline: async () =>
       fixture.timeline ?? {
@@ -454,12 +591,27 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       rows: 24,
       grid: fixture.terminalLines ?? [],
     }),
-    listSessionFsSnapshots: async () => ({
-      snapshots: [],
-      footprint: { snapshotCount: 0, totalNominalBytes: 0 },
-    }),
+    listSessionFsSnapshots: async () => {
+      const recorded = fixture.recordedChanges ?? { snapshots: [] };
+      const bytes = (pick: (snapshot: SessionFsSnapshot) => number) =>
+        recorded.snapshots.reduce((sum, snapshot) => sum + pick(snapshot), 0);
+      return {
+        snapshots: recorded.snapshots,
+        total: recorded.snapshots.length,
+        footprint: {
+          snapshotCount: recorded.snapshots.length,
+          totalNominalBytes: bytes(snapshot => snapshot.nominalBytes),
+          totalReclaimableBytes: bytes(snapshot => snapshot.reclaimableBytes ?? 0),
+          reclaimableReportable: true,
+        },
+        ...(recorded.snapshotsDisabled ? { snapshotsDisabled: true } : {}),
+      };
+    },
     getTaskMilestones: async () => fixture.milestones ?? { files: [] },
-    listFeedback: async () => ({ items: [] }),
+    listFeedback: async (_taskId: string, query?: { status?: string }) => {
+      const items = feedback().filter(item => !query?.status || item.status === query.status);
+      return { items, total: items.length };
+    },
     listSessionFiles: async () => ({ items: [] }),
     diffSessionFile: async (_id: string, path: string) => ({
       diff: fixture.fileDiffs[path] ?? '',
@@ -624,12 +776,18 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
         ts: now(),
       } as SessionEvent);
     },
-    respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => ({
-      id: feedbackId,
-      taskId,
-      status: 'answered',
-      response: body.response,
-    }),
+    respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => {
+      if (
+        fixture.feedbackRespondFails &&
+        (fixture.feedbackRespondFailsTimes === undefined ||
+          feedbackFailures < fixture.feedbackRespondFailsTimes)
+      ) {
+        feedbackFailures += 1;
+        throw new Error(fixture.feedbackRespondFails);
+      }
+      answered.set(feedbackId, body.response);
+      return { id: feedbackId, taskId, status: 'answered', response: body.response };
+    },
     reclaimSessionFsSnapshots: async (_id: string, request: { snapshotIds: string[] }) => ({
       deleted: request.snapshotIds,
       rejected: [],
@@ -729,10 +887,24 @@ function createMockEventBus(fixture: TaskDetailsFixture): MockEventBus {
       for (const event of [...fixture.events, ...emitted]) deliver(event);
       listeners.add(deliver);
     }, 0);
+    // A streaming stand-in: the agent thinks aloud, one event per tick.
+    let tick = 0;
+    const stream = fixture.streamMs
+      ? setInterval(() => {
+          tick += 1;
+          deliver({
+            type: 'thinking',
+            sessionId: _sessionId,
+            thought: `Step ${tick}: checking the refresh-token rotation against the reuse window, then the revocation list (${tick * 3} of the tests pass).`,
+            ts: new Date(Date.UTC(2026, 0, 26, 10, 30, tick)).toISOString(),
+          } as unknown as SessionEvent);
+        }, fixture.streamMs)
+      : undefined;
     return () => {
       active = false;
       listeners.delete(deliver);
       clearTimeout(timer);
+      if (stream) clearInterval(stream);
     };
   };
   return {
@@ -765,6 +937,261 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
   };
 }
 
+/** The stand-in model service of the instructions card's centre group. */
+export function createStandInSessionModels(
+  options: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean } = {},
+  delayMs = 300,
+): SessionModelsService & { switches: string[] } {
+  const switches: string[] = [];
+  const wait = () => new Promise(resolve => setTimeout(resolve, delayMs));
+  const agents: AgentSoftware[] = [
+    {
+      id: 'claude-code',
+      name: 'Claude Code',
+      models: [
+        { id: 'claude-opus-4-7', name: 'Opus 4.7' },
+        { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6' },
+        { id: 'claude-haiku-4-5', name: 'Haiku 4.5' },
+      ],
+    },
+    {
+      id: 'codex',
+      name: 'Codex',
+      models: [
+        { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex' },
+        { id: 'gpt-5.2', name: 'GPT-5.2' },
+      ],
+    },
+    {
+      id: 'gemini-cli',
+      name: 'Gemini CLI',
+      models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }],
+    },
+  ];
+  let current = { agentId: 'claude-code', modelId: 'claude-opus-4-7' };
+  const nameOf = (modelId: string) =>
+    agents.flatMap(a => a.models).find(m => m.id === modelId)?.name ?? modelId;
+  return {
+    switches,
+    available: () => !options.unavailable,
+    catalog: async () => ({ current, agents }),
+    switchModel: async (_id, modelId) => {
+      await wait();
+      if (options.switchFails) throw new Error(options.switchFails);
+      switches.push(`model:${modelId}`);
+      current = { ...current, modelId };
+    },
+    switchAgent: async (_id, agentId, modelId) => {
+      await wait();
+      if (options.switchFails) throw new Error(options.switchFails);
+      switches.push(`agent:${agentId}/${modelId}`);
+      current = { agentId, modelId };
+    },
+    spendByModel: async () =>
+      options.multiModelSpend
+        ? [
+            {
+              model: nameOf(current.modelId),
+              total: '$0.32',
+              parts: [{ who: 'Main session', subAgent: false, cost: '$0.32' }],
+            },
+            {
+              model: 'Haiku 4.5',
+              total: '$0.06',
+              parts: [
+                { who: 'Explore: token storage', subAgent: true, cost: '$0.04' },
+                { who: 'Explore: revocation lists', subAgent: true, cost: '$0.02' },
+              ],
+            },
+            {
+              model: 'Sonnet 4.6',
+              total: '$0.03',
+              parts: [{ who: 'Review: rotation tests', subAgent: true, cost: '$0.03' }],
+            },
+          ]
+        : [
+            {
+              model: nameOf(current.modelId),
+              total: '$0.41',
+              parts: [{ who: 'Main session', subAgent: false, cost: '$0.41' }],
+            },
+          ],
+  };
+}
+
+/** A session's recorded LLM traffic: the list and each exchange's detail by id. */
+export interface StandInLlmTraffic {
+  list: LlmTrafficList;
+  exchanges: Record<string, LlmTrafficExchangeDetail>;
+}
+
+/**
+ * The RAW LLM view's stand-in services: the recorded list and details; the
+ * body search matches an exchange whose request or response holds the words;
+ * the stream sends the list as one snapshot and ends (the session is over).
+ * Without a recording: an empty list whose availability says none was read.
+ */
+export function createStandInLlmTraffic(
+  traffic: StandInLlmTraffic | undefined,
+  terminalLines: string[] = [],
+): LlmTrafficServices {
+  const empty = (sessionId: string): LlmTrafficList => ({
+    sessionId,
+    captured: false,
+    exchanges: [],
+    threads: [],
+    links: {},
+    availability: {
+      state: 'unknown',
+      reason: 'mock_services',
+      detail: 'The stand-in services have no traffic recording.',
+      sources: [],
+    },
+  });
+  const list = (sessionId: string) => traffic?.list ?? empty(sessionId);
+  return {
+    getLlmTrafficAvailability: async sessionId =>
+      list(sessionId).availability ?? empty(sessionId).availability!,
+    getLlmTraffic: async (sessionId, filter) => {
+      const all = list(sessionId);
+      const q = filter?.q?.trim().toLowerCase();
+      if (!q) return all;
+      return {
+        ...all,
+        exchanges: all.exchanges.filter(summary =>
+          JSON.stringify(traffic?.exchanges[summary.id] ?? {})
+            .toLowerCase()
+            .includes(q),
+        ),
+      };
+    },
+    getLlmTrafficExchange: async (_sessionId, exchangeId) => {
+      const detail = traffic?.exchanges[exchangeId];
+      if (!detail) throw new ApiClientError(`no exchange ${exchangeId}`, 404);
+      return detail;
+    },
+    // The download links: the summaries, as the export's lines.
+    exportUrl: (sessionId, format) =>
+      `data:${format === 'har' ? 'application/json' : 'application/x-ndjson'},${encodeURIComponent(
+        list(sessionId)
+          .exchanges.map(summary => JSON.stringify(summary))
+          .join('\n'),
+      )}`,
+    openStream: (sessionId, handlers) => {
+      const timer = setTimeout(() => {
+        handlers.onSnapshot(list(sessionId));
+        handlers.onEnd();
+      }, 0);
+      return () => clearTimeout(timer);
+    },
+    getTerminalAt: async () => ({ anchorByte: 0, cols: 80, rows: 24, grid: terminalLines }),
+  };
+}
+
+/** The longest pause the recorded terminal replay keeps between two frames. */
+const PTY_REPLAY_MAX_GAP_MS = 400;
+
+/**
+ * The `/pty` stream of an ended session over recorded frames: each frame is a
+ * `pty` event, after the pause the recording had before it (capped at
+ * `maxGapMs`), and then the stream ends (`error`, as an `EventSource` reports
+ * the server closing it), so the panel prints "[end of recording]".
+ */
+export function createRecordedPtySource(
+  frames: readonly RecordedPtyFrame[],
+  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
+): RecordingEventSource {
+  const ptyHandlers: Array<(event: { data: string }) => void> = [];
+  const errorHandlers: Array<() => void> = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const step = (index: number) => {
+    if (closed) return;
+    if (index >= frames.length) {
+      for (const handler of errorHandlers) handler();
+      return;
+    }
+    const frame = frames[index]!;
+    for (const handler of ptyHandlers) handler({ data: JSON.stringify(frame) });
+    const next = frames[index + 1];
+    const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
+    timer = setTimeout(() => step(index + 1), gap);
+  };
+  // Start once the panel has added its listeners.
+  timer = setTimeout(() => step(0), 0);
+  return {
+    close: () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+    },
+    addEventListener: (type: 'pty' | 'error', handler: never) => {
+      if (type === 'pty') ptyHandlers.push(handler);
+      else errorHandlers.push(handler);
+    },
+  } as RecordingEventSource;
+}
+
+/**
+ * The live terminal socket of a running session over recorded frames: it
+ * opens, then sends each frame as the server's `pty` (or `resize`) message
+ * after the pause the recording had before it (capped), and stays open, as a
+ * session that keeps running. What the viewer types goes nowhere.
+ */
+export function createRecordedTerminalSocket(
+  frames: readonly RecordedPtyFrame[],
+  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
+): TerminalSocket {
+  const handlers = {
+    message: [] as Array<(event: { data: string }) => void>,
+    open: [] as Array<() => void>,
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const step = (index: number) => {
+    if (closed || index >= frames.length) return;
+    const frame = frames[index]!;
+    const message =
+      frame.type === 'terminal'
+        ? { type: 'pty', data: frame.data }
+        : { type: 'resize', cols: frame.cols, rows: frame.rows };
+    for (const handler of handlers.message) handler({ data: JSON.stringify(message) });
+    const next = frames[index + 1];
+    const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
+    timer = setTimeout(() => step(index + 1), gap);
+  };
+  // Start once the panel has added its listeners.
+  timer = setTimeout(() => {
+    for (const handler of handlers.open) handler();
+    step(0);
+  }, 0);
+  return {
+    send: () => undefined,
+    close: () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+    },
+    addEventListener: ((type: string, handler: never) => {
+      if (type === 'message') handlers.message.push(handler);
+      else if (type === 'open') handlers.open.push(handler);
+    }) as TerminalSocket['addEventListener'],
+  };
+}
+
+/** A stand-in clipboard: keeps the copied texts, or refuses each copy. */
+export function createStandInClipboard(refuses = false): {
+  writeText: (text: string) => Promise<void>;
+  copied: string[];
+} {
+  const copied: string[] = [];
+  return {
+    copied,
+    writeText: async text => {
+      if (refuses) throw new Error('The stand-in clipboard refuses');
+      copied.push(text);
+    },
+  };
+}
+
 /** Fake services for `createTaskDetailsPageVM`. `navigated` records the page's navigations. */
 export function createMockTaskDetailsServices(
   fixture: TaskDetailsFixture = defaultTaskDetailsFixture(),
@@ -783,6 +1210,14 @@ export function createMockTaskDetailsServices(
         navigated.push(path);
       },
     }),
+    // The composer's microphone: a clip as long as the recording lasted.
+    voice: createStandInVoiceRecorder(),
+    // The main session's model: a catalog of three agent programs, switches
+    // that succeed (or fail, `models.switchFails`) after a short wait, and the
+    // spend per model (several, with sub-agents, `models.multiModelSpend`).
+    models: createStandInSessionModels(fixture.models),
+    // The clipboard: records what was copied (`copied`), or refuses.
+    clipboard: createStandInClipboard(fixture.clipboardRefuses ?? false),
     // The sessions terminal links may name; the fixture lists this task's own.
     terminalLinkDirectory: createSessionLinkDirectoryStore({
       listSessions: async () => [fixture.session],
@@ -810,6 +1245,18 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
+    // The RAW LLM view: the recorded traffic, or none.
+    llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
+    // The TUI view's replay of an ended session: the recorded frames, paced.
+    // and the live socket of a running one, over the same recorded frames.
+    ...(fixture.ptyFrames
+      ? {
+          terminal: {
+            createEventSource: () => createRecordedPtySource(fixture.ptyFrames ?? []),
+            createSocket: () => createRecordedTerminalSocket(fixture.ptyFrames ?? []),
+          },
+        }
+      : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: createFakeWorkspaceSwitcher(),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
@@ -819,5 +1266,28 @@ export function createMockTaskDetailsServices(
         fixture.changes ??
         createBranchSessionFixture({ sessionId: fixture.session.id, fileDiffs: fixture.fileDiffs }),
     }),
+  };
+}
+
+/**
+ * The composer's voice recorder stand-in: no microphone; a recording yields a
+ * clip as long as it lasted (at least a second), 16 kHz mono PCM16 sized.
+ */
+export function createStandInVoiceRecorder(now: () => number = Date.now): VoiceRecorder {
+  let clips = 0;
+  return {
+    start: async () => {
+      const started = now();
+      return {
+        stop: async () => {
+          const durationMs = Math.max(1000, now() - started);
+          return {
+            name: `voice-${++clips}.wav`,
+            sizeBytes: 44 + Math.round((durationMs / 1000) * 16_000) * 2,
+            durationMs,
+          };
+        },
+      };
+    },
   };
 }

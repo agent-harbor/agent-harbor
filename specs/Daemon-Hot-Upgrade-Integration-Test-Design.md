@@ -445,12 +445,13 @@ package execution model above.
   stance, then simulates a container image root as an immutable external
   payload: cleanup can be blocked by live references, but Agent Harbor does not
   manage an in-place current pointer inside a running container.
-- `e2e_portable_and_appimage_side_by_side_upgrade` stages portable tarball and
-  AppImage extraction roots side by side, records live runner references against
-  N, moves a current pointer to N+1, and proves cleanup refuses the active N
-  root. It also documents and tests the negative boundary: if a portable or
-  AppImage payload is overwritten in the same live extraction path, the
-  side-by-side guarantee is void and the package contract must say so.
+- `e2e_portable_side_by_side_upgrade` stages portable tarball extraction roots
+  side by side, records live runner references against N, moves a current
+  pointer to N+1, and proves cleanup refuses the active N root. It also
+  documents and tests the negative boundary: if a portable payload is
+  overwritten in the same live extraction path, the side-by-side guarantee is
+  void and the package contract must say so. (Until 2026-11-18 it also staged
+  AppImage extraction roots, for the retired Linux AppImage channel.)
 
 ### M6 Rollback, Cleanup, and Compatibility Gate
 

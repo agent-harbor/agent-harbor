@@ -5,8 +5,8 @@
  * The shared page top bar (`PageTopBar`) and page status bar (`PageStatusBar`)
  * on their own: the task details page's configuration, and a minimal one for a
  * page that is not about one initiative (the home page's Manager
- * conversation), which leaves out the priority, the copy-branch and progress
- * buttons, share, open in IDE and the activity strip. Both lead their crumbs
+ * conversation), which leaves out the progress ring, the priority, share,
+ * open in IDE and the activity strip. Both lead their crumbs
  * with the workspace switcher.
  *
  * The slots take ordinary components; these stories fill them with the same
@@ -21,12 +21,13 @@ import {
   PageTopBar,
   TopBarSearch,
 } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { createStandInSearch } from '../fixtures/search';
 import {
   PageStatusBar,
   STATUS_BAR_CHIP_CLASS,
-  StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import { ProgressDot } from '../../components/task-details/ProgressDot';
 import { PriorityLight } from '../../components/task-details/PriorityLight';
 import {
   ActiveAgentsPill,
@@ -39,7 +40,8 @@ import { getAppMenuSections } from '../../lib/nav-registry';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type { ActivityEvent } from '~/viewmodel/activity-strip-vm';
 import { StorybookProviders } from '../MockProviders';
-import { FakeInboxProvider } from '../fixtures/inbox';
+import { AppFrame } from '../../components/layout/AppFrame';
+import { FakeInboxProvider, storyInboxItems } from '../fixtures/inbox';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { createFakeWorkspaceSwitcher } from '../fixtures/workspaces';
@@ -94,10 +96,8 @@ function Icon(props: { d: string; small?: boolean }): JSX.Element {
 const SHARE_ICON =
   'M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z';
 const IDE_ICON = 'M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4';
-const COPY_ICON =
-  'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z';
 
-/** A 24 px icon of the crumbs, as the copy-branch button. */
+/** A 24 px icon of the crumbs, as share and open in IDE. */
 function CrumbIcon(props: { label: string; d: string; onClick: () => void }): JSX.Element {
   return (
     <button
@@ -146,6 +146,7 @@ function createSidebars(initial: { left: boolean; right: boolean }) {
     active: side === 'left' ? left() : right(),
     onClick: () => (side === 'left' ? setLeft(v => !v) : setRight(v => !v)),
     maximized: maximized() === side,
+    otherMaximized: maximized() !== null && maximized() !== side,
     onMaximizedChange: (next: boolean) => setMaximized(next ? side : null),
   });
   const describe = () =>
@@ -166,10 +167,18 @@ function Sides(props: { sidebars: Sidebars }): JSX.Element {
 }
 
 /**
- * The task details page: the workspace switcher › task, then copy branch, share,
- * IDE and priority as small icons, the progress; search on the right; the strip.
+ * The task details page: the workspace switcher › progress ring › priority ›
+ * title (its ▾ lists the task's sessions), the live agents, a divider, share
+ * and IDE as small icons; search on the right; the strip.
  */
-function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number }): JSX.Element {
+function TaskPageBar(props: {
+  edgePlacement?: 'top' | 'bottom';
+  agents?: number;
+  /** A query typed into the search, its completions open. */
+  searchQuery?: string;
+  /** The search service fails with this message. */
+  searchFails?: string;
+}): JSX.Element {
   const [focused, setFocused] = createSignal<string>(LIVE_AGENTS[0]!.id);
   const [managerOpen, setManagerOpen] = createSignal(false);
   const sidebars = createSidebars({ left: true, right: true });
@@ -187,58 +196,87 @@ function TaskPageBar(props: { edgePlacement?: 'top' | 'bottom'; agents?: number 
         crumbs={
           <>
             <PageWorkspaceSwitcher services={workspaces} separator />
-            <div class="min-w-0 flex-1">
-              <SessionBreadcrumbs
-                sessionPath={[
-                  { id: 's1', name: 'Implement OAuth2 authentication', isActive: true },
-                ]}
-                onNavigate={id => setLast(`Navigate to ${id}`)}
-                trailing={
-                  <>
-                    <CrumbIcon label="Copy branch" d={COPY_ICON} onClick={() => setLast('Copy')} />
-                    <CrumbIcon
-                      label="Share this session"
-                      d={SHARE_ICON}
-                      onClick={() => setLast('Share')}
-                    />
-                    <CrumbIcon label="Open in IDE" d={IDE_ICON} onClick={() => setLast('IDE')} />
-                    <PriorityLight
-                      compact
-                      priority={priority()}
-                      onChange={async level => {
-                        setPriority(level);
-                        return level;
-                      }}
-                    />
-                    <span class="ml-0.5 inline-flex h-6 items-center gap-1.5 px-1.5 font-mono text-[10px] text-muted">
-                      <span class="h-1 w-12 overflow-hidden rounded-full bg-surface-hover">
-                        <span class="block h-full w-2/5 rounded-full bg-brand/60" />
-                      </span>
-                      2/5
-                    </span>
-                    <ActiveAgentsPill
-                      agents={LIVE_AGENTS.slice(0, props.agents ?? 2)}
-                      focusedAgentId={focused()}
-                      onFocusAgent={id => {
-                        setFocused(id);
-                        setLast(`Message target: ${id}`);
-                      }}
-                      isManagerPopupOpen={managerOpen()}
-                      onToggleManagerPopup={() => setManagerOpen(v => !v)}
-                      onCloseManagerPopup={() => setManagerOpen(false)}
-                      renderManagerPopup={() => (
-                        <p class="p-3 text-xs text-muted">The Manager's popup (a stand-in).</p>
-                      )}
-                    />
-                  </>
-                }
+            <div class="flex min-w-0 flex-1 items-center gap-1">
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover"
+                aria-label="2 of 5 milestones. Open the milestones and sessions"
+                onClick={() => setLast('Milestones and sessions')}
+              >
+                <ProgressDot tone="running" fraction={0.4} size={10} />
+              </button>
+              <PriorityLight
+                compact
+                priority={priority()}
+                onChange={async level => {
+                  setPriority(level);
+                  return level;
+                }}
               />
+              <div class="min-w-0">
+                <SessionBreadcrumbs
+                  sessionPath={[
+                    {
+                      id: 's1',
+                      name: 'Implement OAuth2 authentication with refresh-token rotation and revocation',
+                      isActive: true,
+                    },
+                  ]}
+                  sessions={[
+                    {
+                      id: 's1',
+                      name: 'Implement OAuth2',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                      status: 'running',
+                    },
+                    {
+                      id: 'mgr',
+                      name: 'Manager',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'manager',
+                      status: 'running',
+                    },
+                  ]}
+                  currentSessionId="s1"
+                  onNavigate={id => setLast(`Navigate to ${id}`)}
+                />
+              </div>
+              <ActiveAgentsPill
+                agents={LIVE_AGENTS.slice(0, props.agents ?? 2)}
+                focusedAgentId={focused()}
+                onFocusAgent={id => {
+                  setFocused(id);
+                  setLast(`Message target: ${id}`);
+                }}
+                isManagerPopupOpen={managerOpen()}
+                onToggleManagerPopup={() => setManagerOpen(v => !v)}
+                onCloseManagerPopup={() => setManagerOpen(false)}
+                renderManagerPopup={() => (
+                  <p class="p-3 text-xs text-muted">The Manager's popup (a stand-in).</p>
+                )}
+              />
+              <span class="mx-0.5 h-4 w-px flex-none bg-bdr" aria-hidden="true" />
+              <CrumbIcon
+                label="Share this session"
+                d={SHARE_ICON}
+                onClick={() => setLast('Share')}
+              />
+              <CrumbIcon label="Open in IDE" d={IDE_ICON} onClick={() => setLast('IDE')} />
             </div>
           </>
         }
         actions={
           <>
-            <TopBarSearch onOpen={() => setLast('Search opened')} />
+            <TopBarSearch
+              complete={createStandInSearch(
+                props.searchFails ? { failing: props.searchFails } : {},
+              )}
+              onSelect={completion => setLast(`Opened ${completion.title}`)}
+              {...(props.searchQuery ? { initialQuery: props.searchQuery } : {})}
+            />
           </>
         }
         right={<TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} />}
@@ -288,7 +326,12 @@ function ConversationBar(): JSX.Element {
             <span class="truncate font-medium text-brand">Manager · Plan the Q1 roadmap</span>
           </nav>
         }
-        actions={<TopBarSearch onOpen={() => setLast('Search opened')} />}
+        actions={
+          <TopBarSearch
+            complete={createStandInSearch()}
+            onSelect={completion => setLast(`Opened ${completion.title}`)}
+          />
+        }
         right={
           <TaskDetailsSidebarToggleButton {...sidebars.toggle('right')} label="Toggle changes" />
         }
@@ -297,32 +340,33 @@ function ConversationBar(): JSX.Element {
   );
 }
 
-/** The status bar the task page puts at the bottom: one line, informational only. */
-function StatusBar(): JSX.Element {
+/**
+ * The status bar the task page puts at the bottom: ONE row in the app frame's
+ * footer. At the left the global group: the bell, `⌥] Next in inbox`,
+ * `⌘N New conversation`, `⌘? All shortcuts`, then the session's chips;
+ * right-aligned the hints of the focused element. Every shortcut is a button.
+ * Narrow the window: the chips go first, then the hints, then New
+ * conversation, then All shortcuts; the bell and Next stay.
+ */
+function StatusBar(props: { items?: number }): JSX.Element {
   return (
     <StorybookProviders>
-      <FakeInboxProvider>
-        <div class="flex h-[30rem] flex-col justify-end bg-surface-page">
+      <FakeInboxProvider
+        {...(props.items === undefined ? {} : { items: storyInboxItems(props.items) })}
+      >
+        <AppFrame>
           <PageStatusBar
             start={
               <>
                 <span class={STATUS_BAR_CHIP_CLASS}>warm · 4 min left</span>
               </>
             }
-            end={
-              <>
-                <span class={STATUS_BAR_CHIP_CLASS}>⛨ 2 halts prevented</span>
-                <span class={STATUS_BAR_CHIP_CLASS}>◳ 14 snapshots · 3.2 MB</span>
-                <StatusBarDivider />
-                <span class={STATUS_BAR_CHIP_CLASS}>$0.61 · $2.49/h</span>
-                <span class={STATUS_BAR_CHIP_CLASS}>ctx 3%</span>
-              </>
-            }
-            // The inbox's ‹ Prev, bell and Next › at the right end, over the
-            // stand-in inbox: the bell's list opens upward.
+            // The inbox, at the bar's left edge (the operator, 2026-11-19):
+            // the bell with its count and "⌥] Next in inbox", over the
+            // stand-in inbox; the bell's list opens upward.
             trailing={<StatusBarInbox />}
           />
-        </div>
+        </AppFrame>
       </FakeInboxProvider>
     </StorybookProviders>
   );
@@ -351,8 +395,39 @@ export const TaskPageStripBelow: Story = {
   render: () => <TaskPageBar edgePlacement="bottom" />,
 };
 
+/**
+ * The search with "auth" typed in: its completions drop down under the box
+ * (the stand-in search service). Arrows move, Enter opens, Escape closes.
+ */
+export const SearchCompletions: Story = {
+  render: () => <TaskPageBar searchQuery="auth" />,
+};
+
+/** The search service failing: the dropdown says why. */
+export const SearchFails: Story = {
+  render: () => <TaskPageBar searchQuery="auth" searchFails="the index is rebuilding" />,
+};
+
 /** A minimal configuration: a Manager conversation on the home page. */
 export const Conversation: Story = { render: () => <ConversationBar /> };
 
 /** The page status bar, with the chips the task page moves into it. */
 export const StatusBarRow: Story = { name: 'Status bar', render: () => <StatusBar /> };
+
+/** Nothing waits: the bell without a number, Next in inbox disabled. */
+export const StatusBarNoInput: Story = {
+  name: 'Status bar, no input needed',
+  render: () => <StatusBar items={0} />,
+};
+
+/** One item waits: the bell with 1, Next in inbox leads to it. */
+export const StatusBarOneItem: Story = {
+  name: 'Status bar, one item',
+  render: () => <StatusBar items={1} />,
+};
+
+/** Twelve items wait: the two-digit number stays inside the bell's button. */
+export const StatusBarTwelveItems: Story = {
+  name: 'Status bar, twelve items',
+  render: () => <StatusBar items={12} />,
+};

@@ -64,7 +64,7 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
     >
       {/* Modal panel */}
       <div
-        class="bg-surface-overlay border border-bdr rounded-lg shadow-2xl max-w-2xl w-full mx-4 overflow-hidden"
+        class="popup-surface max-w-2xl w-full mx-4 overflow-hidden"
         onClick={e => e.stopPropagation()}
         data-testid="llm-request-detail-modal"
       >

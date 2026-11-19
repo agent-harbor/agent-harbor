@@ -712,53 +712,60 @@ impl ChatOrgInstallStore {
         }))
     }
 
-    /// Resolve the install a GitHub webhook delivery belongs to, by the forge
+    /// Resolve the installs a GitHub webhook delivery belongs to, by the forge
     /// installation id of its payload (`installation.id`).
     ///
     /// The caller must have verified the delivery's App-level
     /// `X-Hub-Signature-256` before it reads that id: the App signature is what
     /// proves the id is GitHub's (operator decision 2026-11-18;
-    /// `specs/External-Conversation-Routing.md`, "Webhook receivers"). The
-    /// install resolves only when exactly one active GitHub install carries
-    /// the id: when two organizations' installs name the same forge
-    /// installation, the delivery resolves to neither (`None`, logged).
+    /// `specs/External-Conversation-Routing.md`, "Webhook receivers"). Every
+    /// active GitHub install carrying the id is returned, in install id order:
+    /// when several organizations' installs link the same forge installation,
+    /// the caller processes the delivery once per install, each in its own
+    /// organization's scope, and the rows each organization holds decide what
+    /// changes (operator decision 2026-11-18, "apply in each, rows decide").
+    /// An empty list means no install carries the id.
     ///
     /// On the request-scoped (real-hosted) store the lookup goes through the
     /// SECURITY DEFINER resolver
     /// [`ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION`], which returns
-    /// only the install's id and organization; the install itself is then read
-    /// in that organization's signed transaction
+    /// only each install's id and organization; each install itself is then
+    /// read in its organization's signed transaction
     /// (`specs/Hosted-Tenant-Isolation.md`, "Design rules for hosted data
     /// access" rule 4). The single-database store scans the active GitHub
     /// installs with the same rule.
     pub async fn find_for_github_delivery(
         &self,
         installation_id: u64,
-    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+    ) -> Result<Vec<ChatOrgInstall>, ChatOrgInstallError> {
         const GITHUB: &str = "github";
         if self.request_scoped {
             // GitHub installation ids are positive 64-bit integers; one that
             // does not fit PostgreSQL's `bigint` names no stored install.
             let Ok(installation_id) = i64::try_from(installation_id) else {
-                return Ok(None);
+                return Ok(Vec::new());
             };
             let sql = format!(
                 "SELECT install_id, org_id FROM {}($1)",
                 ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION
             );
             let resolved =
-                sqlx::query(&sql).bind(installation_id).fetch_optional(self.db.pool()).await?;
-            let Some(row) = resolved else {
-                return Ok(None);
-            };
-            let install_id: i64 = row.try_get("install_id")?;
-            let org_id: String = row.try_get("org_id")?;
-            let install = self.get_in_org(&org_id, install_id).await?;
-            return Ok(
-                install.filter(|install| install.is_active() && install.channel_type == GITHUB)
-            );
+                sqlx::query(&sql).bind(installation_id).fetch_all(self.db.pool()).await?;
+            let mut installs = Vec::with_capacity(resolved.len());
+            for row in resolved {
+                let install_id: i64 = row.try_get("install_id")?;
+                let org_id: String = row.try_get("org_id")?;
+                // Read in the install's own organization's signed
+                // transaction; re-check what the definer matched.
+                if let Some(install) = self.get_in_org(&org_id, install_id).await? {
+                    if install.is_active() && install.channel_type == GITHUB {
+                        installs.push(install);
+                    }
+                }
+            }
+            return Ok(installs);
         }
-        let mut matching: Vec<ChatOrgInstall> = self
+        let mut installs: Vec<ChatOrgInstall> = self
             .active_rows_of_type("find_for_github_delivery", GITHUB)
             .await?
             .into_iter()
@@ -767,16 +774,8 @@ impl ChatOrgInstallStore {
                     == Some(installation_id)
             })
             .collect();
-        if matching.len() > 1 {
-            tracing::warn!(
-                installation_id,
-                installs = matching.len(),
-                "chat_org_installs: a GitHub installation is linked to more than one active \
-                 install; the delivery resolves to none"
-            );
-            return Ok(None);
-        }
-        Ok(matching.pop())
+        installs.sort_by_key(|install| install.id);
+        Ok(installs)
     }
 
     /// Resolve the install a GitLab webhook delivery belongs to, by the
@@ -1136,12 +1135,14 @@ mod tests {
 
     /// The webhook resolutions of a single-database deployment
     /// (External-Conversation-Routing.md "Webhook receivers"): a GitHub
-    /// delivery resolves by its forge installation id to the one active
-    /// install carrying it, to none for an unknown id, and to none while two
-    /// organizations' installs carry it; a GitLab delivery resolves only when
-    /// the install id and routing secret both match an active GitLab install.
-    /// The real-hosted resolution through the definers is proved in
-    /// `ah-rest-server`'s `hosted_chat_org_installs_are_org_scoped_and_serve_placement_info`.
+    /// delivery resolves by its forge installation id to every active install
+    /// carrying it (operator decision 2026-11-18, "apply in each, rows
+    /// decide"): one, none for an unknown id, both while two organizations'
+    /// installs carry it, in install id order, and a revoked one no longer; a
+    /// GitLab delivery resolves only when the install id and routing secret
+    /// both match an active GitLab install. The real-hosted resolution through
+    /// the definers is proved in `ah-rest-server`'s
+    /// `hosted_chat_org_installs_are_org_scoped_and_serve_placement_info`.
     #[tokio::test(flavor = "multi_thread")]
     async fn webhook_resolutions_need_one_install_and_the_whole_key() {
         let store = ChatOrgInstallStore::new(fresh_db().await);
@@ -1161,30 +1162,36 @@ mod tests {
             .await
             .expect("B's GitLab install");
         let id = |found: Option<ChatOrgInstall>| found.map(|install| install.id);
+        let ids = |found: Vec<ChatOrgInstall>| {
+            found
+                .into_iter()
+                .map(|install| (install.id, install.org_id))
+                .collect::<Vec<_>>()
+        };
 
         assert_eq!(
-            id(store.find_for_github_delivery(4242).await.expect("A")),
-            Some(a.id)
+            ids(store.find_for_github_delivery(4242).await.expect("A")),
+            vec![(a.id, ORG_A.to_string())]
         );
         assert_eq!(
-            id(store.find_for_github_delivery(4343).await.expect("B")),
-            Some(b.id)
+            ids(store.find_for_github_delivery(4343).await.expect("B")),
+            vec![(b.id, ORG_B.to_string())]
         );
         assert_eq!(
-            id(store.find_for_github_delivery(999).await.expect("unknown")),
-            None
+            ids(store.find_for_github_delivery(999).await.expect("unknown")),
+            vec![]
         );
 
         let twice = store.create(github(ORG_B, "acme-elsewhere", 4242)).await.expect("twice");
         assert_eq!(
-            id(store.find_for_github_delivery(4242).await.expect("ambiguous")),
-            None,
-            "an installation two organizations link resolves to neither"
+            ids(store.find_for_github_delivery(4242).await.expect("linked twice")),
+            vec![(a.id, ORG_A.to_string()), (twice.id, ORG_B.to_string())],
+            "an installation two organizations link resolves to both"
         );
         store.revoke(twice.id).await.expect("revoke");
         assert_eq!(
-            id(store.find_for_github_delivery(4242).await.expect("A")),
-            Some(a.id)
+            ids(store.find_for_github_delivery(4242).await.expect("A")),
+            vec![(a.id, ORG_A.to_string())]
         );
 
         let gitlab_found = |install_id: i64, secret: &'static str| {

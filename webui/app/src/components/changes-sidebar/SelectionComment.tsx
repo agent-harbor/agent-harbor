@@ -163,7 +163,7 @@ export function SelectionComment<T>(props: SelectionCommentProps<T>): JSX.Elemen
               }
             >
               <div
-                class="fixed z-50 rounded-lg border border-bdr bg-surface-overlay p-2 text-xs shadow-xl shadow-black/50"
+                class="popup-surface fixed z-50 p-2 text-xs"
                 style={{
                   left: `${clampX(p().at.x - POPOVER_WIDTH / 2, POPOVER_WIDTH)}px`,
                   top: `${p().at.y}px`,

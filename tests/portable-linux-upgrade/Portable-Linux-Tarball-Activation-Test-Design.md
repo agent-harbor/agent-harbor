@@ -74,7 +74,9 @@ includes:
 
 ## Non-Goals and Outstanding Work
 
-- AppImage activation and AppImage runtime semantics.
+- AppImage activation and AppImage runtime semantics. The hot-upgrade Linux
+  AppImage activation channel was retired on 2026-11-18 (BPP-M2n), so this is
+  no longer outstanding work.
 - Real third-party adapter sessions against a mocked LLM endpoint.
 - Incus, VM, macOS, and Windows package-upgrade drivers.
 - Rollback fault injection for portable tarballs.

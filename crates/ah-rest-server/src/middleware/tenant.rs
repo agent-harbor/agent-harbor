@@ -679,6 +679,14 @@ fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
                 .strip_prefix(ah_rest_api_contract::LLM_PROXY_CONTEXT_REQUESTS_PATH)
                 .and_then(|rest| rest.strip_prefix('/'))
                 .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+        // M7: the proxy polls for the operator's account switches and answers
+        // them the same way.
+        || (method == Method::GET && path == ah_rest_api_contract::LLM_PROXY_SWITCH_REQUESTS_PATH)
+        || (method == Method::POST
+            && path
+                .strip_prefix(ah_rest_api_contract::LLM_PROXY_SWITCH_REQUESTS_PATH)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')))
 }
 
 fn is_public_sso_path(path: &str) -> bool {
@@ -2128,7 +2136,7 @@ mod tests {
     /// Only the two forge webhook shapes the operator decision of 2026-11-18
     /// admits are exempt: the GitHub App's one-segment route and GitLab's
     /// per-install `{install_id}/{secret}` route. Every other chat webhook
-    /// shape (another network, GitLab's legacy one-segment URL, a non-numeric
+    /// shape (another network, GitLab's former one-segment URL, a non-numeric
     /// install id, an extra or empty segment) still needs a tenant.
     #[test]
     fn forge_webhook_exemption_admits_only_the_decided_shapes() {

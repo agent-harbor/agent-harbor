@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The operator decided all 20 questions on 2026-11-18 (~/ah/tray-decisions.md) and the decisions are recorded in the specs. Awaiting the manager's confirmation of the executor table; then STL-M1, STL-M2, STL-M3, STL-M18 and FBAL-M0 can start, and the Windows host (STL-M20) is named.
-  :last_updated: 2026-11-18
+  :next_steps: STL-M1 to STL-M3 are landed; STL-M4 is in flight. OPERATOR PRIORITY (2026-11-19): the fleet-wide live stats and the Fleet popup come next, in this order: STL-M12, STL-M13, STL-M14 and the Fleet-Balance feed plan in parallel (FBAL-M0 to FBAL-M3, then FBAL-M4 and FBAL-M5), then STL-M22 (the popup's remedies). Everything else (STL-M5 to STL-M11, M15 to M19, Windows M20 and M21) waits behind them.
+  :last_updated: 2026-11-19
   :current_milestone: STL-M0
   :executive_summary: The Slint Background Process (crates/ah-background) already has the launcher, tray icon, fleet menu, voice dictation and autostart; this plan closes the audited gaps: web chat sends nothing, the Fleet popup and its balance feed do not exist, hotkey failure kills the tray, always-on voice predates the Manager-name design.
   :status: planned
@@ -49,8 +49,29 @@
   | Linux host        | the Linux half of STL-M1, STL-M2, STL-M13, STL-M16, STL-M17 | tray and D-Bus: needs Xvfb, a session bus and a StatusNotifierWatcher test host           |
   | home-pc           | Linux host of last resort                        | x86_64-linux, but BPP-M2 is driven there; use it only when that campaign is idle          |
   | m3 console session | STL-M17 (macOS pass), STL-M13 live checks       | Q16: the operator's agreement is needed for EACH live run; ask the manager, who asks the operator; never start a GUI run unasked |
-  | Windows host      | STL-M20, STL-M21                                 | eli-pc (Windows 11, has a desktop) or win-ci-bare-001 (headless CI; no tray); the manager confirms the host before launch (~/dotfiles/docs/home-fleet.md) |
+  | win-ci-bare-001 | STL-M20, STL-M21 (non-visual parts) | Windows host named by the operator on 2026-11-19: a bare-metal Windows CI host, headless, nobody's desktop; checkout layout per ~/dotfiles/docs/home-fleet.md. It has no desktop session, so the tray, click and live checks of STL-M21 need a Windows desktop session that the manager names later. |
+  | nixos-ci-bare-004 | the Fleet-Balance feed plan, FBAL-M1 to FBAL-M5 (its own driver, manager agent-upgrades) | operator priority 2026-11-19: runs in parallel with STL-M12 to STL-M14 on m3; 590 GB free and the CPU gate clear on 2026-11-19; home-pc is the fallback when it is not |
   | Linux desktop session | STL-M17 (Linux pass)                         | a Linux host with a real desktop session; chosen when STL-M17 starts, with the same per-run agreement |
+
+  Priority order (operator, 2026-11-19: "what I'd like to have prioritised for
+  the tray is the fleet-wide live stats that it provides", and "the contents of
+  the popup that appears when I click it"). After STL-M4, which is in flight:
+
+  1. STL-M12 (popup window and every section, from fixtures), then STL-M13
+     (the tray opens it), then STL-M14 (live balance, asleep state), on m3.
+  2. In parallel, on nixos-ci-bare-004: FBAL-M0 to FBAL-M3, then FBAL-M4 and
+     FBAL-M5. The popup's full content is the deliverable, so the feed must
+     carry every number the popup shows. Sections whose data the feed's
+     snapshot does not hold today are listed in the Fleet-Balance plan, FBAL-M2
+     and FBAL-M3: the Machines, Accounts and Work rows, the sample interval,
+     and the Remedies section with its actions (FBAL-M4, FBAL-M5, STL-M22).
+  3. Everything else moves after: STL-M5 to STL-M11, STL-M15, STL-M16, STL-M18,
+     STL-M19, then the Windows milestones STL-M20 and STL-M21 and the live pass
+     STL-M17 (which now also covers the popup's visible behaviour).
+
+  The tooltip, icon and menu already show the fleet-wide numbers (fleet scope,
+  =degraded= text, per-machine menu rows; STL-M1 holds them); this priority adds
+  the popup behind the click.
 
   Rules for executors: =just= recipes must run through the dev shell. Unset
   =IN_NIX_SHELL= (=env -u IN_NIX_SHELL ./scripts/nix-env.sh -c 'just <recipe>'=),
@@ -211,20 +232,62 @@
    exits before installing the tray (=lib.rs:2348-2359=). Decided (Q1, A): install the tray anyway, mark the failed shortcut disabled in the menu with the reason, write a diagnostic, keep the other shortcuts.
 
 *** Deliverables
-    - [ ] Tests first: a registrar that fails for one shortcut, for all, and for a permission error.
-    - [ ] Registration failures become a typed diagnostic per shortcut; the tray installs regardless.
-    - [ ] The tray menu shows each failed shortcut as a disabled item with its reason, a diagnostic is written, and the launcher stays reachable from the menu; the other shortcuts stay registered.
-    - [ ] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
+    - [x] Tests first: a registrar that fails for one shortcut, for all, and for a permission error. (=crates/ah-background/tests/stl_m2_shortcut_failure.rs=; the registrar seam =shortcuts::HotKeyRegistrar= did not exist, so the red run is against the seam carrying the old behaviour, the first refusal ends registration and nothing reaches the tray; recorded in ~/ah/fixes/tray-audit/stl-m2-evidence.md, outside the repo, on m3: 7 of 10 red, the 3 that passed are guards that cannot see the old abort.)
+    - [x] Registration failures become a typed diagnostic per shortcut; the tray installs regardless. (=shortcuts::ShortcutFailure= with a kind: conflict, permission denied, other; =run_until_quit= no longer returns on a registration error, and a missing hotkey manager fails all three shortcuts instead of ending the process. The native tray install after a failed registration was not run live, see STL-M17.)
+    - [x] The tray menu shows each failed shortcut as a disabled item with its reason, a diagnostic is written, and the launcher stays reachable from the menu; the other shortcuts stay registered. (Shown through the tray model and menu entries, which the native menu is built from; the native menu itself and the Wayland portal path were not run.)
+    - [x] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
 
 *** Verification
     - test_name: test_hotkey_registration_failure_keeps_tray_and_reports
       description: With a registrar that fails, the run loop continues, the tray model is installed and the failure is reported per shortcut.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the seam with the old abort-on-first-failure behaviour, green after the fix, red again with it restored; exercises the registration step of the run loop and the tray model, not the native tray; the Linux arm did not run here
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
       falsifying_mutation: Restoring the =?= on the registration call makes it fail.
 
     - test_name: test_hotkey_conflict_diagnostic_names_the_shortcut
       description: The diagnostic names the shortcut and the reason for a conflict and for a permission error.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored and with the diagnostic write removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_one_failed_shortcut_leaves_the_other_shortcuts_registered
+      description: A registrar that refuses one shortcut still has the other two registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_all_shortcuts_failing_still_yields_a_tray_with_each_failure
+      description: With every shortcut refused there is one diagnostic and one disabled menu item per shortcut, and the launcher entries and Quit remain.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_missing_hotkey_manager_fails_every_shortcut_with_its_reason
+      description: When the OS hotkey manager cannot be created, all three shortcuts fail with that reason and the tray model still lists them.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_permission_error_is_reported_as_a_permission_problem_not_a_conflict
+      description: A permission refusal is typed as permission denied, not as a conflict, and the other shortcuts stay registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_global_hotkey_errors_map_to_conflict_permission_and_other
+      description: The global-hotkey library's own error values map to conflict (already registered), permission denied (by error kind and by message) and other.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); new code, so there was no baseline; red when the error-kind mapping or the message mapping is removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_menu_shows_each_failed_shortcut_as_a_disabled_item_with_its_reason
+      description: Each failed shortcut is a disabled menu item without an action, naming the shortcut, the hotkey and the reason; a shortcut that registered is not listed.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red before the menu listed failures, green after, red again with the menu section removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_launcher_stays_reachable_from_the_menu_when_every_shortcut_failed
+      description: With every shortcut refused, New Task, New Chat and Quit are enabled and map to their actions.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); green on the old behaviour too (a guard on the menu, not on the abort); the native menu did not run here
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_no_failures_adds_nothing_to_the_menu
+      description: With no failure there are no diagnostics, no extra rows and all three shortcuts registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); green on the old behaviour too (a guard against listing healthy shortcuts)
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/lib.rs= =RegisteredLauncherShortcuts::new=, =run_until_quit=, the tray install timer.
@@ -232,7 +295,7 @@
 
 ** STL-M3: The tray does not keep the daemon awake
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: STL-M0
    :complexity: medium
    :requires: os.macos os.linux
@@ -243,20 +306,20 @@
    daemon is asleep" state and the popup's Wake button cannot occur.
 
 *** Deliverables
-    - [ ] Tests first: a daemon with a short idle window and one tray-class client; it must idle out.
-    - [ ] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown).
-    - [ ] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
-    - [ ] The default idle window stays 24 h; changing it is a separate operator decision and is not made here.
+    - [x] Tests first: a daemon with a short idle window and one tray-class client; it must idle out. Red on the baseline (=e2e_daemon_idles_out_with_a_resident_tray_client=, =test_tray_feed_requests_do_not_hold_the_daemon_awake=, =test_tray_marks_its_feed_and_polls_as_tray_traffic=), green after; evidence in ~/ah/fixes/tray-audit/stl-m3-evidence.md.
+    - [x] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown, "Tray traffic"). Mechanism: the header =X-AH-Client: tray=, honoured only on =GET= of the two tray feed endpoints, never on a mutation or a WebSocket; =ah_rest_server::request_activity::is_tray_traffic=.
+    - [x] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
+    - [x] The default idle window stays 24 h (unchanged; asserted by =the_flag_wins_over_the_key_and_zero_disables= in =idle.rs=); changing it is a separate operator decision and is not made here.
 
 *** Verification
     - test_name: test_tray_feed_requests_do_not_hold_the_daemon_awake
       description: A request tagged as the tray feed does not count in the daemon's activity observer, while an ordinary request does.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); in =crates/ah-rest-server/src/request_activity.rs= (with its abuse tests: the tag is ignored on mutations, other paths, other channels, WebSockets and near-miss values); red on the baseline, green after the fix, red again with the old counting restored and with a permissive classifier
 
     - test_name: e2e_daemon_idles_out_with_a_resident_tray_client
       description: A real daemon with a one-second idle window and a connected tray client stops, and the client stays quiet without restarting it.
-      status: pending
-      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); =crates/ah-cli/tests/stl_m3_tray_idle_e2e.rs=; red on the baseline, green after the fix, red again with the old counting restored; the client there is the test's own HTTP client sending the tray's requests (the real feed threads are exercised by =crates/ah-background/tests/stl_m3_tray_traffic.rs=, which shows they send the tag and never start a daemon)
+      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up (=e2e_daemon_stays_up_with_an_ordinary_stream_client=, passing).
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/daemon/idle.rs= (=DaemonActivity=, =hold_while_connected=).
@@ -553,6 +616,7 @@
     - [ ] Tests first: screenshot tests from fixture snapshots covering each binding state, two binding, balanced, unknown, perishable surplus, no remedies, stale snapshot and daemon asleep, in both themes.
     - [ ] A 360 px wide borderless window, height following content up to 560 px, remedies scrolling beyond.
     - [ ] The layout: header, balance bars with the throughput rule, fleet rows, up to two remedies, footer. No dollar figure anywhere.
+    - [ ] Every section of Fleet-Popup.md is complete from fixtures, with its interactions: the headline wording for each state (limited by X: n of m sessions, balanced, unknown), up to two other pools in deficit worst first, the perishable-surplus line with its deadline and warning glyph, the Machines row (counts by host-room verdict, offline hollow, names when six or fewer), the Accounts row (in rotation, exhausted with the soonest reset, needing a login), the Work row (running, ready, on you), the remedies and the footer; every row emits the navigation target the spec names (capacity panel filtered to the pool, =agent-harbor://account-limits=, the inbox, Health).
     - [ ] Created on first open and destroyed after =AH_BACKGROUND_POPUP_KEEP_SECS= (default 300) hidden.
     - [ ] Bars and headline exposed in the accessibility tree; Tab, Enter and Esc.
 
@@ -646,6 +710,7 @@
     - [ ] Subscribe only while the popup is open; keep the last snapshot in memory; render at once from it and then live; show the age when older than one sample interval.
     - [ ] With the daemon asleep: the last snapshot with "as of ... ago" and a Wake Agent Harbor button; with no snapshot, the button and the footer. The Background Process never starts the daemon for the popup.
     - [ ] Header numbers and the =degraded= suffix identical to the tooltip.
+    - [ ] Every section reads its numbers from the snapshot (headline, bars, other pools, perishable surplus, Machines, Accounts, Work); a section whose field the snapshot lacks is reported, never filled with a guess.
 
 *** Verification
     - test_name: e2e_popup_updates_from_scripted_balance_events
@@ -836,7 +901,7 @@
    names a named-pipe control channel.
 
 *** Deliverables
-    - [ ] The host is confirmed by the manager (eli-pc or win-ci-bare-001) and recorded here.
+    - [x] Host: win-ci-bare-001, named by the operator on 2026-11-19 (headless CI host). Launch its driver with fleet-campaign when STL-M3 and STL-M2 have landed.
     - [ ] Tests first on the Windows host: the daemon's control channel over a named pipe, restricted to the user.
     - [ ] Tier 1 submits a launch over the named pipe, with =origin: launcher=, and reports success and failure as on macOS and Linux.
     - [ ] A hidden daemon start on Windows (the =setsid= equivalent) so =ensure_daemon_running= works.
@@ -871,7 +936,7 @@
     - [ ] A primary click opens the Fleet popup and a secondary click the menu, anchored above the taskbar (STL-M13's rules on Windows).
     - [ ] Login registration for the Background Process through the one "Start at startup" toggle, with crash relaunch (STL-M4's rules on Windows).
     - [ ] Residency of the release build measured as in STL-M16 against the 120 MiB budget; if over, report and let the operator choose.
-    - [ ] A live pass in a real Windows desktop session on a host with one; it needs the operator's agreement for each run, as in STL-M17.
+    - [ ] A live pass in a real Windows desktop session. win-ci-bare-001 has none, so this needs a host with one (to be named by the operator, with his agreement for each run, as in STL-M17); the other STL-M21 deliverables run on win-ci-bare-001 where a headless test can show them.
 
 *** Verification
     - test_name: test_windows_tray_click_mapping
@@ -889,6 +954,38 @@
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/tray.rs= (non-Linux install), =autostart.rs=, =specs/Windows-E2E-Test-Remaining-Work.md=.
+
+** STL-M22: The popup's remedies and their actions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M14 FBAL-M4 FBAL-M5
+   :complexity: medium
+   :requires: os.macos os.linux
+   :external_prereqs: Fleet-Balance.md
+   :END:
+
+   Added 2026-11-19 with the operator's priority on the popup's contents. The
+   Remedies section of Fleet-Popup.md shows the two highest-ranked open remedies,
+   each with one action; an action needing no money and no decision runs from
+   the popup, any other opens the remedy's page.
+
+*** Deliverables
+    - [ ] Tests first against a daemon serving scripted remedies.
+    - [ ] The section lists up to two remedies from the daemon's remedy endpoint; absent when none is open.
+    - [ ] A no-money, no-decision action (open the inbox, start an automatic planning session) runs from the popup through the daemon's action endpoint (FBAL-M5) and closes the popup after it has started; any other action opens the remedy's page in the app.
+    - [ ] No dollar figure; prices appear only on the offer page.
+
+*** Verification
+    - test_name: e2e_popup_lists_two_remedies_and_runs_a_free_action
+      description: With three open remedies, the popup shows the two best; activating a free one calls the action endpoint and closes the popup, and a costing one opens its page without calling it.
+      status: pending
+
+    - test_name: test_popup_remedies_section_absent_when_none_open
+      description: No remedies, no section and no gap in the layout.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Remedies.md= (Ranking, Prices) and =specs/Fleet-Balance/Fleet-Popup.md= Remedies.
 
 * References
   - =~/ah/tray-audit.md=: the audit tables this plan is derived from.

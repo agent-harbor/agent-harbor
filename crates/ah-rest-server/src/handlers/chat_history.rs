@@ -29,7 +29,7 @@ use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
-use ah_local_db::history::ChatSessionStore;
+use ah_local_db::history::{ChatSessionStore, HistoryBackend, open_history_backend};
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
     DecryptedChatSession, EncryptedChatHistoryStore, HistoryScope, SINGLE_USER_OWNER, SessionKind,
@@ -260,9 +260,21 @@ pub(crate) async fn open_session_store_for_tenant(
     tenant: Option<&Extension<TenantContext>>,
     principal: Option<&DataPrincipal>,
 ) -> ServerResult<Box<dyn ChatSessionStore>> {
-    Ok(Box::new(
-        open_store_for_tenant(state, tenant, principal).await?,
-    ))
+    Ok(open_backend_for_tenant(state, tenant, principal).await?.into_sessions())
+}
+
+/// The store that serves the request's history (SDS3 cutover step 3,
+/// `ah_local_db::history::open_history_backend`): `history.sqlite` beside a
+/// SQLite `daemon.sqlite`, migrated on its first open, with the store of
+/// [`open_store_for_tenant`] as its sync state; that store itself over
+/// PostgreSQL.
+pub(crate) async fn open_backend_for_tenant(
+    state: &AppState,
+    tenant: Option<&Extension<TenantContext>>,
+    principal: Option<&DataPrincipal>,
+) -> ServerResult<HistoryBackend> {
+    let store = open_store_for_tenant(state, tenant, principal).await?;
+    open_history_backend(store).await.map_err(map_chat_history_err)
 }
 
 /// Bring the coding sessions of the history up to date: index the recorded

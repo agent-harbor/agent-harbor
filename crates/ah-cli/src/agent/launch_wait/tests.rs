@@ -1780,3 +1780,22 @@ fn a_racing_path_waits_for_the_removal_in_progress() {
         "the racing path returned before the removal in progress was complete"
     );
 }
+
+/// The launch settles its row 1 s after a stop signal at the latest so that
+/// the settlement is written before the recorder's supervisor kills the tree
+/// (`specs/CLI/server.md` § "Signals and exit status": the supervisor gives
+/// the tree 5 s). The settlement itself (recording the session's Git end,
+/// then the row) and the launch's exit must fit in what is left of the
+/// supervisor's grace; on a loaded macOS host they took about 1.5 s, behind
+/// an agent that took 0.8 s to exit, which 2 s did not cover. This keeps at
+/// least 3 s for them, so the two bounds cannot drift apart unnoticed.
+#[test]
+fn the_supervisor_s_grace_leaves_the_launch_time_to_settle_and_exit() {
+    let supervisor = ah_proc_contain::command_supervisor::GRACE;
+    let settle = StopGrace::DEFAULT.settle;
+    assert!(
+        supervisor >= settle + Duration::from_secs(3),
+        "the supervisor's grace ({supervisor:?}) leaves the launch less than 3 s after \
+         its settle deadline ({settle:?})"
+    );
+}

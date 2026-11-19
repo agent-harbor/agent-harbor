@@ -1,0 +1,76 @@
+#+TITLE: The install completion text enables the snapshot daemon's service instead of its socket, and omits the group
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c13f31cda0a (IS-M3); live with the next release, see Resolution
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =specs/Packaging.md= § "Native Installation Flow (Option 2)" (steps 5 and 6); =specs/User-Onboarding.md= § "Linux: Systemd Service"; =install/install.sh= (=main=, the completion message)
+  :END:
+
+* Observed
+
+  The install script's specified completion message, in =specs/Packaging.md=
+  § "Native Installation Flow", step 6 (and step 5):
+
+  #+begin_example
+  Next steps:
+    1. Enable and start the daemon:
+       sudo systemctl enable --now ah-fs-snapshots-daemon
+  #+end_example
+
+  =specs/User-Onboarding.md= § "Linux: Systemd Service" step 6 says the same:
+  "Print instructions: =systemctl enable --now ah-fs-snapshots-daemon=".
+
+  That enables and starts the =.service= directly and leaves the =.socket=
+  disabled. It also never adds the user to the =agent-harbor= group, without
+  which the socket refuses them. The packages' own =postinstall.sh= prints
+  the right steps:
+
+  #+begin_example
+  Allow trusted users to use it and enable its socket with:
+    sudo gpasswd -a <user> agent-harbor
+    sudo systemctl enable --now ah-fs-snapshots-daemon.socket
+  #+end_example
+
+  The installer at HEAD prints neither. After a Linux install, =main= says
+  only "Agent Harbor (<variant>) installed. Run 'ah --help' to get started.",
+  and the postinstall's text is buried in the package manager's output.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Linux Package
+  Repositories": "The =ah-fs-snapshots-daemon= systemd units are a
+  socket-activated pair: the =.socket= unit owns the machine-wide
+  =/run/agentharborfsd/ah-fs-snapshots-daemon= rendezvous (restricted to the
+  =agent-harbor= group, which the package creates empty) and starts the
+  =.service= on first connection." The next steps should enable the socket
+  and add the user to the group, as =postinstall.sh= does. The draft's S4
+  step 7 and S12a (pending approval) give that text.
+
+* Plan
+
+  IS-M3 deliverable "The completion message enables
+  ah-fs-snapshots-daemon.socket and adds the user to the agent-harbor group,
+  as the package's postinstall says", with the spec text S4 and S12a (S12a
+  under IS-M2's "Specs and docs as approved").
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3.
+
+* Resolution
+
+  c13f31cda0a (IS-M3) prints the steps the package's postinstall describes.
+  They are =sudo systemctl enable --now ah-fs-snapshots-daemon.socket= and
+  =sudo gpasswd -a <user> agent-harbor=, followed by a new login. On Alpine,
+  which runs no systemd, the step is left out, pending open question Q11.
+
+  Test: =tests/install-script-native-routes-test=
+  (=just test-install-script-native-routes=). It failed 24 of 259 checks on
+  the old tree, the completion-text cases among them, and passes 259 of 259
+  at ded2ad7cd54 (2026-11-19).
+
+  Not live yet. https://install.agent-harbor.com still serves the v0.6.17
+  bundle. The live script is deployed by =release.yml=
+  =generate-install-script=, so the fix reaches users with the next release.

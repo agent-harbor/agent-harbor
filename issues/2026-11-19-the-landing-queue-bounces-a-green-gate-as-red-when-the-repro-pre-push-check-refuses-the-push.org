@@ -1,0 +1,48 @@
+#+TITLE: The landing queue bounces a green gate as "red" when the repro pre-push check refuses its push to agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: landing queue on nixos-ci-bare-004, candidate =ux-home@86bdad3bd98b= gated on =d46e96568b34= (merge =41196f75894b=)
+  :area: =scripts/land_queue.py= (bounce reason), the gate host's =repro= pre-push hook
+  :END:
+
+* Observed
+
+  - =just land-status --branch ux-home= reports
+    =bounced 86bdad3bd98b at 2026-11-19T10:33:00Z: red=.
+  - The gate log
+    (=~/.local/state/agent-harbor-land-queue/logs/20261119T102456Z-41196f75894b.log=
+    on the gate host) shows every prek pre-push hook passing. That includes
+    =clippy (whole workspace)=, which "passed on the whole workspace in
+    463 s".
+  - The only output after the hooks is the =repro= pre-push hook's:
+    #+begin_example
+    repro check: agent-harbor: committed_lock_sibling_pin_stale — run `repro lock refresh …`, commit repro.lock, then re-push …
+    repro check:     these locks contradict EACH OTHER, not just the checkout — no single re-pin satisfies both
+    repro check: lock coherence is ADVISORY: nothing was blocked or changed
+    repro hooks: pre-push above was produced by /home/…/.nix-profile/bin/repro (resolved from PATH).
+    error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'
+    #+end_example
+    No hook is marked =Failed=, and there is no =[rejected]= line from the
+    remote. So git refused the push because a pre-push hook exited non-zero,
+    apparently the repro one, even though it says it is advisory.
+  - The bounce notice never reached the branch's session:
+    =could not notify arch:ux-home@agent-upgrades of the bounce … HTTP 409=.
+    Other notices that day failed with an authentication error for the
+    session's daemon.
+
+* Expected
+
+  - A gate whose checks all pass lands.
+  - If the push itself fails, the bounce says why: the hook that failed and
+    its message, or the remote's refusal. It is not reported as =red=,
+    which tells the branch's owner to fix their code.
+  - A failed bounce notice is retried, or shows in =land-status=.
+
+* Notes
+
+  The failing check concerns the gate host's =repro.lock= and the workspace
+  lock records, not the candidate's change. Each later candidate may hit
+  the same refusal until the lock is refreshed on the gate host.

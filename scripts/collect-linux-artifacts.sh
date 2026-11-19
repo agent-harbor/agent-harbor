@@ -2,10 +2,14 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Collect the Nix-bundler Linux packages (symlinks into the store) into dist/ by
-# dereferencing them. The lightweight nfpm packages are already written to dist/
-# by the bundle-* targets; this gathers the `-nix` variants + AppImage. Expects
-# the result-* symlinks to exist in the CWD (run after the bundle-*-nix targets).
+# Collect the Nix-bundler `agent-harbor-fs` packages (symlinks into the store)
+# into dist/ by dereferencing them. The lightweight nfpm packages are already
+# written to dist/ by the bundle-* targets; this gathers the `-nix` variants.
+# Expects the result-*-agent-harbor-fs-nix symlinks to exist in the CWD (run
+# after the bundle-*-fs-nix targets). The release bundles no other package and
+# no AppImage with the Nix bundler since BPP-M2n (specs/Packaging.md, "1. Nix
+# Bundler Packages"), so a result-deb-nix, result-rpm-nix or result-appimage
+# link a local run left behind is not collected.
 #
 # Naming (specs/Packaging.md, "Public Release Channels", channels 4 and 5):
 # NixOS/bundlers names its output after the package and a placeholder version,
@@ -16,7 +20,7 @@
 # newest `agent-harbor` and `agent-harbor-fs`. So every bundler output is
 # renamed here to carry `-nix` after the package name, as
 # scripts/bundle-linux-package.sh documents:
-#   agent-harbor_1.0_amd64.deb       -> agent-harbor-nix_1.0_amd64.deb
+#   agent-harbor-fs_1.0_amd64.deb    -> agent-harbor-fs-nix_1.0_amd64.deb
 #   agent-harbor-fs-1.0-1.x86_64.rpm -> agent-harbor-fs-nix-1.0-1.x86_64.rpm
 # The release workflow keeps `*-nix[_-]*` out of the package-repository
 # artifact, and scripts/check-repo-package-versions.sh refuses anything in a
@@ -59,8 +63,8 @@ nix_bundler_name() {
 }
 
 # collect_bundler_dir DIR: copy every file of a bundler result directory into
-# dist/ under its `-nix` name. A missing directory is not an error: the split
-# and combined bundles are built by separate steps.
+# dist/ under its `-nix` name. A missing directory is not an error: the .deb
+# and the .rpm are built by separate steps.
 collect_bundler_dir() {
   local dir="$1" src base dest
   [[ -d "${dir}" ]] || return 0
@@ -75,24 +79,9 @@ collect_bundler_dir() {
   done
 }
 
-# Split packages (Nix bundler)
+# The agent-harbor-fs packages (Nix bundler), the only ones the release bundles.
 collect_bundler_dir result-deb-agent-harbor-fs-nix
 collect_bundler_dir result-rpm-agent-harbor-fs-nix
-# Combined packages (Nix bundler)
-collect_bundler_dir result-deb-nix
-collect_bundler_dir result-rpm-nix
-# AppImage (Nix bundler only — no lightweight variant)
-for appimage_src in result-appimage-nix result-appimage; do
-  if [[ -d "${appimage_src}" ]]; then
-    cp -L "${appimage_src}"/* dist/ 2>/dev/null || true
-  elif [[ -e "${appimage_src}" ]]; then
-    base=$(basename "$(readlink -f "${appimage_src}" 2>/dev/null || echo "${appimage_src}")")
-    case "${base}" in
-    *.AppImage | *.appimage) cp -L "${appimage_src}" "dist/${base}" 2>/dev/null || true ;;
-    *) cp -L "${appimage_src}" dist/agent-harbor.AppImage 2>/dev/null || true ;;
-    esac
-  fi
-done
 
 echo "dist/ contents:"
 ls -la dist/
