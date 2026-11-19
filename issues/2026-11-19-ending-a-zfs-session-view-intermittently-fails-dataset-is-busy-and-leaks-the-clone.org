@@ -31,8 +31,8 @@
     of the run. Others persist: after the failing runs the clone is no longer
     mounted anywhere this user can see, has no snapshots, and no process of
     this user has its cwd or an open file in it, yet it was still present 20
-    minutes later. Nine clones are left on the test dataset from these runs,
-    and with them the six baseline snapshots they were cloned from (a snapshot
+    minutes later. Twelve clones are left on the test dataset from these runs,
+    and with them the eight baseline snapshots they were cloned from (a snapshot
     with a clone cannot be released):
     - =zfs_root/AH_test_zfs/test_dataset-ah_wa3_nsp4-{full-24218171795105083111006151,
       image-full-24218191795105083300840228, image-25223761795105243675089420,
@@ -42,9 +42,14 @@
     - =zfs_root/AH_test_zfs/test_dataset@ah_wa3_nsp-kdc018c4cfd94aabf779cb757570f914b-{cb4c06c638bdeb3418c1b778,
       39f3a73bed8393be05c44778, b8ae8b9f145f1751745e5c0d, bbfba45e20a25c20f7cbdc4d,
       ed8b02a39e40d984640ebfa6, 04bbb67e8946e5dec2f8cd49}=
+    - after the merge of =agents=: =…-ah_wa3_nsp4-full-23462621795122683432314138=,
+      =…-ah_wa3_s1-22340431795122372883237706=, =…-ah_wa3_s2-22340431795122373149865177=
+      and the snapshots =test_dataset@ah_wa3_zfs2234043= and
+      =test_dataset@ah_wa3_nsp-kdc018c4cfd94aabf779cb757570f914b-e92de0b5f5f83617052d6a9e=
     Each clone carries =ah:lifecycle=ephemeral-workspace= and a lease that
     expires an hour after creation; whether the daemon's reaper removes them
-    once the lease has expired is still to be seen.
+    once the lease has expired is still to be seen; none was removed
+    by 23:50, four and a half hours after the lease of the oldest expired.
 
 * Ruled out (measured, same host, same day)
 
@@ -73,6 +78,14 @@
   some before ending them. The defect therefore predates NSP4 in the sense that
   the failing path is WA3's unchanged teardown, but nothing on clean =agents=
   exercises it hard enough to show it.
+
+  WA3's own test does fail the same way under load: in a whole-package
+  =ah-session-view= run on =nsp4= after merging =agents= =4b0373f6a16= (host
+  load average about 50), =e2e_wa3_two_subsets_from_one_baseline= failed in its
+  teardown with =Provider("destroy zfs_root/AH_test_zfs/test_dataset-ah_wa3_s1-…:
+  … dataset is busy")=. That test runs no sandbox and no NSP4 code path; NSP4
+  changed only which paths a hosted view hides, not how an instance is
+  destroyed.
 
 * Expected
 
