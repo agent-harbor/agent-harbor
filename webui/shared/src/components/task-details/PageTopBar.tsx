@@ -75,7 +75,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
   );
   return (
     <header
-      class={`relative z-30 flex-none border-b border-bdr bg-surface-card ${props.class ?? ''}`}
+      class={`relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
       data-testid={testId()}
     >
       <Show when={edgeAt() === 'top'}>{edge()}</Show>

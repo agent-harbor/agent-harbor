@@ -24,6 +24,10 @@
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one background of the page's sections: top bar, sidebars, centre
+     column and status bar (the operator, 2026-11-19: "consistent background
+     color with very subtle borders"), the centre column's colour. */
+  --surface-section: #111a2e;
 
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
@@ -89,6 +93,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-section: #ffffff;
 
   /* Text */
   --text-primary: #111827;
@@ -147,6 +152,7 @@
   --color-surface-page: var(--surface-page);
   --color-surface-card: var(--surface-card);
   --color-surface-overlay: var(--surface-overlay);
+  --color-surface-section: var(--surface-section);
   --color-surface-hover: var(--surface-hover);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);

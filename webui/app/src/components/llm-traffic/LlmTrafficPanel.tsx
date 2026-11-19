@@ -19,7 +19,7 @@ export function LlmTrafficPanel(props: { vm: LlmTrafficPageVM }): JSX.Element {
       when={vm().data()}
       fallback={
         <div
-          class="flex h-full items-center justify-center bg-surface-page text-sm text-muted"
+          class="flex h-full items-center justify-center bg-surface-section text-sm text-muted"
           data-testid="llm-traffic-loading"
         >
           {vm().loadError() ?? 'Loading LLM traffic…'}

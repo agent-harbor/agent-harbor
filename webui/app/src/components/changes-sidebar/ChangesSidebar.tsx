@@ -301,7 +301,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
 
   return (
     <aside
-      class={`flex min-h-0 flex-col bg-surface-card text-sm ${props.class ?? ''}`}
+      class={`flex min-h-0 flex-col bg-surface-section text-sm ${props.class ?? ''}`}
       data-testid="changes-sidebar"
       data-scope={props.scope.kind}
     >
