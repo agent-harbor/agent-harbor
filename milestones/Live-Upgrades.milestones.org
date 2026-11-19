@@ -1919,11 +1919,17 @@
    pin move adopted ── M18's actions-input recognition
    #+end_example
 
-   | Milestone | Repo(s)                                  | Executor                                                       | Parallel         | Depends on                                        |
-   |-----------+------------------------------------------+----------------------------------------------------------------+------------------+---------------------------------------------------|
-   | LU-M17    | agent-harbor (scripts), dotfiles (guide) | agent-upgrades' worker; nixos-ci-bare-004, m3                  | yes              | none                                              |
-   | LU-M18    | metacraft-labs/infra                     | infra/dev-infra (request: LU-M18 below)                        | yes (beside M17) | none; its pin-move part waits for the adoption PR |
-   | LU-M19    | infra, agent-harbor                      | infra/dev-infra for the override; agent-upgrades for the drill | no               | LU-M17, LU-M18; the operator reads LU-AREQ20      |
+   | Milestone | Repo(s)                                   | Executor                                                     | Parallel         | Depends on                                                |
+   |-----------+-------------------------------------------+--------------------------------------------------------------+------------------+-----------------------------------------------------------|
+   | LU-M17    | agent-harbor (scripts), dotfiles (guide)  | agent-upgrades' worker; nixos-ci-bare-004, m3                | yes              | none                                                      |
+   | LU-M18    | metacraft-labs/infra                      | infra/dev-infra (request: LU-M18 below)                      | yes (beside M17) | none; its pin-move part waits for the adoption PR         |
+   | LU-M19    | agent-harbor; infra's manual lane (#2424) | agent-upgrades; the operator's ask-creds pane for the deploy | no               | LU-M17, LU-M18, infra #2424; the operator reads LU-AREQ20 |
+
+   Hot fixes for a clear, present fleet health issue may also use infra's
+   manual fast lane (infra #2424; Live-Upgrades.md § Pin Fast Lane, "Manual
+   fast lane"). That needs no milestone here: it is infra's mechanism, and
+   the operator's credentials drive it. LU-M19 uses it for the hub before
+   rings exist.
 
    LU-M17 can start now, and the next pin should use it, at least steps 2
    and 3 run by hand. Pin 24's lesson is the prime that infra's comment
@@ -1996,8 +2002,7 @@
    :END:
 
    Spec: Live-Upgrades.md LU-AREQ18, § Pin Fast Lane, "Recognizing a pin
-   change", "The pin lane", "Fit with the pin move" and "Urgent hub-only
-   path" (its override before rings exist). infra/dev-infra owns this
+   change", "The pin lane" and "Fit with the pin move". infra/dev-infra owns this
    milestone. agent-upgrades sent the request on 2026-11-19 (in the
    agent-upgrades session's files: =~/ah/pin-lane-request.md= on
    nixos-ci-bare-004). Modelled on =lib/infra-constants.nix= =terraformLane=.
@@ -2019,8 +2024,6 @@
     - [ ] Merge-on-green for =pin_only= pull requests (GitHub auto-merge,
       merge method), and dev-infra's answer on whether a review is still
       required.
-    - [ ] The hub-only package override for macbook-2012 that LU-M19 needs
-      before rings exist.
     - [ ] After the pin move: =pin_only= for a =metacraft-actions= lock-only
       change, with the check that =lib/agent-harbor-pin.nix= is that input's
       only reader.
@@ -2037,14 +2040,14 @@
 ** LU-M19: Urgent hub-only path
    :PROPERTIES:
    :status: planned
-   :implementer: infra/dev-infra (the override); a worker of agent-upgrades (cut-pin --urgent-hub and the drill)
+   :implementer: a worker of agent-upgrades (cut-pin --urgent-hub and the drill); the manual lane is infra #2424
    :reviewer: a separate adversarial reviewer session
    :parallel: no
-   :depends_on: LU-M17, LU-M18
+   :depends_on: LU-M17, LU-M18, infra #2424
    :END:
 
-   Spec: Live-Upgrades.md LU-AREQ20, § Pin Fast Lane, "Urgent hub-only
-   path", § Canary Rollout, "Pin files". The whole milestone is ☐ Proposed,
+   Spec: Live-Upgrades.md LU-AREQ20; § Pin Fast Lane, "Manual fast lane"
+   and "Urgent hub-only path"; § Canary Rollout, "Pin files". The whole milestone is ☐ Proposed,
    so it starts once the operator has read LU-AREQ20.
 
 *** Deliverables
@@ -2052,8 +2055,11 @@
       Linux-only prime, and a pull request that moves the hub alone, with
       the operator's approval as a reference in the pull request and in the
       rollout record.
-    - [ ] Before rings: infra's hub override on macbook-2012, accepted by
-      =agent-harbor-system-pin= only there and only with the reference.
+    - [ ] Before rings: the hub-only move is infra's manual fast lane (infra
+      #2424, =just manual-deploy-build/publish/follow= on macbook-2012 from
+      the pin pull request's branch), so no infra override is needed.
+      =cut-pin --urgent-hub= prints those three commands for the operator's
+      =ask-creds= pane, and runs none of them itself.
     - [ ] After LU-M12 and LU-M13: the ring-order check's =urgent-hub=
       exception, and the rule that the next canary descends from the hub's
       =rev=.
@@ -2062,5 +2068,8 @@
     - On the fleet end-to-end harness: the hub is moved alone to a fixture
       commit and rolled back, and the clients of the stable pin keep working
       throughout.
-    - The same move without an approval reference is refused, by the infra
-      check before rings and by the actions repository's ring check after.
+    - After rings, the same move without an approval reference is refused
+      by the actions repository's ring check. Before rings, the manual lane's
+      =manual= marker carries the reason, and the publisher holds the hub
+      until the pull request merges (infra's =deployment-manifest-publication=
+      hold cases).

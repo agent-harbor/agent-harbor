@@ -2744,6 +2744,14 @@ does it in one step, building every output before the pull request opens
 (LU-AREQ19), and infra's pin lane runs the pull request (LU-AREQ18);
 § Pin Fast Lane.
 
+**Hot fixes for a clear, present fleet health issue.** Only these may also go
+through infra's manual fast lane, which deploys the fix to a NixOS host from
+its pull request's branch before the merge. It uses the operator's
+credentials in an `ask-creds` pane, and the CI publisher holds the host until
+the pull request merges. See § Pin Fast Lane, "Manual fast lane"; infra
+`docs/deployment-production-cutover.md`, "Manual fast lane"; and the dotfiles
+`docs/agent-harbor-deployment.md` § 9. Everything else waits for the merge.
+
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
 (the agent-harbor Home Manager module's activation, which the dotfiles must
@@ -3003,6 +3011,8 @@ says which one is missing.
 Serves: LU-AREQ18 to LU-AREQ20, LU-AREQ6. The lane and the rule that a pin's
 outputs are built before its pull request, not on every commit, are the
 operator's decisions of 2026-11-19 (quoted in LU-AREQ18 and LU-AREQ19).
+The manual fast lane's scope (below) is also the operator's, and its
+mechanism is infra's.
 Everything else in this section is ☐ Proposed (agent-upgrades /
 pin-lane-spec, not the operator). infra/dev-infra implements the lane
 (LU-M18); the request to them is in the LU-M18 milestone.
@@ -3191,6 +3201,70 @@ infra/dev-infra implements and owns it (LU-M18). Modelled on `terraformLane`:
   for the fleet-wide matrix. The publisher writes new manifests only for
   hosts whose toplevel changed, as it already does.
 
+### Manual fast lane
+
+The manual fast lane is infra's, and it is not an Agent Harbor mechanism. It
+appears here because it is the one path that is faster than the pin lane,
+and its scope is the operator's. It is infra #2424, still open at the time
+of writing. infra `docs/deployment-production-cutover.md`, "Manual fast
+lane", is the authoritative description, and the dotfiles
+`docs/agent-harbor-deployment.md` § 9 is the operator's guide. This
+subsection only places the lane in the fleet procedure.
+
+**Scope (operator).** The lane is only for hot fixes that eliminate a clear,
+present health issue in the fleet, such as runaway CPU use by Agent Harbor
+processes or a crash-looping or hanging hub or service. Everything else takes
+the pin lane and the merge, which deploys. That covers features, routine
+pins, and fixes with no live symptom.
+
+**What it is.** It deploys a fix to one NixOS host before its pull request
+merges, with three `just` recipes in infra, run from a clean infra
+checkout in a `fleet-campaign ask-creds` pane:
+
+1. `just manual-deploy-build <host> [rev]` builds the host's toplevel from
+   the fix's commit, which may be on the pull request's branch, and pushes
+   it to Attic.
+2. `just manual-deploy-publish <host> "<reason>" [rev]` publishes a signed
+   manifest marked `manual`, whose reason names the health issue. It
+   refuses a commit that does not contain the host's served revision, so
+   `live` is merged into the fix's branch first.
+3. `just manual-deploy-follow <host> [timeout]` runs the host's deploy agent
+   once and follows it to success, rollback or timeout.
+
+**Credentials.** The operator provides them in that pane: the manifest
+signing key in the operator's ssh-agent, `sudo` on the cache host (where a
+short-lived Attic push token is minted for the run), and the hosts' SSH
+keys. Agents never hold them.
+
+**No silent revert.** While a host's served manifest is `manual` and its
+commit is not on `live`, the CI publisher holds that host: it leaves the
+manual manifest in place and warns on each run. Merging the fix's pull
+request releases the hold, and the next publication supersedes the manual
+manifest. The pull request is therefore opened before the manual deployment
+or right after it, and the fix is not finished until it merges. An abandoned
+fix keeps the host held until a `live` revision is published through the
+lane with `--supersede-manual`.
+
+**What it does not cover.** Darwin targets: the recipes refuse them, so a
+Mac takes the fix through its pin and `home-switch`. A host that cannot
+reach the cache uses infra's operator-key runbook instead.
+
+**How it fits the pin work.**
+
+- **An Agent Harbor fix for a fleet health issue** is cut as a pin with
+  `cut-pin`. Its steps 1 to 3 prime the closure, so `manual-deploy-build`
+  substitutes it. The pin's infra pull request then goes through the pin
+  lane as usual. The affected NixOS host or hosts are deployed from that
+  pull request's branch through the manual lane, and every other host takes
+  the pin when the pull request merges.
+- **The urgent hub-only path before rings exist** (LU-AREQ20) is exactly
+  this: the manual fast lane on macbook-2012 alone, from the pin pull
+  request's branch.
+- **With rings**, the manual fast lane is still how a hot fix reaches a
+  NixOS host before the ring promotion's pull request merges. The ring files
+  still record the rollout, and the rollout record names the manual
+  deployment and its reason.
+
 ### Fit with the pin move
 
 With the pin in `metacraft-github-actions` `pins/agent-harbor*.json` (one
@@ -3226,12 +3300,11 @@ Serves LU-AREQ20. ☐ Proposed (agent-upgrades / pin-lane-spec, not the operator
   only with an `urgent-hub` record that names the approval. The pin lane
   serves it like any pin change, and its scope is macbook-2012 alone.
 - **Before rings exist (until LU-M13).** infra has one fleet pin, and its
-  `agent-harbor-system-pin` check holds the hub to it. The hub-only path is
-  then a tier-2 deploy in the dotfiles guide's sense: a build of a named
-  commit, not a cut pin, on one host. Here it applies to macbook-2012's hub
-  in infra. infra provides a hub-only package override for the hub host,
-  which the system-pin check accepts only on that host and only with the
-  approval reference (LU-M18 asks dev-infra for it).
+  `agent-harbor-system-pin` check holds every host to it. The hub-only path
+  is then the manual fast lane (above) on macbook-2012 alone, from the pin
+  pull request's branch. The CI publisher holds the hub on that build, and
+  the other hosts take the pin when the pull request merges. No infra
+  override is needed.
 - **After.** Soak for 1 hour, then run
   `ah fleet rollout check --stage hub --pin <rev>`. The clients get the fix
   through the next normal pin, which must descend from `<rev>` (the ring
