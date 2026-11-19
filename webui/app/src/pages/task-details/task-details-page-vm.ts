@@ -25,6 +25,7 @@ import {
   type Setter,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
+import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
@@ -91,7 +92,6 @@ import type {
   AgentHarborFsBranchDiffResponse,
   SessionDiffResponse,
   SessionFileMetadata,
-  SemanticSearchStatusResponse,
   Session,
   SessionEvent,
   SnapshotDiffFileStat,
@@ -395,7 +395,6 @@ export function createTaskDetailsPageVM(
    * for the money spend").
    */
   const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
-  const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
   const [isTaskListVisible, setTaskListVisible] =
     options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
   // The files sidebar is per session and lives in the store the viewer owns, above
@@ -426,8 +425,6 @@ export function createTaskDetailsPageVM(
   >('idle');
   const [exportingFormat, setExportingFormat] = createSignal<PageExportFormat | null>(null);
   const [exportError, setExportError] = createSignal<string | null>(null);
-  const [semanticIndexStatus, setSemanticIndexStatus] =
-    createSignal<SemanticSearchStatusResponse | null>(null);
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
   const [streamTerminalSessionId, setStreamTerminalSessionId] = createSignal<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
@@ -1312,16 +1309,6 @@ export function createTaskDetailsPageVM(
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
 
-  // Fetch semantic index status when workspace path is available
-  createEffect(() => {
-    const wp = workspacePath();
-    if (!wp) return;
-    services.api
-      .getSemanticSearchStatus(wp)
-      .then(s => setSemanticIndexStatus(s))
-      .catch(() => setSemanticIndexStatus(null));
-  });
-
   /**
    * Parse a unified diff string into a map of file path -> diff content.
    * Splits on `diff --git a/` boundaries and extracts the file path from
@@ -2136,6 +2123,28 @@ export function createTaskDetailsPageVM(
     api: services.api,
   });
 
+  /**
+   * The top bar search's completions (the operator, 2026-11-19: a dropdown
+   * under the box, not a modal): the workspace's semantic index, through the
+   * injected API (the stand-in's index over the fixture in Storybook).
+   */
+  const searchCompletions = async (query: string): Promise<SearchCompletion[]> => {
+    const path = workspacePath();
+    if (!path) return [];
+    const response = await services.api.semanticSearch({ workspacePath: path, query, limit: 8 });
+    return response.results.map(result => ({
+      id: result.document.id,
+      title: result.document.title ?? result.document.sourcePath,
+      detail: result.snippet
+        ? `${result.document.sourcePath} · ${result.snippet}`
+        : result.document.sourcePath,
+      kind: result.document.docType,
+    }));
+  };
+  /** Opens a completion: its file, as a link to it would. */
+  const openSearchCompletion = (completion: SearchCompletion) =>
+    handleOpenFileLink({ path: completion.id });
+
   // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
   // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
   // answers lives as long as the page. Paths resolve in the focused session's
@@ -2257,6 +2266,8 @@ export function createTaskDetailsPageVM(
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
+    searchCompletions,
+    openSearchCompletion,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -2294,7 +2305,6 @@ export function createTaskDetailsPageVM(
     scrubberTimeline,
     searchQuery,
     selectedBranchId,
-    semanticIndexStatus,
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
     sessionFootprint,
@@ -2322,7 +2332,6 @@ export function createTaskDetailsPageVM(
     composer,
     composerModels,
     setComposerModels,
-    setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStatusFilter,
     setStreamTerminalSessionId,
@@ -2332,7 +2341,6 @@ export function createTaskDetailsPageVM(
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
-    showSemanticSearch,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,

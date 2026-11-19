@@ -168,6 +168,21 @@ describe('the task details top bar', () => {
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
   });
 
+  it('drops the search completions under the box from the stand-in index, no modal', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const input = within(header).getByTestId('semantic-search-toggle-input');
+    await waitFor(() => expect((input as HTMLInputElement).disabled).toBe(false));
+    fireEvent.input(input, { target: { value: 'auth' } });
+    const list = await within(header).findByTestId('semantic-search-toggle-results', undefined, {
+      timeout: 3000,
+    });
+    await waitFor(() =>
+      expect(within(list).getAllByTestId('top-bar-search-result').length).toBeGreaterThan(0),
+    );
+    expect(screen.queryByTestId('semantic-search-panel')).toBeNull();
+  });
+
   it("says when the clipboard refuses the pie popup's copy", async () => {
     renderPage({ ...defaultTaskDetailsFixture(), clipboardRefuses: true });
     const header = await screen.findByTestId('task-details-header');

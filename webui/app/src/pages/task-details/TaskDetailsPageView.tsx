@@ -47,7 +47,6 @@ import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-detai
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
-import { SemanticSearchPanel } from '../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
@@ -349,6 +348,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
+    searchCompletions,
+    openSearchCompletion,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -378,7 +379,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     refetchSessionFsSnapshots,
     requestSessionFileDiff,
     selectedBranchId,
-    semanticIndexStatus,
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
     sessionFootprint,
@@ -395,7 +395,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     composer,
     composerModels,
     setComposerModels,
-    setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
     setTaskListVisible,
@@ -404,7 +403,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sharingPolicy,
     openFeedbackId,
     focusedFeedbackRequests,
-    showSemanticSearch,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -1077,10 +1075,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           actions={
             <>
-              {/* The "Search specs, tasks, sessions…" entry of the April design
-                  (⌘K / Ctrl+K); it opens the semantic search panel. */}
+              {/* The "Search specs, tasks, sessions…" box of the April design
+                  (⌘K / Ctrl+K); its completions drop down under it as the
+                  operator types (the operator, 2026-11-19). */}
               <TopBarSearch
-                onOpen={() => setShowSemanticSearch(prev => !prev)}
+                complete={searchCompletions}
+                onSelect={openSearchCompletion}
                 disabled={!workspacePath()}
                 bindShortcut={active()}
                 {...(workspacePath() ? {} : { title: 'No workspace path available' })}
@@ -1139,15 +1139,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           {sessionId => <SessionBudgetPause sessionId={sessionId} />}
         </Show>
 
-        {/* Semantic search panel overlay */}
-        <SemanticSearchPanel
-          isOpen={showSemanticSearch()}
-          onClose={() => setShowSemanticSearch(false)}
-          workspacePath={workspacePath()}
-          indexStatus={semanticIndexStatus()}
-          getSemanticSearchStatus={path => api.getSemanticSearchStatus(path)}
-          semanticSearch={request => api.semanticSearch(request)}
-        />
         <TaskDetailsShell
           class="flex-1"
           layout={taskDetailsLayout()}
