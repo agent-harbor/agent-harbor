@@ -34,6 +34,7 @@
 
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
@@ -46,8 +47,7 @@ const onMac = () =>
 /** The shortcut of an inbox step as the bar shows it: ⌥[ on macOS, Alt+[ elsewhere. */
 export const keyLabel = (bracket: '[' | ']'): string => `${onMac() ? '⌥' : 'Alt+'}${bracket}`;
 
-const buttonClass =
-  'rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
+const buttonClass = `rounded-md px-2 py-1 font-mono text-xs disabled:opacity-40 ${barIconToneClass()}`;
 
 /** How long a re-read of an order already shown runs before the bell says so. */
 export const SLOW_READ_MS = 3_000;
@@ -76,8 +76,7 @@ export function readStatusText(
     : { kind: 'loading', text };
 }
 
-const compactButtonClass =
-  'h-5 rounded px-1 font-mono text-[11px] leading-none text-secondary transition-colors hover:bg-surface-hover/50 hover:text-heading disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-cyan-400';
+const compactButtonClass = `h-5 rounded-md px-1 font-mono text-[11px] leading-none disabled:opacity-40 ${barIconToneClass()}`;
 
 /** The gap between the status bar and the list opened above it, and the list's margin from the viewport's edges. */
 const LIST_GAP_PX = 4;

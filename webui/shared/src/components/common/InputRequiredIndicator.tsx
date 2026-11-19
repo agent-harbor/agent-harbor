@@ -12,7 +12,8 @@
  */
 
 import { Show, type JSX } from 'solid-js';
-// Show is used for the counter badge
+
+import { BAR_ICON_TONE_CLASS, barIconToneClass } from '../task-details/bar-icon-button.js';
 
 // =============================================================================
 // Types
@@ -47,12 +48,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
       {/* Notification button */}
       <button
         onClick={props.onActivate}
-        class={`relative flex items-center justify-center ${props.compact ? 'h-5 w-6' : 'w-8 h-8'} rounded cursor-pointer transition-colors ${
+        class={`relative flex items-center justify-center ${props.compact ? 'h-5 w-6' : 'w-8 h-8'} rounded-md cursor-pointer ${
           hasBlocked()
-            ? 'text-amber-400 hover:bg-amber-500/10'
+            ? `${BAR_ICON_TONE_CLASS} text-amber-400 hover:bg-amber-500/10`
             : totalCount() > 0
-              ? 'text-cyan-400 hover:bg-cyan-500/10'
-              : 'text-muted hover:text-primary hover:bg-surface-hover/50'
+              ? `${BAR_ICON_TONE_CLASS} text-cyan-400 hover:bg-cyan-500/10`
+              : barIconToneClass()
         }`}
         title={
           totalCount() > 0
