@@ -8,9 +8,10 @@
 # read tier at the protocol floor, there is no write tier, and the
 # `google-analytics` handler of `ah-mcp-connector` offers no write tool.
 #
-# Not declared yet: `broker_only` (decision G), the scheduled `0 7 * * *`
-# CTR anomaly poll that would start `marketing-ops-cycle` (decision N), a
-# `service` key on [[credentials]] (decision H).
+# Not declared yet: the scheduled `0 7 * * *` CTR anomaly poll that would
+# start `marketing-ops-cycle` (decision N), a `service` key on [[credentials]]
+# (decision H). There is no `broker_only` field: every connector credential is
+# brokered (decision G).
 name = "google-analytics-search-console"
 version = "1.0.0"
 title = "Google Analytics 4 & Search Console Connector (read-only)"

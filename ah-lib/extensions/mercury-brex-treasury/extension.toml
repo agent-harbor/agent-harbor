@@ -11,9 +11,10 @@
 # `mercury-brex` handler of `ah-mcp-connector` offers no write tool either.
 #
 # Both banks' read tokens are declared; today a launch needs both in the vault
-# (an open item of M4). Not declared yet: `broker_only` (decision G), the
-# daily statement export and large-debit alert triggers (decision N), a
-# `service` key on [[credentials]] (decision H).
+# (an open item of M4). Not declared yet: the daily statement export and
+# large-debit alert triggers (decision N), a `service` key on [[credentials]]
+# (decision H). There is no `broker_only` field: every connector credential is
+# brokered (decision G).
 name = "mercury-brex-treasury"
 version = "1.0.0"
 title = "Mercury & Brex Treasury Connector (read-only)"

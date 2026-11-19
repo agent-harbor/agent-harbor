@@ -806,10 +806,25 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    is chosen; use PKCE.
 
 3. **Out-of-Process Refresh & Destination-Locked Injection:**
-   At session launch, when the session trust class is `third_party_no_store` (or
-   when `broker_only = true` is set on the connector), the agent sandbox receives
-   a synthetic broker placeholder token (`ah_broker_ref:<svc>:<cred>`), never the
-   real secret. The broker's relay (`crates/ah-credential-broker/src/relay.rs`,
+   Every credential a `saas-connector` Extension declares is brokered (operator
+   decision G, 2026-11-15; there is no per-connector `broker_only` switch, and
+   `[connector_policy]` refuses one as an unknown key): at session launch the
+   agent sandbox receives a synthetic broker placeholder token
+   (`ah_broker_ref:<svc>:<cred>`), never the real secret. A
+   `third_party_no_store` session (a third-party grant is in force) that enables
+   a connector declaring any credential, read-only or write-gated, is refused
+   until the out-of-uid broker serves connector hosts (decision F3; M8), because
+   the launcher broker runs under the launcher's uid. ✓ This refusal is
+   implemented (M7d) on every launch path, before anything is translated,
+   materialized or injected, naming the connectors and M8: the local launch
+   (`extras_launch.rs`), a launch on a remote executor (a `vm` or
+   `devcontainer` sandbox type, before the executor boots), and a task the REST
+   server launches (before its workspace is provisioned, and again at
+   consumption for a relaunch and every role set). All three call the one
+   function `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
+   with the launching process's grant marker. A connector without credentials,
+   and every connector in a trusted-local session, launches as before. The
+   broker's relay (`crates/ah-credential-broker/src/relay.rs`,
    with the destination rules in `destination.rs`) substitutes the real
    bearer/API token (refreshing expired OAuth2 access tokens automatically)
    **only** on outbound TLS requests whose SNI and HTTP `Host` header match the
@@ -2132,7 +2147,11 @@ the built-ins) and the same expansion
    connector server that cannot be proxied (`http`/`sse`) refuses the launch. The
    egress lock and secret shielding of the connector's policy are delivered by M2
    as libraries and are not yet active in a running session (see "Delivered by M2,
-   and what is not").
+   and what is not"). In a `third_party_no_store` session a connector that
+   declares a credential refuses the launch before anything is materialized
+   (operator decision F3; see
+   [Vault Sealing & OAuth2 Flows](#vault-sealing--oauth2-flows-ah-credentials)
+   item 3).
 
 The four finance connectors (M4), the four marketing and CRM connectors
 (M5) and the three legal and knowledge connectors (M6) are packaged as
@@ -2310,6 +2329,7 @@ and M6, and the department presets; the triggers are later):
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
 - [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`, `a_rest_task_without_shield_patterns_is_not_refused_at_launch`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor refuses a REST task whose connector declares patterns before its workspace is touched, failing the session with the refusal in its event record; the server's resolution and its consumption refuse such a connector as task set and as role set, and allow and materialize one declaring none; an Extension of the set that does not load does not hide the connector from the check
+- [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
 - [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`: the `ah` binary refuses a pattern-declaring connector on `--sandbox-type vm` and `devcontainer` before argument validation, and lets one declaring none past the check
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`: in a `third_party_no_store` session a read-only or write-gated call carrying a token reaches neither the connector nor the proposal store; in a trusted-local session it is forwarded or held
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded

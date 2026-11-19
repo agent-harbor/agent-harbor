@@ -3585,6 +3585,12 @@ which today includes every task the REST server launches and every launch on a
 remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
 patterns to a proxy
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
+Separately, a session under a third-party grant (`third_party_no_store`) whose
+connectors declare credentials is refused on every launch path, whatever the
+`[secret-shielding]` settings, until the out-of-uid credential broker serves
+connector hosts (see
+[Department-SaaS-Connectors](Department-SaaS-Connectors.md#vault-sealing--oauth2-flows-ah-credentials),
+item 3).
 
 #### Trust-tiered secret-shielding sources
 

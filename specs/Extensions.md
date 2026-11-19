@@ -680,6 +680,23 @@ At launch the resolved credential is materialized into the sandbox as the
 Extension declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
 
+**SaaS connector credentials are always brokered** (operator decision G,
+2026-11-15; [Department-SaaS-Connectors](Department-SaaS-Connectors.md)
+§ "Credential Vault Acquisition and Egress Brokering"). For an Extension in the
+`saas-connector` category the declared `inject_as` target receives the
+placeholder `ah_broker_ref:<svc>:<cred>`, never the sealed secret; the session's
+egress broker, outside the sandbox, substitutes the secret only on requests to
+the connector's allowed hosts. There is no per-connector switch: the
+`broker_only` field once proposed for `[connector_policy]` does not exist, and
+the table refuses it as an unknown key. The brokered launch path is not built
+yet (Department SaaS Connectors milestone M7d, which waits on an open operator
+decision): until it is, a connector credential is materialized as above, and a
+write-gated connector with a credential is refused at launch rather than given
+it in cleartext. A session under a third-party grant (`third_party_no_store`)
+that enables any connector declaring a credential is refused at launch on every
+path (operator decision F3), until the out-of-uid broker serves connector
+hosts.
+
 ### Migrating the Figma setup off a plaintext `.mcp.json`
 
 The repo-root `.mcp.json` historically wired Figma the hand-rolled way — a

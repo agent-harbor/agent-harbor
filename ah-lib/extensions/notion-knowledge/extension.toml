@@ -17,9 +17,9 @@
 # are in no tier and the handler neither lists nor runs them. There is no
 # write tier, so the mode is fixed.
 #
-# Not declared yet: `broker_only` (decision G), the `last_edited_time` cursor
-# poll into `departments/ops/` (decision N), a `service` key on
-# [[credentials]] (decision H).
+# Not declared yet: the `last_edited_time` cursor poll into `departments/ops/`
+# (decision N), a `service` key on [[credentials]] (decision H). There is no
+# `broker_only` field: every connector credential is brokered (decision G).
 name = "notion-knowledge"
 version = "1.0.0"
 title = "Notion Knowledge & Database Connector"
