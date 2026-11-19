@@ -59,6 +59,8 @@ export interface PipelineStage {
  * Props for the RanCard component.
  */
 export interface RanCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** The command that was executed */
   command: string;
   /** Command output (stdout/stderr combined) */
@@ -574,6 +576,7 @@ export function RanCard(props: RanCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
       type="ran"
       title={title()}
       senderName={props.senderName}

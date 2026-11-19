@@ -190,9 +190,16 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               onClick={() => inbox().prev()}
               title="Previous visited item ([)"
               aria-label="Previous inbox item"
+              aria-keyshortcuts="["
               data-testid="inbox-prev"
             >
-              ‹ Prev
+              {/* In the status bar, the key as the footer shows its hints ("Ctrl+N New task"). */}
+              <Show when={props.compact} fallback="‹ Prev">
+                <span class="font-bold text-secondary" data-testid="inbox-prev-key">
+                  [
+                </span>{' '}
+                Prev
+              </Show>
             </button>
             {statusLine('bar')}
             <InputRequiredIndicator
@@ -208,9 +215,15 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               onClick={() => inbox().next()}
               title="Next item waiting for you (])"
               aria-label="Next inbox item"
+              aria-keyshortcuts="]"
               data-testid="inbox-next"
             >
-              Next ›
+              <Show when={props.compact} fallback="Next ›">
+                <span class="font-bold text-secondary" data-testid="inbox-next-key">
+                  ]
+                </span>{' '}
+                Next
+              </Show>
             </button>
             <Show when={open()}>
               <div

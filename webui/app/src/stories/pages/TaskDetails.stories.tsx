@@ -94,6 +94,16 @@ const manyAgentsFixture = () => agentsFixture(4);
 /** The task details page as the operator reviews it: header, left sidebar, activity, files. */
 export const Default: Story = { render: () => page(defaultTaskDetailsFixture()) };
 
+/**
+ * The Terminal view: the instructions card collapses to its bottom row (the
+ * view switch with Watch only, the spend and the context indicators) and the
+ * focus goes to the terminal, whose own input box takes the typing (the
+ * operator, 2026-11-19). LLM Traffic is a page of its own (the switch's link).
+ */
+export const TerminalView: Story = {
+  render: () => page(defaultTaskDetailsFixture({ centerView: 'terminal' })),
+};
+
 /** The left sidebar collapsed (the left sidebar toggle). */
 export const LeftCollapsed: Story = {
   render: () => page(defaultTaskDetailsFixture(), { taskListVisible: false }),
