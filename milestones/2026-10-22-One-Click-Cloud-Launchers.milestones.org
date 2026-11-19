@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 is partially_completed: every check passes, and the only remaining gate is the operator approval of the four pending spec amendments (nginx instead of Caddy; ACME HTTP-01 only with TLS-ALPN-01 dropped; a required ACME contact email; the internal CA specifics and SAN sources), which an agent cannot give. On approval, mark M2 completed, then M3 (AWS and GCP launchers)
+  :next_steps: M3 is partially_completed (templates, first-boot UserData and its validation test pass; tofu fmt -check was run but no terraform validate or cfn-lint, and its spec amendment is pending approval). M2 is partially_completed: every check passes, and the only remaining gate is the operator approval of the four pending spec amendments (nginx instead of Caddy; ACME HTTP-01 only with TLS-ALPN-01 dropped; a required ACME contact email; the internal CA specifics and SAN sources), which an agent cannot give. On approval, mark M2 completed, then M3 (AWS and GCP launchers)
   :last_updated: 2026-11-19
   :current_milestone: M2
   :manager: @fm-mgr
@@ -269,27 +269,42 @@
 
 ** M3: AWS (AMI + CloudFormation Quick-Create + Terraform) and GCP (GCE Image + Deployment Manager + Terraform) launchers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author =packaging/cloud-launchers/aws/cloudformation.yaml= and =packaging/cloud-launchers/terraform/aws/= provisioning an EC2 instance (IMDSv2 required), retained KMS-encrypted GP3 EBS volume at =/var/lib/ah=, Security Group (TCP 22/80/443, UDP 9443), and first-boot =BootstrapPayload= UserData.
-    - [ ] Author =packaging/cloud-launchers/gcp/deployment.yaml= and =packaging/cloud-launchers/terraform/gcp/= provisioning a Shielded GCE VM, retained Persistent Disk at =/var/lib/ah=, and VPC firewall rules.
-    - [ ] Add image-mapping and first-boot UserData validation tests for the AWS and GCP OSS Hub launcher templates.
+    - [X] Author =packaging/cloud-launchers/aws/cloudformation.yaml= and =packaging/cloud-launchers/terraform/aws/= provisioning an EC2 instance (IMDSv2 required), retained KMS-encrypted GP3 EBS volume at =/var/lib/ah=, Security Group (TCP 22/80/443, UDP 9443), and first-boot =BootstrapPayload= UserData.
+    - [X] Author =packaging/cloud-launchers/gcp/deployment.yaml= and =packaging/cloud-launchers/terraform/gcp/= provisioning a Shielded GCE VM, retained Persistent Disk at =/var/lib/ah=, and VPC firewall rules.
+    - [X] Add image-mapping and first-boot UserData validation tests for the AWS and GCP OSS Hub launcher templates.
 
 *** Verification
     - test_name: test_aws_and_gcp_cloud_launcher_templates_validate
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: AWS CloudFormation, AWS Terraform, GCP Deployment Manager, and GCP Terraform templates parse cleanly, enforce IMDSv2/Shielded-VM, retain the /var/lib/ah volume, and render valid first-boot payloads
-      status: pending
+      status: passing (2026-11-19, just test-rust-package-focused ah-cloud-bootstrap: 35 tests run, 35 passed, including this test, the five launcher unit tests and two refusal tests in the same file; cargo clippy -p ah-cloud-bootstrap --all-targets -D warnings clean. Real YAML (serde_yaml) and HCL (hcl-rs) parsers, the templates compared with the crate-rendered UserData, UserData 1-2 KiB. Mutation check by review agent: HttpTokens optional (CloudFormation), http_tokens optional (Terraform), enable_secure_boot false (GCP Terraform), UDP 9443 changed to 9444 (AWS Terraform and Deployment Manager) and the KMS key's UpdateReplacePolicy changed to Delete each make it fail (the key's was undetected until an assertion was added), templates restored byte for byte. Also run: opentofu 1.11.14 from the nix store, tofu fmt -check on both modules, clean. NOT run: terraform validate and cfn-lint, see Known limits)
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Provider-Specific 1-Click Launchers (AWS and GCP provisioned resources and image mapping); First-boot UserData (AWS and GCP) (new)
+      summary: Adds the launcher image mapping (AWS AMI through the public SSM parameter /agent-harbor/oss-hub/ami/<arch>/latest, GCE image families agent-harbor-oss-hub and agent-harbor-oss-hub-arm64 because a family holds one architecture, image project agent-harbor-images provisional); makes the Elastic IP always allocated (AWS) and a static address reserved (GCP) because the internal-CA certificate must cover the public address; makes the GCP data disk zonal instead of regional and states that Deployment Manager cannot retain one resource (--delete-policy=ABANDON, Terraform prevent_destroy); and specifies the first-boot UserData (the hub's own BootstrapPayload over loopback with instance-identity enrollment, /etc/ah/hub-tls.env, /etc/ah/hub-launcher.env carrying the TLS stack parameters, fs_setup of the ah-data volume, value validation) with the document the crate renders as the reference.
+      commits: pending
+      approval: pending
 
 *** Implementation Details
     - Reuse =crates/ah-cloud-bootstrap= to validate that rendered UserData stays well below AWS's 16 KiB ceiling.
 
+    - The launchers map onto the M2 NixOS TLS options through ONE function, =LauncherParams::nixos_tls_options= (=crates/ah-cloud-bootstrap/src/launcher.rs=), plus =LauncherParams::validate=; the templates carry the stack parameters as =AH_TLS_MODE=, =AH_PUBLIC_DOMAIN=, =AH_ACME_EMAIL=, =AH_TLS_SANS= and the custom certificate paths in the first-boot files. Four M2 spec amendments (nginx, ACME HTTP-01 only, a required ACME email, the internal-CA specifics and SAN sources) are still =approval: pending=, so this mapping is provisional: if they change, that function and =validate= are what change (the templates carry the names of the parameters, not of NixOS options).
+    - Known limits. (1) Nothing here was run against a cloud, and no =terraform validate= or =cfn-lint= result is claimed by the test: =terraform= and =cfn-lint= are not in the dev shell, and =terraform validate= needs provider plugins. The templates are verified by real YAML and HCL parsers plus structural assertions and the UserData comparison. (2) Applying =/etc/ah/hub-launcher.env= to the NixOS options on first boot is image work that does not exist yet (the module's options are fixed at build time); only the launcher's half of the contract is delivered. (3) Operator certificates are paths only; fetching them from a cloud secret (an ARN) is not implemented. (4) Whether Deployment Manager resolves =$(ref...)= inside the multi-line =user-data= string, and whether the NixOS AMI exposes the =/dev/sdf= attachment as a symlink on Nitro instances (cloud-init =fs_setup= needs it), is unverified offline. (5) The image names (SSM parameter paths, the =agent-harbor-images= project) are provisional until the image pipeline publishes them.
+
 *** Key Source Files
     - crates/ah-cloud-bootstrap/src/lib.rs
+    - crates/ah-cloud-bootstrap/src/launcher.rs
+    - packaging/cloud-launchers/aws/cloudformation.yaml
+    - packaging/cloud-launchers/gcp/deployment.yaml
+    - packaging/cloud-launchers/terraform/aws/
+    - packaging/cloud-launchers/terraform/gcp/
     - crates/ah-cloud-vm/src/aws.rs
     - crates/ah-cloud-vm/src/gcp.rs
 
