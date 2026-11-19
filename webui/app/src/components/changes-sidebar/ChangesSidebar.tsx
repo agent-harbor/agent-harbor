@@ -342,7 +342,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   role="tab"
                   aria-selected={currentTab() === t.id}
                   data-testid={`changes-tab-${t.id}`}
-                  class={`flex-auto border-b-2 px-2 py-1 text-center text-xs whitespace-nowrap ${
+                  class={`flex-auto border-b-2 px-1.5 py-1 text-center text-xs whitespace-nowrap ${
                     currentTab() === t.id
                       ? 'border-brand font-medium text-heading'
                       : 'border-transparent text-secondary hover:text-heading'

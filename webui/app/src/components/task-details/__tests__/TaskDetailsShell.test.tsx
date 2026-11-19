@@ -338,12 +338,13 @@ describe('TaskDetailsShell', () => {
       expect(panel.style.width).toBe('264px');
 
       // The right sidebar grows as its separator moves left: from the even
-      // split it opened at (1440 - 288) / 2 = 576, kept once a sidebar moved.
+      // split it opened at (1440 - 288 - two 4 px handles) / 2 = 572, kept once
+      // a sidebar moved.
       const right = screen.getByTestId('task-details-right-resize-handle');
       const files = screen.getByTestId('task-details-files-panel');
-      expect(files.style.width).toBe('576px');
+      expect(files.style.width).toBe('572px');
       fireEvent.keyDown(right, { key: 'ArrowLeft' });
-      expect(files.style.width).toBe('600px');
+      expect(files.style.width).toBe('596px');
     });
 
     it('toggles the full width with Enter on a separator', () => {
@@ -474,12 +475,12 @@ describe('TaskDetailsShell', () => {
       const { onExpandedChange, expanded } = renderResizable();
       const left = screen.getByTestId('task-details-left-resize-handle');
       const panel = screen.getByTestId('task-details-task-list-panel');
-      // 1440 px, the files at the even split's 576 (kept once dragging starts):
-      // the left sidebar stops at 1440 - 576 - 360 = 504.
+      // 1440 px, the files at the even split's 572 (kept once dragging starts):
+      // the left sidebar stops at 1440 - 572 - 360 = 508.
       fireEvent.pointerDown(left, { button: 0, clientX: 288, pointerId: 1 });
       for (let x = 328; x <= 568; x += 40)
         fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
-      expect(panel.style.width).toBe('504px');
+      expect(panel.style.width).toBe('508px');
       expect(onExpandedChange).not.toHaveBeenCalled();
       // The pointer goes on, in small steps, beyond the overshoot.
       for (let x = 608; x <= 648; x += 40)

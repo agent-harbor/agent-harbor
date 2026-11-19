@@ -247,6 +247,8 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 }
 
 const MIN_SIDEBAR = 220;
+/** The width of a resize handle between two columns (its `w-1`), px. */
+const HANDLE_PX = 4;
 const MIN_CENTER = 360;
 
 /**
@@ -394,12 +396,13 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   // The shell's own width, followed as the window (or the Storybook canvas) resizes.
   const [rootWidth, setRootWidth] = createSignal(1440);
   const width = () => rootWidth();
-  const right = () =>
-    rightDragged() ??
-    Math.max(
-      MIN_SIDEBAR,
-      Math.floor((width() - (props.layout.isTaskListVisible ? left() : 0)) / 2),
-    );
+  // The room the centre and the right sidebar share: the shell less the left
+  // sidebar and the resize handles (RS-AREQ19: the two equal within 1 px).
+  const shared = () =>
+    width() -
+    (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
+    (props.layout.isFilesVisible ? HANDLE_PX : 0);
+  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
     setRootWidth(root.clientWidth || 1440);
