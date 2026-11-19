@@ -988,7 +988,7 @@ opened feedback request/question item."
   - **Full screen for everything presented.** Every attachment and the
     `custom_form` itself opens full screen (Agent-Feedback.md § WebUI
     presentation), not only images.
-  - _Observed by:_ a component test of the paging (12 questions: three pages,
+  - _Observed by:_ a component test of the paging (12 questions: four pages of three,
     "All 12" lists them, Next onto the 7th shows page 3); a story with many
     questions; a story per rich example above.
 
