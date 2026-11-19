@@ -33,6 +33,9 @@ pub fn palette_rows(snapshots: ah_tui::view_model::FsSnapshotMode) -> Vec<Row> {
     let available = ah_tui::live_keys::LiveCommandAvailability {
         inbox: false,
         recorded_changes: snapshots.records_changes(),
+        // The attached viewer draws no status-row popup (it has no ratatui
+        // frame), so it does not offer the account popup.
+        account_popup: false,
     };
     ah_tui::live_keys::palette_entries(&keymap, available, ah_tui::live_keys::LeaderForm::Plain)
         .into_iter()

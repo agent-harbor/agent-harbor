@@ -334,7 +334,22 @@ Label details:
   ([Plan cost](Credentials-Management.md#mas-plan-cost)). Every plan in the
   prior table has a real cost from the session's first request.
 - **Runway.** `⟳ <duration>` is the time until the binding window reaches the
-  rotation point; `⟳ resets <duration>` when the window resets first.
+  rotation point; `⟳ resets <duration>` when the window resets first. The
+  viewer renders what the hub serves of the session's account
+  ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13))
+  and works out no rate or runway itself. `[status:proposed]` The session's account is the one that
+  served its latest request (the usage record's `account`), looked up in
+  `GET /api/v1/account-limits`, which the viewer reads again every 30 seconds
+  and when the account popup opens. `<duration>` is the served `exhausts_at`
+  of the account's `binding` window less the viewer's clock; with no binding
+  window, or with a hub that serves no runway, `<duration>` is the time to the
+  account's nearest reset ahead of its account-wide 5-hour and weekly windows;
+  while one of them is limited it is the time to the last of their resets, in
+  `color:error`. The segment is not shown while the account has none of these
+  windows or none with a reset ahead, before a request names the account, with
+  no hub to read it from (a local capture, the replay viewer), and until the
+  hub's first answer; a hub that stops answering leaves the last answer in
+  place. The durations are the account limits page's (`1h40m`, `2h`, `<1m`).
 - **Leader caption.** `<leader>` is the key the operator types: `Ctrl+6`, or
   `Ctrl+Shift+6` in hosts that deliver only the shifted form (LRK-AREQ2).
 - **Version.** It is an item of the leader-mode row, not of the ordinary row,
@@ -817,12 +832,29 @@ Serves: SVSB-AREQ7.
 Title `Account`.
 
 The runway segment's click, the leader followed by `a`
-(`keys:show-account-popup`) and the command palette open it.
+(`keys:show-account-popup`) and the command palette open it. `[status:proposed]`
+The popup is
+**offered** while a hub serves the session's account (a remote-proxy launch):
+only then does the leader-mode row list `a Account`, the palette list "Show
+the session's account", and the follower act. It is not offered in the `.ahr`
+replay viewer, whose leader-mode row lists `c Context`, `$ Cost` and
+`Esc Cancel` only, nor with a local capture. Opening it asks the hub again for
+the account's limits and for the alternates.
 
 - The active account, its plan, and each window with utilization, reset time,
   burn rate and runway
   ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
+  The windows are the account-wide ones the hub serves, the 5-hour window, the
+  weekly window, then a daily or monthly one; each reads `Used`, `Resets in`
+  and, for the 5-hour and weekly windows, the fleet's `Burn rate` and `Runway`
+  as served (`unknown` where the hub states no figure).
 - The alternates the proxy would pick next, with their headroom.
+  `[status:proposed]` The accounts
+  `GET /api/v1/account-picker?sessionId=…` serves as selectable (not the
+  session's own, not limited, not denied by policy, not unavailable), in the
+  order it serves them, each with its plan, the remaining share of its
+  binding window and that window's reset. A session launched with a named
+  account (`pinned`) lists none and says so.
 - A **Switch Account** button
   ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
   It opens the [account picker](Credentials-Management.md#account-picker) with

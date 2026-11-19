@@ -268,6 +268,8 @@ pub enum SessionViewerMouseAction {
     /// Click on the leader-mode row's version item: end leader mode and open
     /// the version popup (SVSB-AREQ12, § The version item).
     OpenVersionPopup,
+    /// Click on the runway segment: open the account popup (SVSB-AREQ7).
+    OpenAccountPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
@@ -657,6 +659,11 @@ pub struct SessionViewerViewModel {
     /// `None` hides both.
     pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
 
+    /// The runway segment (SVSB-AREQ7), set like [`Self::footer_cost`] from
+    /// the usage source's account data each frame (the countdown moves with
+    /// the clock). `None` hides it.
+    pub footer_runway: Option<crate::view_model::account_popup::RunwaySegment>,
+
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
     pub show_shortcut_help: bool,
@@ -794,6 +801,7 @@ impl SessionViewerViewModel {
             scrub_grid: None,
             footer_context_percent: None,
             footer_cost: None,
+            footer_runway: None,
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }
@@ -1839,6 +1847,19 @@ impl SessionViewerViewModel {
         cost: Option<crate::view_model::context_breakdown::CostSegment>,
     ) {
         self.footer_cost = cost;
+    }
+
+    /// The runway segment, or `None` to hide it.
+    pub fn footer_runway(&self) -> Option<&crate::view_model::account_popup::RunwaySegment> {
+        self.footer_runway.as_ref()
+    }
+
+    /// Set (or clear) the runway segment.
+    pub fn set_footer_runway(
+        &mut self,
+        runway: Option<crate::view_model::account_popup::RunwaySegment>,
+    ) {
+        self.footer_runway = runway;
     }
 
     /// Whether the `?` shortcut-help modal is open.

@@ -2290,6 +2290,16 @@ impl RestClient {
         self.get(&path).await
     }
 
+    /// The account limits the server serves (`GET /api/v1/account-limits`,
+    /// `specs/Account-Limits-Dashboard.md`): every account with its windows
+    /// and, on a hub, the fleet-wide `runway` of each (AL-AREQ13). The session
+    /// viewer's runway segment and account popup render what it serves.
+    pub async fn get_account_limits(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::AccountLimitsList> {
+        self.get("/api/v1/account-limits").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
