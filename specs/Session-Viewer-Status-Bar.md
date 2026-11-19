@@ -305,7 +305,7 @@ opens the editor pane, and a second click focuses it.
 | ----------------- | ---------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | Relay notice      | `⚠ <notice>`                            | clipped at its end                      | the relay is degraded, or a moment jump lands past the scrollback              | none                                                                 | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                   |
 | Inbox             | `‹ N ›`                                  | same                                    | an inbox source is attached (LRK-AREQ7)                                        | `‹` / `›` click; `keys:inbox-prev` / `keys:inbox-next`, no leader    | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)          |
-| Halts             | `N halts prevented`                      | `N halts`                               | always                                                                         | opens the Session Analytics session view                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
+| Halts             | `⛨ N halts prevented`                    | `⛨ N`                                   | always                                                                         | opens the Session Analytics session view                             | [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)                                                        |
 | Changes           | `◳ N changes recorded · S MB`            | `◳ N · S MB`, then `◳ N`                | snapshots enabled (SVSB-AREQ1)                                                 | opens the recorded-changes modal; `keys:show-recorded-changes`       | [Session-Analytics.md](Session-Analytics.md)                                                                  |
 | Cost              | `$12.34` / `~$12.34`                     | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
 | Spending rate     | `$4.20/h` / `~$4.20/h`                   | same                                    | a usage source is attached                                                     | opens the [cost popup](#cost-popup)                                  | [LLM-Request-Capture.md](LLM-Request-Capture.md#lrc-areq2)                                                    |
@@ -358,13 +358,9 @@ The default templates:
 
 | View                      | Default template                                                                                           |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Native live recorder      | `{inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {leader}`       |
-| Native post-record viewer | `{cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`               |
-| Agent Activity view       | `{inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp}` |
-
-The indicators are in the WebUI instructions card's order (TDP-AREQ24): spend
-(the cost, its rate and the runway), context, halts prevented, changes
-recorded.
+| Native live recorder      | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {leader}`       |
+| Native post-record viewer | `{halts} {changes} {cost} {cost-rate} {shared} {spacer} {tools} {context} {switch} {leader}`               |
+| Agent Activity view       | `{inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {switch} {acp}` |
 
 The `.ahr` replay viewer is laid out from the native post-record viewer's
 template (`template-post-record`): it shows the leader caption where the
@@ -374,19 +370,19 @@ other's widget.
 Native live recorder of a Claude Code session, 202 columns:
 
 ```text
-  $3.12 • $4.20/h • ⟳ 1h40m • 34% ctx • 0 halts prevented                                                                Ctrl+6 to execute AH commands
+  ⛨ 0 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                                               34% ctx  Ctrl+6 to execute AH commands
 ```
 
 Native post-record viewer with snapshots:
 
 ```text
- $3.12 • $0.00/h • 45% ctx • 3 halts prevented • ◳ 5 changes recorded · 412 MB                        F4 Switch to AH TUI
+ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12 • $0.00/h                       45% ctx  F4 Switch to AH TUI
 ```
 
 Agent Activity view:
 
 ```text
- $3.12 • $4.20/h • ⟳ 1h40m • 45% ctx • 3 halts prevented                                            F4 Switch to Claude TUI
+ ⛨ 3 halts prevented • $3.12 • $4.20/h • ⟳ 1h40m                                           45% ctx  F4 Switch to Claude TUI
 ```
 
 ### Gutters
