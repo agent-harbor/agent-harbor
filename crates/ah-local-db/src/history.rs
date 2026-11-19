@@ -40,7 +40,7 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
-mod fts_sessions;
+pub(crate) mod fts_sessions;
 pub mod fts_store;
 pub mod ingest_spool;
 pub mod migration;
@@ -48,11 +48,12 @@ pub mod query;
 pub mod sessions;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
+pub use fts_sessions::OpenRepairReport;
 pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
     history_database_path_beside,
 };
-pub use sessions::ChatSessionStore;
+pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary};
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so
 /// crates that depend on this one and not on `ah-domain-types` (`ah-bot-manager`,

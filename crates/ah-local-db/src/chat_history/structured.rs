@@ -33,9 +33,8 @@ use sqlx::any::AnyRow;
 use super::{
     BLIND_TOKEN_HMAC_LEN, BlindTokenKind, ChatHistoryResult, ChatSearchHit, ChatSessionSummary,
     DecryptedChatSession, EncryptedChatHistoryStore, SessionKind, build_session_aad,
-    compute_blind_token, decrypt_and_decompress_bytes, extract_word_trigrams,
-    format_chat_timestamp, hmac_sha256, rank_decrypted_candidates, sort_sessions_newest_first,
-    tokenize_words,
+    compute_blind_token, decrypt_and_decompress_bytes, format_chat_timestamp, hmac_sha256,
+    rank_decrypted_candidates, sort_sessions_newest_first,
 };
 
 /// Columns read for a full session decryption (see `decrypt_session_row`).
@@ -359,6 +358,255 @@ fn sorted_facets(counts: BTreeMap<String, u64>) -> Vec<ChatHistoryFacetValue> {
     out
 }
 
+/// A table of chat-session records the structured reads run over: its
+/// pool, the columns a full decode selects, and how a selected row is
+/// decoded. Both chat-session stores provide one (SDS3 cutover step 2,
+/// `crate::history::sessions`), so the SQL predicates, paging, ranking and
+/// facet counts are one code for both.
+pub(crate) struct RecordTable<'a> {
+    pub(crate) pool: &'a sqlx::AnyPool,
+    pub(crate) select: &'a str,
+    pub(crate) decode: &'a (dyn Fn(&AnyRow) -> ChatHistoryResult<DecryptedChatSession> + Sync),
+}
+
+/// The structured listing over `table` (see
+/// [`EncryptedChatHistoryStore::list_sessions_structured_with`]).
+pub(crate) async fn list_structured_in(
+    table: &RecordTable<'_>,
+    filter: &ChatHistoryFilter,
+    limit: usize,
+) -> ChatHistoryResult<Vec<DecryptedChatSession>> {
+    let limit = limit.max(1);
+    let predicates = filter.sql_predicates();
+    let page_size = if filter.needs_decrypted_content() {
+        limit.saturating_mul(4).max(MIN_POST_FILTER_PAGE)
+    } else {
+        limit
+    };
+    let sql = format!(
+        "SELECT {} FROM chat_sessions WHERE 1 = 1{} \
+         ORDER BY updated_at DESC, session_id ASC LIMIT ? OFFSET ?",
+        table.select,
+        predicates.and_suffix()
+    );
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let mut query = sqlx::query(&sql);
+        for bind in &predicates.binds {
+            query = query.bind(bind);
+        }
+        let rows = query.bind(page_size as i64).bind(offset as i64).fetch_all(table.pool).await?;
+        for row in &rows {
+            let Ok(session) = (table.decode)(row) else {
+                continue;
+            };
+            if filter.matches_decrypted(&session) {
+                out.push(session);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if out.len() >= limit || rows.len() < page_size {
+            break;
+        }
+        offset += rows.len();
+    }
+    sort_sessions_newest_first(&mut out);
+    Ok(out)
+}
+
+/// The structured search over `table`, given the candidate ids the store's
+/// token index found for `probes` (see
+/// [`EncryptedChatHistoryStore::search_sessions_structured_with`]).
+pub(crate) async fn search_structured_in(
+    table: &RecordTable<'_>,
+    probes: &super::SearchProbes,
+    candidate_ids: BTreeSet<String>,
+    filter: &ChatHistoryFilter,
+    limit: usize,
+) -> ChatHistoryResult<Vec<ChatStructuredSearchHit>> {
+    if candidate_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let predicates = filter.sql_predicates();
+    let candidate_ids: Vec<String> = candidate_ids.into_iter().collect();
+    let mut sessions = Vec::new();
+    for chunk in candidate_ids.chunks(CANDIDATE_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT {} FROM chat_sessions WHERE session_id IN ({placeholders}){} \
+             ORDER BY session_id",
+            table.select,
+            predicates.and_suffix()
+        );
+        let mut query = sqlx::query(&sql);
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for bind in &predicates.binds {
+            query = query.bind(bind);
+        }
+        for row in &query.fetch_all(table.pool).await? {
+            let Ok(session) = (table.decode)(row) else {
+                continue;
+            };
+            if filter.matches_decrypted(&session) {
+                sessions.push(session);
+            }
+        }
+    }
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let hits = rank_decrypted_candidates(
+        &sessions,
+        &probes.query_words,
+        &probes.query_lower,
+        limit.max(1),
+    );
+    let mut by_id: BTreeMap<String, DecryptedChatSession> =
+        sessions.into_iter().map(|s| (s.session_id.clone(), s)).collect();
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| {
+            by_id
+                .remove(&hit.session_id)
+                .map(|session| ChatStructuredSearchHit { hit, session })
+        })
+        .collect())
+}
+
+/// The facets over a record table's pool (see
+/// [`EncryptedChatHistoryStore::facets`]): `store_identity` tells two
+/// databases apart in `cache`, `summary_select` selects what
+/// `decode_summary` needs to open a row's summary.
+pub(crate) async fn facets_in(
+    pool: &sqlx::AnyPool,
+    cache: &ChatModelFacetCache,
+    store_identity: [u8; 16],
+    summary_select: &str,
+    decode_summary: &(dyn Fn(&AnyRow) -> ChatHistoryResult<ChatSessionSummary> + Sync),
+) -> ChatHistoryResult<ChatHistoryFacets> {
+    let providers =
+        sqlx::query("SELECT provider AS value, COUNT(*) AS n FROM chat_sessions GROUP BY provider")
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("value")?,
+                    row.try_get::<i64, _>("n")? as u64,
+                ))
+            })
+            .collect::<ChatHistoryResult<BTreeMap<String, u64>>>()?;
+
+    let accounts = scoped_facet(
+        pool,
+        "SELECT account_email AS value, provider, COUNT(*) AS n FROM chat_sessions \
+         WHERE account_email IS NOT NULL AND account_email <> '' \
+         GROUP BY account_email, provider",
+    )
+    .await?;
+    // Only chat sessions have a browser profile: coding sessions carry
+    // the synthetic `profile_name = 'coding'` (`index_coding_session`),
+    // which completion must not offer as a profile.
+    let profiles = scoped_facet(
+        pool,
+        "SELECT profile_name AS value, provider, COUNT(*) AS n FROM chat_sessions \
+         WHERE session_kind = 'chat' GROUP BY profile_name, provider",
+    )
+    .await?;
+
+    let key = model_facet_cache_key(pool, store_identity).await?;
+    let models = match cache.lookup(&key) {
+        Some(models) => models,
+        None => {
+            let rows = sqlx::query(&format!("SELECT {summary_select} FROM chat_sessions"))
+                .fetch_all(pool)
+                .await?;
+            let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+            for row in &rows {
+                let Ok(summary) = decode_summary(row) else {
+                    continue;
+                };
+                if let Some(model) = summary.model.filter(|m| !m.trim().is_empty()) {
+                    *counts.entry(model).or_default() += 1;
+                }
+            }
+            let models = sorted_facets(counts);
+            cache.store(key, models.clone());
+            models
+        }
+    };
+
+    Ok(ChatHistoryFacets {
+        providers: sorted_facets(providers),
+        accounts,
+        profiles,
+        models,
+    })
+}
+
+async fn scoped_facet(
+    pool: &sqlx::AnyPool,
+    sql: &str,
+) -> ChatHistoryResult<Vec<ChatHistoryScopedFacetValue>> {
+    let mut out = sqlx::query(sql)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(ChatHistoryScopedFacetValue {
+                value: row.try_get("value")?,
+                provider: row.try_get("provider")?,
+                count: row.try_get::<i64, _>("n")? as u64,
+            })
+        })
+        .collect::<ChatHistoryResult<Vec<_>>>()?;
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.value.cmp(&b.value))
+            .then_with(|| a.provider.cmp(&b.provider))
+    });
+    Ok(out)
+}
+
+async fn model_facet_cache_key(
+    pool: &sqlx::AnyPool,
+    store_identity: [u8; 16],
+) -> ChatHistoryResult<ModelFacetCacheKey> {
+    let rows = sqlx::query(
+        "SELECT session_id, content_hash, provider, origin_kind, schema_version \
+         FROM chat_sessions ORDER BY session_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"AH/chat-history/model-facet-fingerprint/v1");
+    for row in &rows {
+        // Length-prefix the variable-width fields so adjacent values
+        // cannot run into each other.
+        for field in ["session_id", "provider", "origin_kind"] {
+            let value: String = row.try_get(field)?;
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
+        }
+        let content_hash: Vec<u8> = row.try_get("content_hash")?;
+        hasher.update((content_hash.len() as u64).to_le_bytes());
+        hasher.update(&content_hash);
+        hasher.update(row.try_get::<i64, _>("schema_version")?.to_le_bytes());
+    }
+    Ok(ModelFacetCacheKey {
+        store_identity,
+        content_fingerprint: hasher.finalize().into(),
+    })
+}
+
 impl EncryptedChatHistoryStore {
     /// List the most recently updated sessions matching `filter`, newest
     /// first, decrypting with the store itself.
@@ -368,6 +616,18 @@ impl EncryptedChatHistoryStore {
         limit: usize,
     ) -> ChatHistoryResult<Vec<DecryptedChatSession>> {
         self.list_sessions_structured_with(filter, limit, self).await
+    }
+
+    /// The record table of this store, decrypting through `decryptor`.
+    fn record_table<'a>(
+        &'a self,
+        decode: &'a (dyn Fn(&AnyRow) -> ChatHistoryResult<DecryptedChatSession> + Sync),
+    ) -> RecordTable<'a> {
+        RecordTable {
+            pool: &self.pool,
+            select: SESSION_ROW_COLUMNS,
+            decode,
+        }
     }
 
     /// [`Self::list_sessions_structured`] with an explicit decryptor.
@@ -382,46 +642,8 @@ impl EncryptedChatHistoryStore {
         limit: usize,
         decryptor: &dyn ChatSessionRowDecryptor,
     ) -> ChatHistoryResult<Vec<DecryptedChatSession>> {
-        let limit = limit.max(1);
-        let predicates = filter.sql_predicates();
-        let page_size = if filter.needs_decrypted_content() {
-            limit.saturating_mul(4).max(MIN_POST_FILTER_PAGE)
-        } else {
-            limit
-        };
-        let sql = format!(
-            "SELECT {SESSION_ROW_COLUMNS} FROM chat_sessions WHERE 1 = 1{} \
-             ORDER BY updated_at DESC, session_id ASC LIMIT ? OFFSET ?",
-            predicates.and_suffix()
-        );
-
-        let mut out = Vec::new();
-        let mut offset = 0usize;
-        loop {
-            let mut query = sqlx::query(&sql);
-            for bind in &predicates.binds {
-                query = query.bind(bind);
-            }
-            let rows =
-                query.bind(page_size as i64).bind(offset as i64).fetch_all(&self.pool).await?;
-            for row in &rows {
-                let Ok(session) = decryptor.decrypt_row(EncryptedSessionRow { row }) else {
-                    continue;
-                };
-                if filter.matches_decrypted(&session) {
-                    out.push(session);
-                    if out.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            if out.len() >= limit || rows.len() < page_size {
-                break;
-            }
-            offset += rows.len();
-        }
-        sort_sessions_newest_first(&mut out);
-        Ok(out)
+        let decode = |row: &AnyRow| decryptor.decrypt_row(EncryptedSessionRow { row });
+        list_structured_in(&self.record_table(&decode), filter, limit).await
     }
 
     /// Full-text search restricted by `filter`, decrypting with the store.
@@ -446,80 +668,38 @@ impl EncryptedChatHistoryStore {
         limit: usize,
         decryptor: &dyn ChatSessionRowDecryptor,
     ) -> ChatHistoryResult<Vec<ChatStructuredSearchHit>> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let Some(probes) = super::SearchProbes::of(text) else {
             return Ok(Vec::new());
-        }
-        let query_words = tokenize_words(trimmed);
-        let query_lower = trimmed.to_lowercase();
-        let candidate_ids = self.blind_index_candidates(&query_words, &query_lower).await?;
-        if candidate_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let predicates = filter.sql_predicates();
-        let candidate_ids: Vec<String> = candidate_ids.into_iter().collect();
-        let mut sessions = Vec::new();
-        for chunk in candidate_ids.chunks(CANDIDATE_CHUNK) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT {SESSION_ROW_COLUMNS} FROM chat_sessions WHERE session_id IN ({placeholders}){}",
-                predicates.and_suffix()
-            );
-            let mut query = sqlx::query(&sql);
-            for id in chunk {
-                query = query.bind(id);
-            }
-            for bind in &predicates.binds {
-                query = query.bind(bind);
-            }
-            for row in &query.fetch_all(&self.pool).await? {
-                let Ok(session) = decryptor.decrypt_row(EncryptedSessionRow { row }) else {
-                    continue;
-                };
-                if filter.matches_decrypted(&session) {
-                    sessions.push(session);
-                }
-            }
-        }
-        if sessions.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let hits = rank_decrypted_candidates(&sessions, &query_words, &query_lower, limit.max(1));
-        let mut by_id: BTreeMap<String, DecryptedChatSession> =
-            sessions.into_iter().map(|s| (s.session_id.clone(), s)).collect();
-        Ok(hits
-            .into_iter()
-            .filter_map(|hit| {
-                by_id
-                    .remove(&hit.session_id)
-                    .map(|session| ChatStructuredSearchHit { hit, session })
-            })
-            .collect())
+        };
+        let candidate_ids = self.blind_index_candidates(&probes).await?;
+        let decode = |row: &AnyRow| decryptor.decrypt_row(EncryptedSessionRow { row });
+        search_structured_in(
+            &self.record_table(&decode),
+            &probes,
+            candidate_ids,
+            filter,
+            limit,
+        )
+        .await
     }
 
     /// Session ids whose blind-index tokens contain every word of the query
     /// (or, failing that, its trigrams). Same probe as `search_unified`.
-    async fn blind_index_candidates(
+    pub(crate) async fn blind_index_candidates(
         &self,
-        query_words: &[String],
-        query_lower: &str,
+        probes: &super::SearchProbes,
     ) -> ChatHistoryResult<BTreeSet<String>> {
         let key = self.keys.blind_index_key();
-        let mut word_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = Vec::new();
-        let mut trigram_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = Vec::new();
-        for word in query_words {
-            word_hmacs.push(compute_blind_token(key, BlindTokenKind::Word, word));
-            for tri in extract_word_trigrams(word) {
-                trigram_hmacs.push(compute_blind_token(key, BlindTokenKind::Trigram, &tri));
-            }
-        }
-        if word_hmacs.is_empty() {
-            for tri in extract_word_trigrams(query_lower) {
-                trigram_hmacs.push(compute_blind_token(key, BlindTokenKind::Trigram, &tri));
-            }
-        }
+        let word_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = probes
+            .word_tokens
+            .iter()
+            .map(|word| compute_blind_token(key, BlindTokenKind::Word, word))
+            .collect();
+        let trigram_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = probes
+            .trigram_tokens
+            .iter()
+            .map(|tri| compute_blind_token(key, BlindTokenKind::Trigram, tri))
+            .collect();
         let mut candidates = BTreeSet::new();
         if !word_hmacs.is_empty() {
             candidates
@@ -544,129 +724,21 @@ impl EncryptedChatHistoryStore {
         &self,
         cache: &ChatModelFacetCache,
     ) -> ChatHistoryResult<ChatHistoryFacets> {
-        let providers = sqlx::query(
-            "SELECT provider AS value, COUNT(*) AS n FROM chat_sessions GROUP BY provider",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|row| {
-            Ok((
-                row.try_get::<String, _>("value")?,
-                row.try_get::<i64, _>("n")? as u64,
-            ))
-        })
-        .collect::<ChatHistoryResult<BTreeMap<String, u64>>>()?;
-
-        let accounts = self
-            .scoped_facet(
-                "SELECT account_email AS value, provider, COUNT(*) AS n FROM chat_sessions \
-                 WHERE account_email IS NOT NULL AND account_email <> '' \
-                 GROUP BY account_email, provider",
-            )
-            .await?;
-        // Only chat sessions have a browser profile: coding sessions carry
-        // the synthetic `profile_name = 'coding'` (`index_coding_session`),
-        // which completion must not offer as a profile.
-        let profiles = self
-            .scoped_facet(
-                "SELECT profile_name AS value, provider, COUNT(*) AS n FROM chat_sessions \
-                 WHERE session_kind = 'chat' GROUP BY profile_name, provider",
-            )
-            .await?;
-
-        let key = self.model_facet_cache_key().await?;
-        let models = match cache.lookup(&key) {
-            Some(models) => models,
-            None => {
-                let models = self.compute_model_facet().await?;
-                cache.store(key, models.clone());
-                models
-            }
-        };
-
-        Ok(ChatHistoryFacets {
-            providers: sorted_facets(providers),
-            accounts,
-            profiles,
-            models,
-        })
-    }
-
-    async fn scoped_facet(&self, sql: &str) -> ChatHistoryResult<Vec<ChatHistoryScopedFacetValue>> {
-        let mut out = sqlx::query(sql)
-            .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(|row| {
-                Ok(ChatHistoryScopedFacetValue {
-                    value: row.try_get("value")?,
-                    provider: row.try_get("provider")?,
-                    count: row.try_get::<i64, _>("n")? as u64,
-                })
-            })
-            .collect::<ChatHistoryResult<Vec<_>>>()?;
-        out.sort_by(|a, b| {
-            b.count
-                .cmp(&a.count)
-                .then_with(|| a.value.cmp(&b.value))
-                .then_with(|| a.provider.cmp(&b.provider))
-        });
-        Ok(out)
-    }
-
-    async fn model_facet_cache_key(&self) -> ChatHistoryResult<ModelFacetCacheKey> {
-        let rows = sqlx::query(
-            "SELECT session_id, content_hash, provider, origin_kind, schema_version \
-             FROM chat_sessions ORDER BY session_id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let mut hasher = Sha256::new();
-        hasher.update(b"AH/chat-history/model-facet-fingerprint/v1");
-        for row in &rows {
-            // Length-prefix the variable-width fields so adjacent values
-            // cannot run into each other.
-            for field in ["session_id", "provider", "origin_kind"] {
-                let value: String = row.try_get(field)?;
-                hasher.update((value.len() as u64).to_le_bytes());
-                hasher.update(value.as_bytes());
-            }
-            let content_hash: Vec<u8> = row.try_get("content_hash")?;
-            hasher.update((content_hash.len() as u64).to_le_bytes());
-            hasher.update(&content_hash);
-            hasher.update(row.try_get::<i64, _>("schema_version")?.to_le_bytes());
-        }
         let identity = hmac_sha256(
             self.keys.blind_index_key().as_bytes(),
             b"AH/chat-history/model-facet-cache/v1",
         );
         let mut store_identity = [0u8; 16];
         store_identity.copy_from_slice(&identity[..16]);
-        Ok(ModelFacetCacheKey {
+        let decode = |row: &AnyRow| self.decrypt_summary_only(row);
+        facets_in(
+            &self.pool,
+            cache,
             store_identity,
-            content_fingerprint: hasher.finalize().into(),
-        })
-    }
-
-    /// Decrypt every summary and count sessions per model.
-    async fn compute_model_facet(&self) -> ChatHistoryResult<Vec<ChatHistoryFacetValue>> {
-        let rows = sqlx::query(
-            "SELECT session_id, provider, origin_kind, schema_version, encrypted_summary_blob \
-             FROM chat_sessions",
+            "session_id, provider, origin_kind, schema_version, encrypted_summary_blob",
+            &decode,
         )
-        .fetch_all(&self.pool)
-        .await?;
-        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-        for row in &rows {
-            let Ok(summary) = self.decrypt_summary_only(row) else {
-                continue;
-            };
-            if let Some(model) = summary.model.filter(|m| !m.trim().is_empty()) {
-                *counts.entry(model).or_default() += 1;
-            }
-        }
-        Ok(sorted_facets(counts))
+        .await
     }
 
     fn decrypt_summary_only(&self, row: &AnyRow) -> ChatHistoryResult<ChatSessionSummary> {

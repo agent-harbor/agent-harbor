@@ -7736,6 +7736,44 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
 
+  **The hub answers in time.** The proxy gives a post 10 seconds
+  (`DEFAULT_SERVER_TIMEOUT`), so the hub answers well within that while it is
+  busy writing. Every lookup the post makes reads through the database's read
+  pool (`Database::read_pool`, as introspection does): the service-token
+  check, each item's device token, and the launchers on record of all the
+  batch's sessions, which one statement reads (each of `sessions`, `tasks` and
+  `direct_sessions` by its key; `direct_sessions` only off a multi-tenant
+  server) in the organization's tenant read transaction. A read on the shared
+  pool would wait for every SQLite writer queued for the write lock, each
+  holding a pooled connection. Every read of one session's launch parameters
+  is an index search (`idx_task_launch_params_session`), never a scan.
+
+  **Re-posts.** The proxy posts a batch again when it got no answer (a
+  timeout, a refused or reset connection) or a transient one (`408`, `429`,
+  `5xx`): the same batch, at most five posts in all, 1, 2, 4 and 8 s apart.
+  Any other answer is final. It cannot tell whether the hub took a post it got
+  no answer for, so the hub takes a re-post idempotently, by the record's
+  `requestId`: a record whose request id the session's backlog already holds
+  is counted in `accepted` and neither queued nor forwarded again. Each
+  record is therefore forwarded once whether or not the hub took the first
+  post, or took part of it (the server drops a handler whose client went
+  away, and the items it attached stay). A record no longer in the backlog
+  (dropped off its front by the bounds, or lost with a restart) is not
+  recognized; readers still count each request id once. No field carries
+  this: every proxy sends a `requestId` and the hub has always required one,
+  so a proxy and a hub of either version work together, and against a hub
+  that does not de-duplicate a re-posted record is forwarded twice and
+  counted once.
+
+  **Diagnostics.** The proxy logs every post that got no answer with its
+  whole error chain (whether it timed out, was refused or was reset), every
+  transient answer with its status, and a batch it gives up on with its
+  record and notice counts, its last error and up to eight of its sessions.
+  The hub logs at warn level every post that fails (with its error), that
+  takes 2 seconds or longer (a fifth of the proxy's limit), or that it drops
+  unanswered because the client went away, each with its latency in
+  milliseconds and its item count; other posts at debug level.
+
 - `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]` (**proxy
   service token with the `llm-usage:write` scope**; tenant-exempt, the handler
   authenticates) → `200` `{ "requests": [{ "id", "ah_session_id",

@@ -45,6 +45,8 @@ export type UserInputType = 'text' | 'audio';
  * Props for the UserCard component.
  */
 export interface UserCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** The content of the user input */
   content: string;
   /** Type of input (text or audio) */
@@ -222,6 +224,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
   return (
     <div onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)}>
       <ActivityCard
+        index={props.index}
         type="user"
         senderName={props.userName ?? 'You'}
         timestamp={props.timestamp}

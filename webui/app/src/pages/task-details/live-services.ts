@@ -8,6 +8,27 @@
  * `useTaskDetailsServices`; Storybook and tests provide a fake instead.
  */
 
+import { createBrowserVoiceRecorder } from '../../lib/voice/audio-capture';
+import type { SessionModelsService } from './session-models';
+
+/**
+ * The model service in production. The hub has no route yet that lists the
+ * models of an agent software or switches a live session's model
+ * (specs/Agent-Session-Supervision.md names `POST /api/v1/sessions/{id}/model`
+ * and the restart-backed transition; neither is served), so the dialog says
+ * so rather than pretending; the spend per model is the cost popup's own
+ * breakdown until a route serves the sub-agents' split.
+ */
+export function createLiveSessionModels(): SessionModelsService {
+  const unavailable = () =>
+    Promise.reject(new Error("This server cannot change a session's model yet"));
+  return {
+    catalog: () => Promise.reject(new Error('This server does not list the models yet')),
+    switchModel: unavailable,
+    switchAgent: unavailable,
+    spendByModel: async () => null,
+  };
+}
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
 
 import { usePlatform } from '../../contexts/PlatformContext';
@@ -87,6 +108,16 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       ),
     ),
     terminalLinkDirectory,
+    voice: createBrowserVoiceRecorder(),
+    models: createLiveSessionModels(),
+    clipboard: {
+      writeText: async text => {
+        if (typeof navigator === 'undefined' || !navigator.clipboard) {
+          throw new Error('clipboard unavailable');
+        }
+        await navigator.clipboard.writeText(text);
+      },
+    },
     preferences: {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),

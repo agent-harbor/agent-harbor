@@ -4,6 +4,8 @@ status: Implemented
 last_updated: 2026-09-23
 ---
 
+<!-- cspell:words ICRNL -->
+
 # Session Lifecycle and the Session Abstraction
 
 ## Summary
@@ -111,8 +113,11 @@ Manager Agent, a channel adapter) sends a message into a session:
   consumption. There are two live transports, tried in this order:
   1. a **registered structured-prompt consumer**, which acknowledges a complete structured
      frame and turns the message into a new agent turn;
-  2. failing that, the **PTY that wraps the session's TUI**, written as newline-terminated
-     terminal input.
+  2. failing that, the **PTY that wraps the session's TUI**, written as terminal input
+     ended with Enter as a terminal sends it, a carriage return (`\r`). A TUI reads its
+     terminal in raw mode, where a line feed is Ctrl+J and does not submit (Claude Code
+     inserts a line break), and a line-reading program gets the `\r` as `\n` from the
+     terminal (`ICRNL`).
 
   Canonical delivered history is projected only after the chosen transport succeeds.
 

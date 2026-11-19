@@ -61,6 +61,15 @@ EXPECTED_GIT_HASHES = {
     # `blocksense-network/tokio` fork (`agent-harbor-1.52.3`), pinned by exact
     # revision like openssl-src, through `[patch.crates-io]`.
     "tokio-1.52.3": "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=",
+    # `org-query`, the Org query library `ah` links (the oq repository),
+    # pinned in Cargo.toml by exact revision (`?rev=e6c2c577...#e6c2c577...`)
+    # and refused by nix/packages.nix in any other form.
+    "org-query-0.1.0": "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=",
+    # `org-query-cli`, the oq CLI package, at the same revision: only
+    # crates/ah-bundled-oq depends on it, so that the `oq` and `oq-musl`
+    # packages build its binary from this lock (operator decision
+    # 2026-11-19). Same repository and revision, so the same source hash.
+    "org-query-cli-0.1.0": "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=",
 }
 SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (
@@ -180,21 +189,46 @@ def validate_source_contract(sources: SourceFiles) -> None:
     # keyword it does not need -- which is the one thing these counts exist to
     # prevent. Matching the call with or without `rec` closes that, and the
     # inventory then agrees with the lock-policy count: 24 either way.
-    require(len(native_build.findall(packages)) == 17, "native builder count changed")
-    require(len(static_build.findall(packages)) == 7, "static builder count changed")
+    #
+    # The 8th static builder is `ah-mcp-connector-musl`, added by d019841cbf9
+    # (2026-11-17) to ship the built-in SaaS connector server beside `ah` in
+    # the packages for a stock Linux. Reviewed on the same terms: it takes
+    # `workspaceStaticRustPlatform.buildRustPackage` and `cargoLock =
+    # workspaceCargoLock;` and bypasses neither, so it is admitted rather
+    # than exempted, which brings the inventory to 25.
+    #
+    # The 18th native and the 9th static builder are `oq` and `oq-musl`, the
+    # Org query CLI every package ships beside `ah`. They vendored oq's own
+    # Cargo.lock through `cargoHash`, outside this policy, until the operator
+    # decided on 2026-11-19 to bring them under it with no exemption: each now
+    # builds `--package org-query-cli --bin oq` from the workspace source and
+    # `cargoLock = workspaceCargoLock;`, which crates/ah-bundled-oq makes
+    # possible by keeping the CLI package in Cargo.lock. That brings the
+    # inventory to 27.
+    require(len(native_build.findall(packages)) == 18, "native builder count changed")
+    require(len(static_build.findall(packages)) == 9, "static builder count changed")
     require(
-        len(build_starts) == 24,
-        "nix/packages.nix must retain exactly 24 workspace Rust packages",
+        len(build_starts) == 27,
+        "nix/packages.nix must retain exactly 27 workspace Rust packages",
     )
     require(
         "pkgs.rustPlatform.buildRustPackage" not in packages
         and "staticPkgs.rustPlatform.buildRustPackage" not in packages,
         "a Rust package bypasses the workspace builder",
     )
+    # `cargoHash` vendors a package's OWN Cargo.lock through
+    # fetchCargoVendor, around this policy's lock and its static-CDN
+    # fetchurl. That is how `oq` sat outside the inventory until 2026-11-19
+    # while still using a counted builder's platform, so it is refused
+    # outright rather than only through the counts.
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 24
-        and packages.count("cargoLock =") == 24,
-        "all 24 Rust packages must use only the shared Cargo.lock policy",
+        "cargoHash" not in packages,
+        "a Rust package vendors its own Cargo.lock through cargoHash",
+    )
+    require(
+        packages.count("cargoLock = workspaceCargoLock;") == 27
+        and packages.count("cargoLock =") == 27,
+        "all 27 Rust packages must use only the shared Cargo.lock policy",
     )
     for index, start in enumerate(build_starts):
         end = (
@@ -209,16 +243,22 @@ def validate_source_contract(sources: SourceFiles) -> None:
         packages.count("workspaceCargoLock = import ./workspace-cargo-lock.nix {") == 1,
         "packages must import the workspace lock policy exactly once",
     )
+    # `releaseCodegenUnits` (ab21c834d42, 2026-11-16) lowers the release
+    # profile's codegen-units on aarch64 Linux only. It changes how crates are
+    # compiled, not where their archives come from, so the injection admits it
+    # beside the platform and fetchurl that this contract is about.
     native_platform = """workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
         inherit (pkgs.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };"""
     static_platform = """workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
         inherit (pkgs.pkgsStatic.buildPackages) perl;
+        inherit releaseCodegenUnits;
       };"""
     require(
         packages.count(native_platform) == 1,
@@ -256,7 +296,7 @@ def validate_source_contract(sources: SourceFiles) -> None:
     parsed_hashes = {name: output_hash for name, _rev, output_hash in parsed_deps}
     require(
         parsed_hashes == EXPECTED_GIT_HASHES,
-        "the exact eight workspace git output hashes changed",
+        "the reviewed workspace git output hashes changed",
     )
 
     # The SQLx fixed-output hash belongs to this exact Cargo Git revision.
@@ -365,6 +405,20 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         '          pname = "agentharborfs-fuse-musl";',
         "static builder bypass",
     )
+    # The form `oq` had before 2026-11-19: its own repository as the source
+    # and its own Cargo.lock vendored through `cargoHash`.
+    oq_own_lock = replace_once(
+        sources.packages,
+        '        pname = "oq";\n'
+        "        inherit (oqLockEntries.cli) version;\n"
+        "        src = rustWorkspaceSourceWithoutWebui;\n"
+        "        cargoLock = workspaceCargoLock;\n",
+        '        pname = "oq";\n'
+        "        inherit (oqLockEntries.cli) version;\n"
+        "        src = oqSource;\n"
+        '        cargoHash = "sha256-JsXkoTBZZtbwLUQp/gBBprz7mG9NCO01dndXLn5XfQw=";\n',
+        "oq own-lock vendoring",
+    )
     static_fetchurl_bypass = replace_once(
         sources.packages,
         "        inherit (pkgs.pkgsStatic.buildPackages) fetchurl;",
@@ -419,7 +473,7 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
                         ),
                     }
                 ),
-                "the exact eight workspace git output hashes changed",
+                "the reviewed workspace git output hashes changed",
             )
         )
         sqlx_mutants.append(
@@ -450,6 +504,10 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         (
             SourceFiles(**{**sources.__dict__, "packages": static_bypass}),
             "static builder count changed",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "packages": oq_own_lock}),
+            "a Rust package vendors its own Cargo.lock through cargoHash",
         ),
         (
             SourceFiles(**{**sources.__dict__, "packages": static_fetchurl_bypass}),
@@ -1589,7 +1647,7 @@ def main() -> None:
         build_exact_fod(crate_drv, crate_inputs)
         build_offline_package(package_drv, package_output, cargo_deps)
     print(
-        "validated 22 Cargo consumers, "
+        "validated 27 Cargo consumers, "
         f"{source_mutants + semantic_mutants + schema_mutants} hostile mutants, "
         f"{dependency_count} dependency crates, 2 platform importers, "
         "1 exact FOD, and 1 offline package"

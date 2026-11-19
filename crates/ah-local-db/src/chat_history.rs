@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
-mod structured;
+pub(crate) mod structured;
 pub use structured::{
     ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
     ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
@@ -1931,7 +1931,7 @@ impl EncryptedChatHistoryStore {
     /// [`Self::upsert_session`] for a bundle import that replaces the stored
     /// body: the sync row's `fetched_remote_updated_at` is cleared, so the
     /// next listing compares again (spec §6.4).
-    async fn upsert_imported_session(
+    pub(crate) async fn upsert_imported_session(
         &self,
         req: &UpsertChatSessionRequest,
     ) -> ChatHistoryResult<String> {
@@ -3743,7 +3743,7 @@ pub use sync::{
 };
 
 // What `ah chat-history status` reads (HBR7), kept in its own file.
-mod status;
+pub(crate) mod status;
 pub use status::{
     AccountSyncSummary, AccountThrottleRow, BackfillOutcomeRecord, BackfillProfileStatus,
     ChatAccountRow, ChatSessionCount, ConflictingConversation, ConflictingSession,
@@ -3769,12 +3769,13 @@ pub use backfill_scheduler::{
 pub mod session_index;
 
 // `AHH1` export/import bundles (HBR4), kept in their own file.
-mod bundle;
+pub(crate) mod bundle;
 pub use bundle::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, BundleBuilder, BundleEntry, BundleError,
     BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
-    ImportReport, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES, ParsedBundle,
-    SkipReason, VerifiedBundle,
+    ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES,
+    ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle, bundle_entry_from,
+    export_bundle_from, import_bundle_into, import_decision_in,
 };
 
 // ===========================================================================

@@ -37,7 +37,6 @@ import type {
   ManagerCommentInput,
   ManagerCommentResult,
   MilestoneReview,
-  NeedsYouItem,
   ReviewRecord,
 } from './changes-api';
 import { createHttpChangesApi } from './changes-api';
@@ -51,12 +50,27 @@ import {
   type BranchGrouping,
   type UndeliveredGrouping,
 } from './changes-config';
+import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+import { replaceFilterKey } from '@agent-harbor/webui-shared/lib/filter-language';
+import {
+  CHANGES_FILTER_SPEC,
+  changesCompletionLanguage,
+  changesFilterValues,
+  parseChangesQuery,
+} from './changes-query';
+import { HistorySearch } from '../task-details/HistorySearch';
 import { AreqCard, type AreqCardProps, type AreqField } from './AreqCard';
 import { ChangedFilesPanel, type DiffRange } from './ChangedFilesPanel';
 import type { SelectedRange } from './SelectionComment';
 import {
+  areqFilterItem,
   areqsInScope,
   chooseInitialTab,
+  groupFilterItem,
+  milestoneFilterItem,
+  filterAreqs,
+  filterMilestones,
+  filterScopeGroups,
   filesForTab,
   managerCommentText,
   scopeGroups,
@@ -84,14 +98,14 @@ export interface ChangesSidebarProps {
    * is hidden. Absent: always.
    */
   active?: () => boolean;
-  /** Opens the Manager conversation an AREQ came from. */
-  onOpenConversation?: (conversationId: string) => void;
-  /** Opens a session (a "Needs you" item, a session working on an AREQ). */
+  /** Opens a session (a session working on an AREQ). */
   onOpenSession?: (sessionId: string) => void;
   /** A range comment reached the Manager, in this conversation. */
   onCommentSent?: (conversationId: string) => void;
   /** The tab to open on instead of RS-AREQ13's choice (Storybook). */
   initialTab?: SidebarTabId;
+  /** The filter box's text to open with (Storybook). */
+  initialFilter?: string;
   /** Opens the Undelivered block (Storybook). */
   initialUndeliveredOpen?: boolean;
   /**
@@ -117,13 +131,20 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   // open inline editor and its draft survive the 5 s refresh.
   const [areqs, setAreqs] = createStore<Areq[]>([]);
   const [scopeData, setScopeData] = createSignal<ScopeData | undefined>();
-  const [needsYou, setNeedsYou] = createSignal<NeedsYouItem[]>([]);
   const [milestones, setMilestones] = createSignal<MilestoneReview[]>([]);
   const [error, setError] = createSignal<string | undefined>();
   const [loaded, setLoaded] = createSignal(false);
   const [tab, setTab] = createSignal<SidebarTabId | undefined>(props.initialTab);
   const [userPickedTab, setUserPickedTab] = createSignal(props.initialTab !== undefined);
   const [grouping, setGrouping] = createSignal<BranchGrouping>(DEFAULT_BRANCH_GROUPING);
+  // The filter box's text, one per category (the operator, 2026-11-19: the
+  // filter sits under the tab bar, as filters may be section-specific); a
+  // category without its own starts from `initialFilter`.
+  const [filters, setFilters] = createSignal<Partial<Record<SidebarTabId, string>>>({});
+  const filterFor = (id: SidebarTabId) => filters()[id] ?? props.initialFilter ?? '';
+  const currentTab = () => tab() ?? 'areqs';
+  const filter = () => filterFor(currentTab());
+  const setFilter = (text: string) => setFilters(prev => ({ ...prev, [currentTab()]: text }));
   const [undeliveredOpen, setUndeliveredOpen] = createSignal(
     props.initialUndeliveredOpen ?? !UNDELIVERED_COLLAPSED_BY_DEFAULT,
   );
@@ -132,11 +153,34 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   );
 
   const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
-  const ledger = createMemo(() => splitAreqs(areqs));
-  const groups = createMemo<ScopeGroup[]>(() => {
+  const ledgerFor = (text: string) => splitAreqs(filterAreqs(areqs, text));
+  const groupsFor = (text: string): ScopeGroup[] => {
     const data = scopeData();
-    return data ? scopeGroups(data, grouping()) : [];
+    return data
+      ? filterScopeGroups(
+          scopeGroups(data, grouping()),
+          text,
+          data.kind === 'branch' ? data.branch.branch : undefined,
+        )
+      : [];
+  };
+  const milestonesFor = (text: string) => filterMilestones(milestones(), text);
+  const ledger = createMemo(() => ledgerFor(filter()));
+  const groups = createMemo<ScopeGroup[]>(() => groupsFor(filter()));
+  // The filter box's language: the left sidebar's, over the changes' keys and
+  // the values this scope has (completion of `#`, `@`, `!` and `key:`).
+  const filterLanguage = createMemo(() => {
+    const data = scopeData();
+    const branch = data?.kind === 'branch' ? data.branch.branch : undefined;
+    return changesCompletionLanguage(
+      changesFilterValues([
+        ...areqs.map(areqFilterItem),
+        ...(data ? scopeGroups(data, grouping()) : []).map(g => groupFilterItem(g, branch)),
+        ...milestones().map(milestoneFilterItem),
+      ]),
+    );
   });
+  const shownMilestones = createMemo(() => milestonesFor(filter()));
 
   // Refreshes can overlap (the timer, an action, a scope change); only the newest may apply.
   let refreshSeq = 0;
@@ -145,7 +189,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     const scope = props.scope;
     const seq = ++refreshSeq;
     try {
-      const [list, data, needs] = await Promise.all([
+      const [list, data] = await Promise.all([
         props.api.listAreqs(),
         scope.kind === 'manager'
           ? props.api
@@ -154,7 +198,6 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           : props.api
               .sessionChanges(scope.sessionId)
               .then((branch): ScopeData => ({ kind: 'branch', branch })),
-        props.api.needsYou(scope).catch(() => [] as NeedsYouItem[]),
       ]);
       // The Tests and Implementation Details tabs read the scope's milestones files.
       const branches = data.kind === 'manager' ? data.branches : [data.branch];
@@ -165,7 +208,6 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       setAreqs(reconcile(list.items, { key: 'key' }));
       setMilestones(reviews);
       setScopeData(data);
-      setNeedsYou(needs);
       setError(undefined);
       setLoaded(true);
       // RS-AREQ13: open on what needs the operator; never move a tab the operator picked.
@@ -193,7 +235,6 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       () => JSON.stringify(props.scope),
       () => {
         setScopeData(undefined);
-        setNeedsYou([]);
         setMilestones([]);
         setLoaded(false);
         setUserPickedTab(false);
@@ -216,8 +257,6 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       onCleanup(() => clearInterval(timer));
     }
   });
-
-  const currentTab = () => tab() ?? 'areqs';
 
   async function sendToManager(input: ManagerCommentInput): Promise<void> {
     const send = props.api.sendToManager?.bind(props.api) ?? sendToManagerFallback;
@@ -277,21 +316,33 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         )}
       </Show>
 
-      <NeedsYouStrip items={needsYou()} onOpenSession={props.onOpenSession} />
-
-      <div class="flex items-center gap-2 border-b border-bdr px-2 pt-1">
-        <div role="tablist" class="flex min-w-0 flex-1 flex-wrap gap-x-1" aria-label="Changes">
+      {/* The tab bar's height puts the filter box below it at the height of the
+          left sidebar's (under its New Conversation button), so the two line up
+          (the operator, 2026-11-19). */}
+      <div
+        class="flex min-h-[42px] items-end border-b border-bdr px-2"
+        data-testid="changes-tab-bar"
+      >
+        <div role="tablist" class="flex w-full flex-wrap gap-x-1" aria-label="Changes">
           <For each={tabs}>
             {t => {
-              const count = () =>
-                tabCount(t.id, ledger().needsApproval.length, groups(), milestones());
+              // Each category counts under its own filter.
+              const count = createMemo(() => {
+                const text = filterFor(t.id);
+                return tabCount(
+                  t.id,
+                  ledgerFor(text).needsApproval.length,
+                  groupsFor(text),
+                  milestonesFor(text),
+                );
+              });
               return (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={currentTab() === t.id}
                   data-testid={`changes-tab-${t.id}`}
-                  class={`border-b-2 px-2 py-1 text-xs ${
+                  class={`flex-auto border-b-2 px-1.5 py-1 text-center text-xs whitespace-nowrap ${
                     currentTab() === t.id
                       ? 'border-brand font-medium text-heading'
                       : 'border-transparent text-secondary hover:text-heading'
@@ -312,18 +363,38 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
             }}
           </For>
         </div>
-        <Show when={props.scope.kind === 'branch'}>
-          <select
-            data-testid="changes-grouping"
-            aria-label="Group changes by"
-            class="rounded border border-bdr bg-surface-page px-1 py-0.5 text-xs text-secondary"
-            value={grouping()}
-            onChange={e => setGrouping(e.currentTarget.value as BranchGrouping)}
-          >
-            <option value="milestone">Per milestone</option>
-            <option value="commit">Per commit</option>
-          </select>
-        </Show>
+      </div>
+
+      {/* The filter box under the tab bar, the current category's own (the
+          operator, 2026-11-19), as the left sidebar's history search (the same
+          component); grouping is in its advanced panel. What waits on the
+          operator is the task page's centre column's, above the instructions
+          card. */}
+      <div class="border-b border-bdr-subtle p-2">
+        <HistorySearch
+          language={filterLanguage()}
+          value={filter()}
+          onChange={setFilter}
+          facets={NO_FACETS}
+          placeholder={filterPlaceholder(currentTab())}
+          inputLabel="Filter the changes"
+          advancedLabel="Filter options"
+          testId="changes-filter"
+          inputTestId="changes-filter-input"
+          toggleTestId="changes-filter-advanced-toggle"
+          advancedPanel={panelId => (
+            <ChangesFilterPanel
+              id={panelId}
+              scope={props.scope.kind}
+              grouping={grouping()}
+              onGrouping={setGrouping}
+              filter={filter()}
+              onFilter={setFilter}
+              values={filterLanguage().candidates}
+              onClear={() => setFilter('')}
+            />
+          )}
+        />
       </div>
 
       {/* A CSS container: the content reflows by the sidebar's own width (1 → 2 → 3+ columns). */}
@@ -346,7 +417,9 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                 onUndeliveredBy={setUndeliveredBy}
                 onChanged={refresh}
                 onComment={commentOnAreq}
-                onOpenConversation={props.onOpenConversation}
+                onSendComment={(areq, text) =>
+                  sendToManager({ conversationId: areq.conversationId ?? null, text })
+                }
                 onOpenSession={props.onOpenSession}
               />
             </Match>
@@ -365,11 +438,11 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   <SpecSummaries groups={groups()} />
                 </Show>
                 <Show when={currentTab() === 'tests'}>
-                  <TestsByMilestone milestones={milestones()} onOpenFile={props.onOpenFile} />
+                  <TestsByMilestone milestones={shownMilestones()} onOpenFile={props.onOpenFile} />
                 </Show>
                 <Show when={currentTab() === 'implementation'}>
                   <ImplementationByMilestone
-                    milestones={milestones()}
+                    milestones={shownMilestones()}
                     onOpenFile={props.onOpenFile}
                   />
                 </Show>
@@ -389,6 +462,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       </div>
     </aside>
   );
+}
+
+/** The filter box's placeholder for a category: "Filter requirements… Type ? for help". */
+function filterPlaceholder(tab: SidebarTabId): string {
+  const what: Record<SidebarTabId, string> = {
+    areqs: 'requirements',
+    spec: 'specs',
+    implementation: 'implementation details',
+    tests: 'tests',
+    code: 'code',
+  };
+  return `Filter ${what[tab]}… Type ? for help`;
 }
 
 function tabCount(
@@ -609,42 +694,95 @@ function ImplementationByMilestone(props: {
   );
 }
 
-function NeedsYouStrip(props: {
-  items: readonly NeedsYouItem[];
-  onOpenSession: ((sessionId: string) => void) | undefined;
+const NO_FACETS = emptyHistoryFacets();
+
+/**
+ * The filter box's advanced panel: how a branch's changes are grouped (per
+ * milestone or per commit, once the tab bar's dropdown), and Clear.
+ */
+function ChangesFilterPanel(props: {
+  id: string;
+  scope: ChangesScope['kind'];
+  grouping: BranchGrouping;
+  onGrouping: (grouping: BranchGrouping) => void;
+  filter: string;
+  onFilter: (text: string) => void;
+  /** The values the scope has per key (the completion's). */
+  values: (key: string, text: string) => { value: string }[];
+  onClear: () => void;
 }): JSX.Element {
-  return (
-    <Show when={props.items.length > 0}>
-      <section
-        class="border-b border-amber-500/40 bg-amber-500/10 px-3 py-2"
-        data-testid="needs-you-strip"
-        aria-label="Needs you"
+  // The panel edits the same terms as the box (`status:`, `branch:`).
+  const chosen = (key: string) => {
+    const clause = parseChangesQuery(props.filter).clauses.find(c => c.key === key && !c.negated);
+    return clause?.values[0] ?? '';
+  };
+  const termSelect = (key: 'status' | 'branch', label: string) => (
+    <label class="flex items-center gap-2">
+      <span class="w-20 flex-none text-muted">{label}</span>
+      <select
+        data-testid={`changes-filter-${key}`}
+        aria-label={`Filter by ${key}`}
+        class="min-w-0 flex-1 rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+        value={chosen(key)}
+        onChange={e =>
+          props.onFilter(
+            replaceFilterKey(
+              props.filter,
+              CHANGES_FILTER_SPEC,
+              key,
+              e.currentTarget.value ? [e.currentTarget.value] : [],
+            ),
+          )
+        }
       >
-        <h3 class="mb-1 text-xs font-semibold uppercase tracking-wide text-amber-400">Needs you</h3>
-        <ul class="space-y-1">
-          <For each={props.items}>
-            {item => (
-              <li class="flex items-start gap-2 text-xs">
-                <span class="rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
-                  {item.kind}
-                </span>
-                <button
-                  type="button"
-                  class="min-w-0 flex-1 text-left text-heading hover:text-brand"
-                  onClick={() => props.onOpenSession?.(item.sessionId)}
-                >
-                  <span class="block truncate">{item.title}</span>
-                  <Show when={item.question}>
-                    <span class="block truncate text-muted">{item.question}</span>
-                  </Show>
-                </button>
-                <span class="text-muted">{item.sessionAlias ?? item.sessionId}</span>
-              </li>
-            )}
-          </For>
-        </ul>
-      </section>
-    </Show>
+        <option value="">Any</option>
+        <For each={props.values(key, props.filter)}>
+          {v => <option value={v.value}>{v.value}</option>}
+        </For>
+      </select>
+    </label>
+  );
+  return (
+    <div
+      id={props.id}
+      class="space-y-2 rounded-lg border border-bdr-subtle bg-surface-page p-2 text-xs"
+      data-testid="changes-filter-panel"
+    >
+      <label class="flex items-center gap-2">
+        <span class="w-20 flex-none text-muted">Group by</span>
+        <Show
+          when={props.scope === 'branch'}
+          fallback={<span class="text-secondary">Branch (the Manager's scope)</span>}
+        >
+          <select
+            data-testid="changes-grouping"
+            aria-label="Group changes by"
+            class="rounded border border-bdr bg-surface-card px-1 py-0.5 text-xs text-secondary"
+            value={props.grouping}
+            onChange={e => props.onGrouping(e.currentTarget.value as BranchGrouping)}
+          >
+            <option value="milestone">Milestone</option>
+            <option value="commit">Commit</option>
+          </select>
+        </Show>
+      </label>
+      {termSelect('status', 'Status (!)')}
+      {termSelect('branch', 'Branch (#)')}
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[11px] text-muted">
+          Type ? for the keys; #branch, @agent, !status; - excludes.
+        </span>
+        <button
+          type="button"
+          class="rounded border border-bdr px-2 py-0.5 text-secondary hover:text-heading disabled:opacity-50"
+          disabled={props.filter === ''}
+          data-testid="changes-filter-clear"
+          onClick={props.onClear}
+        >
+          Clear
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -670,7 +808,7 @@ function AreqsTab(props: {
   onUndeliveredBy: (by: UndeliveredGrouping) => void;
   onChanged: () => Promise<void>;
   onComment: NonNullable<AreqCardProps['onComment']>;
-  onOpenConversation: ((id: string) => void) | undefined;
+  onSendComment: NonNullable<AreqCardProps['onSendComment']>;
   onOpenSession: ((id: string) => void) | undefined;
 }): JSX.Element {
   const inScope = createMemo(() =>
@@ -684,7 +822,7 @@ function AreqsTab(props: {
       api={props.api}
       onChanged={props.onChanged}
       onComment={props.onComment}
-      onOpenConversation={props.onOpenConversation}
+      onSendComment={props.onSendComment}
       onOpenSession={props.onOpenSession}
     />
   );

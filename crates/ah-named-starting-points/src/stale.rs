@@ -17,11 +17,12 @@
 //! name, written atomically (a temporary file renamed over the record).
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use ah_domain_types::workspace_starting_point::DescriptorRepository;
-use ah_process_output::ReliableOutput;
 use serde::{Deserialize, Serialize};
 
 use crate::definition::valid_id;
@@ -140,33 +141,78 @@ fn changed_keys<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) 
 
 /// Reads the head commit of tracked branches.
 pub trait TrackedRefHeads {
-    /// The commit `branch` of the repository at `url` points at, `None` when
-    /// the remote has no such branch.
-    fn head(&self, url: &str, branch: &str) -> Result<Option<String>, String>;
+    /// The commit `branch` of repository `repository` (whose URL is `url`)
+    /// points at, `None` when the remote has no such branch. An error names
+    /// the repository id and never carries the URL's user information.
+    fn head(&self, repository: &str, url: &str, branch: &str) -> Result<Option<String>, String>;
 }
 
-/// [`TrackedRefHeads`] through `git ls-remote` (no clone, no write). Git runs
-/// with no terminal prompt.
-#[derive(Clone, Debug, Default)]
-pub struct GitLsRemote;
+/// How long [`GitLsRemote`] waits for one `git ls-remote` by default.
+pub const DEFAULT_LS_REMOTE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// [`TrackedRefHeads`] through `git ls-remote` (no clone, no write), for a
+/// caller with a checkout's network access (the CLI, the local executor's
+/// maintenance loop). A server reads the workspace feed's records instead
+/// ([`RecordedRefHeads`]) and never runs Git against a tenant URL here
+/// (`specs/Named-Starting-Points.md` § "Staleness").
+///
+/// Bounded and credential-safe (`issues/2026-11-17-the-tracked-ref-head-reader-
+/// has-no-time-bound-and-puts-the-repository-url-in-its-errors.org`): Git
+/// runs with no terminal prompt and no askpass helper, and is killed when it
+/// has not finished within [`GitLsRemote::deadline`]; every error names the
+/// repository id and branch, never the URL, and Git's own diagnostics are
+/// passed on only with any `scheme://user:password@` user information
+/// removed.
+#[derive(Clone, Debug)]
+pub struct GitLsRemote {
+    /// The longest one read may take.
+    pub deadline: Duration,
+}
+
+impl Default for GitLsRemote {
+    fn default() -> Self {
+        Self {
+            deadline: DEFAULT_LS_REMOTE_DEADLINE,
+        }
+    }
+}
 
 impl TrackedRefHeads for GitLsRemote {
-    fn head(&self, url: &str, branch: &str) -> Result<Option<String>, String> {
+    fn head(&self, repository: &str, url: &str, branch: &str) -> Result<Option<String>, String> {
         if url.starts_with('-') {
-            return Err(format!("refusing repository URL {url:?}"));
+            return Err(format!(
+                "tracked ref {repository}:{branch}: the repository URL is refused (it starts \
+                 with '-')"
+            ));
         }
         // https://git-scm.com/docs/git-ls-remote: `<refs>` are patterns
         // matched against the full ref name, so the full name is passed.
         let reference = format!("refs/heads/{branch}");
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args(["ls-remote", "--", url, &reference])
             .env("GIT_TERMINAL_PROMPT", "0")
-            .reliable_output()
-            .map_err(|e| format!("cannot run git ls-remote: {e}"))?;
+            // No credential dialog either (https://git-scm.com/docs/gitcredentials).
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run_bounded(&mut command, self.deadline).map_err(|failure| match failure {
+            Bounded::TimedOut => format!(
+                "tracked ref {repository}:{branch}: git ls-remote did not answer within {}s and \
+                 was stopped",
+                self.deadline.as_secs_f64()
+            ),
+            Bounded::Io(error) => {
+                format!("tracked ref {repository}:{branch}: cannot run git ls-remote: {error}")
+            }
+        })?;
         if !output.status.success() {
             return Err(format!(
-                "git ls-remote {url} {reference}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "tracked ref {repository}:{branch}: git ls-remote failed ({}): {}",
+                output.status,
+                redact_user_information(String::from_utf8_lossy(&output.stderr).trim())
             ));
         }
         let text = String::from_utf8_lossy(&output.stdout);
@@ -176,6 +222,123 @@ impl TrackedRefHeads for GitLsRemote {
             .find(|(_, name)| *name == reference)
             .map(|(commit, _)| commit.to_string()))
     }
+}
+
+/// [`TrackedRefHeads`] from heads someone else recorded: on a server, the
+/// workspace feed's commit sweep (`workspace_feed_refs`: repository, branch,
+/// commit), so the server runs no Git against a tenant URL to decide
+/// staleness. A head that was not recorded is reported as an error naming the
+/// ref, never guessed.
+#[derive(Clone, Debug, Default)]
+pub struct RecordedRefHeads {
+    /// `(repository, branch)` → commit; `None` records a deleted branch.
+    pub heads: BTreeMap<(String, String), Option<String>>,
+}
+
+impl TrackedRefHeads for RecordedRefHeads {
+    fn head(&self, repository: &str, _url: &str, branch: &str) -> Result<Option<String>, String> {
+        self.heads
+            .get(&(repository.to_string(), branch.to_string()))
+            .cloned()
+            .ok_or_else(|| format!("tracked ref {repository}:{branch} has no recorded head"))
+    }
+}
+
+/// Why a bounded run produced no output.
+enum Bounded {
+    TimedOut,
+    Io(std::io::Error),
+}
+
+/// Run `command` (stdout and stderr piped) to completion, or kill it after
+/// `deadline`. Both pipes are drained on their own threads, so a child that
+/// writes more than a pipe holds cannot stall the wait.
+///
+/// On Unix the command runs in a process group of its own and the deadline
+/// kills the whole group: Git hands a remote to a helper process
+/// (`git-remote-http`, `ssh`) that inherits the pipes, so killing `git`
+/// alone would leave the helper holding them, stalled, and the drain threads
+/// waiting on it.
+fn run_bounded(command: &mut Command, deadline: Duration) -> Result<Output, Bounded> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    let mut child = ah_process_output::spawn(command).map_err(Bounded::Io)?;
+    let kill = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // The group id is the child's pid (`process_group(0)`); the
+            // group holds only what this command started.
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= deadline => {
+                // Every process of the group is ours; once they are dead the
+                // pipes close and the drain threads end.
+                kill(&mut child);
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(Bounded::TimedOut);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                kill(&mut child);
+                return Err(Bounded::Io(error));
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// `text` with the user information of every `scheme://user[:password]@`
+/// URL replaced by `***`, so a token embedded in a remote URL never reaches
+/// an error, log line or diagnostic.
+pub fn redact_user_information(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        // The authority ends at the first '/', whitespace or quote; user
+        // information is everything before its last '@'.
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The heads of `resolution`'s tracked refs, read with `heads`.
@@ -190,7 +353,10 @@ pub fn tracked_heads(
             .get(repository)
             .ok_or_else(|| format!("tracked repository {repository} has no URL in the plan"))?;
         for branch in branches {
-            out.insert(format!("{repository}:{branch}"), heads.head(url, branch)?);
+            out.insert(
+                format!("{repository}:{branch}"),
+                heads.head(repository, url, branch)?,
+            );
         }
     }
     Ok(out)
@@ -303,6 +469,87 @@ mod tests {
                 }]
             }
         );
+    }
+
+    #[test]
+    fn redaction_removes_user_information_only() {
+        assert_eq!(
+            redact_user_information(
+                "fatal: unable to access 'https://bot:s3cret@git.example/x.git/': refused"
+            ),
+            "fatal: unable to access 'https://***@git.example/x.git/': refused"
+        );
+        assert_eq!(
+            redact_user_information("ssh://git@host:22/r and https://host/r"),
+            "ssh://***@host:22/r and https://host/r"
+        );
+        assert_eq!(redact_user_information("no url here"), "no url here");
+    }
+
+    /// Real Git against a real socket that accepts the connection and never
+    /// answers: the read is stopped at the deadline, and neither the
+    /// timeout nor the refusal of a closed port carries the URL's token.
+    /// No mocks.
+    #[test]
+    fn ls_remote_is_bounded_and_never_reports_the_token() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let reader = GitLsRemote {
+            deadline: Duration::from_millis(1500),
+        };
+        let started = Instant::now();
+        let error = reader
+            .head(
+                "app",
+                &format!("http://bot:s3cret@127.0.0.1:{port}/app.git"),
+                "main",
+            )
+            .expect_err("a stalled remote cannot answer");
+        let elapsed = started.elapsed();
+        assert!(error.contains("app:main"), "{error}");
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            !error.contains("s3cret") && !error.contains("bot:"),
+            "{error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "stopped at the deadline, not when Git gave up: {elapsed:?}"
+        );
+        drop(listener);
+
+        // A closed port: Git fails at once, and its message is redacted.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let error = GitLsRemote::default()
+            .head(
+                "lib",
+                &format!("http://bot:s3cret@127.0.0.1:{port}/lib.git"),
+                "main",
+            )
+            .expect_err("nothing listens");
+        assert!(error.contains("lib:main"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn recorded_heads_answer_only_what_was_recorded() {
+        let heads = RecordedRefHeads {
+            heads: BTreeMap::from([
+                (
+                    ("app".to_string(), "main".to_string()),
+                    Some("c1".to_string()),
+                ),
+                (("app".to_string(), "gone".to_string()), None),
+            ]),
+        };
+        assert_eq!(
+            heads.head("app", "unused", "main"),
+            Ok(Some("c1".to_string()))
+        );
+        assert_eq!(heads.head("app", "unused", "gone"), Ok(None));
+        assert!(heads.head("lib", "unused", "main").is_err());
     }
 
     #[test]

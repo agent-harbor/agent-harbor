@@ -198,13 +198,15 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `strip_secondary=${source.includes('class="hidden px-3 sm:block"')}`,
-        `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
+        `composer_collapses=${source.includes("collapsed={centerView() === 'terminal'}")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
 
     expect(source, `log: ${logPath}`).toContain('class="hidden px-3 sm:block"');
-    expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
+    // The instructions card's bottom row carries the view switch at every width;
+    // in the Terminal view the card collapses to it (the operator, 2026-11-19).
+    expect(source, `log: ${logPath}`).toContain("collapsed={centerView() === 'terminal'}");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });
 

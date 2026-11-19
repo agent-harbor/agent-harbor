@@ -1413,7 +1413,11 @@ impl AgentExecutor for ClaudeAgent {
             // that starts it with `--session-id` (the Manager's proxy-fed
             // baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
             // host") already gives Claude Code that id, and a second
-            // `--session-id` would be refused.
+            // `--session-id` would be refused. So does a fork that names its
+            // own id beside `--fork-session` (the baseline's forks,
+            // `specs/AHR-Event-Fusion.md` rule 4, the fork exception): its
+            // recorder follows the transcript of that id, so the launcher
+            // pins it and adds neither a second id nor a second fork flag.
             let names_this_conversation =
                 crate::passthrough_args::claude_own_conversation_id(&config.passthrough_args)
                     .as_deref()
@@ -4624,6 +4628,38 @@ mod tests {
             "and the id once: {args:?}"
         );
         assert!(!args.iter().any(|a| a == "--fork-session"), "{args:?}");
+
+        // A fork that names the pinned conversation as its own id (the
+        // Manager's proxy-fed baseline forks, whose recorder follows the
+        // transcript of that id): the launcher pins nothing over it, so
+        // Claude Code is given the id and `--fork-session` once each.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec![
+            "--resume".into(),
+            other_session.into(),
+            "--fork-session".into(),
+            "--session-id".into(),
+            conversation.into(),
+        ];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_pinned(&args, "a fork naming the pinned id");
+        assert_eq!(
+            args.iter().filter(|a| *a == "--session-id").count(),
+            1,
+            "a fork naming the pinned id: one --session-id: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == conversation).count(),
+            1,
+            "and the id once: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == "--fork-session").count(),
+            1,
+            "and one --fork-session: {args:?}"
+        );
 
         // Not armed: no rule anywhere, no pinned conversation.
         let plain_home = TempDir::new().unwrap();
