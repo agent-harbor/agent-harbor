@@ -599,7 +599,9 @@ DESCRIPTION
   credential's secret, and, beside it, the refresh token, expiry, OAuth client, token endpoint and
   egress hosts. The refresh token is only ever used by the broker, which refreshes the access token
   itself and re-seals the rotated set; the agent sandbox is given the placeholder
-  `ah_broker_ref:<service>:<name>`, never a token. A bundle obtained elsewhere is imported as JSON
+  `ah_broker_ref:<service>:<name>`, never a token. `<service>` is the `service` the connector
+  Extension declares for the credential (operator decision H), so a connector's credential must be
+  sealed under exactly that `--service` and `--credential`. A bundle obtained elsewhere is imported as JSON
   (`--secret` or `--secret-file`); a bare token for one of these services is refused.
 
   There is no built-in OAuth client: register an application with the provider and pass its

@@ -7103,11 +7103,14 @@ by an admin removal), surfaced here from the merged configuration.
     or starting with `.`) is `400`; a name no Extension has is `404`; an
     installed Extension whose manifest cannot be read is `422`, with the
     reason.
-  - **Which vault entry.** Until operator decision H gives `[[credentials]]`
-    a `service`, a declared credential is matched as a launch matches it
-    (`ah-extra-credential:<name>`): the vault's service credentials whose
-    sealed `name` equals the declared `name`, whatever their service.
-    `state` is `sealed` for exactly one match, `missing` for none and
+  - **Which vault entry.** A declared credential is matched as a launch
+    matches it. When the manifest declares its `service` (operator decision
+    H, approved 2026-11-19; every `saas-connector` credential declares one),
+    the match is the vault service credential whose sealed `name` and
+    `service` both equal the declared ones; an entry of that name under
+    another service is not a match. When it declares none, the match is
+    every entry whose sealed `name` equals the declared `name`, whatever its
+    service. `state` is `sealed` for exactly one match, `missing` for none and
     `ambiguous` for several (a launch refuses both); it is `unknown` when
     `vault` is not `readable`. `service` is the matched entry's vault
     service, present only when `sealed`.
