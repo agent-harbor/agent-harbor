@@ -647,9 +647,14 @@ h3 {
     display: grid;
     gap: 0.5rem;
     font-size: 0.75rem;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--card-min)), 1fr));
+    /* auto-fit, not auto-fill: a tab with fewer cards than columns stretches
+       them instead of leaving empty columns at the right (the operator,
+       2026-11-19, on empty space beside the cards). */
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--card-min)), 1fr));
   }
-  /* --card-split (66ch of the cards' 12 px text), literally: the two must agree. */
+  /* --card-split (66ch of the cards' 12 px text), literally: the two must agree.
+     It only matters when it exceeds two --card-min columns (about 81ch);
+     with today's values the split happens there. */
   @container (width < 440px) {
     .prose-card-grid {
       grid-template-columns: minmax(0, 1fr);

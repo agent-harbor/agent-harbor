@@ -24,7 +24,7 @@ const token = (name: string): number => {
 /**
  * The columns `.prose-card-grid` lays out in a sidebar `width` px wide (its
  * content box): one below the split, else as many columns of at least the
- * minimum as fit (`repeat(auto-fill, minmax(min(100%, min), 1fr))`).
+ * minimum as fit (`repeat(auto-fit, minmax(min(100%, min), 1fr))`).
  */
 function layout(width: number, minPx: number, splitPx: number) {
   const columns =
@@ -39,7 +39,7 @@ describe('the prose cards fill the sidebar in columns (the operator, 2026-11-19)
     expect(token('card-min')).toBeLessThanOrEqual(44);
     expect(token('card-split')).toBeGreaterThan(token('card-min'));
     expect(css).toMatch(
-      /\.prose-card-grid\s*\{[^}]*grid-template-columns:\s*repeat\(\s*auto-fill,\s*minmax\(min\(100%,\s*var\(--card-min\)\),\s*1fr\)\s*\)/,
+      /\.prose-card-grid\s*\{[^}]*grid-template-columns:\s*repeat\(\s*auto-fit,\s*minmax\(min\(100%,\s*var\(--card-min\)\),\s*1fr\)\s*\)/,
     );
     // Nothing caps the text inside a card any more.
     expect(css).not.toMatch(/\.prose-measure|--measure-prose/);
