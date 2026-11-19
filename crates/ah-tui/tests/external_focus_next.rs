@@ -335,3 +335,87 @@ fn the_locate_command_fills_an_incomplete_record() {
     let argv = std::fs::read_to_string(dir.path().join("argv")).expect("the command ran");
     assert_eq!(argv.lines().collect::<Vec<_>>(), ["h2", "@9", "%4"]);
 }
+
+/// A focus command that exits 0 while a process it left behind keeps its
+/// stdout and stderr open (as an `ssh` whose `ControlPersist` master lingers
+/// does) has focused the pane: Next does not wait for that process, nor
+/// until the timeout.
+#[test]
+fn a_command_whose_leftover_process_holds_its_pipes_is_done_when_it_exits() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("focus-and-linger");
+    let pid_file = dir.path().join("lingering.pid");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nexit 0\n",
+            pid_file.display()
+        ),
+    )
+    .expect("write");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let navigator = PaneNavigator::new(
+        Box::new(NoLocalFocus),
+        MultiplexerNavigation {
+            focus_command: Some(vec![script.to_str().unwrap().to_string()]),
+            locate_command: None,
+            command_timeout: Some(3),
+        },
+        None,
+    );
+    let started = std::time::Instant::now();
+    let outcome = navigator.focus(&NavigationTarget {
+        session_id: "s-1".to_string(),
+        ..NavigationTarget::default()
+    });
+    let elapsed = started.elapsed();
+    // The leftover `sleep` is this test's own grandchild: stop it by the pid
+    // the script recorded.
+    if let Some(pid) = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|pid| pid.trim().parse::<i32>().ok())
+    {
+        // SAFETY: plain kill(2) of the pid this test's script started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert_eq!(outcome, ah_tui::external_focus::FocusOutcome::Focused);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "Next waited {elapsed:?} for the leftover process"
+    );
+}
+
+/// A command that times out after writing to stderr has that line in its
+/// notice.
+#[test]
+fn a_timed_out_commands_stderr_is_in_its_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("hang-loudly");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'waiting for the bastion' >&2\nexec sleep 30\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let navigator = PaneNavigator::new(
+        Box::new(NoLocalFocus),
+        MultiplexerNavigation {
+            focus_command: Some(vec![script.to_str().unwrap().to_string()]),
+            locate_command: None,
+            command_timeout: Some(1),
+        },
+        None,
+    );
+    let outcome = navigator.focus(&NavigationTarget {
+        session_id: "s-1".to_string(),
+        ..NavigationTarget::default()
+    });
+    assert_eq!(
+        outcome,
+        ah_tui::external_focus::FocusOutcome::NotFocused {
+            notice: Some("focus-command timed out after 1s: waiting for the bastion".to_string())
+        }
+    );
+}

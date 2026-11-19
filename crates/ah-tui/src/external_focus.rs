@@ -163,6 +163,12 @@ pub enum CommandOutcome {
 
 /// Run `argv` (no shell) with stdin closed, wait at most `timeout`, and
 /// kill the child — only the child it started — when it runs past it.
+///
+/// The output is read until the pipes close or the deadline passes,
+/// whichever comes first: a command that exits while a process it left
+/// behind keeps its stdout or stderr open (an `ssh` whose `ControlPersist`
+/// master lingers, a daemon started on the way) is done when it exits, and
+/// does not hold Next until that process ends.
 pub fn run_command(argv: &[String], timeout: Duration) -> CommandOutcome {
     let Some((program, args)) = argv.split_first() else {
         return CommandOutcome::NotStarted("an empty command".to_string());
@@ -177,17 +183,8 @@ pub fn run_command(argv: &[String], timeout: Duration) -> CommandOutcome {
         Ok(child) => child,
         Err(error) => return CommandOutcome::NotStarted(format!("{program}: {error}")),
     };
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut text);
-            }
-            String::from_utf8_lossy(&text).into_owned()
-        })
-    };
-    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stdout = PipeReader::spawn(child.stdout.take().map(|p| Box::new(p) as BoxedPipe));
+    let stderr = PipeReader::spawn(child.stderr.take().map(|p| Box::new(p) as BoxedPipe));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -202,13 +199,13 @@ pub fn run_command(argv: &[String], timeout: Duration) -> CommandOutcome {
         let _ = child.kill();
         let _ = child.wait();
         // A grandchild that kept the pipes open must not hold the viewer:
-        // the readers are abandoned, not joined.
+        // what was read so far is taken, the readers are abandoned.
         return CommandOutcome::TimedOut {
-            stderr: String::new(),
+            stderr: stderr.take(Instant::now()),
         };
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let stdout = stdout.take(deadline);
+    let stderr = stderr.take(deadline);
     if status.success() {
         CommandOutcome::Succeeded { stdout }
     } else {
@@ -216,6 +213,49 @@ pub fn run_command(argv: &[String], timeout: Duration) -> CommandOutcome {
             code: status.code(),
             stderr,
         }
+    }
+}
+
+type BoxedPipe = Box<dyn std::io::Read + Send>;
+
+/// A thread reading one of a command's pipes into a shared buffer, so the
+/// caller can take what was read by a deadline without waiting for EOF.
+struct PipeReader {
+    text: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn(pipe: Option<BoxedPipe>) -> Self {
+        let text = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sender, done) = std::sync::mpsc::channel();
+        let sink = std::sync::Arc::clone(&text);
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => match sink.lock() {
+                            Ok(mut text) => text.extend_from_slice(&chunk[..read]),
+                            Err(_) => break,
+                        },
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = sender.send(());
+        });
+        Self { text, done }
+    }
+
+    /// What was read once the pipe closed, or by `deadline` if it is still
+    /// open then.
+    fn take(self, deadline: Instant) -> String {
+        let _ = self.done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let text = self.text.lock().map(|text| text.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&text).into_owned()
     }
 }
 
@@ -358,13 +398,10 @@ impl PaneNavigator {
 /// The status-row notice of a command that did not succeed: its stderr's
 /// last line when it wrote one, else how it ended.
 fn notice(key: &str, outcome: &CommandOutcome, timeout: Duration) -> Option<String> {
-    let last_line = |stderr: &str| {
-        stderr
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .map(|line| format!("{key}: {line}"))
+    let raw_last_line = |stderr: &str| {
+        stderr.lines().map(str::trim).rfind(|line| !line.is_empty()).map(str::to_string)
     };
+    let last_line = |stderr: &str| raw_last_line(stderr).map(|line| format!("{key}: {line}"));
     Some(match outcome {
         CommandOutcome::Succeeded { .. } => return None,
         CommandOutcome::Failed { code, stderr } => {
@@ -373,8 +410,12 @@ fn notice(key: &str, outcome: &CommandOutcome, timeout: Duration) -> Option<Stri
                 None => format!("{key} was killed by a signal"),
             })
         }
-        CommandOutcome::TimedOut { .. } => {
-            format!("{key} timed out after {}s", timeout.as_secs())
+        CommandOutcome::TimedOut { stderr } => {
+            let timed_out = format!("{key} timed out after {}s", timeout.as_secs());
+            match raw_last_line(stderr) {
+                Some(line) => format!("{timed_out}: {line}"),
+                None => timed_out,
+            }
         }
         CommandOutcome::NotStarted(error) => format!("{key} could not start: {error}"),
     })
