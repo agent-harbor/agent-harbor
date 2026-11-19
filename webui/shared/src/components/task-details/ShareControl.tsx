@@ -516,7 +516,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
         <div
           // The breadcrumb's small trigger sits mid-bar: on a phone the menu spans
           // the viewport under the bar instead of running off its right edge.
-          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 rounded-lg border border-bdr bg-surface-card p-3 shadow-lg shadow-black/40`}
+          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 popup-surface p-3`}
           role="dialog"
           aria-label="Share session"
           data-testid="share-menu"

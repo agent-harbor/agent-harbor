@@ -50,6 +50,7 @@ pub mod suggestions;
 pub mod switch_os;
 pub mod telemetry_badge;
 pub mod telemetry_otel;
+pub mod tray_traffic;
 pub mod types;
 pub mod usage_summary;
 pub mod validation;

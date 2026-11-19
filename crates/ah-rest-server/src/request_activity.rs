@@ -61,12 +61,49 @@ pub fn hold_upgraded(activity: Option<axum::Extension<UpgradeActivity>>) -> Opti
     activity.map(|axum::Extension(activity)| activity.hold())
 }
 
+/// Whether `request` is the Background Process's own feed or poll, which the
+/// daemon does not count as activity (Auto-Daemonization.md §_Activity and idle
+/// shutdown_, "Tray traffic").
+///
+/// The tag is a plain header any local process can send, so it is honoured only
+/// where honouring it hides nothing: a `GET` (never a mutation) of exactly the
+/// tray's activity stream or its feedback poll (`channel=tray`), that is not a
+/// WebSocket upgrade, with the exact tag value. Everything else is an ordinary
+/// request however it is labelled.
+pub fn is_tray_traffic(request: &Request) -> bool {
+    use ah_rest_api_contract::tray_traffic::{
+        TRAY_ACTIVITY_PATH, TRAY_CLIENT_HEADER, TRAY_CLIENT_VALUE, TRAY_FEEDBACK_PATH,
+    };
+    let headers = request.headers();
+    let tagged = headers.get_all(TRAY_CLIENT_HEADER).iter().count() == 1
+        && headers.get(TRAY_CLIENT_HEADER).is_some_and(|value| value == TRAY_CLIENT_VALUE);
+    if !tagged
+        || request.method() != axum::http::Method::GET
+        || headers.contains_key(axum::http::header::UPGRADE)
+    {
+        return false;
+    }
+    let uri = request.uri();
+    match uri.path() {
+        TRAY_ACTIVITY_PATH => true,
+        TRAY_FEEDBACK_PATH => uri
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == "channel=tray")),
+        _ => false,
+    }
+}
+
 /// Middleware: begin activity at arrival, and tie its end to the response body.
+/// Tray traffic ([`is_tray_traffic`]) is not activity: it is served without
+/// touching the observer.
 pub(crate) async fn observe_request(
     State(observer): State<Arc<dyn RequestActivityObserver>>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    if is_tray_traffic(&request) {
+        return next.run(request).await;
+    }
     request.extensions_mut().insert(UpgradeActivity(Arc::clone(&observer)));
     let token = observer.request_started();
     let response = next.run(request).await;
@@ -177,6 +214,159 @@ mod tests {
             0,
             "a body dropped unsent ends the request"
         );
+    }
+
+    /// A router with the paths the tray tag is about, each answering every
+    /// method, behind the real middleware, so that what is asserted is the
+    /// middleware's decision and not a route's.
+    fn tray_router(observer: Arc<dyn RequestActivityObserver>) -> Router {
+        use axum::routing::any;
+        Router::new()
+            .route("/api/v1/metrics/tokens", any(|| async { "frame" }))
+            .route("/api/v1/metrics/tokens/", any(|| async { "frame" }))
+            .route("/api/v1/metrics/tokensx", any(|| async { "frame" }))
+            .route("/api/v1/feedback-deliveries", any(|| async { "{}" }))
+            .route("/api/v1/sessions", any(|| async { "[]" }))
+            .route("/api/v1/tasks", any(|| async { "{}" }))
+            .layer(axum::middleware::from_fn_with_state(
+                observer,
+                observe_request,
+            ))
+    }
+
+    /// Send one request through `app` and report how many requests the
+    /// observer counts while its response is still unsent.
+    async fn open_during(method: &str, uri: &str, tag: Option<&str>) -> usize {
+        let counter = Counter::default();
+        let open = counter.open.clone();
+        let app = tray_router(Arc::new(counter));
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(tag) = tag {
+            request = request.header(ah_rest_api_contract::tray_traffic::TRAY_CLIENT_HEADER, tag);
+        }
+        let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "{method} {uri} reached its route"
+        );
+        let counted = open.load(Ordering::SeqCst);
+        drop(response);
+        assert_eq!(
+            open.load(Ordering::SeqCst),
+            0,
+            "the token is released with the body"
+        );
+        counted
+    }
+
+    const TRAY: Option<&str> = Some(ah_rest_api_contract::tray_traffic::TRAY_CLIENT_VALUE);
+
+    /// The behaviour STL-M3 asks for: a request tagged as the tray feed is not
+    /// activity, an ordinary request to the same endpoint is.
+    #[tokio::test]
+    async fn test_tray_feed_requests_do_not_hold_the_daemon_awake() {
+        assert_eq!(
+            open_during("GET", "/api/v1/metrics/tokens", TRAY).await,
+            0,
+            "the tray's activity stream is not activity"
+        );
+        assert_eq!(
+            open_during("GET", "/api/v1/feedback-deliveries?channel=tray", TRAY).await,
+            0,
+            "the tray's feedback poll is not activity"
+        );
+        assert_eq!(
+            open_during("GET", "/api/v1/metrics/tokens", None).await,
+            1,
+            "the same stream from any other client is activity (the WebUI's)"
+        );
+        assert_eq!(
+            open_during("GET", "/api/v1/feedback-deliveries?channel=tray", None).await,
+            1,
+            "the same poll without the tag is activity"
+        );
+    }
+
+    /// The tag cannot hide real work: it is ignored off the two read-only feed
+    /// endpoints and on any method but GET.
+    #[tokio::test]
+    async fn the_tray_tag_is_ignored_everywhere_but_the_two_feed_reads() {
+        for (method, uri) in [
+            ("POST", "/api/v1/tasks"),
+            ("GET", "/api/v1/sessions"),
+            ("POST", "/api/v1/sessions"),
+            ("POST", "/api/v1/metrics/tokens"),
+            ("POST", "/api/v1/feedback-deliveries?channel=tray"),
+            ("DELETE", "/api/v1/feedback-deliveries?channel=tray"),
+            ("GET", "/api/v1/feedback-deliveries?channel=webui"),
+            ("GET", "/api/v1/feedback-deliveries"),
+            ("GET", "/api/v1/metrics/tokens/"),
+            ("GET", "/api/v1/metrics/tokensx"),
+        ] {
+            assert_eq!(
+                open_during(method, uri, TRAY).await,
+                1,
+                "{method} {uri} with the tray tag still counts"
+            );
+        }
+    }
+
+    /// Only the exact tag counts; a near miss is an ordinary request.
+    #[tokio::test]
+    async fn only_the_exact_tray_value_is_honoured() {
+        for tag in ["web", "tray2", "", "tray, web"] {
+            assert_eq!(
+                open_during("GET", "/api/v1/metrics/tokens", Some(tag)).await,
+                1,
+                "tag {tag:?}"
+            );
+        }
+    }
+
+    /// A WebSocket is never tray traffic: a tagged upgrade at a feed path still
+    /// holds the observer until the socket closes.
+    #[tokio::test]
+    async fn a_tagged_websocket_upgrade_still_holds() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use futures::SinkExt as _;
+        use futures::StreamExt as _;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let counter = Counter::default();
+        let open = counter.open.clone();
+        let observer: Arc<dyn RequestActivityObserver> = Arc::new(counter);
+        let app = Router::new()
+            .route(
+                "/api/v1/metrics/tokens",
+                get(
+                    |ws: WebSocketUpgrade,
+                     activity: Option<axum::Extension<UpgradeActivity>>| async move {
+                        let held = hold_upgraded(activity);
+                        ws.on_upgrade(move |mut socket| async move {
+                            let _held = held;
+                            while let Some(Ok(_)) = socket.recv().await {}
+                        })
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(observer, observe_request));
+        let addr = serve(app).await;
+        let mut request =
+            format!("ws://{addr}/api/v1/metrics/tokens").into_client_request().unwrap();
+        request.headers_mut().insert(
+            ah_rest_api_contract::tray_traffic::TRAY_CLIENT_HEADER,
+            ah_rest_api_contract::tray_traffic::TRAY_CLIENT_VALUE.parse().unwrap(),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            open.load(Ordering::SeqCst),
+            1,
+            "the tagged socket is open and counts"
+        );
+        client.close(None).await.unwrap();
+        while client.next().await.is_some() {}
+        let _ = client.flush().await;
+        assert!(settles_at(&open, 0).await, "the socket closed");
     }
 
     /// Serve `app` on an ephemeral loopback port: the SSE and WebSocket cases

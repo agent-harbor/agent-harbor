@@ -225,7 +225,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           id={menuId}
           role="menu"
           aria-label="Priority"
-          class="absolute left-0 top-full z-50 mt-1 w-40 rounded-lg border border-bdr-subtle bg-surface-page py-1 shadow-lg"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 w-40 py-1"
           data-testid="priority-light-menu"
           onKeyDown={onMenuKeyDown}
         >

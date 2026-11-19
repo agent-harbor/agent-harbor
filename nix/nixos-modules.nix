@@ -144,6 +144,16 @@
             inherit pkgs system;
           };
 
+          # Evaluation test (no VM, a stub binary) of the TLS modes of the load
+          # balancer (acme / internal-ca / custom) and of the fleet hub's
+          # selection among them and its internal-CA first boot
+          # (One-Click-Cloud-Launchers M2).
+          ah-load-balancer-tls-modes-eval-test =
+            import ./nixos-modules/tests/ah-load-balancer-tls-modes-eval-test.nix
+              {
+                inherit pkgs system;
+              };
+
           # Test the PostgreSQL service module
           ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
             inherit pkgs;

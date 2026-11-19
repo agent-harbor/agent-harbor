@@ -233,6 +233,7 @@ mod test_env;
 /// See [`test_harness`] for why this is in the crate rather than `tests/`.
 #[cfg(feature = "test-support")]
 pub mod test_harness;
+pub mod tls_internal;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
