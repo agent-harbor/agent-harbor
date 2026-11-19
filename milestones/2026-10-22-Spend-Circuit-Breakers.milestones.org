@@ -672,37 +672,37 @@
     - spec: specs/Spend-Circuit-Breakers.md, specs/CLI/session.md
       sections: Spend-Circuit-Breakers.md § "CLI: ah session resume <id> --approve-budget <delta>" (the <delta> grammar's --cascade text, the example with --top-up, the "Ancestor ceilings are never topped up automatically" rule, and the round B status paragraph's --cascade text); § "Authority Check and Audit Trail" (step 1's charge and its 409 refusal, step 2's one row per raised level); § "Smart Inbox Escalation & Notification Routing" item 1 (the round D paragraph's per-level fields); CLI/session.md § "ah session resume" (--top-up)
       summary: Round D, the operator's decision of 2026-11-17, and only what it decided. There is no --cascade flag and no automatic top-up; every mention of --cascade is removed from the spec and the code. When approving +$X on the tripped ceiling would leave an ancestor ceiling (campaign, role, department, org) immediately re-tripping, the CLI, REST and WebUI refuse unless each such level has an explicit amount: --top-up campaign=+$50 on the CLI, a per-level field (topUps) in the REST request, and per-level inputs in the WebUI. The refusal names each such level and its minimum gap (409 spend_ancestor_top_up_required, with topUpGaps [{level, unit, minimum}]). The approver's envelope is charged the largest single top-up of the approval, not the sum. Every raised level gets its own spend_budget_overrides row. What the implementation added beyond the decision is in the separate pending entries below.
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: approved 2026-11-17 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (step 1's "spend.approve grant for every level the approval raises"; the round D paragraph, items 4 (the token clause) and 5 "Authority")
       summary: Round D implementer addition, not part of the decision. The spend.approve grant is not scoped by level or project today, so holding it covers every level an approval raises (the tripped one and each ancestor), and the one authority check covers them all; a grant scoped by level would be checked per raised level. A token top-up of any raised level needs an unlimited envelope, as a token top-up of the tripped ceiling already did. This widens what one approver can raise in one approval (an org ceiling as well as a campaign one), which is the operator's call.
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "CLI: ah session resume <id> --approve-budget <delta>" (the --top-up grammar's first bullet); § "Authority Check and Audit Trail" (round D paragraph, item 1's last sentence)
       summary: Round D implementer addition. The hierarchy order, broadest first, is org > department > role > campaign > branch, taken from the order of the spec's Goals ("organization, department/team, role, campaign, and branch scopes"); a level is an ancestor of every level after it, and a branch is never an ancestor. A top-up of a level that is not above the tripped one is 422 spend_top_up_not_required, before the approver is resolved. The spec never stated that role sits above campaign; the order decides which ceilings an approval of a role or campaign trip checks.
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (round D paragraph, item 6 "Resume")
       summary: Round D implementer addition. An approval that raises an ancestor ceiling also resumes every session of the organization paused on that raised ceiling (its pause_key), each with a BudgetOverrideApproved of the ceiling it was paused on, and retracts those pauses' pages. The response adds ancestors [{overrideId, level, scope, window, unit, delta, newLimit, spent}]. Reason: the raised window now has a top-up made after those sessions' trip, so their own approval would be refused as spend_pause_already_approved and they would stay paused with no way to approve them.
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "CLI: ah session resume <id> --approve-budget <delta>" (the --top-up grammar's second and third bullets, the definition sentences of the "Ancestor ceilings are never topped up automatically" rule, the 422 sentence, and the round D status paragraph); § "Authority Check and Audit Trail" (step 1's 422 sentence, step 2's "no row is written", the round D paragraph's items 1 to 3); § "Smart Inbox Escalation & Notification Routing" item 1 (the round D paragraph's field details)
       summary: Round D implementer addition: how "immediately re-tripping" and the refusals are made precise. A ceiling re-trips when its window's spend fails spent * 100 < ceiling * hard_limit_percent (the enforcer's hard-threshold rule), with the ceiling in force (policy cap plus the window's approved top-ups) and the window instance the resumed session's next turn falls in (now). The ancestor ceilings are every policy cap of a level above the tripped one that a turn of the session is weighed against, in each unit it caps. One ceiling's minimum is the smallest m with spent * 100 < (ceiling + m) * hard_limit_percent; a level with several re-tripping ceilings in one unit (for example org daily and monthly) takes one amount, at least the largest of their minimums, and each of those ceilings is raised by it (round D2 implements the operator's answer). A ceiling with a 0% hard threshold has no minimum and the approval is 422 spend_top_up_invalid. A top-up of a level and unit with no ceiling, or none that would re-trip, is 422 spend_top_up_not_required. --top-up takes additions only (round D2 adds the absolute form the operator asked for) and one amount per level and unit; topUps amounts are positive and fit the ledger's signed 64-bit integer. A refused approval writes nothing. The refusal's detail rounds a USD minimum up to the cent and lists the --top-up flags; the WebUI's fields start at the minimum and are checked on the card before sending. The transaction's check order changes: the tripped ceiling's verification now comes before the envelope (round B checked the envelope second), so an approval failing both is 422 spend_top_up_invalid, not 403. Ceilings that are not ancestors (a narrower level, another window of the tripped level)  are not checked (round D2 adds the refusal the operator asked for).
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (round D paragraph, item 3's last sentence and item 4)
       summary: Round D implementer addition: how max-not-sum is stored. spend_budget_overrides gains a nullable approval_id column (migration 20261118000100_spend_budget_override_approvals, both dialects): every row of one approval carries the tripped row's override_id. Envelope use this month is summed per approval, each approval counting the largest USD top-up of its rows; a row without approval_id (written before the column, or by an older build) is its own approval. The routing's "remaining" authority (Smart Inbox item 2) reads the same sum.
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: pending
     - spec: specs/CLI/session.md
       sections: § "ah session resume" (the --approve-budget paragraph of DESCRIPTION, and the --approve-budget and --reason OPTIONS)
       summary: Documents the round B flags --approve-budget <DELTA> and --reason <NOTE> in the CLI spec. Round B added them to the binary and specified them only in Spend-Circuit-Breakers.md, so the cli_doc_flag_parity test failed (issues/2026-11-17-ah-session-resume-accepts-approve-budget-and-reason-that-the-cli-spec-never-declares-so-cli-doc-flag-parity-fails.org, now resolved). The text states what Spend-Circuit-Breakers.md already says and decides nothing new. It is split from the round D entry because it documents round B behaviour, whose entry is still pending.
-      commits: (set by reviewer)
+      commits: 50628cbcda1
       approval: pending
 
 *** Outstanding Tasks
