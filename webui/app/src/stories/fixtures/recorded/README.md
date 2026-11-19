@@ -9,15 +9,56 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 These are real recorded sessions for the Storybook stand-ins of the task page's
 centre column, with one set of files per mode: GUI (the activity feed), TUI (the
-terminal replay) and RAW LLM (the LLM traffic). Each directory holds one
-session. A single run of the production pipeline produced all three modes, and
-only the model was mocked.
+terminal replay) and RAW LLM (the LLM traffic). Each is one run of a scenario
+file. A single run of the production pipeline produces all three modes, and only
+the model is mocked.
 
-| Fixture                  | Scenario                                                                                        | Agent                             | Size   |
-| ------------------------ | ----------------------------------------------------------------------------------------------- | --------------------------------- | ------ |
-| `codex_all_events`       | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml`       | Codex CLI 0.167.1 (`codex exec`)  | 724 KB |
-| `claude_code_all_events` | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/claude_code_all_events.yaml` | Claude Code 2.1.310 (`claude -p`) | 600 KB |
-| `webui_feed_coverage`    | `tests/scenarios/webui-state/webui_feed_coverage.yaml`                                          | Claude Code 2.1.310 (`claude -p`) | 272 KB |
+**The recordings are not committed** (WTA-AREQ13, amendment of 2026-11-19: "the
+conversions to json won't have to be committed as they just duplicate what's in
+the scenario file"). A story or a test names a scenario:
+
+```ts
+import recording from 'ah-recording:codex_all_events';
+import { scenarios, loaders } from 'ah-recording:index'; // the scenario picker
+```
+
+The Vite plugin `ah-recording` (`webui/app/vite/ah-recording-plugin.ts`, used by
+both Storybook and Vitest) resolves the import to the JSON bundle of the
+recording: `meta`, `wireEvents`, `feedEvents`, `ptyFrames`, `trafficList` and
+`trafficExchanges` (`types.ts`). On a cache miss it runs
+`just record-webui-fixtures <name>` once, under a lock so parallel workers do
+not race, and keeps the result in `target/webui-recordings/<name>-<key>/`
+(gitignored, with the run's log beside it). The key hashes the scenario file,
+`scripts/ahr-to-webui-fixtures.py`, `scripts/record-webui-fixtures.sh`, and the
+`--version` of `ah` and of the agent CLI, so a change to any of them records
+again. Later renders, story switches and test runs only read the cache.
+
+A machine without the recorder's tools (`ah`, `codex` or `claude`, `yq`, `jq`,
+`curl`, `git`, `python3`) fails the import with a message naming the recipe and
+the missing tool. Nothing falls back to stale or hand-written data. Storybook
+and Vitest find the tools inside `nix develop`.
+
+## Scenarios
+
+The recorder plays every scenario that says how to (`scripts/record-webui-fixtures.sh
+--list`); there is no table to edit:
+
+- each `tests/scenarios/webui-state/<name>.yaml` whose `server.llmApiStyle` names
+  the agent's API (`openai`: Codex CLI, `anthropic`: Claude Code) and whose
+  timeline has a user prompt;
+- the session-format parity scenarios of the agents the recorder runs
+  (`session_format/codex_all_events.yaml`, `session_format/claude_code_all_events.yaml`).
+
+A story that shows a particular thing happening in a session gets a scenario
+file of its own there and names it; stories hold no hand-written events. The
+`webui-state` scenarios without an LLM timeline (the state-assertion scenarios
+of the WebUI mock server) are not recordable and are not listed.
+
+| Scenario                 | File                                                                                            | Agent                     |
+| ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------- |
+| `codex_all_events`       | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml`       | Codex CLI (`codex exec`)  |
+| `claude_code_all_events` | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/claude_code_all_events.yaml` | Claude Code (`claude -p`) |
+| `webui_feed_coverage`    | `tests/scenarios/webui-state/webui_feed_coverage.yaml`                                          | Claude Code (`claude -p`) |
 
 The two `*_all_events` scenarios are the session-export parity scenarios. Their
 coverage contract is `session_format/EVENT-COVERAGE.md`.
@@ -25,16 +66,18 @@ coverage contract is `session_format/EVENT-COVERAGE.md`.
 kinds the parity scenarios leave out: a file read, an edit, a new file, a
 deleted file, a multi-stage shell pipeline and a failing command.
 
-## Regenerate
+## Recording by hand
 
 ```sh
 just record-webui-fixtures                      # all of them
 just record-webui-fixtures codex_all_events     # one
 ```
 
-This runs `scripts/record-webui-fixtures.sh`, which uses the prebuilt `ah`
-(0.6.17) and its bundled `llm-api-proxy`. It needs no cargo build and no
-provider credentials. Each run takes 10 to 30 seconds and works as follows:
+This writes to `target/webui-recordings/manual/<name>/` (set
+`WEBUI_RECORDING_OUT=<dir>` for one scenario to write elsewhere; the plugin does
+this). It runs `scripts/record-webui-fixtures.sh`, which uses the prebuilt `ah`
+and its bundled `llm-api-proxy`. It needs no cargo build and no provider
+credentials. Each run takes 10 to 30 seconds and works as follows:
 
 1. `llm-api-proxy test-server --scenario-file <scenario>` serves the scenario
    as a mock LLM.
@@ -57,7 +100,7 @@ Set `FIXTURE_SCRATCH=<dir>` to keep the raw run, including `session.ahr`,
 `native.ahr` and the mock's request log. Add `SKIP_RECORD=1` to re-export from
 that directory without recording again.
 
-## Files in each fixture
+## Files in each recording
 
 | File                         | Mode    | Shape (consumer)                                                                                                                                                                                                                                                                                                                                                  |
 | ---------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -156,11 +199,14 @@ them needs a session launched through the daemon (`ah agent start` / the REST
 
 ## Integration
 
-`index.ts` imports every fixture statically (Vite inlines them) and types them
-as `RecordedFixture`. `stories/pages/recorded-task-details.ts`
-(`recordedTaskDetailsFixture(fixture, view)`) turns one into the task page's
-stand-in fixture, and `TaskDetails.stories.tsx` has one story per fixture and
-view (`Recorded…Gui`, `Recorded…Tui`, `Recorded…RawLlm`):
+`index.ts` imports the three recordings above through the plugin and types them
+as `RecordedFixture`; `CODEX_ALL_EVENTS` is the default every page story with
+the GUI/TUI/RAW LLM switch serves. `stories/pages/recorded-task-details.ts`
+(`recordedTaskDetailsFixture(recording, view)`) turns one into the task page's
+stand-in fixture, and `stories/pages/scenario-picker.tsx` is the Storybook
+control (`argTypes` select over `ah-recording:index`) of the stories that show a
+whole session: choosing a scenario re-renders the page from its recording, and
+one not recorded yet shows a loading state while it records.
 
 - **GUI:** the stand-in event bus replays `events.wire.json`, then a
   `completed` status. `convertSessionEventToCard` renders the wire types
@@ -180,6 +226,10 @@ view (`Recorded…Gui`, `Recorded…Tui`, `Recorded…RawLlm`):
   `responseContent` (see above), so the Conversation tab says the request has
   no parsable body; the Request and Response tabs show the recorded bodies.
 
-`__tests__/recorded-fixtures.test.ts` checks WTA-AREQ13: each fixture's
-`meta.json` names a scenario file that exists, and the three views' stories
-load only these fixtures.
+`__tests__/recorded-fixtures.test.ts` checks WTA-AREQ13: no recording is
+committed, each recording's `meta.json` names the scenario file that produced
+it, and the three views' stories load only recordings.
+`__tests__/ah-recording-plugin.test.ts` checks the cache: a second resolution
+runs nothing, an edit of the scenario (or the exporter, the recorder, a tool's
+version) changes the key, parallel workers record once, and a missing tool
+names the recipe.

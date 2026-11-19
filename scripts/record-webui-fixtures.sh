@@ -4,7 +4,10 @@
 #
 # Record REAL session data for the WebUI Storybook stand-ins of the task page's
 # central column (GUI activity feed / TUI terminal replay / RAW LLM traffic).
-# See webui/app/src/stories/fixtures/recorded/README.md.
+# See webui/app/src/stories/fixtures/recorded/README.md. The recordings are not
+# committed: the Vite plugin `ah-recording` (webui/app/vite/ah-recording-plugin.ts)
+# runs this script once per scenario and caches the result under
+# target/webui-recordings/ (specs/WebUI-Testing-Architecture.md, WTA-AREQ13).
 #
 # One run per scenario. Each run is the production pipeline, minus the model:
 #
@@ -28,18 +31,67 @@
 # mock, and HOME/AH_HOME/CODEX_HOME are scratch directories.
 #
 # Usage: scripts/record-webui-fixtures.sh [scenario-name...]
-#   (default: every scenario in SCENARIOS below)
+#          (default: every recordable scenario, see --list)
+#        scripts/record-webui-fixtures.sh --list
+#          prints each recordable scenario as `name<TAB>agent<TAB>scenario-file`
+#
+# The scenarios are data, not a table here: every
+# tests/scenarios/webui-state/<name>.yaml whose `server.llmApiStyle` names the
+# agent's API (`openai`: Codex CLI, `anthropic`: Claude Code) and whose timeline
+# has a user prompt, plus the session-format parity scenarios
+# (tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/
+# <agent-prefix>all_events.yaml) of the agents the recorder runs.
+#
 # Env:   AH (default: `ah` on PATH), LLM_API_PROXY (default: next to `ah`),
 #        CODEX / CLAUDE (default: on PATH), FIXTURE_SCRATCH (default: mktemp;
 #        kept afterwards for inspection), SKIP_RECORD=1 (re-export an
-#        existing FIXTURE_SCRATCH without recording again).
+#        existing FIXTURE_SCRATCH without recording again),
+#        WEBUI_RECORDING_OUT (the output directory of the one scenario named;
+#        default: target/webui-recordings/manual/<name>).
 # Needs: yq, jq, curl, git, python3 (stdlib only).
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_ROOT="$ROOT/webui/app/src/stories/fixtures/recorded"
+OUT_ROOT="$ROOT/target/webui-recordings/manual"
 SESSION_FORMAT="$ROOT/tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format"
+WEBUI_STATE="$ROOT/tests/scenarios/webui-state"
+
+# The agent a scenario is recorded with, from its own `server.llmApiStyle`.
+agent_for_api() {
+  case "$1" in
+  openai) echo codex ;;
+  anthropic) echo claude ;;
+  *) return 1 ;;
+  esac
+}
+# The parity scenario of each agent the recorder runs: session_format/<prefix>all_events.yaml.
+declare -A PARITY_PREFIX=([codex]=codex_ [claude]=claude_code_)
+
+# Prints `name<TAB>agent<TAB>file` for a scenario file the recorder can play, nothing otherwise.
+recordable() {
+  local file=$1 name api agent prompt
+  name=$(basename "$file" .yaml)
+  api=$(yq -r '.server.llmApiStyle // ""' "$file" 2>/dev/null) || return 0
+  agent=$(agent_for_api "$api") || return 0
+  prompt=$(yq -r '[.timeline[]? | select(.userInputs) | .userInputs[0].input][0] // ""' "$file" 2>/dev/null) || return 0
+  [[ -n $prompt ]] || return 0
+  printf '%s\t%s\t%s\n' "$name" "$agent" "$file"
+}
+
+list_scenarios() {
+  local file agent
+  for file in "$WEBUI_STATE"/*.yaml; do recordable "$file"; done
+  for agent in "${!PARITY_PREFIX[@]}"; do
+    file="$SESSION_FORMAT/${PARITY_PREFIX[$agent]}all_events.yaml"
+    [[ -f $file ]] && recordable "$file"
+  done | sort
+}
+
+if [[ ${1:-} == --list ]]; then
+  list_scenarios | sed "s#\t$ROOT/#\t#"
+  exit 0
+fi
 
 AH="${AH:-$(command -v ah)}"
 LLM_API_PROXY="${LLM_API_PROXY:-$(dirname "$(readlink -f "$AH")")/llm-api-proxy}"
@@ -54,12 +106,9 @@ SCRATCH="${FIXTURE_SCRATCH:-$(mktemp -d -t ah-webui-fixtures.XXXXXX)}"
 
 declare -A agent_bin=([codex]="$CODEX" [claude]="$CLAUDE")
 
-# name -> "agent:scenario-file"
-declare -A SCENARIOS=(
-  [codex_all_events]="codex:$SESSION_FORMAT/codex_all_events.yaml"
-  [claude_code_all_events]="claude:$SESSION_FORMAT/claude_code_all_events.yaml"
-  [webui_feed_coverage]="claude:$ROOT/tests/scenarios/webui-state/webui_feed_coverage.yaml"
-)
+# name -> "agent:scenario-file", from the scenarios themselves.
+declare -A SCENARIOS=()
+while IFS=$'\t' read -r n a f; do SCENARIOS[$n]="$a:$f"; done < <(list_scenarios)
 
 # The variables an enclosing Agent Harbor session exports (a recorder started
 # with them would report into that session instead of recording its own), and
@@ -270,7 +319,7 @@ EOF
 }
 
 export_one() {
-  local name=$1 agent=$2 scen=$3 dir="$SCRATCH/$1" out="$OUT_ROOT/$1"
+  local name=$1 agent=$2 scen=$3 dir="$SCRATCH/$1" out="${WEBUI_RECORDING_OUT:-$OUT_ROOT/$1}"
   local X=(env "${unset_args[@]}")
   "${X[@]}" "$AH" agent replay --print-llm-traffic --json "$dir/session.ahr" >"$dir/llm-traffic.report.json"
   "${X[@]}" "$AH" --json session traffic --ahr "$dir/session.ahr" --list >"$dir/llm-traffic.list.json"
@@ -291,16 +340,20 @@ export_one() {
 }
 
 names=("$@")
-[[ ${#names[@]} -eq 0 ]] && names=(codex_all_events claude_code_all_events webui_feed_coverage)
+[[ ${#names[@]} -eq 0 ]] && mapfile -t names < <(printf '%s\n' "${!SCENARIOS[@]}" | sort)
+if [[ -n ${WEBUI_RECORDING_OUT:-} && ${#names[@]} -ne 1 ]]; then
+  echo "WEBUI_RECORDING_OUT takes exactly one scenario name" >&2
+  exit 2
+fi
 echo "scratch: $SCRATCH"
 for n in "${names[@]}"; do
   [[ -n ${SCENARIOS[$n]:-} ]] || {
-    echo "unknown scenario $n" >&2
+    echo "unknown scenario $n (not recordable: see $0 --list)" >&2
     exit 2
   }
   spec=${SCENARIOS[$n]}
   agent=${spec%%:*} scen=${spec#*:}
   [[ -n ${SKIP_RECORD:-} ]] || record_one "$n" "$agent" "$scen"
   export_one "$n" "$agent" "$scen"
-  du -sh "$OUT_ROOT/$n"
+  du -sh "${WEBUI_RECORDING_OUT:-$OUT_ROOT/$n}"
 done
