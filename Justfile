@@ -3265,6 +3265,21 @@ test-zfs-cleanup-scope:
 test-umount-fuse-scope:
     scripts/tests/test-umount-fuse-scope.sh
 
+# Verify that winfsp-rebaseall-kill-scope.ps1 (used by
+# scripts/winfsp-rebaseall.bat) kills only a process whose own executable
+# lives under the target Git-Bash root's usr\bin, never every bash.exe/
+# mintty.exe/dash.exe/sh.exe/ssh-agent.exe/ssh-pageant.exe on the machine
+# (Windows only; a no-op PASS elsewhere).
+test-winfsp-rebaseall-kill-scope:
+    bash scripts/tests/test-winfsp-rebaseall-kill-scope.sh
+
+# Verify that winfsp-rebaseall.bat's consent gate actually refuses (kills
+# nothing, never reaches dash/rebaseall) without confirmation, and that a
+# confirmed `/y` run kills only the matched process and proceeds (Windows
+# only; a no-op PASS elsewhere).
+test-winfsp-rebaseall-consent-gate:
+    bash scripts/tests/test-winfsp-rebaseall-consent-gate.sh
+
 # Verify complete and inherited ZFS test delegation without mutating host ZFS.
 test-zfs-test-delegation:
     @scripts/tests/test-zfs-test-delegation.sh
@@ -9579,9 +9594,12 @@ bench-builtin: bench-nim bench-llvm-subset bench-chromium
 # MUST be invoked from a fresh cmd.exe with no bash sessions alive;
 # the script will refuse otherwise. See
 # specs/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
+# Only processes with this install's DLLs actually loaded are ever killed,
+# and only after confirmation -- pass `/y` to confirm non-interactively
+# (e.g. `just winfsp-rebaseall /y`).
 [windows]
-winfsp-rebaseall:
-    cmd /c scripts\winfsp-rebaseall.bat
+winfsp-rebaseall *args:
+    cmd /c scripts\winfsp-rebaseall.bat {{args}}
 
 # Windows-only: read the PE ImageBase of the active msys-2.0.dll and
 # report whether it has been moved out of the Cygwin factory range.

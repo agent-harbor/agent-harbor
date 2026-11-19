@@ -45,7 +45,7 @@ export interface ProgressDotProps {
   tone: ProgressDotTone;
   /** The part done, 0 to 1; absent: a plain ring. */
   fraction?: number | undefined;
-  /** The diameter in pixels; 12 by default. */
+  /** The diameter in pixels; 10 by default (operator, 2026-11-19: a bit smaller). */
   size?: number;
   /** Pulses softly (a running or starting session). */
   pulse?: boolean;
@@ -112,7 +112,7 @@ export function ringDashArray(fraction: number, r: number): string {
 }
 
 export function ProgressDot(props: ProgressDotProps): JSX.Element {
-  const size = () => props.size ?? 12;
+  const size = () => props.size ?? 10;
   const stroke = () => ringStroke(size());
   const c = () => size() / 2;
   // The stroke is centred on the circle: inset by half of it so it fits.

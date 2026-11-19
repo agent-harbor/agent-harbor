@@ -278,7 +278,7 @@ export function ChangedFilesPanel(props: ChangedFilesPanelProps): JSX.Element {
           </button>
           <Show when={listOpen() && !pinned()}>
             <div
-              class="absolute left-0 right-0 z-30 mt-1 rounded-lg border border-bdr bg-surface-overlay shadow-lg shadow-black/30"
+              class="popup-surface absolute left-0 right-0 z-30 mt-1"
               data-testid="changed-files-popup"
             >
               <div class="flex items-center justify-between border-b border-bdr px-3 py-1.5">

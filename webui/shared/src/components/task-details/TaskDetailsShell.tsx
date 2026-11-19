@@ -247,6 +247,8 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 }
 
 const MIN_SIDEBAR = 220;
+/** The width of a resize handle between two columns (its `w-1`), px. */
+const HANDLE_PX = 4;
 const MIN_CENTER = 360;
 
 /**
@@ -386,11 +388,21 @@ function ResizeHandle(props: {
 function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   let root: HTMLDivElement | undefined;
   const [left, setLeft] = createSignal(288);
-  const [right, setRight] = createSignal(384);
+  // The right sidebar's width as dragged; until then an even split of the room
+  // the left sidebar leaves between the centre and it, so the changes
+  // sidebar's tab bar fits one row (the operator, 2026-11-19).
+  const [rightDragged, setRight] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   // The shell's own width, followed as the window (or the Storybook canvas) resizes.
   const [rootWidth, setRootWidth] = createSignal(1440);
   const width = () => rootWidth();
+  // The room the centre and the right sidebar share: the shell less the left
+  // sidebar and the resize handles (RS-AREQ19: the two equal within 1 px).
+  const shared = () =>
+    width() -
+    (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
+    (props.layout.isFilesVisible ? HANDLE_PX : 0);
+  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
     setRootWidth(root.clientWidth || 1440);
@@ -424,6 +436,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // Once widened, the rest of the drag is ignored and leaves the widening's
     // animation running (a drag turns transitions off).
     if (props.expanded) return;
+    // A drag of either sidebar ends the even split: the right one keeps the
+    // width it is drawn at from then on.
+    if (rightDragged() === null) setRight(fitted().right);
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
@@ -433,7 +448,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       props.onExpandedChange?.(side);
       return;
     }
-    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+    const next = clamp(raw, otherWidth(side));
+    if (side === 'left') setLeft(next);
+    else setRight(next);
   };
   const dragEnd = () => {
     raw = undefined;
@@ -469,7 +486,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
       ref={root}
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
       data-expanded={props.expanded ?? undefined}
     >
@@ -531,7 +548,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
 function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >
       <Show when={props.layout.isTaskListVisible}>

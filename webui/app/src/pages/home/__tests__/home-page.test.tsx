@@ -120,12 +120,12 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     const first = tree.querySelector(
       '[data-node="initiative"][data-id="agent-harbor:milestones/p0.milestones.org"]',
     )!;
-    expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
+    expect(first.textContent!.split('plan-0').length - 1).toBe(1);
     expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
-    // Its branch is the row's name, the plan's title the second, muted line.
+    // The branch is the row's name (WHOME-AREQ2), the plan's title in the tooltip.
     expect(first.querySelector('[data-row-title]')!.textContent).toBe('plan-0');
-    expect(first.querySelector('[data-testid="initiative-plan-title"]')!.textContent).toBe(
-      'Plan 0',
+    expect(first.querySelector('[data-row-title]')!.getAttribute('title')).toBe(
+      'plan-0\nPlan: Plan 0',
     );
     expect(screen.getByTestId('home-tree-initiatives-all').textContent).toBe(
       'Show all 24 active branches',

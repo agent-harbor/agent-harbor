@@ -200,7 +200,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   return (
     <div class="space-y-2" data-testid={props.testId ?? 'history-search'}>
       <div class="relative">
-        <div class="relative rounded-lg border border-bdr-subtle bg-surface-page focus-within:border-brand/50">
+        <div class="relative rounded-lg border border-bdr-subtle bg-surface-input focus-within:border-brand/50">
           {/* Mirror layer: draws the chips and underlines under the input's caret. */}
           <div
             aria-hidden="true"
@@ -267,9 +267,9 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             autocomplete="off"
             spellcheck={false}
             value={props.value}
-            placeholder={props.placeholder ?? 'Search, or filter: provider: account: kind: …'}
+            placeholder={props.placeholder ?? 'Search or filter… Type ? for help'}
             data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
-            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:text-muted focus:outline-none"
+            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-sans placeholder:text-text-muted focus:outline-none"
             onInput={event => {
               props.onChange(event.currentTarget.value);
               setPopupWanted(true);
@@ -318,7 +318,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </div>
         <Show when={popupOpen()}>
           <div
-            class="absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden rounded-lg border border-bdr bg-surface-elevated shadow-lg"
+            class="popup-surface absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden"
             data-testid="history-completion-popup"
           >
             <Present when={shownError()}>

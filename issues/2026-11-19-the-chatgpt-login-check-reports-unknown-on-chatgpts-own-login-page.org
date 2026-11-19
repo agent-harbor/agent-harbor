@@ -1,0 +1,98 @@
+#+TITLE: The ChatGPT login check reports "unknown" on ChatGPT's own login page
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= =7098aa0a1e= on m1-mini (macOS, arm64), installed Google Chrome, end-user posture, a per-run copy of the managed profile =default= (=copyManagedSessionStore=); code read at =agents= =7663610eb5= (the files below are unchanged since =9de7a2fa12=)
+  :area: =electron-app/src/main/browser-automation/adapters/chatgpt/index.ts= (=ChatGptAdapter.verifyLogin=), =adapters/chatgpt/selectors.ts= (=chatGptAuthSelectors.loggedOut=), reached through =voice/provider-login.ts= (=voiceLoginCheckFor('chatgpt')=); =adapters/__tests__/chatgpt-adapter.test.ts= (=chatGptPageHtml=, the signed-out stand-in page)
+  :END:
+
+* Observed
+
+  A read-only load of https://chatgpt.com/ (approved as Q13 (a),
+  2026-11-19, by Zahary Karadjov; nothing clicked, typed or navigated
+  after the load) was redirected to =https://chatgpt.com/auth/login=:
+  title "ChatGPT", =document.readyState= =complete=, no bot-challenge
+  interstitial, =navigator.webdriver= false. The page is ChatGPT's login
+  wall: a "Log in or sign up" heading, the buttons "Continue with Google",
+  "Continue with Apple" and "Continue with phone", an e-mail address field
+  with a "Continue" button, and a "We use cookies" banner (Manage, Reject
+  non-essential, Accept all, Close).
+
+  =voiceLoginCheckFor('chatgpt')= on that page returned =unknown= after its
+  25 s bound. =verifyLogin= tests =chatGptAuthSelectors.loggedOut= first
+  and returns =not_authenticated= on the first match, so none of its four
+  selectors matched in any poll of the check:
+
+  - =[data-testid="login-button"]=
+  - =a[href*="auth"]=
+  - =button:has-text("Log in")=
+  - =button:has-text("Sign up")=
+
+  The current login page's buttons read "Continue with …" and "Continue";
+  "Log in or sign up" is a heading, not a button. No =loggedIn= selector
+  matched either, so the adapter fell through to =unknown=.
+
+  The unit tests do not catch this: the signed-out stand-in page in
+  =chatgpt-adapter.test.ts= (=chatGptPageHtml= with =loggedIn: false=)
+  still renders the old layout, =<button data-testid="login-button">Log
+  in</button>= and =<button>Sign up</button>=.
+
+  The same =unknown= ended the bench's ChatGPT turn earlier the same day
+  (see Related). It is also not new: the VMP plan
+  (=milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=, VMP-M7
+  Implementation Details, the 2026-11-03 per-service state) records a
+  headed load "redirected to =chatgpt.com/auth/login=, login check
+  =unknown= (no signed-in or signed-out marker of the adapter)". That was
+  recorded only in the plan and was never filed as an issue.
+
+* Expected
+
+  - specs/Agent-Browsers/Agent-Browser-Profiles.md, "Login Acquisition
+    Workflow", step 1: the adapter's =verifyLogin= decides whether the
+    managed profile is signed in, and step 2 starts session acquisition
+    "if not authenticated". On ChatGPT's own login page an =unknown= does
+    not say that. =ah ask='s =verifyLoginStatus= RPC polls the same
+    adapter while it reports =unknown=, so this affects it as well as the
+    voice path.
+  - specs/Voice-Backend-System.md, "Profile and login": a run that is not
+    =authenticated= ends =not_authenticated= ("for a signed-out or
+    undecided page"), and the voice backend names the product's login path
+    in that message. Today the refusal does carry the =not_authenticated=
+    class, but its text says "login check reported unknown", so a reader
+    cannot tell a signed-out profile from a page the check could not read.
+  - =verifyLogin='s own comment says it checks "logged-OUT indicators
+    FIRST — a 'Log in' / 'Sign up' wall is a strong negative signal". This
+    page is that wall, so the check should return =not_authenticated=.
+
+* Evidence
+
+  - The VMP-M11 round-3 probe report, =chatgpt-probe.json= (not in the
+    repository; kept with the campaign's evidence on m4): =login=
+    =unknown=, =page.location= and =final_location=
+    =https://chatgpt.com/auth/login=, =title= "ChatGPT", =ready_state=
+    =complete=, =page.challenge= null, =page.webdriver= false,
+    =page.controls= [], the cookie banner in =page.dialogs= and
+    =page.dialogButtons=, =isolation.no_real_audio_device= true. A
+    screenshot of the page is kept beside it on m4.
+  - No cookie values were read. The profile copy was deleted after the
+    run, and the managed profile itself was not written.
+
+* Proposed
+
+  Treat ChatGPT's login route as a logged-out indicator: a location under
+  =/auth/= on chatgpt.com (for example =/auth/login=), or the page's
+  "Log in or sign up" heading or its "Continue with …" provider buttons.
+  Update the signed-out stand-in page in =chatgpt-adapter.test.ts= to this
+  layout (keeping the old one as a second case), with a test that
+  =verifyLogin= returns =not_authenticated= on both, and a
+  =voice/provider-login= case that the voice check returns
+  =not_authenticated=, not =unknown=, on it.
+
+* Related
+
+  - issues/2026-11-19-a-voice-turn-whose-login-check-ends-unknown-records-nothing-about-the-page.org
+    (the bench turn that ended on this =unknown=, and why its report could
+    not tell this page from a challenge or a slow load)
+  - issues/2026-11-17-a-google-session-copied-cookies-only-into-the-managed-profile-reads-as-signed-out-in-the-voice-browser.org

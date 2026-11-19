@@ -775,6 +775,16 @@ export class ActivityTimelineVM {
   }
 
   /**
+   * Records the scroll position without touching auto-follow: the View's
+   * follow-the-bottom decides that from the user's intent (a scroll position
+   * alone cannot tell the user's scroll from content growth).
+   */
+  recordScrollPosition(position: number, maxPosition: number): void {
+    this._scrollPosition = position;
+    this._maxScrollPosition = maxPosition;
+  }
+
+  /**
    * Requests the View to scroll to a specific card.
    *
    * @param cardId - ID of the card to scroll to
