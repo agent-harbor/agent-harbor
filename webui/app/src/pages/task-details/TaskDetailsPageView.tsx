@@ -335,6 +335,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     branchOptions,
     capabilities,
     centerView,
+    createTerminalEventSource,
     clientMounted,
     contextFilesGrouped,
     contextFilesTotalCount,
@@ -1418,6 +1419,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           sessionId={focusedSessionId()!}
                           wsUrl={terminalWsUrl()}
                           recordingUrl={terminalRecordingUrl()}
+                          {...(createTerminalEventSource
+                            ? { createEventSource: createTerminalEventSource }
+                            : {})}
                           readOnly={terminalReadOnly()}
                           {...(terminalWatchOnly() && !terminalEnded()
                             ? {

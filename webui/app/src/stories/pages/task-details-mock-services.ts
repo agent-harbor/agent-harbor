@@ -49,6 +49,8 @@ import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/
 import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { CenterView } from '../../viewmodel/center-view-vm';
+import type { RecordingEventSource } from '../../components/task-details/TerminalPanel';
+import type { RecordedPtyFrame } from '../fixtures/recorded';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
   SessionEvents,
@@ -120,6 +122,12 @@ export interface TaskDetailsFixture {
   streamMs?: number;
   /** The model service: a switch that fails, and the spend of several models. */
   models?: { switchFails?: string; multiModelSpend?: boolean };
+  /**
+   * The terminal recording (`GET …/pty`'s frames) the TUI view replays for an
+   * ended session, paced by their timestamps. Absent: the browser's own
+   * `EventSource` (which a story has no server for).
+   */
+  ptyFrames?: RecordedPtyFrame[];
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -947,6 +955,49 @@ export function createStandInSessionModels(
   };
 }
 
+/** The longest pause the recorded terminal replay keeps between two frames. */
+const PTY_REPLAY_MAX_GAP_MS = 400;
+
+/**
+ * The `/pty` stream of an ended session over recorded frames: each frame is a
+ * `pty` event, after the pause the recording had before it (capped at
+ * `maxGapMs`), and then the stream ends (`error`, as an `EventSource` reports
+ * the server closing it), so the panel prints "[end of recording]".
+ */
+export function createRecordedPtySource(
+  frames: readonly RecordedPtyFrame[],
+  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
+): RecordingEventSource {
+  const ptyHandlers: Array<(event: { data: string }) => void> = [];
+  const errorHandlers: Array<() => void> = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const step = (index: number) => {
+    if (closed) return;
+    if (index >= frames.length) {
+      for (const handler of errorHandlers) handler();
+      return;
+    }
+    const frame = frames[index]!;
+    for (const handler of ptyHandlers) handler({ data: JSON.stringify(frame) });
+    const next = frames[index + 1];
+    const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
+    timer = setTimeout(() => step(index + 1), gap);
+  };
+  // Start once the panel has added its listeners.
+  timer = setTimeout(() => step(0), 0);
+  return {
+    close: () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+    },
+    addEventListener: (type: 'pty' | 'error', handler: never) => {
+      if (type === 'pty') ptyHandlers.push(handler);
+      else errorHandlers.push(handler);
+    },
+  } as RecordingEventSource;
+}
+
 /** A stand-in clipboard: keeps the copied texts, or refuses each copy. */
 export function createStandInClipboard(refuses = false): {
   writeText: (text: string) => Promise<void>;
@@ -1015,6 +1066,14 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
+    // The TUI view's replay of an ended session: the recorded frames, paced.
+    ...(fixture.ptyFrames
+      ? {
+          terminal: {
+            createEventSource: () => createRecordedPtySource(fixture.ptyFrames ?? []),
+          },
+        }
+      : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: createFakeWorkspaceSwitcher(),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful

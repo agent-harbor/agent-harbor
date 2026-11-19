@@ -329,3 +329,18 @@ export const RecordedClaudeCodeGui: Story = {
 export const RecordedFeedCoverageGui: Story = {
   render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'activity')),
 };
+
+/** TUI over the recorded Codex run, replayed from `/pty` at its own pace (capped). */
+export const RecordedCodexTui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal')),
+};
+
+/** TUI over the recorded Claude Code run (`claude -p` prints only its answer). */
+export const RecordedClaudeCodeTui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CLAUDE_CODE_ALL_EVENTS, 'terminal')),
+};
+
+/** TUI over the feed-coverage run. */
+export const RecordedFeedCoverageTui: Story = {
+  render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'terminal')),
+};

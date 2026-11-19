@@ -34,9 +34,68 @@ function recordedModel(recorded: RecordedFixture): string | undefined {
 /**
  * The task page fixture of a recorded session, opening on `centerView`. The
  * event bus replays the wire events and then the run's end (`completed`), as
- * the server's stream of a session that has just finished.
+ * the server's stream of a session that has just finished. The TUI view
+ * opens on the run once it has ended, its terminal replayed from `/pty`.
  */
 export function recordedTaskDetailsFixture(
+  recorded: RecordedFixture,
+  centerView: CenterView,
+): TaskDetailsFixture {
+  return centerView === 'terminal'
+    ? endedRecordedFixture(recorded, centerView)
+    : liveRecordedFixture(recorded, centerView);
+}
+
+/**
+ * The run as a session that has ended: the page reads its events from the
+ * session record (`recent_events`) and plays its terminal from `/pty`, the
+ * recorded frames replayed at their own pace (capped).
+ */
+function endedRecordedFixture(
+  recorded: RecordedFixture,
+  centerView: CenterView,
+): TaskDetailsFixture {
+  const live = liveRecordedFixture(recorded, centerView);
+  const sessionId = recorded.meta.sessionId;
+  return {
+    ...live,
+    session: {
+      ...live.session,
+      status: 'completed',
+      recent_events: recorded.wireEvents,
+    } as unknown as Session,
+    sessions: {
+      ...live.sessions,
+      sessions: live.sessions.sessions.map(session =>
+        session.id === sessionId ? { ...session, status: 'completed' } : session,
+      ),
+    } as TaskSessionsResponse,
+    events: [],
+    ptyFrames: recorded.ptyFrames,
+    terminalLines: recordedTerminalLines(recorded),
+  };
+}
+
+/** The recording's text, without its escape sequences (the TUI view's .txt download). */
+function recordedTerminalLines(recorded: RecordedFixture): string[] {
+  const text = recorded.ptyFrames
+    .map(frame => (frame.type === 'terminal' ? new TextDecoder().decode(base64(frame.data)) : ''))
+    .join('');
+  return (
+    text
+      // eslint-disable-next-line no-control-regex -- the recording's escape sequences
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]/g, '')
+      .split(/\r?\n/)
+      .map(line => line.replace(/\r/g, ''))
+  );
+}
+
+function base64(data: string): Uint8Array {
+  return Uint8Array.from(atob(data), c => c.charCodeAt(0));
+}
+
+/** The run as it happens: the event bus replays its wire events, then its end. */
+function liveRecordedFixture(
   recorded: RecordedFixture,
   centerView: CenterView,
 ): TaskDetailsFixture {

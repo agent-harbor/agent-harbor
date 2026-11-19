@@ -2404,6 +2404,10 @@ export function createTaskDetailsPageVM(
     setPageRoot,
     loadLlmTrafficAvailability,
     terminalRecordingUrl,
+    /** Opens the recording playback's stream; absent: the browser's `EventSource`. */
+    createTerminalEventSource: services.terminal
+      ? (url: string) => services.terminal!.createEventSource(url)
+      : undefined,
     terminalViewLayout,
     terminalWatchOnly,
     terminalWsUrl,
