@@ -584,6 +584,86 @@
       credentials-configuration builds was judged acceptable (a launch already
       calls it about ten times) and left uncached. Not run: the WebUI, the
       =ah-cli= package suite beyond the tests above.
+    - 2026-11-19 (driver): the clean-=origin/agents= comparison of the 10 failures
+      was attempted a second time and abandoned: the shared host's disk fell to
+      7.7 GB free during the baseline build (other sessions' builds), below the
+      15 GB floor, so no baseline result exists. Those 10 stay UNVERIFIED as
+      pre-existing; the landing gate's run of the merged tree on the gate host is
+      the check that decides it.
+    - 2026-11-19 (driver): the two spec gaps of the 2026-11-15 review are
+      closed. =specs/Configuration.md= (the =[credentials.selection]= bullets)
+      documents the launcher's reading of the cap and
+      =[credentials.selection.overdue-boost]= (=target= 2 days, =time-constant=
+      0.5 days, =scale=, per-account =target=, the unusable-table behaviour at
+      each site, and the deploy-order warning: the table must not reach a machine
+      before the proxy build that understands it, because an older proxy rejects
+      the unknown field and drops the whole table, falling back to a cap of 2).
+      =specs/Remote-LLM-Proxy.md= (Metrics) documents
+      =ah_llm_proxy_account_bindings_total=. No other spec changed.
+    - 2026-11-19 (driver, item 2): PROPOSAL for the operator: showing in the
+      WebUI whether the weekly reset ordering decided a binding. NOT approved,
+      NOT implemented: the no-wire-change rule (operator, 2026-11-15) forbids it
+      without an approved spec and contract change.
+      - The gap, from the code. The record is =ah_account_limits::LatestBinding=
+        (=reason=, =reset_ordering_decided=, =at_ms=), written by the proxy host
+        into its own store file =account-bindings.json=
+        (=ah_credentials::record_account_binding=). =ah credentials status=
+        reads that file where it runs on the proxy host. The WebUI's only data
+        path is =GET /api/v1/account-limits= (and the SSE stream) of the hub or
+        the device daemon, whose account entry
+        (=crates/ah-rest-api-contract/src/account_limits.rs=, the struct holding
+        =pacing=, =limit_eta=, =five_hour_limit=, =plan=) has no binding, and the
+        hub never receives the host's file. The proxy host already pushes to the
+        hub: =POST /account-limits/observations:batch=
+        (=AccountLimitObservationsBatch=, a proxy credential).
+      - RECOMMENDED (smallest additive change, two optional fields, one stored
+        row per account):
+        1. Upload: =AccountLimitObservationsBatch.bindings:
+           Vec<AccountBindingUpload>= (=account_id=, and the three =LatestBinding=
+           members), =#[serde(default, skip_serializing_if = "Vec::is_empty")]=,
+           accepted only from a proxy credential (like =facts= for devices, any
+           other sender's batch carrying one is refused), at most one element
+           per account, the newest =at_ms= wins. The proxy host sends the
+           records it wrote since the hub last acknowledged them.
+        2. Serve: an optional =latest_binding: Option<LatestBinding>= on the
+           account entry of the account-limits answer (beside =five_hour_limit=,
+           same =serde(default, skip_serializing_if)= rule). Omitted by a hub
+           that predates it and for an account never bound through a proxy.
+           The SSE stream is unchanged (the dashboard refetches the snapshot, as
+           it does for pacing).
+        3. Hub: one table of the latest binding per account (latest row only,
+           no history, no account names beyond the existing account id); the
+           WebUI view model shows "ordering decided this binding" next to the
+           weekly reset and unspent share. A mixed-version fleet degrades
+           silently: an older hub ignores the unknown batch field (the batch
+           type has no =deny_unknown_fields=); an older client ignores the new
+           answer field; a newer WebUI on an older hub shows nothing for it.
+        4. Specs and contract: =specs/Account-Limits-Dashboard.md= § REST API
+           and § Push (one paragraph each), =specs/REST-Service/API.md= (the two
+           fields), =public-repo/api/openapi.json= regenerated from the
+           contract crate, the contract round-trip test and an old-payload
+           test (a body without the field parses), the WebUI view-model and
+           dashboard tests. Deploy order: hub, then proxy host, then WebUI.
+        Cost: about a day: two contract fields, one hub table and migration,
+        one proxy-side sender (the proxy already has the batch plumbing), the
+        view model and a dashboard cell.
+      - ALTERNATIVE B, a new route: =GET /api/v1/account-limits/bindings=
+        returning the hub's latest binding per account. It still needs the
+        upload (step 1) and the table (step 3), and adds a route to every
+        client (a second request per dashboard refresh, a second SDS5 data
+        endpoint grant and an OpenAPI path), so it is strictly more surface than
+        the optional field for the same data. Not recommended.
+      - ALTERNATIVE C, the WebUI reads the proxy host directly: it would need
+        the proxy host to serve an authenticated read route to browsers
+        (a new trust boundary and CORS/credential story); rejected.
+      - ALTERNATIVE D, leave it: the CLI shows the decision on the proxy host
+        and the =ah_llm_proxy_account_bindings_total= metric exports it; the
+        WebUI keeps the weekly reset and the unspent share. This costs nothing
+        and is a legitimate outcome: the operator may close the deliverable as
+        "CLI and metric only" instead.
+      - Decision needed from the operator: approve A (then this item becomes an
+        implementation slice with the spec and contract edits above), choose B
+        or D.
 
 
 ** EWS6: Backtest and simulation against the MAS-AREQ7 measures
