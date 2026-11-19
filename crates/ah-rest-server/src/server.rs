@@ -105,6 +105,8 @@ mod task_names {
     pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
+    pub(super) const NAMED_STARTING_POINT_MAINTENANCE: &str =
+        "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
@@ -531,7 +533,14 @@ impl Server {
         // (`validate_real_hosted_workspace_feed_sweep_posture`). A server
         // without a project materializer directory has nothing it could plan
         // and does not start it.
-        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
+        // NSP3: named starting-point maintenance runs a pass after every
+        // sweep, reading the heads the sweep recorded; started below, beside
+        // the tracked-branch maintenance worker, when it is configured.
+        let feed_swept = std::sync::Arc::new(tokio::sync::Notify::new());
+        if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep_notifying(
+            &state,
+            Some(std::sync::Arc::clone(&feed_swept)),
+        ) {
             dependency_tasks.push(
                 task_names::WORKSPACE_FEED_COMMIT_SWEEP,
                 sweep.abort_handle(),
@@ -829,6 +838,20 @@ impl Server {
         );
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
             dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
+        }
+        // NSP3 (NSP-AREQ2): keep the named starting points of enrolled
+        // workspaces prepared and current when a member's tracked ref moves
+        // (`specs/Named-Starting-Points.md` § "Preparation"). Off unless
+        // `[named-starting-points]` is configured, as the branch maintenance
+        // above is off until tracked refs are.
+        if let Some(worker) = crate::named_starting_point_maintenance::start(
+            &state,
+            std::sync::Arc::clone(&feed_swept),
+        ) {
+            dependency_tasks.push(
+                task_names::NAMED_STARTING_POINT_MAINTENANCE,
+                worker.abort_handle(),
+            );
         }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
