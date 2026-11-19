@@ -138,7 +138,7 @@
 
   | Session         | Host                     | Queue, in order                   | Needs                                |
   |-----------------+--------------------------+-----------------------------------+--------------------------------------|
-  | sup-core        | home-pc (x86_64 Linux)   | M1, M3, M4, M5, M6, M9, M11       | os.linux; KVM for M6; agent logins M9 |
+  | sup-core        | nixos-ci-bare-002 (M1 ran on home-pc) | M1, M3, M4, M5, M6, M9, M11 | os.linux; KVM for M6; agent logins M9 |
   | sup-side        | nixos-ci-bare-002        | M2, M7, M10                       | os.linux, vm.kvm for M7 and M10     |
   | sup-obs         | nixos-ci-bare-003        | M8 (after M1, M5, M6)             | os.linux                             |
   | sup-mac         | m3 (m1 as fallback)      | M4m, M7m, M10m                    | os.macos; macOS guest (vm.apple_virtualization) for M7m and M10m        |

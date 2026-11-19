@@ -336,7 +336,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class={`absolute left-0 right-0 z-50 list-none rounded-lg border border-bdr bg-surface-overlay p-0 shadow-lg shadow-black/30 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          class={`absolute left-0 right-0 z-50 list-none popup-surface p-0 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
           role="listbox"
         >
           {/* Filter input */}

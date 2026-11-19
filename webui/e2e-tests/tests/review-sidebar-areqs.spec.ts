@@ -50,7 +50,10 @@ test.describe('changes sidebar: AREQs', () => {
     await page.goto('/changes?scope=branch&session=ux-ledger');
     const card = page.getByTestId(`areq-card-${PROPOSED}`);
     await expect(card).toBeVisible();
-    await expect(page.getByRole('tab', { name: /AREQs/ })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('tab', { name: /Requirements/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
 
     await page.getByTestId(`areq-reword-${PROPOSED}`).click();
     await page.getByTestId(`areq-editor-${PROPOSED}`).fill('Reworded by the operator.');
@@ -80,6 +83,7 @@ test.describe('changes sidebar: AREQs', () => {
     await page.goto('/changes?scope=branch&session=ux-changes');
     await page.getByRole('tab', { name: /^Code/ }).click();
     await expect(page.getByTestId('scope-group-FM16')).toBeVisible();
+    await page.getByTestId('changes-filter-advanced-toggle').click();
     await page.getByTestId('changes-grouping').selectOption('commit');
     await expect(page.locator('[data-testid^="scope-group-"]')).toHaveCount(2);
   });

@@ -49,6 +49,8 @@ export interface EditedFileEntry {
  * Props for the EditedCard component.
  */
 export interface EditedCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
   /** List of files that were edited */
   files: EditedFileEntry[];
   /** Timestamp string for display */
@@ -320,6 +322,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
       type="edited"
       title={title()}
       senderName={props.senderName}

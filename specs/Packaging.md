@@ -530,13 +530,29 @@ pin from `Cargo.lock` and installs the `oq` binary of `org-query-cli`. `ah`
 names the bundled file in `AH_OQ_BIN` for the processes it starts, so `ah`
 itself never depends on an `oq` on `PATH`.
 
+The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) are
+ordinary workspace Rust packages under the shared Cargo registry policy, with
+no exemption (operator decision 2026-11-19): each runs
+`cargo build --package org-query-cli --bin oq` on the workspace source (less
+the WebUI bundle, which `oq` does not embed) with the workspace `Cargo.lock`, through the same lock policy and crates.io routing
+as every other Rust package, and `tests/cargo_registry_contract.py`
+inventories both. Cargo builds a package's binary only when the package is in
+the workspace's dependency graph, so the workspace member `ah-bundled-oq`
+exists to depend on `org-query-cli` and keep it in `Cargo.lock`, at the
+revision of `org-query`; `nix/packages.nix` refuses a lock whose two entries
+come from different sources.
+
 The Nix packages and the native Linux packages also put `oq` on `PATH`
 (operator decision 2026-11-17). In the Nix packages it is the package's
 `bin/oq`. The `agent-harbor` and `agent-harbor-cli` nFPM packages (`.deb`,
 `.rpm`, `.pkg.tar.zst`, `.apk`) install `/usr/bin/oq` as the same stable
 launcher as `/usr/bin/ah` (`packaging/nfpm/launchers/agent-harbor-launcher`),
 which runs `bin/oq` of the activated payload, else of the newest versioned
-package source under `/usr/lib/agent-harbor/pkg/`.
+package source under `/usr/lib/agent-harbor/pkg/`. The native packages ship
+`oq` on PATH through the lightweight `agent-harbor-cli` package
+(`/usr/bin/oq`; operator decision 2026-11-17). The Nix-bundler `agent-harbor`
+`.deb` and `.rpm` that also linked it are no longer produced (BPP-M2n, operator
+decision 2026-11-18).
 
 `/usr/bin/oq` is also the path of an unrelated tool named `oq` (a `jq` wrapper
 for YAML and XML, `github.com/Blacksmoke16/oq`). On 2026-11-17 Alpine shipped
@@ -544,14 +560,18 @@ it as the `community` package `oq` (v3.21, v3.22, v3.23 and edge), the AUR as
 `oq` and `oq-bin`, and Homebrew and nixpkgs as `oq`. Debian (bookworm to sid)
 and Ubuntu (jammy, noble, questing) had no package with a file named `oq`, and
 Fedora (43 and rawhide) and Arch's official repositories no package named `oq`
-(a name lookup, not a file search). Where such a package
-is installed, the package manager refuses to install `agent-harbor` or
-`agent-harbor-cli` (and refuses that package once ours is installed), because
-both own `/usr/bin/oq`; a Nix profile or environment holding both reports a
-`bin/oq` collision. The nFPM packages declare no `conflicts:` for it, as they
-declare none for any package; the package manager's file-ownership check is
-what reports the conflict. `ah` is unaffected either way, because it runs the
-`oq` beside it through `AH_OQ_BIN`.
+(a name lookup, not a file search). Agent Harbor keeps `/usr/bin/oq`
+(operator decision 2026-11-19). The `.apk` and Arch packages of `agent-harbor`
+and `agent-harbor-cli` declare a conflict with the package `oq`, so the
+package manager names the clash: Arch through nFPM's `conflicts:`, and the
+`.apk` as the negated dependency `!oq`, apk's own form of a conflict, because
+nFPM writes no `conflicts:` into an `.apk`. The `.deb` and `.rpm` declare
+none; where a package owning `/usr/bin/oq` is installed, their package
+manager's file-ownership check refuses the second package.
+`tests/nfpm_oq_conflict_test.py` builds the four formats from the real nFPM
+configs and reads the conflict back from each. A Nix profile or environment
+holding both reports a `bin/oq` collision. `ah` is unaffected either way,
+because it runs the `oq` beside it through `AH_OQ_BIN`.
 
 `ah-mcp-connector` is the stdio MCP server that hosts every built-in Department
 SaaS connector ([Department-SaaS-Connectors.md § The connector
@@ -1156,6 +1176,12 @@ includes the entire Nix closure — all dependencies are bundled from `/nix/stor
   toolset](#the-appimage-runtime-and-the-electron-builder-toolset)), and the CLI
   without a package manager or root is the portable or musl-static tarball (3 and
   4 below).
+- The bundler links only the package's `mainProgram`, `/bin/agentharborfs-fuse`.
+  `scripts/bundle-linux-package.sh` repacks the `.deb` (dpkg-deb) and the `.rpm`
+  (rpm2cpio, cpio and fpm) to link `/bin/agentharborfs-daemon` beside it, into
+  the same bundled store path, so both formats put on PATH the two executables
+  the lightweight `agent-harbor-fs` installs in `/usr/bin`
+  (`tests/bundle_linux_package_test.py`).
 - Named `<package>-nix_<ver>_<arch>.deb` and `<package>-nix-<ver>-<rel>.<arch>.rpm`
   (`scripts/collect-linux-artifacts.sh` renames the bundler's output, which uses a
   placeholder version `1.0`). They are release assets only and are never input to

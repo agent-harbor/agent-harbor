@@ -31,6 +31,10 @@ import {
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
 import {
+  ImageLightbox,
+  type LightboxImage,
+} from '@agent-harbor/webui-shared/components/task-details/ImageLightbox';
+import {
   createFeedbackMessageHandler,
   FEEDBACK_PARENT_INIT_TYPE,
   FEEDBACK_PROTOCOL,
@@ -445,10 +449,25 @@ const MockupDisclaimerBanner: Component<{
   </div>
 );
 
+/** The full-screen button under an image (the operator, 2026-11-19). */
+const FullScreenButton: Component<{ label: string; onClick: () => void }> = props => (
+  <button
+    type="button"
+    class="mt-1 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-cyan-400 hover:bg-cyan-500/10 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+    aria-label={`View ${props.label} full screen`}
+    data-testid="feedback-attachment-fullscreen"
+    onClick={() => props.onClick()}
+  >
+    <span aria-hidden="true">⤢</span> Full screen
+  </button>
+);
+
 const AttachmentList: Component<{
   attachments?: FeedbackAttachment[] | undefined;
   contentUrl?: string | undefined;
   annotation?: AnnotationContext | undefined;
+  /** Opens an image in the full-screen viewer. */
+  onFullScreen?: ((attachment: FeedbackAttachment) => void) | undefined;
 }> = props => (
   <Show when={props.attachments?.length}>
     <div class="mt-3 grid gap-3">
@@ -484,6 +503,16 @@ const AttachmentList: Component<{
                 />
               )}
             </Present>
+            <Show when={attachment.type === 'image' && props.onFullScreen}>
+              {open => (
+                <div>
+                  <FullScreenButton
+                    label={attachment.caption ?? 'the image'}
+                    onClick={() => open()(attachment)}
+                  />
+                </div>
+              )}
+            </Show>
             <Show when={attachment.type === 'video'}>
               <video
                 controls
@@ -522,6 +551,25 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
   const [annotationVersion, setAnnotationVersion] = createSignal(0);
   const feedbackType = () => props.feedbackType.toLowerCase().replace('customform', 'custom_form');
   let iframeRef: HTMLIFrameElement | undefined;
+
+  // The request's images (its own, then each option's), viewed full screen in
+  // one set the arrows walk.
+  const images = createMemo(() =>
+    [...(props.attachments ?? []), ...(props.options ?? []).flatMap(o => o.attachments ?? [])]
+      .filter(attachment => attachment.type === 'image')
+      .map(attachment => ({
+        attachment,
+        image: {
+          src: resolveAttachmentSrc(props.contentUrl, attachment.src),
+          caption: attachment.caption,
+        } satisfies LightboxImage,
+      })),
+  );
+  const [lightbox, setLightbox] = createSignal<number | null>(null);
+  const openFullScreen = (attachment: FeedbackAttachment) => {
+    const index = images().findIndex(entry => entry.attachment === attachment);
+    setLightbox(index < 0 ? 0 : index);
+  };
 
   // A request whose mockup is marked derived without its disclaimer is not
   // presented at all: neither the mockup nor the means to answer about it
@@ -630,7 +678,16 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
           attachments={props.attachments}
           contentUrl={props.contentUrl}
           annotation={annotatable() ? annotation : undefined}
+          onFullScreen={openFullScreen}
         />
+        <Show when={lightbox() !== null && images().length > 0}>
+          <ImageLightbox
+            images={images().map(entry => entry.image)}
+            index={lightbox() ?? 0}
+            onIndex={setLightbox}
+            onClose={() => setLightbox(null)}
+          />
+        </Show>
 
         <Show when={annotatable()}>
           <AnnotationPanel annotation={annotation} />
@@ -694,6 +751,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
                       attachments={opt.attachments}
                       contentUrl={props.contentUrl}
                       annotation={annotatable() ? annotation : undefined}
+                      onFullScreen={openFullScreen}
                     />
                   </div>
                 </div>

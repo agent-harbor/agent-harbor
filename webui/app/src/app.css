@@ -24,6 +24,10 @@
   --surface-card: #0a101f;
   --surface-overlay: #111a2e;
   --surface-hover: #1a2542;
+  /* The one background of the page's sections: top bar, sidebars, centre
+     column and status bar (the operator, 2026-11-19: "consistent background
+     color with very subtle borders"), the centre column's colour. */
+  --surface-section: #111a2e;
 
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
@@ -53,6 +57,16 @@
   /* Extended surfaces */
   --surface-elevated: #131b2e;
   --surface-inset: #080d18;
+  /* Text inputs on the chrome (the sidebars' filter boxes, the top bar's
+     search): close to the blue of the interface, not the page's black
+     (the operator, 2026-11-19). */
+  --surface-input: #0e1628;
+  /* Popups, popovers, menus and dropdowns (the operator, 2026-11-19: their
+     boundaries were hard to see): a surface above the page's blues, a
+     brighter border and a soft shadow (.popup-surface). */
+  --surface-popup: #16213a;
+  --border-popup: #34476d;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
 
   /* Extended borders */
   --border-interactive: #1e2a3f;
@@ -79,6 +93,7 @@
   --surface-card: #f3f3f3;
   --surface-overlay: #ffffff;
   --surface-hover: #f1f3f5;
+  --surface-section: #ffffff;
 
   /* Text */
   --text-primary: #111827;
@@ -108,6 +123,10 @@
   /* Extended surfaces */
   --surface-elevated: #f8fafc;
   --surface-inset: #f1f5f9;
+  --surface-input: #f8fafc;
+  --surface-popup: #ffffff;
+  --border-popup: #b8c2d0;
+  --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
   /* Extended borders */
   --border-interactive: #d1d5db;
@@ -133,9 +152,13 @@
   --color-surface-page: var(--surface-page);
   --color-surface-card: var(--surface-card);
   --color-surface-overlay: var(--surface-overlay);
+  --color-surface-section: var(--surface-section);
   --color-surface-hover: var(--surface-hover);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
+  --color-surface-input: var(--surface-input);
+  --color-surface-popup: var(--surface-popup);
+  --color-bdr-popup: var(--border-popup);
 
   --color-text-primary: var(--text-primary);
   --color-text-secondary: var(--text-secondary);
@@ -143,6 +166,26 @@
   --color-text-heading: var(--text-heading);
   --color-text-inverse: var(--text-inverse);
   --color-text-ghost: var(--text-ghost);
+
+  /* The short colour names most of the WebUI's markup uses (`text-muted`,
+     `text-secondary`, `text-primary`, `text-heading`, `placeholder-muted`,
+     `bg-secondary`, `border-muted`, …). Without them Tailwind 4 generated no
+     CSS for those classes and the text fell back to its inherited colour.
+     Each is the token its name says. */
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --color-heading: var(--text-heading);
+  --color-inverse: var(--text-inverse);
+  --color-on-brand: var(--text-inverse);
+  --color-danger: var(--status-error);
+  --color-warning: var(--status-warning);
+  --color-accent: var(--brand-primary);
+  --color-brand-subtle: color-mix(in oklab, var(--brand-primary) 15%, transparent);
+  --color-default: var(--border-default);
+  --color-subtle: var(--border-subtle);
+  --color-surface: var(--surface-card);
+  --color-surface-muted: var(--surface-inset);
 
   /* Border colors: use 'bdr-*' prefix to avoid Tailwind 4 collision with 'border-default' */
   --color-bdr: var(--border-default);
@@ -181,9 +224,12 @@
  * Custom scrollbars using semantic tokens.
  */
 
+/* The rails blend into whatever they scroll over (the operator, 2026-11-19:
+   "scrollbar rails blend into the background"): a transparent track, the
+   thumb alone drawn. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -191,15 +237,16 @@
   height: 10px;
 }
 
-*::-webkit-scrollbar-track {
-  background: var(--scrollbar-track);
-  border-radius: 5px;
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 *::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
+  background-clip: padding-box;
   border-radius: 5px;
-  border: 2px solid var(--scrollbar-track);
+  border: 2px solid transparent;
 }
 
 *::-webkit-scrollbar-thumb:hover {
@@ -208,6 +255,32 @@
 
 *::-webkit-scrollbar-thumb:active {
   background: var(--scrollbar-thumb-active);
+}
+
+/* Scrollbars that show only while the pointer is over their area (the
+   operator, 2026-11-19), for every scroll area inside the element that has
+   the class: the shell's sidebars and centre column. Keyboard focus inside an
+   area shows its bar too, and so does a drag of the bar that leaves the area
+   (`data-scrollbar-active`, set by trackScrollbarActivity). */
+.scrollbars-autohide,
+.scrollbars-autohide * {
+  scrollbar-color: transparent transparent;
+}
+.scrollbars-autohide [data-scrollbar-active],
+.scrollbars-autohide:hover,
+.scrollbars-autohide *:hover,
+.scrollbars-autohide:focus-within,
+.scrollbars-autohide *:focus-within {
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.scrollbars-autohide::-webkit-scrollbar-thumb,
+.scrollbars-autohide *::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+.scrollbars-autohide:hover::-webkit-scrollbar-thumb,
+.scrollbars-autohide *:hover::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
 }
 
 /* Custom scrollbar for code blocks */
@@ -524,4 +597,22 @@ h3 {
 /* Override Shiki's default <pre> background — use our surface tokens */
 .shiki {
   background-color: transparent !important;
+}
+
+/* =============================================================================
+ * Popup surface
+ * =============================================================================
+ * The one look of every popup, popover, menu, dropdown, completion list and
+ * dialog box (the operator, 2026-11-19: their boundaries were hard to see):
+ * the elevated popup surface, a distinct border and a soft shadow, in both
+ * themes. In the components layer, so a popup's own utilities (an accent
+ * border, a larger radius) still apply.
+ */
+@layer components {
+  .popup-surface {
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-popup);
+    background-color: var(--surface-popup);
+    box-shadow: var(--shadow-popup);
+  }
 }

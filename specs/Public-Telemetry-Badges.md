@@ -369,8 +369,11 @@ or `/finalize`:
      id-keyed SECURITY DEFINER resolver
      ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)); the
      confirmation then runs on the badge service pool, which the real-hosted server opens at boot.
-     A GitHub installation that two organizations' installs both link resolves to neither, so its
-     merges are not confirmed until one of them is revoked.
+     A GitHub installation that several organizations' installs link resolves to each of them,
+     and the delivery is processed once per install (operator decision 2026-11-18, "apply in each,
+     rows decide"); by the matching rule below only the rows whose users' sessions produced or saw
+     the merged head are confirmed, so an organization without such a row is untouched, and a
+     repeat in any of them changes nothing.
    - **Repository.** Every remote the payload names for the request's repository (GitHub
      `repository.clone_url`, `ssh_url`, `html_url`, `git_url`, the base repository; GitLab
      `project.git_http_url`, `git_ssh_url`, `web_url`, the target project) is canonicalized as

@@ -91,10 +91,23 @@ functional runs, accepted only as such.
 Every export that carries the brain's answer spoken (`spoken`; a browser
 export must) must have it equal to a recomputation from its runs
 (brain_bench.spoken_summary), with its rows in the markdown. A browser export
-must record its pacing range (`pace`) and each accepted run's pause
-(`paused_s`: 0 for the bench's first conversation, else within the range).
+must record its pacing range (`pace`) and each run's pause (`paused_s`: 0
+for the bench's first conversation, else within the range). A provider's
+(chatgpt, grok) range must lie within 60-180 s (brain_bench.PROVIDER_PACE),
+and every conversation after its first, rejected attempts included, must have
+paused within it, so an export with no pauses fails (check_pace); the local
+test page is exempt (its default is 0-0).
 An export that
 records --max-load must have every accepted run's load before it within it.
+
+A named allowance (ALLOWANCES) is the one exception to "repeats 1..N": the
+operator accepted one export's question with fewer runs, by name. It applies
+only to the export whose file stem it names and only to that question, and
+only when that question has exactly the allowed runs, repeats 1..n; then the
+runs n+1..N are allowed to be missing, and the alternating order is checked
+against brain_bench.plan without them. Every other check applies in full. The
+allowance and its decision are printed (ALLOWANCE) on every check of that
+export, applied or not, so it is never silent.
 
 Standard library only (brain_bench, bench and guard need nothing else at
 import time).
@@ -122,6 +135,22 @@ TOLERANCE = 0.011  # seconds: the breakdown's parts are rounded to milliseconds 
 CONTROL_METRICS = ("first_note", "sent", "other")
 ALPHA = 0.05
 CONTROL_FRACTION = 0.5  # the most a passing control allows (8.0 on m4's 16 CPUs)
+
+# Named allowances: an export (its file stem) and a question whose runs the
+# operator accepted short of the required repeats, each decided by name. This
+# is a table of decisions, not a rule: a new entry needs a new decision by the
+# operator, cited in its "decision". `runs` is the exact number of accepted
+# runs (repeats 1..runs) that the decision accepts.
+ALLOWANCES: dict[tuple[str, str], dict] = {
+    ("2026-11-19-m1-mini-grok-brain", "repos"): {
+        "runs": 2,
+        "decision": "accepted 2026-11-19 by Zahary Karadjov (Q14 a): Grok repos with n=2 (31.20 s), "
+                    "recorded as a deviation; no run records rebuilt and no 7th conversation run",
+        "reason": "the 3rd repos run was correctly rejected because Grok spoke while the note was being "
+                  "typed; the 6-conversation cap was reached; and the raw run records needed to resume "
+                  "the bench were deleted",
+    },
+}
 
 
 def mann_whitney_p(a: list[float], b: list[float]) -> float:
@@ -220,6 +249,34 @@ def check_threshold(doc: dict, host_mode: str = "m4") -> tuple[guard.IdleThresho
     return guard.IdleThreshold(load_fraction=CONTROL_FRACTION), problems
 
 
+def allowance(stem: str | None, doc: dict, cases, repeat: int) -> tuple[frozenset, list[str]]:
+    """The runs ALLOWANCES lets this export miss, as (variant, utt, repeat)
+    keys, and one line per allowance naming the export, to print on every
+    check of it. An allowance applies only when each checked case of its
+    question has exactly the repeats 1..runs; otherwise it gives no relief,
+    and its line says so."""
+    allowed, notes = set(), []
+    for utt in brain_bench.UTTERANCES:
+        entry = ALLOWANCES.get((stem, utt))
+        if entry is None:
+            continue
+        n = entry["runs"]
+        mine = [(v, u) for v, u in cases if u == utt]
+        got = {v: sorted(r.get("repeat") or 0 for r in doc.get("runs") or []
+                         if (r.get("variant"), r.get("utt")) == (v, utt)) for v, _ in mine}
+        head = f"ALLOWANCE {stem}/{utt}: {n} accepted runs in place of {repeat}"
+        if mine and n < repeat and all(ks == list(range(1, n + 1)) for ks in got.values()):
+            missing = [(v, utt, k) for v, _ in mine for k in range(n + 1, repeat + 1)]
+            allowed.update(missing)
+            notes.append(f"{head}; allowed missing: {', '.join(f'{v}/{u} r{k}' for v, u, k in missing)}; "
+                         f"{entry['decision']}; reason: {entry['reason']}")
+        else:
+            notes.append(f"{head}: NOT APPLIED, the export has the repeats "
+                         f"{', '.join(f'{v}/{utt} {ks}' for v, ks in got.items()) or 'of no checked case'}, "
+                         f"the allowance is for exactly 1..{n}; no relief ({entry['decision']})")
+    return frozenset(allowed), notes
+
+
 def cases_for(variants=None) -> list[tuple[str, str]]:
     """The cases a check requires: `variants` (all of brain_bench.VARIANTS
     when None) × every question, in brain_bench.CASES's order."""
@@ -227,7 +284,8 @@ def cases_for(variants=None) -> list[tuple[str, str]]:
 
 
 def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold, cases=None,
-               cloud: str | None = None, browser: str | None = None) -> list[str]:
+               cloud: str | None = None, browser: str | None = None, allowed=frozenset()) -> list[str]:
+    """Every run's checks; `allowed`: the runs a named allowance lets be missing (allowance)."""
     cases = brain_bench.CASES if cases is None else cases
     problems = []
     seen = {}
@@ -238,7 +296,7 @@ def check_runs(doc: dict, repeat: int, threshold: guard.IdleThreshold, cases=Non
         seen[key] = r
     for variant, utt in cases:
         for k in range(1, repeat + 1):
-            if (variant, utt, k) not in seen:
+            if (variant, utt, k) not in seen and (variant, utt, k) not in allowed:
                 problems.append(f"missing run {variant}/{utt} r{k}")
     for key, r in seen.items():
         name = r.get("name")
@@ -309,12 +367,14 @@ def check_breakdown(name: str, m: dict) -> list[str]:
     return []
 
 
-def check_order(doc: dict, repeat: int, cases=None) -> list[str]:
+def check_order(doc: dict, repeat: int, cases=None, allowed=frozenset()) -> list[str]:
     """m1-mini: the accepted runs ran in brain_bench.plan's alternating order
-    (by their start, load_before.at)."""
+    (by their start, load_before.at), without the runs a named allowance lets
+    be missing (`allowed`)."""
     runs = sorted(doc.get("runs") or [], key=lambda r: (r.get("load_before") or {}).get("at") or 0)
     got = [(r.get("variant"), r.get("utt"), r.get("repeat")) for r in runs]
-    want = brain_bench.plan(repeat, brain_bench.CASES if cases is None else cases, alternate=True)
+    want = [k for k in brain_bench.plan(repeat, brain_bench.CASES if cases is None else cases, alternate=True)
+            if k not in allowed]
     if got != want:
         return [f"the runs did not alternate the variants (brain_bench.plan): ran {got[:6]}..., expected "
                 f"{want[:6]}..."]
@@ -353,10 +413,77 @@ def check_route(doc: dict) -> list[str]:
     return problems
 
 
+def conversation_start(r: dict) -> float | None:
+    """When a run's conversation started: its load snapshot before it
+    (load_before.at, time.time()), which the bench takes after the pause and
+    the load guard's wait, so its order is the conversations' order."""
+    at = (r.get("load_before") or {}).get("at")
+    return at if isinstance(at, (int, float)) else None
+
+
+def check_pace(doc: dict, browser: str) -> list[str]:
+    """A browser export's pacing (brain_bench.py --browser): its range
+    (`pace`) and each conversation's pause (`paused_s`), which the bench
+    takes before every conversation after the stamp's first, a resumed
+    bench's first included (0.0 for the stamp's first).
+
+    A provider's (the operator, Q12, 2026-11-19: "The results checker must
+    enforce the 60-180 s pace between provider conversations, test first, so
+    an export with no pauses fails"): the range must lie within
+    brain_bench.PROVIDER_PACE, and every conversation after the first, a
+    rejected attempt as much as an accepted run, must have paused within it.
+    The conversations are ordered as the bench ran them (conversation_start),
+    across the accepted runs and the rejected attempts, since a retry is a
+    conversation the provider sees too. The first may be unpaused, or paused
+    within the range.
+
+    The local test page is exempt from the provider's range (its default is
+    0-0): its accepted runs pause 0, or within the export's own range."""
+    pace = doc.get("pace")
+    if not (isinstance(pace, list) and len(pace) == 2 and all(isinstance(x, (int, float)) for x in pace)
+            and 0 <= pace[0] <= pace[1]):
+        return [f"a browser export without its pacing range (pace: {pace})"]
+    if browser == "local-test":
+        return [f"{r.get('name')}: pause {p} s is outside the pace {pace[0]:g}-{pace[1]:g} s"
+                for r in doc.get("runs") or [] for p in [r.get("paused_s")]
+                if not isinstance(p, (int, float)) or not (p == 0 or pace[0] <= p <= pace[1])]
+    problems = []
+    lo, hi = brain_bench.PROVIDER_PACE
+    if not lo <= pace[0] <= pace[1] <= hi:
+        problems.append(f"the pace {pace[0]:g}-{pace[1]:g} s is not within a provider's {lo:g}-{hi:g} s "
+                        "(brain_bench.PROVIDER_PACE)")
+        least, most = lo, hi
+    else:
+        least, most = pace
+    conversations = []
+    for r in (doc.get("runs") or []) + (doc.get("rejected") or []):
+        if conversation_start(r) is None:
+            problems.append(f"{r.get('name')}: no start (load_before.at), so its place among the "
+                            "conversations is unknown")
+        else:
+            conversations.append(r)
+    conversations.sort(key=conversation_start)
+    for i, r in enumerate(conversations):
+        p = r.get("paused_s")
+        if not isinstance(p, (int, float)):
+            problems.append(f"{r.get('name')}: no pause recorded (paused_s: {p!r})")
+        elif i == 0:
+            if not (p == 0 or least <= p <= most):
+                problems.append(f"{r.get('name')}: paused {p:g} s before the bench's first conversation, "
+                                f"neither 0 nor within {least:g}-{most:g} s")
+        elif not least <= p <= most:
+            problems.append(f"{r.get('name')}: paused {p:g} s before conversation {i + 1} of "
+                            f"{len(conversations)}; each after the first must pause {least:g}-{most:g} s")
+    return problems
+
+
 def check_doc(doc: dict, repeat: int, host_mode: str = "m4", cloud: str | None = None,
-              variants=None, browser: str | None = None) -> list[str]:
+              variants=None, browser: str | None = None, stem: str | None = None) -> list[str]:
+    """Every check of the export's JSON; `stem`, its file name without .json,
+    selects its named allowances (ALLOWANCES)."""
     problems = []
     cases = cases_for(variants)
+    allowed, _ = allowance(stem, doc, cases, repeat)
     if doc.get("cloud") != cloud:
         problems.append(f"the export's talker is {doc.get('cloud') or 'gpu'}, checked as {cloud or 'gpu'} "
                         "(--cloud)")
@@ -369,14 +496,7 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4", cloud: str | None =
         if doc.get("spoken") is None:
             problems.append("a browser export without the brain's answer spoken (spoken)")
     if browser:
-        pace = doc.get("pace")
-        if not (isinstance(pace, list) and len(pace) == 2 and 0 <= pace[0] <= pace[1]):
-            problems.append(f"a browser export without its pacing range (pace: {pace})")
-        else:
-            for r in doc.get("runs") or []:
-                p = r.get("paused_s")
-                if not isinstance(p, (int, float)) or not (p == 0 or pace[0] <= p <= pace[1]):
-                    problems.append(f"{r.get('name')}: pause {p} s is outside the pace {pace[0]:g}-{pace[1]:g} s")
+        problems += check_pace(doc, browser)
     if doc.get("spoken") is not None and doc["spoken"] != brain_bench.spoken_summary(doc.get("runs", [])):
         problems.append("the spoken summary does not match a recomputation from the runs")
     recorded = [tuple(c) for c in doc["cases"]] if isinstance(doc.get("cases"), list) else brain_bench.CASES
@@ -397,9 +517,9 @@ def check_doc(doc: dict, repeat: int, host_mode: str = "m4", cloud: str | None =
     problems += more
     problems += check_route(doc)
     spec = brain_bench.browser_brain.talker_spec(browser) if browser else cloud
-    problems += check_runs(doc, repeat, threshold, cases, spec, browser)
+    problems += check_runs(doc, repeat, threshold, cases, spec, browser, allowed)
     if host_mode == "m1-mini":
-        problems += check_order(doc, repeat, cases)
+        problems += check_order(doc, repeat, cases, allowed)
     if doc.get("summary") != brain_bench.summary(doc.get("runs", [])):
         problems.append("the summary does not match a recomputation from the runs")
     return problems
@@ -452,7 +572,7 @@ def check(path: Path, repeat: int, readme: Path, host_mode: str = "m4", cloud: s
         doc = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return [f"{path}: {e}"]
-    return check_doc(doc, repeat, host_mode, cloud, variants, browser) + check_markdown(
+    return check_doc(doc, repeat, host_mode, cloud, variants, browser, path.stem) + check_markdown(
         doc, path.with_suffix(".md"), readme, host_mode)
 
 
@@ -478,12 +598,21 @@ def main(argv=None) -> int:
         if v not in brain_bench.VARIANTS:
             ap.error(f"unknown variant {v!r} (one of {', '.join(brain_bench.VARIANTS)})")
     problems = check(args.results, args.repeat, args.readme, args.host_mode, args.cloud, variants, args.browser)
+    try:
+        doc = json.loads(args.results.read_text())
+    except (OSError, ValueError):
+        doc = None  # check() has reported it
+    allowed = frozenset()
+    if isinstance(doc, dict):
+        # Printed on every check of an export a named allowance names, passing or not.
+        allowed, notes = allowance(args.results.stem, doc, cases_for(variants), args.repeat)
+        for note in notes:
+            print(note)
     for p in problems:
         print(f"FAIL {p}")
     if problems:
         print(f"{len(problems)} problem(s) in {args.results}")
         return 1
-    doc = json.loads(args.results.read_text())
     if args.host_mode == "m1-mini":
         print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
     by = {(s["variant"], s["utt"]): s for s in doc["summary"]}
@@ -493,7 +622,8 @@ def main(argv=None) -> int:
                  f"({by[(v, utt)]['answered']}/{by[(v, utt)]['runs']})" for v in brain_bench.VARIANTS
                  if (v, utt) in by]
         print(f"  {utt}: " + ", ".join(cells))
-    print(f"ok: {len(doc['runs'])} accepted runs ({len(cases_for(variants))} cases × {args.repeat}), "
+    print(f"ok: {len(doc['runs'])} accepted runs ({len(cases_for(variants))} cases × {args.repeat}"
+          f"{f', {len(allowed)} allowed missing by name' if allowed else ''}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, load fraction "
           f"{doc['threshold']['load_fraction']}{' (load control passed)' if doc.get('load_control') else ''}")
     if args.cloud:

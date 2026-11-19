@@ -15,7 +15,7 @@
  * client's inbox read (no server here; it answers a fixed order of two items).
  */
 
-import { cleanup, render, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { MemoryRouter, useNavigate, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -101,5 +101,22 @@ describe('InboxProvider: the item being opened', () => {
     // `/tasks/sess-bcd` contains `sess-b` but is another item.
     navigateTo('/tasks/sess-bcd');
     await waitFor(() => expect(inbox.openingSessionId()).toBeNull());
+  });
+});
+
+describe('InboxProvider: the Alt+[ and Alt+] keys', () => {
+  it('walk the inbox from a focused text field, by the physical key', async () => {
+    const inbox = await renderInbox();
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    // Option+] on macOS types a quote; the key is matched on its code.
+    const press = fireEvent.keyDown(input, { key: '‘', code: 'BracketRight', altKey: true });
+    expect(press).toBe(false); // the default (typing) is prevented
+    expect(inbox.openingSessionId()).toBe('sess-b');
+    // The bare bracket no longer steps.
+    fireEvent.keyDown(document.body, { key: '[', code: 'BracketLeft' });
+    expect(inbox.openingSessionId()).toBe('sess-b');
+    input.remove();
   });
 });

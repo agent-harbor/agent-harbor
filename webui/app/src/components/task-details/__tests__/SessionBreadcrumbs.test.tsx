@@ -99,7 +99,13 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       // Clipped sideways only, so the crumbs' menus (share, editor, priority) open below it.
       expect(nav.className).toContain('overflow-x-clip');
       expect(dropdown.className).toContain('min-w-0');
-      expect(dropdown.className).toContain('sm:max-w-[22rem]');
+      // Up to 40rem (operator, 2026-11-19), and it shrinks when the bar is short of room.
+      expect(dropdown.className).toContain('sm:max-w-[40rem]');
+      expect(dropdown.parentElement!.className).toContain('sm:flex-initial');
+      expect(dropdown.getAttribute('title')).toBe('Sessions of this task');
+      expect(dropdown.getAttribute('aria-label')).toBe(
+        'ah review security-lifecycle reviewer: sessions of this task',
+      );
       const label = dropdown.querySelector('span');
       expect(label?.className).toContain('flex-1');
       expect(label?.className).toContain('truncate');
