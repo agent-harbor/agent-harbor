@@ -124,7 +124,7 @@ Manager conversation and of a branch session. Parent: `FM-AREQ10`.
 
 <a id="the-changes-sidebar"></a>
 
-## The Changes Sidebar: AREQs, Scopes and Actions (☐ Proposed, 2026-11-18)
+## The Changes Sidebar: Requirements, Scopes and Actions (decided 2026-11-18 and 2026-11-19)
 
 The operator's words (2026-11-18): "I think the way to do this is to rely on the
 new design for the changes sidebar where AREQs, spec changes, added tests and
@@ -148,20 +148,33 @@ shows it: the task-details page and the Manager conversation page
 changes pane ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)). The
 AREQs it lists come from the AREQ ledger
 ([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
-`FM-AREQ39`..`FM-AREQ44`).
+`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`). The tabs, the card actions and the
+sidebar's layout follow the design the operator agreed with the ux-home session
+(operator, 2026-11-19: "Latest design has been almost agreed upon in the
+ux-home session"); the sidebar is the same on the home, Manager conversation
+and task-details pages.
 
-### RS-AREQ9: AREQs are a category of their own and come first
+<a id="rs-areq9-areqs-are-a-category-of-their-own-and-come-first"></a>
 
-The sidebar has these categories, as tabs in this order: **AREQs**,
-**Spec Changes**, **Tests** (with the tests the changes add marked as added),
-**Implementation Details**, **Code** (the diffs). It replaces RS-AREQ1's four
-tabs and RS-AREQ2's pinned AREQ block: the AREQ cards move from the top of Spec
-Changes into the AREQs tab, and Spec Changes keeps the wide-blast-radius block
-of RS-AREQ3 at its top. The AREQs tab has three blocks:
+### RS-AREQ9: Requirements are a tab of their own and come first
+
+The sidebar has five tabs, in this order: **Requirements**, **Specs**,
+**Implementation Details**, **Tests** (with the tests the changes add marked as
+added), **Code** (the session's diff). The tabs are the top level: no Files or
+Changes level sits above them. "Requirements" is the tab's name in both UIs
+(it was "AREQs" until 2026-11-19); Implementation Details stays a tab, before
+Tests (ux-home design, agreed with the operator, 2026-11-19). The tab set
+replaces RS-AREQ1's four tabs and RS-AREQ2's pinned AREQ block: the AREQ cards
+move from the top of Specs into the Requirements tab, and Specs keeps the
+wide-blast-radius block of RS-AREQ3 at its top. The tab bar is one row holding
+only the tabs; the filter box sits below it, and the per-milestone / per-commit
+grouping is in the filter's advanced panel. The Requirements tab has three
+blocks:
 
 1. **Needs your approval**: every `proposed` AREQ the ledger tracks globally
-   (those of repositories with a `latest` branch, FM-AREQ41), on every page, in
-   whichever session it was proposed.
+   (those on the agentic mainlines and the active branches, FM-AREQ41), on
+   every page, in whichever session it was proposed. Agent-added AREQs awaiting
+   post-hoc review (FM-AREQ50) follow them, with their own badge.
 2. **In this scope**: the AREQs added, changed or removed in the page's scope
    (RS-AREQ10), with their diff, as RS-AREQ2's cards were.
 3. **Undelivered**: the undelivered inventory, collapsed by default, with the
@@ -169,8 +182,7 @@ of RS-AREQ3 at its top. The AREQs tab has three blocks:
    [Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
    specifies.
 
-Parent: `FM-AREQ29`, `FM-AREQ39`, `FM-AREQ44`. ☐ Open for the operator: whether
-Implementation Details stays a tab.
+Parent: `FM-AREQ29`, `FM-AREQ39`, `FM-AREQ44`, `FM-AREQ50`.
 
 ### RS-AREQ10: The scope follows the page: branches for the Manager, milestones or commits for a branch
 
@@ -181,64 +193,69 @@ Implementation Details stays a tab.
   branches the workspace's Manager created**, directly or through any of its
   conversations, sessions and campaigns, one group per branch with its
   repository, the session working on it and its stage (working, waiting for
-  review, landing). A branch leaves the list when it lands or is abandoned. A
-  filter narrowing the groups to the branches one conversation led to may be
-  offered (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)); it is never the default.
+  review, landing). A branch leaves the list when it lands or is abandoned.
 - **Another Manager conversation** (one the Manager started on an event or a
-  schedule, or split off a topic): the operator's message names only the main
-  conversation's scope. ☐ Open for the operator; ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator): the
-  branches that conversation led to, with a one-click switch to all of the
-  Manager's branches.
+  schedule, or split off a topic): the branches that conversation led to, with
+  a one-click switch to all of the Manager's branches (operator, 2026-11-19).
 - **A session working in a branch** (a campaign driver, an implementation agent,
   a reviewer): the changes of **that branch**, grouped **per milestone** (the
   default, from the milestones files the branch changes, as RS-AREQ5 groups
-  tests) or **per commit**, with a grouping control at the top of the sidebar.
-  The AREQs, Spec Changes, Tests and Code tabs all follow the grouping.
-- **Every page**: the AREQs tab's "Needs your approval" block is global
+  tests) or **per commit**, chosen in the filter's advanced panel. Every tab
+  follows the grouping.
+- **Every page**: the Requirements tab's "Needs your approval" block is global
   (RS-AREQ9), so a proposal is approvable from any session; it is typically
   handled from the main Manager conversation.
 
 The scope is computed from the session registry, the branches' commits and the
 milestones files, with no LLM call (`FM-AREQ11`).
 
-### RS-AREQ11: Reword in place, approve with one click
+<a id="rs-areq11-reword-in-place-approve-with-one-click"></a>
 
-Each proposed AREQ card has **Reword**, which turns its text into an editor in
-place and saves on confirm, **Approve**, one click, and **Reject**, with an
-optional reason. Approve records the approval at once, puts the AREQ in the
-undelivered inventory and prepares its spec edit as worded; the effects, and how
-the edit lands, are specified in
+### RS-AREQ11: Edit in place, approve with one click, comment to the Manager
+
+A proposed AREQ card has no Reword button: its text is edited inline, saved on
+blur or Ctrl/⌘+Enter, and Escape reverts. **Approve** is one click; **Reject**
+takes an optional reason; **Comment** sends `Regarding "<selection>":
+<comment>` to the Manager conversation the AREQ came from (ux-home design,
+agreed with the operator, 2026-11-19). Approve records the approval at once,
+puts the AREQ in the undelivered inventory and writes its spec edit as edited;
+the effects, and how the edit lands, are specified in
 [Manager-Agent.md → Approving, rewording and rejecting](Manager-Agent.md#approving-rewording-and-rejecting).
 A card already approved keeps RS-AREQ4's **Undo / Revert** and **Request
-Changes**. The card shows the conversation the AREQ came from and links to it.
-Parent: `FM-AREQ29`, `FM-AREQ43`.
+Changes**; an agent-added card also offers Approve, which confirms it
+(FM-AREQ50). The card shows the conversation the AREQ came from and links to
+it. Parent: `FM-AREQ29`, `FM-AREQ43`, `FM-AREQ50`.
 
-### RS-AREQ12: Feedback requests the operator must act on are in the sidebar
+<a id="rs-areq12-feedback-requests-the-operator-must-act-on-are-in-the-sidebar"></a>
 
-Above the categories, a **Needs you** strip lists the open feedback requests and
-approval requests of the page's scope (for the main Manager conversation, those
-of every session the Manager started, as RS-AREQ10 scopes its branches), each
-opening its question card. Its single source is the persisted per-session wait
-state that feeds the inbox
+### RS-AREQ12: Feedback requests are Questions in the centre column, not in the sidebar
+
+Neither sidebar lists feedback requests (ux-home design, agreed with the
+operator, 2026-11-19). The open feedback requests and approval requests of the
+page's scope (for the main Manager conversation, those of every session the
+Manager started, as RS-AREQ10 scopes its branches) are **Questions** rows at the
+top of the central column, each opening its question card. Their single source
+is the persisted per-session wait state that feeds the inbox
 ([Inbox-Prioritization.md → Inbox Items](Inbox-Prioritization.md#inbox-items)),
 never a list of its own; that state is Inbox-Prioritization `M16`
-(`session_wait_state`, in flight on another branch, not yet on `agents`). Parent: `FM-AREQ9`, `FM-AREQ12`.
+(`session_wait_state`, in flight on another branch, not yet on `agents`).
+Parent: `FM-AREQ9`, `FM-AREQ12`.
 
 ### RS-AREQ13: The sidebar opens on what needs the operator
 
-The sidebar is managed by the system: it opens on the first of the "Needs you"
-strip, the AREQs tab's approval block, and the scope's changes that has content,
-and moves to a new item that needs the operator only when the operator is not
+The sidebar is managed by the system: it opens on the Requirements tab when its
+approval block has content, else on the scope's first tab with changes, and
+moves to a new item that needs the operator only when the operator is not
 typing in it. Items stay until acted on (level-triggered, `FM-AREQ40`). Parent:
 `FM-AREQ10`.
 
 ### RS-AREQ14: The same record on every surface
 
-The AREQs tab, the scope groups and the "Needs you" strip are served by the
-review record's REST route and the ledger's
-(`GET /api/v1/areqs`, and `GET /api/v1/manager/changes`, the Manager's active
-branches, with an optional `?conversation=<id>` filter), and the
-TUI's changes pane prints the same record (RS-AREQ7). Parent: `FM-AREQ11`.
+The Requirements tab and the scope groups are served by the review record's
+REST route and the ledger's (`GET /api/v1/areqs`, and
+`GET /api/v1/manager/changes`, the Manager's active branches, with an optional
+`?conversation=<id>` filter for a non-main conversation's default scope), and
+the TUI's changes pane prints the same record (RS-AREQ7). Parent: `FM-AREQ11`.
 
 ## Design
 

@@ -605,7 +605,7 @@ fetched again by a switch.
 
 ### TDP-AREQ17: A Manager conversation is a chat with the changes sidebar
 
-☐ Proposed (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
+Decided (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
 the sidebar being cleverly managed by the system"). The page of a Manager
 conversation is this page in the **Activity** view, as a chat: the
 conversation's turns, oldest first, whichever session served each (the

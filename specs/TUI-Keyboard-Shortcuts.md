@@ -143,13 +143,15 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Show the previous inbox item's session (visit history)                              | `inbox-prev`                     | Alt+[                                                                           |
 | **Dashboard Views**             | Toggle the tree view of live work                                                   | `toggle-tree-view`               | F5                                                                              |
 |                                 | Open the account limits page (`dismiss-overlay` closes it)                          | `open-account-limits`            | F7 (types nothing in a draft, so it opens the page from any focus)              |
-| **Conversations and AREQs**     | Toggle the left tree pane full screen (the dashboard)                               | `toggle-sidebar-fullscreen`      | F8                                                                              |
+| **Conversations and AREQs**     | Maximize or restore the left tree pane (reflows it into cards; not the dashboard)   | `toggle-sidebar-fullscreen`      | F8                                                                              |
+|                                 | Open the dashboard screen                                                           | `open-dashboard`                 | ☐ Open (ux-home design: a key, like the WebUI hamburger menu's entry)           |
 |                                 | Toggle the changes pane                                                             | `toggle-changes-pane`            | F9                                                                              |
 |                                 | Start a new Manager conversation                                                    | `new-conversation`               | Ctrl+Shift+N                                                                    |
 |                                 | Settle or reopen the selected conversation                                          | `settle-conversation`            | s (tree pane)                                                                   |
-|                                 | Approve the selected proposed AREQ                                                  | `approve-areq`                   | A (changes pane, AREQs tab)                                                     |
-|                                 | Reword the selected proposed AREQ                                                   | `reword-areq`                    | R (changes pane, AREQs tab)                                                     |
-|                                 | Reject the selected proposed AREQ                                                   | `reject-areq`                    | X (changes pane, AREQs tab)                                                     |
+|                                 | Approve the selected proposed AREQ                                                  | `approve-areq`                   | A (changes pane, Requirements tab)                                              |
+|                                 | Edit the selected proposed AREQ's text inline, in the Task Entry                    | `reword-areq`                    | R (changes pane, Requirements tab)                                              |
+|                                 | Comment on the selected AREQ to its Manager conversation                            | `comment-areq`                   | C (changes pane, Requirements tab)                                              |
+|                                 | Reject the selected proposed AREQ                                                   | `reject-areq`                    | X (changes pane, Requirements tab)                                              |
 |                                 | Cycle the changes grouping (per milestone, per commit)                              | `cycle-changes-grouping`         | g (changes pane, branch session)                                                |
 | **General Navigation**          | Navigate Down                                                                       | `navigate-down`                  | `Down`, `Alt+Down`                                                              |
 |                                 | Navigate Up                                                                         | `navigate-up`                    | `Up`, `Alt+Up`                                                                  |
@@ -157,8 +159,10 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Navigate Right                                                                      | `navigate-right`                 | `Right`, `Alt+Right`                                                            |
 
 The **Conversations and AREQs** actions come from the operator's request of
-2026-11-18 ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)); their
-key assignments are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
+2026-11-18 ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)), aligned
+with the WebUI on 2026-11-19 (operator: "The TUI and WebUI should use consistent
+workflows and terminology"). The keys follow the ux-home design, which leaves them
+as its defaults; the dashboard key is ☐ Open.
 
 Note: In the table, "C-" means Control, "M-" means Meta (often Alt/Option), and combinations like "C-M-" use both. Please note that the Meta key should be the Option key on macOS and the Alt key otherwise. This can be overridden with the configuration option `tui.keymap.meta-key`.
 
