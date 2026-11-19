@@ -54,6 +54,7 @@
 //! `native_resume_executor` in `ah-cli`), which keeps out a second Agent
 //! Harbor resume, though not an agent started by hand meanwhile.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -177,22 +178,107 @@ pub struct ClaudeRegistration {
     proc_start: Option<String>,
 }
 
-impl ClaudeRegistration {
+/// What a registry entry file says, as parsed from one version of it.
+#[derive(Debug, Clone)]
+struct ParsedRegistryEntry {
+    pid: u32,
+    proc_start: Option<String>,
+    pid_domain: Option<String>,
+    session_id: Option<String>,
+}
+
+/// The version of a registry entry file a [`ParsedRegistryEntry`] was parsed
+/// from: its filesystem object and the size and times of that object.
+///
+/// Claude Code rewrites `<pid>.json` (a status change, a `/clear`): every
+/// rewrite changes the size or the modification time, or replaces the object
+/// (a new inode), and each of those changes the stamp. The inode change time
+/// is included as well, so a rewrite that restores the modification time
+/// (`touch -m`) is a new version too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegistryEntryStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    changed: Option<(i64, i64)>,
+}
+
+impl RegistryEntryStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino, changed) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                metadata.dev(),
+                metadata.ino(),
+                Some((metadata.ctime(), metadata.ctime_nsec())),
+            )
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, changed) = (0, 0, None);
+        Self {
+            dev,
+            ino,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            changed,
+        }
+    }
+}
+
+/// Reads Claude Code's live-session registry (`<config dir>/sessions/`),
+/// parsing each entry file once per version of it.
+///
+/// The recorder's native-session discovery reads the registry on every pass
+/// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant",
+/// rule 3). A host running many Claude Code processes has as many entries,
+/// and re-reading and re-parsing every one of them on every pass of every
+/// recorder was a large share of an idle recorder's CPU. An entry's content
+/// is cached by [`RegistryEntryStamp`], so an unchanged file is not opened
+/// again; whether its process is still live is not content and is checked on
+/// every read, as before. Entries no longer listed are forgotten, so the cache
+/// holds at most one parse per entry the registry lists.
+#[derive(Debug, Default)]
+pub struct ClaudeRegistryReader {
+    entries: HashMap<PathBuf, (RegistryEntryStamp, Option<ParsedRegistryEntry>)>,
+    /// This host's PID domain, read once ([`this_pid_domain`]).
+    pid_domain: Option<Option<String>>,
+    /// How many entry files have been opened and parsed: the cache misses.
+    files_read: u64,
+}
+
+impl ClaudeRegistryReader {
+    /// An empty reader.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many registry entry files this reader has opened and parsed.
+    #[must_use]
+    pub fn files_read(&self) -> u64 {
+        self.files_read
+    }
+
+    /// Forget what was parsed from the entry at `path`, so its next read
+    /// parses it again: a change was reported for it (a rewrite within one
+    /// timestamp tick keeps its size and times).
+    pub fn forget(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
     /// The registration of the one live process `accept`ed by its pid whose
     /// entry in `config_dir` names `session_id`: `None` when no such entry
     /// does, or more than one does.
-    #[must_use]
     pub fn of_session(
+        &mut self,
         config_dir: &Path,
         session_id: &str,
         accept: impl Fn(u32) -> bool,
-    ) -> Option<Self> {
-        let entries = std::fs::read_dir(config_dir.join("sessions")).ok()?;
+    ) -> Option<ClaudeRegistration> {
         let mut found = None;
-        for entry in entries.map_while(Result::ok) {
-            let Some((registration, named)) = Self::read(&entry.path()) else {
-                continue;
-            };
+        for (registration, named) in self.live_registrations(config_dir, usize::MAX) {
             if named == session_id
                 && accept(registration.pid)
                 && found.replace(registration).is_some()
@@ -208,60 +294,104 @@ impl ClaudeRegistration {
     /// entries: the session map of rule 3 of `specs/AHR-Event-Fusion.md`
     /// § "Native Session Ownership Invariant", which asks which process runs
     /// each new session.
-    #[must_use]
-    pub fn live_entries(config_dir: &Path, limit: usize) -> Vec<(u32, String)> {
-        let Ok(entries) = std::fs::read_dir(config_dir.join("sessions")) else {
-            return Vec::new();
-        };
-        entries
-            .map_while(Result::ok)
-            .take(limit)
-            .filter_map(|entry| Self::read(&entry.path()))
+    pub fn live_entries(&mut self, config_dir: &Path, limit: usize) -> Vec<(u32, String)> {
+        self.live_registrations(config_dir, limit)
+            .into_iter()
             .map(|(registration, session_id)| (registration.pid, session_id))
             .collect()
     }
 
     /// The session the registered process runs now: `None` once its entry is
     /// gone, names another process, or its process is no longer live.
-    #[must_use]
-    pub fn current_session_id(&self) -> Option<String> {
-        let (now, session_id) = Self::read(&self.entry)?;
-        (now == *self).then_some(session_id)
+    pub fn current_session_id(&mut self, registration: &ClaudeRegistration) -> Option<String> {
+        let (now, session_id) = self.read(&registration.entry)?;
+        (now == *registration).then_some(session_id)
+    }
+
+    /// Every live registration listed in `config_dir`'s registry (at most
+    /// `limit` directory entries), forgetting the cached entries it no
+    /// longer lists.
+    fn live_registrations(
+        &mut self,
+        config_dir: &Path,
+        limit: usize,
+    ) -> Vec<(ClaudeRegistration, String)> {
+        let registry = config_dir.join("sessions");
+        let Ok(entries) = std::fs::read_dir(&registry) else {
+            self.entries.retain(|path, _| !path.starts_with(&registry));
+            return Vec::new();
+        };
+        let mut listed = HashSet::new();
+        let mut live = Vec::new();
+        for entry in entries.map_while(Result::ok).take(limit) {
+            let path = entry.path();
+            if let Some(found) = self.read(&path) {
+                live.push(found);
+            }
+            listed.insert(path);
+        }
+        self.entries
+            .retain(|path, _| !path.starts_with(&registry) || listed.contains(path));
+        live
     }
 
     /// The entry at `path` and the session it names, when it is an entry of a
     /// live process this host can check (an entry of another PID domain is
     /// not proof of anything here).
-    fn read(path: &Path) -> Option<(Self, String)> {
+    fn read(&mut self, path: &Path) -> Option<(ClaudeRegistration, String)> {
         let file_pid = path.file_name()?.to_str()?.strip_suffix(".json")?.parse::<u32>().ok()?;
-        let metadata = std::fs::symlink_metadata(path).ok()?;
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            self.entries.remove(path);
+            return None;
+        };
         if !metadata.is_file() || metadata.len() > MAX_REGISTRY_ENTRY_BYTES {
+            self.entries.remove(path);
             return None;
         }
-        let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        let pid = entry["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .unwrap_or(file_pid);
-        if let (Some(domain), Some(ours)) = (entry["pidDomain"].as_str(), this_pid_domain()) {
-            if domain != ours {
+        let stamp = RegistryEntryStamp::of(&metadata);
+        let parsed = match self.entries.get(path) {
+            Some((cached, parsed)) if *cached == stamp => parsed.clone(),
+            _ => {
+                self.files_read = self.files_read.saturating_add(1);
+                let parsed = parse_registry_entry(path, file_pid);
+                self.entries.insert(path.to_path_buf(), (stamp, parsed.clone()));
+                parsed
+            }
+        }?;
+        if let Some(domain) = parsed.pid_domain.as_deref() {
+            let ours = self.pid_domain.get_or_insert_with(this_pid_domain);
+            if ours.as_deref().is_some_and(|ours| ours != domain) {
                 return None;
             }
         }
-        let proc_start = entry["procStart"].as_str().map(str::to_string);
-        if !process_is_live(pid, proc_start.as_deref()) {
+        if !process_is_live(parsed.pid, parsed.proc_start.as_deref()) {
             return None;
         }
-        let session_id = entry["sessionId"].as_str()?.to_string();
         Some((
-            Self {
+            ClaudeRegistration {
                 entry: path.to_path_buf(),
-                pid,
-                proc_start,
+                pid: parsed.pid,
+                proc_start: parsed.proc_start,
             },
-            session_id,
+            parsed.session_id?,
         ))
     }
+}
+
+/// Parse the registry entry at `path` (a `<pid>.json` named for `file_pid`):
+/// `None` when it cannot be read or is not JSON.
+fn parse_registry_entry(path: &Path, file_pid: u32) -> Option<ParsedRegistryEntry> {
+    let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let pid = entry["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .unwrap_or(file_pid);
+    Some(ParsedRegistryEntry {
+        pid,
+        proc_start: entry["procStart"].as_str().map(str::to_string),
+        pid_domain: entry["pidDomain"].as_str().map(str::to_string),
+        session_id: entry["sessionId"].as_str().map(str::to_string),
+    })
 }
 
 /// Rule 1: a `<config dir>/sessions/<pid>.json` entry that names `session_id`
@@ -721,6 +851,100 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// Write `<config>/sessions/<pid>.json` naming `session_id` for `pid`.
+    #[cfg(unix)]
+    fn write_registry_entry(config: &Path, pid: u32, session_id: &str) -> PathBuf {
+        let registry = config.join("sessions");
+        std::fs::create_dir_all(&registry).expect("registry");
+        let path = registry.join(format!("{pid}.json"));
+        std::fs::write(
+            &path,
+            serde_json::json!({ "pid": pid, "sessionId": session_id }).to_string(),
+        )
+        .expect("write entry");
+        path
+    }
+
+    /// An unchanged registry is parsed once however often it is read; a
+    /// rewritten entry is parsed again and its new session returned, also
+    /// when the rewrite keeps its size and modification time.
+    #[cfg(unix)]
+    #[test]
+    fn the_registry_reader_parses_each_entry_version_once() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let agent = Sleeper::spawn(None);
+        let other = Sleeper::spawn(None);
+        let entry = write_registry_entry(temp.path(), agent.pid(), SESSION);
+        write_registry_entry(temp.path(), other.pid(), "another-session");
+        let mut reader = ClaudeRegistryReader::new();
+        let mut first = reader.live_entries(temp.path(), usize::MAX);
+        first.sort();
+        assert_eq!(reader.files_read(), 2);
+        for _ in 0..5 {
+            let mut again = reader.live_entries(temp.path(), usize::MAX);
+            again.sort();
+            assert_eq!(again, first);
+        }
+        assert_eq!(
+            reader.files_read(),
+            2,
+            "an unchanged entry is not parsed again"
+        );
+
+        let registration = reader
+            .of_session(temp.path(), SESSION, |pid| pid == agent.pid())
+            .expect("the agent's registration");
+        assert_eq!(reader.files_read(), 2);
+        assert_eq!(
+            reader.current_session_id(&registration).as_deref(),
+            Some(SESSION)
+        );
+
+        // `/clear`: the same process now runs another session, written with
+        // the same length, and its modification time put back.
+        let modified = std::fs::metadata(&entry).expect("stat").modified().expect("mtime");
+        let successor = "11111111-2222-4333-8444-666666666666";
+        write_registry_entry(temp.path(), agent.pid(), successor);
+        std::fs::File::options()
+            .write(true)
+            .open(&entry)
+            .expect("open")
+            .set_modified(modified)
+            .expect("restore mtime");
+        assert_eq!(
+            reader.current_session_id(&registration).as_deref(),
+            Some(successor),
+            "a rewritten entry is read again"
+        );
+        assert_eq!(reader.files_read(), 3);
+    }
+
+    /// Liveness is not cached with the content: an entry whose process has
+    /// exited names nobody, although its file is unchanged; and a removed
+    /// entry is forgotten.
+    #[cfg(unix)]
+    #[test]
+    fn the_registry_reader_checks_liveness_on_every_read() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let agent = Sleeper::spawn(None);
+        let entry = write_registry_entry(temp.path(), agent.pid(), SESSION);
+        let mut reader = ClaudeRegistryReader::new();
+        let registration = reader
+            .of_session(temp.path(), SESSION, |_| true)
+            .expect("the live registration");
+        drop(agent);
+        assert_eq!(reader.current_session_id(&registration), None);
+        assert!(reader.live_entries(temp.path(), usize::MAX).is_empty());
+        assert_eq!(
+            reader.files_read(),
+            1,
+            "the unchanged entry was not parsed again"
+        );
+        std::fs::remove_file(&entry).expect("remove entry");
+        assert!(reader.live_entries(temp.path(), usize::MAX).is_empty());
+        assert!(reader.entries.is_empty(), "a removed entry is forgotten");
     }
 
     #[cfg(unix)]

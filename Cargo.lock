@@ -524,7 +524,7 @@ dependencies = [
  "core-foundation-sys",
  "ethereum_ssz",
  "ethereum_ssz_derive",
- "fsevent-sys",
+ "fsevent-sys 5.2.0",
  "libc",
  "once_cell",
  "rstest",
@@ -966,9 +966,11 @@ dependencies = [
  "fs2",
  "futures",
  "hex",
+ "inotify",
  "libc",
  "llm-api-proxy",
  "md-5",
+ "notify",
  "prost",
  "regex",
  "reqwest 0.12.28",
@@ -10186,6 +10188,15 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsevent-sys"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76ee7a02da4d231650c7cea31349b889be2f45ddb3ef3032d2ec8185f6313fd2"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "fsevent-sys"
 version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e90520699e70a2008360ae6259fa3474a8c14fcf2e6b067c71b58eb6b1f53625"
@@ -14068,6 +14079,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d3d07927151ff8575b7087f245456e549fea62edf0ec4e565a5ee50c8402bc3"
 dependencies = [
  "bitflags 2.13.0",
+ "fsevent-sys 4.1.0",
  "inotify",
  "kqueue",
  "libc",
