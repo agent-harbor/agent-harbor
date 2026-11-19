@@ -39,6 +39,20 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// Minimum age before the startup reaper rewrites a non-terminal
+/// `status.json` left by a previous daemon instance. Mirrors the "younger than
+/// a few minutes ... never touched" guard the ZFS temporary-mount sweep applies
+/// (specs/FS-Snapshots/FS-Snapshots-Overview.md). A dead FUSE *mount* needs no
+/// such guard — an `ENOTCONN` endpoint with no owning host is unambiguously
+/// orphaned — so this bounds only the runtime-state cleanup.
+#[cfg(target_os = "linux")]
+const STALE_RUNTIME_MIN_AGE: Duration = Duration::from_secs(120);
+
+/// The basename prefix every AgentHarborFS FUSE mount point carries
+/// (`agentharborfs-<id>`), used to scope the startup reaper's sweep.
+#[cfg(target_os = "linux")]
+const AGENTHARBORFS_MOUNT_PREFIX: &str = "agentharborfs-";
+
 /// RAII wrapper for a Linux tmpfs mount.
 ///
 /// When `RamDisk` backstore is requested on Linux, the daemon provisions a tmpfs
@@ -263,6 +277,17 @@ impl AgentHarborFsFuseManager {
 
         debug!(operation = "fuse_mount_no_conflict", mount_point = ?String::from_utf8_lossy(&request.mount_point), "No existing mount conflict, proceeding with new mount");
 
+        // Probe host-binary availability up front, before provisioning any
+        // runtime state (runtime dir, tmpfs, mount point). A missing host is a
+        // terminal, operator-actionable condition: resolving it here surfaces
+        // the real cause to the caller immediately, instead of letting the
+        // supervisor's restart-with-backoff loop swallow the spawn `ENOENT`
+        // until the 15 s mount-readiness wait fires with a blind "mount did
+        // not become ready" (the Linux packaged-daemon defect). The resolved
+        // path is handed to the supervisor so it never re-resolves by PATH.
+        let host_bin = locate_host_bin().map_err(FuseError::runtime)?;
+        debug!(operation = "fuse_mount_host_bin_resolved", host_bin = %host_bin.display(), "Resolved AgentHarborFS FUSE host binary");
+
         debug!(operation = "fuse_mount_prepare_runtime", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Preparing FUSE runtime paths");
         let runtime = Arc::new(FuseRuntimePaths::prepare(&request)?);
         debug!(operation = "fuse_mount_runtime_prepared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "FUSE runtime paths prepared");
@@ -320,6 +345,7 @@ impl AgentHarborFsFuseManager {
                 runtime.clone(),
                 fs_config.clone(),
                 self.log_level.clone(),
+                host_bin,
                 #[cfg(target_os = "linux")]
                 tmpfs_mount,
             )
@@ -450,6 +476,7 @@ impl ManagedFuseMount {
         runtime: Arc<FuseRuntimePaths>,
         fs_config: Arc<FsConfig>,
         log_level: String,
+        host_bin: PathBuf,
         #[cfg(target_os = "linux")] tmpfs_mount: Option<TmpfsMount>,
     ) -> Result<Self, String> {
         let mount_point = path_from_bytes(&spec.mount_point)?;
@@ -463,6 +490,7 @@ impl ManagedFuseMount {
             shutdown: shutdown.clone(),
             log_level,
             mount_point: mount_point.clone(),
+            host_bin,
             #[cfg(target_os = "linux")]
             tmpfs_mount,
         };
@@ -695,10 +723,105 @@ fn runtime_dir_from_env() -> PathBuf {
         .unwrap_or_else(|_| ah_domain_types::get_default_fuse_runtime_dir())
 }
 
-fn host_bin_from_env() -> PathBuf {
-    std::env::var("AGENTHARBORFS_FUSE_HOST_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_HOST_BIN))
+/// Resolve the `agentharborfs-fuse-host` binary the supervisor will spawn.
+///
+/// Resolution is **deterministic** and never relies on the daemon process's
+/// ambient `PATH`: a packaged/fleet daemon runs with a `PATH` that carries zfs,
+/// btrfs and coreutils but no directory holding the host helper, so a bare-name
+/// spawn could only ever `ENOENT` (the Linux facet of the Windows
+/// `locate_host_binary` defect — see
+/// `issues/2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-never-launches-the-host-...`).
+///
+/// Order, first existing candidate wins:
+///   1. `$AGENTHARBORFS_FUSE_HOST_BIN` — operator/dev override. When it is set
+///      but does not name an executable we return an error naming it, rather
+///      than silently searching on, so the mistake is reported.
+///   2. Beside the running daemon (`current_exe()`'s directory). On Linux
+///      `current_exe()` resolves `/proc/self/exe` to the *real* binary, so this
+///      is the daemon's own build/install directory whether it was reached
+///      through a symlink (a `symlinkJoin` bundle) or not. The dev build puts
+///      `ah-fs-snapshots-daemon` and `agentharborfs-fuse-host` side by side in
+///      the same cargo target profile directory, and the packaged daemon ships
+///      the host beside it, so this leg serves both.
+///   3. A sibling `../libexec/agentharborfs-fuse-host` and
+///      `../libexec/agent-harbor/agentharborfs-fuse-host` — the documented
+///      install layout (the activation-store upgrade tests stage the host at
+///      `libexec/agentharborfs-fuse-host`; the remote-session daemon is shipped
+///      under `libexec/agent-harbor/`).
+///   4. When the daemon runs as a test binary (`current_exe()` under `deps/`),
+///      the profile directory one level up — where `cargo build` drops the
+///      stable copy of a sibling artifact.
+fn locate_host_bin() -> Result<PathBuf, String> {
+    if let Some(value) = std::env::var_os("AGENTHARBORFS_FUSE_HOST_BIN") {
+        let explicit = PathBuf::from(value);
+        if is_executable_file(&explicit) {
+            return Ok(explicit);
+        }
+        return Err(format!(
+            "AGENTHARBORFS_FUSE_HOST_BIN does not name an executable file: {}",
+            explicit.display()
+        ));
+    }
+
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let candidates = host_bin_candidates(exe_dir.as_deref());
+    if let Some(found) = candidates.iter().find(|c| is_executable_file(c)) {
+        return Ok(found.clone());
+    }
+
+    Err(format!(
+        "{DEFAULT_HOST_BIN} not found. Set AGENTHARBORFS_FUSE_HOST_BIN to its \
+         path, or install it beside the daemon ({}) or under a sibling \
+         libexec/. Searched: {candidates:?}. For a source/dev tree build it \
+         with: cargo build -p agentharborfs-fuse-host.",
+        exe_dir
+            .as_deref()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "<current_exe unavailable>".to_string()),
+    ))
+}
+
+/// Pure path-search for the host binary, factored out of [`locate_host_bin`] so
+/// the search order can be unit-tested without touching the real
+/// `current_exe()` or filesystem. `exe_dir` is the directory of the running
+/// daemon (`None` when `current_exe()` is unavailable).
+fn host_bin_candidates(exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        // Beside the daemon: dev cargo target profile dir, and the packaged
+        // bundle that ships the host next to `ah-fs-snapshots-daemon`.
+        candidates.push(dir.join(DEFAULT_HOST_BIN));
+        // Documented install layout: daemon in `bin/`, host in a sibling
+        // `libexec/` (directly, and under the `agent-harbor/` subdir the
+        // remote-session daemon already uses).
+        if let Some(prefix) = dir.parent() {
+            candidates.push(prefix.join("libexec").join(DEFAULT_HOST_BIN));
+            candidates.push(prefix.join("libexec").join("agent-harbor").join(DEFAULT_HOST_BIN));
+        }
+        // A daemon test binary lives in `<profile>/deps/`; the stable sibling
+        // copy sits one level up in `<profile>/`.
+        if dir.file_name().is_some_and(|name| name == "deps") {
+            if let Some(profile_dir) = dir.parent() {
+                candidates.push(profile_dir.join(DEFAULT_HOST_BIN));
+            }
+        }
+    }
+    candidates
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
@@ -844,6 +967,10 @@ struct FuseSupervisorContext {
     shutdown: CancellationToken,
     log_level: String,
     mount_point: PathBuf,
+    /// The `agentharborfs-fuse-host` binary resolved up front by
+    /// [`AgentHarborFsFuseManager::mount`]; the supervisor spawns exactly this
+    /// path and never re-resolves by ambient `PATH`.
+    host_bin: PathBuf,
     #[cfg(target_os = "linux")]
     tmpfs_mount: Option<TmpfsMount>,
 }
@@ -857,10 +984,10 @@ async fn supervisor_loop(context: FuseSupervisorContext) {
         shutdown,
         log_level,
         mount_point,
+        host_bin,
         #[cfg(target_os = "linux")]
         mut tmpfs_mount,
     } = context;
-    let host_bin = host_bin_from_env();
     let control_path = mount_point.join(".agentharborfs").join("control");
     let mut backoff = BACKOFF_MIN;
     let mut restart_count = 0u32;
@@ -1771,6 +1898,288 @@ async fn run_umount_with_timeout(
     }
 }
 
+/// Reap AgentHarborFS FUSE state left behind when a host died without an
+/// orderly teardown — a daemon crash, an idle-exit (`--idle-exit-after`), or an
+/// OOM kill. The supervisor's own cleanup retries "until gone", so it cannot run
+/// at all once the daemon process is gone; nothing else reaps the residue, and
+/// it persists across daemon restarts (issue
+/// `2026-11-17-agentharborfs-fuse-leaks-orphaned-mounts-and-stale-runtime-state-...`).
+///
+/// Called once at daemon startup. Two independent sweeps:
+///   1. **Dead mount points.** Every `agentharborfs-*` FUSE mount whose endpoint
+///      reports `ENOTCONN` ("transport endpoint is not connected") and which no
+///      live process serves is lazily unmounted (`fusermount -u -z`) and its
+///      now-empty mount-point directory removed. A mount whose host still
+///      answers is never `ENOTCONN`, so a live session's mount is never touched.
+///   2. **Stale runtime status.** This daemon's own `status.json`, if a previous
+///      instance left it in a non-terminal state (`starting`/`running`/
+///      `backing-off`) whose mount is gone and whose pid is dead, is rewritten to
+///      a terminal `failed` with `restart_count` reset — so `ah health` and
+///      status queries stop reporting a host that is not there. A min-age guard
+///      protects a status a concurrent instance may be mid-write on.
+#[cfg(target_os = "linux")]
+pub async fn reap_stale_agentharborfs_mounts() {
+    let runtime_root = runtime_dir_from_env();
+    for mount_point in agentharborfs_fuse_mount_points() {
+        if !mount_is_dead_endpoint(&mount_point) {
+            // Live or responsive mount: not ours to reap.
+            continue;
+        }
+        if mount_point_has_live_host(&mount_point) {
+            // A process still references it; leave it to that process's own
+            // teardown rather than racing it.
+            continue;
+        }
+        info!(
+            operation = "fuse_reap_stale_mount",
+            mount_point = %mount_point.display(),
+            "Reaping orphaned AgentHarborFS FUSE mount (transport endpoint not connected, no owning host)"
+        );
+        lazy_unmount_and_remove(&mount_point).await;
+    }
+
+    reap_stale_runtime_status(&runtime_root);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn reap_stale_agentharborfs_mounts() {}
+
+/// Parse `/proc/self/mountinfo` for AgentHarborFS FUSE mount points.
+///
+/// The `mountinfo` format places the mount point at field index 4 and, after a
+/// ` - ` separator, the filesystem type and mount source. An AgentHarborFS FUSE
+/// mount has source `agentharborfs` (fstype `fuse.agentharborfs` or a bare
+/// `fuse`) and a mount-point basename beginning with `agentharborfs-`. See
+/// <https://www.kernel.org/doc/Documentation/filesystems/proc.txt> §3.5.
+#[cfg(target_os = "linux")]
+fn agentharborfs_fuse_mount_points() -> Vec<PathBuf> {
+    let Ok(contents) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    let mut points = Vec::new();
+    for line in contents.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split(' ').collect();
+        let Some(raw_mount_point) = left_fields.get(4) else {
+            continue;
+        };
+        let mut right_fields = right.split(' ');
+        let fstype = right_fields.next().unwrap_or("");
+        let source = right_fields.next().unwrap_or("");
+        if !fstype.starts_with("fuse") {
+            continue;
+        }
+        if fstype != "fuse.agentharborfs" && source != "agentharborfs" {
+            continue;
+        }
+        let mount_point = PathBuf::from(unescape_mountinfo(raw_mount_point));
+        let is_agentharborfs = mount_point
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(AGENTHARBORFS_MOUNT_PREFIX));
+        if is_agentharborfs {
+            points.push(mount_point);
+        }
+    }
+    points
+}
+
+/// Decode the octal escapes `/proc/self/mountinfo` uses for space (`\040`),
+/// tab (`\011`), newline (`\012`) and backslash (`\134`).
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut bytes = raw.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b == b'\\' {
+            let d0 = bytes.peek().copied();
+            if let Some(d0) = d0 {
+                if (b'0'..=b'7').contains(&d0) {
+                    // Consume exactly three octal digits.
+                    let mut digits = [d0, 0, 0];
+                    bytes.next();
+                    let mut ok = true;
+                    for slot in digits.iter_mut().skip(1) {
+                        match bytes.peek().copied() {
+                            Some(d) if (b'0'..=b'7').contains(&d) => {
+                                *slot = d;
+                                bytes.next();
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let val =
+                            (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
+                        out.push(val as char);
+                        continue;
+                    }
+                }
+            }
+            out.push('\\');
+            continue;
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Whether accessing `mount_point` fails with `ENOTCONN` — the signature of a
+/// FUSE mount whose host has died and severed the `/dev/fuse` connection. A live
+/// host answers `statfs`, so this is never true for a healthy mount.
+#[cfg(target_os = "linux")]
+fn mount_is_dead_endpoint(mount_point: &Path) -> bool {
+    match std::fs::metadata(mount_point) {
+        Ok(_) => false,
+        Err(err) => err.raw_os_error() == Some(libc::ENOTCONN),
+    }
+}
+
+/// Whether any live process has `mount_point` in its command line — i.e. a host
+/// still (or again) owns it. A conservative guard layered on top of the
+/// `ENOTCONN` check so the reaper never races a host that is being (re)started.
+#[cfg(target_os = "linux")]
+fn mount_point_has_live_host(mount_point: &Path) -> bool {
+    let needle = mount_point.as_os_str().as_bytes();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let cmdline_path = entry.path().join("cmdline");
+        let Ok(cmdline) = std::fs::read(&cmdline_path) else {
+            continue;
+        };
+        // cmdline is NUL-separated argv; a substring match over the raw bytes
+        // finds the mount point whichever argument carries it.
+        if cmdline.windows(needle.len()).any(|window| window == needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lazily unmount a dead FUSE mount and remove its now-empty mount-point
+/// directory. `fusermount -u -z` detaches the mount immediately and frees the
+/// kernel entry once the last reference is dropped, which is the only unmount
+/// that reliably clears an `ENOTCONN` endpoint without blocking.
+#[cfg(target_os = "linux")]
+async fn lazy_unmount_and_remove(mount_point: &Path) {
+    match run_umount("fusermount", &["-u", "-z"], mount_point).await {
+        Ok(()) => {}
+        Err(error) => {
+            // `umount -l` is the fallback when fusermount is unavailable.
+            if let Err(error2) = run_umount("umount", &["-l"], mount_point).await {
+                warn!(
+                    mount_point = %mount_point.display(),
+                    %error,
+                    fallback_error = %error2,
+                    "could not unmount orphaned AgentHarborFS FUSE mount; leaving the mount-point directory in place"
+                );
+                return;
+            }
+        }
+    }
+    // Only remove the directory once the mount is gone, and only if empty; a
+    // non-empty directory is not ours to delete.
+    if let Err(error) = std::fs::remove_dir(mount_point) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            debug!(
+                mount_point = %mount_point.display(),
+                %error,
+                "orphaned AgentHarborFS mount unmounted; mount-point directory not removed"
+            );
+        }
+    }
+}
+
+/// Rewrite this daemon's own `status.json` to a terminal `failed` state when a
+/// previous instance left it non-terminal for a dead host. Best effort: a
+/// status that cannot be read or parsed is left untouched.
+#[cfg(target_os = "linux")]
+fn reap_stale_runtime_status(runtime_root: &Path) {
+    let status_path = runtime_root.join("status.json");
+    let Ok(meta) = std::fs::metadata(&status_path) else {
+        return;
+    };
+    // Min-age guard: do not touch a status a concurrent/just-started instance
+    // may be mid-write on.
+    if let Ok(modified) = meta.modified() {
+        if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+            if age < STALE_RUNTIME_MIN_AGE {
+                return;
+            }
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&status_path) else {
+        return;
+    };
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let state = doc.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    let is_non_terminal = matches!(
+        state,
+        "starting" | "running" | "backing-off" | "backing_off"
+    );
+    if !is_non_terminal {
+        return;
+    }
+    // Only reap when the recorded mount is actually gone and the recorded pid is
+    // not a live process — otherwise a live host still owns this status.
+    let mount_point = doc.get("mount_point").and_then(|v| v.as_str()).unwrap_or("");
+    if !mount_point.is_empty() && mount_is_live(Path::new(mount_point)) {
+        return;
+    }
+    let pid = doc.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+    if pid != 0 && pid_is_live(pid) {
+        return;
+    }
+    info!(
+        operation = "fuse_reap_stale_status",
+        status_path = %status_path.display(),
+        previous_state = %state,
+        "Clearing stale AgentHarborFS runtime status left by a dead host"
+    );
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("state".into(), serde_json::json!("failed"));
+        obj.insert("pid".into(), serde_json::json!(0));
+        obj.insert("restart_count".into(), serde_json::json!(0));
+        obj.insert(
+            "last_error".into(),
+            serde_json::json!("reaped at daemon startup: host died without teardown"),
+        );
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&doc) {
+        let _ = std::fs::write(&status_path, serialized);
+    }
+    // Drop the stale pid file so nothing reads a dead pid as live.
+    let pid_path = runtime_root.join("agentharborfs-fuse-host.pid");
+    let _ = std::fs::remove_file(pid_path);
+}
+
+/// Whether `mount_point` is a live (responsive) mount: it exists and does not
+/// report `ENOTCONN`.
+#[cfg(target_os = "linux")]
+fn mount_is_live(mount_point: &Path) -> bool {
+    std::fs::metadata(mount_point).is_ok()
+}
+
+/// Whether process `pid` currently exists.
+#[cfg(target_os = "linux")]
+fn pid_is_live(pid: u64) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
 async fn wait_backoff(delay: Duration, shutdown: &CancellationToken) -> bool {
     tokio::select! {
         _ = shutdown.cancelled() => true,
@@ -2149,6 +2558,151 @@ while true; do sleep 1; done
         match old_dev_mode {
             Some(value) => std::env::set_var("AH_DEV_MODE", value),
             None => std::env::remove_var("AH_DEV_MODE"),
+        }
+    }
+
+    #[test]
+    fn host_bin_candidates_search_sibling_then_libexec() {
+        let exe_dir = PathBuf::from("/opt/agent-harbor/bin");
+        let candidates = host_bin_candidates(Some(&exe_dir));
+        // The daemon's own directory (a dev cargo-target profile dir, or a
+        // bundle that ships the host beside the daemon) comes first.
+        assert_eq!(candidates[0], exe_dir.join("agentharborfs-fuse-host"));
+        // Then the documented install layout: a sibling libexec/, directly and
+        // under agent-harbor/.
+        assert!(
+            candidates.contains(&PathBuf::from(
+                "/opt/agent-harbor/libexec/agentharborfs-fuse-host"
+            )),
+            "libexec sibling missing: {candidates:?}"
+        );
+        assert!(
+            candidates.contains(&PathBuf::from(
+                "/opt/agent-harbor/libexec/agent-harbor/agentharborfs-fuse-host"
+            )),
+            "libexec/agent-harbor sibling missing: {candidates:?}"
+        );
+        // It never consults the ambient PATH.
+        assert!(
+            !candidates.iter().any(|c| c == Path::new("agentharborfs-fuse-host")),
+            "resolution must not fall back to a bare PATH name: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn host_bin_candidates_adds_profile_dir_for_test_binary() {
+        // A daemon test binary lives in `<profile>/deps/`; the stable sibling
+        // copy of the host sits one level up.
+        let exe_dir = PathBuf::from("/work/target/debug/deps");
+        let candidates = host_bin_candidates(Some(&exe_dir));
+        assert!(
+            candidates.contains(&PathBuf::from("/work/target/debug/agentharborfs-fuse-host")),
+            "profile-dir fallback missing for a deps/ test binary: {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn host_bin_candidates_empty_without_exe_dir() {
+        assert!(host_bin_candidates(None).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unescape_mountinfo_decodes_octal_escapes() {
+        // mountinfo escapes space as \040, tab as \011, backslash as \134.
+        assert_eq!(
+            unescape_mountinfo("/run/user/1003/agentharborfs-a\\040b"),
+            "/run/user/1003/agentharborfs-a b"
+        );
+        assert_eq!(unescape_mountinfo("/plain/path"), "/plain/path");
+        assert_eq!(unescape_mountinfo("a\\134b"), "a\\b");
+        // A lone backslash that is not a valid octal escape is preserved.
+        assert_eq!(unescape_mountinfo("a\\b"), "a\\b");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_stale_runtime_status_rewrites_dead_nonterminal_status() {
+        let dir = tempdir().expect("create runtime dir");
+        let status_path = dir.path().join("status.json");
+        let pid_path = dir.path().join("agentharborfs-fuse-host.pid");
+        // A non-terminal status for a mount that does not exist and pid 0 — the
+        // exact residue the issue reports (state "starting", pid 0).
+        fs::write(
+            &status_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "state": "starting",
+                "mount_point": "/run/user/1003/agentharborfs-does-not-exist-deadbeef",
+                "pid": 0,
+                "restart_count": 1,
+                "backstore": "Overlay(lower_root=/x)"
+            }))
+            .unwrap(),
+        )
+        .expect("write status.json");
+        fs::write(&pid_path, "0").expect("write pid file");
+        // Backdate past the min-age guard.
+        let old = std::time::SystemTime::now() - (STALE_RUNTIME_MIN_AGE + Duration::from_secs(60));
+        filetime_set(&status_path, old);
+
+        reap_stale_runtime_status(dir.path());
+
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            rewritten["state"], "failed",
+            "status not transitioned: {rewritten}"
+        );
+        assert_eq!(
+            rewritten["restart_count"], 0,
+            "restart_count not reset: {rewritten}"
+        );
+        // The recorded mount_point is preserved for debugging.
+        assert_eq!(
+            rewritten["mount_point"],
+            "/run/user/1003/agentharborfs-does-not-exist-deadbeef"
+        );
+        assert!(!pid_path.exists(), "stale pid file not removed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_stale_runtime_status_spares_young_status() {
+        let dir = tempdir().expect("create runtime dir");
+        let status_path = dir.path().join("status.json");
+        fs::write(
+            &status_path,
+            serde_json::json!({ "state": "starting", "mount_point": "", "pid": 0 }).to_string(),
+        )
+        .expect("write status.json");
+        // Freshly written (within the min-age guard): a concurrent instance may
+        // still be mid-write, so the reaper must not touch it.
+        reap_stale_runtime_status(dir.path());
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&status_path).unwrap()).unwrap();
+        assert_eq!(
+            doc["state"], "starting",
+            "a young status must be left alone: {doc}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn filetime_set(path: &Path, when: std::time::SystemTime) {
+        // Set both atime and mtime via libc utimes, so the min-age guard sees
+        // the backdated mtime without pulling in an extra dev-dependency.
+        use std::os::unix::ffi::OsStrExt;
+        let secs = when
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let tv = libc::timeval {
+            tv_sec: secs,
+            tv_usec: 0,
+        };
+        let times = [tv, tv];
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        unsafe {
+            libc::utimes(cpath.as_ptr(), times.as_ptr());
         }
     }
 }

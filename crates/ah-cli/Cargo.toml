@@ -94,7 +94,7 @@ sha1 = "0.10"
 ah-credential-broker = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }
+nix = { workspace = true, features = ["fs", "ioctl", "net", "term", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 ah-sandbox-windows = { workspace = true }

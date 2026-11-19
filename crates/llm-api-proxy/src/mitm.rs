@@ -85,7 +85,7 @@ use crate::request_shield::{
 use crate::response_rehydrate::{ResponseRehydrator, StreamingRehydrator};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RESPONSE_SUMMARY_BYTES: usize = 64 * 1024;
 
 /// Route for one intercepted origin host.
@@ -775,9 +775,22 @@ pub(crate) fn decide_connect(
     target: &str,
     policy: ConnectPolicy,
 ) -> Result<ConnectDecision> {
+    decide_connect_with(|host| routes.contains_key(host), target, policy)
+}
+
+/// [`decide_connect`] for a listener whose routed hosts are not a
+/// [`MitmRoute`] table: `is_routed` answers for the target's normalized host
+/// ([`connect_authority_host`]). The SaaS connector egress broker
+/// (`crate::connector_broker`) routes exactly the hosts its bound connectors
+/// allow, under [`ConnectPolicy::DenyUnrouted`].
+pub(crate) fn decide_connect_with(
+    is_routed: impl Fn(&str) -> bool,
+    target: &str,
+    policy: ConnectPolicy,
+) -> Result<ConnectDecision> {
     let host = connect_authority_host(target)
         .ok_or_else(|| anyhow!("CONNECT target is not host:port: {}", target))?;
-    Ok(if routes.contains_key(&host) {
+    Ok(if is_routed(&host) {
         ConnectDecision::Intercept
     } else {
         match policy {
@@ -830,33 +843,8 @@ impl MitmInterceptor {
 
         let subject_names =
             config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
-        let server_cert = issue_server_certificate(ca_cert_pem, ca_key_pem, &subject_names)
-            .context("issue MITM listener certificate")?;
-        let ca_der = first_pem_cert_der(ca_cert_pem).context("decode CA cert PEM")?;
-
-        let mut tls_config =
-            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .context("configure MITM TLS protocol versions")?
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![
-                        CertificateDer::from(server_cert.cert_der),
-                        CertificateDer::from(ca_der),
-                    ],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
-                )
-                .context("build MITM TLS server config")?;
-        // Advertise both protocols by default. Some provider clients, especially
-        // modern Node and Rust stacks, request h2 explicitly and will fail the TLS
-        // handshake if the MITM endpoint does not negotiate it. The launcher can
-        // opt specific agents down to HTTP/1.1-only when their h2 streaming path
-        // does not complete cleanly through the raw MITM.
-        tls_config.alpn_protocols = if config.enable_http2 {
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        } else {
-            vec![b"http/1.1".to_vec()]
-        };
+        let tls_config =
+            single_ca_server_config(ca_cert_pem, ca_key_pem, &subject_names, config.enable_http2)?;
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
         // The writer is constructed from a value whose only producer requires the
@@ -3015,6 +3003,49 @@ fn multi_ca_server_config(
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(MultiCaCertResolver { entries }));
     // Same ALPN policy as the single-CA config.
+    tls_config.alpn_protocols = if enable_http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Ok(tls_config)
+}
+
+/// The interception TLS server config of a listener whose hosts are all
+/// signed under one CA: one leaf naming every one of `subject_names`, served
+/// with the CA certificate as its chain.
+///
+/// Shared by the LLM capture listener ([`MitmInterceptor`]) and the SaaS
+/// connector egress broker (`crate::connector_broker`), so both present the
+/// same certificate shape to the clients that trust their CA.
+pub(crate) fn single_ca_server_config(
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    subject_names: &[String],
+    enable_http2: bool,
+) -> Result<ServerConfig> {
+    let server_cert = issue_server_certificate(ca_cert_pem, ca_key_pem, subject_names)
+        .context("issue MITM listener certificate")?;
+    let ca_der = first_pem_cert_der(ca_cert_pem).context("decode CA cert PEM")?;
+
+    let mut tls_config =
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .context("configure MITM TLS protocol versions")?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(server_cert.cert_der),
+                    CertificateDer::from(ca_der),
+                ],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
+            )
+            .context("build MITM TLS server config")?;
+    // Advertise both protocols by default. Some provider clients, especially
+    // modern Node and Rust stacks, request h2 explicitly and will fail the TLS
+    // handshake if the MITM endpoint does not negotiate it. The launcher can
+    // opt specific agents down to HTTP/1.1-only when their h2 streaming path
+    // does not complete cleanly through the raw MITM.
     tls_config.alpn_protocols = if enable_http2 {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
@@ -5431,7 +5462,7 @@ fn grok_responses_event_path(path: &str) -> bool {
         || path.starts_with("/rpc/responses/") && path.ends_with("/events")
 }
 
-fn origin_form_target(target: &str) -> String {
+pub(crate) fn origin_form_target(target: &str) -> String {
     let Ok(url) = reqwest::Url::parse(target) else {
         return target.to_string();
     };
@@ -5507,7 +5538,7 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn should_forward_request_header(name: &str) -> bool {
+pub(crate) fn should_forward_request_header(name: &str) -> bool {
     if name.starts_with(':') {
         return false;
     }
@@ -5533,7 +5564,7 @@ fn should_forward_request_header(name: &str) -> bool {
     )
 }
 
-fn should_forward_response_header(name: &str) -> bool {
+pub(crate) fn should_forward_response_header(name: &str) -> bool {
     if name.starts_with(':') {
         return false;
     }

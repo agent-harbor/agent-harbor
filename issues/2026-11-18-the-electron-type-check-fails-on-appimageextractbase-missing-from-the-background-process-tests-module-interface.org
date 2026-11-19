@@ -1,0 +1,39 @@
+#+TITLE: The Electron type check fails on appImageExtractBase missing from the background-process test's module interface
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =agents= =546de4d911= (the SP1 site-packs change set, which does not touch the file); the test line came with =7629a2447b= (BPP-M2i)
+  :area: electron-app/src/main/__tests__/background-process.test.ts
+  :END:
+
+* Observed
+
+  =tsc --noEmit= in =electron-app= reports, besides the two errors of
+  =issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org=:
+
+  #+begin_example
+  src/main/__tests__/background-process.test.ts(469,21): error TS2339: Property 'appImageExtractBase' does not exist on type 'BackgroundProcessModule'.
+  #+end_example
+
+  The test calls =module.appImageExtractBase(...)=, which
+  =electron-app/src/main/background-process.ts= exports, but the test's own
+  =BackgroundProcessModule= interface (line 34), through which it types the
+  dynamically imported module, does not declare it. The test still runs (the
+  function exists at run time); only the type check fails.
+
+* Expected
+
+  Not specified. Proposed: =tsc --noEmit= is clean on the mainline, so a new
+  type error is not hidden behind an already non-zero exit.
+
+* Fix
+
+  Declare =appImageExtractBase(environment: NodeJS.ProcessEnv): string;= in
+  the test's =BackgroundProcessModule= interface.
+
+* Related
+
+  issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org
+  (the other two errors of the same gate).

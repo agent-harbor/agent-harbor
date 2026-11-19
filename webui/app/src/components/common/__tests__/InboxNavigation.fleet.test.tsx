@@ -133,7 +133,7 @@ describe('the inbox in the status bar (operator, 2026-11-18)', () => {
     // The accessible names and the shortcuts' hints stay.
     expect(screen.getByTestId('inbox-prev').getAttribute('aria-label')).toBe('Previous inbox item');
     expect(screen.getByTestId('inbox-next').getAttribute('title')).toBe(
-      'Next item waiting for you (])',
+      'Next item waiting for you (Alt+])',
     );
   });
 });

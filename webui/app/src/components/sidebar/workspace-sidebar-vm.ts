@@ -46,7 +46,13 @@ import {
 import { sortByLastActivity } from '../../lib/chat-history-time';
 import type { StepUpRequirement } from '../../lib/data-access';
 import { HOME_PATH, INITIATIVES_SHOWN, conversationPath } from '../../pages/home/config';
-import { buildHomeTree, type HomeTree, type SessionNode } from '../../pages/home/home-tree';
+import {
+  buildHomeTree,
+  calmBranchOrder,
+  type BranchOrderState,
+  type HomeTree,
+  type SessionNode,
+} from '../../pages/home/home-tree';
 import {
   HistoryReadRefused,
   type ChatHistorySessionItemDto,
@@ -87,6 +93,8 @@ export interface WorkspaceSidebarOptions {
   fullWidth?: Accessor<boolean>;
   /** The sidebar's page is on screen: only then does it read (a warm task page does not). */
   active?: Accessor<boolean>;
+  /** Rows whose sub-tree starts collapsed (their sub-session count's key; a story's). */
+  initialCollapsed?: readonly string[];
 }
 
 /** One entry of the History group. */
@@ -138,7 +146,10 @@ export function createWorkspaceSidebarVM(
   const [loaded, setLoaded] = createSignal(false);
   const [error, setError] = createSignal<string>();
 
-  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
+  // The rows whose sub-tree is collapsed (every row starts expanded).
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(
+    new Set(options.initialCollapsed ?? []),
+  );
   const [historyOpen, setHistoryOpen] = createSignal(false);
   const [allInitiatives, setAllInitiatives] = createSignal(false);
   const urlQuery = services.urlQuery;
@@ -197,19 +208,20 @@ export function createWorkspaceSidebarVM(
   const [view, setView] = createStore<{ tree: HomeTree }>({
     tree: buildHomeTree({ conversations: [], initiatives: [], sessions: [] }),
   });
-  createEffect(() =>
-    setView(
-      'tree',
-      reconcile(
-        buildHomeTree({
-          conversations: conversations() ?? [],
-          initiatives: initiatives() ?? [],
-          sessions: sessions() ?? [],
-        }),
-        { key: 'id', merge: true },
-      ),
-    ),
-  );
+  // The Active branches keep their order between reads (calmBranchOrder): a
+  // re-sort waits for BRANCH_RESORT_MS, or for a row's inbox priority to change.
+  let branchOrder: BranchOrderState | null = null;
+  createEffect(() => {
+    const built = buildHomeTree({
+      conversations: conversations() ?? [],
+      initiatives: initiatives() ?? [],
+      sessions: sessions() ?? [],
+      ...(services.inboxPriority ? { inboxPriority: services.inboxPriority } : {}),
+    });
+    const calm = calmBranchOrder(built.initiatives, branchOrder, (services.now ?? Date.now)());
+    branchOrder = calm.state;
+    setView('tree', reconcile({ ...built, initiatives: calm.rows }, { key: 'id', merge: true }));
+  });
   const tree = () => view.tree;
 
   // The History group's search: the history list follows the query once typing pauses.
@@ -369,10 +381,10 @@ export function createWorkspaceSidebarVM(
     /** The new-conversation entry is what the page shows. */
     newSelected: () => selection()?.kind === 'new',
 
-    /** A row shows its nested sessions (its count pill was pressed). */
-    isExpanded: (key: string) => expanded().has(key),
+    /** A row shows its sub-tree (expanded unless its count was pressed to collapse it). */
+    isExpanded: (key: string) => !collapsed().has(key),
     toggleExpanded: (key: string) =>
-      setExpanded(prev => {
+      setCollapsed(prev => {
         const next = new Set(prev);
         if (next.has(key)) next.delete(key);
         else next.add(key);

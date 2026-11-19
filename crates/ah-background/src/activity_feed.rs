@@ -21,13 +21,16 @@ use std::{
     time::Duration,
 };
 
+use ah_rest_api_contract::tray_traffic::{
+    TRAY_ACTIVITY_PATH, TRAY_CLIENT_HEADER, TRAY_CLIENT_VALUE,
+};
 use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 
 use crate::{
     tray::TrayUpdate,
     tray_activity::{ExecutorActivity, TrayActivity},
-    tray_feedback::{FeedbackEntry, diff_feedback, parse_tray_feedback_feed},
+    tray_feedback::{FeedbackEntry, parse_tray_feedback_feed},
 };
 
 /// How often to look for a daemon while none is running.
@@ -40,7 +43,7 @@ const REFUSED_DELAY: Duration = Duration::from_secs(60);
 /// The daemon sends a keep-alive every 15s; silence well past that means the
 /// connection is gone.
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
-const TOKENS_PATH: &str = "/api/v1/metrics/tokens";
+const TOKENS_PATH: &str = TRAY_ACTIVITY_PATH;
 
 /// Wire shape of one frame (`crates/ah-rest-server/src/tray_metrics.rs`).
 #[derive(Debug, Deserialize)]
@@ -195,7 +198,8 @@ fn open_get(
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: {accept}\r\n\
-         Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+         Cache-Control: no-cache\r\n{TRAY_CLIENT_HEADER}: {TRAY_CLIENT_VALUE}\r\n\
+         Connection: close\r\n\r\n"
     )?;
 
     let mut reader = BufReader::new(stream);
@@ -273,17 +277,84 @@ fn fetch_tray_feedback(host: &str, port: u16) -> Result<Vec<FeedbackEntry>, Feed
     Ok(parse_tray_feedback_feed(&json)?)
 }
 
+/// Most request ids the announced-requests record keeps; the oldest go first.
+const ANNOUNCED_RECORD_LIMIT: usize = 500;
+
+/// The feedback requests this machine's tray has already announced, kept in a
+/// file so a daemon restart or a Tier 1 restart does not announce them again
+/// (operator decision Q18 of 2026-11-18: remember announced request ids and
+/// announce only new ones).
+struct AnnouncedRequests {
+    path: PathBuf,
+    ids: Vec<String>,
+}
+
+impl AnnouncedRequests {
+    /// Load the record at `path`; a missing or unreadable file is an empty
+    /// record (the worst case is one repeated announcement).
+    fn load(path: PathBuf) -> Self {
+        let ids = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<Vec<String>>(&text).unwrap_or_else(|err| {
+                crate::write_diagnostic(format_args!(
+                    "ah-background announced-requests record {} is unreadable: {err}",
+                    path.display()
+                ));
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+        Self { path, ids }
+    }
+
+    /// The live requests of `entries` not announced before. They are recorded
+    /// (and the record saved) before the caller announces them, so a crash
+    /// between the two loses an announcement rather than repeating one.
+    fn take_new(&mut self, entries: &[FeedbackEntry]) -> Vec<FeedbackEntry> {
+        let new: Vec<FeedbackEntry> = entries
+            .iter()
+            .filter(|entry| entry.live && !self.ids.contains(&entry.feedback_id))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return new;
+        }
+        self.ids.extend(new.iter().map(|entry| entry.feedback_id.clone()));
+        let excess = self.ids.len().saturating_sub(ANNOUNCED_RECORD_LIMIT);
+        self.ids.drain(..excess);
+        if let Err(err) = self.save() {
+            crate::write_diagnostic(format_args!(
+                "ah-background could not save {}: {err:#}",
+                self.path.display()
+            ));
+        }
+        new
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&self.ids)?)?;
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
 /// Keep the tray's feedback requests current while the daemon runs: the menu
-/// gets every change, and `notify` is called for each newly announced
-/// request. The list empties when the daemon goes away.
+/// gets every change, and `notify` is called for each request not announced
+/// before, per the record at `announced_path` (which outlives this process).
+/// The list empties when the daemon goes away.
 pub fn spawn_feedback_feed(
     pid_file: PathBuf,
+    announced_path: PathBuf,
     updates: mpsc::Sender<TrayUpdate>,
     notify: impl Fn(&FeedbackEntry) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("ah-background-feedback-feed".to_owned())
         .spawn(move || {
+            let mut announced = AnnouncedRequests::load(announced_path);
             let mut entries: Vec<FeedbackEntry> = Vec::new();
             loop {
                 let next = match running_daemon_rest_endpoint(&pid_file) {
@@ -302,7 +373,7 @@ pub fn spawn_feedback_feed(
                 };
                 if let Some(next) = next {
                     if next != entries {
-                        for entry in diff_feedback(&entries, &next).announced {
+                        for entry in announced.take_new(&next) {
                             notify(&entry);
                         }
                         entries = next;

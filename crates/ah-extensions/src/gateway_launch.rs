@@ -148,6 +148,58 @@ pub enum GatewayLaunchError {
         /// What routes the launch's LLM traffic around the shielding proxy.
         why: String,
     },
+    /// A `third_party_no_store` session enables connectors that declare
+    /// credentials ([`refuse_credentialed_connectors_in_third_party_session`]).
+    #[error(
+        "refusing to launch: this is a third_party_no_store session (a third-party grant is in \
+         force), and connector(s) {connectors:?} declare credentials. A connector credential \
+         reaches a session only through the egress broker, and the broker the launcher runs \
+         shares the launcher's uid, which a third-party session must not trust with the secret; \
+         connector credentials in such sessions wait for the out-of-uid credential broker to \
+         serve connector hosts (Department SaaS Connectors M8). Launch without these \
+         connectors, or in a trusted-local session"
+    )]
+    CredentialedConnectorInThirdPartySession {
+        /// The connector Extensions that declare at least one credential, in
+        /// launch order.
+        connectors: Vec<String>,
+    },
+}
+
+/// Refuse a `third_party_no_store` session that enables a connector declaring
+/// credentials, whatever its tool tiers (`specs/Department-SaaS-Connectors.md`
+/// § "Vault Sealing & OAuth2 Flows", item 3; operator decision F3).
+///
+/// Every connector credential is brokered (decision G), and the broker
+/// decision F chose runs beside the launcher under the launcher's uid. A
+/// session under a third-party grant must not have its credentials held at
+/// that uid, so until the out-of-uid broker serves connector hosts (M8) such
+/// a session cannot be given a connector credential at all: today's launch
+/// would put the secret into the sandbox in cleartext, and a brokered launch
+/// would trust the wrong process with it. Both launch paths call this before
+/// anything is translated, materialized or injected. Connectors without
+/// credentials, non-connector Extensions, and every connector in a
+/// trusted-local session are allowed.
+pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    grant: ThirdPartyGrantPresence,
+) -> Result<(), GatewayLaunchError> {
+    if grant == ThirdPartyGrantPresence::Absent {
+        return Ok(());
+    }
+    let mut connectors: Vec<String> = Vec::new();
+    for (name, manifest) in manifests {
+        if manifest.connector_policy.is_some()
+            && !manifest.credentials.is_empty()
+            && !connectors.iter().any(|known| known == name)
+        {
+            connectors.push(name.to_string());
+        }
+    }
+    if connectors.is_empty() {
+        return Ok(());
+    }
+    Err(GatewayLaunchError::CredentialedConnectorInThirdPartySession { connectors })
 }
 
 /// Refuse a launch whose connectors declare `shield_patterns` when its LLM
@@ -610,6 +662,49 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// Operator decision F3: under a third-party grant every connector that
+    /// declares a credential is refused, read-only or write-gated, all named;
+    /// a connector without one, and any connector without the grant, is not.
+    #[test]
+    fn a_credentialed_connector_is_refused_in_a_third_party_session() {
+        use crate::test_support::MERCURY_TREASURY_TOML;
+        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let read_only: ExtraManifest =
+            toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
+        let bare: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let set = [
+            ("mercury-brex-treasury", &read_only),
+            ("stripe-plain", &bare),
+            ("stripe-finance", &gated),
+        ];
+        let err = refuse_credentialed_connectors_in_third_party_session(
+            set,
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect_err("credentialed connectors under a grant");
+        assert_eq!(
+            err,
+            GatewayLaunchError::CredentialedConnectorInThirdPartySession {
+                connectors: vec![
+                    "mercury-brex-treasury".to_string(),
+                    "stripe-finance".to_string()
+                ],
+            }
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("third_party_no_store") && message.contains("M8"),
+            "{message}"
+        );
+        refuse_credentialed_connectors_in_third_party_session(
+            [("stripe-plain", &bare)],
+            ThirdPartyGrantPresence::Present,
+        )
+        .expect("a connector without credentials launches under a grant");
+        refuse_credentialed_connectors_in_third_party_session(set, ThirdPartyGrantPresence::Absent)
+            .expect("a trusted-local session is not refused");
     }
 
     #[test]

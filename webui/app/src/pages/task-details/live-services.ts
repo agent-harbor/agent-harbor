@@ -10,6 +10,9 @@
 
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
 
+import { createBrowserVoiceRecorder } from '../../lib/voice/audio-capture';
+import { spendByModelFromSummary, type SessionModelsService } from './session-models';
+
 import { usePlatform } from '../../contexts/PlatformContext';
 import { stepUpRequirement } from '../../lib/data-access';
 import { apiClient } from '../../lib/api.js';
@@ -33,6 +36,30 @@ import {
 } from '../../components/changes-sidebar/changes-client';
 import { withMilestoneReviews } from '../../components/changes-sidebar/milestone-review';
 import type { StepUpRequirement } from '../../lib/data-access';
+import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
+
+/**
+ * The model service in production. The hub has no route yet that lists the
+ * models of an agent software or switches a live session's model
+ * (specs/Agent-Session-Supervision.md names `POST /api/v1/sessions/{id}/model`
+ * and the restart-backed transition; neither is served), so it says it lists
+ * none and the model is plain text; the spend per model is the usage
+ * summary's until a route serves the sub-agents' split.
+ */
+export function createLiveSessionModels(): SessionModelsService {
+  const unavailable = () =>
+    Promise.reject(new Error("This server cannot change a session's model yet"));
+  return {
+    // No route lists the models yet: the model is plain text, not a dialog.
+    available: () => false,
+    catalog: () => Promise.reject(new Error('This server does not list the models yet')),
+    switchModel: unavailable,
+    switchAgent: unavailable,
+    // The per-model table from the usage summary, the cost popup's own source.
+    spendByModel: async sessionId =>
+      spendByModelFromSummary(await apiClient.getSessionUsageSummary(sessionId)),
+  };
+}
 
 /**
  * The sessions terminal links may name (specs/WebUI-Terminal-Links.md
@@ -87,6 +114,18 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       ),
     ),
     terminalLinkDirectory,
+    voice: createBrowserVoiceRecorder(),
+    models: createLiveSessionModels(),
+    // The RAW LLM view and the view switch's availability check: the REST routes.
+    llmTraffic: createApiLlmTrafficServices(apiClient),
+    clipboard: {
+      writeText: async text => {
+        if (typeof navigator === 'undefined' || !navigator.clipboard) {
+          throw new Error('clipboard unavailable');
+        }
+        await navigator.clipboard.writeText(text);
+      },
+    },
     preferences: {
       readCenterView: () => readCenterViewPreference(),
       writeCenterView: view => writeCenterViewPreference(view),

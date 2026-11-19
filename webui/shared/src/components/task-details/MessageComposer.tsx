@@ -237,7 +237,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
 
               {/* Autocomplete dropdown (basic implementation) */}
               <Show when={autocompleteState().isVisible}>
-                <div class="absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-auto rounded border border-bdr bg-surface-card shadow-lg">
+                <div class="popup-surface absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-auto">
                   <For each={autocompleteState().suggestions}>
                     {(suggestion, index) => (
                       <div

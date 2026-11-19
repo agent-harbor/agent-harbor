@@ -126,6 +126,7 @@ test.describe('installDaemonAuthorization', () => {
       'http://127.0.0.1:3001/api/v1/audit/data-sources*',
       'http://127.0.0.1:3001/api/v1/credentials*',
       'http://127.0.0.1:3001/api/v1/notifications*',
+      'http://127.0.0.1:3001/api/v1/proposals*',
     ]);
     // SDS6: the step-up and audit routes take the token too.
     for (const url of [
@@ -172,6 +173,7 @@ test.describe('installDaemonAuthorization', () => {
         'http://127.0.0.1:3001/api/v1/audit/data-sources*',
         'http://127.0.0.1:3001/api/v1/credentials*',
         'http://127.0.0.1:3001/api/v1/notifications*',
+        'http://127.0.0.1:3001/api/v1/proposals*',
       ],
     });
 
@@ -208,6 +210,40 @@ test.describe('installDaemonAuthorization', () => {
       'http://127.0.0.1:3001/api/v1/notificationsx',
       'http://127.0.0.1:3001/api/v1/notification-routes',
       'http://127.0.0.1:3002/api/v1/notifications',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'POST'), url).toBe(false);
+    }
+  });
+
+  // Operator decision Q: the GUI decides a connector proposal with its token,
+  // on the two decision POSTs only, and only from the GUI window. Falsified by
+  // dropping `isProposalDecision` from `isDataEndpointRequest`.
+  test('signs the connector proposal decisions, and no other proposal request', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    const signed = { Authorization: 'AhUiToken invented-gui-token' };
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/proposals/prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B/approve',
+      'http://127.0.0.1:3001/api/v1/proposals/prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B/reject',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'POST'), url).toBe(true);
+      expect(fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID, method: 'POST' })).toEqual(
+        signed,
+      );
+      expect(
+        fake.send(url, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1, method: 'POST' }),
+      ).toEqual({});
+      // Not a decision unless it is a POST.
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'GET'), url).toBe(false);
+    }
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/proposals',
+      'http://127.0.0.1:3001/api/v1/proposals/prop_01',
+      'http://127.0.0.1:3001/api/v1/proposals//approve',
+      'http://127.0.0.1:3001/api/v1/proposals/prop_01/approve/x',
+      'http://127.0.0.1:3001/api/v1/proposals/prop_01/execute',
+      'http://127.0.0.1:3001/api/v1/proposalsx/prop_01/approve',
+      'http://127.0.0.1:3002/api/v1/proposals/prop_01/approve',
     ]) {
       expect(isDataEndpointRequest(CREDENTIAL, url, 'POST'), url).toBe(false);
     }

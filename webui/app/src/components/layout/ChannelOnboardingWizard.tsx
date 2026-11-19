@@ -220,7 +220,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
       {/* Modal */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
         <div
-          class="w-full max-w-lg overflow-hidden rounded-xl border border-bdr-subtle bg-surface-page shadow-2xl"
+          class="popup-surface w-full max-w-lg overflow-hidden rounded-xl"
           onClick={(e: MouseEvent) => e.stopPropagation()}
         >
           {/* Header */}

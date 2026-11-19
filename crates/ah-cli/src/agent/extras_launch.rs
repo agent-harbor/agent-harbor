@@ -613,6 +613,14 @@ fn materialize_and_apply_for_session(
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
+    // Department SaaS Connectors operator decision F3 (2026-11-15): a
+    // `third_party_no_store` session gets no connector credential until the
+    // out-of-uid broker serves connector hosts (M8). Refused first, before
+    // anything is translated, written or injected.
+    ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        ah_config_types::session_trust::third_party_grant_presence_from_env(),
+    )?;
     // Department SaaS Connectors operator decision C (2026-11-08): a connector
     // with write-gated tools whose credential this launch would inject into the
     // sandbox in cleartext is refused before anything is translated or written,
@@ -2749,6 +2757,106 @@ mod tests {
             std::fs::read_dir(&root).unwrap().count(),
             0,
             "nothing was materialized"
+        );
+    }
+
+    /// Operator decision F3 (Department SaaS Connectors M7d): under a
+    /// third-party grant (`AH_THIRD_PARTY_GRANT`, the session is
+    /// `third_party_no_store`) the CLI launch path refuses a connector that
+    /// declares a credential, here a read-only one that decision C lets
+    /// through, before anything is translated, written or injected, naming
+    /// the connector and M8. Under the same grant a connector without a
+    /// credential launches, and without the grant the credentialed one
+    /// launches. Real manifests on disk, the real resolver and materializer;
+    /// the injection step is the caller's closure, and the claim is that it
+    /// never runs on the refused launch.
+    ///
+    /// A launch that admits a connector resolves the gateway's `ah` and
+    /// creates the connector proposal directory beside the daemon database.
+    /// The fixtures declare no MCP server, so the gateway is never run: it is
+    /// pointed at an absolute path that is never executed, and the database
+    /// path at the test's own directory, so nothing outside it is touched.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_third_party_no_store_session_follows_the_decided_broker_rule() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let temp = tempfile::TempDir::new().unwrap();
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            temp.path().join("ah"),
+        );
+        std::env::set_var("AH_DAEMON_DB_PATH", temp.path().join("daemon.sqlite"));
+        let keyed = format!(
+            "{}\n[[credentials]]\nname = \"ledger-key\"\nkind = \"api_key\"\n\
+             inject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
+            shielded_connector("ledger-keyed", &[])
+        );
+        let resolved = resolve_from_store(
+            temp.path(),
+            &[
+                ("ledger-keyed", keyed),
+                ("ledger-open", shielded_connector("ledger-open", &[])),
+            ],
+        );
+        let only = |name: &str| -> Vec<ResolvedExtra> {
+            resolved.iter().filter(|item| item.extra.name() == name).cloned().collect()
+        };
+        let launch = |set: &[ResolvedExtra], root: &Path, injected: &std::cell::Cell<bool>| {
+            std::fs::create_dir_all(root).unwrap();
+            let mut config = AgentLaunchConfig::new(root);
+            materialize_apply_and_inject_with_options(
+                set,
+                AgentSoftware::CursorCli,
+                "Cursor Agent 2026.04.08-a41fba1",
+                root,
+                &mut config,
+                &BTreeMap::new(),
+                Some("session-1"),
+                |_| {
+                    injected.set(true);
+                    Ok(CredentialInjection::default())
+                },
+            )
+            .map(|_| config)
+        };
+
+        std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
+        let root = temp.path().join("refused");
+        let injected = std::cell::Cell::new(false);
+        let err = launch(&only("ledger-keyed"), &root, &injected)
+            .expect_err("a credentialed connector is refused in a third_party_no_store session");
+        let message = format!("{err:#}");
+        assert!(message.contains("[\"ledger-keyed\"]"), "{message}");
+        assert!(
+            message.contains("third_party_no_store") && message.contains("M8"),
+            "{message}"
+        );
+        assert!(!injected.get(), "no credential was injected");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was materialized"
+        );
+
+        let injected = std::cell::Cell::new(false);
+        launch(&only("ledger-open"), &temp.path().join("open"), &injected)
+            .expect("a connector without a credential launches under the grant");
+
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+        let injected = std::cell::Cell::new(false);
+        let config = launch(
+            &only("ledger-keyed"),
+            &temp.path().join("trusted"),
+            &injected,
+        )
+        .expect("a credentialed connector launches in a trusted-local session");
+        assert!(
+            injected.get(),
+            "the trusted-local launch reached credential injection"
+        );
+        assert!(
+            config.env_vars.iter().any(|(key, _)| key == "LEDGER_API_KEY"),
+            "the credential's placeholder reached the launch configuration"
         );
     }
 

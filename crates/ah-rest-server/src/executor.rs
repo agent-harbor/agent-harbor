@@ -4775,7 +4775,19 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Inject newline-terminated terminal input into a connected recorder.
+    /// Inject terminal input into a connected recorder, ended with Enter as
+    /// a terminal sends it: a carriage return (`\r`).
+    ///
+    /// A TUI agent reads its terminal in raw mode, where Enter is `\r` and a
+    /// line feed is Ctrl+J: Claude Code's input inserts a line break for it
+    /// and does not submit, so a message ended with `\n` was typed into its
+    /// prompt and never sent (found by the Manager's full-loop end-to-end
+    /// test: the Manager's decision reached the leaf's terminal and the leaf
+    /// never ran its next turn). A program reading its terminal line by line
+    /// (canonical mode) gets the `\r` translated to `\n` by the terminal
+    /// (`ICRNL`, <https://man7.org/linux/man-pages/man3/termios.3.html>), so
+    /// it reads one line, as before. Line feeds inside `message` are kept:
+    /// a TUI shows them as line breaks within the one message.
     ///
     /// This is the fallback delivery route for a live session whose launcher
     /// registered no structured-prompt consumer (every one-turn
@@ -4787,7 +4799,7 @@ impl TaskExecutor {
     /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         let mut payload = message.as_bytes().to_vec();
-        payload.push(b'\n');
+        payload.push(b'\r');
         self.deliver_terminal_control(session_id, TaskManagerMessage::InjectInput(payload))
             .await
     }
@@ -5304,14 +5316,17 @@ impl TaskExecutor {
         )
     }
 
-    /// Department SaaS Connectors M7f (operator decision E): refuse a session
-    /// whose task's Extension set has a connector declaring `shield_patterns`,
-    /// before its workspace is provisioned and before its launch is routed
-    /// (local, a remote REST executor or a delegated VM). No route from this
-    /// server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]). A session
-    /// whose task named no Extensions is not consumed and so not checked.
-    async fn refuse_unshielded_connector_shield_patterns(
+    /// Department SaaS Connectors M7f (operator decision E) and decision F3:
+    /// refuse a session whose task's Extension set has a connector declaring
+    /// `shield_patterns`, or, under a third-party grant, a connector declaring
+    /// a credential, before its workspace is provisioned and before its launch
+    /// is routed (local, a remote REST executor or a delegated VM). No route
+    /// from this server hands the patterns to the session's LLM proxy
+    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// may hold a third-party session's connector credential until M8. A
+    /// session whose task named no Extensions is not consumed and so not
+    /// checked.
+    async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
@@ -5321,12 +5336,15 @@ impl TaskExecutor {
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unshielded_connector_shield_patterns(
+        crate::extras_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
+            // The grant marker of this process, as the gateway this path
+            // wraps connector servers in is told (`translate_and_materialize`).
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
         )
         .await
         .with_context(|| format!("refusing to launch session {session_id}"))
@@ -6042,13 +6060,13 @@ impl TaskExecutor {
             }
         };
 
-        // Department SaaS Connectors M7f (decision E): a task whose
-        // connectors declare `shield_patterns` cannot run from this server,
+        // Department SaaS Connectors M7f (decision E) and decision F3: a task
+        // whose connectors declare `shield_patterns`, or a third-party task
+        // whose connectors declare credentials, cannot run from this server,
         // whichever way it would be routed below; it is refused before its
         // workspace is provisioned, and its own record says why.
-        if let Err(error) = self
-            .refuse_unshielded_connector_shield_patterns(session_id, &internal_session)
-            .await
+        if let Err(error) =
+            self.refuse_unlaunchable_connector_set(session_id, &internal_session).await
         {
             error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
             let _ = self

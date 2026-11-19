@@ -85,9 +85,12 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub proxy_auto_switch: bool,
 
-    /// `[credentials.selection]`: the scored selection's operator settings, of
-    /// which the local launcher reads the overdue boost's depletion target,
-    /// time constant and scale ([`Self::overdue_boost_settings`]).
+    /// `[credentials.selection]`: the scored selection's operator settings,
+    /// all of which the local launcher reads: the cap on live sessions per
+    /// account ([`Self::selection_weights`]) and the overdue boost's
+    /// depletion target, time constant and scale
+    /// ([`Self::overdue_boost_settings`]). Filled from the resolved
+    /// configuration by [`selection_config_from_resolved`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<CredentialSelectionConfig>,
 
@@ -458,6 +461,18 @@ impl CredentialsConfig {
         Ok(self.storage_dir()?.join("rotation-state.toml"))
     }
 
+    /// The scored selection's base weights under the configured
+    /// `[credentials.selection] max-concurrent-per-account`
+    /// ([`crate::PolicyWeights::with_configured_cap`], the same function the
+    /// proxy host uses, `MAS-INV7`).
+    pub fn selection_weights(&self) -> crate::PolicyWeights {
+        crate::PolicyWeights::with_configured_cap(
+            self.selection
+                .as_ref()
+                .and_then(|selection| selection.max_concurrent_per_account),
+        )
+    }
+
     /// The overdue boost's operator settings of `[credentials.selection.overdue-boost]`
     /// (`MAS-AREQ7`): the defaults when unset, an error naming the key when the
     /// table cannot be used.
@@ -500,6 +515,30 @@ pub use crate::routing::{
     ConfiguredAccount, GovernedRepo, RepoMatchSubject, RepoPolicyLayer, RoutingLayer,
     RuleEvaluationError,
 };
+/// The `[credentials.selection]` table of a resolved configuration document
+/// (`credentials` -> `selection`), the shared extraction both the local
+/// launcher and any other reader of the resolved JSON use (`MAS-INV7`).
+///
+/// `None` when the table is absent. A table that does not parse as
+/// [`CredentialSelectionConfig`] is reported with a warning that names the
+/// table and never quotes a value of the file, and also yields `None`, so the
+/// shipped defaults apply, exactly as at the proxy host.
+pub fn selection_config_from_resolved(
+    resolved: &serde_json::Value,
+) -> Option<CredentialSelectionConfig> {
+    let table = resolved.get("credentials")?.get("selection")?;
+    match serde_json::from_value::<CredentialSelectionConfig>(table.clone()) {
+        Ok(selection) => Some(selection),
+        Err(_) => {
+            tracing::warn!(
+                "[credentials.selection] of the configuration is invalid; \
+                 using the default cap and overdue-boost settings"
+            );
+            None
+        }
+    }
+}
+
 pub use ah_config_types::llm_policy::{
     CloakingMode, CredentialInterventionsConfig, CredentialRoutingConfig, CredentialRoutingRule,
     CredentialSelectionConfig, CredentialSwitchingConfig, DefaultUnmatchedPolicy,
@@ -1227,6 +1266,35 @@ fn resolve_one_repo(
 
 #[cfg(test)]
 mod tests {
+    /// The launcher's `[credentials.selection]` comes out of the resolved
+    /// JSON: the cap reaches the weights, an absent table is `None`, and a
+    /// table that does not parse is `None` (the defaults) rather than an error.
+    #[test]
+    fn t_selection_config_from_resolved_reads_the_table() {
+        let resolved = serde_json::json!({
+            "credentials": { "selection": { "max-concurrent-per-account": 25 } }
+        });
+        let selection = selection_config_from_resolved(&resolved).expect("the table");
+        assert_eq!(selection.max_concurrent_per_account, Some(25));
+        let config = CredentialsConfig {
+            selection: Some(selection),
+            ..Default::default()
+        };
+        assert_eq!(config.selection_weights().max_concurrent_per_account, 25);
+        assert_eq!(
+            CredentialsConfig::default().selection_weights().max_concurrent_per_account,
+            2
+        );
+        assert!(selection_config_from_resolved(&serde_json::json!({})).is_none());
+        assert!(
+            selection_config_from_resolved(&serde_json::json!({ "credentials": {} })).is_none()
+        );
+        let misspelled = serde_json::json!({
+            "credentials": { "selection": { "max-concurrent-per-acount": 25 } }
+        });
+        assert!(selection_config_from_resolved(&misspelled).is_none());
+    }
+
     use super::*;
     use std::collections::HashMap;
 

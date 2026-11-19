@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Test-only abort points in session-view preparation (WA3).
+//! Test-only abort points in session-view preparation (WA3) and in the
+//! preparation of a named starting point (NSP3).
 //!
 //! A crash between cloning an instance and publishing it must never publish a
 //! partial instance (`specs/Workspace-Repositories.md` § "Full workspace
@@ -23,6 +24,17 @@
 /// The stages preparation passes, in order. A test may name any of them.
 pub const STAGES: &[&str] = &[STAGE_CLONED, STAGE_PARKED, STAGE_VERIFIED];
 
+/// The stages the preparation of a named starting point adds
+/// (`ah_named_starting_points::prepare`; `specs/Named-Starting-Points.md`
+/// § "Preparation" → "Crash recovery"), in the order it passes them. They
+/// use the same control and the same release-build guarantee as [`STAGES`].
+pub const PREPARATION_STAGES: &[&str] = &[
+    STAGE_PRODUCED,
+    STAGE_BEFORE_RECORD,
+    STAGE_RECORDED,
+    STAGE_BEFORE_PUBLICATION,
+];
+
 /// The instance exists (cloned from the baseline, or the fallback closure
 /// materialized) and nothing is parked yet.
 pub const STAGE_CLONED: &str = "cloned";
@@ -30,6 +42,18 @@ pub const STAGE_CLONED: &str = "cloned";
 pub const STAGE_PARKED: &str = "parked";
 /// The layout is verified; the instance is not published yet.
 pub const STAGE_VERIFIED: &str = "verified";
+
+/// The backend's `produce` returned the selection's artifact (for a
+/// composable backend: every member's); nothing is combined or recorded yet.
+pub const STAGE_PRODUCED: &str = "produced";
+/// The artifact is complete (combined, checked against the descriptor); its
+/// artifact records are not written yet.
+pub const STAGE_BEFORE_RECORD: &str = "before-record";
+/// The artifact records are written; the baseline is not captured yet.
+pub const STAGE_RECORDED: &str = "recorded";
+/// The baseline is captured and recorded; the starting point's publication
+/// still names the previous one.
+pub const STAGE_BEFORE_PUBLICATION: &str = "before-publication";
 
 /// Names the stage at which a debug build's preparation dies.
 #[cfg(debug_assertions)]

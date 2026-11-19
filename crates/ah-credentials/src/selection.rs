@@ -220,6 +220,21 @@ impl Default for PolicyWeights {
 }
 
 impl PolicyWeights {
+    /// The base weights under the operator's configured
+    /// `[credentials.selection] max-concurrent-per-account`: the shipped
+    /// defaults with that cap, never below 1 (a cap of 0 would exclude every
+    /// account). `None` (unset) keeps the shipped cap. The one place both
+    /// selection sites (the local launcher and the proxy host) turn the
+    /// configured cap into weights (`MAS-INV7`, `MAS-CON1`).
+    pub fn with_configured_cap(max_concurrent_per_account: Option<u32>) -> Self {
+        let shipped = Self::default();
+        Self {
+            max_concurrent_per_account: max_concurrent_per_account
+                .map_or(shipped.max_concurrent_per_account, |cap| cap.max(1)),
+            ..shipped
+        }
+    }
+
     /// The combined spread (largest possible total minus smallest) of the
     /// score terms the overdue boost must dominate: `weekly_pressure`,
     /// `new_window_bonus`, `five_hour_risk` at the lowest headroom admission
@@ -663,7 +678,7 @@ fn five_hour_risk_score(candidate: &AccountCandidate, weights: &PolicyWeights) -
 /// when both are present, so a reading that carries counts scores exactly as
 /// it did before percentages were read. `None` when the window reports
 /// neither, which every component reads as "no telemetry".
-fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
+pub fn remaining_fraction(rl: &RateLimitInfo) -> Option<f64> {
     match (rl.requests_limit, rl.requests_remaining) {
         (Some(limit), Some(remaining)) if limit > 0 => {
             Some((remaining as f64 / limit as f64).clamp(0.0, 1.0))
@@ -1782,6 +1797,31 @@ pub fn plan_concentrate_to_unlock(
 
 #[cfg(test)]
 mod tests {
+    /// The configured cap becomes the weights' cap at both selection sites:
+    /// unset keeps the shipped 2, 0 is lifted to 1, any other value stands, and
+    /// nothing else in the weights moves.
+    #[test]
+    fn t_with_configured_cap_applies_the_cap_and_nothing_else() {
+        let shipped = PolicyWeights::default();
+        assert_eq!(shipped.max_concurrent_per_account, 2);
+        assert_eq!(
+            PolicyWeights::with_configured_cap(None).max_concurrent_per_account,
+            2
+        );
+        assert_eq!(
+            PolicyWeights::with_configured_cap(Some(0)).max_concurrent_per_account,
+            1
+        );
+        assert_eq!(
+            PolicyWeights::with_configured_cap(Some(25)).max_concurrent_per_account,
+            25
+        );
+        let widened = PolicyWeights::with_configured_cap(Some(25));
+        assert_eq!(widened.w_overdue, shipped.w_overdue);
+        assert_eq!(widened.overdue_tau_seconds, shipped.overdue_tau_seconds);
+        assert_eq!(widened.w_pressure, shipped.w_pressure);
+    }
+
     use super::*;
     use crate::account_limits::InMemoryLimitSnapshots;
     use crate::types::{RateLimitInfo, VerifyResult};

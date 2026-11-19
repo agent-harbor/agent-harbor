@@ -27,7 +27,7 @@ vi.mock('@solidjs/router', () => ({
   useSearchParams: () => [{}, () => undefined],
 }));
 vi.mock('../changes-slot', () => ({
-  createHomeChangesApi: () => ({ mocked: () => [] }),
+  createHomeChangesApi: () => ({}),
 }));
 
 import { createLiveHomeServices } from '../live-services';

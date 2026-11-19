@@ -1,0 +1,56 @@
+{
+ "name": "codex_all_events",
+ "sessionId": "fixture-codex-all-events",
+ "scenario": "tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml",
+ "agent": "codex",
+ "agentVersion": "codex-cli 0.167.1",
+ "ahVersion": "ah 0.6.17-dev (channel release)",
+ "regenerate": "just record-webui-fixtures codex_all_events",
+ "terminal": {
+  "frames": 21,
+  "bytes": 7551
+ },
+ "wireEventTypes": {
+  "llm_request": 19,
+  "llm_usage": 19,
+  "log": 2,
+  "orchestration": 1,
+  "session_activity_observation": 3,
+  "thought": 13,
+  "tool_result": 10,
+  "tool_use": 10,
+  "user_input": 1
+ },
+ "feedEventTypes": {
+  "diff": 3,
+  "file_edit": 3,
+  "llm_request": 19,
+  "log": 2,
+  "orchestration": 1,
+  "status": 2,
+  "sub_agent": 2,
+  "thinking": 13,
+  "tool_execution": 10,
+  "turn_complete": 1,
+  "user_input": 1
+ },
+ "llmTraffic": {
+  "exchanges": 19,
+  "threads": 1,
+  "bodyStringLimit": 800,
+  "sseDeltaEventsCoalesced": 1874
+ },
+ "fileEdits": [
+  "src/lib.rs",
+  "src/validate.rs",
+  "tests/test_validate.rs"
+ ],
+ "sizes": {
+  "pty-sse.json": 12117,
+  "terminal.cast": 9139,
+  "events.wire.json": 53827,
+  "events.feed.json": 33506,
+  "llm-traffic.list.json": 21567,
+  "llm-traffic.exchanges.json": 594532
+ }
+}

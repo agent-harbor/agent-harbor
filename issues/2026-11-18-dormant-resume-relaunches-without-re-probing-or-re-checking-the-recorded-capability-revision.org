@@ -1,0 +1,121 @@
+#+TITLE: Dormant resume relaunches an agent without re-probing it or re-checking the recorded capability revision
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor @ c551b99228
+  :area: crates/ah-rest-server/src/executor.rs, crates/ah-rest-server/src/resume_machinery.rs, crates/ah-rest-server/src/branch_resume.rs, crates/ah-session-supervision/src/capability_selection.rs, crates/ah-local-db/src/session_obligations.rs
+  :kind: divergence
+  :severity: medium
+  :source: M2 close-out reading of the production relaunch paths, 2026-11-18 (M2 P10)
+  :END:
+
+* Observed
+
+  Read at c551b99228:
+
+  1. The REST dormant relaunch, =TaskExecutor::launch_resumed_task= and the
+     =TaskExecutor::resumed_launch_inputs= it builds its launch from, renders
+     the relaunch from the agent's registry classification
+     (=resumed_agent_cli_name=, =resumed_agent_cli_args=) and never reads the
+     obligation's =capability_revision=, its capsule's =capabilitySelection=,
+     or its =agentExecutableDigest=, and never runs the probe of
+     =ah_agents::recovery_probe=. =ProductionResumeMachinery=
+     (=resume_machinery.rs=) and the session-branch child launch of
+     =branch_resume.rs= (=resume_launch_for=) do the same: neither calls the
+     probe nor =recovery_capability=.
+  2. =recovery_capability= and =recovery_capability_in=
+     (=ah-session-supervision= =capability_selection.rs=), the functions that
+     re-resolve a recorded revision (SS-8), have no production caller: a
+     search of =crates/= outside =tests/= finds only
+     =recovery_capability='s own call of =recovery_capability_in=.
+  3. So a session whose first launch recorded
+     =capabilitySelection = refused:<refusal>= (an out-of-range version,
+     every ACP-client launch) is relaunched like any other, and a session
+     recorded under a capability revision the registry has since changed is
+     relaunched with the current recipe without a listed compatible
+     migration.
+  4. No supervision record persists the exact remote identity of a launch.
+     =SessionObligationStore= writes =native_session_id=, =acp_session_id=,
+     =remote_thread_id=, =conversation_id= and =provider_job_id= only in the
+     admission insert, and the REST first launch admits them empty
+     (=NativeSessionIdentities::default()= in =managed_launch.rs=); no store
+     method updates them after the launch learns one (the ACP bridge learns
+     the adapter's session id after =session/new= and records nothing on the
+     obligation). =RemoteStateQuery= (=ah-recovery-capability= =remote.rs=)
+     has no production implementation, so the SS-9 decision never runs in
+     production.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md=:
+
+  - SS-7: "Before AH promises supervision of a launch, and again before a
+    recovery relaunches anything, it probes the binary or backend that launch
+    will run and selects the registry entry from that probe."
+  - SS-8: "Recovery re-resolves the obligation's recorded
+    =capability_revision= against the current registry before it relaunches",
+    and "A record whose capsule records =capabilitySelection =
+    refused:<refusal>= is refused, whatever a later probe selects".
+  - §3.1 rule 6: "A relaunch after a stop, interruption or resume is a
+    recovery attempt under a recovery claim (section 4), not a second start."
+    The dormant relaunch is therefore a recovery relaunch.
+  - §3 lists "native session, ACP session, remote thread, conversation, or job
+    identity" in the durable record, and SS-9 acts "only on the exact identity
+    the launch recorded, after it has read that identity's authoritative
+    state".
+
+  The SS-8 implementation note says "no recovery relaunch exists yet
+  (milestone M5)"; the dormant relaunch exists and runs, so until M5 routes it
+  through recovery the gap is live.
+
+* Evidence
+
+  Inferred from reading the symbols above at c551b99228; nothing was run to
+  demonstrate a refused record being relaunched.
+
+* Suggested direction
+
+  The plan owner's decision of 2026-11-18 moves the production callers to M5
+  of =milestones/Agent-Session-Supervision.milestones.org=, which closes this
+  issue through three deliverables there: persisting the exact remote
+  identity when a launch learns it, a production =RemoteStateQuery= called by
+  recovery before it acts, and re-probing the binary and re-checking the
+  recorded capability revision at recovery (dormant resume and crash
+  recovery), plus the existing deliverable that routes dormant resume through
+  the §3.1 start sequence as a recovery attempt. Gating
+  =resumed_launch_inputs= on =recovery_capability= before M5 is possible, but
+  it would make every session recorded as =refused:= un-resumable while the
+  SS-8 Decision Needed (what a refused first launch does) is open.
+
+* Related
+
+  =milestones/Agent-Session-Supervision.milestones.org= M2 (Outstanding
+  Tasks) and M5; =specs/Agent-Session-Supervision.md= SS-7, SS-8, SS-9, §3,
+  §3.1 rule 6, §4 step 10.
+
+* Confirmation
+
+  Not yet confirmed. A test in
+  =crates/ah-rest-server/src/executor/tests/managed_launch.rs=, on Linux,
+  through the real =TaskExecutor=:
+
+  1. Launch a Claude session with a stand-in =AH_CLAUDE_BINARY= answering
+     =2.1.313 (Claude Code)= (outside the tested range); assert the obligation
+     records =capabilitySelection = refused:version_outside_range=. Then call
+     =resumed_launch_inputs= for it: the defect is shown when it returns a
+     relaunch (=Ok=) instead of a refusal naming
+     =selection_refused_at_admission=.
+  2. Launch with an in-range stand-in, overwrite the obligation's
+     =capability_revision= with an older revision of the same key that
+     =COMPATIBLE_MIGRATIONS= does not list, and call =resumed_launch_inputs=:
+     the defect is shown when it returns =Ok= instead of
+     =revision_not_migrated=.
+  3. Swap the stand-in for one answering an out-of-range version after the
+     first launch: the defect is shown when the relaunch is built without
+     the stand-in having been run again (it records each invocation to a
+     file).
+  4. For identity persistence: a REST ACP launch through the mock ACP agent
+     that completes =session/new=; the defect is shown when the obligation's
+     =acp_session_id= stays empty.

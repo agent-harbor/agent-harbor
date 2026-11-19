@@ -396,6 +396,37 @@ empty mount-point directories whose clone dataset no longer exists and removes
 them with `rmdir`; directories that are non-empty, younger than a few minutes,
 or belong to a dataset that still exists are never touched.
 
+### Reaping orphaned AgentHarborFS FUSE mounts
+
+The ZFS reaper above keys on clone-dataset existence, which does not describe a
+FUSE mount: when an `agentharborfs-fuse-host` dies without an orderly teardown
+(a daemon crash, an idle-exit under `--idle-exit-after`, or an OOM kill) it
+leaves behind (a) a kernel mount entry whose `/dev/fuse` connection is severed —
+any access returns `ENOTCONN` ("transport endpoint is not connected") — and (b)
+a `fuse-runtime/status.json` frozen in a non-terminal state (`starting`). The
+supervisor's own cleanup retries "until gone", so it cannot run once its daemon
+is gone, and nothing else reaped the residue, so it accumulated across daemon
+restarts.
+
+The `ah-fs-snapshots-daemon` therefore runs a **startup reaper** for
+AgentHarborFS FUSE residue:
+
+- It sweeps `/proc/self/mountinfo` for `agentharborfs-*` FUSE mount points,
+  lazily unmounts (`fusermount -u -z`) and `rmdir`s every one whose endpoint
+  reports `ENOTCONN` **and** which no live process serves, and leaves every
+  other mount untouched. A severed FUSE connection is an unambiguous signal
+  that the host is gone — a live host always answers `statfs` — so this is the
+  dead-mount analogue of the ZFS reaper's "clone no longer exists" predicate and
+  needs no wall-clock age guard; the no-owning-process check is the belt-and-
+  suspenders guard against racing a host being (re)started.
+- It transitions this daemon's own `status.json` from a non-terminal state to a
+  terminal `failed` (resetting `restart_count`) and removes the stale
+  `agentharborfs-fuse-host.pid` when the recorded mount is gone and the recorded
+  pid is dead, so `ah health` and status queries stop reporting a host that is
+  not there. A min-age guard (a status younger than a couple of minutes is left
+  alone) protects a status a concurrent/just-started instance may be mid-write
+  on, mirroring the "younger than a few minutes … never touched" guard above.
+
 ## Git‑Based Snapshots (Summary)
 
 Git provider captures the working state as a commit without mutating the user’s branch, then uses `git worktree` for writable workspaces. Details are in "[Git-Based-Snapshots.md](Git-Based-Snapshots.md)". Key properties:
@@ -497,6 +528,34 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
   as root with no `--socket-path` binds the system socket.
 - FUSE mount: `/run/user/{uid}/agentharborfs`
   - Or: `$XDG_RUNTIME_DIR/agentharborfs`
+
+##### How the daemon resolves the FUSE host binary
+
+The `ah-fs-snapshots-daemon` serves an AgentHarborFS FUSE branch by spawning a
+separate `agentharborfs-fuse-host` process. That helper is **part of the
+installed daemon tooling** and the daemon resolves it **deterministically,
+never through the ambient `PATH`** — a packaged/fleet daemon runs with a
+scrubbed `PATH` (zfs, btrfs, coreutils) that never carries the helper, so a
+bare-name lookup could only ever fail. Resolution order (first existing wins):
+
+1. `$AGENTHARBORFS_FUSE_HOST_BIN` — an explicit override (set but not naming an
+   executable is an error, not a fall-through).
+2. Beside the running daemon — the directory of its own `current_exe()`. On
+   Linux `current_exe()` resolves `/proc/self/exe` to the real binary, so this
+   is the daemon's build/install directory whether it was reached through a
+   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and
+   `agentharborfs-fuse-host` side by side in the same cargo target directory,
+   and **the packaged daemon MUST ship `agentharborfs-fuse-host` in the same
+   directory as `ah-fs-snapshots-daemon`** (the fleet-server / Nix bundle
+   installs it into the daemon derivation's own `bin/`).
+3. A sibling `../libexec/agentharborfs-fuse-host` (and
+   `../libexec/agent-harbor/agentharborfs-fuse-host`) — the documented install
+   layout the activation-store upgrade tests assume.
+
+When the helper cannot be resolved for an explicitly requested
+`agentharborfs-fuse` mount, the daemon fails the mount **immediately** with that
+cause, rather than letting the host-restart backoff loop swallow the error until
+the 15 s mount-readiness wait fires with a blind "mount did not become ready".
 
 **macOS:**
 

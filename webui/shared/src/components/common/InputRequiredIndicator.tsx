@@ -38,7 +38,12 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
   const hasBlocked = () => props.blockedCount > 0;
 
   return (
-    <div class="flex items-center gap-1" data-testid="input-required-indicator">
+    // In the status bar the count badge sticks out past the bell's right edge:
+    // room after it, so the badge does not run into Next and its key.
+    <div
+      class={`flex items-center gap-1 ${props.compact ? 'mr-1.5' : ''}`}
+      data-testid="input-required-indicator"
+    >
       {/* Notification button */}
       <button
         onClick={props.onActivate}

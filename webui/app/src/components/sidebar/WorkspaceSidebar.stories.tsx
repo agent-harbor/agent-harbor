@@ -15,12 +15,14 @@
  * and four at 1280. `InPage` and `FullScreen` put it in the pages' resizable
  * shell under a top bar with the sidebar toggle: drag its edge, double-click the
  * edge, or double-click the toggle (or Shift+Enter on it) to maximize it in
- * place; Escape, or the toggle's double click, restores it, and the toggle's
- * click hides it.
+ * place. Maximized, Escape or the toggle's click restores its normal width,
+ * and the toggle's double click hides it completely.
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+
+import type { SessionPriority } from '@agent-harbor/rest-client';
 
 import { TaskDetailsShell, TaskDetailsSidebarToggleButton } from '../task-details/TaskDetailsShell';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
@@ -48,16 +50,28 @@ type Story = StoryObj<typeof meta>;
  */
 function sidebar(
   selection: SidebarSelection,
-  options: { tree?: WorkspaceTreeApi; width?: number | 'shell'; expanded?: boolean } = {},
+  options: {
+    tree?: WorkspaceTreeApi;
+    width?: number | 'shell';
+    expanded?: boolean;
+    /** The inbox's effective priority of waiting sessions (orders Active branches). */
+    inboxPriorities?: Record<string, SessionPriority>;
+    /** Rows whose sub-tree starts collapsed. */
+    collapsed?: string[];
+  } = {},
 ) {
   const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(
     options.expanded ? 'left' : null,
   );
   const vm = createWorkspaceSidebarVM(
-    createStandInWorkspaceSidebarServices(options.tree ? { tree: options.tree } : {}),
+    createStandInWorkspaceSidebarServices({
+      ...(options.tree ? { tree: options.tree } : {}),
+      ...(options.inboxPriorities ? { inboxPriorities: options.inboxPriorities } : {}),
+    }),
     {
       selection: () => selection,
       fullWidth: () => expanded() === 'left',
+      ...(options.collapsed ? { initialCollapsed: options.collapsed } : {}),
     },
   );
   const [visible, setVisible] = createSignal(true);
@@ -114,11 +128,43 @@ export const Default: Story = {
 };
 
 /**
- * As the task page shows it, on a session nested in a campaign: the campaign
- * and its branch show they hold it until its count pill opens the tree.
+ * As the task page shows it, on a session nested in a campaign: every row is
+ * its pie, its title and the number of its sub-sessions; a click on the
+ * number collapses (or expands) the row's whole sub-tree.
  */
 export const NestedSessionSelected: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-ux-ledger-explore' }),
+};
+
+/**
+ * Active branches follow the inbox (the operator, 2026-11-19): `hub-https`
+ * waits at urgent and `oauth2-refresh` at high, so they lead; then the
+ * branches whose sessions wait at normal; then the rest by name. The order is
+ * calm: it re-sorts at most once a minute, or when a priority class changes.
+ */
+export const InboxOrder: Story = {
+  render: () =>
+    sidebar(
+      { kind: 'session', id: 'sess-hub-https' },
+      { inboxPriorities: { 'sess-hub-https': 'urgent', 'session-detail': 'high' } },
+    ),
+};
+
+/**
+ * The Fleet and Campaign Manager campaign collapsed with its sub-tree, while
+ * a session inside it is selected: the collapsed row is outlined as the
+ * holder of the selection. Its count expands it again.
+ */
+export const CollapsedSubTree: Story = {
+  render: () =>
+    sidebar(
+      { kind: 'session', id: 'sess-ux-ledger-explore' },
+      {
+        collapsed: [
+          'initiative:Manager UX/agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
+        ],
+      },
+    ),
 };
 
 /** A new workspace: nothing yet. */

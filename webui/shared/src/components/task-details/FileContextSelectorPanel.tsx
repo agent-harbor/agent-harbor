@@ -213,7 +213,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
   return (
     <Show when={props.isOpen ?? true}>
       {/* Modal Backdrop */}
-      <div class="fixed inset-0 bg-black bg-opacity-50 z-40" onClick={handleClose} />
+      <div class="fixed inset-0 bg-black/50 z-40" onClick={handleClose} />
 
       {/* Modal Content */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -585,7 +585,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
       {/* Line Range Picker Modal */}
       <Show when={showLineRangePicker()}>
-        <div class="fixed inset-0 bg-black bg-opacity-50 z-60 flex items-center justify-center">
+        <div class="fixed inset-0 bg-black/50 z-60 flex items-center justify-center">
           <div
             class="bg-surface-overlay rounded-lg shadow-xl p-6 max-w-sm w-full"
             onClick={e => e.stopPropagation()}
