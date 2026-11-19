@@ -469,7 +469,7 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
     const row = screen.getByTestId('instructions-bottom-row');
-    expect(within(row).getByTestId('llm-traffic-link')).toBeTruthy();
+    expect(within(row).getByTestId('center-view-tab-raw-llm')).toBeTruthy();
     // The downloads: the Share popup's Download section.
     fireEvent.click(await screen.findByTestId('share-button'));
     const menu = screen.getByTestId('share-downloads');

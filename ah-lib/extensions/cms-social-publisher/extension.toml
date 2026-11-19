@@ -24,9 +24,9 @@
 # LinkedIn `w_organization_social`; WordPress.com `posts` covers both).
 #
 # Each provider has its own credential; a launch needs all four today (an
-# open item of M4 and M5). Not declared yet: `broker_only` (decision G), the
-# post-publish engagement poll (decision N), a `service` key on
-# [[credentials]] (decision H).
+# open item of M4 and M5). Not declared yet: the post-publish engagement poll
+# (decision N), a `service` key on [[credentials]] (decision H). There is no
+# `broker_only` field: every connector credential is brokered (decision G).
 name = "cms-social-publisher"
 version = "1.0.0"
 title = "CMS & Social Publishing Connector"

@@ -35,6 +35,8 @@ import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFiles
 import { ActivityTimeline } from '../../components/task-details/ActivityTimeline';
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
+import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
+import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -282,13 +284,11 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         </div>
       </div>
 
-      <div
-        class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
-        data-testid="chat-conversation-turns-list"
-      >
+      <div class="min-h-0 flex-1 overflow-y-auto py-2" data-testid="chat-conversation-turns-list">
         <For each={props.detail.turns}>
-          {turn => (
+          {(turn, index) => (
             <ConversationTurnCard
+              index={index()}
               speaker={turn.role}
               role={turn.role}
               mine={turn.role === 'user'}
@@ -335,6 +335,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     branchOptions,
     capabilities,
     centerView,
+    createTerminalEventSource,
+    rawLlm,
+    rawLlmOpened,
     clientMounted,
     contextFilesGrouped,
     contextFilesTotalCount,
@@ -356,6 +359,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleConversationExport,
     handleFeedbackRespond,
     feedbackError,
+    feedbackRetrying,
+    retryFeedbackRespond,
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
@@ -557,11 +562,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             onSubmit={text => {
               void managerFollowup.submitManagerInstruction(text);
             }}
-            onStop={() => console.log('[TaskDetails] Stop Manager')}
-            showModelSelector={true}
-            selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-            onModelsChange={s => console.log('Manager models:', s)}
-            contextUsagePercent={28}
             placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
             registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
             submissionState={
@@ -641,18 +641,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           >
             TUI
           </button>
-        </div>
-        {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
+          {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
               with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-        <Present when={focusedSessionId()}>
-          {sessionId => (
-            <LlmTrafficTab
-              sessionId={sessionId()}
-              loadAvailability={loadLlmTrafficAvailability}
-              class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
-            />
-          )}
-        </Present>
+          <Present when={focusedSessionId()}>
+            {sessionId => (
+              <LlmTrafficTab
+                sessionId={sessionId()}
+                loadAvailability={loadLlmTrafficAvailability}
+                selected={centerView() === 'raw-llm'}
+                onSelect={() => switchCenterView('raw-llm')}
+                class={`${CENTER_TAB_CLASS} ${
+                  centerView() === 'raw-llm' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+                }`}
+              />
+            )}
+          </Present>
+        </div>
       </div>
       <Show when={centerView() === 'terminal' && !terminalEnded()}>
         <button
@@ -780,7 +784,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       {rows => (
         <section aria-label="Spend per model" data-testid="spend-by-model">
           <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Per model, with the sub-agents
+            By model, with the sub-agents
           </h3>
           <For each={rows()}>
             {row => (
@@ -812,7 +816,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <StatusRowChips
         grouped={{ leading: modelSegment() }}
         chips={statusChips.chips()}
-        costPopup={statusChips.costPopup()}
+        costPopup={
+          // One per-model table (TDP-AREQ24): the page's, with the sub-agents,
+          // in place of the popup's own "By model" when the page has one.
+          modelSwitch.spend() && statusChips.costPopup()
+            ? withoutByModel(statusChips.costPopup()!)
+            : statusChips.costPopup()
+        }
         contextPopup={statusChips.contextPopup()}
         contextBreakdown={contextBreakdown.view()}
         onContextOpen={contextBreakdown.open}
@@ -1259,24 +1269,57 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       <For each={focusedFeedbackRequests()}>
                         {item => {
                           const open = () => openFeedbackId() === item.id;
+                          const failed = () =>
+                            feedbackError()?.id === item.id ? feedbackError() : null;
                           return (
-                            <button
-                              type="button"
-                              class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
-                              aria-expanded={open()}
-                              data-testid={`feedback-request-${item.id}`}
-                              onClick={() => setOpenFeedbackId(open() ? null : item.id)}
-                            >
-                              <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
-                                {item.type === 'question' ? 'question' : 'feedback'}
-                              </span>
-                              <span class="min-w-0 flex-1 truncate text-heading">
-                                {item.question}
-                              </span>
-                              <span class="flex-none text-muted" aria-hidden="true">
-                                {open() ? '▴' : '▾'}
-                              </span>
-                            </button>
+                            <div class="flex min-w-0 items-stretch gap-1">
+                              <button
+                                type="button"
+                                class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
+                                aria-expanded={open()}
+                                data-testid={`feedback-request-${item.id}`}
+                                onClick={() => setOpenFeedbackId(open() ? null : item.id)}
+                              >
+                                <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
+                                  {item.type === 'question' ? 'question' : 'feedback'}
+                                </span>
+                                <span class="min-w-0 flex-1 truncate text-heading">
+                                  {item.question}
+                                </span>
+                                {/* An answer the server did not record, on the row
+                                    itself (not only in the form or a log). */}
+                                <Present when={failed()}>
+                                  {error => (
+                                    <span
+                                      class="max-w-[45%] flex-none truncate text-red-300"
+                                      title={error().message}
+                                      role="alert"
+                                      data-testid={`feedback-request-row-error-${item.id}`}
+                                    >
+                                      Not sent: {error().message}
+                                    </span>
+                                  )}
+                                </Present>
+                                <span class="flex-none text-muted" aria-hidden="true">
+                                  {open() ? '▴' : '▾'}
+                                </span>
+                              </button>
+                              <Show when={failed()}>
+                                <button
+                                  type="button"
+                                  class="flex-none rounded border border-red-500/40 bg-red-500/10 px-2 text-xs text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400/60"
+                                  disabled={feedbackRetrying() === item.id}
+                                  data-testid={`feedback-request-retry-${item.id}`}
+                                  onClick={async () => {
+                                    if (await retryFeedbackRespond(item.id)) {
+                                      setOpenFeedbackId(null);
+                                    }
+                                  }}
+                                >
+                                  {feedbackRetrying() === item.id ? 'Sending…' : 'Retry'}
+                                </button>
+                              </Show>
+                            </div>
                           );
                         }}
                       </For>
@@ -1337,10 +1380,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
-                    classList={{ hidden: centerView() === 'terminal' }}
+                    classList={{ hidden: centerView() !== 'activity' }}
                     data-testid="center-view-activity-host"
-                    ref={hiddenWhen(() => centerView() === 'terminal')}
-                    aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                    ref={hiddenWhen(() => centerView() !== 'activity')}
+                    aria-hidden={centerView() !== 'activity' ? 'true' : undefined}
                   >
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
@@ -1385,6 +1428,19 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       )}
                     </Show>
                   </div>
+                  {/* RAW LLM (TDP-AREQ24): the session's LLM traffic, read the first
+                      time it is shown and then kept, hidden, like the terminal. */}
+                  <Show when={rawLlmOpened()}>
+                    <div
+                      class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                      classList={{ hidden: centerView() !== 'raw-llm' }}
+                      ref={hiddenWhen(() => centerView() !== 'raw-llm')}
+                      aria-hidden={centerView() !== 'raw-llm' ? 'true' : undefined}
+                      data-testid="center-view-raw-llm"
+                    >
+                      <LlmTrafficPanel vm={rawLlm} />
+                    </div>
+                  </Show>
                   <Show when={terminalOpened()}>
                     <div
                       class="min-h-0 min-w-0 flex-1 overflow-auto"
@@ -1418,6 +1474,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           sessionId={focusedSessionId()!}
                           wsUrl={terminalWsUrl()}
                           recordingUrl={terminalRecordingUrl()}
+                          {...(createTerminalEventSource
+                            ? { createEventSource: createTerminalEventSource }
+                            : {})}
                           readOnly={terminalReadOnly()}
                           {...(terminalWatchOnly() && !terminalEnded()
                             ? {
@@ -1500,13 +1559,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
                   view the agent's native TUI has its own input box, so the card
                   collapses to its bottom row (the view switch, the spend and the
-                  context) and the text area stays mounted but hidden, so a
-                  half-typed instruction survives a switch.
+                  context), as it does in RAW LLM (TDP-AREQ24); the text area stays
+                  mounted but hidden, so a half-typed instruction survives a switch.
                 */}
                 <div
                   class="border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
-                  data-collapsed={centerView() === 'terminal' ? '' : undefined}
+                  data-collapsed={centerView() !== 'activity' ? '' : undefined}
                 >
                   <InstructionsCard
                     flush
@@ -1519,7 +1578,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       : {})}
                     submissionState={promptSubmissionState()}
                     showModelSelector={false}
-                    collapsed={centerView() === 'terminal'}
+                    collapsed={centerView() !== 'activity'}
                     leading={viewSwitch()}
                     center={usageGroup()}
                     composerControls={composerControls()}

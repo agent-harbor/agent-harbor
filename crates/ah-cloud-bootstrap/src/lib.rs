@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod adapters;
+pub mod launcher;
 pub mod nocloud;
 pub mod pickup_client;
 pub mod platforms;

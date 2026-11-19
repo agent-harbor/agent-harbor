@@ -13,7 +13,6 @@ import { useSearchParams } from '@solidjs/router';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { apiClient } from '../../lib/api';
 import { getAppMenuSections } from '../../lib/nav-registry';
-import { createAuthAwareFetch } from '../../lib/auth-redirect';
 import { createLiveWorkspaceSwitcherServices } from '../../lib/workspace-switcher-live';
 import {
   createLiveWorkspaceSidebarServices,
@@ -66,17 +65,13 @@ export function createLiveHomeServices(
   const { capabilities, webSession } = usePlatform();
   // The sidebar's history search is mirrored in `?q=`, as on the task page.
   const [searchParams, setSearchParams] = useSearchParams();
-  const changes = createHomeChangesApi(
-    input => createAuthAwareFetch()(input, { headers: { accept: 'application/json' } }),
-    {
-      read: async (sessionId, path) =>
-        (await apiClient.readSessionFile(sessionId, path)).blob.text(),
-    },
-  );
+  const changes = createHomeChangesApi({
+    read: async (sessionId, path) => (await apiClient.readSessionFile(sessionId, path)).blob.text(),
+  });
   return {
     api,
-    // The banner names every read that is a fixture or a mock, the sidebar's too.
-    mocked: () => [...api.mocked(), ...changes.mocked()],
+    // The banner names every read that is a fixture or a mock.
+    mocked: () => api.mocked(),
     navigate,
     sidebar: createLiveWorkspaceSidebarServices(
       path => navigate(path),

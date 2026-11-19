@@ -20,7 +20,7 @@
  * - Remove button (for draft cards)
  */
 
-import { createSignal, Show, For, type JSX } from 'solid-js';
+import { children, createSignal, Show, For, type JSX } from 'solid-js';
 
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
 import { Icon } from '../common/Icon/index.js';
@@ -185,6 +185,13 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
 // =============================================================================
 
 export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
+  // Each slot's content is built once (a slot read twice, by its `Show` and
+  // its body, would build its JSX twice).
+  const attachments = children(() => props.attachments);
+  const leading = children(() => props.leading);
+  const center = children(() => props.center);
+  const trailing = children(() => props.trailing);
+  const composerControls = children(() => props.composerControls);
   const [text, setText] = createSignal(props.initialText ?? '');
   const [isFocused, setIsFocused] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
@@ -332,9 +339,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           </div>
         </Show>
 
-        <Show when={props.attachments}>
+        <Show when={attachments()}>
           <div class="flex flex-wrap gap-1 px-3 pb-1.5" data-testid="instructions-attachments">
-            {props.attachments}
+            {attachments()}
           </div>
         </Show>
       </Show>
@@ -348,20 +355,20 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         class={`flex flex-nowrap items-center gap-1.5 px-3 py-1.5 overflow-visible ${props.collapsed ? '' : 'border-t border-bdr-subtle'}`}
         data-testid="instructions-bottom-row"
       >
-        <Show when={props.leading}>
+        <Show when={leading()}>
           <div
             class="flex min-w-0 flex-none flex-nowrap items-center gap-1.5"
             data-testid="instructions-leading"
           >
-            {props.leading}
+            {leading()}
           </div>
         </Show>
-        <Show when={props.center}>
+        <Show when={center()}>
           <div
             class="hidden min-w-0 flex-1 items-center justify-center @min-[540px]:flex"
             data-testid="instructions-center"
           >
-            {props.center}
+            {center()}
           </div>
         </Show>
         {/* Model selector (ModelsDropdown with arena modes) */}
@@ -379,7 +386,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
         {/* Right controls: save + context + options + GO/STOP */}
         <div
-          class={`flex items-center gap-1.5 flex-shrink-0 ${props.center ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
+          class={`flex items-center gap-1.5 flex-shrink-0 ${center() ? 'ml-auto @min-[540px]:ml-0' : 'ml-auto'}`}
         >
           <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
             <span
@@ -404,18 +411,18 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
           </Show>
-          <Show when={props.trailing}>
+          <Show when={trailing()}>
             <div class="flex flex-none items-center gap-1" data-testid="instructions-trailing">
-              {props.trailing}
+              {trailing()}
             </div>
           </Show>
           <Show when={!props.collapsed}>
-            <Show when={props.composerControls}>
+            <Show when={composerControls()}>
               <div
                 class="flex flex-none items-center gap-1"
                 data-testid="instructions-composer-controls"
               >
-                {props.composerControls}
+                {composerControls()}
               </div>
             </Show>
             <button

@@ -31,7 +31,7 @@
  * A pure view: no service, no state but the search box's shortcut binding.
  */
 
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import { For, Show, children, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 /** The bar's icon button look: 28 px square, like every control of the bar. */
 const TOP_BAR_ICON_BUTTON_CLASS =
@@ -59,41 +59,53 @@ export interface PageTopBarProps {
 }
 
 export function PageTopBar(props: PageTopBarProps): JSX.Element {
+  // Each slot's content is built once (a slot read by its `Show` and again by
+  // its body would build its JSX twice).
+  const left = children(() => props.left);
+  const crumbs = children(() => props.crumbs);
+  const actions = children(() => props.actions);
+  const right = children(() => props.right);
+  const edgeContent = children(() => props.edge);
   const testId = () => props.testId ?? 'page-top-bar';
   const edgeAt = () => props.edgePlacement ?? 'top';
+  // The top edge keeps its strip's height (10 px) on every page, with or
+  // without a strip, so the bar is as tall on the home and conversation pages
+  // as on a task page (WHOME-AREQ7, the operator 2026-11-19).
   const edge = () => (
-    <div class="relative" data-testid={`${testId()}-edge`} data-placement={edgeAt()}>
-      {props.edge}
+    <div
+      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''}`}
+      data-testid={`${testId()}-edge`}
+      data-placement={edgeAt()}
+    >
+      {edgeContent()}
     </div>
   );
   return (
     <header
-      class={`relative z-30 flex-none border-b border-bdr bg-surface-card ${props.class ?? ''}`}
+      class={`relative z-30 flex-none border-b border-bdr-subtle bg-surface-section ${props.class ?? ''}`}
       data-testid={testId()}
     >
-      <Show when={props.edge && edgeAt() === 'top'}>{edge()}</Show>
+      <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
         class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3"
         data-testid={`${testId()}-main`}
       >
-        <Show when={props.left}>
-          <div class="flex flex-none items-center gap-0.5">{props.left}</div>
+        <Show when={left()}>
+          <div class="flex flex-none items-center gap-0.5">{left()}</div>
         </Show>
         <div class="flex min-w-0 flex-1 items-center gap-1" data-testid={`${testId()}-crumbs`}>
-          {props.crumbs}
+          {crumbs()}
         </div>
-        <Show when={props.actions}>
+        <Show when={actions()}>
           <div class="flex flex-none items-center gap-0.5" data-testid={`${testId()}-controls`}>
-            {props.actions}
+            {actions()}
           </div>
         </Show>
-        <Show when={props.right}>
-          <div class="ml-0.5 flex flex-none items-center border-l border-bdr pl-1.5">
-            {props.right}
-          </div>
+        <Show when={right()}>
+          <div class="ml-0.5 flex flex-none items-center border-l border-bdr pl-1.5">{right()}</div>
         </Show>
       </div>
-      <Show when={props.edge && edgeAt() === 'bottom'}>{edge()}</Show>
+      <Show when={edgeContent() && edgeAt() === 'bottom'}>{edge()}</Show>
     </header>
   );
 }
@@ -169,7 +181,7 @@ type SearchState =
  * The top bar's search: a text box whose completions drop down under it as
  * the operator types (the operator, 2026-11-19: no full-screen modal). The
  * arrows move through them, Enter opens one, Escape closes the list (a second
- * Escape leaves the box). Mod+K focuses it, except inside a text field or the
+ * Escape leaves the box); Tab and leaving the box close it too. Mod+K focuses it, except inside a text field or the
  * terminal (Ctrl+K edits the shell's line). The completions come from the
  * page's injected search service.
  */
@@ -241,6 +253,10 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
         event.stopPropagation();
         if (open() && query()) setOpen(false);
         else input?.blur();
+        break;
+      case 'Tab':
+        // The list closes and the focus moves on, as Tab does.
+        setOpen(false);
         break;
     }
   };
@@ -322,6 +338,9 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
           onFocus={() => {
             if (query()) setOpen(true);
           }}
+          // Leaving the box closes the list (a click on a completion keeps the
+          // focus: its pointerdown is prevented).
+          onBlur={() => setOpen(false)}
           onKeyDown={onKeyDown}
           data-testid={`${props.testId ?? 'top-bar-search'}-input`}
         />

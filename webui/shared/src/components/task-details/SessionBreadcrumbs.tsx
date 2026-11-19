@@ -6,7 +6,7 @@
  * live-agents row with a Manager-popup trigger.
  *
  * The breadcrumb bar shows the canonical path to the current session.
- * Clicking the dropdown chevron opens the SessionGraph component
+ * Clicking the current crumb (the title; it has no chevron) opens the SessionGraph component
  * as a panel below the breadcrumbs, showing the full execution DAG.
  */
 
@@ -228,19 +228,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       </span>
                     </Show>
 
-                    <svg
-                      class={`w-3 h-3 transition-transform ${isDropdownOpen() ? 'rotate-180' : ''}`}
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d="M19 9l-7 7-7-7"
-                      />
-                    </svg>
+                    {/* No chevron after the title (the operator, 2026-11-19; TDP-AREQ18). */}
                   </button>
 
                   {/* SessionGraph dropdown panel */}

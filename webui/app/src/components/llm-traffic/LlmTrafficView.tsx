@@ -399,7 +399,10 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
     props.detail ? threadById().get(props.detail.summary.threadId) : undefined;
 
   return (
-    <div class="flex h-full flex-col bg-surface-page text-primary" data-testid="llm-traffic-view">
+    <div
+      class="flex h-full flex-col bg-surface-section text-primary"
+      data-testid="llm-traffic-view"
+    >
       <header class="flex flex-wrap items-center gap-2 border-b border-bdr px-3 py-2 text-sm">
         <h1 class="font-semibold">LLM traffic</h1>
         <span class="font-mono text-xs text-muted">{props.sessionId}</span>

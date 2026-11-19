@@ -82,6 +82,11 @@ import { useLoginRequests } from '../../hooks/useLoginRequests';
 import type { StatusFilter } from '../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
+import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
+import {
+  createLlmTrafficPageVM,
+  createMemoryTrafficStateStore,
+} from '../../viewmodel/llm-traffic-page-vm';
 import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
 import type { Milestone } from '../../viewmodel/milestone-vm';
@@ -928,10 +933,33 @@ export function createTaskDetailsPageVM(
     tick: () => contextBreakdownVm.tick(),
   };
 
-  // The LLM traffic button's availability check goes through the page's services like every
-  // other read, so the fake services answer it and nothing reaches the network (WTA-AREQ5).
+  // The LLM traffic: the view switch's availability check and the RAW LLM view
+  // (TDP-AREQ24) go through the page's services like every other read, so the
+  // fake services answer them and nothing reaches the network (WTA-AREQ5).
+  const llmTraffic = services.llmTraffic ?? createApiLlmTrafficServices(services.api);
   const loadLlmTrafficAvailability = (sessionId: string) =>
-    services.api.getLlmTrafficAvailability(sessionId);
+    llmTraffic.getLlmTrafficAvailability(sessionId);
+  // Read the first time RAW LLM is shown, then kept for the focused session
+  // while the viewer switches views; its filters and selection live in memory.
+  const [rawLlmOpened, setRawLlmOpened] = createSignal(false);
+  createEffect(() => {
+    if (centerView() === 'raw-llm') setRawLlmOpened(true);
+  });
+  const rawLlmState = createMemoryTrafficStateStore();
+  // A selected exchange belongs to its session: another focused session
+  // starts on its own newest exchange, its filters kept.
+  createEffect(
+    on(
+      focusedSessionId,
+      () => rawLlmState.write({ filter: rawLlmState.read().filter, selected: undefined }),
+      { defer: true },
+    ),
+  );
+  const rawLlm = createLlmTrafficPageVM(
+    llmTraffic,
+    () => (rawLlmOpened() ? (focusedSessionId() ?? '') : ''),
+    rawLlmState,
+  );
 
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
@@ -1670,11 +1698,15 @@ export function createTaskDetailsPageVM(
     return services.api.reclaimSessionFsSnapshots(sessionId, { snapshotIds });
   };
 
-  // Why the last answer to a feedback request was not recorded (shown in its
-  // form, which stays open so the answer can be sent again).
-  const [feedbackError, setFeedbackError] = createSignal<{ id: string; message: string } | null>(
-    null,
-  );
+  // Why the last answer to a feedback request was not recorded, with the
+  // answer itself: shown on the request's row and in its form, which stays
+  // open, and sent again by the row's Retry.
+  const [feedbackError, setFeedbackError] = createSignal<{
+    id: string;
+    message: string;
+    response: unknown;
+  } | null>(null);
+  const [feedbackRetrying, setFeedbackRetrying] = createSignal<string | null>(null);
   /** Sends an answer; true once the server recorded it. */
   const handleFeedbackRespond = async (feedbackId: string, response: unknown): Promise<boolean> => {
     const id = taskScopedId();
@@ -1688,8 +1720,20 @@ export function createTaskDetailsPageVM(
       setFeedbackError({
         id: feedbackId,
         message: describeApiError(error, 'The answer was not recorded'),
+        response,
       });
       return false;
+    }
+  };
+  /** Sends the answer that was not recorded again (the row's Retry). */
+  const retryFeedbackRespond = async (feedbackId: string): Promise<boolean> => {
+    const failed = feedbackError();
+    if (!failed || failed.id !== feedbackId || feedbackRetrying()) return false;
+    setFeedbackRetrying(feedbackId);
+    try {
+      return await handleFeedbackRespond(feedbackId, failed.response);
+    } finally {
+      setFeedbackRetrying(null);
     }
   };
 
@@ -2302,6 +2346,8 @@ export function createTaskDetailsPageVM(
     handleConversationExport,
     handleFeedbackRespond,
     feedbackError,
+    feedbackRetrying,
+    retryFeedbackRespond,
     handleFileClick,
     handleHealthChipActivate,
     handleLoadFullFile,
@@ -2403,7 +2449,14 @@ export function createTaskDetailsPageVM(
     setTerminalViewerSize,
     setPageRoot,
     loadLlmTrafficAvailability,
+    /** The RAW LLM view's model (the session's LLM traffic). */
+    rawLlm,
+    rawLlmOpened,
     terminalRecordingUrl,
+    /** Opens the recording playback's stream; absent: the browser's `EventSource`. */
+    createTerminalEventSource: services.terminal
+      ? (url: string) => services.terminal!.createEventSource(url)
+      : undefined,
     terminalViewLayout,
     terminalWatchOnly,
     terminalWsUrl,
