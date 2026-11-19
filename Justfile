@@ -598,33 +598,6 @@ ci-backstore-macos:
     just check
     just test-rust-package-focused agentharborfs-backstore-macos
 
-# ============================================================================
-# Nix Package Installation Testing
-# ============================================================================
-# Test Nix package installation across multiple Linux distributions
-# See tests/nix-install-test/README.md for details
-
-# Test Nix installation using docker-test.sh with any args
-# Examples:
-#   just test-nix-install all                    # Test all 14 default distros (batch mode)
-#   just test-nix-install --watch                # Watch all distros with live updates
-#   just test-nix-install --watch fedora:41      # Watch specific distro
-#   just test-nix-install --clean --watch fedora:41  # Clean cache, then watch
-#   just test-nix-install --cache-packages all   # Cache packages for faster reruns
-#   just test-nix-install list                   # List available distros
-# Default runs: all (batch mode with all 14 default distros)
-test-nix-install +ARGS="all":
-    {{root-dir}}/tests/nix-install-test/docker-test.sh {{ARGS}}
-
-# List available distros for Nix installation testing
-test-nix-install-list:
-    {{root-dir}}/tests/nix-install-test/docker-test.sh list
-
-# Regression test: ensure PR build detection does not disable native install on main builds
-test-nix-install-pr-build-context:
-    {{root-dir}}/tests/nix-install-test/test-pr-build-context.sh
-
-
 # Build the reusable Docker image used by the Home Manager switch-flow test.
 prepare-nix-home-manager-switch-base:
     {{root-dir}}/tests/nix-home-manager-switch/prepare-base-image.sh
@@ -677,15 +650,6 @@ test-nix-darwin-switch:
 # running system-switch, home-switch, or any live activation.
 test-local-dotfiles-agent-harbor-build:
     {{root-dir}}/tests/local-dotfiles-agent-harbor-build.sh
-
-# Update install.nix with current store path for the local system
-# This updates the default path for the current architecture (or sets to null if not built)
-test-nix-install-update:
-    ./scripts/test-nix-install-update.sh
-
-# Reset all store paths to null in install.nix (useful before releases)
-test-nix-install-reset:
-    ./scripts/test-nix-install-reset.sh
 
 # ============================================================================
 # Local Nix Profile Installation
@@ -4058,20 +4022,16 @@ test-cgroups:
 # Install Script Generation
 # ==========================
 
-# Generate a bundled install script for deployment with embedded store paths
-# Embeds lib/common.sh, install-nix.sh, and install-native.sh into a single
-# self-contained script suitable for curl|bash. Store paths are evaluated from
-# the Nix flake and embedded directly into the script, so no external JSON
-# file is needed at install time.
+# Generate the bundled install script served at https://install.agent-harbor.com
+# (scripts/bundle-install-script.sh): a POSIX sh entry, then install/lib/common.sh,
+# install/install-native.sh and install/install.sh. It embeds nothing built at
+# bundle time except its provenance (GIT_COMMIT_SHA, GIT_PR_URL).
 #
 # Usage:
 #   just generate-install-script                    # Use default output dir
 #   just generate-install-script ./output           # Custom output dir
-#
-# Note: CI uses nix-pkg-build.sh metadata to get store paths from build artifacts.
-# This recipe is for local development, evaluating paths directly from the flake.
 generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
-    ./scripts/generate-install-script.sh "{{OUTPUT_DIR}}"
+    ./scripts/bundle-install-script.sh "{{OUTPUT_DIR}}"
 
 # Agent Harbor Dev Site Development Targets
 # ==========================================
@@ -4824,6 +4784,36 @@ test-install-script-ci-contract:
 # refusals, --dry-run and per-variant verification, on faked hosts.
 test-install-script-native-routes:
     @"{{root-dir}}/tests/install-script-native-routes-test"
+
+# The Nix route is retired (IS-M2): NixOS gets the agent-harbor/nixpkgs
+# module's configuration and nothing installed, --nix and its options are
+# refused with exit 2, and a host with Nix takes the native route.
+test-install-script-nix-route:
+    @"{{root-dir}}/tests/install-script-nix-route-test"
+
+# The release and nix-ci publish the install script without Nix store paths,
+# and test-distro runs the distro harness (IS-M2). No network, no containers.
+test-install-script-release-contract:
+    @"{{root-dir}}/tests/install-script-release-contract-test"
+
+# The distro harness's own logic (matrix, docker invocation, outcome
+# judgement) with a fake docker. No containers.
+test-install-script-distro-harness:
+    @"{{root-dir}}/tests/install-script-distro-test/harness-test"
+
+# This branch's bundle piped into each distribution container's own sh
+# (--yes --variant agent-harbor-fs) against the production repositories, with
+# the outcome tests/install-script-distro-test/distro-test.sh expects per
+# distribution (nix-ci test-distro runs one distribution per job). Needs docker.
+#   just test-install-script-distro                 # every distribution
+#   just test-install-script-distro debian:12       # one
+test-install-script-distro +DISTROS="all":
+    "{{root-dir}}/tests/install-script-distro-test/distro-test.sh" run {{DISTROS}}
+
+# The same with --dry-run: each container shows its route and plan and
+# nothing is installed, even in the container. Needs docker.
+test-install-script-distro-dry-run +DISTROS="all":
+    "{{root-dir}}/tests/install-script-distro-test/distro-test.sh" run --dry-run {{DISTROS}}
 
 # Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
 test-stage-homebrew-cask:
@@ -7897,8 +7887,9 @@ upload-repos-dry-run:
 # It detects the OS/distro and configures the appropriate package repository.
 
 # Install-script tests: see test-install-script-posix-entry, -one-dispatcher,
-# -native-routes and -ci-contract (no packages needed), and the end-to-end
-# recipes below.
+# -native-routes, -nix-route, -distro-harness and -ci-contract (no packages
+# needed), test-install-script-distro (containers, production repositories),
+# and the end-to-end recipes below.
 
 # ============================================================================
 # Install Script E2E Testing (M19)

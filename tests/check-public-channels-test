@@ -347,10 +347,31 @@ scenario lag-install-alias
 sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
 lag_case install-script "latest alias is not v0.6.17" downloads-macos-dmg
 
-scenario lag-install-store-path
+# The install script bakes in no Nix store path since IS-M2, and the probe no
+# longer reads one: an older script's stale store path does not make the
+# channel lag (the DMG alias decides).
+scenario install-store-path-ignored
+CASE="install store path ignored"
 sub "$INSTALL_BODY" 's/agent-harbor-cli-0\.6\.17}/agent-harbor-cli-0.6.12}/'
-lag_case install-script "baked-in aarch64-darwin Nix store path is version 0.6.12"
-if [ "$(field install-script 2)" != "0.6.12" ]; then fail "[lagging install] version found must be the store path's"; else pass; fi
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+expect install-script OK 0.6.17
+
+# This branch's bundle, the script a release now serves: no STORE_PATH_ line,
+# current exactly when its DMG alias is.
+CASE="install branch bundle"
+if "${root}/scripts/bundle-install-script.sh" "${work}/branch-bundle" >>"$log" 2>&1; then pass; else fail "[$CASE] bundle-install-script.sh failed"; fi
+if grep -q 'STORE_PATH_' "${work}/branch-bundle/install.sh"; then fail "[$CASE] the bundle still carries STORE_PATH_ lines"; else pass; fi
+scenario install-branch-bundle
+cp "${work}/branch-bundle/install.sh" "${W}/${INSTALL_BODY}"
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+for c in $CHANNELS; do expect "$c" OK; done
+expect install-script OK 0.6.17
+scenario install-branch-bundle-lag
+cp "${work}/branch-bundle/install.sh" "${W}/${INSTALL_BODY}"
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
+lag_case install-script "latest alias is not v0.6.17" downloads-macos-dmg
 
 scenario lag-nixpkgs
 sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
@@ -571,9 +592,9 @@ macos_case nixpkgs-fork "x86_64-darwin"
 CASE=severity
 scenario severity
 cp "${recorded}/${INSTALL_BODY}" "${W}/${INSTALL_BODY}"
-sub "$INSTALL_BODY" 's/agent-harbor-cli-0\.6\.17}/agent-harbor-cli-0.6.12}/'
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
 run_probe 0.6.17
-expect install-script LAGS 0.6.12 "PKG-AREQ4"
+expect install-script LAGS "" "PKG-AREQ4"
 
 # --- 6. CLI contract: usage errors and the default version -------------------
 

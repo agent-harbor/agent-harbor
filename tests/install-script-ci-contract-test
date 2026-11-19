@@ -121,7 +121,8 @@ else
   expect_contains "ci job name" "$job" "Verify the install script"
 fi
 for recipe in test-install-script-posix-entry test-install-script-one-dispatcher \
-  test-install-script-ci-contract test-install-script-native-routes; do
+  test-install-script-ci-contract test-install-script-native-routes test-install-script-nix-route \
+  test-install-script-distro-harness test-install-script-release-contract; do
   expect_contains "ci fast step" "$(cat "$ci")" "just ${recipe}"
   if grep -qE "^${recipe}:" "${root}/Justfile"; then pass; else fail "[recipes] Justfile has no ${recipe}"; fi
 done
