@@ -397,25 +397,43 @@
 
 ** M6: Release pipeline image publishing and documentation 1-click launch buttons
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3, M4, M5
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Add Nix and CI release jobs that build and publish the OSS Hub appliance images (`x86_64` and `arm64`) and package the OCI stack archive (`stack.zip`) and CloudFormation template on tagged releases.
-    - [ ] Add 1-Click Cloud Launcher buttons and Terraform quickstart snippets for AWS, GCP, Azure, Hetzner, DigitalOcean, and OCI to the self-hosted deployment documentation and =README.md=.
+    - [ ] Add Nix and CI release jobs that build and publish the OSS Hub appliance images (`x86_64` and `arm64`) and package the OCI stack archive (`stack.zip`) and CloudFormation template on tagged releases. PARTIAL: the packaging half exists (=.github/workflows/cloud-launcher-release.yml= and =packaging/cloud-launchers/release/build_release_artifacts.py= assemble =stack.zip=, the templates, =image-manifest.json= and =SHA256SUMS= on a tag, and print a per-provider image publication plan); building and publishing the images does not (see Implementation Notes), so this stays unticked.
+    - [X] Add 1-Click Cloud Launcher buttons and Terraform quickstart snippets for AWS, GCP, Azure, Hetzner, DigitalOcean, and OCI to the self-hosted deployment documentation and =README.md=.
 
 *** Verification
     - test_name: test_cloud_launcher_release_manifest_and_doc_links
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: All six provider launcher entrypoints referenced by documentation exist under packaging/cloud-launchers/ and match the published release artifact manifest schema
-      status: pending
+      status: passed locally (2026-11-19), partially verified. Ran: CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cloud-bootstrap in a capped systemd-run --user unit: 40 tests run, 40 passed, including this test. The test runs the release scripts for real into temp dirs (python3 -I build_release_artifacts.py: committed image-manifest.json equals the generated =unreleased= manifest; manifest rows equal LAUNCHER_IMAGES and each provider's templates mention the image; a full assembly for a tag gives the artifacts, a byte-reproducible stack.zip listed and extracted with Python zipfile and equal to oci/ plus terraform/oci as module/, matching SHA256SUMS, five bad tags refused with nothing written; publish-images.sh --dry-run prints a plan for each of the 11 images and refuses without --dry-run, a bad tag or arch, an unknown provider and DigitalOcean arm64), parses the workflow (tags v*, no pull_request, read-only token, no secrets, default runner class, the plan loop covers exactly the image table), resolves every relative link of README.md and the guide, checks the buttons load only release artifacts and are marked provisional, and checks each guide quickstart names its module's required variables. Mutation checks: the manifest's t3.medium changed to t3.large failed it (stale manifest); the README's CloudFormation link changed to a missing file failed it (link target does not exist); both restored (manifest sha256 verified). Also run: actionlint 1.7.12 on the workflow, clean. The first run failed to compile (a bool index on serde_yaml) and then on two real defects (an Azure template that names the arm64 image only in a description; publish-images.sh printing a plan header before refusing an unknown provider), all fixed. Independent review rerun (2026-11-19, reviewer): the same command again, 40/40 passed; actionlint 1.7.12 clean; shellcheck 0.11.0 clean on publish-images.sh; =tofu fmt -check -recursive packaging/cloud-launchers= clean; the committed image-manifest.json equals a fresh =--tag unreleased --manifest-only= run byte for byte and two full assemblies for v1.2.3 are identical (stack.zip included). Review defect fixed: the workflow ran eleven matrix jobs (eleven runner slots) to print eleven short plans; it is now one job with a loop, and the test checks the loop lists each LAUNCHER_IMAGES row once (mutation: dropping hetzner:arm64 from the loop failed it, restored byte for byte). The duplicated Key Source Files heading is removed. NOT run: rustfmt or clippy (not on PATH here; the commit hooks reflow), any workflow on a runner, any cloud, nothing published; see Implementation Notes
 
 *** Implementation Details
     - Pin AMI/image IDs per release tag in a generated =packaging/cloud-launchers/image-manifest.json= consumed by the CloudFormation, ARM, and Terraform module defaults.
 
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Release Pipeline & Documentation (new)
+      summary: Adds the release pipeline section: the artifacts a release tag assembles (reproducible stack.zip, verbatim template copies, SHA256SUMS), the image-manifest.json schema (=agent-harbor.cloud-launchers.image-manifest.v1=, one row per provider and architecture mirroring LAUNCHER_IMAGES, image ids null until published, the committed copy is the generated =unreleased= manifest), that image building and publishing is an external step (=publish-images.sh --dry-run= only prints the plan), that the templates are NOT yet consuming the manifest's ids (they keep resolving images by name, which departs from this milestone's Implementation Details), and the documentation links (provisional until a release exists; Launch Stack needs the template on S3).
+      commits: pending
+      approval: pending (the amendment awaits human approval; M6 stays partially_completed until it is approved and the external steps below are done)
+
+*** Implementation Notes
+    - Files: =packaging/cloud-launchers/release/build_release_artifacts.py= (stdlib Python, offline; assembles into --out; =--manifest-only=), =packaging/cloud-launchers/release/publish-images.sh= (prints a plan, only =--dry-run=), =packaging/cloud-launchers/image-manifest.json= (generated), =.github/workflows/cloud-launcher-release.yml= (tags =v*= and manual dispatch with a tag; two light jobs (assemble; print the eleven image plans in one loop) on =[self-hosted, linux, x64]=, read-only token, no secrets, no pull-request trigger; uploads a workflow artifact, attaches nothing to a release), =docs/guides/self-hosted-cloud-launchers.md= and the README "Way 3" section (launch links and Terraform quickstarts).
+    - EXTERNAL steps (not done, each needs a decision, a credential or a real cloud; print as BLOCKED): (1) a Nix derivation that builds the OSS Hub appliance image for =x86_64= and =arm64= (the NixOS module exists, no image output does; =nix/sc27-base-images.nix= builds the unrelated base image), and the release job that runs it; (2) credentials and a protected environment for each cloud's image publication (AWS import-image and the SSM parameter =/agent-harbor/oss-hub/ami/<arch>/latest=, GCP image project =agent-harbor-images=, Azure Community Gallery =agent-harbor-images=, OCI custom images, Hetzner snapshots, the DigitalOcean Packer build); (3) the DigitalOcean Marketplace vendor submission and review; (4) the AWS Marketplace/Community AMI sharing and the GCP image IAM binding; (5) mirroring =cloudformation.yaml= to a public S3 bucket (Launch Stack requires S3) and attaching the artifacts to the GitHub release (=publish-release.yml= owns release uploads); (6) a human running the workflow on a real tag; (7) feeding the published image ids back into =image-manifest.json= and into the template defaults (CloudFormation, ARM, Terraform), which this milestone's Implementation Details ask for and which is not implemented; (8) the human approval of the Spec Changes above.
+    - The commands in =publish-images.sh= are written from memory of each provider CLI and have not been run (=hcloud-upload-image= is a separate tool; the Azure VHD and the AWS =AMI_ID= variables are placeholders of the real steps in between).
+    - Known limits. (1) Nothing ran on a GitHub runner: the workflow is checked by =actionlint= 1.7.12 from the nix store (clean) and by the test's YAML parse. (2) =stack.zip= is checked by listing and extracting it with Python's =zipfile=, not by Resource Manager. (3) The launch URLs (=releases/latest/download/...=, Cloud Shell, Azure =templateUri=, OCI =zipUrl=) are the documented console formats written from memory and none was followed. (4) The manifest's =ref= rows are duplicated in the Python generator and =LAUNCHER_IMAGES=; the test compares them, it does not remove the duplication.
+
 *** Key Source Files
     - nix/sc27-base-images.nix
     - README.md
+    - docs/guides/self-hosted-cloud-launchers.md
     - specs/One-Click-Cloud-Launchers.md
+    - .github/workflows/cloud-launcher-release.yml
+    - packaging/cloud-launchers/release/
+    - packaging/cloud-launchers/image-manifest.json
+    - crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
