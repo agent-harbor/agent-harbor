@@ -376,7 +376,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           value={filter()}
           onChange={setFilter}
           facets={NO_FACETS}
-          placeholder="Filter: #branch @agent !status path: …"
+          placeholder={filterPlaceholder(currentTab())}
           inputLabel="Filter the changes"
           advancedLabel="Filter options"
           testId="changes-filter"
@@ -462,6 +462,18 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
       </div>
     </aside>
   );
+}
+
+/** The filter box's placeholder for a category: "Filter requirements… Type ? for help". */
+function filterPlaceholder(tab: SidebarTabId): string {
+  const what: Record<SidebarTabId, string> = {
+    areqs: 'requirements',
+    spec: 'specs',
+    implementation: 'implementation details',
+    tests: 'tests',
+    code: 'code',
+  };
+  return `Filter ${what[tab]}… Type ? for help`;
 }
 
 function tabCount(

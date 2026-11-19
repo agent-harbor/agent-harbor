@@ -819,7 +819,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
             value={vm.query()}
             onChange={value => vm.setQuery(value)}
             facets={vm.facets()}
-            placeholder="Search history…"
+            placeholder="Filter branches… Type ? for help"
           />
         </div>
 

@@ -283,7 +283,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
       data-testid={props.testId ?? 'top-bar-search'}
       title={props.title}
     >
-      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr bg-surface-page/60 px-2 text-secondary transition-colors focus-within:border-brand/50 hover:border-bdr-interactive has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
+      <label class="group flex h-7 w-40 items-center gap-2 rounded-md border border-bdr-subtle bg-surface-input px-2 text-secondary transition-colors focus-within:border-brand/50 hover:border-bdr-interactive has-[:disabled]:cursor-not-allowed has-[:disabled]:text-muted lg:w-72">
         <svg
           class="h-3.5 w-3.5 flex-none"
           fill="none"
@@ -301,7 +301,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
         <input
           ref={input}
           type="search"
-          class="min-w-0 flex-1 bg-transparent text-xs text-primary placeholder:text-muted focus:outline-none disabled:cursor-not-allowed [&::-webkit-search-cancel-button]:hidden"
+          class="min-w-0 flex-1 bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none disabled:cursor-not-allowed [&::-webkit-search-cancel-button]:hidden"
           placeholder={placeholder()}
           aria-label="Search"
           role="combobox"

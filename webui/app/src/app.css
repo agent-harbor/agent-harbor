@@ -53,6 +53,10 @@
   /* Extended surfaces */
   --surface-elevated: #131b2e;
   --surface-inset: #080d18;
+  /* Text inputs on the chrome (the sidebars' filter boxes, the top bar's
+     search): close to the blue of the interface, not the page's black
+     (the operator, 2026-11-19). */
+  --surface-input: #0e1628;
 
   /* Extended borders */
   --border-interactive: #1e2a3f;
@@ -108,6 +112,7 @@
   /* Extended surfaces */
   --surface-elevated: #f8fafc;
   --surface-inset: #f1f5f9;
+  --surface-input: #f8fafc;
 
   /* Extended borders */
   --border-interactive: #d1d5db;
@@ -136,6 +141,7 @@
   --color-surface-hover: var(--surface-hover);
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
+  --color-surface-input: var(--surface-input);
 
   --color-text-primary: var(--text-primary);
   --color-text-secondary: var(--text-secondary);
