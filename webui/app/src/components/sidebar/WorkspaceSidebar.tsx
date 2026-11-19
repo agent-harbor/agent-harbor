@@ -491,8 +491,8 @@ function CampaignRow(props: {
 }
 
 /**
- * One row of Active branches (`InitiativeNode`): a plan (titled by the plan,
- * its branch in the tooltip, a pie per campaign under it), a branch with
+ * One row of Active branches (`InitiativeNode`): a plan (titled by its branch,
+ * the plan in the tooltip, a pie per campaign under it), a branch with
  * sessions and no plan (titled by its name, a pie only when a session reports
  * progress), or the sessions of a working directory with no known branch.
  * The row shows only its pie, its title and the number of sub-sessions under
@@ -507,10 +507,15 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   const subtreeKey = () => `${props.node.id}/sessions`;
   const count = () => countSessions(initiativeSessions(props.node));
   const hasPlan = () => props.node.campaigns.length > 0;
-  // The branch, repo-qualified when ambiguous: the plan's tooltip.
+  // The branch, repo-qualified when ambiguous, titles the row (the operator,
+  // 2026-11-18: "let the top level item be an actual branch name"; WHOME-AREQ2);
+  // a plan's title goes to the tooltip. A plan whose campaigns name no one
+  // branch keeps its title.
   const branch = () => props.node.branchLabel ?? props.node.branch;
+  const planBranch = () => (kind() === 'plan' ? branch() : undefined);
+  const title = () => planBranch() ?? props.node.title;
   const tooltip = () =>
-    kind() === 'plan' && branch() ? `${props.node.title}\nBranch ${branch()}` : props.node.title;
+    planBranch() ? `${planBranch()}\nPlan: ${props.node.title}` : props.node.title;
   const completed = () => props.node.campaigns.reduce((n, c) => n + c.completed, 0);
   const total = () => props.node.campaigns.reduce((n, c) => n + c.total, 0);
   // A plan-less branch draws a pie only when a session under it reports progress.
@@ -525,7 +530,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
       tone={stateTone(state())}
       completed={p.completed}
       total={p.total}
-      label={`${props.node.title} (${state()})`}
+      label={`${title()} (${state()})`}
       testId="initiative-progress-dot"
       onOpen={() => vm.openProgress({ kind: 'initiative', initiative: props.node })}
     />
@@ -544,10 +549,10 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
         <Row
           node="initiative"
           id={props.node.id}
-          title={props.node.title}
+          title={title()}
           tooltip={tooltip()}
           bold={kind() !== 'workdir'}
-          mono={kind() === 'branch'}
+          mono={kind() === 'branch' || planBranch() !== undefined}
           class={kind() === 'workdir' ? '[&_[data-row-title]]:text-muted' : ''}
           holdsSelection={holds()}
           attrs={{ 'data-state': props.node.state, 'data-kind': kind() }}

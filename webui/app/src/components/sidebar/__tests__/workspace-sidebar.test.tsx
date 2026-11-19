@@ -217,23 +217,23 @@ describe('the left sidebar', () => {
     expect(sidebar.textContent).not.toContain('Initiatives');
     const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
     // By the inbox priority waiting in them, then how many wait, then by name;
-    // a plan titled by the plan, a plan-less branch by its name.
+    // every top-level row titled by its branch (WHOME-AREQ2).
     expect(
       rows.map(r => [
         r.getAttribute('data-kind'),
         r.querySelector('[data-row-title]')!.textContent,
       ]),
     ).toEqual([
-      ['plan', 'Manager UX'],
-      ['plan', 'Self-hosted fleet'],
+      ['plan', 'agents'],
+      ['plan', 'fleet-capacity'],
       ['branch', 'hub-https'],
       ['branch', 'oauth2-refresh'],
       ['workdir', '~/ah (no branch)'],
     ]);
-    // A plan's row: only its pie, its title and its count; the branch is in the tooltip.
+    // A plan's row: only its pie, its branch and its count; the plan is in the tooltip.
     const planRow = row('initiative:Manager UX', 'initiative')!;
     const title = planRow.querySelector('[data-row-title]')!;
-    expect(title.getAttribute('title')).toBe('Manager UX\nBranch agents');
+    expect(title.getAttribute('title')).toBe('agents\nPlan: Manager UX');
     expect(planRow.querySelector('[data-testid="initiative-plan-title"]')).toBeNull();
     expect(planRow.textContent).not.toMatch(/\d+\/\d+|undelivered/);
     // The session on the plan's branch is in the plan's row, not a row of its own.
