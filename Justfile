@@ -4824,6 +4824,16 @@ test-stage-windows-cli:
 test-build-oq-from-cargo-lock:
     @python3 "{{root-dir}}/tests/build_oq_from_cargo_lock_test.py"
 
+# Validate that the apk and Arch packages conflict with the unrelated `oq`
+# package, and the deb and rpm do not (real nfpm packages).
+test-nfpm-oq-conflict:
+    @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
+
+# Validate that the Nix-bundler .deb and .rpm link each bundled CLI, oq
+# included, beside their `ah` link.
+test-bundle-linux-package:
+    @python3 "{{root-dir}}/tests/bundle_linux_package_test.py"
+
 # Package and import the real Playwright dependency closure with production rules.
 [positional-arguments]
 test-electron-playwright-package *cases:
