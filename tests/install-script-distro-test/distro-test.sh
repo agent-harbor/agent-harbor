@@ -58,7 +58,7 @@ EXPECTATIONS=(
   "rockylinux:9|installed|${installed}|${plan}"
   "almalinux:9|installed|${installed}|${plan}"
   "quay.io/centos/centos:stream9|installed|${installed}|${plan}"
-  "archlinux:latest|fails|Command failed: pacman -Syu --noconfirm|${plan}"
+  "archlinux:latest|fails|Command failed: pacman -Syu --needed --noconfirm|${plan}"
   "alpine:3.20|fails|Could not fetch https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub|apk add bash"
   "opensuse/leap:15.6|refused|${routes}|${routes}"
   "gentoo/stage3:latest|refused|${routes}|${routes}"

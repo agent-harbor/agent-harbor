@@ -4785,6 +4785,27 @@ test-install-script-ci-contract:
 test-install-script-native-routes:
     @"{{root-dir}}/tests/install-script-native-routes-test"
 
+# Which route each host takes: derivatives by ID, ID_LIKE and PATH, dnf or yum,
+# openSUSE/SLES refused, NixOS the module, non-x86_64 Linux refused (IS-M3).
+test-install-script-distro-detection:
+    @"{{root-dir}}/tests/install-script-distro-detection-test"
+
+# Re-running the installer: an installed variant is offered the upgrade
+# ([y/N]), left as it is on n or without a terminal, upgraded with --yes (IS-M3).
+test-install-script-rerun:
+    @"{{root-dir}}/tests/install-script-rerun-test"
+
+# Per-variant verification, --version refused on Linux before any command and
+# honoured on macOS (IS-M3).
+test-install-script-verify:
+    @"{{root-dir}}/tests/install-script-verify-test"
+
+# The Arch repository publishes agent-harbor.db and .files as regular files,
+# and the channel probe reads x86_64/agent-harbor.db (IS-M3). Needs repo-add
+# (the dev shell's pacman).
+test-arch-repo-files:
+    @python3 -I "{{root-dir}}/tests/arch_repo_files_test.py"
+
 # The Nix route is retired (IS-M2): NixOS gets the agent-harbor/nixpkgs
 # module's configuration and nothing installed, --nix and its options are
 # refused with exit 2, and a host with Nix takes the native route.
