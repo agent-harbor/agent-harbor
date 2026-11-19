@@ -21,7 +21,8 @@
 # `crm.objects.contacts.write` and `automation.sequences.enrollments.write`.
 #
 # Not declared yet, on purpose:
-# - `broker_only`: operator decision G may delete the field.
+# - `broker_only`: none. Operator decision G deleted the field: every
+#   connector credential is brokered.
 # - [[trigger_adapters]]: the `X-HubSpot-Signature-v3` webhook waits on
 #   decision L.
 # - a `service` key on [[credentials]]: decision H.
