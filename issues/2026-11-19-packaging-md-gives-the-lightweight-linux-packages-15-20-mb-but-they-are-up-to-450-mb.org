@@ -1,0 +1,39 @@
+#+TITLE: Packaging.md gives the lightweight Linux packages ~15–20 MB, but they are up to 450 MB
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 45c09250b6a (origin/agents); release v0.6.17 (run 42434308640)
+  :area: =specs/Packaging.md= § "Distribution Formats", "2. Lightweight Packages via nfpm"; the matching comments in =.github/workflows/release.yml= (build-linux) and =Justfile= ("Linux Package Bundling")
+  :END:
+
+* Observed
+
+  =specs/Packaging.md= heads the nfpm packages "2. Lightweight Packages via
+  nfpm (~15–20 MB)". The v0.6.17 release assets (=gh release view v0.6.17=):
+  - =agent-harbor_0.6.17-1_amd64.deb= 359,465,608 bytes;
+    =agent-harbor-0.6.17-1.x86_64.rpm= 360,724,924;
+    =agent-harbor_0.6.17-r1_x86_64.apk= 451,539,582;
+    =agent-harbor-0.6.17-1-x86_64.pkg.tar.zst= 404,217,640;
+  - =agent-harbor-cli_0.6.17-1_amd64.deb= 97,944,398;
+  - =agent-harbor-ai-tools_0.6.17-1_amd64.deb= 221,341,960;
+  - =agent-harbor-fs_0.6.17-1_amd64.deb= 4,937,450.
+  Only =agent-harbor-fs= is under 20 MB. The same "~15-20MB" stands in the
+  build-linux job comments of =release.yml= and in the Justfile's "Linux
+  Package Bundling" header.
+
+  BPP-M2n (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=)
+  corrected the size of "1. Nix Bundler Packages" and did not touch this one,
+  which is outside its operator decisions.
+
+* Expected
+
+  The spec states sizes that match what the release publishes (or states
+  none). Not specified beyond that; proposed: per-package sizes as of a named
+  release, as "1. Nix Bundler Packages" now gives them.
+
+* Related
+
+  - BPP-M2n (the Nix-bundler size correction, approved 2026-11-18 by Zahary
+    Karadjov).

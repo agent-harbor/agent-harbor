@@ -151,8 +151,12 @@ OPTIONS
   `managed`; optional for `external-immutable` when the directory basename is
   sufficient for diagnostics.
 - `--runtime-channel <NAME>`: Package channel or installer family such as
-  `nix`, `native-linux`, `portable-linux`, `appimage`, `homebrew`, `macos-app`, or
-  `windows-msi`. Defaults to `package`.
+  `nix`, `native-linux`, `portable-linux`, `homebrew`, `macos-app`, or
+  `windows-msi`. Defaults to `package`. The value is recorded as a label; only
+  `nix` changes the command's behaviour. `appimage` named the Linux AppImage
+  channel, retired on 2026-11-18 ([Packaging.md § Canonical
+  Locations](../Packaging.md#canonical-locations)); it is still accepted as a
+  label and means nothing more.
 - `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
   to `<installed-version-dir>/bin/ah`.
 - `--runtime-pin <PATH>`: Optional package-manager-owned pin that keeps an
@@ -190,13 +194,6 @@ ah server activate-installed-version \
   --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.3-x86_64-linux" \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
-  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
-
-# Linux AppImage: user created an immutable side-by-side AppImage root.
-ah server activate-installed-version \
-  --installed-version-dir "$HOME/.local/share/agent-harbor/versions/agent-harbor-appimage-1.2.3-x86_64-linux" \
-  --storage-mode external-immutable \
-  --runtime-channel appimage \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 
