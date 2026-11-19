@@ -217,7 +217,7 @@ Both wrappers live under `scripts/`:
   before/after ImageBase. Returns non-zero with a diagnostic if any
   Cygwin process is still alive. Pass `/y` (or `just winfsp-rebaseall /y`)
   to confirm the kill non-interactively; a match left over from a
-  *different* concurrent session on this host using the same install must
+  _different_ concurrent session on this host using the same install must
   still be confirmed, since it genuinely has to exit for `rebaseall` to
   succeed.
 - `scripts/winfsp-rebase-check.sh` — reads the PE optional-header
