@@ -4315,7 +4315,15 @@ fn deliver_recorded_child_signal(
     }
 }
 
-const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// The recorder's own escalation after a graceful stop of the recorded tree:
+/// the command supervisor's grace, which it backs up (the supervisor already
+/// escalates by itself; this covers a supervisor that does not).
+#[cfg(unix)]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration =
+    ah_proc_contain::command_supervisor::GRACE;
+/// The same grace where there is no command supervisor (Windows).
+#[cfg(not(unix))]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.

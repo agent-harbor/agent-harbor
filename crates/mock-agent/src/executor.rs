@@ -178,9 +178,34 @@ pub struct ScenarioAgent {
     use_show_sandbox_follower: bool,
     /// Role filter for multi-role scenarios.
     role: Option<String>,
+    /// How long a turn waits for its pending terminal commands before it
+    /// ends anyway ([`DEFAULT_TERMINAL_WAIT`] unless
+    /// [`ScenarioAgent::with_terminal_wait`] changed it).
+    terminal_wait: Duration,
 }
 
+/// How long a turn waits for its pending terminal commands before it ends
+/// anyway, unless `--terminal-wait-ms` says otherwise.
+pub const DEFAULT_TERMINAL_WAIT: Duration = Duration::from_secs(10);
+
 impl ScenarioAgent {
+    /// Wait up to `wait` (instead of [`DEFAULT_TERMINAL_WAIT`]) for a turn's
+    /// pending terminal commands before ending the turn. A test that must
+    /// interrupt a turn while it waits on a long tool command sets this past
+    /// the moment it signals, so the turn cannot end on its own first however
+    /// slowly the host starts the command. Takes effect only on an agent not
+    /// yet shared (call it right after construction).
+    pub fn with_terminal_wait(mut self: Arc<Self>, wait: Duration) -> Arc<Self> {
+        match Arc::get_mut(&mut self) {
+            Some(agent) => agent.terminal_wait = wait,
+            None => tracing::warn!(
+                wait_ms = wait.as_millis() as u64,
+                "the agent is already shared; its terminal wait is not changed"
+            ),
+        }
+        self
+    }
+
     /// Construct with default follower behavior (enabled, matching prior semantics).
     /// This is a compatibility constructor that creates a single-session agent from
     /// a pre-built transcript. Use `new_multi_session` for proper multi-session support.
@@ -216,6 +241,7 @@ impl ScenarioAgent {
             client_conn: Mutex::new(None),
             use_show_sandbox_follower,
             role: None,
+            terminal_wait: DEFAULT_TERMINAL_WAIT,
         })
     }
 
@@ -259,6 +285,7 @@ impl ScenarioAgent {
             client_conn: Mutex::new(None),
             use_show_sandbox_follower,
             role,
+            terminal_wait: DEFAULT_TERMINAL_WAIT,
         })
     }
 
@@ -604,7 +631,7 @@ impl Agent for ScenarioAgent {
                             let _ = handle.await;
                         }
                     };
-                    match tokio::time::timeout(Duration::from_secs(10), join_all).await {
+                    match tokio::time::timeout(self.terminal_wait, join_all).await {
                         Ok(()) => {
                             tracing::info!(
                                 session_id = %session_id,
@@ -614,7 +641,8 @@ impl Agent for ScenarioAgent {
                         Err(_) => {
                             tracing::warn!(
                                 session_id = %session_id,
-                                "Timed out waiting for pending terminal tasks after 10s"
+                                wait_ms = self.terminal_wait.as_millis() as u64,
+                                "Timed out waiting for pending terminal tasks"
                             );
                         }
                     }
