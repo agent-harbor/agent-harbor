@@ -8,7 +8,9 @@
  * follows new content only while it is stuck to the bottom:
  *
  * - any scroll up by the user turns following off at once: the wheel, a
- *   touch drag, the keys that scroll up (ArrowUp, PageUp, Home, Shift+Space)
+ *   touch drag, the keys that scroll up (ArrowUp, PageUp, Home, Shift+Space,
+ *   and the feed's own, `k` on the task page; never a key typed into a field,
+ *   and with the focus on the page, the keys count by the scroll they cause)
  *   and dragging the scrollbar. It also stops a smooth scroll of the feed's
  *   own that is still under way (the scroll position is pinned where it is);
  * - following turns on again only when a scroll by the user that goes down
@@ -32,6 +34,12 @@ export interface StickToBottomOptions {
   onChange?: (following: boolean) => void;
   /** The clock, in ms (tests). */
   now?: () => number;
+  /**
+   * The feed's own keys that move it up or down, besides the browser's
+   * scrolling keys (the task page's feed: `k` and `j` move the focus between
+   * cards, which scrolls).
+   */
+  keys?: { up?: readonly string[]; down?: readonly string[] };
 }
 
 export interface StickToBottom {
@@ -49,6 +57,17 @@ export interface StickToBottom {
 
 const UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home']);
 const DOWN_KEYS = new Set(['ArrowDown', 'PageDown', 'End']);
+
+/** A key typed into a field (an answer's textarea in the feed) scrolls nothing. */
+function isEditable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.isContentEditable ||
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  );
+}
 /**
  * How long after the user's input its scroll events still count as the
  * user's: a smooth wheel or key scroll animates for a few hundred ms.
@@ -62,6 +81,15 @@ type Direction = 'up' | 'down';
 export function createStickToBottom(options: StickToBottomOptions = {}): StickToBottom {
   const slack = options.bottomSlackPx ?? 1;
   const now = options.now ?? (() => Date.now());
+  const upKeys = new Set([...UP_KEYS, ...(options.keys?.up ?? [])]);
+  const downKeys = new Set([...DOWN_KEYS, ...(options.keys?.down ?? [])]);
+  const keyDirection = (event: KeyboardEvent): Direction | null => {
+    if (event.altKey || event.metaKey) return null;
+    if (event.ctrlKey && event.key !== 'Home' && event.key !== 'End') return null;
+    if (upKeys.has(event.key) || (event.key === ' ' && event.shiftKey)) return 'up';
+    if (downKeys.has(event.key) || event.key === ' ') return 'down';
+    return null;
+  };
   const [following, setFollowingSignal] = createSignal(true);
   let element: HTMLElement | null = null;
   let lastScrollTop = 0;
@@ -133,8 +161,20 @@ export function createStickToBottom(options: StickToBottomOptions = {}): StickTo
       touchY = null;
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (UP_KEYS.has(event.key) || (event.key === ' ' && event.shiftKey)) userInput('up');
-      else if (DOWN_KEYS.has(event.key) || event.key === ' ') userInput('down');
+      if (isEditable(event.target)) return;
+      const direction = keyDirection(event);
+      if (direction) userInput(direction);
+    };
+    // With the focus on the page itself (a click on the feed's text does not
+    // focus it), the browser scrolls the feed under the last click with the
+    // keys: they count as the user's from the scroll events they cause, since
+    // the keys alone do not say which scroller moves.
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      const doc = el.ownerDocument;
+      const target = event.target;
+      if (target !== doc.body && target !== doc.documentElement && target !== doc) return;
+      const direction = keyDirection(event);
+      if (direction) intent = { direction, at: now() };
     };
     const onPointerDown = () => {
       // A press on the element: a scrollbar drag (classic or overlay
@@ -176,6 +216,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}): StickTo
     el.addEventListener('touchmove', onTouchMove, { passive: true });
     el.addEventListener('touchend', onTouchEnd, { passive: true });
     el.addEventListener('keydown', onKeyDown);
+    el.ownerDocument.addEventListener('keydown', onDocumentKeyDown);
     el.addEventListener('pointerdown', onPointerDown);
     el.addEventListener('scroll', onScroll, { passive: true });
     el.addEventListener('scrollend', onScrollEnd, { passive: true });
@@ -187,6 +228,7 @@ export function createStickToBottom(options: StickToBottomOptions = {}): StickTo
       el.removeEventListener('touchmove', onTouchMove);
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('keydown', onKeyDown);
+      el.ownerDocument.removeEventListener('keydown', onDocumentKeyDown);
       el.removeEventListener('pointerdown', onPointerDown);
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('scrollend', onScrollEnd);

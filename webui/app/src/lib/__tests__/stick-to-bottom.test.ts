@@ -127,6 +127,51 @@ describe('createStickToBottom', () => {
     touch.dispose();
   });
 
+  it('a key typed into a field of the feed never changes the state', () => {
+    const t = setup();
+    const field = document.createElement('textarea');
+    t.el.appendChild(field);
+    for (const key of ['ArrowUp', 'PageUp', 'Home']) {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    }
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', shiftKey: true, bubbles: true }));
+    expect(t.stick.following()).toBe(true);
+    expect(t.changes).toEqual([]);
+    t.dispose();
+  });
+
+  it('counts the feed’s own navigation keys (k and j on the task page)', () => {
+    const t = createRoot(dispose => {
+      const stick = createStickToBottom({ keys: { up: ['k'], down: ['j'] } });
+      const f = feed();
+      const detach = stick.attach(f.el);
+      return { stick, ...f, dispose: () => (detach(), dispose()) };
+    });
+    t.el.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+    expect(t.stick.following()).toBe(false);
+    t.el.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    expect(t.stick.following()).toBe(true);
+    t.dispose();
+  });
+
+  it('with the focus on the page, the keys count by the scroll they cause', () => {
+    const t = setup();
+    // PageUp on the page: the browser scrolls the feed last clicked.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    expect(t.stick.following()).toBe(true);
+    t.scrollEventAt(600);
+    expect(t.stick.following()).toBe(false);
+    t.grow(200);
+    t.stick.contentChanged();
+    expect(t.el.scrollTop).toBe(600);
+    // End on the page, down to the very bottom: following again.
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    t.scrollEventAt(1000);
+    expect(t.stick.following()).toBe(true);
+    expect(t.changes).toEqual([false, true]);
+    t.dispose();
+  });
+
   it('stops when the scrollbar is dragged up, and follows when dragged back to the bottom', () => {
     const t = setup();
     t.el.dispatchEvent(new PointerEvent('pointerdown', { clientX: 305 }));
