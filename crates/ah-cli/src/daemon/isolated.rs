@@ -435,16 +435,39 @@ mod tests {
             ),
         )
         .unwrap();
-        for _ in 0..100 {
+        // The helper is this test binary re-run, so starting it and having
+        // it take the lock costs a process start of a large binary -- seconds
+        // on a loaded host. Five seconds (the old 100 x 50ms) was not enough
+        // on a runner finishing 22142 tests, and the loop then fell through
+        // *silently*: the test classified a stand-in whose lock the helper
+        // had not taken yet and reported `LeftAlone ... "its PID file does
+        // not name its lock holder"`, which reads as a verdict about the
+        // product rather than a setup that was not ready (run 44393127564,
+        // job 135384595356). Thirty seconds, and a refusal rather than a
+        // fall-through, so a slow start fails as a slow start.
+        let mut ready_at = None;
+        for attempt in 0..600 {
             let locked = daemon_instance_running(&pid_file);
             let ready = !with_child
                 || super::super::displacement::live_children(child.id())
                     .is_some_and(|children| !children.is_empty());
             if locked && ready {
+                ready_at = Some(attempt);
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(
+            ready_at.is_some(),
+            "the {dir} stand-in's helper (pid {}) did not take the lock {} and              {} within 30s; the classification below would be about this, not              about the daemon",
+            child.id(),
+            lock.display(),
+            if with_child {
+                "start its child"
+            } else {
+                "report running"
+            }
+        );
         StandIn { child }
     }
 

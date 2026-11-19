@@ -735,7 +735,15 @@ mod tests {
         /// Each size is measured as the best of this many passes.
         /// Interference can only make a pass look slower, never faster, so
         /// the minimum is the measurement and the rest is noise.
-        const REPS: u32 = 2;
+        ///
+        /// Two was not enough samples on a runner finishing 22142 tests: the
+        /// code-span case reported "37500 bytes took 28.437132ms and 150000
+        /// bytes took 325.68658ms -- growth 11.5x over 10x for 4.0x the
+        /// input" (run 44393127564, job 135384595356) with the converter
+        /// linear and correct. Five samples, not a larger `MAX_GROWTH`: the
+        /// bound has to stay clear of a quadratic pass's ~16x, and the way
+        /// to a truer ratio is a truer minimum on both sizes.
+        const REPS: u32 = 5;
         /// A quadratic regression has to FAIL here rather than run until
         /// nextest's per-test cap kills the cell, which would report a
         /// timeout instead of a cause. No linear pass over these inputs
