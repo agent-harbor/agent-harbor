@@ -2411,8 +2411,10 @@ async fn finalize_end(
 /// The session owner's requests that no session has seen merged yet, as
 /// merge candidates for the finalizing session's checkout
 /// (`specs/Public-Telemetry-Badges.md` § "Merges observed in Git"): the
-/// requests the owner's sessions opened, folded from their stored events as
-/// the ledger folds them ([`ah_analytics::open_pull_requests`]). Best
+/// requests the owner's sessions opened, folded from their stored request
+/// events as the ledger folds them ([`ah_analytics::open_pull_requests`];
+/// the store reads those events alone,
+/// [`crate::models::SessionStore::badge_owner_request_events`]). Best
 /// effort: a store that cannot read them yields none, and the session's
 /// finalization goes on.
 async fn open_badge_requests<S>(
@@ -2422,7 +2424,7 @@ async fn open_badge_requests<S>(
 where
     S: crate::models::SessionStore + ?Sized,
 {
-    let sessions = match store.badge_owner_session_events(session_id).await {
+    let sessions = match store.badge_owner_request_events(session_id).await {
         Ok(sessions) => sessions,
         Err(error) => {
             tracing::warn!(
