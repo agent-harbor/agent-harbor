@@ -9,7 +9,7 @@
  * the page's chips go first, then the shortcuts, then the hint; the inbox stays.
  */
 
-import { cleanup, render, screen } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createSignal } from 'solid-js';
@@ -112,6 +112,45 @@ describe("the status bar's inbox", () => {
     expect(screen.getByTestId('inbox-prev-key').className).toContain('font-bold');
     expect(prev.getAttribute('aria-keyshortcuts')).toBe('Alt+[');
     expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
+  });
+
+  it("walks the stories' stand-in inbox with Alt+] and Alt+[ from a text field", async () => {
+    const history = createMemoryHistory();
+    history.set({ value: '/' });
+    render(() => (
+      <StorybookProviders>
+        <MemoryRouter history={history}>
+          <Route
+            path="/"
+            component={() => (
+              <FakeInboxProvider>
+                <StatusBarInbox />
+              </FakeInboxProvider>
+            )}
+          />
+        </MemoryRouter>
+      </StorybookProviders>
+    ));
+    const prev = (await screen.findByTestId('inbox-prev')) as HTMLButtonElement;
+    const next = screen.getByTestId('inbox-next') as HTMLButtonElement;
+    const field = document.createElement('textarea');
+    document.body.append(field);
+    try {
+      field.focus();
+      // Onto the first item, then the second: Prev opens, Next closes.
+      fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
+      const press = fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
+      expect(press).toBe(false);
+      expect(prev.disabled).toBe(false);
+      expect(next.disabled).toBe(true);
+      fireEvent.keyDown(field, { key: '“', code: 'BracketLeft', altKey: true });
+      expect(prev.disabled).toBe(true);
+      // A bare ] types: nothing steps and nothing is prevented.
+      expect(fireEvent.keyDown(field, { key: ']', code: 'BracketRight' })).toBe(true);
+      expect(prev.disabled).toBe(true);
+    } finally {
+      field.remove();
+    }
   });
 });
 

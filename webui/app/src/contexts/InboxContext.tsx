@@ -331,24 +331,13 @@ export function InboxProvider(props: { children: JSX.Element }) {
 
   onMount(() => {
     const interval = Effect.runSync(clock.setInterval(() => setTick(readNow()), 1000));
-    // Alt+[ and Alt+] walk the inbox, in a text field too (the operator,
-    // 2026-11-19): matched on the physical key (`event.code`), as on macOS
-    // Option+[ types a quote character, not `[`. A keydown on the window gets
-    // the presses that bubble up from inputs; the default (the character the
-    // field would type) is prevented.
-    const onKey = (event: KeyboardEvent) => {
-      const step = inboxStepForKey(event);
-      if (!step || event.defaultPrevented) return;
-      event.preventDefault();
-      // One step per press: a held key does not race through the inbox.
-      if (event.repeat) return;
-      go(step === 'next' ? navigator.next() : navigator.prev());
-    };
-    window.addEventListener('keydown', onKey);
+    const stopKeys = listenForInboxKeys(step =>
+      go(step === 'next' ? navigator.next() : navigator.prev()),
+    );
     onCleanup(() => {
       Effect.runSync(clock.clearInterval(interval));
       disposed = true;
-      window.removeEventListener('keydown', onKey);
+      stopKeys();
       if (nextChangeTimer) clearTimeout(nextChangeTimer);
     });
   });
@@ -465,6 +454,27 @@ export function inboxStepForKey(
   if (event.code === 'BracketRight') return 'next';
   if (event.code === 'BracketLeft') return 'prev';
   return null;
+}
+
+/**
+ * Alt+[ and Alt+] walk the inbox, in a text field too (the operator,
+ * 2026-11-19): matched on the physical key (`event.code`), as on macOS
+ * Option+[ types a quote character, not `[`. A keydown on the window gets the
+ * presses that bubble up from inputs; the default (the character the field
+ * would type) is prevented. One step per press: a held key does not race
+ * through the inbox. The inbox provider and the stories' stand-in inbox both
+ * listen through this. Returns the detach.
+ */
+export function listenForInboxKeys(step: (step: 'next' | 'prev') => void): () => void {
+  const onKey = (event: KeyboardEvent) => {
+    const which = inboxStepForKey(event);
+    if (!which || event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    step(which);
+  };
+  window.addEventListener('keydown', onKey);
+  return () => window.removeEventListener('keydown', onKey);
 }
 
 export function isTextEntry(target: EventTarget | null): boolean {
