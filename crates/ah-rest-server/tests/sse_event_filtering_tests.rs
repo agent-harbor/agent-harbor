@@ -614,6 +614,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "SessionDeepResearchCompleted",
         SessionEvent::SessionGitCommitPatchId(_) => "SessionGitCommitPatchId",
         SessionEvent::SessionGitCommitMessageDigest(_) => "SessionGitCommitMessageDigest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "SessionPullRequestMergeObserved",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "SessionPullRequestBaseBranch",
         SessionEvent::AgentCacheReport(_) => "AgentCacheReport",
         SessionEvent::LlmUsage(_) => "LlmUsage",
         SessionEvent::AgentSessionReport(_) => "AgentSessionReport",

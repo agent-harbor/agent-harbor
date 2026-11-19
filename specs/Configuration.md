@@ -612,6 +612,11 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
+  - every `[repository-fetcher]` key (☐ planned, RSF-M1) — honoured only from
+    trusted scopes (`TrustedScopesOnly`). A repository could otherwise switch
+    the user's background fetching off, make it fetch other remotes or point
+    its mirrors at another location; an untrusted value is ignored and
+    reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -1752,6 +1757,62 @@ self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
   `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
+Decided (operator, 2026-11-18; defaults decided 2026-11-19). How long a Manager
+event fork lives ([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)).
+The operator named them `manager-event-forking-ttl` and
+`manager-max-tokens-in-fork`; those are their flag spellings, and in a file they
+are keys of `[manager]`:
+
+```toml
+[manager]
+event-forking-ttl = "0s"        # see Manager-Agent.md FM-AREQ25
+max-tokens-in-fork = 60000      # see Manager-Agent.md FM-AREQ25
+busy-fork-policy = "new-fork"   # "new-fork" | "queue"; see Manager-Agent.md FM-AREQ25
+```
+
+- `manager.event-forking-ttl`: **Flag** `--manager-event-forking-ttl`, **ENV**
+  `AH_MANAGER_EVENT_FORKING_TTL`. A duration (`0s`, `90s`, `10m`); default `0s`.
+- `manager.max-tokens-in-fork`: **Flag** `--manager-max-tokens-in-fork`, **ENV**
+  `AH_MANAGER_MAX_TOKENS_IN_FORK`. A positive token count; default `60000`.
+- `manager.busy-fork-policy`: **Flag** `--manager-busy-fork-policy`, **ENV**
+  `AH_MANAGER_BUSY_FORK_POLICY`. `"new-fork"` or `"queue"`; default
+  `"new-fork"` until the A/B comparison FM-AREQ25 describes decides it.
+- What the three keys mean, including that `0s` reproduces exactly one fresh fork
+  per event and that conversation stickiness is independent of them, is
+  specified only in [Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25)
+  and [Event forks and their lifetime](Manager-Agent.md#event-forks-and-their-lifetime).
+- **Precedence**: the standard chain; the server and the daemon read both from
+  the host's layers. **Validation**: a negative or malformed duration, or a zero
+  or malformed token count, is logged naming its layer and the default applies;
+  it never keeps the server from starting; so is an unknown
+  `busy-fork-policy`.
+
+Decided (operator, 2026-11-18; defaults decided 2026-11-19): Manager conversations
+([Manager-Agent.md → Manager Conversations](Manager-Agent.md#manager-conversations)):
+
+```toml
+[manager]
+conversation-hide-settled-after = "3d"     # a settled conversation leaves the tree after this
+conversation-summarize-on-expiry = false   # summary before a settled conversation is hidden (FM-AREQ48)
+conversation-kickoff-turns = 6             # turns inline in a continued conversation's kick-off prompt
+```
+
+What these keys mean is specified in
+[Manager-Agent.md → FM-AREQ46..FM-AREQ48](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide);
+the operator asked for the hide delay and the summary knob and accepted
+`conversation-kickoff-turns` (2026-11-19).
+
+- `manager.conversation-hide-settled-after`: **Flag**
+  `--manager-conversation-hide-settled-after`, **ENV**
+  `AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER`. A duration; default `3d`.
+- `manager.conversation-summarize-on-expiry`: **Flag**
+  `--manager-conversation-summarize-on-expiry`, **ENV**
+  `AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY`. A boolean; default `false`.
+- `manager.conversation-kickoff-turns`: **Flag**
+  `--manager-conversation-kickoff-turns`, **ENV**
+  `AH_MANAGER_CONVERSATION_KICKOFF_TURNS`. A count; default `6`.
+- **Precedence and validation** as for `event-forking-ttl`.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1804,6 +1865,71 @@ leader_suffix = ""      # optional word required after the name; default empty
   It is a resident mode: onboarding, the tray item and Settings switch it with
   `set_mode(ResidentMode::AlwaysOnVoice, …)`
   ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
+
+### `[router]` Section
+
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
+timeout and the Manager fallback).
+The conversation-kind router that sends a new
+conversation to the Manager or to web chat
+([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
+
+```toml
+[router]
+model = ""          # empty: the cheapest model of the default agent's provider
+timeout = "2s"      # past this, the message goes to a Manager conversation
+```
+
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
+- **Precedence**: the standard chain; the server reads both. A malformed value is
+  logged naming its layer and the default applies.
+
+### `[areq-ledger]` Section
+
+Decided (operator, 2026-11-18 for the ledger; 2026-11-19 for these keys and the
+approval policy). The AREQ ledger
+([Manager-Agent.md → The AREQ Ledger](Manager-Agent.md#the-areq-ledger),
+`FM-AREQ39`..`FM-AREQ44`, `FM-AREQ50`) is computed from current state; these
+keys tune when it is recomputed, when an AREQ counts as stuck, and which AREQs
+an agent may write already approved:
+
+```toml
+[areq-ledger]
+stuck-after = "3d"          # an approved AREQ with no stage change for this long is flagged stuck
+refresh-interval = "5m"     # the periodic recomputation that makes the ledger converge without events
+approval = "judgement"      # "manual" | "judgement" | "automatic"; see Manager-Agent.md FM-AREQ50
+
+[[areq-ledger.approval-override]]
+repo = "infra"              # a workspace repository's name; omitted: every repository
+path = "specs/Security/**"  # a glob over spec paths in that repository; omitted: every spec file
+approval = "manual"
+```
+
+- `areq-ledger.stuck-after`: **ENV** `AH_AREQ_LEDGER_STUCK_AFTER`. A duration
+  above zero (FM-AREQ42).
+- `areq-ledger.refresh-interval`: **ENV** `AH_AREQ_LEDGER_REFRESH_INTERVAL`. A
+  duration above zero. Events (a push, a record written) recompute sooner; this
+  interval bounds how long a missed event can delay a change (FM-AREQ40).
+- `areq-ledger.approval`: **ENV** `AH_AREQ_LEDGER_APPROVAL`. `"manual"`,
+  `"judgement"` (default) or `"automatic"`; what each does, and how a policy
+  approval is attributed and reviewed, is specified only in
+  [Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved).
+- `[[areq-ledger.approval-override]]`: a list of tables with `repo`
+  (optional), `path` (optional glob) and `approval` (required). The most
+  specific match for an AREQ's repository and spec path wins (a table with
+  both beats one with `repo` only, which beats the top-level key); among equally
+  specific tables, the later one.
+- **Precedence**: the standard chain for `stuck-after` and
+  `refresh-interval`; the server reads them from the host's layers. A zero or
+  malformed value is logged naming its layer and the default applies.
+- **Who may set the approval policy.** `approval` and every
+  `approval-override` are honoured only from the trusted scopes (system,
+  managed, user, and the workspace root's own configuration), never from a
+  repository's layer, so an agent working in a repository cannot raise its own
+  approval level (FM-AREQ50). An untrusted value is ignored and reported by
+  `ah config --explain-security`; a malformed one is logged and `judgement`
+  applies.
 
 ### `[inbox]` Section
 
@@ -2060,6 +2186,61 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 `include-user-projects` (true), `include-group-projects` (true), `include-starred`
 (false), `groups` (array), `visibility`
 (`all`|`public`|`private`|`internal`, `all`), `timeout-seconds` (30).
+
+### `[repository-fetcher]` Section
+
+☐ Planned (RSF-M1). The [repository state fetcher](Repository-State-Fetcher.md)
+of the daemon and of a server (`RepositoryFetcherConfig` in `ah-config-types`).
+The daemon reads it from the user and system scopes; every key is
+[security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule, so a value in a repository or workspace
+scope is ignored and reported by `ah config --explain-security`. The REST
+server reads the same section from its own TOML file (`deny_unknown_fields`,
+as [`[workspace-feed]`](#workspace-feed-section-server)) and refuses to start
+when an entry is malformed.
+
+| Key                                         | Type                            | Purpose                                                                                                                                             | Default                               |
+| ------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `repository-fetcher.enabled`                | bool                            | Background fetching. Off: no rounds; the model keeps its last state, marked as not being refreshed                                                  | `true`                                |
+| `repository-fetcher.interval`               | duration                        | Round interval of an active remote                                                                                                                  | `5m` (daemon), `1m` (server)          |
+| `repository-fetcher.dormant-interval`       | duration                        | Round interval of a dormant remote                                                                                                                  | `1h`                                  |
+| `repository-fetcher.active-window`          | duration                        | How recently a checkout must have been used for its remotes to be active                                                                            | `7d`                                  |
+| `repository-fetcher.max-concurrent`         | integer ≥ 1                     | Rounds at once                                                                                                                                      | `4`                                   |
+| `repository-fetcher.max-per-host`           | integer ≥ 1                     | Rounds at once against one host                                                                                                                     | `2`                                   |
+| `repository-fetcher.probe-timeout`          | duration                        | Kill a probe after this; also the longest wait for a Reprobuild pool's lock                                                                         | `60s`                                 |
+| `repository-fetcher.fetch-timeout`          | duration                        | Kill a fetch after this                                                                                                                             | `10m`                                 |
+| `repository-fetcher.max-backoff`            | duration                        | Longest wait after failures                                                                                                                         | `1h`                                  |
+| `repository-fetcher.filter`                 | `blob:none` \| `none`           | Partial-clone filter of daemon-owned mirrors                                                                                                        | `blob:none` (daemon), `none` (server) |
+| `repository-fetcher.exclude`                | array of globs                  | Remotes (canonical form, e.g. `github.com/org/*`) or local paths never fetched                                                                      | `[]`                                  |
+| `repository-fetcher.mirror-retention`       | duration                        | Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's own refs) whose remote has been out of the set this long                      | `30d`                                 |
+| `repository-fetcher.mirror-location`        | `daemon` \| `reprobuild-clones` | Where remotes are fetched: daemon-owned bare mirrors, or the user's existing Reprobuild clone caches (daemon-owned mirrors for remotes without one) | `daemon`                              |
+| `repository-fetcher.reprobuild-clones-root` | path                            | The `…/reprobuild/clones` directory for `reprobuild-clones`                                                                                         | Reprobuild's cache-root resolution    |
+
+```toml
+[repository-fetcher]
+interval = "5m"
+dormant-interval = "1h"
+exclude = ["github.com/some-org/*", "~/scratch/**"]
+mirror-location = "reprobuild-clones"
+```
+
+- Durations use the duration-string form [`[starting-point]`](#starting-point-section)
+  uses (`15m`, `1h`, `7d`).
+- Background fetching on by default, with the 5-minute and hourly intervals,
+  is the operator's decision of 2026-11-19. Each round is an authenticated
+  access to the remote that the forge logs and counts against its rate
+  limits; `enabled` and `exclude` are how a user limits that.
+- `mirror-location = "reprobuild-clones"` never prunes, repacks or
+  garbage-collects a Reprobuild clone cache and moves no ref but the
+  fetcher's own; the rules are in
+  [Repository-State-Fetcher.md § Reprobuild clone-cache mode](Repository-State-Fetcher.md#reprobuild-clone-cache-mode).
+  Unset, `reprobuild-clones-root` is resolved as Reprobuild resolves it from
+  the daemon's environment (`REPRO_WORKSPACE_CLONES`, then
+  `$XDG_CACHE_HOME/reprobuild/clones`, then `%LOCALAPPDATA%\reprobuild\clones`
+  on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
+  refuses to start with `reprobuild-clones`.
+- On the server, `interval` replaces the workspace feed's
+  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
 
 ### Repository LLM Provider/Account Policy and Credential Switching
 
@@ -3305,6 +3486,10 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - An entry widens what tenants' URLs can reach from the server's network: list only
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
+- ☐ Planned (RSF-M2): the key keeps its name and meaning when the sweep's fetching
+  moves to the [repository state fetcher](Repository-State-Fetcher.md): it then
+  governs the fetcher's multi-tenant mode, which every multi-tenant fetch of a
+  tenant repository goes through.
 
 ### `[named-starting-points]` Section (server)
 

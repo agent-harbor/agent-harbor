@@ -1,0 +1,54 @@
+#+TITLE: The portable Linux tarball carries owner-only modes from the release runners' umask
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: release v0.6.17 asset =agent-harbor-portable-0.6.17-x86_64-linux.tar.gz= (=tar -tvzf=); agent-harbor @ 9760b249d29 plus the IS-M2 tarball change
+  :area: =scripts/package-portable-linux-tarballs.sh= (and the static tarball it also writes), =scripts/verify-portable-linux-tarball-contents.sh=
+  :END:
+
+* Observed
+
+  The v0.6.17 portable tarball was packed on a release runner with umask
+  066 (owner =github-runner-agent-harbor-001/github-runners=). Its modes:
+  - every directory (the top-level directory, =bin/=, =lib/=, =share/=,
+    =share/ah-lib/= and its 57 subdirectories): =drwx--x--x= (0711);
+  - =lib/libagentharborfs_interpose_shim.so=: =-r--------= (0400);
+  - all 267 files of =share/ah-lib/=: =-rw-------= (0600);
+  - the four executables in =bin/=: =-r-x--x--x= (0511).
+
+  The packager copies with plain =cp -L= and =cp -r=, so each mode is the
+  source's (0444 or 0555 in the Nix store, 0644 in the checkout) masked by
+  the runner's umask.
+
+  IS-M2 set explicit modes for the approval polkit action only
+  (=install -d -m 0755= for =share/polkit-1= and =share/polkit-1/actions=,
+  =install -m 0644= for the policy), and the contents verifier checks the
+  modes of those three paths only. Still affected after it: the 0711
+  directories other than those two, the 0400 shim, the 0600 =share/ah-lib/=
+  files, and 0511 on every executable in =bin/= (now seven, with =oq=,
+  =ah-mcp-connector= and =llm-api-proxy=). The static tarball is packed the
+  same way.
+
+* Expected
+
+  =specs/Packaging.md= "3. Portable Tarballs": "Distributed as =.tar.gz= —
+  extract anywhere and run." Not specified beyond that; proposed: the
+  packager sets the modes (0755 directories and executables, 0644 data and
+  the shim; or runs under =umask 022=) and the verifier checks every entry.
+
+* Impact
+
+  A user who extracts the tarball keeps working: the files are theirs. An
+  install extracted as root (for example into =/opt=) keeps the runner's
+  numeric owner, so the shim and =share/ah-lib= are unreadable to every
+  other user, and the shim cannot be preloaded into their processes. The
+  agent-harbor/nixpkgs package is not affected: it unpacks as the build
+  user and the Nix store resets the modes. Inferred from the listing; not
+  run.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org=.

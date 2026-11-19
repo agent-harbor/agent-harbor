@@ -49,10 +49,10 @@ use unicode_width::UnicodeWidthStr;
 const MIB: u64 = 1024 * 1024;
 const HEIGHT: u16 = 12;
 
-const HALTS: &str = "\u{26E8} 3 halts prevented";
-const HALTS_SHORT: &str = "\u{26E8} 3";
-const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
-const CHANGES_SHORTEST: &str = "\u{25F3} 5";
+const HALTS: &str = "3 halts prevented";
+const HALTS_SHORT: &str = "3 halts";
+const CHANGES: &str = "5 changes recorded \u{00B7} 412 MB";
+const CHANGES_SHORTEST: &str = "5 changes";
 const COST: &str = "$3.12";
 const RATE: &str = "$4.20/h";
 const CONTEXT: &str = "45% ctx";
@@ -174,25 +174,20 @@ fn post_record_row(table: &str, width: u16) -> String {
     .0
 }
 
-/// The default templates render exactly the rows of the views before
-/// templates existed: every built-in segment in its place, at 120 columns
-/// in the post-record viewer and the live recorder.
+/// The default templates render every built-in segment in the WebUI
+/// instructions card's order (spend, context, halts prevented, changes
+/// recorded), at 120 columns in the post-record viewer and the live
+/// recorder.
 #[test]
 fn the_default_templates_render_the_rows_they_always_did() {
-    let left = [HALTS, CHANGES, COST, RATE].join(DOT);
-    assert_eq!(
-        post_record_row("", 120),
-        laid_out(120, &left, &format!("{CONTEXT}  {SWITCH}"))
-    );
+    let left = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+    assert_eq!(post_record_row("", 120), laid_out(120, &left, SWITCH));
     let mut live = native(
         SessionViewerMode::LiveRecording,
         140,
         StatusBarLayout::default(),
     );
-    assert_eq!(
-        row(&mut live, 140).0,
-        laid_out(140, &left, &format!("{CONTEXT}  {CAPTION}"))
-    );
+    assert_eq!(row(&mut live, 140).0, laid_out(140, &left, CAPTION));
 }
 
 /// The template's order is the row's order, on both sides of the spacer.
@@ -289,8 +284,8 @@ fn an_unknown_widget_rejects_the_template_and_names_it() {
         // The rest of the row is the default template's, laid out in the
         // room the notice leaves (each side keeps its gutter).
         let rest = &row[prefix.len()..];
-        let left = [HALTS, CHANGES, COST, RATE].join(DOT);
-        let right = format!("{CONTEXT}  {SWITCH}");
+        let left = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+        let right = SWITCH.to_string();
         let fill = rest.width() - 2 - left.width() - right.width();
         assert_eq!(
             rest,
@@ -414,7 +409,7 @@ fn deploy_row(table: &str, width: u16) -> String {
 /// Without a drop order, at 120 columns the row first takes steps 1 to 5
 /// (the switch's short form, the compact halts and changes, the changes
 /// without their size), then the contributed widget its shorter form
-/// (step 6); at 80 the same row fits. With `drop-order = ["cost-rate",
+/// (step 6); at 82 the same row fits. With `drop-order = ["cost-rate",
 /// "ops.deploy", "cost"]` the widgets it does not list go first, in the
 /// default order: at 120 the changes, the halts and `N% ctx` drop and the
 /// widget keeps its full form; at 80 the spending rate (the first listed)
@@ -429,7 +424,7 @@ fn a_drop_order_override_at_80_and_120_columns() {
         )
     };
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 120), default_row(120));
-    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 80), default_row(80));
+    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 82), default_row(82));
 
     let table =
         format!("{DEPLOY_TEMPLATE}\ndrop-order = [\"cost-rate\", \"ops.deploy\", \"cost\"]");

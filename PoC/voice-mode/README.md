@@ -52,8 +52,8 @@ audible.
 | cloud                | Gemini Live, `gemini-2.5-flash-native-audio-preview-09-2025`, free tier | m1-mini everyday                  | **2.28** median, p90 3.68, n 12 (2.06 over the 9 single-turn runs)                                     | pre-fetched facts: **6.16** branch, **7.04** repos (median of 3; account-B pinned)                              | [Gemini Live export](latency/results/2026-11-16-m1-mini-gemini-live.md); [brain export](latency/results/2026-11-18-m1-mini-gemini-brain.md)                 |
 | cloud                | OpenAI Realtime                                                         | –                                 | not tested                                                                                             | not tested                                                                                                      | no key was provided (VMP-M8)                                                                                                                                |
 | browser subscription | Grok, grok.com in the installed Chrome 157                              | m1-mini everyday, load at most 16 | smalltalk **1.08**, question **1.32**, long **1.64** (median of 3 each)                                | pre-fetched facts: **14.86** branch (n 3), **31.20** repos (n 2, by decision; account-B pinned)                 | [Grok export](latency/results/2026-11-17-m1-mini-browser-grok.md); [brain export](latency/results/2026-11-19-m1-mini-grok-brain.md)                         |
-| browser subscription | ChatGPT, chatgpt.com in the installed Chrome 157                        | m1-mini everyday, load at most 16 | smalltalk **1.58**, question **2.96**, long **2.58** (median of 3 each)                                | not measured                                                                                                    | [ChatGPT export](latency/results/2026-11-17-m1-mini-browser-chatgpt.md)                                                                                     |
-| browser subscription | Gemini, gemini.google.com in the installed Chrome 157                   | –                                 | signed in (O1, 2026-11-17), but the web page offers no Gemini Live control, only Dictate; not measured | not measured                                                                                                    | [plan, VMP-M7](../../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org) (Implementation Details, "Gemini O1: a same-browser sign-in (2026-11-17)") |
+| browser subscription | ChatGPT, chatgpt.com in the installed Chrome 157                        | m1-mini everyday, load at most 16 | smalltalk **1.58**, question **2.96**, long **2.58** (median of 3 each)                                | pre-fetched facts: **10.23** branch, **27.90** repos (median of 3; account-B pinned)                            | [ChatGPT export](latency/results/2026-11-17-m1-mini-browser-chatgpt.md); [brain export](latency/results/2026-11-19-m1-mini-chatgpt-brain-b.md)              |
+| browser subscription | Gemini, gemini.google.com in the installed Chrome 157                   | –                                 | signed in (O1, 2026-11-17), but the web page offers no Gemini Live control, only Dictate; not measured | not measurable: no voice conversation to put a brain into (O1; Q11 (a))                                         | [plan, VMP-M7](../../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org) (Implementation Details, "Gemini O1: a same-browser sign-in (2026-11-17)") |
 
 Notes on the table:
 
@@ -90,7 +90,10 @@ Notes on the table:
   voice-conversation control, only "Dictate". The operator's terms make
   that the finding, with no workaround. Desktop Gemini Live is started from
   Chrome's own UI, which page automation cannot reach; it is measured
-  through its API instead (the cloud row).
+  through its API instead (the cloud row). With no voice conversation to put
+  a brain into, the brain's answer spoken is not measurable there either
+  (Q11 (a), decided 2026-11-18 by Zahary Karadjov: "record as not
+  measurable, for the O1 finding … No re-probe").
 - **Grok in the browser, the brain's answer spoken** is measured, with
   repos at n = 2 by decision (Q14 (a), decided 2026-11-19 by Zahary
   Karadjov: "accept repos with n=2 (31.20 s), recorded as a deviation").
@@ -108,16 +111,24 @@ Notes on the table:
   after Enter, Grok spoke within 0.65-0.91 s. The checker accepts the
   missing repos run only through a named allowance for this export and
   question (`latency/README.md`, "Brain: first useful event").
-- **ChatGPT in the browser, the brain's answer spoken: not measured.** The
-  2026-11-19 run stopped at its first conversation (the login check
-  reported `unknown`), and ChatGPT is to be run again. It cannot be earlier
-  than the brain's own answer: 2.61 s (branch) and 3.81 s (repos) median
-  with pre-fetched facts on m1-mini (brain export). On ChatGPT a question
-  typed into voice mode's "Type" box after the spoken reply was answered
-  aloud with voice mode kept on (the second check, 2026-11-17, m1-mini; the
-  first had looked only at a hidden copy of the box); the page shows no
-  transcript during voice mode, so whether the message joined the
-  conversation cannot be read from it.
+- **ChatGPT in the browser, the brain's answer spoken** is measured. The
+  same bench ran with ChatGPT's web voice mode as the talker
+  (`brain_bench.py --browser chatgpt`, 2026-11-19, m1-mini everyday,
+  pre-fetched facts; the brain pinned to account-B, `ah` built from agents
+  `f54f288fe2`): the brain's note is typed into voice mode's "Type" box once
+  ChatGPT's reply has been quiet for 0.6 s. All 6 conversations were
+  accepted. Medians: branch 10.23 s (n 3, 6.97-14.76), repos 27.90 s (n 3,
+  17.32-29.73); the brain had its answer at 5.58 and 3.62 s, and the first
+  audible reply came at 1.50 and 1.48 s. Typing the note into the page takes
+  2.6-2.7 s (branch) and 6.8-8.1 s (repos) of that, and in 2 of the 3 repos
+  runs ChatGPT's own first reply ran to 18-20 s before it; after Enter,
+  ChatGPT spoke within 1.1-2.6 s. ChatGPT's voice mode shows no transcript,
+  so the spoken words cannot be read: the bench verified that the note was
+  typed as given into the live conversation and that a spoken reply
+  followed. An earlier run the same day stopped at its first conversation
+  (the login check reported `unknown`): the managed profile's ChatGPT
+  session had expired on the server side, and the operator re-imported it
+  (Q15 (a), decided 2026-11-19 by Zahary Karadjov).
 - **cloud, the brain's answer spoken** is measured (Q2 (a), decided
   2026-11-17 by Zahary Karadjov). The VMP-M5 brain bench ran with the Gemini
   Live talker (`brain_bench.py --cloud gemini`, 2026-11-18, m1-mini
@@ -172,7 +183,10 @@ Notes on the table:
    run's note held about 19 s by Gemini; 2026-11-18 brain export). With
    Grok in the browser it was spoken at 14.86 and 31.20 s (repos n = 2 by
    decision): the note waits for Grok's long first answer, then takes
-   7.5-12.2 s to type into the page (2026-11-19 brain export).
+   7.5-12.2 s to type into the page (2026-11-19 brain export). With
+   ChatGPT in the browser it was spoken at 10.23 and 27.90 s: typing takes
+   2.6-8.1 s, and in 2 of the 3 repos runs ChatGPT's own first reply ran to
+   18-20 s before the note (2026-11-19 brain export).
 
 4. **The talker stated workspace facts it had been told to check.** In 6 of
    the 18 brain-bench runs the talker's first reply gave an answer of its
@@ -260,12 +274,13 @@ What the evidence does not decide:
 
 - **Which talker is the default.** On m1-mini the gpu talker (1.45 s), Grok
   in the browser (1.08-1.64 s) and ChatGPT in the browser (1.58-2.96 s) are
-  close, and their figures are taken at different points (above). Only the
-  conductor paths and Grok in the browser have spoken the brain's findings
-  (on Grok at 14.86 and 31.20 s, slower than the conductor paths); on
-  ChatGPT a typed message was answered aloud with no transcript to show
-  that it joined, and the brain bench is not measured there yet. The local
-  talker is not measured, and OpenAI Realtime is not tested.
+  close, and their figures are taken at different points (above). The
+  conductor paths and both browser paths have spoken the brain's findings;
+  the browser paths are slower (Grok 14.86 and 31.20 s, ChatGPT 10.23 and
+  27.90 s, against 6.16-13.66 s on the conductor paths), because the note
+  waits for the provider's own reply and is typed into the page, and on
+  ChatGPT no transcript shows what was said. The local talker is not
+  measured, and OpenAI Realtime is not tested.
 - **Whether to send the brain the stable partial.** Early partials gave
   no gain without facts, and no run measured them against late with facts.
 - **How a finding should reach the user while the talker is still

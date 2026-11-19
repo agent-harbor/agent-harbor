@@ -1840,6 +1840,8 @@ impl AcpBridgeSessionStore {
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             protocol_version: 1,
+            // The mock ACP bridge admits no session obligation.
+            supervision: None,
         };
 
         self.inner.bridge.spawn_agent(config).await?;

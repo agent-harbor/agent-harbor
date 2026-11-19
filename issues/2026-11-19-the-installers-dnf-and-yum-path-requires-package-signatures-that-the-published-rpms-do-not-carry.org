@@ -95,3 +95,23 @@
   - =2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org=
     (the Arch and Alpine side of the same "Packages are GPG-signed" claim).
   - =2026-11-19-the-yum-repository-serves-two-different-agent-harbor-0-6-17-1-x86-64-packages-and-electron-builders-installs-no-usr-bin-ah.org=
+
+* Status after IS-M1 (2026-11-19, agent-harbor @ d9b57eca664)
+
+  Still open. c04e819ff2f (IS-M1) deleted =scripts/install.sh=, so
+  =install/install-native.sh= is the only installer, but its RPM plan keeps
+  the defect. =plan_rpm()= (which replaced =install_dnf()= and =install_yum()=)
+  sets =gpg_check="1"= unless =SKIP_GPG_CHECK=true=, and writes both
+  =gpgcheck=${gpg_check}= and =repo_gpgcheck=${gpg_check}=, after
+  =rpm --import ${YUM_REPO_URL}/gpg-key.asc=. =tests/install-script-native-routes-test=
+  checks the =.repo= path, the =baseurl= and the =rpm --import=, not the
+  =gpgcheck= values. The served script (v0.6.17 bundle) is unchanged.
+
+  This is planned in
+  =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M3,
+  deliverable "Prerequisites (A7). Repository lines and keys per A8.". The
+  draft's §0 A8 chooses option (b) above: =repo_gpgcheck=1=, =gpgcheck=0=,
+  =rpm --import= first. The planned test =tests/install-script-repo-lines-test=
+  ("the DNF repo file has repo_gpgcheck=1, gpgcheck=0, and =rpm --import=
+  comes first") is written first. A8 awaits the operator's approval, so the
+  choice between (a) and (b) is still the operator's.

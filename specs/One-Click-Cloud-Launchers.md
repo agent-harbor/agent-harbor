@@ -458,19 +458,22 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
   - VPC firewall rules for TCP `22` (a required source range), `80`/`443` and UDP `9443`. A
     static external address is reserved and given to the instance for the same reason as on AWS.
 
-### First-boot UserData (AWS and GCP)
+### First-boot UserData (AWS, GCP, Azure, OCI, Hetzner and DigitalOcean)
 
 The launcher passes the instance a cloud-config document (AWS `UserData`, GCE `user-data`
-metadata) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
+metadata, Hetzner and DigitalOcean `user_data`) that `render_launcher_cloud_config` in `crates/ah-cloud-bootstrap` renders and every
 template embeds; the validation test compares each template's document with the crate's. It
 writes:
 
 - `/var/lib/ah/bootstrap.json`: the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md §2).
   The hub is its own server, so the payload enrolls over loopback (`https://127.0.0.1`, fleet
-  `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp`), an
+  `https://127.0.0.1:9443`) with the platform's instance identity (`iid_aws` / `iid_gcp` / `iid_azure` / `iid_oci`), an
   empty TLS pin (the hub's certificate does not exist yet), tenant `self-hosted`, project
   `default`, and the operator's SSH public key as the creator credential (user `admin`, limited
-  to the SSH source CIDR).
+  to the SSH source CIDR). Hetzner and DigitalOcean offer no signed instance identity (their
+  metadata service is unauthenticated), so their payload names `jwt_token`, the only method those
+  platforms support, with no token: the hub enrolls itself over loopback and its first-boot unit
+  mints the credential (amended M5).
 - `/etc/ah/hub-tls.env` (`AH_TLS_SANS`: the instance's public address, then the extra
   addresses), which the hub's certificate unit already reads.
 - `/etc/ah/hub-launcher.env` (`AH_TLS_MODE`, `AH_PUBLIC_DOMAIN`, `AH_ACME_EMAIL`,
@@ -481,12 +484,17 @@ writes:
   not yet done, so today the file is the launcher's half of the contract.
 - `fs_setup` for the data volume: an `ext4` file system labelled `ah-data` on the attached
   device, created only when the device holds no file system, so a retained volume re-attached to
-  a new instance keeps its contents.
+  a new instance keeps its contents. Hetzner and DigitalOcean name no device in advance (a
+  volume appears as `/dev/disk/by-id/scsi-0HC_Volume_<id>` or `scsi-0DO_Volume_<name>`), so
+  their document has no `fs_setup`; it writes `/etc/ah/ah-hub-volume-mount.sh` and
+  `ah-hub-volume-mount.service` instead and enables the unit with `runcmd` (amended M5; see
+  sections 4 and 5).
 
 Every value is restricted to characters that cannot inject lines into the environment files,
 and a launcher refuses what the module would refuse (ACME without a domain and an email, a lone
 certificate or key). The document stays well under 4 KiB (AWS's in-band limit of this crate is
-8 KiB, EC2's own 16 KiB in base64).
+8 KiB, EC2's own 16 KiB in base64), except on Hetzner and DigitalOcean, where it carries the
+mount script and stays under 12 KiB (their limits are 32 and 64 KiB; amended M5).
 
 Operator-supplied certificates are given as file paths only; fetching them from a cloud secret
 (an ARN) is not implemented.
@@ -494,50 +502,142 @@ Operator-supplied certificates are given as file paths only; fetching them from 
 ### 3. Microsoft Azure
 
 - **Artifacts**:
-  - Azure Community Gallery image (`AgentHarborOssHub`, Gen2 VM `x86_64` and `arm64`).
+  - Azure Community Gallery image definitions `AgentHarborOssHub` (`x86_64`) and
+    `AgentHarborOssHub-arm64` (Gen2 VM; amended M4: a gallery image definition holds one
+    architecture, so there are two; the gallery's public name `agent-harbor-images` is
+    provisional).
   - ARM / Bicep template: `packaging/cloud-launchers/azure/main.bicep` and compiled
-    `packaging/cloud-launchers/azure/main.json` powering the **Deploy to Azure** 1-click
-    portal button.
+    `packaging/cloud-launchers/azure/azuredeploy.json` (amended M4: the file name the Deploy to
+    Azure button's `templateUri` points at) powering the **Deploy to Azure** 1-click portal
+    button.
   - Terraform module: `packaging/cloud-launchers/terraform/azure/`.
 - **Provisioned Resources**:
-  - Azure Linux VM (`Standard_B2s_v2` / `Standard_D2s_v5`) with Trusted Launch.
-  - Managed Disk (`Premium_LRS`, `100 GiB`, `lun = 0`) mounted at `/var/lib/ah`.
-  - Network Security Group + Standard Static Public IP + optional Azure DNS label.
+  - Azure Linux VM (`Standard_B2s_v2` default, `x86_64`; `Standard_D2s_v5`, or the Ampere
+    `Standard_D2ps_v5` with the arm64 image) with Trusted Launch (Secure Boot + vTPM) and
+    password login disabled. The admin account is `azureuser` (amended M4: Azure reserves
+    `admin`); the first-boot payload's `admin` break-glass user is created in the guest.
+  - Managed Disk (`Premium_LRS`, `100 GiB`, `lun = 0`) of its own, attached with
+    `deleteOption: Detach`, seen in the guest as `/dev/disk/azure/scsi1/lun0` and mounted at
+    `/var/lib/ah`. Retention: deleting the VM keeps the disk and the Terraform module sets
+    `prevent_destroy`; deleting the resource group deletes the disk (amended M4: the template
+    says so beside the disk and asks to delete the VM, not the group).
+  - Network Security Group (TCP `22` from the required `SshCidr`, `80`, `443`, UDP `9443`) +
+    Standard Static Public IP + optional Azure DNS label.
+  - The first-boot document is the VM's `customData` (base64). The Public IP's address is
+    known when the VM is created, so it leads `AH_TLS_SANS` as on AWS and GCP. Bicep has no
+    pattern constraint, so the Bicep/ARM template rejects values containing characters that
+    could break out of the document (a denylist, failing the deployment while it is evaluated);
+    the Terraform module uses the same allowlists as the other clouds.
 
 ### 4. Hetzner Cloud
 
 - **Artifacts**:
-  - Portable Cloud-Init 1-click bundle: `packaging/cloud-launchers/hetzner/cloud-init.yaml`.
-  - `hcloud` CLI one-command launcher script: `packaging/cloud-launchers/hetzner/launch-hcloud.sh`.
+  - Portable Cloud-Init 1-click bundle: `packaging/cloud-launchers/hetzner/cloud-init.yaml`
+    (its `__AH_*__` markers are replaced by the operator or by the script).
+  - `hcloud` CLI one-command launcher script: `packaging/cloud-launchers/hetzner/launch-hcloud.sh`
+    (`--dry-run` validates and renders without running any `hcloud` command).
   - Terraform module: `packaging/cloud-launchers/terraform/hetzner/`.
+  - The appliance image is the newest snapshot labelled `agent-harbor-image=oss-hub-x86_64` or
+    `agent-harbor-image=oss-hub-arm64` (amended M5: Hetzner snapshots have no names; the label
+    values are provisional until the image pipeline publishes them).
 - **Provisioned Resources**:
-  - Hetzner Cloud Server (`cpx21` `x86_64` or `cax21` Ampere `arm64`).
-  - Hetzner Cloud Volume (`100 GiB`, `automount = false`, formatted and mounted at `/var/lib/ah`
-    by `ah-hub-volume-mount.service`).
-  - Hetzner Cloud Firewall allowing TCP `22`, `80`, `443`, and UDP `9443`.
+  - Hetzner Cloud Server (`cpx21` `x86_64` or `cax21` Ampere `arm64`) with a primary IPv4
+    created first (amended M5: the address is then known before the server, so it leads
+    `AH_TLS_SANS` as on AWS; it is not deleted with the server).
+  - Hetzner Cloud Volume (`100 GiB`, `automount = false`, not formatted by Hetzner; the guest's
+    `ah-hub-volume-mount.service` finds it by label `ah-data` or by
+    `/dev/disk/by-id/scsi-0HC_Volume_*`, creates an `ext4` file system labelled `ah-data` only
+    when the device holds no file system or partition table, and mounts it at `/var/lib/ah`
+    on every boot; amended M5). The Terraform module sets `prevent_destroy` on the Volume,
+    and deleting the server never removes it.
+  - Hetzner Cloud Firewall allowing TCP `22` (a required source range), `80`, `443`, and UDP
+    `9443`.
 
 ### 5. DigitalOcean
 
 - **Artifacts**:
-  - DigitalOcean 1-Click Droplet Marketplace image definition (`packaging/cloud-launchers/digitalocean/packer.pkr.hcl`
-    - Nix/systemd image builder).
-  - First-boot interactive MOTD & `doctl` one-liner (`packaging/cloud-launchers/digitalocean/README.md`).
+  - DigitalOcean 1-Click Droplet Marketplace image definition (`packaging/cloud-launchers/digitalocean/packer.pkr.hcl`).
+    Amended M5: it builds from an Ubuntu LTS base and installs the release `.deb` (pinned by
+    SHA-256) with the mount unit and the MOTD, not with a Nix image builder; the package
+    is an input (`hub_package_url`), so what the image contains is provisional.
+  - First-boot interactive MOTD (`motd/99-agent-harbor-hub`) and login prompt
+    (`motd/ah-hub-onboarding.sh`) that explain `sudo ah server bootstrap-token` and
+    `ah login --server https://<address> --bootstrap-token <token>`, and a `doctl` one-liner
+    (`packaging/cloud-launchers/digitalocean/README.md`).
   - Terraform module: `packaging/cloud-launchers/terraform/digitalocean/`.
 - **Provisioned Resources**:
-  - Droplet (`s-2vcpu-4gb` default) + attached DigitalOcean Block Storage Volume (`100 GiB`)
-    mounted at `/var/lib/ah` + Cloud Firewall + Reserved IP.
+  - Droplet (`s-2vcpu-4gb` default, `x86_64` only: Droplets have no Arm sizes) + attached
+    DigitalOcean Block Storage Volume (`100 GiB`, no initial file system) mounted at
+    `/var/lib/ah` by the same `ah-hub-volume-mount.service` (glob
+    `/dev/disk/by-id/scsi-0DO_Volume_*`) + Cloud Firewall (TCP `22` from a required range,
+    `80`, `443`, UDP `9443`, explicit outbound rules) + Reserved IP, which leads
+    `AH_TLS_SANS`. The Terraform module sets `prevent_destroy` on the volume.
 
 ### 6. Oracle Cloud Infrastructure (OCI)
 
 - **Artifacts**:
   - OCI Resource Manager Stack archive (`packaging/cloud-launchers/oci/stack.zip` built from
-    `packaging/cloud-launchers/oci/main.tf` and `schema.yaml`) powering the **Deploy to Oracle
-    Cloud** 1-click button.
+    `packaging/cloud-launchers/oci/main.tf`, `schema.yaml` and a copy of
+    `packaging/cloud-launchers/terraform/oci/` as `module/`; amended M4: the resources live once,
+    in the module, and `main.tf` is the stack's thin root) powering the **Deploy to Oracle
+    Cloud** 1-click button. `schema.yaml` renders the Console form: dropdowns for the
+    compartment, the shape and the SSH public key, and an optional public domain with the
+    ACME email.
   - Supports `VM.Standard.A1.Flex` (`arm64`, 2–4 OCPUs, 12–24 GiB RAM — compatible with OCI Always
-    Free tier) and `VM.Standard.E4.Flex` (`x86_64`).
+    Free tier) and `VM.Standard.E4.Flex` (`x86_64`, the default). The image is the custom image
+    `agent-harbor-oss-hub-x86_64` or `agent-harbor-oss-hub-arm64` (looked up by display name in
+    the compartment, or given as an OCID; provisional until the image pipeline publishes it).
 - **Provisioned Resources**:
-  - Compute instance + Block Volume (`100 GiB` paravirtualized attachment mounted at `/var/lib/ah`) +
-    VCN + Internet Gateway + Security List opening TCP `22`, `80`, `443`, and UDP `9443`.
+  - Compute instance + Block Volume (`100 GiB`, at least `50 GiB`, paravirtualized attachment
+    at `/dev/oracleoci/oraclevdb`, mounted at `/var/lib/ah`) + VCN + Internet Gateway + Security
+    List opening TCP `22` (a required source range), `80`, `443`, and UDP `9443`. The Terraform
+    module sets `prevent_destroy` on the volume (a Resource Manager Destroy job therefore
+    refuses until the volume is removed from state on purpose); terminating the instance never
+    removes it.
+  - The first-boot document is the instance's `user_data` metadata (base64). OCI assigns the
+    public address after launch and offers no way to name it in advance, so it cannot lead
+    `AH_TLS_SANS` as on the other clouds (amended M4): the certificate covers the public address
+    only when it is listed in `tls_extra_sans` (a reserved public IP the operator created and
+    assigned), and a public domain with ACME needs no address at all.
+
+---
+
+## Release Pipeline & Documentation
+
+(Added by M6; the section is an amendment awaiting human approval.)
+
+A release tag (`v<major>.<minor>.<patch>[-<pre>]`) runs
+`.github/workflows/cloud-launcher-release.yml`, which assembles, with
+`packaging/cloud-launchers/release/build_release_artifacts.py`, the artifacts the
+launch buttons load:
+
+- `stack.zip`: `oci/main.tf`, `oci/schema.yaml` and a copy of `terraform/oci/` as `module/`,
+  reproducible byte for byte (sorted entries, fixed timestamps);
+- `cloudformation.yaml`, `azuredeploy.json` and `deployment.yaml`: verbatim copies of the AWS,
+  Azure and GCP templates;
+- `image-manifest.json` (schema `agent-harbor.cloud-launchers.image-manifest.v1`): the release
+  tag, one row per provider and architecture (`ref` is the image the launcher resolves, the
+  `LAUNCHER_IMAGES` mapping; `id` is the published image's id, `null` until the image pipeline
+  publishes it), the artifact names and each provider's entrypoints. The copy committed at
+  `packaging/cloud-launchers/image-manifest.json` is the `unreleased` manifest and is generated;
+- `SHA256SUMS`.
+
+The manifest is the release's record of the image ids. The templates still resolve images by the
+names of the Provider-Specific sections (SSM parameter, image family, gallery definition, display
+name, label selector); wiring the published ids into template defaults is not done.
+
+Publishing an appliance image (building it with Nix, uploading it, registering it, updating the
+SSM parameter or image family, the gallery version, the marketplace listing) needs the provider's
+credentials and a built image. It is an operator or release-environment step:
+`release/publish-images.sh --dry-run` prints the plan per provider and architecture and has no
+other mode. The workflow assembles artifacts and prints the plans; it does not build or publish
+an image, attach release assets, or hold credentials.
+
+`README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
+(AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
+DigitalOcean have none) and a Terraform quickstart per cloud. Links that load a release artifact
+(`releases/latest/download/<artifact>`) are marked provisional until a release publishes it;
+CloudFormation's Launch Stack additionally needs the template mirrored to S3.
 
 ---
 

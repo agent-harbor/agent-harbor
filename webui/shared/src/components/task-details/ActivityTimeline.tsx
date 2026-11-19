@@ -802,7 +802,11 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   // Follow-the-bottom (the operator, 2026-11-19): only the user's scroll up
   // turns it off, the very bottom turns it on, and the feed's own scrolls and
   // its growth never touch it (the shared createStickToBottom).
-  const stick = createStickToBottom({ onChange: value => props.onFollowChange?.(value) });
+  const stick = createStickToBottom({
+    onChange: value => props.onFollowChange?.(value),
+    // The feed's card navigation (k and j, as ArrowUp and ArrowDown) scrolls.
+    keys: { up: ['k'], down: ['j'] },
+  });
   createEffect(() => {
     const container = scrollContainerRef();
     if (!container) return;

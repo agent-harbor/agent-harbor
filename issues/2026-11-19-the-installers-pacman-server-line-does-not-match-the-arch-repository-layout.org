@@ -1,0 +1,55 @@
+#+TITLE: The installer's pacman Server line does not match the Arch repository layout
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1); live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f); the served script, read anonymously 2026-11-19
+  :area: =install/install-native.sh= (=plan_pacman=)
+  :END:
+
+* Observed
+
+  The served script appends =Server = ${ARCH_REPO_URL}/$arch/$repo= to
+  =/etc/pacman.conf=. pacman expands that to
+  =https://arch.agent-harbor.com/x86_64/agent-harbor/agent-harbor.db=. The
+  repository is laid out as =${ARCH_REPO_URL}/<arch>/agent-harbor.db*=
+  (=scripts/build-arch-repo.sh=; =x86_64/agent-harbor.db.tar.gz= answers
+  200).
+
+* Expected
+
+  =docs/Linux-Repository-Setup.md= § "Arch Linux (Pacman)" gives
+  =Server = https://arch.agent-harbor.com/$arch=, and so does the draft's
+  §0 A8 (pending approval). pacman expands =$arch= and =$repo= itself
+  (https://man.archlinux.org/man/pacman.conf.5#REPOSITORY_SECTIONS).
+
+* Resolution
+
+  c04e819ff2f makes =plan_pacman= write =Server = ${ARCH_REPO_URL}/$arch=
+  (with the =$arch= literal), only when =pacman.conf= has no
+  =[agent-harbor]= section yet. It runs =pacman -Syu= before installing,
+  because Arch does not support partial upgrades.
+
+  Test: =tests/install-script-native-routes-test= (=just
+  test-install-script-native-routes=, run by ci.yml). It runs both entry
+  points (=install/install.sh= under bash, and the bundle on stdin under
+  dash) on faked hosts. It failed 128 of 205 checks on the old tree, and
+  passes 224 of 224 at HEAD d9b57eca664 (run 2026-11-19). The "pacman" checks (arch, manjaro, endeavouros)
+  require =Server = https://arch.agent-harbor.com/$arch= and refuse
+  =$arch/$repo=.
+
+  Still open: the database pacman reads from this line,
+  =x86_64/agent-harbor.db=, answers 404 (checked 2026-11-19). That is
+  =2026-11-19-the-arch-repository-serves-no-agent-harbor-db-so-pacman-cannot-sync-it-and-the-channel-probe-does-not-notice.org=.
+
+  Not live yet: https://install.agent-harbor.com still serves the v0.6.17
+  bundle (read 2026-11-19), which has the defect. =release.yml=
+  =generate-install-script= deploys the live script, so the fix reaches users
+  with the next release.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=:
+    IS-M3 lists this ("an Arch Server line that does not match the
+    layout"); IS-M1 fixed it.

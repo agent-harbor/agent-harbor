@@ -1,0 +1,38 @@
+#+TITLE: The fork's NixOS module does not enable polkit, which the approval action needs
+
+* Issue
+  :PROPERTIES:
+  :status: open (operator decision pending)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor/nixpkgs @ 114b90db26c (branch agent-harbor) and topic branch agent-harbor-oq-polkit
+  :area: agent-harbor/nixpkgs =nixos/modules/services/misc/agent-harbor.nix=, =nixos/tests/agent-harbor.nix=
+  :END:
+
+* Observed
+
+  - =services.agent-harbor= puts the package in
+    =environment.systemPackages= and sets nothing under =security.polkit=.
+    =security.polkit.enable= is a plain =mkEnableOption= (default false); a
+    desktop profile usually turns it on, a server or minimal host does not.
+  - Once the package carries the approval action (topic branch
+    =agent-harbor-oq-polkit=), polkit reads it from
+    =/run/current-system/sw/share/polkit-1/actions= only when polkit is
+    enabled. The fork's VM test node =packaged= sets
+    =security.polkit.enable = true;= itself to check the action with
+    =pkaction=.
+
+* Expected
+
+  [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]]
+  APR-AREQ6 (approved): only the person can decide a request, which the
+  daemon confirms on Linux through the approval polkit action. On a NixOS
+  host without polkit that confirmation has no agent to ask.
+
+  Whether the module enables polkit (=security.polkit.enable = mkDefault
+  true=), asserts it, or only documents it is an *open operator decision*.
+  Not specified; no option is proposed here as the answer.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org=.

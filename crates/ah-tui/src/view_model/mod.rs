@@ -56,6 +56,7 @@
 //!   and simulated time
 
 pub mod account_picker;
+pub mod account_popup;
 pub mod agent_session_model;
 pub mod agents_selector_model;
 pub mod analytics_model;

@@ -39,7 +39,7 @@ use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
     INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_caption, leader_caption_key,
-    leader_caption_short, leader_followers,
+    leader_caption_short, leader_followers_offering,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -919,6 +919,51 @@ impl SwitchableSession {
         self.versions.changed()
     }
 
+    /// Whether the account popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Account popup).
+    pub fn account_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Account)
+    }
+
+    /// Open the account popup over either view (SVSB-AREQ7): a click on the
+    /// runway segment, the leader followed by `keys:show-account-popup` (`a`)
+    /// or the palette's "Show the session's account". Opening asks the hub
+    /// again for the account's limits and for the alternates. A session with
+    /// no hub to read its account from does not offer it, and nothing opens.
+    pub fn open_account_popup(&mut self) {
+        let usage = self.activity.session_usage();
+        if !usage.account_popup_offered() {
+            return;
+        }
+        usage.open_account();
+        self.status_popup = Some(crate::view::account_popup::account_popup());
+    }
+
+    /// Read the session's account data (the runway segment and the account
+    /// popup) from `source`: the hub of a remote-proxy launch. Attaching one
+    /// offers the account popup, its follower `a` and its palette entry.
+    pub fn set_account_source(
+        &mut self,
+        source: std::sync::Arc<dyn crate::view_model::account_popup::AccountSource>,
+    ) {
+        self.activity.session_usage_mut().account_mut().set_source(source);
+        self.refresh_live_status();
+    }
+
+    /// Whether the hub answered for the runway segment or the account popup
+    /// since the last check: the live loop redraws.
+    pub fn account_changed(&self) -> bool {
+        self.activity.session_usage().account().changed()
+    }
+
+    /// The viewer's clock ticked (the live loop calls it every second): ask
+    /// the hub for the account's limits when they are due, and say whether
+    /// the row or the popup must be drawn again (an answer arrived, or the
+    /// countdown's minute changed).
+    pub fn tick_account(&mut self) -> bool {
+        self.activity.session_usage().tick_account()
+    }
+
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
@@ -1076,6 +1121,9 @@ impl SwitchableSession {
     fn sync_native_usage(&mut self) {
         self.sync_native_context_percent();
         self.native.set_footer_cost(self.activity.cost_segment());
+        // The runway counts down against the clock like the spending rate
+        // moves with it (SVSB-AREQ7).
+        self.native.set_footer_runway(self.activity.runway_segment());
     }
 
     /// Resolve the display string of the **primary** key currently bound to
@@ -2348,6 +2396,10 @@ impl SwitchableSession {
                         self.open_cost_popup_at(at);
                         return Ok(SwitchMouseOutcome::Composited);
                     }
+                    if hit.action == AgentSessionMouseAction::OpenAccountPopup {
+                        self.open_account_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
                     if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
                         self.activate_contributed_widget(index);
                         return Ok(SwitchMouseOutcome::Composited);
@@ -2398,6 +2450,12 @@ impl SwitchableSession {
                                 hit.rect,
                             );
                             self.open_cost_popup_at(at);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The runway segment opens the account popup
+                        // (SVSB-AREQ7).
+                        SessionViewerMouseAction::OpenAccountPopup => {
+                            self.open_account_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // The leader-mode row's version item ends leader
@@ -2460,7 +2518,12 @@ impl SwitchableSession {
             leader_caption: leader_caption(&keymap, self.leader_form),
             leader_caption_short: leader_caption_short(&keymap, self.leader_form),
             leader_key: leader_caption_key(&keymap, self.leader_form),
-            leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
+            leader_followers: self.leader_pending.then(|| {
+                leader_followers_offering(
+                    &keymap,
+                    self.activity.session_usage().account_popup_offered(),
+                )
+            }),
             version_item: self.leader_pending.then(|| self.versions.item_version()),
             inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
         });
@@ -2519,6 +2582,7 @@ impl SwitchableSession {
         crate::live_keys::LiveCommandAvailability {
             inbox: self.inbox.is_some(),
             recorded_changes: self.native.fs_snapshot_mode().records_changes(),
+            account_popup: self.activity.session_usage().account_popup_offered(),
         }
     }
 
@@ -2556,6 +2620,11 @@ impl SwitchableSession {
             }
             KeyboardOperation::ToggleRealCost => {
                 self.toggle_real_cost();
+                LiveKeyOutcome::Consumed
+            }
+            // The account popup (SVSB-AREQ7), over either view.
+            KeyboardOperation::ShowAccountPopup => {
+                self.open_account_popup();
                 LiveKeyOutcome::Consumed
             }
             // The version popup (SVSB-AREQ12), over either view.

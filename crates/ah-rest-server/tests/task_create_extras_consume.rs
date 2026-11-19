@@ -299,7 +299,7 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
             .replace("name = \"stripe-finance\"", &format!("name = \"{name}\""));
         if credential {
             manifest.push_str(
-                "\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\n\
+                "\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
                  inject_as = { env = \"STRIPE_API_KEY\" }\n",
             );
         }
@@ -809,7 +809,7 @@ fn install_connector_with_credential(root: &Path, name: &str, credentialed: bool
         let manifest = root.join(name).join("extra.toml");
         let mut text = std::fs::read_to_string(&manifest).unwrap();
         text.push_str(&format!(
-            "\n[[credentials]]\nname = \"{name}-key\"\nkind = \"api_key\"\n\
+            "\n[[credentials]]\nname = \"{name}-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
              inject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
         ));
         std::fs::write(&manifest, text).unwrap();
