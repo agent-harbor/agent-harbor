@@ -32,7 +32,10 @@
   /* Text — aligned to website's slightly brighter, purple-tinted text */
   --text-primary: #f7f5fd;
   --text-secondary: #abaab1;
-  --text-muted: #475c85;
+  /* Readable on the section background (4.5:1 on #111a2e): until the short
+     `text-muted` class generated CSS, muted text inherited a brighter colour,
+     and the old #475c85 (2.6:1) left labels hard to read. */
+  --text-muted: #7083a8;
   --text-heading: #f7f5fd;
   --text-inverse: #05070d;
 
@@ -166,6 +169,26 @@
   --color-text-heading: var(--text-heading);
   --color-text-inverse: var(--text-inverse);
   --color-text-ghost: var(--text-ghost);
+
+  /* The short colour names most of the WebUI's markup uses (`text-muted`,
+     `text-secondary`, `text-primary`, `text-heading`, `placeholder-muted`,
+     `bg-secondary`, `border-muted`, …). Without them Tailwind 4 generated no
+     CSS for those classes and the text fell back to its inherited colour.
+     Each is the token its name says. */
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --color-heading: var(--text-heading);
+  --color-inverse: var(--text-inverse);
+  --color-on-brand: var(--text-inverse);
+  --color-danger: var(--status-error);
+  --color-warning: var(--status-warning);
+  --color-accent: var(--brand-primary);
+  --color-brand-subtle: color-mix(in oklab, var(--brand-primary) 15%, transparent);
+  --color-default: var(--border-default);
+  --color-subtle: var(--border-subtle);
+  --color-surface: var(--surface-card);
+  --color-surface-muted: var(--surface-inset);
 
   /* Border colors: use 'bdr-*' prefix to avoid Tailwind 4 collision with 'border-default' */
   --color-bdr: var(--border-default);
