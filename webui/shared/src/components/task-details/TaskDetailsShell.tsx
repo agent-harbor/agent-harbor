@@ -59,12 +59,21 @@ export interface TaskDetailsSidebarToggleButtonProps {
   /** Whether the sidebar is maximized (the shell's `expanded` side). */
   maximized?: boolean;
   /**
-   * Maximizes (`true`) or restores (`false`) the sidebar. Given, the button
-   * takes the operator's click semantics (2026-11-18): a single click toggles
-   * the sidebar (and, maximized, hides it and leaves the maximized state); a
-   * double click, or Shift+Enter / Shift+Space, maximizes it (showing it first)
-   * or, maximized, restores its normal width. A single click then waits
-   * {@link SIDEBAR_TOGGLE_DOUBLE_CLICK_MS} for a second one.
+   * Whether the OTHER sidebar is maximized, hiding this one and the centre.
+   * Toggling this sidebar then leaves that full screen: the other sidebar
+   * returns to its normal width and this one shows beside it (the operator,
+   * 2026-11-19).
+   */
+  otherMaximized?: boolean;
+  /**
+   * Maximizes (`true`) or restores (`false`) the sidebar; restoring also
+   * leaves the other sidebar's full screen. Given, the button takes the
+   * operator's click semantics (2026-11-19), see {@link sidebarToggleAction}:
+   * at the normal width a single click toggles the sidebar and a double click
+   * (or Shift+Enter / Shift+Space) maximizes it, showing it first; maximized,
+   * a single click restores its normal width and a double click hides it
+   * completely. A single click then waits {@link SIDEBAR_TOGGLE_DOUBLE_CLICK_MS}
+   * for a second one.
    */
   onMaximizedChange?: (maximized: boolean) => void;
 }
@@ -72,7 +81,33 @@ export interface TaskDetailsSidebarToggleButtonProps {
 /** How long a sidebar toggle's single click waits for a second click (a double click). */
 export const SIDEBAR_TOGGLE_DOUBLE_CLICK_MS = 220;
 
-/** Whether a key event is the toggle's keyboard maximize/restore (Shift+Enter or Shift+Space). */
+/** A sidebar's state, as its toggle sees it. */
+export type SidebarToggleState = 'hidden' | 'normal' | 'maximized' | 'other-maximized';
+
+/** What a toggle's gesture does to its sidebar. */
+export type SidebarToggleAction = 'show' | 'hide' | 'maximize' | 'restore' | 'hide-from-maximized';
+
+/**
+ * The operator's toggle semantics (2026-11-19): "a single click while the
+ * sidebar is shown full screen should bring it back to its normal state,
+ * while a double click should hide it completely"; at the normal width a
+ * single click toggles and a double click maximizes; and "if one of the
+ * sidebars is in full screen, toggling the other should also break the full
+ * screen and bring back the first one to a normal expanded state".
+ */
+export function sidebarToggleAction(
+  state: SidebarToggleState,
+  gesture: 'single' | 'double',
+): SidebarToggleAction {
+  if (state === 'maximized') return gesture === 'single' ? 'restore' : 'hide-from-maximized';
+  if (gesture === 'double') return 'maximize';
+  if (state === 'normal') return 'hide';
+  // Hidden, or hidden behind the other sidebar's full screen: show it (which
+  // leaves that full screen).
+  return 'show';
+}
+
+/** Whether a key event is the toggle's keyboard double click (Shift+Enter or Shift+Space). */
 const isMaximizeKey = (e: KeyboardEvent) =>
   e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'Enter' || e.key === ' ');
 
@@ -81,35 +116,56 @@ export function TaskDetailsSidebarToggleButton(
 ): JSX.Element {
   const baseLabel = () =>
     props.label ?? (props.side === 'left' ? 'Toggle task list' : 'Toggle files panel');
-  const label = () =>
-    props.onMaximizedChange
-      ? `${baseLabel()} (double-click or Shift+Enter to ${props.maximized ? 'restore' : 'maximize'})`
-      : baseLabel();
+  const state = (): SidebarToggleState =>
+    props.maximized
+      ? 'maximized'
+      : props.otherMaximized
+        ? 'other-maximized'
+        : props.active
+          ? 'normal'
+          : 'hidden';
+  const label = () => {
+    if (!props.onMaximizedChange) return baseLabel();
+    return state() === 'maximized'
+      ? `${baseLabel()}: click to restore the normal width, double-click or Shift+Enter to hide`
+      : `${baseLabel()} (double-click or Shift+Enter to maximize)`;
+  };
   const guideX = () => (props.side === 'left' ? '9' : '15');
 
   // The single click, deferred until a double click can no longer follow it.
   let pending: ReturnType<typeof setTimeout> | undefined;
-  // Whether the sidebar was maximized when the click (or double click) began:
-  // a double click goes to the state its first click saw, so a slow double
-  // click, whose first click has already run, still lands where it should.
-  let maximizedAtFirstClick: boolean | undefined;
+  // The sidebar's state when the click (or double click) began: a double click
+  // acts on the state its first click saw, so a slow double click, whose first
+  // click has already run, still lands where it should.
+  let stateAtFirstClick: SidebarToggleState | undefined;
   const cancelPending = () => {
     if (pending !== undefined) clearTimeout(pending);
     pending = undefined;
   };
   onCleanup(cancelPending);
 
-  const single = () => {
-    if (props.maximized) {
-      props.onMaximizedChange?.(false);
-      if (props.active) props.onClick();
-    } else {
-      props.onClick();
+  const apply = (action: SidebarToggleAction) => {
+    switch (action) {
+      case 'show':
+        if (props.otherMaximized) props.onMaximizedChange?.(false);
+        if (!props.active) props.onClick();
+        break;
+      case 'hide':
+        props.onClick();
+        break;
+      case 'maximize':
+        if (!props.active) props.onClick();
+        props.onMaximizedChange?.(true);
+        break;
+      case 'restore':
+        props.onMaximizedChange?.(false);
+        if (!props.active) props.onClick();
+        break;
+      case 'hide-from-maximized':
+        props.onMaximizedChange?.(false);
+        if (props.active) props.onClick();
+        break;
     }
-  };
-  const double = (wasMaximized: boolean) => {
-    if (!props.active) props.onClick();
-    props.onMaximizedChange?.(!wasMaximized);
   };
 
   const onClick = (e: MouseEvent) => {
@@ -119,25 +175,25 @@ export function TaskDetailsSidebarToggleButton(
     }
     // The second click of a double click: the dblclick event acts.
     if (e.detail >= 2) return;
-    maximizedAtFirstClick = !!props.maximized;
+    stateAtFirstClick = state();
     cancelPending();
     // A keyboard activation (Enter, Space) has no double click to wait for.
     if (e.detail === 0) {
-      maximizedAtFirstClick = undefined;
-      single();
+      stateAtFirstClick = undefined;
+      apply(sidebarToggleAction(state(), 'single'));
       return;
     }
     pending = setTimeout(() => {
       pending = undefined;
-      single();
+      apply(sidebarToggleAction(state(), 'single'));
     }, SIDEBAR_TOGGLE_DOUBLE_CLICK_MS);
   };
   const onDblClick = () => {
     if (!props.onMaximizedChange) return;
     cancelPending();
-    const was = maximizedAtFirstClick ?? !!props.maximized;
-    maximizedAtFirstClick = undefined;
-    double(was);
+    const was = stateAtFirstClick ?? state();
+    stateAtFirstClick = undefined;
+    apply(sidebarToggleAction(was, 'double'));
   };
   const onKeyDown = (e: KeyboardEvent) => {
     if (!props.onMaximizedChange || !isMaximizeKey(e)) return;
@@ -145,7 +201,7 @@ export function TaskDetailsSidebarToggleButton(
     e.preventDefault();
     if (e.repeat) return;
     cancelPending();
-    double(!!props.maximized);
+    apply(sidebarToggleAction(state(), 'double'));
   };
   const onKeyUp = (e: KeyboardEvent) => {
     // Space activates a button on its release.
@@ -169,7 +225,7 @@ export function TaskDetailsSidebarToggleButton(
       `}
       title={label()}
       aria-label={label()}
-      aria-pressed={props.active}
+      aria-pressed={props.active && !props.otherMaximized}
       aria-keyshortcuts={props.onMaximizedChange ? 'Shift+Enter Shift+Space' : undefined}
       data-maximized={props.maximized ? '' : undefined}
       data-testid={`task-details-${props.side}-sidebar-toggle`}
@@ -191,6 +247,8 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 }
 
 const MIN_SIDEBAR = 220;
+/** The width of a resize handle between two columns (its `w-1`), px. */
+const HANDLE_PX = 4;
 const MIN_CENTER = 360;
 
 /**
@@ -330,11 +388,21 @@ function ResizeHandle(props: {
 function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   let root: HTMLDivElement | undefined;
   const [left, setLeft] = createSignal(288);
-  const [right, setRight] = createSignal(384);
+  // The right sidebar's width as dragged; until then an even split of the room
+  // the left sidebar leaves between the centre and it, so the changes
+  // sidebar's tab bar fits one row (the operator, 2026-11-19).
+  const [rightDragged, setRight] = createSignal<number | null>(null);
   const [dragging, setDragging] = createSignal(false);
   // The shell's own width, followed as the window (or the Storybook canvas) resizes.
   const [rootWidth, setRootWidth] = createSignal(1440);
   const width = () => rootWidth();
+  // The room the centre and the right sidebar share: the shell less the left
+  // sidebar and the resize handles (RS-AREQ19: the two equal within 1 px).
+  const shared = () =>
+    width() -
+    (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
+    (props.layout.isFilesVisible ? HANDLE_PX : 0);
+  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
     setRootWidth(root.clientWidth || 1440);
@@ -368,6 +436,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // Once widened, the rest of the drag is ignored and leaves the widening's
     // animation running (a drag turns transitions off).
     if (props.expanded) return;
+    // A drag of either sidebar ends the even split: the right one keeps the
+    // width it is drawn at from then on.
+    if (rightDragged() === null) setRight(fitted().right);
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);
@@ -377,7 +448,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       props.onExpandedChange?.(side);
       return;
     }
-    (side === 'left' ? setLeft : setRight)(clamp(raw, otherWidth(side)));
+    const next = clamp(raw, otherWidth(side));
+    if (side === 'left') setLeft(next);
+    else setRight(next);
   };
   const dragEnd = () => {
     raw = undefined;
@@ -413,7 +486,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
       ref={root}
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
       data-expanded={props.expanded ?? undefined}
     >
@@ -475,7 +548,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
 function FixedShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
-      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
+      class={`scrollbars-autohide flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >
       <Show when={props.layout.isTaskListVisible}>

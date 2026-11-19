@@ -8,10 +8,22 @@
  * route component.
  */
 
+import { ModelSwitchDialog } from '../../components/task-details/ModelSwitchDialog';
+import { formatAttachmentSize } from './composer-attachments';
 import { Present } from '../../lib/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
-import { Show, For, createEffect, getOwner, runWithOwner, untrack, type JSX } from 'solid-js';
+import {
+  Show,
+  For,
+  createEffect,
+  getOwner,
+  on,
+  onCleanup,
+  runWithOwner,
+  untrack,
+  type JSX,
+} from 'solid-js';
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
@@ -44,9 +56,7 @@ import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-de
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { FeedbackBadge } from '../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
-import { SemanticSearchPanel } from '../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
@@ -345,9 +355,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleBranchSelection,
     handleConversationExport,
     handleFeedbackRespond,
+    feedbackError,
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
+    searchCompletions,
+    openSearchCompletion,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -372,14 +385,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     navigate,
     openedReadonlyFile,
     pendingBranchPoint,
-    pendingFeedbackCount,
-    pendingFeedbackItems,
     promptSubmissionState,
     recordedChanges,
     refetchSessionFsSnapshots,
     requestSessionFileDiff,
     selectedBranchId,
-    semanticIndexStatus,
     sessionFileBrowsingAvailable,
     sessionFilesComparisonNote,
     sessionFootprint,
@@ -392,16 +402,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setHistoryStepUp,
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
-    setShowFeedbackPanel,
-    setShowSemanticSearch,
+    setOpenFeedbackId,
+    composer,
+    modelSwitch,
+    usagePopup,
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
     setTaskListVisible,
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
-    showFeedbackPanel,
-    showSemanticSearch,
+    openFeedbackId,
+    focusedFeedbackRequests,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -430,8 +442,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     workspaceName,
     workspacePath,
     branchName,
-    branchCopied,
+    branchCopy,
     copyBranchName,
+    canCopyBranch,
+    agentName,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,
@@ -471,7 +485,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <ChangesSidebar
             class="min-h-0 flex-1"
             api={changesApi}
-            active={() => props.vm.active()}
+            active={() => active()}
             scope={{ kind: 'branch', sessionId: focusedSessionId() ?? taskId() ?? '' }}
             {...(reviewTab ? { initialTab: reviewTab } : {})}
             onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
@@ -568,6 +582,369 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     );
   };
 
+  // Choosing the Terminal view moves the focus into the terminal, whose own
+  // input box takes the operator's typing (the operator, 2026-11-19).
+  let terminalHost: HTMLDivElement | undefined;
+  // The top bar pie's box: the progress popup's anchor.
+  let progressAnchor: HTMLDivElement | undefined;
+  createEffect(
+    on(
+      centerView,
+      view => {
+        if (view !== 'terminal' || !active()) return;
+        queueMicrotask(() =>
+          terminalHost
+            ?.querySelector<HTMLElement>('textarea, [contenteditable="true"], [tabindex]')
+            ?.focus(),
+        );
+      },
+      { defer: true },
+    ),
+  );
+
+  // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
+  // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
+  // end of the instructions card's bottom row (the operator, 2026-11-19), with
+  // Watch only in the Terminal view.
+  const viewSwitch = () => (
+    <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
+      <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
+        <div
+          class="flex items-center gap-0.5"
+          role="tablist"
+          aria-label="Center panel view"
+          data-testid="center-view-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={centerView() === 'activity'}
+            data-testid="center-view-tab-activity"
+            title="GUI: the conversation and the agent's activity, rendered"
+            onClick={() => switchCenterView('activity')}
+            class={`${CENTER_TAB_CLASS} ${
+              centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+            }`}
+          >
+            GUI
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={centerView() === 'terminal'}
+            data-testid="center-view-tab-terminal"
+            title="TUI: the agent's own terminal interface"
+            onClick={() => switchCenterView('terminal')}
+            class={`${CENTER_TAB_CLASS} ${
+              centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
+            }`}
+          >
+            TUI
+          </button>
+        </div>
+        {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
+              with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
+        <Present when={focusedSessionId()}>
+          {sessionId => (
+            <LlmTrafficTab
+              sessionId={sessionId()}
+              loadAvailability={loadLlmTrafficAvailability}
+              class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
+            />
+          )}
+        </Present>
+      </div>
+      <Show when={centerView() === 'terminal' && !terminalEnded()}>
+        <button
+          type="button"
+          aria-pressed={terminalWatchOnly()}
+          data-testid="terminal-watch-only-toggle"
+          title="Watch the terminal without typing into it"
+          onClick={() => setTerminalWatchOnly(value => !value)}
+          class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
+            terminalWatchOnly()
+              ? 'bg-amber-500/15 text-amber-300'
+              : 'text-secondary hover:text-primary'
+          }`}
+        >
+          Watch only
+        </button>
+      </Show>
+    </div>
+  );
+  // The downloads of what the centre shows, in the Share popup's Download
+  // section (the operator, 2026-11-19): the conversation as Markdown / HTML
+  // (/ PDF) in the Rich Text view, the terminal's text in the Terminal view.
+  const downloads = () => (
+    <div
+      class="flex min-w-0 flex-wrap items-center gap-0.5"
+      data-testid="conversation-export-actions"
+    >
+      <Show when={exportError()}>
+        <span
+          class="mr-1 min-w-0 truncate text-xs text-status-error"
+          title={exportError()!}
+          data-testid="conversation-export-error"
+        >
+          {exportError()}
+        </span>
+      </Show>
+      <Show
+        when={centerView() === 'terminal'}
+        fallback={
+          <>
+            <ExportButton
+              label="Markdown"
+              title="Download the conversation as Markdown"
+              testId="export-markdown-button"
+              busy={exportingFormat() === 'markdown'}
+              disabled={!focusedSessionId() || exportingFormat() != null}
+              onClick={() => void handleConversationExport('markdown')}
+            />
+            <ExportButton
+              label="HTML"
+              title="Download the conversation as HTML"
+              testId="export-html-button"
+              busy={exportingFormat() === 'html'}
+              disabled={!focusedSessionId() || exportingFormat() != null}
+              onClick={() => void handleConversationExport('html')}
+            />
+            <Show when={capabilities().pdfExport}>
+              <ExportButton
+                label="PDF"
+                title="Download the conversation as PDF"
+                testId="export-pdf-button"
+                busy={exportingFormat() === 'pdf'}
+                disabled={!focusedSessionId() || exportingFormat() != null}
+                onClick={() => void handleConversationExport('pdf')}
+              />
+            </Show>
+          </>
+        }
+      >
+        <ExportButton
+          label="Text"
+          title="Download the terminal's text (scrollback and screen) as .txt"
+          testId="export-txt-button"
+          busy={exportingFormat() === 'txt'}
+          disabled={!focusedSessionId() || exportingFormat() != null}
+          onClick={() => void handleTerminalTextExport()}
+        />
+      </Show>
+    </div>
+  );
+  // The bottom row's centre group (the operator, 2026-11-19): one rounded chip
+  // "[model | $spent ◔]" and "[N halts prevented]". The model opens the model
+  // dialog; the spend the cost popup, with the spend per model and the
+  // sub-agents'; the pie the context popup (its figure is its tooltip). The
+  // halts chip goes first when the card narrows, then the whole group.
+  // The model chip: the model dialog is anchored to it. The chip's JSX may be
+  // built more than once (props read twice), so the anchor is the one on screen.
+  const modelChips = new Set<HTMLButtonElement>();
+  const modelChip = () =>
+    [...modelChips].find(chip => chip.isConnected && chip.getClientRects().length > 0);
+  const modelSegment = () => {
+    const name = () => modelSwitch.currentModel()?.name ?? agentName();
+    return (
+      <Show
+        when={modelSwitch.available()}
+        fallback={
+          <span
+            class="inline-flex items-center px-2 text-xs text-secondary"
+            data-testid="usage-model"
+          >
+            {name()}
+          </span>
+        }
+      >
+        <button
+          type="button"
+          class="inline-flex max-w-40 items-center truncate px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
+          title={`Model: ${name()}. Change the session's model`}
+          aria-haspopup="dialog"
+          aria-expanded={modelSwitch.open()}
+          data-testid="usage-model"
+          ref={chip => {
+            modelChips.add(chip);
+            onCleanup(() => modelChips.delete(chip));
+          }}
+          onClick={() => void modelSwitch.openDialog()}
+        >
+          <span class="truncate">{name()}</span>
+        </button>
+      </Show>
+    );
+  };
+  const spendByModel = () => (
+    <Show when={modelSwitch.spend()}>
+      {rows => (
+        <section aria-label="Spend per model" data-testid="spend-by-model">
+          <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Per model, with the sub-agents
+          </h3>
+          <For each={rows()}>
+            {row => (
+              <div class="mb-1.5" data-testid="spend-by-model-row">
+                <div class="flex justify-between gap-3">
+                  <span class="text-heading">{row.model}</span>
+                  <span class="font-mono text-heading">{row.total}</span>
+                </div>
+                <For each={row.parts}>
+                  {part => (
+                    <div class="flex justify-between gap-3 pl-3 text-secondary">
+                      <span class="truncate">
+                        {part.subAgent ? '↳ ' : ''}
+                        {part.who}
+                      </span>
+                      <span class="font-mono">{part.cost}</span>
+                    </div>
+                  )}
+                </For>
+              </div>
+            )}
+          </For>
+        </section>
+      )}
+    </Show>
+  );
+  const usageGroup = () => (
+    <div class="flex min-w-0 items-center gap-1.5" data-testid="instructions-usage-group">
+      <StatusRowChips
+        grouped={{ leading: modelSegment() }}
+        chips={statusChips.chips()}
+        costPopup={statusChips.costPopup()}
+        contextPopup={statusChips.contextPopup()}
+        contextBreakdown={contextBreakdown.view()}
+        onContextOpen={contextBreakdown.open}
+        onContextRefresh={contextBreakdown.refresh}
+        onContextTick={contextBreakdown.tick}
+        onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
+        preferenceError={statusChips.state().preferenceError}
+        {...(modelSwitch.spend() ? { costPopupExtra: spendByModel() } : {})}
+        {...(usagePopup ? { initialOpen: usagePopup } : {})}
+      />
+      <Show when={healthChips() && healthChips()!.haltsPrevented.count > 0}>
+        <div class="hidden flex-none @min-[680px]:flex" data-testid="usage-halts">
+          <TaskHealthChips
+            chips={healthChips()!}
+            onActivate={handleHealthChipActivate}
+            only="halts"
+            hideEmpty
+          />
+        </div>
+      </Show>
+    </div>
+  );
+  // Attach files and record a voice message (the composer's buttons, Rich Text only).
+  let filePicker: HTMLInputElement | undefined;
+  const composerControls = () => (
+    <>
+      <input
+        ref={filePicker}
+        type="file"
+        multiple
+        class="hidden"
+        data-testid="composer-file-input"
+        onChange={event => {
+          composer.addFiles([...(event.currentTarget.files ?? [])]);
+          event.currentTarget.value = '';
+        }}
+      />
+      <button
+        type="button"
+        class="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.1] text-muted transition-colors hover:border-white/[0.18] hover:text-primary focus-visible:ring-2 focus-visible:ring-cyan-400"
+        title="Attach files (sent by name only: uploading is not supported yet)"
+        aria-label="Attach files"
+        data-testid="composer-attach"
+        onClick={() => filePicker?.click()}
+      >
+        <svg
+          class="h-3.5 w-3.5"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
+          />
+        </svg>
+      </button>
+      <Show when={composer.canRecord}>
+        <button
+          type="button"
+          class={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+            composer.recording()
+              ? 'border-red-500/60 bg-red-500/15 text-red-400'
+              : 'border-white/[0.1] text-muted hover:border-white/[0.18] hover:text-primary'
+          }`}
+          title={
+            composer.recording() ? 'Stop recording and attach the clip' : 'Record a voice message'
+          }
+          aria-label="Record a voice message"
+          aria-pressed={composer.recording()}
+          data-testid="composer-record"
+          onClick={() => void composer.toggleRecording()}
+        >
+          <svg
+            class="h-3.5 w-3.5"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          >
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M12 15a3 3 0 003-3V6a3 3 0 10-6 0v6a3 3 0 003 3zm0 0v4m-4 0h8m-12-7a8 8 0 0016 0"
+            />
+          </svg>
+        </button>
+      </Show>
+    </>
+  );
+  const attachmentChips = () => (
+    <Show when={composer.attachments().length > 0 || composer.error()}>
+      <For each={composer.attachments()}>
+        {attachment => (
+          <span
+            class="inline-flex max-w-56 items-center gap-1 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-[10px] text-secondary"
+            data-testid="composer-attachment"
+            data-kind={attachment.kind}
+          >
+            <span aria-hidden="true">{attachment.kind === 'voice' ? '🎙' : '📎'}</span>
+            <span class="min-w-0 truncate">{attachment.name}</span>
+            <span class="flex-none text-muted">
+              {attachment.kind === 'voice' && attachment.durationMs !== undefined
+                ? `${Math.round(attachment.durationMs / 1000)} s`
+                : formatAttachmentSize(attachment.sizeBytes)}
+            </span>
+            <button
+              type="button"
+              class="flex-none text-muted hover:text-red-400"
+              aria-label={`Remove ${attachment.name}`}
+              data-testid="composer-attachment-remove"
+              onClick={() => composer.remove(attachment.id)}
+            >
+              ×
+            </button>
+          </span>
+        )}
+      </For>
+      <Show when={composer.error()}>
+        {message => (
+          <span class="text-[10px] text-red-400" role="alert" data-testid="composer-error">
+            {message()}
+          </span>
+        )}
+      </Show>
+    </Show>
+  );
+
   return (
     <Show
       when={task() || activeChatSession()}
@@ -603,9 +980,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       >
         {/* Task detail top bar (TDP-AREQ2, TDP-AREQ5, TDP-AREQ7, TDP-AREQ8, TDP-AREQ9): ONE
             row of controls, every control 28 px tall — the sidebar toggle and the
-            menu; the priority light and the single breadcrumb (workspace › task,
-            copy branch, milestone progress, live agents); the inbox, the search,
-            share and open-in-IDE icons; the files toggle — and the session's
+            menu; the single breadcrumb (workspace › milestone ring, priority light,
+            task title, live agents | share, open in IDE); the search; the files
+            toggle — and the session's
             activity strip as its top edge, flush with the top of the viewport. What is only informational lives in
             the status bar at the bottom of the page (operator, 2026-11-18). The
             bar is the shared `PageTopBar`, which the home page uses too. */}
@@ -621,6 +998,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   setTaskListVisible(visible => !visible);
                 }}
                 maximized={expandedSidebar() === 'left'}
+                otherMaximized={expandedSidebar() === 'right'}
                 onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'left' : null)}
               />
               <HamburgerMenu sections={menuSections()} isActive={() => false} />
@@ -634,10 +1012,72 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 fallbackName={workspaceName()}
                 separator
               />
-              {/* The crumbs, then their icons. The icons sit outside the nav, which
-                  clips sideways to truncate a long title, so that their menus (share,
-                  editor, priority) are never cut off at its edge. */}
+              {/* Ring › priority › title (the operator, 2026-11-19), then the live
+                  agents, a divider and the session's icons (share, open in IDE).
+                  The ring, the priority and the icons sit outside the crumbs' nav,
+                  which clips sideways to truncate a long title, so that their menus
+                  are never cut off at its edge. The branch is the status bar's. */}
               <div class="flex min-w-0 flex-1 items-center gap-1">
+                <Present when={breadcrumbProgress()}>
+                  {progress => (
+                    <div class="relative flex-none" ref={progressAnchor}>
+                      <button
+                        type="button"
+                        onClick={() => setShowTaskProgress(!showTaskProgress())}
+                        aria-expanded={showTaskProgress()}
+                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                        title={`${progress().completed} of ${progress().total} milestones${
+                          progress().current ? ` · now ${progress().current}` : ''
+                        } — milestones and sessions`}
+                        aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                        data-testid="breadcrumb-progress"
+                      >
+                        <ProgressDot
+                          tone={progressDotTone(focusedSessionStatus())}
+                          fraction={
+                            progress().total > 0 ? progress().completed / progress().total : 0
+                          }
+                          size={10}
+                          title={`${progress().completed} of ${progress().total} milestones`}
+                          testId="breadcrumb-progress-dot"
+                        />
+                      </button>
+                      {/* The milestones and the sessions, a popup under the pie
+                        like the bar's other popups (the operator, 2026-11-19);
+                        its top row is the branch with a copy button. */}
+                      <TaskProgressViewer
+                        anchored
+                        anchor={progressAnchor}
+                        isOpen={showTaskProgress()}
+                        onClose={() => setShowTaskProgress(false)}
+                        branch={branchName()}
+                        {...(canCopyBranch() ? { onCopyBranch: () => void copyBranchName() } : {})}
+                        branchCopy={branchCopy()}
+                        milestones={progressMilestones()}
+                        {...(milestoneProgress().files[0]?.currentMilestone
+                          ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
+                          : {})}
+                        sessions={sessionInfos()}
+                        currentSessionId={focusedSessionId() ?? ''}
+                        onNavigate={id => {
+                          setShowTaskProgress(false);
+                          navigate(`/tasks/${encodeURIComponent(id)}`);
+                        }}
+                      />
+                    </div>
+                  )}
+                </Present>
+                <Present when={focusedSessionId()}>
+                  {sessionId => (
+                    <TaskPriorityLight
+                      compact
+                      sessionId={sessionId()}
+                      priority={task()?.priority}
+                      active={active()}
+                      state={priority}
+                    />
+                  )}
+                </Present>
                 <div class="min-w-0">
                   <SessionBreadcrumbs
                     sessionPath={[
@@ -646,7 +1086,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         name: promptDisplayTitle(
                           task()?.prompt,
                           `Task ${focusedSessionId() ?? taskId()}`,
-                          80,
+                          160,
                         ),
                         isActive: true,
                       },
@@ -655,96 +1095,35 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     sessionGraph={sessionGraph()}
                     currentSessionId={focusedSessionId() ?? taskId() ?? ''}
                     onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-                    trailing={
-                      <>
-                        <Present when={branchName()}>
-                          {branch => (
-                            <button
-                              type="button"
-                              onClick={() => void copyBranchName()}
-                              class="hidden h-6 w-6 flex-none items-center justify-center rounded text-muted sm:inline-flex transition-colors hover:bg-surface-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                              title={
-                                branchCopied() ? `Copied ${branch()}` : `Copy branch: ${branch()}`
-                              }
-                              aria-label={`Copy branch name ${branch()}`}
-                              data-testid="copy-branch-button"
-                              data-copied={branchCopied() ? 'true' : undefined}
-                            >
-                              <Show
-                                when={branchCopied()}
-                                fallback={
-                                  <svg
-                                    class="h-3.5 w-3.5"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    viewBox="0 0 24 24"
-                                    aria-hidden="true"
-                                  >
-                                    <path
-                                      stroke-linecap="round"
-                                      stroke-linejoin="round"
-                                      stroke-width="2"
-                                      d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                                    />
-                                  </svg>
-                                }
-                              >
-                                <svg
-                                  class="h-3.5 w-3.5 text-status-success"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  viewBox="0 0 24 24"
-                                  aria-hidden="true"
-                                >
-                                  <path
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                    stroke-width="2"
-                                    d="M5 13l4 4L19 7"
-                                  />
-                                </svg>
-                              </Show>
-                            </button>
-                          )}
-                        </Present>
-                      </>
-                    }
-                    leading={
-                      <Present when={breadcrumbProgress()}>
-                        {progress => (
-                          <button
-                            type="button"
-                            onClick={() => setShowTaskProgress(true)}
-                            class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                            title={`${progress().completed} of ${progress().total} milestones${
-                              progress().current ? ` · now ${progress().current}` : ''
-                            } — milestones and sessions`}
-                            aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
-                            data-testid="breadcrumb-progress"
-                          >
-                            <ProgressDot
-                              tone={progressDotTone(focusedSessionStatus())}
-                              fraction={
-                                progress().total > 0 ? progress().completed / progress().total : 0
-                              }
-                              size={12}
-                              title={`${progress().completed} of ${progress().total} milestones`}
-                              testId="breadcrumb-progress-dot"
-                            />
-                          </button>
-                        )}
-                      </Present>
-                    }
                   />
                 </div>
-                {/* Share, Open in IDE and the priority: small icons at the end of
-                          the crumbs, beside the copy icon (operator, 2026-11-18). */}
+                {/* The live agents right of the title, before the divider (the
+                    operator, 2026-11-19). */}
+                <Show when={managerFollowup.activeAgents().length > 0}>
+                  <ActiveAgentsPill
+                    agents={managerFollowup.activeAgents()}
+                    {...(managerFollowup.focusedAgentId()
+                      ? { focusedAgentId: managerFollowup.focusedAgentId()! }
+                      : {})}
+                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
+                    onFocusAgent={managerFollowup.setFocusedAgentId}
+                    onToggleManagerPopup={managerFollowup.togglePopup}
+                    onCloseManagerPopup={managerFollowup.closePopup}
+                    renderManagerPopup={renderManagerPopup}
+                  />
+                </Show>
+                <span
+                  class="mx-0.5 h-4 w-px flex-none bg-bdr"
+                  aria-hidden="true"
+                  data-testid="breadcrumb-actions-divider"
+                />
                 <div class="flex flex-none items-center" data-testid="breadcrumb-actions">
                   {/* Session-Sharing M7: Share control (mode/scope/TTL + Manage). */}
                   <Show when={focusedSessionId()}>
                     <ShareControl
                       compact
                       small
+                      downloads={downloads()}
                       sessionId={focusedSessionId()!}
                       sessionCompleted={isSessionCompleted(task()?.status)}
                       policy={sharingPolicy()}
@@ -770,41 +1149,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       platformMode={capabilities().mode}
                     />
                   </div>
-                  <Present when={focusedSessionId()}>
-                    {sessionId => (
-                      <TaskPriorityLight
-                        compact
-                        sessionId={sessionId()}
-                        priority={task()?.priority}
-                        active={active()}
-                        state={priority}
-                      />
-                    )}
-                  </Present>
                 </div>
-                {/* The live agents after the crumb icons (operator, 2026-11-18). */}
-                <Show when={managerFollowup.activeAgents().length > 0}>
-                  <ActiveAgentsPill
-                    agents={managerFollowup.activeAgents()}
-                    {...(managerFollowup.focusedAgentId()
-                      ? { focusedAgentId: managerFollowup.focusedAgentId()! }
-                      : {})}
-                    isManagerPopupOpen={managerFollowup.isPopupOpen()}
-                    onFocusAgent={managerFollowup.setFocusedAgentId}
-                    onToggleManagerPopup={managerFollowup.togglePopup}
-                    onCloseManagerPopup={managerFollowup.closePopup}
-                    renderManagerPopup={renderManagerPopup}
-                  />
-                </Show>
               </div>
             </>
           }
           actions={
             <>
-              {/* The "Search specs, tasks, sessions…" entry of the April design
-                  (⌘K / Ctrl+K); it opens the semantic search panel. */}
+              {/* The "Search specs, tasks, sessions…" box of the April design
+                  (⌘K / Ctrl+K); its completions drop down under it as the
+                  operator types (the operator, 2026-11-19). */}
               <TopBarSearch
-                onOpen={() => setShowSemanticSearch(prev => !prev)}
+                complete={searchCompletions}
+                onSelect={openSearchCompletion}
                 disabled={!workspacePath()}
                 bindShortcut={active()}
                 {...(workspacePath() ? {} : { title: 'No workspace path available' })}
@@ -826,6 +1182,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 // home page's changes sidebar: the diff and the pinned list
                 // reflow to the page's width.
                 maximized={expandedSidebar() === 'right'}
+                otherMaximized={expandedSidebar() === 'left'}
                 onMaximizedChange={maximized => setExpandedSidebar(maximized ? 'right' : null)}
               />
             </>
@@ -862,15 +1219,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           {sessionId => <SessionBudgetPause sessionId={sessionId} />}
         </Show>
 
-        {/* Semantic search panel overlay */}
-        <SemanticSearchPanel
-          isOpen={showSemanticSearch()}
-          onClose={() => setShowSemanticSearch(false)}
-          workspacePath={workspacePath()}
-          indexStatus={semanticIndexStatus()}
-          getSemanticSearchStatus={path => api.getSemanticSearchStatus(path)}
-          semanticSearch={request => api.semanticSearch(request)}
-        />
         <TaskDetailsShell
           class="flex-1"
           layout={taskDetailsLayout()}
@@ -884,40 +1232,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               fallback={<ChatConversationHistoryView detail={activeChatSession()!} />}
             >
               <>
-                <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
-                  <div class="max-h-[40vh] space-y-3 overflow-y-auto border-b border-bdr px-3 py-3">
-                    <div class="flex items-center justify-between">
-                      <h3 class="text-xs font-semibold uppercase tracking-wider text-status-warning">
-                        Pending Feedback
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => setShowFeedbackPanel(false)}
-                        class="cursor-pointer text-xs text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    <For each={pendingFeedbackItems()}>
-                      {item => (
-                        <FeedbackResponse
-                          feedbackId={item.id}
-                          taskId={item.taskId}
-                          feedbackType={item.type}
-                          question={item.question}
-                          {...(item.options != null ? { options: item.options } : {})}
-                          {...(item.attachments != null ? { attachments: item.attachments } : {})}
-                          {...(item.context != null ? { context: item.context } : {})}
-                          {...(item.expiresAt != null ? { expiresAt: item.expiresAt } : {})}
-                          {...(item.links?.content != null
-                            ? { contentUrl: item.links.content }
-                            : {})}
-                          onRespond={handleFeedbackRespond}
-                        />
-                      )}
-                    </For>
-                  </div>
-                </Show>
                 <Present when={timelineSeek()}>
                   {seek => (
                     <div
@@ -929,6 +1243,90 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </div>
                   )}
                 </Present>
+                {/* The focused session's open feedback requests, collapsed to one
+                    row each at the very top of the centre column (the operator,
+                    2026-11-19); a click opens the request's form (the inbox's
+                    FeedbackResponse) as an overlay that drops down over the
+                    feed, so opening one does not move the centre's content. */}
+                <Show when={focusedFeedbackRequests().length > 0}>
+                  <div
+                    class="relative z-20 flex-none border-b border-bdr-subtle px-3 py-1.5"
+                    role="group"
+                    data-testid="feedback-requests"
+                    aria-label="Feedback requests"
+                  >
+                    <div class="space-y-1">
+                      <For each={focusedFeedbackRequests()}>
+                        {item => {
+                          const open = () => openFeedbackId() === item.id;
+                          return (
+                            <button
+                              type="button"
+                              class="flex w-full min-w-0 items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-left text-xs transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60"
+                              aria-expanded={open()}
+                              data-testid={`feedback-request-${item.id}`}
+                              onClick={() => setOpenFeedbackId(open() ? null : item.id)}
+                            >
+                              <span class="flex-none rounded bg-amber-500/20 px-1 text-[10px] uppercase text-amber-300">
+                                {item.type === 'question' ? 'question' : 'feedback'}
+                              </span>
+                              <span class="min-w-0 flex-1 truncate text-heading">
+                                {item.question}
+                              </span>
+                              <span class="flex-none text-muted" aria-hidden="true">
+                                {open() ? '▴' : '▾'}
+                              </span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                    <Present
+                      when={focusedFeedbackRequests().find(item => item.id === openFeedbackId())}
+                    >
+                      {item => (
+                        <div
+                          class="absolute inset-x-3 top-full mt-1 max-h-[70vh] overflow-y-auto rounded-lg shadow-2xl shadow-black/50"
+                          data-testid={`feedback-request-form-${item().id}`}
+                        >
+                          <Show when={feedbackError()?.id === item().id}>
+                            <p
+                              class="rounded-t-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300"
+                              role="alert"
+                              data-testid="feedback-request-error"
+                            >
+                              The answer was not sent: {feedbackError()?.message}
+                            </p>
+                          </Show>
+                          <Show when={item().id} keyed>
+                            <FeedbackResponse
+                              feedbackId={item().id}
+                              taskId={item().taskId}
+                              feedbackType={item().type}
+                              question={item().question}
+                              {...(item().options != null ? { options: item().options! } : {})}
+                              {...(item().attachments != null
+                                ? { attachments: item().attachments! }
+                                : {})}
+                              {...(item().context != null ? { context: item().context } : {})}
+                              {...(item().expiresAt != null
+                                ? { expiresAt: item().expiresAt! }
+                                : {})}
+                              {...(item().links?.content != null
+                                ? { contentUrl: item().links!.content! }
+                                : {})}
+                              onRespond={async (feedbackId, response) => {
+                                if (await handleFeedbackRespond(feedbackId, response)) {
+                                  setOpenFeedbackId(null);
+                                }
+                              }}
+                            />
+                          </Show>
+                        </div>
+                      )}
+                    </Present>
+                  </div>
+                </Show>
                 <Show
                   when={
                     clientMounted() &&
@@ -936,135 +1334,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     focusedSessionStatus() !== undefined
                   }
                 >
-                  {/* M8 — the centre view switch (Rich Text | Terminal | LLM Traffic;
-                      the operator renamed Activity to Rich Text, 2026-11-18; the id
-                      stays `activity`) and, right-aligned on the same line, the
-                      downloads of what is shown: the conversation as Markdown / HTML
-                      (/ PDF) in the Rich Text view,
-                      the terminal's text in the Terminal view (operator, 2026-11-18). */}
-                  <div
-                    class="flex h-9 min-w-0 flex-none items-center gap-2 border-b border-bdr bg-surface-card px-2"
-                    data-testid="center-view-bar"
-                  >
-                    <div class="flex flex-none items-center gap-0.5 rounded-md border border-bdr-subtle bg-surface-page/70 p-0.5">
-                      <div
-                        class="flex items-center gap-0.5"
-                        role="tablist"
-                        aria-label="Center panel view"
-                        data-testid="center-view-tabs"
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={centerView() === 'activity'}
-                          data-testid="center-view-tab-activity"
-                          title="Rich Text: the conversation and the agent's activity, rendered"
-                          onClick={() => switchCenterView('activity')}
-                          class={`${CENTER_TAB_CLASS} ${
-                            centerView() === 'activity' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-                          }`}
-                        >
-                          Rich Text
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={centerView() === 'terminal'}
-                          data-testid="center-view-tab-terminal"
-                          onClick={() => switchCenterView('terminal')}
-                          class={`${CENTER_TAB_CLASS} ${
-                            centerView() === 'terminal' ? CENTER_TAB_SELECTED : CENTER_TAB_IDLE
-                          }`}
-                        >
-                          Terminal
-                        </button>
-                      </div>
-                      {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
-                          with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-                      <Present when={focusedSessionId()}>
-                        {sessionId => (
-                          <LlmTrafficTab
-                            sessionId={sessionId()}
-                            loadAvailability={loadLlmTrafficAvailability}
-                            class={`${CENTER_TAB_CLASS} ${CENTER_TAB_IDLE}`}
-                          />
-                        )}
-                      </Present>
-                    </div>
-                    <Show when={centerView() === 'terminal' && !terminalEnded()}>
-                      <button
-                        type="button"
-                        aria-pressed={terminalWatchOnly()}
-                        data-testid="terminal-watch-only-toggle"
-                        title="Watch the terminal without typing into it"
-                        onClick={() => setTerminalWatchOnly(value => !value)}
-                        class={`flex-none rounded px-2 py-1 text-xs font-medium transition-colors ${
-                          terminalWatchOnly()
-                            ? 'bg-amber-500/15 text-amber-300'
-                            : 'text-secondary hover:text-primary'
-                        }`}
-                      >
-                        Watch only
-                      </button>
-                    </Show>
-                    <div
-                      class="ml-auto hidden min-w-0 items-center gap-0.5 sm:flex"
-                      data-testid="conversation-export-actions"
-                    >
-                      <Show when={exportError()}>
-                        <span
-                          class="mr-1 min-w-0 truncate text-xs text-status-error"
-                          title={exportError()!}
-                          data-testid="conversation-export-error"
-                        >
-                          {exportError()}
-                        </span>
-                      </Show>
-                      <span class="mr-0.5 flex-none text-[11px] text-muted">Download</span>
-                      <Show
-                        when={centerView() === 'terminal'}
-                        fallback={
-                          <>
-                            <ExportButton
-                              label="Markdown"
-                              title="Download the conversation as Markdown"
-                              testId="export-markdown-button"
-                              busy={exportingFormat() === 'markdown'}
-                              disabled={!focusedSessionId() || exportingFormat() != null}
-                              onClick={() => void handleConversationExport('markdown')}
-                            />
-                            <ExportButton
-                              label="HTML"
-                              title="Download the conversation as HTML"
-                              testId="export-html-button"
-                              busy={exportingFormat() === 'html'}
-                              disabled={!focusedSessionId() || exportingFormat() != null}
-                              onClick={() => void handleConversationExport('html')}
-                            />
-                            <Show when={capabilities().pdfExport}>
-                              <ExportButton
-                                label="PDF"
-                                title="Download the conversation as PDF"
-                                testId="export-pdf-button"
-                                busy={exportingFormat() === 'pdf'}
-                                disabled={!focusedSessionId() || exportingFormat() != null}
-                                onClick={() => void handleConversationExport('pdf')}
-                              />
-                            </Show>
-                          </>
-                        }
-                      >
-                        <ExportButton
-                          label="Text"
-                          title="Download the terminal's text (scrollback and screen) as .txt"
-                          testId="export-txt-button"
-                          busy={exportingFormat() === 'txt'}
-                          disabled={!focusedSessionId() || exportingFormat() != null}
-                          onClick={() => void handleTerminalTextExport()}
-                        />
-                      </Show>
-                    </div>
-                  </div>
                   {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
@@ -1076,6 +1345,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     <Show when={focusedSessionId()} keyed>
                       {ownerSessionId => (
                         <ActivityTimeline
+                          agentName={agentName()}
                           sessionId={ownerSessionId}
                           subscribeToSessionEvents={events}
                           sessionStatus={focusedSessionStatus()!}
@@ -1119,7 +1389,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     <div
                       class="min-h-0 min-w-0 flex-1 overflow-auto"
                       classList={{ hidden: centerView() !== 'terminal' }}
-                      ref={hiddenWhen(() => centerView() !== 'terminal')}
+                      ref={element => {
+                        terminalHost = element;
+                        hiddenWhen(() => centerView() !== 'terminal')(element);
+                      }}
                       aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
                       data-testid="center-view-terminal"
                       data-terminal-grid-cols={terminalGrid().cols}
@@ -1168,7 +1441,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </Show>
                 </Show>
                 <Show when={loginRequests.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="login-required-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="login-required-host"
+                  >
                     <LoginRequiredCard
                       vm={loginRequests.vm}
                       revision={loginRequests.requests}
@@ -1178,7 +1454,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={approvalRequests.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="approval-request-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="approval-request-host"
+                  >
                     <ApprovalRequestCard
                       vm={approvalRequests.vm}
                       revision={approvalRequests.requests}
@@ -1187,7 +1466,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={sudoApprovals.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="sudo-approval-host"
+                  >
                     <SudoApprovalCard
                       vm={sudoApprovals.vm}
                       onResolved={() => sudoApprovals.sync()}
@@ -1195,7 +1477,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={domainApprovals.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="domain-approval-host">
+                  <div
+                    class="border-t border-bdr-subtle px-3 py-2"
+                    data-testid="domain-approval-host"
+                  >
                     <DomainApprovalCard
                       vm={domainApprovals.vm}
                       onResolved={() => domainApprovals.sync()}
@@ -1203,7 +1488,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 <Show when={suggestions.hasPending()}>
-                  <div class="border-t border-bdr px-3 py-2" data-testid="suggestion-host">
+                  <div class="border-t border-bdr-subtle px-3 py-2" data-testid="suggestion-host">
                     <SuggestionCard
                       vm={suggestions.vm}
                       revision={suggestions.suggestions}
@@ -1212,22 +1497,19 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   </div>
                 </Show>
                 {/*
-                  TDP-AREQ4: in the Terminal view the agent's native TUI has its own
-                  input box, so this card is hidden and inert (it stays mounted, so
-                  a half-typed instruction survives a tab switch) and gives its
-                  space to the terminal.
+                  TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
+                  view the agent's native TUI has its own input box, so the card
+                  collapses to its bottom row (the view switch, the spend and the
+                  context) and the text area stays mounted but hidden, so a
+                  half-typed instruction survives a switch.
                 */}
                 <div
-                  class="border-t border-bdr"
-                  classList={{
-                    'hidden sm:block': centerView() !== 'terminal',
-                    hidden: centerView() === 'terminal',
-                  }}
+                  class="border-t border-bdr-subtle"
                   data-testid="instructions-card-host"
-                  ref={hiddenWhen(() => centerView() === 'terminal')}
-                  aria-hidden={centerView() === 'terminal' ? 'true' : undefined}
+                  data-collapsed={centerView() === 'terminal' ? '' : undefined}
                 >
                   <InstructionsCard
+                    flush
                     onSubmit={text => void handleSubmitPrompt(text)}
                     onStop={() => void handleStopFocusedSession()}
                     isProcessing={false}
@@ -1236,6 +1518,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       ? { placeholder: 'Continue from selected timeline moment...' }
                       : {})}
                     submissionState={promptSubmissionState()}
+                    showModelSelector={false}
+                    collapsed={centerView() === 'terminal'}
+                    leading={viewSwitch()}
+                    center={usageGroup()}
+                    composerControls={composerControls()}
+                    attachments={attachmentChips()}
                   />
                 </div>
               </>
@@ -1246,9 +1534,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
 
         {/* The page status bar: ONE line of what is informational about the
             focused session (operator, 2026-11-18). Left: its handle, upgrade
-            state and where it stands in the inbox, and the session and branch
-            selectors; right: its health (only when there is something to say),
-            feedback, cost and context. The agent is the chat's avatars, the
+            state and where it stands in the inbox, and the session and fork
+            selectors; right: its health (only when there is something to say).
+            No branch name and no feedback badge (the operator, 2026-11-19). The agent is the chat's avatars, the
             priority the breadcrumb's light and the editor the Open in IDE
             icon's own choice; the starting point is not shown ("technical
             information that's not that relevant"). Last, at the right end, the
@@ -1259,6 +1547,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           fallback={
             <PageStatusBar
               testId="task-details-status-bar"
+              active={active()}
               label="Session status"
               trailing={<StatusBarInbox />}
             />
@@ -1266,6 +1555,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         >
           <PageStatusBar
             testId="task-details-status-bar"
+            active={active()}
             trailing={<StatusBarInbox />}
             label="Session status"
             start={
@@ -1338,57 +1628,26 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     only when there is one. Halts deep-link to Session Analytics;
                     changes open the Snapshot Browser. */}
                 <Show when={healthChips()}>
+                  {/* The halts prevented are the instructions card's (the operator, 2026-11-19). */}
                   <TaskHealthChips
                     chips={healthChips()!}
                     onActivate={handleHealthChipActivate}
+                    only="changes"
                     hideEmpty
-                  />
-                </Show>
-                <Show when={pendingFeedbackCount() > 0}>
-                  <FeedbackBadge
-                    pendingCount={pendingFeedbackCount()}
-                    onClick={() => setShowFeedbackPanel(!showFeedbackPanel())}
                   />
                 </Show>
                 <ContextReconstructionHint
                   hint={contextReconstructionHint()}
                   class="max-w-[20rem] flex-none"
                 />
-                {/* WPAR-AREQ1, WPAR-AREQ2: cost, spending rate and context. Each opens
-                    its popup (upward, from here); none shows without a usage source. */}
-                <StatusRowChips
-                  chips={statusChips.chips()}
-                  costPopup={statusChips.costPopup()}
-                  contextPopup={statusChips.contextPopup()}
-                  contextBreakdown={contextBreakdown.view()}
-                  onContextOpen={contextBreakdown.open}
-                  onContextRefresh={contextBreakdown.refresh}
-                  onContextTick={contextBreakdown.tick}
-                  onShowRealCostChange={value => void statusChips.setShowRealCost(value)}
-                  preferenceError={statusChips.state().preferenceError}
-                />
+                {/* Cost, spending rate and context (WPAR-AREQ1, WPAR-AREQ2) are the
+                    instructions card's bottom row's (the operator, 2026-11-19). */}
               </>
             }
           />
         </Show>
 
-        {/* The breadcrumb's progress opens the milestones and the sessions (the
-            April design's TaskProgressViewer). */}
-        <TaskProgressViewer
-          isOpen={showTaskProgress()}
-          onClose={() => setShowTaskProgress(false)}
-          taskName={promptDisplayTitle(task()?.prompt, 'Task', 80)}
-          milestones={progressMilestones()}
-          {...(milestoneProgress().files[0]?.currentMilestone
-            ? { currentMilestone: milestoneProgress().files[0]!.currentMilestone! }
-            : {})}
-          sessions={sessionInfos()}
-          currentSessionId={focusedSessionId() ?? ''}
-          onNavigate={id => {
-            setShowTaskProgress(false);
-            navigate(`/tasks/${encodeURIComponent(id)}`);
-          }}
-        />
+        <ModelSwitchDialog vm={modelSwitch} anchor={modelChip} />
 
         {/* Session-Analytics M4: AgentHarborFS Snapshot Browser recorded-changes
             management surface, opened by the "changes recorded" chip. Reclaim
@@ -1398,7 +1657,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-6"
             data-testid="snapshot-browser-overlay"
           >
-            <div class="max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-bdr-subtle bg-surface-page p-5 shadow-2xl">
+            <div class="popup-surface max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl p-5">
               <div class="mb-4 flex items-center justify-between">
                 <h3 class="text-sm font-semibold text-heading">Recorded changes</h3>
                 <button

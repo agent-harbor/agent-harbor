@@ -1,0 +1,111 @@
+#+TITLE: On macOS 15.4+, =ah branch create --fs-snapshots agentharborfs= silently selects interpose because the FSKit extension is never registered by any install path
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: source read at agent-harbor @ origin/agents f6e88ccdba; live state measured on m4 (macOS 26.5.1, build 25F80) 2026-11-17; fleet deploy helper read at ~/dotfiles/bin/deploy-local-ah-build
+  :area: crates/agentharborfs/src/modes/fskit.rs; crates/ah-fs-snapshots/src/agentharborfs.rs; crates/ah-cli/src/agent/workspace.rs; adapters/macos (FSKit extension + activator); fleet install (dotfiles deploy-local-ah-build, Justfile deploy-fskit-extension)
+  :END:
+
+* Observed
+
+  On a stock fleet macOS host at 26.5.1, =ah branch create --fs-snapshots
+  agentharborfs= resolves to the *interpose* backend, never FSKit. The chain:
+
+  - =--fs-snapshots agentharborfs= builds =AgentHarborFsProvider::new()=, i.e.
+    =AgentHarborFsMode::Auto= — =crates/ah-cli/src/agent/workspace.rs:864-866=.
+  - On macOS, =Auto= resolves through =effective_mode()= to
+    =supports_fskit()= — =crates/ah-fs-snapshots/src/agentharborfs.rs:1153-1168=.
+    The else branch returns =AgentHarborFsMode::Interpose= at
+    =agentharborfs.rs:1166= with no diagnostic (see sibling issue, silent
+    downgrade).
+  - =supports_fskit() = is_macos_15_4_or_later() && is_fskit_extension_active()=
+    — =crates/agentharborfs/src/modes/fskit.rs:261-263=.
+  - =is_fskit_extension_active()= runs =pluginkit -m -p
+    com.apple.fskit.fsmodule= and requires its stdout to contain
+    =com.agentharbor.AgentHarbor.AgentHarborFS= —
+    =crates/agentharborfs/src/modes/fskit.rs:216-230= (the id constant is at
+    =fskit.rs:132=).
+
+  Measured live on m4 (the exact command the code runs):
+
+  #+begin_example
+  $ sw_vers -productVersion
+  26.5.1                              # version gate passes
+
+  $ pluginkit -m -p com.apple.fskit.fsmodule
+       com.apple.fskit.exfat((null))
+       com.apple.fskit.ftp((null))
+       com.apple.fskit.msdos((null))   # no com.agentharbor... module
+
+  $ systemextensionsctl list           # no agentharbor extension at all
+  #+end_example
+
+  So =is_fskit_extension_active()= returns false, =supports_fskit()= returns
+  false, and =Auto= resolves to interpose on a host whose macOS version the
+  spec says must get FSKit.
+
+  The extension is unregistered because *no install path registers it*:
+
+  - =/Applications/AgentHarbor.app= does not exist.
+  - =~/Applications/AgentHarbor.app= is a stub: only
+    =Contents/MacOS/AgentHarbor=, *no* =Contents/Extensions/*.appex=, and
+    =codesign -dv= reports "code object is not signed at all".
+  - The fleet deploy helper =~/dotfiles/bin/deploy-local-ah-build --bundle=
+    (=deploy-local-ah-build:270-304=) copies the built app into
+    =/Applications= and kickstarts the daemon, but never launches the app and
+    never invokes the activator, so the host app's
+    =OSSystemExtensionRequest.activationRequest=
+    (=apps/macos/AgentHarbor/AgentHarbor/AppDelegate.swift:94-103=) never fires.
+  - The repo recipes that *do* build and sign the extension (=Justfile=
+    =build-fskit-test-host= / =deploy-fskit-extension=,
+    =scripts/build-macos-bundle.sh=) require the operator's code-signing
+    identity and an FSKit provisioning profile and are not part of the fleet
+    install.
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= makes FSKit the macOS 15.4+
+  default:
+
+  - line 20: "AgentHarborFS provider — production-ready on Windows (WinFSP) and
+    macOS 15.4+ (FSKit)".
+  - line 47: the per-platform scoring table — "macOS 15.4+ | 80 (FSKit...) |
+    ... | AgentHarborFS / FSKit".
+  - line 51: "AgentHarborFS wins by default on Windows and macOS because the
+    platform-native overlay path is production-ready".
+
+  So on m4 (26.5.1) =--fs-snapshots agentharborfs= (and =auto=) must resolve to
+  FSKit. For the spec's default to hold on a fresh fleet host, the fleet
+  install process must leave a properly signed FSKit extension *registered*
+  with the system.
+
+* Human-gated blocker
+
+  A working signed+registered extension cannot be produced by an agent. The
+  extension declares the restricted entitlement
+  =com.apple.developer.fskit.fsmodule=
+  (=adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/AgentHarborFSKitExtension.entitlements=),
+  which requires the operator's Apple Developer code-signing identity and an
+  FSKit provisioning profile (=Justfile= =APPLE_FSKIT_PROVISIONING_PROFILE=,
+  team =22N368X833=). Registering the extension is therefore a one-time
+  operator step; the defect is that nothing automates or documents it as part
+  of fleet install, so dogfooding silently runs on interpose.
+
+* Suggested direction
+
+  - Add a fleet install step (nix-darwin / =home-switch=, or a documented
+    one-time operator setup) that installs a properly signed =AgentHarbor.app=
+    with the embedded =.appex= into =/Applications= and activates the system
+    extension — via the host app's =OSSystemExtensionRequest=, the
+    =adapters/macos/system-extension-activator= CLI, or
+    =enable_fskit_extension()= (=fskit.rs:278=), which writes
+    =enabledModules.plist= and SIGHUPs =fskit_agent= to work around the broken
+    Settings UI for third-party FSKit modules.
+  - Wire the activation into =deploy-local-ah-build --bundle= so copying the
+    app also registers the extension.
+  - Do *not* weaken =supports_fskit()= to accept an unregistered extension —
+    that would hand sessions a backend that cannot mount.
+  - Until registration is in place, make the fallback loud and discoverable
+    (sibling issue: the FSKit->interpose downgrade is silent).

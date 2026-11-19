@@ -1,0 +1,89 @@
+#+TITLE: A voice turn whose login check ends "unknown" records nothing about the page
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= =9de7a2fa12=, =electron-app/scripts/browser-voice-turn.ts= run by =PoC/voice-mode/latency/run.sh brain --browser chatgpt --chrome= (=brain_bench.py=) on m1-mini (macOS, arm64), installed Google Chrome, end-user posture, a per-run copy of the managed profile =default=, run =20261119-m1-chatgpt-brain-brain-early-facts-branch-r1-a1=; code read at =agents= =7663610eb5= (the voice files are unchanged since =9de7a2fa12=)
+  :area: =electron-app/src/main/browser-automation/voice/voice-browser.ts= (=runVoiceTurn=, =VoiceTurnReport=, =loginRefusal=), =voice/provider-login.ts= (=voiceLoginCheckFor=), =voice/provider-probe.ts= (=describePage=, =PageState=), =voice/turn-cli.ts=; =PoC/voice-mode/latency/browser_bench.py= and =browser_brain.py= (the rejected run's record)
+  :END:
+
+* Observed
+
+  ChatGPT's first brain-bench turn on m1-mini (1-minute load 12.46 before
+  the run) ended after 29.5 s, the login check's 25 s bound plus the
+  launch, with:
+
+  #+begin_example
+  not_authenticated: chatgpt login check reported unknown; voice mode was not started
+  #+end_example
+
+  Nothing was clicked. The driver's report has =login= =unknown=, =url=
+  =https://chatgpt.com/= (the URL it was sent to, not where the page
+  ended), the browser, posture and =no_real_audio_device= true, empty
+  =events=, and every stage after =started= null. It records no page
+  state: no final location, title, =readyState=, challenge marker or
+  visible dialog. =runVoiceTurn= throws =loginRefusal= straight after the
+  check, and =VoiceTurnReport= has no field for the page. The page probe
+  (=--probe=, =provider-probe.ts=) does record this, as =before=
+  (=describePage=), but a turn does not.
+
+  The same profile was =authenticated= on chatgpt.com on 2026-11-17. So
+  the run could not tell whether the page was signed out, showed a
+  challenge the detector does not know, or was still loading under load.
+  Each needs a different answer, and finding out took a second, separately
+  approved visit to the provider: the round-3 read-only probe, which found
+  ChatGPT's login page, on which the adapter's check also returns
+  =unknown= (see Related).
+
+  The refusal also does not name the product's login path, which the
+  spec asks of it (below). No caller adds it either: neither the voice
+  modules nor the latency bench mention =ah ask='s login acquisition or
+  =ah credentials pull=.
+
+* Expected
+
+  - specs/Voice-Backend-System.md, "Profile and login": a run that is not
+    =authenticated= ends =not_authenticated= "for a signed-out or
+    undecided page", and the voice backend "names" the product's own path
+    for acquiring or restoring a session (=ah ask='s login acquisition;
+    vault sync with =ah credentials pull=) "in its =not_authenticated=
+    message". The class is reported; the product's path is not named.
+  - =loginRefusal='s comment says the status class is there "so a bench
+    and a reader can tell a challenge page from a signed-out one". An
+    undecided check gives the reader nothing to tell them apart with.
+  - What a turn records about the page when its login check is undecided:
+    not specified. Proposed: the same read-only page state the probe
+    records. This matches the operator's terms for the browser benches
+    (2026-11-18, Zahary Karadjov): a provider that fails in a way that is
+    not transient (signed out, a challenge or consent page, no voice
+    control) is stopped and reported with its evidence.
+
+* Evidence
+
+  The VMP-M11 round-2 run (not in the repository; kept with the
+  campaign's evidence on m4): the bench's rejected-run JSON, the driver's
+  =report.json= and its log for run
+  =20261119-m1-chatgpt-brain-brain-early-facts-branch-r1-a1=, and the
+  guard log with the load readings. All of it is redacted.
+
+* Proposed
+
+  - When a turn's login check ends anything but =authenticated=, record
+    the read-only page state the probe takes (=describePage=: location as
+    origin and path, challenge marker, visible dialogs and their buttons),
+    plus the title, =document.readyState= and the number of the adapter's
+    signed-in and signed-out markers present, in the turn's report. Never
+    cookie values or account names.
+  - Have =browser_bench.py= and =browser_brain.py= keep it in the rejected
+    run's record.
+  - Make =loginRefusal='s =not_authenticated= message name the product's
+    login path, as the spec says.
+
+* Related
+
+  - issues/2026-11-19-the-chatgpt-login-check-reports-unknown-on-chatgpts-own-login-page.org
+    (what this turn's page turned out to be, and why the check could not
+    classify it)
+  - issues/2026-11-17-a-google-session-copied-cookies-only-into-the-managed-profile-reads-as-signed-out-in-the-voice-browser.org
+    (its proposal 1, a signed-out result that says which case applies)

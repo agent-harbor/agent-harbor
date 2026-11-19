@@ -290,16 +290,20 @@ session's estimate stays unknown.
 
 ✓ Met (`an_on_demand_spawn_runs_daemon_serve_and_writes_no_deprecation_banner`
 and `a_person_who_runs_daemon_serve_is_told_it_is_deprecated` in
-`crates/ah-cli/tests/daemon_on_demand_spawn.rs`).
+`crates/ah-cli/tests/daemon_on_demand_spawn.rs`;
+`the_daemon_client_route_spawns_daemon_serve_not_a_bare_ah` in
+`crates/ah-tui/src/acp_client.rs` for the ACP client's forwarders, which
+until 2026-11-18 spawned a bare `ah`: the interactive dashboard).
 
 Decision of the operator, 2026-11-17, settling the two argv this spec and
 [CLI/server.md § Planned Changes](CLI/server.md#planned-changes) named for
 the spawn: CLI/server.md, the later decision, is followed. Every on-demand
 spawner of the per-user daemon — an `ah` command that finds no daemon
 (`ah session …`, `ah acp`, `ah tui`, `ah webui`, `ah health`, `ah task
---execution server`), the recorder, the background service, the daemon port
-helper, the footprint measurement — runs the hidden
-`ah daemon serve --daemon-child`, never `ah server start
+--execution server`), the recorder, the ACP client's session-event and
+command-trace forwarders (which take the recorder's discovery), the
+background service, the daemon port helper, the footprint measurement — runs
+the hidden `ah daemon serve --daemon-child`, never `ah server start
 --no-access-point-loop`. The deprecation banner of `ah daemon serve` is
 addressed to a person who runs it; a spawn writes none, to its stderr or to
 the daemon's log. The spawner marks itself with `--daemon-child`
@@ -669,6 +673,16 @@ The new spawn path uses the same primitives. Differences:
   receives stderr.
 - The CLI waits up to `wait_secs` (default 5s) for the PID file to
   appear and the control socket to accept a connection, then proceeds.
+- A daemon that exits during initialisation, before it signals readiness,
+  is respawned a bounded number of times (5), because under load that is
+  usually transient. It is not respawned when the directory of its PID
+  file, its home, existed when it was spawned and is gone when it has
+  exited: the home was removed under it (a test ended and dropped its
+  temporary home, § Test-run binding; or a person deleted it), and a
+  respawn would only recreate it for a daemon nobody runs there any more.
+  The discovery then fails, naming the directory
+  (`ensure_daemon_does_not_respawn_into_a_removed_home` in
+  `crates/ah-server/tests/readiness_handshake.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
@@ -808,6 +822,25 @@ window when the last of them ends:
   Fleet traffic never touches the IPC sockets or the REST middleware, so it
   needs this hold of its own.
 - An active fleet enrollment (above).
+
+**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its two
+requests with the header `X-AH-Client: tray`: the activity stream
+`GET /api/v1/metrics/tokens` and the feedback poll
+`GET /api/v1/feedback-deliveries?channel=tray`. The REST middleware that counts
+requests honours the tag only when **all** of these hold: the method is `GET`,
+the path is exactly one of those two (the poll only with `channel=tray`), the
+request is not a WebSocket upgrade, and the value is exactly `tray`. Anything
+else carrying the header, a task creation, any other read, a `POST` to a feed
+path, a WebSocket, counts as an ordinary request. A header is a plain claim any
+local process can make, and the design accepts that: a process that spoofs it
+gets only the freedom to hold one of two read-only feeds open without keeping
+the daemon awake, which is the very privilege the tray has. It cannot hide a
+mutation, a session read, a launch, or a socket from the idle timer, so it
+cannot make the daemon exit under work. The tag is not authentication and
+grants no access. The Background Process also never starts the daemon for these
+requests: it reads the PID file, connects only to a daemon that is running, and
+waits when there is none (_Tier 1_); a daemon that idled out stays stopped until
+something that needs it starts it.
 
 REST counts in its own right because REST traffic never touches the IPC
 sockets. A daemon that timed only its IPC accepts once removed its PID file

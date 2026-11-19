@@ -82,6 +82,10 @@ members = [
   # ingest service. Pure by default; it must never depend on ah-credentials.
   "crates/ah-breakage-report",
   "crates/ah-browser-detect",
+  # Puts the oq CLI package (`org-query-cli`) into Cargo.lock, so Nix builds
+  # the bundled `oq` from the workspace lock under the shared registry policy
+  # (operator decision 2026-11-19, specs/Packaging.md § Package Components).
+  "crates/ah-bundled-oq",
   # The cache algebra backend contract, reference backends, artifact records
   # and conformance suite (Named Starting Points, NSP2)
   "crates/ah-cache-algebra",
@@ -853,6 +857,9 @@ once_cell = "1.19"
 # decision 2026-11-17); its library keeps the crate name `oq_core`, so code
 # still imports `oq_core::`.
 org-query = { git = "https://github.com/agent-harbor/oq.git", rev = "e6c2c57710ef913763614c1070a932de73ea91ab" }
+# The CLI package at the same revision; only crates/ah-bundled-oq depends on
+# it, so that Nix can build its `oq` binary from this workspace's lock.
+org-query-cli = { git = "https://github.com/agent-harbor/oq.git", rev = "e6c2c57710ef913763614c1070a932de73ea91ab" }
 overlay-enforcement = { path = "./tests/overlay-enforcement" }
 pkg-config = "0.3"
 predicates = "3.1"

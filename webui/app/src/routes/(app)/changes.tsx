@@ -51,7 +51,6 @@ export default function ChangesPage(): JSX.Element {
         api={api}
         scope={scope()}
         onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-        onOpenConversation={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
       />
     </div>
   );

@@ -69,7 +69,7 @@ export interface ActivityCardProps {
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
   /** Index in the timeline (used for alternating backgrounds) */
-  index?: number;
+  index?: number | undefined;
   /** Children content for the card body */
   children: JSX.Element;
   /** Callback when copy button is clicked */
@@ -235,7 +235,10 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               </>
             }
           >
-            <span class="min-w-0 text-xs font-semibold text-primary break-words">
+            <span
+              class="min-w-0 text-xs font-semibold text-primary break-words"
+              data-testid="card-sender"
+            >
               {props.senderName}
             </span>
             <Show when={props.actionLabel}>

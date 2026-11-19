@@ -21,6 +21,7 @@ repository.workspace = true
 # this scope untrusted" rather than two. `config_core::Scope::trust_tier` is the
 # mapping; `floor::is_trusted_layer` reads it through the resolution's per-layer
 # tier.
+agent-browser-profiles = { workspace = true }
 ah-config-types = { workspace = true }
 # The Extra store root is `$AH_HOME/extras`, and the `$AH_HOME`-or-config-dir
 # rule underneath it is shared with the credential vault's loaders. Taken from
@@ -82,6 +83,10 @@ tempfile = { workspace = true }
 # Error helpers.
 thiserror = { workspace = true }
 toml = { workspace = true }
+
+# A site pack's health-check and terms URLs are parsed with the WHATWG parser
+# the browser profiles' host matching uses.
+url = { workspace = true }
 
 # Structured warning when an audit record fails to persist (the crate forbids
 # direct stdout/stderr writes).
