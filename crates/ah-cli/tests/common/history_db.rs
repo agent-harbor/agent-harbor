@@ -94,17 +94,72 @@ pub fn open_history_view(daemon: &Path, key_file: &Path, read_only: bool) -> rus
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
     };
     if !has_history(daemon) {
-        return rusqlite::Connection::open_with_flags(daemon, flags).expect("open daemon.sqlite");
+        let db = rusqlite::Connection::open_with_flags(daemon, flags).expect("open daemon.sqlite");
+        if let Some(hex) = daemon_key_hex(daemon) {
+            key_connection(&db, &hex);
+        }
+        return db;
     }
     let db = rusqlite::Connection::open_with_flags(history_path(daemon), flags)
         .expect("open history.sqlite");
     key_connection(&db, &history_key_hex(key_file));
-    db.execute(
-        "ATTACH DATABASE ?1 AS daemon KEY ''",
-        [daemon.to_str().expect("UTF-8 path")],
-    )
-    .expect("attach daemon.sqlite");
+    // `ATTACH ... KEY` takes the key as an expression: '' for a plaintext
+    // file, the raw-key blob literal for one the daemon keyed (SDS3 step 4).
+    let attach = match daemon_key_hex(daemon) {
+        Some(hex) => format!("ATTACH DATABASE ?1 AS daemon KEY \"x'{hex}'\""),
+        None => "ATTACH DATABASE ?1 AS daemon KEY ''".to_string(),
+    };
+    db.execute(&attach, [daemon.to_str().expect("UTF-8 path")])
+        .expect("attach daemon.sqlite");
     db
+}
+
+/// The daemon key of `daemon` in hex, when the daemon keyed it (SDS3 step 4,
+/// `ah_local_db::daemon_db_key`); `None` for a plaintext or missing file.
+///
+/// The key comes from where a test's daemon finds it: the key file beside
+/// the database (`daemon-db.key`, the Linux file the loader uses in a test
+/// run without an OS store), else the injected keys directory of this test
+/// process (`AH_TEST_INJECTED_KEYS_DIR`). A keyed file with neither fails the
+/// test here, naming the file.
+pub fn daemon_key_hex(daemon: &Path) -> Option<String> {
+    let injected = std::env::var_os(ah_local_db::TEST_INJECTED_KEYS_DIR_ENV).map(PathBuf::from);
+    daemon_key_hex_from(daemon, injected.as_deref())
+}
+
+/// [`daemon_key_hex`] with the injected keys directory named (a namespace's
+/// own, which this test process's environment does not carry).
+pub fn daemon_key_hex_from(daemon: &Path, injected_keys_dir: Option<&Path>) -> Option<String> {
+    let keyed = std::fs::metadata(daemon).is_ok_and(|metadata| metadata.len() > 0)
+        && !ah_local_db::sqlite_file_is_plaintext(daemon).expect("read the daemon.sqlite header");
+    if !keyed {
+        return None;
+    }
+    let beside = daemon.with_file_name(ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME);
+    let injected = injected_keys_dir.map(|dir| {
+        dir.join(ah_local_db::chat_history_keys::injected_key_file_name(
+            ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_SERVICE,
+            ah_local_db::history::migration::DAEMON_DB_KEYCHAIN_ACCOUNT,
+        ))
+    });
+    let file = std::iter::once(beside)
+        .chain(injected)
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{} is keyed and no daemon key file is found",
+                daemon.display()
+            )
+        });
+    let raw = std::fs::read(&file).expect("read the daemon key file");
+    let bytes: [u8; 32] = match <[u8; 32]>::try_from(raw.as_slice()) {
+        Ok(bytes) => bytes,
+        Err(_) => hex::decode(String::from_utf8_lossy(&raw).trim())
+            .expect("a hex daemon key")
+            .try_into()
+            .expect("a 32-byte daemon key"),
+    };
+    Some(hex::encode(bytes))
 }
 
 /// `sql` with the SDS8 store's sealed columns named as `history.sqlite`'s
@@ -128,9 +183,10 @@ pub fn exec_on_store(daemon: &Path, key_file: &Path, sql: &str) {
             .execute_batch(&history_sql(daemon, sql))
             .expect("alter the chat history store");
     } else {
-        rusqlite::Connection::open(daemon)
-            .expect("open daemon.sqlite for writing")
-            .execute_batch(sql)
-            .expect("alter the chat history store");
+        let db = rusqlite::Connection::open(daemon).expect("open daemon.sqlite for writing");
+        if let Some(hex) = daemon_key_hex(daemon) {
+            key_connection(&db, &hex);
+        }
+        db.execute_batch(sql).expect("alter the chat history store");
     }
 }

@@ -132,6 +132,19 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
     }
 }
 
+/// The notification store's connect hook (SDS3 decision 3c): the file this
+/// process holds the daemon key for (the daemon, or a child it handed the key
+/// to) is keyed with it; any other file is opened as before.
+fn key_notification_store_file(
+    file: &std::path::Path,
+    options: sqlx::sqlite::SqliteConnectOptions,
+) -> sqlx::sqlite::SqliteConnectOptions {
+    match ah_local_db::daemon_db_key::daemon_database_key(file) {
+        Some(key) => ah_local_db::sqlcipher::daemon_keyed_sqlite_connect_options(options, &key),
+        None => options,
+    }
+}
+
 /// Drive `ah` from a thread whose stack we size ourselves.
 ///
 /// This replaces `#[tokio::main]`, which runs `block_on` on the process main
@@ -184,6 +197,21 @@ fn main() -> Result<()> {
     // so it too precedes threads, arguments, configuration and the runtime.
     #[cfg(unix)]
     ah_agents::agent_process_group::watchdog::main_if_requested();
+    // SDS3 decision 3c: a child the daemon started may have been handed the
+    // daemon key on an inherited descriptor. It is read once here, before any
+    // thread or database open, and the descriptor is closed, so nothing this
+    // process starts inherits it. A handoff that cannot be read leaves this
+    // process without the key: its opens of the encrypted file then fail
+    // with `EncryptedWithoutKey`, which names the file.
+    if let Err(error) = ah_local_db::daemon_db_key::install_inherited_daemon_database_key() {
+        // Before logging is set up; stderr is where `ah` reports a startup
+        // failure.
+        let _ =
+            std::io::Write::write_all(&mut std::io::stderr(), format!("ah: {error}\n").as_bytes());
+    }
+    // The notification store opens `daemon.sqlite` with its own pool, outside
+    // `ah_local_db`: key it the same way, from the key this process holds.
+    ah_notification_routing::store::install_sqlite_connect_hook(key_notification_store_file);
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();

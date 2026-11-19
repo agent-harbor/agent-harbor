@@ -23,6 +23,7 @@ pub mod channel_registry;
 pub mod child_working_dir;
 pub mod communication;
 pub mod control_plane_wire;
+pub mod daemon_db_key_handoff;
 pub mod db;
 pub mod desktop_input;
 pub mod devshell;
