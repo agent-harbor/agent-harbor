@@ -850,11 +850,14 @@ row, never two, in three groups as the reference design's footer
   - **Left (global):** the bell with its count, then `⌥] Next in inbox` (disabled when nothing waits;
     operator on "Next input": "very unclear"), then `⌘N New conversation`
     (Ctrl on Linux and Windows).
+    After them, `⌘? All shortcuts` (Ctrl on Linux and Windows; the existing
+    shortcut-help key), which opens the list of every shortcut (operator: "I
+    guess show all shortcuts is an important global shortcut").
   - **Right-aligned (contextual):** the focused element's shortcut hints.
   - The "Your input needed" text and the Prev button leave the bar. Alt+[
     still goes to the previous item and is in the help.
-  - **Narrow:** the contextual hints go first, then New conversation. The
-    bell and Next in inbox stay.
+  - **Narrow:** the contextual hints go first, then New conversation, then
+    All shortcuts. The bell and Next in inbox stay.
   - _Observed by:_ a component test of the order and the drop order; stories
     with 0, 1 and 12 waiting items.
 - _Observed by:_ a component test of the three groups and the absent items; a
