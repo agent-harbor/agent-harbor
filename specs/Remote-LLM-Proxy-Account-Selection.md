@@ -149,7 +149,9 @@ In order; the first that applies wins:
      gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
      of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
      and a named account then binds at step 1 with a `selection_warning`.
-   - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
+   - ✓ Implemented (`ah_credentials::admission` and `ah_credentials::selection_admission`, applied at
+     the proxy host by `candidate_order_admitted`; the deferral is `remote_proxy_admission_deferred`):
+     before the score, a 5-hour admission stage keeps the candidates that fit their
      account's remaining 5-hour capacity (`MAS-AREQ2`,
      [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
      The opening request may also carry `launch_class`, `deferral_age_ms` and `burn_hint`; an
