@@ -827,6 +827,17 @@ row, never two, in three groups as the reference design's footer
   new keys.
 - **Narrow.** As the page narrows, the groups drop from left to right of
   importance until only the inbox group remains; the row never wraps.
+- ☐ Amended (operator, 2026-11-19, later): "The text in the status bar is a bit
+  too small for the non-inbox shortcuts. We can try a different more obvious
+  design for the inbox stating something like "Your input needed: [bell with
+  number] [Prev] [Next]"." The shortcut hints are set at the status bar's base
+  size (default 12 px, the inbox group's size). The inbox group reads
+  `Your input needed: [🔔 N] [⌥[ ‹ Prev] [Next › ⌥]]`, with Prev and Next as
+  visible buttons and the shortcuts still before Prev and after Next. With no
+  waiting item it reads "No input needed", the bell has no number, and Prev
+  and Next are disabled (default; operator may revise). The bell's badge never
+  overlaps a neighbour. The recorded-changes chip leaves the status bar; it is
+  in the instructions card's indicator group (TDP-AREQ24).
 - _Observed by:_ a component test of the three groups and the absent items; a
   test that Alt+] dispatched from a focused `<textarea>` navigates Next and that
   a bare `]` there types a bracket; a Playwright test at 360, 768 and 1280 px
@@ -1003,6 +1014,31 @@ indicators in the middle" / "No, I meant that they should be dropped".
   before switching the agent software; stories whose stand-ins serve the halts
   count, the popups, per-model spend with sub-agents, and the model dialog's
   states.
+- ☐ Amended (operator, 2026-11-19, later):
+  - **Order.** The group reads model · spend · context · halts prevented ·
+    changes recorded, the order of the session viewer's status bar in the TUI,
+    which is reordered to match
+    ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)).
+  - **Halts.** The chip is `N halts prevented`, with no shield-like symbol in
+    front of N, in the GUI and the TUI.
+  - **Spend** shows the aggregate and the rate separately, as the TUI does:
+    "The spend indicator in the TUI has both aggregate value and rate
+    displayed separately. I think this is useful."
+  - **Changes recorded** is a chip in the same group as halts prevented, shown
+    in the same cases as the TUI's Changes segment (snapshots enabled,
+    SVSB-AREQ1): "It's also not always displayed in the first place (the modes
+    are already implemented correctly in the TUI session viewer)". It replaces
+    the status bar's recorded-changes chip (TDP-AREQ21).
+  - **Squeezed,** changes recorded goes first ("it should go out first when
+    there is no space"), then halts prevented, then the whole group.
+  - **Stable position.** Switching between GUI, TUI and RAW LLM does not move
+    the indicators: "When I switch between GUI, TUI and RAW LLM, the cost
+    indicators move around which is not ideal. It can be prevented by adding
+    empty placeholder content on the right edge that takes the place of the
+    buttons". The composer buttons' box keeps its width in every view, empty
+    where the view has no buttons.
+  - _Observed by:_ a Playwright test that the group's bounding box is the same
+    in the three views at 1280 px, and a component test of the drop order.
 
 ### TDP-AREQ25: The feed follows new content only while it is at the bottom
 
@@ -1023,6 +1059,14 @@ page uses.
   growth and programmatic scrolls do not, reaching the bottom restores it); a
   Storybook story whose stand-in streams content, in which a scroll up stays
   put while content arrives.
+- ☐ Amended (operator, 2026-11-19, later): "Sometimes it races with the scroll
+  up events and prevents my scrolling." Follow mode is restored only when a
+  scroll by the user reaches the bottom. The page's own scrolls, including a
+  smooth scroll still under way, never restore it. A user scroll up cancels a
+  programmatic scroll in progress. _Observed by:_ unit tests of a scroll up
+  followed by a scroll event a few pixels above the bottom, of a scroll up
+  during a smooth scroll to the bottom, and of content arriving after a scroll
+  up.
 
 ## Re-evaluation against the story design (2026-11-05)
 

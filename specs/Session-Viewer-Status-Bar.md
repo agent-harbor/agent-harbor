@@ -318,6 +318,16 @@ opens the editor pane, and a second click focuses it.
 | Leader caption    | `<leader> to execute AH commands`        | `<leader> AH commands`, then `<leader>` | native live recorder (LRK-AREQ5); `.ahr` replay viewer (LRK-AREQ9)             | enters leader mode                                                   | [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder) |
 | Version           | `Agent Harbor <version>`                 | `<version>`                             | leader mode is active (SVSB-AREQ12): the leader-mode row's right end           | opens the [version popup](#version-popup); `keys:show-version-popup` | [The version item](#the-version-item)                                                                         |
 
+☐ Amended (operator, 2026-11-19), to match the WebUI's indicator group
+([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)):
+the indicators are ordered model · spend (cost, then spending rate) · context ·
+halts prevented · changes recorded ("The TUI indicators can be re-ordered to
+match the GUI"), and the Halts segment loses its shield: `N halts prevented`,
+compact `N halts` (default; operator may revise) ("we don't need the shield-like symbol in front of N. It can
+be removed from the TUI as well"). The table above lists the segments, not
+their order; when it and this note disagree, this note wins. The Shown-when
+rules do not change.
+
 Label details:
 
 - **Switch affordance.** `<key>` is the key bound to

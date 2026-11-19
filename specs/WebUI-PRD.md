@@ -2788,6 +2788,31 @@ and specs detailed enough to define the expected functionality and design
 quality. It is tracked from the ux-home session, not as a milestones plan. The
 campaign itself is not specified here.
 
+Direction for the campaign's briefs (operator, 2026-11-19):
+
+- **Audience and style.** "The design brief should really aim for a modern
+  mainstream design aimed for professional developers with a slight bias
+  towards power users we are trying to appeal to."
+- **Competitor benchmark.** "Potentially the visual design iteration can also
+  benchmark our designs against those of competitors which you can probably
+  find screenshots for online." Reviews may compare the WebUI with public
+  screenshots of comparable products.
+- **One background is a preference, not a hard rule.** The single background
+  with subtle borders (WUI-AREQ1) stays the direction: "I like the new design
+  better than the previous one, as it makes the whole screen much calmer and
+  the content pops out of the surrounding scaffolding, but perhaps it's going
+  a bit too far and some elements now are a bit hard to distinguish and some
+  affordances are hard to recognize." The campaign may separate regions or
+  controls by tone where that makes an element or an affordance recognizable.
+- **Reading measure.** Prose (requirements cards, spec text) is set to an
+  established reading measure, about 66 characters per line within 45–75,
+  not narrower (operator: the requirements cards' "ideal size for reading
+  … is wider than their current max width. These should be established
+  human factors").
+- **Consistent icon actions.** Icon buttons that sit together share one rest,
+  hover and focus style (the share icon was a different colour at rest from
+  the open-in-IDE and open-in-Agent-Harbor icons).
+
 #### Task Card Design
 
 - **Compact layout**: Information-dense but not cramped
