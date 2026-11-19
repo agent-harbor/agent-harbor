@@ -523,6 +523,23 @@ they never delete the PID file or sockets of a daemon holding it, never spawn a 
 one beside it, and after asking an unreachable daemon to stop they confirm it is gone
 (lock released, pid exited) before replacing it — or fail, naming the PID file.
 
+A client never replaces a running daemon because it is slow. After discovery, a
+command that reaches the local daemon over REST (`ah session list` and the other
+`ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz` with a 5 s budget. When
+the probe fails, the client:
+
+- replaces the daemon only when the process the PID file records is gone (its PID
+  file is stale; nothing is killed), or when the daemon is running and answered
+  `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
+  to create work. A read-only observer such as `ah session list` never replaces a
+  running daemon. Before it replaces one, the client prints the reason on stderr
+  whatever the log level, because replacing a daemon ends the sessions it runs;
+- otherwise (a timeout, a refused or reset connection, any other answer) leaves the
+  daemon running and fails with an error that names its pid and PID file, says it
+  was left running, and suggests `ah daemon status`. A daemon that misses a 5 s probe
+  on a loaded host, or under a recorder or tracer, is slow, not dead; clients used to
+  send it SIGTERM and then SIGKILL, which ended every session it served.
+
 #### Startup: what the PID file waits for
 
 The PID file is the daemon's readiness signal: clients that find the instance lock

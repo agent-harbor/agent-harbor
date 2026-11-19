@@ -40,8 +40,11 @@ impl LocalDaemonEnsureMode {
         }
     }
 
-    fn restart_unhealthy(self) -> bool {
-        matches!(self, Self::Strict | Self::Observer | Self::ThisBuild)
+    /// Whether this command replaces a running daemon that answered its
+    /// readiness probe with "not ready" (HTTP 503 from `/readyz`). Only a
+    /// command about to create work does; a read-only observer reports it.
+    fn replaces_unready_daemon(self) -> bool {
+        matches!(self, Self::Strict | Self::ThisBuild)
     }
 }
 
@@ -807,46 +810,151 @@ async fn ensure_local_daemon_rest_base_url(
     drop(stream);
 
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    let base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
-    match probe_local_daemon_ready(&base_url, auth).await {
-        Ok(()) => Ok(base_url),
-        Err(first_error)
-            if mode.restart_unhealthy()
-                || local_daemon_session_probe_failure_is_restartable(&first_error) =>
-        {
+    ready_local_daemon_base_url(&pid_file_path, auth, mode, || async move {
+        let opts = local_daemon_ensure_options(mode)?;
+        let stream = ah_server::ensure_daemon_running(opts)
+            .await
+            .context("ensuring restarted local daemon REST endpoint is available")?;
+        drop(stream);
+        Ok(())
+    })
+    .await
+}
+
+/// What a client does about the local daemon whose readiness probe failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnhealthyLocalDaemonAction {
+    /// Replace it; the reason is shown to the user.
+    Replace { reason: String },
+    /// Leave it running and fail, saying why.
+    LeaveRunning { reason: String },
+}
+
+/// Decide what to do about the local daemon whose readiness probe failed with
+/// `probe_error`; `daemon_running` says whether the process the PID file
+/// records is still running ([`local_daemon_is_running`]).
+///
+/// A client replaces only a daemon proven dead or proven unable to serve, and
+/// never one that is merely slow. A probe that timed out or could not connect
+/// says nothing about a running daemon except that it did not answer within
+/// [`LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT`]: on a loaded host, or under a
+/// recorder or tracer, a healthy daemon misses that budget, and killing it
+/// (SIGTERM, then SIGKILL) took down every session it served. So:
+///
+/// - the recorded process is gone: replace it, whatever the command (its PID
+///   file is stale and nothing is killed);
+/// - it is running and answered `/readyz` with HTTP 503 (its session schema is
+///   not ready): a command about to create work replaces it; a read-only
+///   observer such as `ah session list` reports it;
+/// - it is running and did not answer, or answered anything else: leave it
+///   running and report.
+fn unhealthy_local_daemon_action(
+    mode: LocalDaemonEnsureMode,
+    daemon_running: bool,
+    probe_error: &anyhow::Error,
+) -> UnhealthyLocalDaemonAction {
+    if !daemon_running {
+        return UnhealthyLocalDaemonAction::Replace {
+            reason: "the daemon process the PID file records is not running".to_string(),
+        };
+    }
+    if local_daemon_session_probe_failure_is_restartable(probe_error) {
+        let reason = "it answered its readiness probe with HTTP 503: its session database \
+                      schema is not ready"
+            .to_string();
+        return if mode.replaces_unready_daemon() {
+            UnhealthyLocalDaemonAction::Replace { reason }
+        } else {
+            UnhealthyLocalDaemonAction::LeaveRunning {
+                reason: format!("{reason}, and a read-only command does not replace a daemon"),
+            }
+        };
+    }
+    UnhealthyLocalDaemonAction::LeaveRunning {
+        reason: format!(
+            "it did not pass its readiness probe within {LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT:?}, \
+             which a running daemon misses when it is slow (a loaded host, a recorder) as \
+             well as when it is wedged"
+        ),
+    }
+}
+
+/// The REST base URL of the local daemon recorded in `pid_file_path`, once it
+/// passes its readiness probe. `respawn` starts a replacement daemon after
+/// this has stopped the recorded one.
+async fn ready_local_daemon_base_url<F, Fut>(
+    pid_file_path: &Path,
+    auth: &AuthConfig,
+    mode: LocalDaemonEnsureMode,
+    respawn: F,
+) -> Result<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let base_url = local_daemon_rest_base_url_from_pid_file(pid_file_path)?;
+    let first_error = match probe_local_daemon_ready(&base_url, auth).await {
+        Ok(()) => return Ok(base_url),
+        Err(error) => error,
+    };
+    let recorded_pid = crate::daemon::read_pid_file_opt(pid_file_path)
+        .ok()
+        .flatten()
+        .map(|pid_file| pid_file.pid);
+    let daemon_running =
+        recorded_pid.is_some_and(|pid| local_daemon_is_running(pid_file_path, pid));
+    let daemon = match recorded_pid {
+        Some(pid) => format!("local daemon pid {pid}"),
+        None => "local daemon".to_string(),
+    };
+    match unhealthy_local_daemon_action(mode, daemon_running, &first_error) {
+        UnhealthyLocalDaemonAction::Replace { reason } => {
             warn!(
                 error = %first_error,
                 pid_file = %pid_file_path.display(),
+                reason,
                 "local daemon REST health readiness probe failed; restarting local daemon once"
             );
-            restart_local_daemon_from_pid_file(&pid_file_path)
+            // Shown whatever the log level: replacing the daemon ends the
+            // sessions it runs, so the user learns why it happened.
+            let _ = write_stderr_line(format!(
+                "ah: replacing the {daemon} recorded in {}: {reason}",
+                pid_file_path.display()
+            ));
+            restart_local_daemon_from_pid_file(pid_file_path)
                 .await
                 .context("restarting unhealthy local daemon")?;
+            respawn().await?;
 
-            let opts = local_daemon_ensure_options(mode)?;
-            let stream = ah_server::ensure_daemon_running(opts)
-                .await
-                .context("ensuring restarted local daemon REST endpoint is available")?;
-            drop(stream);
-
-            let restarted_base_url = local_daemon_rest_base_url_from_pid_file(&pid_file_path)?;
+            let restarted_base_url = local_daemon_rest_base_url_from_pid_file(pid_file_path)?;
             probe_local_daemon_ready(&restarted_base_url, auth)
                 .await
                 .with_context(|| {
                     format!(
                         "local daemon REST remained unhealthy after restart; first failure: {first_error:#}"
                     )
-            })?;
+                })?;
             Ok(restarted_base_url)
         }
-        Err(first_error) => Err(first_error).with_context(|| {
-            format!(
-                "local daemon REST health readiness probe failed for observer command; \
-                 not restarting active daemon recorded in {}",
-                pid_file_path.display()
-            )
-        }),
+        UnhealthyLocalDaemonAction::LeaveRunning { reason } => {
+            Err(first_error).with_context(|| {
+                format!(
+                    "the {daemon} recorded in {} is running but not ready: {reason}. \
+                     `ah` left it running. Retry once it answers, see `ah daemon status`, \
+                     or stop that process yourself if it is wedged",
+                    pid_file_path.display()
+                )
+            })
+        }
     }
+}
+
+/// Whether the daemon recorded in `pid_file_path` as `pid` is still running:
+/// it holds the instance lock (which also covers a daemon in another PID
+/// namespace), or its pid is a live process that is not a zombie.
+fn local_daemon_is_running(pid_file_path: &Path, pid: u32) -> bool {
+    ah_server::pidfile::daemon_instance_running(pid_file_path)
+        || local_daemon_process_is_running(pid)
 }
 
 async fn probe_local_daemon_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
@@ -1730,8 +1838,8 @@ mod tests {
             ah_server::client::PayloadVersionMatch::AllowAny
         );
         assert!(
-            LocalDaemonEnsureMode::Observer.restart_unhealthy(),
-            "observer commands use only local PID-file discovery and may restart one unhealthy local daemon after the REST session probe fails"
+            !LocalDaemonEnsureMode::Observer.replaces_unready_daemon(),
+            "a read-only observer reports a running daemon that is not ready; it never replaces it"
         );
     }
 
@@ -2052,5 +2160,196 @@ mod tests {
         .await
         .expect("terminal WebSocket must connect directly to the --api-base-url server");
         drop(stream);
+    }
+
+    /// A unique log file for one test (AGENTS.md § Test writing guidelines).
+    fn unhealthy_daemon_test_log(test_name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-cli-rest-cli-{test_name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("starting {test_name}\n")).expect("write test log");
+        path
+    }
+
+    fn append_test_log(path: &Path, line: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).expect("open test log");
+        writeln!(file, "{line}").expect("append test log");
+    }
+
+    fn timed_out_probe_error() -> anyhow::Error {
+        anyhow::anyhow!("operation timed out")
+            .context("probing local daemon health readiness at http://127.0.0.1:1/api/v1/healthz")
+    }
+
+    fn unready_schema_probe_error() -> anyhow::Error {
+        anyhow::anyhow!(
+            "local daemon session schema readiness probe failed with HTTP 503 Service Unavailable: \
+             Database session schema is not ready"
+        )
+    }
+
+    const ALL_LOCAL_DAEMON_MODES: [LocalDaemonEnsureMode; 3] = [
+        LocalDaemonEnsureMode::Strict,
+        LocalDaemonEnsureMode::Observer,
+        LocalDaemonEnsureMode::ThisBuild,
+    ];
+
+    /// A daemon that is running but slow to answer (a loaded host, a daemon
+    /// recorded under a tracer) is not a broken one: no command replaces it
+    /// because its probe timed out or its connection failed.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_running_daemon_that_answers_slowly_is_never_replaced() {
+        for mode in ALL_LOCAL_DAEMON_MODES {
+            let action = unhealthy_local_daemon_action(mode, true, &timed_out_probe_error());
+            assert!(
+                matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
+                "{mode:?} must leave a slow running daemon alone, got {action:?}"
+            );
+        }
+    }
+
+    /// A daemon that answered that it cannot serve sessions (HTTP 503 from
+    /// `/readyz`) is replaced only by a command about to create work, never by
+    /// a read-only observer such as `ah session list`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_launcher_replaces_a_running_daemon_that_reports_itself_unready() {
+        for mode in [
+            LocalDaemonEnsureMode::Strict,
+            LocalDaemonEnsureMode::ThisBuild,
+        ] {
+            let action = unhealthy_local_daemon_action(mode, true, &unready_schema_probe_error());
+            match action {
+                UnhealthyLocalDaemonAction::Replace { reason } => assert!(
+                    reason.contains("HTTP 503"),
+                    "the reason shown to the user names the daemon's answer: {reason}"
+                ),
+                other => panic!("{mode:?} should replace an unready daemon, got {other:?}"),
+            }
+        }
+        let action = unhealthy_local_daemon_action(
+            LocalDaemonEnsureMode::Observer,
+            true,
+            &unready_schema_probe_error(),
+        );
+        assert!(
+            matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
+            "an observer must not replace a running daemon, got {action:?}"
+        );
+    }
+
+    /// A daemon whose process is gone is replaced by every command: its PID
+    /// file is stale, and nothing is killed.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_daemon_that_is_not_running_is_replaced() {
+        for mode in ALL_LOCAL_DAEMON_MODES {
+            match unhealthy_local_daemon_action(mode, false, &timed_out_probe_error()) {
+                UnhealthyLocalDaemonAction::Replace { reason } => assert!(
+                    reason.contains("not running"),
+                    "the reason shown to the user says the daemon is gone: {reason}"
+                ),
+                other => panic!("{mode:?} should replace a dead daemon, got {other:?}"),
+            }
+        }
+    }
+
+    /// Regression: `ah session list` (and every other local-daemon client)
+    /// sent SIGTERM and then SIGKILL to a live daemon whose health probe did
+    /// not answer within 5 s, so a daemon that was merely slow was killed by
+    /// its own client. A running daemon whose REST endpoint accepts and never
+    /// answers must be left running, the replacement must not be started, and
+    /// the error must name the daemon and say it was left running.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_live_daemon_that_does_not_answer_its_probe_is_left_running() {
+        let log = unhealthy_daemon_test_log(
+            "a_live_daemon_that_does_not_answer_its_probe_is_left_running",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // A REST endpoint that accepts connections and never answers them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind silent REST port");
+        let port = listener.local_addr().expect("silent REST port").port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+
+        for mode in [
+            LocalDaemonEnsureMode::Observer,
+            LocalDaemonEnsureMode::Strict,
+        ] {
+            // The "daemon": a live process the PID file names.
+            let mut daemon = std::process::Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .expect("spawn stand-in daemon process");
+            let pid_file = dir.path().join(format!("{mode:?}-server.pid"));
+            crate::daemon::write_pid_file_atomic(
+                &pid_file,
+                &crate::daemon::DaemonPidFile {
+                    pid: daemon.id(),
+                    version: "test".to_string(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    control_sock: dir.path().join("control.sock"),
+                    rest: Some(crate::daemon::RestEndpoint {
+                        host: "127.0.0.1".to_string(),
+                        port,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("write PID file");
+
+            let respawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let result = ready_local_daemon_base_url(&pid_file, &AuthConfig::default(), mode, {
+                let respawned = respawned.clone();
+                || async move {
+                    respawned.store(true, std::sync::atomic::Ordering::SeqCst);
+                    bail!("the test does not start a replacement daemon")
+                }
+            })
+            .await;
+
+            let still_running = daemon.try_wait().expect("poll stand-in daemon").is_none();
+            let error = result.as_ref().err().map(|error| format!("{error:#}"));
+            append_test_log(
+                &log,
+                &format!(
+                    "mode={mode:?} still_running={still_running} respawned={} error={error:?}",
+                    respawned.load(std::sync::atomic::Ordering::SeqCst)
+                ),
+            );
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+
+            assert!(
+                still_running,
+                "{mode:?}: the client killed a live daemon that was only slow (log: {})",
+                log.display()
+            );
+            assert!(
+                !respawned.load(std::sync::atomic::Ordering::SeqCst),
+                "{mode:?}: no replacement daemon may be started beside a live one (log: {})",
+                log.display()
+            );
+            let error = error.expect("an unanswered probe is still an error");
+            assert!(
+                error.contains(&format!("pid {}", daemon.id()))
+                    && error.contains("left it running"),
+                "{mode:?}: the error names the daemon and says it was left running: {error} (log: {})",
+                log.display()
+            );
+            assert!(
+                pid_file.exists(),
+                "{mode:?}: the live daemon's PID file is kept"
+            );
+        }
     }
 }
