@@ -853,6 +853,12 @@ row, never two, in three groups as the reference design's footer
     After them, `⌘? All shortcuts` (Ctrl on Linux and Windows; the existing
     shortcut-help key), which opens the list of every shortcut (operator: "I
     guess show all shortcuts is an important global shortcut").
+  - **Every shortcut shown is also a button.** Clicking a hint (global or
+    contextual) does what its key does; each is focusable, has a visible
+    hover and focus state, and is announced as a button with its shortcut
+    (operator: "All shortcuts displayed in the statusbar should also act as
+    buttons (right now All shortcuts isn't)"). A hint whose action does not
+    apply right now is disabled, not hidden.
   - **Right-aligned (contextual):** the focused element's shortcut hints.
   - The "Your input needed" text and the Prev button leave the bar. Alt+[
     still goes to the previous item and is in the help.
