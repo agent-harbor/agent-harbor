@@ -3201,6 +3201,17 @@ forbidden_tools = ["*"]
             let error = rejection(&stripe_with(from, to));
             assert!(error.contains("unknown field"), "{error}");
         }
+        // Operator decision G (2026-11-15): every connector credential is
+        // brokered, so `broker_only` is not a field. A manifest declaring it is
+        // refused, not read as an opt-out.
+        let error = rejection(&stripe_with(
+            "department = \"finance\"\n",
+            "department = \"finance\"\nbroker_only = false\n",
+        ));
+        assert!(
+            error.contains("unknown field") && error.contains("broker_only"),
+            "{error}"
+        );
     }
 
     #[test]
