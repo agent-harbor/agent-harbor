@@ -119,7 +119,8 @@
 ** IS-M2: The Nix route is retired; NixOS hosts get the fork's NixOS module
    :PROPERTIES:
    :status: in-progress
-   :note: code and tests written test-first on home-pc 2026-11-19, in review before landing on agents; the NixOS --nix exit code (2 in code, 0 in S3 item 4) is open question Q7
+   :landed: agent-harbor agents (commit 172e79376fc, 2026-11-19); fork changes, the portable-tarball polkit file and the spec and doc text outstanding
+   :note: code and tests written test-first on home-pc 2026-11-19; the NixOS --nix exit code (2 in code, 0 in S3 item 4) is open question Q7
    :depends_on: IS-M1
    :complexity: medium
    :requires: linux
@@ -135,12 +136,12 @@
    a private repository.
 
 *** Deliverables
-    - [ ] The installer refuses --nix, --with-agents, --without-agents and INSTALL_MODE=nix with exit 2 before any change, naming this host's route. --native and --auto are accepted as no-ops. The method prompt is gone.
-    - [ ] On NixOS the installer installs nothing and prints the module configuration for the host's fork branch (nixos-<VERSION_ID>-agent-harbor when it exists, else nixos-unstable-agent-harbor), then exits 0.
-    - [ ] A non-NixOS Linux host with nix on PATH takes the native path. macOS takes the DMG.
-    - [ ] Deleted: install/install-nix.sh, install/lib/github-fallback.sh, and the Nix functions and CACHIX_*/STORE_PATH_* in install/lib/common.sh (§0 B1). scripts/generate-install-script.sh and the bundler bake nothing but provenance. release.yml generate-install-script no longer evaluates store paths, and nix-ci build-package no longer computes the install-payload metadata (the job itself stays, being a required check). nix-ci build-install-script passes no STORE_PATH_*.
-    - [ ] nix-ci test-distro and tests/nix-install-test/docker-test.sh become tests/install-script-distro-test/: the branch's bundle, piped into sh with `--yes --variant agent-harbor-fs`, on its distribution list against the production repositories. Each distribution's expected outcome (installed, or refused with the route) is listed in the script. The test-nix-install-* recipes and scripts/test-nix-install-{update,reset}.sh go. The native-tmux and pr-build-context tests move with their names changed.
-    - [ ] scripts/lib/public-channels.sh probe_install_script no longer reads a baked store path.
+    - [X] The installer refuses --nix, --with-agents, --without-agents and INSTALL_MODE=nix with exit 2 before any change, naming this host's route. --native and --auto are accepted as no-ops. The method prompt is gone.
+    - [X] On NixOS the installer installs nothing and prints the module configuration for the host's fork branch (nixos-<VERSION_ID>-agent-harbor when it exists, else nixos-unstable-agent-harbor), then exits 0.
+    - [X] A non-NixOS Linux host with nix on PATH takes the native path. macOS takes the DMG.
+    - [X] Deleted: install/install-nix.sh, install/lib/github-fallback.sh, and the Nix functions and CACHIX_*/STORE_PATH_* in install/lib/common.sh (§0 B1). scripts/generate-install-script.sh and the bundler bake nothing but provenance. release.yml generate-install-script no longer evaluates store paths, and nix-ci build-package no longer computes the install-payload metadata (the job itself stays, being a required check). nix-ci build-install-script passes no STORE_PATH_*.
+    - [X] nix-ci test-distro and tests/nix-install-test/docker-test.sh become tests/install-script-distro-test/: the branch's bundle, piped into sh with `--yes --variant agent-harbor-fs`, on its distribution list against the production repositories. Each distribution's expected outcome (installed, or refused with the route) is listed in the script. The test-nix-install-* recipes and scripts/test-nix-install-{update,reset}.sh go. The native-tmux and pr-build-context tests move with their names changed.
+    - [X] scripts/lib/public-channels.sh probe_install_script no longer reads a baked store path.
     - [ ] Through agent-harbor/nixpkgs's own process: the fork package installs oq, ah-mcp-connector and llm-api-proxy beside its libexec ah, plus the approval polkit action, and nixosTests.agent-harbor checks both. On this repository's side, the portable tarball carries share/polkit-1/actions/org.agentharbor.approval.policy (scripts/package-portable-linux-tarballs.sh, checked by verify-portable-linux-tarballs).
     - [ ] Specs and docs as approved: S2, S3, S5, S6, S7, S9, S10, S11, S12a, and D1 and D6 to D11.
 
@@ -158,19 +159,25 @@
     - test_name: just test-install-script-nix-route
       file: tests/install-script-nix-route-test
       description: Written first, failing on the current tree (`--nix --yes` reaches the Nix backend and records the Nix installer or `nix-store -r`; a NixOS host gets the method prompt). On a faked NixOS (VERSION_ID=26.05, fake curl answering 200 for the fork branch) the run prints `github:agent-harbor/nixpkgs/nixos-26.05-agent-harbor`, `services.agent-harbor.enable = true;` and `services.agent-harbor.snapshotDaemon.allowedUsers = [ "<user>" ];`, records no sudo, nix or package-manager call, and exits 0. With a 404 for that branch it prints nixos-unstable-agent-harbor. `--nix`, `--with-agents` and INSTALL_MODE=nix on a faked Ubuntu exit 2 before any fake runs. A faked Ubuntu with a fake nix on PATH and no option takes the APT path (dry-run output), never nix. The bundle contains no `STORE_PATH_`, `nix-store` or `artifacts.nixos.org/nix-installer`.
-      status: pending (not written)
+      status: passing (380 of 469 checks failed on the old tree 3ad08abc318; all 469 pass at 172e79376fc)
       falsifying_mutation: Restoring --nix in parse_args, or the auto_install Nix fallback, fails the test.
       allowed_mocks: As IS-M1's posix-entry test, plus a fake nix and a fake curl for the branch probe.
     - test_name: just test-install-script-release-contract
       file: tests/install-script-release-contract-test
       description: Written first, failing on the current tree. release.yml generate-install-script and nix-ci build-install-script set no STORE_PATH_*. scripts/generate-install-script.sh calls no nix-pkg-build.sh eval. nix-ci has no step that runs install/install-nix.sh.
-      status: pending (not written)
+      status: passing (39 of 51 checks failed on the old tree 3ad08abc318; all 51 pass at 172e79376fc)
     - test_name: public-channels probe fixture (channel 9 without store paths)
       description: A recorded script without STORE_PATH_ lines and with a current DMG alias gives OK; the store-path branch of probe_install_script is gone.
-      status: pending (not written)
+      file: tests/check-public-channels-test
+      status: passing (3 of 959 checks failed on the old tree 3ad08abc318; all 959 pass at 172e79376fc)
+    - test_name: just test-install-script-distro-harness
+      file: tests/install-script-distro-test/harness-test
+      description: The distro harness's own logic with a fake docker: the GitHub Actions matrix, the bundle reaching the container's sh on stdin with `--yes --variant agent-harbor-fs` (and --dry-run), the removal of the containers it named, and its judgement: a wrong exit status, a missing message, a refused distribution that installs and a known failure that passes each fail the run.
+      status: passing (23 of 24 checks failed on the old tree 3ad08abc318, which has no harness; all 24 pass at 172e79376fc)
+      allowed_mocks: A fake docker recording its arguments and stdin; real containers would test the distributions rather than the harness, and the harness itself (below) is the unmocked counterpart.
     - test_name: nix-ci test-distro (tests/install-script-distro-test)
       description: The branch's bundle against production, per distribution, with the expected outcome.
-      status: pending (the Nix-route version fails on every distribution today)
+      status: dry-run passing locally for debian:12, alpine:3.20 and opensuse/leap:15.6 (2026-11-19); the full run is nix-ci's (the Nix-route version failed on every distribution)
 
 *** Outstanding Tasks
     - [ ] Operator approval of S2, S3, S5, S6, S7, S9, S10, S11, S12a and D1, D6 to D11.
