@@ -353,10 +353,13 @@ const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
 /// on, for its remote proxy's usage records (LRC-AREQ1): the event stream, the
 /// context breakdown, and the usage summary and its stream, which are computed
 /// from those same records (`specs/REST-Service/API.md` § Session Usage
-/// Summary).
-const PROXY_USAGE_ROUTES: [&str; 4] = [
+/// Summary). The operator's account switch is admitted the same way: the
+/// remote proxy that holds the session's capture session performs it, and the
+/// handler authorizes it itself ([`super::account_switch`]).
+const PROXY_USAGE_ROUTES: [&str; 5] = [
     "/sessions/:id/events",
     CONTEXT_BREAKDOWN_ROUTE,
+    "/sessions/:id/account-switch",
     "/sessions/:id/usage-summary",
     "/sessions/:id/usage-summary/stream",
 ];

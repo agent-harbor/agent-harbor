@@ -471,13 +471,33 @@ at App registration and is not read. The handler:
    anything else** — the delivery id, the payload or any install. A missing
    or wrong signature, or a server with no App secret configured, is answered
    `401`;
-2. resolves the install by the signed payload's `installation.id`: the one
+2. resolves the installs by the signed payload's `installation.id`: every
    active GitHub install whose `install_metadata.installation_id` is that id.
-   A payload without an installation, an id no active install carries, and an
-   id that more than one organization's active install carries all resolve no
-   install (the generic `404`), so a delivery is never handed to an
-   organization it may not belong to. The App signature is what proves the id
-   is GitHub's, so this is not a lookup by a token alone (Hosted-Tenant-Isolation
+   A payload without an installation, or an id no active install carries,
+   resolves no install (the generic `404`). An id that several organizations'
+   active installs carry resolves to each of them (operator decision
+   2026-11-18, "apply in each, rows decide"): the delivery is processed once
+   per install, each install read in its own organization's scope (on the
+   real-hosted plane its signed transaction), and the rows decide what
+   changes. The badge confirmation is the same ledger statement in every
+   share: it confirms only the rows whose repository, number and merged head
+   match a commit their users' sessions produced or saw
+   ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3,
+   "Matching"), so an organization with no such row is untouched and a repeat
+   changes nothing. On a single-database deployment the conversation half
+   (delivery dedupe, management events, bindings, dispatch) runs per install
+   too: each install records its own delivery key
+   (`{delivery id}/install/{install id}`; with a single linked install the key
+   is the delivery id), and a share dispatches a comment only when the
+   repository's project binding belongs to that install's organization, so a
+   conversation is dispatched once, through the binding owner's install, and
+   never through another organization's (the pause sweeper re-dispatches a
+   queued copy under the same rule). Because the key depends on how many
+   installs link the installation, a redelivery that arrives after a link was
+   added or revoked can be processed once more. A failure in any install's
+   processing answers `500`, so GitHub redelivers, and the installs that
+   completed see a duplicate. The App signature is what proves the id is
+   GitHub's, so this is not a lookup by a token alone (Hosted-Tenant-Isolation
    rule 4).
 
 A GitHub install therefore carries no per-install routing secret or signing
@@ -491,11 +511,15 @@ the install's row id and its routing secret when the Group Access Token is
 stored and when the webhook rescue re-registers the hook. The install
 resolves only when both match an active GitLab install (the secret compared in
 constant time); then the hook's own signature is verified (`webhook-signature`,
-or the legacy `X-Gitlab-Token`). A hook registered before the install id was
-in the URL still posts to `/api/v1/chat/gitlab/webhook/{secret}`, which
-resolves by the routing secret alone and therefore serves single-database
-deployments only; such hooks are re-registered to the new URL by the operator
-(the webhook rescue, or a new Group Access Token).
+or the legacy `X-Gitlab-Token`). This is the only URL a GitLab delivery is
+accepted on (operator decision 2026-11-18): the former one-segment
+`/api/v1/chat/gitlab/webhook/{secret}`, resolved by the routing secret alone,
+is served on no deployment, single-database ones included, and is answered
+the generic `404`. A hook registered before the install id was in the URL
+therefore delivers nothing until it is re-registered to the per-install URL,
+an external step for the operator of each deployment (the webhook rescue, or
+storing the Group Access Token again; `docs/operations/gitlab-cutover.md`,
+Appendix B).
 
 Both forge routes carry no user credential and authenticate by themselves, so
 the tenant middleware exempts exactly those two shapes (the GitHub
@@ -626,8 +650,7 @@ forge routes are exempt from the tenant middleware ([Webhook
 receivers](#webhook-receivers-network--us)).
 
 The other lookups that name no organization are refused on that plane: the
-other networks' resolution by `{secret}` (and GitLab's legacy one-segment
-URL), the Slack event and slash-command resolution by team or enterprise, and
+other networks' resolution by `{secret}`, the Slack event and slash-command resolution by team or enterprise, and
 the poll supervisors' cross-tenant listings. The other
 networks' webhook receivers are not exempt from the tenant middleware, which
 answers a delivery `401` before its handler runs.

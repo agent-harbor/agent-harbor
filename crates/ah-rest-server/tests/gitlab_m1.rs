@@ -54,7 +54,7 @@ async fn seed_install_and_binding(
     platform_base_url: &str,
     project_id: u64,
     workspace_id: &str,
-) {
+) -> i64 {
     seed_install_and_binding_with_org(
         channel_store,
         install_store,
@@ -65,7 +65,7 @@ async fn seed_install_and_binding(
         workspace_id,
         ORG_PATH,
     )
-    .await;
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -78,7 +78,7 @@ async fn seed_install_and_binding_with_org(
     project_id: u64,
     workspace_id: &str,
     platform_org_id: &str,
-) {
+) -> i64 {
     let tenant = TenantContext::default();
     let channel = channel_store
         .create(
@@ -100,7 +100,7 @@ async fn seed_install_and_binding_with_org(
         .await
         .expect("create channels row");
 
-    install_store
+    let install = install_store
         .create(CreateOrgInstallParams {
             channel_id: channel.record.id.clone(),
             channel_type: "gitlab".to_string(),
@@ -132,6 +132,13 @@ async fn seed_install_and_binding_with_org(
         })
         .await
         .expect("create chat_project_bindings row");
+    install.id
+}
+
+/// The install's hook URL as the server registers it (and the only GitLab
+/// hook URL it serves): `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`.
+fn hook_url(addr: std::net::SocketAddr, install_id: i64, webhook_secret: &str) -> String {
+    format!("http://{addr}/api/v1/chat/gitlab/webhook/{install_id}/{webhook_secret}")
 }
 
 fn sign_for_test(body: &[u8], now: i64) -> String {
@@ -186,7 +193,7 @@ async fn gitlab_m1_note_hook_roundtrip() {
     let mut state =
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_install_and_binding(
+    let install_id = seed_install_and_binding(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         state.chat_project_bindings.as_ref(),
@@ -231,7 +238,7 @@ async fn gitlab_m1_note_hook_roundtrip() {
     let sig = sign_for_test(&body, now);
     let delivery_id = "11111111-aaaa-4111-8111-111111111111";
 
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id, WEBHOOK_SECRET);
     let client = reqwest::Client::new();
     let resp = client
         .post(&url)
@@ -315,7 +322,7 @@ async fn gitlab_m1_discussion_reply_threading() {
     let mut state =
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_install_and_binding(
+    let install_id = seed_install_and_binding(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         state.chat_project_bindings.as_ref(),
@@ -346,7 +353,7 @@ async fn gitlab_m1_discussion_reply_threading() {
     let sig = sign_for_test(&body, now);
     let delivery_id = "22222222-bbbb-4222-8222-222222222222";
 
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id, WEBHOOK_SECRET);
     let client = reqwest::Client::new();
     let resp = client
         .post(&url)
@@ -415,7 +422,7 @@ async fn gitlab_m1_self_hosted_base_url() {
     const WORKSPACE_A: &str = "W-tenant-a";
     const WORKSPACE_B: &str = "W-tenant-b";
 
-    seed_install_and_binding_with_org(
+    let install_a = seed_install_and_binding_with_org(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         state.chat_project_bindings.as_ref(),
@@ -426,7 +433,7 @@ async fn gitlab_m1_self_hosted_base_url() {
         "tenant-a",
     )
     .await;
-    seed_install_and_binding_with_org(
+    let install_b = seed_install_and_binding_with_org(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         state.chat_project_bindings.as_ref(),
@@ -515,8 +522,8 @@ async fn gitlab_m1_self_hosted_base_url() {
     let delivery_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
     let client = reqwest::Client::new();
-    let url_a = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_A}");
-    let url_b = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_B}");
+    let url_a = hook_url(addr, install_a, WEBHOOK_A);
+    let url_b = hook_url(addr, install_b, WEBHOOK_B);
 
     let resp_a = client
         .post(&url_a)

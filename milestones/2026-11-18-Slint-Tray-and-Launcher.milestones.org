@@ -274,7 +274,7 @@
 
 ** STL-M3: The tray does not keep the daemon awake
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: STL-M0
    :complexity: medium
    :requires: os.macos os.linux
@@ -285,20 +285,20 @@
    daemon is asleep" state and the popup's Wake button cannot occur.
 
 *** Deliverables
-    - [ ] Tests first: a daemon with a short idle window and one tray-class client; it must idle out.
-    - [ ] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown).
-    - [ ] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
-    - [ ] The default idle window stays 24 h; changing it is a separate operator decision and is not made here.
+    - [x] Tests first: a daemon with a short idle window and one tray-class client; it must idle out. Red on the baseline (=e2e_daemon_idles_out_with_a_resident_tray_client=, =test_tray_feed_requests_do_not_hold_the_daemon_awake=, =test_tray_marks_its_feed_and_polls_as_tray_traffic=), green after; evidence in ~/ah/fixes/tray-audit/stl-m3-evidence.md.
+    - [x] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown, "Tray traffic"). Mechanism: the header =X-AH-Client: tray=, honoured only on =GET= of the two tray feed endpoints, never on a mutation or a WebSocket; =ah_rest_server::request_activity::is_tray_traffic=.
+    - [x] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
+    - [x] The default idle window stays 24 h (unchanged; asserted by =the_flag_wins_over_the_key_and_zero_disables= in =idle.rs=); changing it is a separate operator decision and is not made here.
 
 *** Verification
     - test_name: test_tray_feed_requests_do_not_hold_the_daemon_awake
       description: A request tagged as the tray feed does not count in the daemon's activity observer, while an ordinary request does.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); in =crates/ah-rest-server/src/request_activity.rs= (with its abuse tests: the tag is ignored on mutations, other paths, other channels, WebSockets and near-miss values); red on the baseline, green after the fix, red again with the old counting restored and with a permissive classifier
 
     - test_name: e2e_daemon_idles_out_with_a_resident_tray_client
       description: A real daemon with a one-second idle window and a connected tray client stops, and the client stays quiet without restarting it.
-      status: pending
-      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); =crates/ah-cli/tests/stl_m3_tray_idle_e2e.rs=; red on the baseline, green after the fix, red again with the old counting restored; the client there is the test's own HTTP client sending the tray's requests (the real feed threads are exercised by =crates/ah-background/tests/stl_m3_tray_traffic.rs=, which shows they send the tag and never start a daemon)
+      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up (=e2e_daemon_stays_up_with_an_ordinary_stream_client=, passing).
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/daemon/idle.rs= (=DaemonActivity=, =hold_while_connected=).

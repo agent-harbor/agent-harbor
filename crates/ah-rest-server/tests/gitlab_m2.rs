@@ -110,7 +110,8 @@ fn sign_for_test(body: &[u8], now: i64) -> String {
     compute_signature(SIGNING_SECRET.as_bytes(), body, now)
 }
 
-/// Helper: seed a `channels` + matching `chat_org_installs` row.
+/// Helper: seed a `channels` + matching `chat_org_installs` row; returns the
+/// install's id.
 #[allow(clippy::too_many_arguments)]
 async fn seed_gitlab_install(
     channel_store: &dyn ChannelStore,
@@ -119,7 +120,7 @@ async fn seed_gitlab_install(
     platform_base_url: &str,
     platform_org_id: &str,
     extra_metadata: serde_json::Value,
-) -> String {
+) -> i64 {
     let tenant = TenantContext::default();
     let channel = channel_store
         .create(
@@ -158,7 +159,7 @@ async fn seed_gitlab_install(
         }
     }
 
-    install_store
+    let install = install_store
         .create(CreateOrgInstallParams {
             channel_id: channel.record.id.clone(),
             channel_type: "gitlab".to_string(),
@@ -172,7 +173,13 @@ async fn seed_gitlab_install(
         })
         .await
         .expect("create chat_org_installs row");
-    channel.record.id
+    install.id
+}
+
+/// The install's hook URL as the server registers it (and the only GitLab
+/// hook URL it serves): `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`.
+fn hook_url(addr: std::net::SocketAddr, install_id: i64) -> String {
+    format!("http://{addr}/api/v1/chat/gitlab/webhook/{install_id}/{WEBHOOK_SECRET}")
 }
 
 async fn seed_project_binding(
@@ -817,7 +824,7 @@ async fn gitlab_project_flow_a_token_bind() {
     let mut state =
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_gitlab_install(
+    let install_id = seed_gitlab_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         WEBHOOK_SECRET,
@@ -896,7 +903,7 @@ async fn gitlab_project_flow_a_token_bind() {
     let sig = sign_for_test(&body_bytes, now);
     let delivery_id = "30000000-aaaa-4000-8000-000000000001";
 
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id);
     let resp = http
         .post(&url)
         .header(GITLAB_SIGNATURE_HEADER, &sig)
@@ -1018,7 +1025,7 @@ async fn gitlab_project_flow_b_workspace_picker() {
     let mut state =
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_gitlab_install(
+    let install_id = seed_gitlab_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         WEBHOOK_SECRET,
@@ -1069,7 +1076,7 @@ async fn gitlab_project_flow_b_workspace_picker() {
     });
 
     let http = reqwest::Client::new();
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id);
 
     // (1) Post bare `@bot /connect`.
     let envelope = note_hook_envelope("@ah-bot /connect", HUMAN_COMMENTER, HUMAN_COMMENTER_ID);
@@ -1337,7 +1344,7 @@ async fn gitlab_project_renamed() {
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_gitlab_install(
+    let install_id = seed_gitlab_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         WEBHOOK_SECRET,
@@ -1377,7 +1384,7 @@ async fn gitlab_project_renamed() {
     let sig = sign_for_test(&body_bytes, now);
     let delivery_id = "50000000-aaaa-4000-8000-000000000001";
 
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id);
     let resp = http
         .post(&url)
         .header(GITLAB_SIGNATURE_HEADER, &sig)
@@ -1432,7 +1439,7 @@ async fn gitlab_epic_note_routing() {
     let mut state =
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_gitlab_install(
+    let install_id = seed_gitlab_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         WEBHOOK_SECRET,
@@ -1485,7 +1492,7 @@ async fn gitlab_epic_note_routing() {
     let now = chrono::Utc::now().timestamp();
     let sig = sign_for_test(&body_bytes, now);
 
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id);
     let http = reqwest::Client::new();
     let resp = http
         .post(&url)
@@ -1560,7 +1567,7 @@ async fn gitlab_dedup_after_signature_verify() {
     let mut state =
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
-    seed_gitlab_install(
+    let install_id = seed_gitlab_install(
         state.channel_store.as_ref(),
         state.chat_org_installs.as_ref(),
         WEBHOOK_SECRET,
@@ -1595,7 +1602,7 @@ async fn gitlab_dedup_after_signature_verify() {
     });
 
     let http = reqwest::Client::new();
-    let url = format!("http://{addr}/api/v1/chat/gitlab/webhook/{WEBHOOK_SECRET}");
+    let url = hook_url(addr, install_id);
     let delivery_id = "40000000-bbbb-4000-8000-00000000dedup";
 
     // (1) Attacker-controlled, INVALID-signature delivery with a chosen
