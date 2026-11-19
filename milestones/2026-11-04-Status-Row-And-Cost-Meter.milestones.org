@@ -656,7 +656,8 @@
 
 ** M7: Account runway and the operator-initiated switch (AL-AREQ13, SVSB-AREQ7, Operator-initiated switch)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :implemented_by: c44706fc152 (agents, part 1: the hub's runway and the operator-initiated switch), 262df82ce67 (part 2: feat(tui): the runway segment and the account popup on the shared status-row popup)
    :depends_on: M2 M5
    :END:
 
