@@ -22,6 +22,14 @@ last_updated: 2026-11-03
 > principle, with their details ☐ Proposed (agent-upgrades /
 > pin-canary-spec, not the operator).
 >
+> LU-AREQ18 to LU-AREQ20 and § Pin Fast Lane (added 2026-11-19) record the
+> operator's decision of that day: pins get a CI fast lane like infra's
+> Terraform lane (LU-AREQ18), and a pin's outputs are built once, before its
+> pull request, instead of on every landed commit (LU-AREQ19). The urgent
+> hub-only path (LU-AREQ20) and every parameter of the section are ☐ Proposed
+> (agent-upgrades / pin-lane-spec, not the operator). The lane itself is
+> infra/dev-infra's to implement.
+>
 > | Component                                                                 | Status                                                                                                                                                                                       |
 > | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 > | Daemon hot hand-over (`ah server activate-installed-version`)             | ✓ signal-based hand-over ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)); ⚠ the next launch replaced the successor until LU-M1 (§ Defects) |
@@ -32,6 +40,7 @@ last_updated: 2026-11-03
 > | Agent upgrade policies and safe-checkpoint restart                        | ☐ LU-M5, LU-M6                                                                                                                                                                               |
 > | `ah upgrade` (status, apply, per agent) and the fleet procedure           | ☐ LU-M7                                                                                                                                                                                      |
 > | Canary rollout of pins, hub/client compatibility (LU-AREQ12 to LU-AREQ17) | ☐ decided 2026-11-18, not implemented; LU-M9 to LU-M16                                                                                                                                       |
+> | Pin fast lane, scripted bump, urgent hub path (LU-AREQ18 to LU-AREQ20)    | ☐ lane and prime-before-PR decided 2026-11-19, parameters proposed; LU-M17 to LU-M19 (LU-M18 is infra/dev-infra's)                                                                           |
 
 ## Summary
 
@@ -365,6 +374,82 @@ _Observed by:_ a self-hosted fleet on the fleet end-to-end harness, with two
 rings and automatic updates, taking a release from a recorded channel
 fixture through both rings, and stopping at the canary on a fixture release
 whose gate fails.
+
+### LU-AREQ18: A pin's CI starts at once and builds only what the pin changes
+
+☐ Not met. Decided by the operator on 2026-11-19:
+
+> We already have a fast lane for terraform work, right? I think we should
+> have a similar fast lane for building pins. This would guarantee that CI
+> jobs start immediately
+
+A pull request that changes only the Agent Harbor pin (§ Pin Fast Lane,
+"Recognizing a pin change") runs its infra CI on reserved runners (the
+**pin lane**), `x86_64-linux` and `aarch64-darwin`, where its jobs start within
+minutes. The lane builds only the outputs whose closure changes with the pin,
+not infra's fleet-wide matrix, and the pull request merges itself when those
+checks are green. The lane is infra's, and infra/dev-infra implements it.
+Its parameters (runners, memory, scope, merge policy) are in § Pin Fast Lane
+and are ☐ Proposed (agent-upgrades / pin-lane-spec, not the operator).
+_Rationale:_ pin 24 (infra #2422) took about 20 hours. Most of that time was
+spent queuing, rebuilding and compiling, not testing (§ Pin Fast Lane, "Why").
+Each hour a pin waits is an hour the fleet runs a build with known defects.
+Pin 24 fixed a hub crash and a hub hang.
+_Observed by:_ a pin pull request whose first lane job starts within 5
+minutes of opening, whose matrix lists only the outputs in the pin's scope,
+and which merges when they pass.
+
+### LU-AREQ19: Cutting a pin compiles nothing, in CI or on a host
+
+☐ Not met. Decided by the operator on 2026-11-19, which also rules out
+building every landed commit:
+
+> Doesn't the CI push to attic? Please note that it's not wise to have the
+> agent harbor CI push to Attic on every commit. The agents branch is very
+> busy and that's why we designed the whole CI-free agents with promotions
+> to dev and now even a landing queue.
+
+Before a pin's pull request opens, every Agent Harbor output the pin puts on
+a host is built once and pushed to Attic (`metacraft-private-infrastructure`).
+That covers the Linux and macOS outputs that infra and the dotfiles install.
+The step builds only the candidate, never each commit that lands on `agents`.
+The CI jobs and the hosts then substitute and compile nothing from Agent
+Harbor's sources. A scripted bump does this. It computes the lock's
+`narHash` the way CI's fetcher does, warms the cache and checks it, and only
+then opens the pull requests (§ Pin Fast Lane, "The scripted bump"). The
+script's steps and names are ☐ Proposed (agent-upgrades / pin-lane-spec, not
+the operator).
+_Rationale:_ infra's `prime-agent-harbor-cache` job already builds these
+outputs. Its comment states that agent-upgrades pushes each pin's closure
+before the pin's pull request merges, so that pull-request runs substitute.
+Pin 24 skipped that step, so CI and every host compiled Agent Harbor from
+source. Also, an x86 batch was OOM-killed at its 12 GiB cap and the macOS
+batches timed out. A procedure that a person or an agent can skip will be
+skipped again, so the script makes it one step.
+_Observed by:_ the lane's first job, which fails at once, naming each
+missing path, when an output in scope is not in Attic. On a passing pin, a
+`nix build --dry-run` of each pinned output on a host that did not build it
+shows "will be fetched" only.
+
+### LU-AREQ20: An urgent hub fix can reach the hub alone
+
+☐ Not met. ☐ Proposed (agent-upgrades / pin-lane-spec, not the operator).
+
+A fix for a live incident on the hub, such as a crash loop or a hang, can be
+deployed to the `hub` ring alone, ahead of the canary. This needs the
+operator's approval each time, recorded in the rollout record. The clients
+take the fix later, through the normal pin (§ Canary Rollout). The fix's
+server must be inside the window of every client the fleet runs: the
+server-side pairs of the skew matrix (HCC-AREQ5) pass before the deploy. The
+hub stage's gate holds over a 1-hour soak. The details are in § Pin Fast
+Lane, "Urgent hub-only path".
+_Rationale:_ pin 23 left the hub crash-looping, and the hub hung every 15 to
+20 minutes until pin 24. Both fixes were hub-side, but each waited for a
+fleet-wide pin.
+_Observed by:_ a drill on the fleet end-to-end harness. The hub is moved
+alone to a fixture commit and rolled back. The clients of the stable pin
+keep working throughout, and the ring checks refuse the same move without an
+approval reference.
 
 ## Process Model Today (measured 2026-11-03)
 
@@ -2653,6 +2738,12 @@ matrix (`just test-hub-client-skew`,
 [REST-Service/API.md HCC-AREQ5](REST-Service/API.md#hcc-areq5-every-pin-and-every-release-is-tested-against-the-windows-edges)),
 and a candidate whose server or clients fail it is not cut.
 
+**Cutting a pin, building and opening the pull requests.** ☐ Proposed
+(agent-upgrades / pin-lane-spec, not the operator): `scripts/fleet-pin/cut-pin`
+does it in one step, building every output before the pull request opens
+(LU-AREQ19), and infra's pin lane runs the pull request (LU-AREQ18);
+§ Pin Fast Lane.
+
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
 (the agent-harbor Home Manager module's activation, which the dotfiles must
@@ -2826,6 +2917,11 @@ pins/agent-harbor.json          tool "agent-harbor"          ring stable (the ag
   (`minPinRevision`) is above a pin the fleet still runs or has not run a
   newer pin over for a passing `--stage fleet --hours 72` report
   (LU-AREQ16). Between rollouts all three files are equal.
+  ☐ Proposed (agent-upgrades / pin-lane-spec, not the operator): one exception
+  to the order. The hub ring may be ahead of the canary for an urgent hub fix,
+  when an `urgent-hub` record names the operator's approval (LU-AREQ20, § Pin
+  Fast Lane). The next canary candidate must then descend from the hub's
+  `rev`.
 - **Readers.** A reader that knows nothing of rings reads `agent-harbor.json`
   and gets the stable pin, as agreed. infra's `lib/agent-harbor-pin.nix`
   takes `{ system, ring }` and reads `agent-harbor-<ring>.json`, or
@@ -2901,6 +2997,247 @@ The signals a user fleet lacks (it may run none of Fleet-Observability's
 alerts) count as passing only when the administrator has said so in the
 configuration; by default a missing signal fails the check, and the report
 says which one is missing.
+
+## Pin Fast Lane
+
+Serves: LU-AREQ18 to LU-AREQ20, LU-AREQ6. The lane and the rule that a pin's
+outputs are built before its pull request, not on every commit, are the
+operator's decisions of 2026-11-19 (quoted in LU-AREQ18 and LU-AREQ19).
+Everything else in this section is ☐ Proposed (agent-upgrades /
+pin-lane-spec, not the operator). infra/dev-infra implements the lane
+(LU-M18); the request to them is in the LU-M18 milestone.
+
+### Why
+
+Pin 24 (infra #2422, 2026-11-19) took about 20 hours from cut to deploy:
+
+- the deploy waited for saturated bare-metal runners, and `shard-matrix`
+  alone queued for over an hour;
+- an `x86_64-linux` batch was OOM-killed at its 12 GiB cap, and the macOS batches
+  timed out;
+- the whole fleet's matrix was rebuilt for a one-line pin change;
+- Agent Harbor was compiled from source in CI and on every host, because the
+  pin's outputs were not in Attic;
+- the bump itself had `narHash` and git-hook trouble. The submodule
+  `narHash` trap also hit pin 23.
+
+### What exists, and what this builds on
+
+- **infra's Terraform lane** (`lib/infra-constants.nix` `terraformLane`). A
+  GARM scale set reserved for one purpose, with a warm floor. It is reached
+  only through a repository variable that holds a JSON `runs-on` value
+  (`runs-on: ${{ fromJSON(vars.TERRAFORM_LANE_RUNNER || '<shared>') }}`).
+  Deleting the variable falls back to the shared runners without a commit,
+  and a test asserts that no workflow names the lane directly. The pin lane
+  copies this shape.
+- **The prime** (`ci-cd.yml` `prime-agent-harbor-cache`,
+  `lib/infra-constants.nix` `agentHarborPrime`). On live and main pushes it
+  builds `.#agent-harbor-pinned` and pushes it to Attic, on the reserved
+  persistent runner `ah-prime` on nixos-ci-bare-004
+  (`AH_PRIME_LANE=reserved`). Those outputs are the fleet `ah-release` and
+  `ah-fs-snapshot-daemon`, the ci-pilot `ah` and `llm-api-proxy-portable`.
+  It first asks Attic for each output (`agent-harbor-prime.sh cached`)
+  and does nothing when all of them are there. It waits for the
+  landing-queue gate on that host to be idle and builds with bounded jobs.
+  Pull-request runs push nothing, by policy.
+- **The deploy-pipeline lane** (`DEPLOY_PIPELINE_LANE=reserved`). It is
+  reserved for `live` pushes only. It does not serve pull requests.
+- **The dotfiles' CI** (`.github/workflows/ci.yml`). On `main` pushes it
+  builds `.#agentTools` (which carries the pinned `ah-release`) and the
+  reprobuild bootstrap for x86_64-linux and aarch64-darwin, and pushes them to
+  Attic. It does not build the macOS app bundle
+  (`agent-harbor-macos-app-release`), which only a Mac's home activation
+  package carries.
+- **The manual procedure** (dotfiles `docs/agent-harbor-deployment.md`
+  §§ 2, 3 and 8). It locks under a fresh fetcher cache, checks the `narHash`
+  on a second host and pushes the source tree. It then builds and pushes the
+  Linux and darwin generations off the locking host, and moves infra's pin in
+  a fresh `repro branch` workspace.
+
+**Not done, by the operator's decision:** no CI builds or pushes every
+commit that lands on `agents` (LU-AREQ19). Only a pin candidate is built,
+once.
+
+### The scripted bump
+
+agent-upgrades runs one command per pin (LU-M17):
+
+```sh
+scripts/fleet-pin/cut-pin <rev> [--ring canary|hub|stable] [--urgent-hub]
+```
+
+It stops at the first step that fails, and it opens no pull request until
+steps 1 to 4 have passed.
+
+1. **Candidate checks.** `just test-pin-compatibility`, which includes the
+   hub/client skew matrix, runs at `<rev>` (§ Fleet Procedure, "Cutting a
+   pin"). The step also checks the migrations and the SSZ rules of the
+   dotfiles guide § 1, and that the candidate builds under Nix.
+2. **`narHash` as CI computes it.** The step runs
+   `nix flake prefetch --json github:agent-harbor/agent-harbor/<rev>` under an
+   empty `XDG_CACHE_HOME`.
+   It uses the Nix that infra's CI installs (devops-modules `setup-nix`), not
+   the host's own Nix, and runs on two hosts. Both results must match. The
+   source tree (the prefetch's `storePath`) is pushed to Attic, so a host
+   whose fetcher disagrees still substitutes the input by `narHash`. The lane
+   checks the hash again in CI (below).
+3. **Prime and push.** The step builds, at `<rev>`, every output the pin puts
+   on a host, and pushes each output with its closure to
+   `metacraft-private-infrastructure`:
+
+   | Platform       | Outputs                                                                                                                                             | Where                                                                                                |
+   | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+   | x86_64-linux   | infra `.#agent-harbor-pinned`, with `agent-harbor-fleet` overridden to `<rev>`: the same derivation as the prime job                                | nixos-ci-bare-004, through the prime's own `scripts/agent-harbor-prime.sh` (gate wait, bounded jobs) |
+   | x86_64-linux   | dotfiles `.#agentTools` and the home activation packages of a NixOS host and of macbook-2012, with `agent-harbor` overridden to `<rev>`             | the same host                                                                                        |
+   | aarch64-darwin | dotfiles `.#agentTools` and a Mac's home activation package (the app bundle, which `.#agentTools` lacks), with `agent-harbor` overridden to `<rev>` | m3, `--max-jobs 1` while its CI VMs run (dotfiles guide § 3)                                         |
+
+   The step then fetches each output's narinfo from Attic and requires an
+   HTTP 200 answer for every one. On a host that built nothing, it runs `nix build --dry-run`, which
+   must show only "will be fetched". The prime job on the later `live` push
+   then finds everything in Attic and builds nothing.
+
+4. **Re-run safety.** Each step records its result under
+   `~/.local/state/fleet-pin/<rev>/`. A second run skips work that already
+   passed and repeats only the check. Builds run under `nohup` with GC roots,
+   as the dotfiles guide § 3 describes.
+5. **Pull requests.** The step opens the infra pull request to `live` from
+   a fresh `repro branch` workspace, with `repro hooks ensure --vcs` run after
+   the dev shell. It never uses `--no-verify`. After the pin move (below) the
+   pull request goes to the actions repository instead. It also opens the
+   dotfiles bump with the same rev and `narHash`. The infra pull request
+   carries the label `agent-harbor-pin` and the prime's report. The step
+   turns on auto-merge with the merge method, so the pull request merges
+   when the lane is green (below). The infra pull request merges first,
+   because it is the deploy of the hub. The dotfiles bump merges after it,
+   in the order of § Canary Rollout once rings exist.
+
+### Recognizing a pin change
+
+The lane serves a pull request only when the pull request changes nothing
+but the pin. infra's `changes` job, which already computes `docs_only`,
+gains a `pin_only` output. That output is computed from the diff, and the
+label is never trusted on its own:
+
+- **Today:** `flake.nix` changes only the `agent-harbor-fleet` url line, and
+  `flake.lock` changes only the `agent-harbor-fleet` node and the nodes
+  reachable from it alone. No other root input's locked rev moves.
+- **After the pin move:** `flake.lock` changes only the `metacraft-actions`
+  node. infra reads nothing from that input except `pins/agent-harbor*.json`,
+  an invariant that infra checks (one reader, `lib/agent-harbor-pin.nix`, is
+  the only reference to the input). A move of that input is then a pin
+  change whatever else changed in the actions repository.
+
+Any other change makes `pin_only` false, and the pull request runs the
+normal matrix on the shared runners, as it does today.
+
+### The pin lane
+
+infra/dev-infra implements and owns it (LU-M18). Modelled on `terraformLane`:
+
+- **Runners.** A reserved pool for each platform, reached only through
+  repository variables: `PIN_LANE_RUNNER` (x86_64-linux) and
+  `PIN_LANE_RUNNER_DARWIN` (aarch64-darwin). Each holds a JSON `runs-on`
+  value. Unset, the jobs fall back to the shared runners, and no workflow
+  names the lane directly. Admission is through a runner group scoped to
+  `infra`, as in the Terraform lane.
+  - **Linux:** persistent runners with a warm store, not fresh containers.
+    A cold container spends about 10 minutes fetching flake inputs before
+    its first path. A warm floor of one runner, and at most two.
+  - **Darwin:** one reserved slot on m3, distinct from the shared macOS
+    runners.
+- **Memory.** Each Linux lane runner has at least 32 GiB, and 48 GiB is
+  recommended. Evaluation has one attribute that peaks at 12.0 GiB on its
+  own (`check/home-net-nm-profile`). The scope's NixOS VM tests need room
+  beside it. A fallback Agent Harbor compile, which the lane does not
+  perform but a mis-primed manual run might, was OOM-killed at 24 GiB
+  (`agent-harbor-cli`, 2026-11-09). nixos-ci-bare-004 (31 GiB, shared with
+  the landing gate) is too small. The host is dev-infra's choice. A Darwin
+  slot needs 16 GiB and a 2-hour job timeout.
+- **Scope.** The lane evaluates the `drvPath` of every deployment target and
+  check at the base and at the head of the pull request, then builds only
+  the outputs whose `drvPath` changed. Every other output is reported by
+  name as unchanged. The scope is computed, never declared, so an output
+  that comes to depend on the pin cannot be skipped. For a pin change, the
+  expected scope is:
+  - `agent-harbor-pinned`, substituted;
+  - the toplevel of each host that runs the system `ah`. Once Agent Harbor
+    is substituted, this is only the `toplevel`, `etc` and unit
+    derivations;
+  - macbook-2012's toplevel, which carries the hub and the remote LLM proxy;
+  - `check/agent-harbor-system-pin`, `check/macbook-2012-hub-probe-config`,
+    the LLM proxy's checks and the daemon modules' checks;
+  - the snapshot-daemon NixOS VM test and the other VM tests that start
+    Agent Harbor.
+
+  The scoped list goes to the same reusable matrix workflow, so the
+  required checks (`Final Results`) keep their names.
+
+- **First job: the pin's preconditions.** The job prefetches the locked
+  `narHash` under an empty fetcher cache and compares it with the lock. On
+  a mismatch it fails and prints the right value. It then asks Attic for
+  every `agent-harbor-pinned` entry (`agent-harbor-prime.sh cached`). If one
+  is missing, it fails at once and names the missing path along with the
+  remedy (`cut-pin`'s step 3), instead of compiling for hours.
+- **Merge policy: merge-on-green.** A pull request that `changes` marks
+  `pin_only` merges itself (a GitHub auto-merge, merge method `merge`)
+  when every required check of the scoped matrix has passed. The bump
+  script turns auto-merge on, and that is agent-upgrades' decision to
+  deploy. Nothing bypasses protection: no `--admin`, and no merge while red.
+  A pull request whose `pin_only` is false is never auto-merged by this
+  rule. Whether a pin pull request still needs a dev-infra review is for
+  dev-infra to decide; the request asks them.
+- **The `live` push.** A merged pin-only change takes the same scope in the
+  deploy gate (on the deploy-pipeline lane), so publication does not wait
+  for the fleet-wide matrix. The publisher writes new manifests only for
+  hosts whose toplevel changed, as it already does.
+
+### Fit with the pin move
+
+With the pin in `metacraft-github-actions` `pins/agent-harbor*.json` (one
+file per ring, § Canary Rollout, "Pin files"):
+
+- **The bump is a pin-file change in the actions repository.** That
+  repository's CI already checks the fetcher's `narHash` (check 3 of the
+  agreed four), so CI's fetcher computes the hash twice, once there and once
+  in the lane. `cut-pin` opens the actions pull request, then infra's lock
+  bump of `metacraft-actions` and the dotfiles' lock bump.
+- **infra's lock bump of `metacraft-actions` is recognised as `pin_only`**
+  (above), so it never starts infra's fleet-wide matrix. Its scope shrinks
+  further with rings: a canary promotion changes only the canary hosts'
+  top-level closures, and a hub promotion only macbook-2012's.
+- **The prime keeps working unchanged.** `agent-harbor-pinned` reads its
+  revisions through `lib/agent-harbor-pin.nix` (from the stable ring's file,
+  plus each other ring's when it differs), and `cut-pin`'s step 3 builds it
+  with the pin file overridden.
+
+### Urgent hub-only path
+
+Serves LU-AREQ20. ☐ Proposed (agent-upgrades / pin-lane-spec, not the operator).
+
+- **When.** A live hub incident, such as a crash loop, a hang or a security
+  fix, whose fix changes only server-side code. The operator approves each
+  use. The rollout record keeps the operator's words and the incident.
+- **What.** `cut-pin <rev> --urgent-hub` runs steps 1 to 4. Only the
+  server-side pairs of the skew matrix run in step 1: the fix's server
+  against the clients of every pin the fleet runs. Step 3 runs for Linux
+  only. The step then moves the `hub` ring alone to `<rev>`. With rings,
+  that is a change to `agent-harbor-hub.json` alone, ahead of
+  `agent-harbor-canary.json`. The ring-order check of § Pin files accepts it
+  only with an `urgent-hub` record that names the approval. The pin lane
+  serves it like any pin change, and its scope is macbook-2012 alone.
+- **Before rings exist (until LU-M13).** infra has one fleet pin, and its
+  `agent-harbor-system-pin` check holds the hub to it. The hub-only path is
+  then a tier-2 deploy in the dotfiles guide's sense: a build of a named
+  commit, not a cut pin, on one host. Here it applies to macbook-2012's hub
+  in infra. infra provides a hub-only package override for the hub host,
+  which the system-pin check accepts only on that host and only with the
+  approval reference (LU-M18 asks dev-infra for it).
+- **After.** Soak for 1 hour, then run
+  `ah fleet rollout check --stage hub --pin <rev>`. The clients get the fix
+  through the next normal pin, which must descend from `<rev>` (the ring
+  checks refuse a canary that does not). Until then the hub runs ahead of
+  the canary, inside the window. Rollback sets the hub ring back to the
+  stable pin, in one step (LU-AREQ15).
 
 ## Defects Found (2026-11-03)
 
