@@ -1221,6 +1221,17 @@ recorded · S`, with no symbol in front ("N changes recorded also doesn't
 > coalesces and merges, and its verbosity knob, are specified once for the
 > GUI and the TUI in [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md).
 
+<!-- model names -->
+
+**Model names (operator, 2026-11-19).** "We should be able to translate the
+technical ids of the models to a user friendly name like GPT 5.1 Codex." Every
+place the WebUI or the TUI names a model shows its friendly name, from one
+shared mapping (family rules plus an exceptions table, date suffixes and
+provider prefixes dropped, the full id in the tooltip). The agent rows'
+sender is the model that produced the event, else the session's model, never
+a hard-coded name; a stand-in's session takes its agent and model from the
+recording it replays.
+
 ### TDP-AREQ25: The feed follows new content only while it is at the bottom
 
 ☐ Proposed (operator, 2026-11-19; reported in Storybook, where scrolling up in
