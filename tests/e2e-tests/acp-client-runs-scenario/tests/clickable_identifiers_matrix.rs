@@ -392,7 +392,10 @@ async fn e2e_file_path_click_still_opens_on_every_surface() -> Result<()> {
     // Each surface, clicked.
     let mut outcomes: Vec<(String, Result<(), String>)> = Vec::new();
     let viewer = resolve_or_build_binary("click_to_open_harness")?;
-    for (view, surface) in [("native", "native-TUI view"), ("activity", "Agent Activity view")] {
+    for (view, surface) in [
+        ("native", "native-TUI view"),
+        ("activity", "Agent Activity view"),
+    ] {
         let outcome = click_in_session_viewer(&viewer, view, workspace.path(), &ahr, &mut log)
             .await
             .map_err(|error| format!("{error:#}"));

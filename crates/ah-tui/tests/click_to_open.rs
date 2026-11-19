@@ -1142,8 +1142,9 @@ fn find_text_cell(backend: &TestBackend, needle: &str) -> Option<(u16, u16)> {
     let buf = backend.buffer();
     let chars: Vec<char> = needle.chars().collect();
     for y in 0..buf.area.height {
-        let row: Vec<String> =
-            (0..buf.area.width).map(|x| buf.cell((x, y)).unwrap().symbol().to_string()).collect();
+        let row: Vec<String> = (0..buf.area.width)
+            .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+            .collect();
         'cells: for x in 0..row.len() {
             for (i, c) in chars.iter().enumerate() {
                 if row.get(x + i).map(String::as_str) != Some(c.encode_utf8(&mut [0; 4])) {
@@ -1243,7 +1244,13 @@ fn test_click_to_open_activity_card_file_mark_opens_the_file() {
     let (col, row) = find_text_cell(terminal.backend(), "src/foo.rs")
         .unwrap_or_else(|| panic!("the thought card shows the path; {}", diagnostics.hint()));
     let underlined = |x: u16, y: u16| {
-        terminal.backend().buffer().cell((x, y)).unwrap().modifier.contains(Modifier::UNDERLINED)
+        terminal
+            .backend()
+            .buffer()
+            .cell((x, y))
+            .unwrap()
+            .modifier
+            .contains(Modifier::UNDERLINED)
     };
     assert!(
         (col..col + 10).all(|x| underlined(x, row)),
@@ -1282,7 +1289,10 @@ fn test_click_to_open_activity_card_file_mark_opens_the_file() {
                 diagnostics.hint()
             );
         }
-        other => panic!("expected the file to open, got {other:?}; {}", diagnostics.hint()),
+        other => panic!(
+            "expected the file to open, got {other:?}; {}",
+            diagnostics.hint()
+        ),
     }
     assert!(session.take_pending_external_open().is_some());
 
@@ -1291,13 +1301,15 @@ fn test_click_to_open_activity_card_file_mark_opens_the_file() {
     off.set_click_to_open(false);
     let terminal = render(&mut off);
     let (col, row) = find_text_cell(terminal.backend(), "src/foo.rs").unwrap();
-    assert!(!(col..col + 10).any(|x| terminal
-        .backend()
-        .buffer()
-        .cell((x, row))
-        .unwrap()
-        .modifier
-        .contains(Modifier::UNDERLINED)));
+    assert!(!(col..col + 10).any(|x| {
+        terminal
+            .backend()
+            .buffer()
+            .cell((x, row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    }));
     off.handle_mouse_click(col + 3, row, &mut switch).unwrap();
     assert!(off.last_open().is_none(), "{}", diagnostics.hint());
 }

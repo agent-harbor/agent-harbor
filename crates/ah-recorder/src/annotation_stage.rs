@@ -1239,8 +1239,14 @@ mod tests {
         }
         let counted: usize = cache.lines.values().map(|line| line.size).sum();
         assert_eq!(counted, cache.bytes(), "the running total is the sum");
-        assert!(cache.get("line 0 cites src/lib.rs").is_none(), "oldest dropped");
-        assert!(cache.get("line 999 cites src/lib.rs").is_some(), "newest kept");
+        assert!(
+            cache.get("line 0 cites src/lib.rs").is_none(),
+            "oldest dropped"
+        );
+        assert!(
+            cache.get("line 999 cites src/lib.rs").is_some(),
+            "newest kept"
+        );
         // A line whose emitted set is its current marks counts them once.
         let text: Arc<str> = Arc::from("shared marks");
         let spans = marks("src/lib.rs");

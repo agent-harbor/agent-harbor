@@ -37,9 +37,9 @@ use ah_recorder::format::EVENT_TAG_LINK_SPANS;
 use ah_recorder::{AnnotationStage, StageConfig, TerminalState};
 use ah_rest_api_contract::{LinkSpan, SPAN_TERMINAL, SessionEvent};
 use ah_tui::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
-use ah_tui::view_model::event_text_marks::deliver_wire_event;
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
+use ah_tui::view_model::event_text_marks::deliver_wire_event;
 use ah_tui::viewer::ViewerConfig;
 use clap::Parser;
 
