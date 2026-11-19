@@ -8604,6 +8604,66 @@
           }
         }
       },
+      "ContractContraction": {
+        "type": "object",
+        "description": "The contraction of a session started from a named starting point\n(`specs/Named-Starting-Points.md` § \"A contracted session (NSP4)\"): which\nrepositories of the starting point's closure the session keeps, which it\nremoves, what happens to the cache artifacts derived from them, and why.\n\nA session over the full selection records an empty contraction: nothing\nremoved, no artifact removed or rebuilt, no reason. The session's\npreparation reads the record from the admitted contract and prepares\nexactly what it says.",
+        "required": [
+          "startingPoint",
+          "artifact",
+          "cacheMode",
+          "remainingRepositories"
+        ],
+        "properties": {
+          "artifact": {
+            "type": "string",
+            "description": "The identity of the cache artifact the starting point's publication\nserves (what the session would get uncontracted)."
+          },
+          "cacheMode": {
+            "type": "string",
+            "description": "The publication's cache backend mode: `composable` or\n`whole-workspace`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the repositories were removed; present exactly when something\nis removed."
+          },
+          "rebuiltArtifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Whole-workspace backend: the publication's artifact, which the\nsession does not get and which is rebuilt over the remaining\nselection (sorted identities)."
+          },
+          "remainingRepositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories the session keeps, sorted."
+          },
+          "removedArtifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Composable backend: the removed repositories' own artifacts, which\nare not in the session (sorted identities)."
+          },
+          "removedRepositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The closure repositories the session removes, sorted."
+          },
+          "startingPoint": {
+            "type": "string",
+            "description": "The named starting point the session starts from."
+          }
+        },
+        "additionalProperties": false
+      },
       "ContractGrants": {
         "type": "object",
         "description": "The grants an admitted contract holds, by reference (never a secret).",
@@ -11785,6 +11845,17 @@
               {
                 "$ref": "#/components/schemas/ContractClosure",
                 "description": "The dependency closure, each repository at its commit, when the\ncontract names projects."
+              }
+            ]
+          },
+          "contraction": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractContraction",
+                "description": "The contraction of a session started from a named starting point\n(absent: the session does not start from one). Boxed: the contract\ntravels on task-creation paths that run close to the test stack size."
               }
             ]
           },
