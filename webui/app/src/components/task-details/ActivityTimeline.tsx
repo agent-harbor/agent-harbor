@@ -20,6 +20,7 @@ import {
   createPendingActivityLinkSpansSlot,
   initialEventsForSession,
   isActivityTextCard,
+  pairIntoExistingCard,
   planActivityLinkSpansHydration,
   sessionEventTimestampOrderKey,
   type SSEConnectionState,
@@ -129,7 +130,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
       lastLiveActivityCardId = card.id;
     }
     const key = activityCardDedupKey(card, props.sessionId);
-    if (renderedCardKeys.has(key)) return false;
+    if (renderedCardKeys.has(key)) return pairIntoExistingCard(timelineVM, card);
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
     return true;

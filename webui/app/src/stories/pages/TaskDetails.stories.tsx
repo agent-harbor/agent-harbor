@@ -32,6 +32,12 @@ import {
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
 } from './task-details-mock-services';
+import { recordedTaskDetailsFixture } from './recorded-task-details';
+import {
+  CLAUDE_CODE_ALL_EVENTS,
+  CODEX_ALL_EVENTS,
+  WEBUI_FEED_COVERAGE,
+} from '../fixtures/recorded';
 
 const meta = {
   title: 'Pages/TaskDetails',
@@ -146,13 +152,22 @@ export const MultiModelSpend: Story = {
     ),
 };
 
+/**
+ * A server that does not list the models (production until that route
+ * exists): the model is the session's, as plain text, not a dialog trigger.
+ */
+export const ModelNotListed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), models: { unavailable: true } }),
+};
+
 /** The session's feedback requests with the agent's rich content, collapsed at the top of the centre. */
 function richFeedbackFixture(fails?: string): TaskDetailsFixture {
   const base = defaultTaskDetailsFixture();
   return {
     ...base,
     feedback: [...(base.feedback ?? []), ...richFeedbackRequests(base.session.id)],
-    ...(fails ? { feedbackRespondFails: fails } : {}),
+    // The first answer fails; the row's Retry then records it.
+    ...(fails ? { feedbackRespondFails: fails, feedbackRespondFailsTimes: 1 } : {}),
   };
 }
 
@@ -175,7 +190,10 @@ export const FeedbackScreenshots: Story = {
   render: () => page(richFeedbackFixture(), { openFeedbackId: 'fb-dashboard-shots' }),
 };
 
-/** Answering fails at the server: the form stays open and says why. */
+/**
+ * Answering fails at the server: the form stays open and says why, and so
+ * does the request's row, with Retry (the stand-in records the second try).
+ */
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
@@ -201,7 +219,7 @@ export const StreamingFeed: Story = {
  * The Terminal view: the instructions card collapses to its bottom row (the
  * view switch with Watch only, the spend and the context indicators) and the
  * focus goes to the terminal, whose own input box takes the typing (the
- * operator, 2026-11-19). LLM Traffic is a page of its own (the switch's link).
+ * operator, 2026-11-19).
  */
 export const TerminalView: Story = {
   render: () => page(defaultTaskDetailsFixture({ centerView: 'terminal' })),
@@ -304,4 +322,52 @@ export const ReviewCode: Story = {
 /** The review sidebar at the full width on Tests: the milestones reflow into columns of cards. */
 export const ReviewTestsWide: Story = {
   render: () => page(defaultTaskDetailsFixture(), { expanded: 'right', reviewTab: 'tests' }),
+};
+
+// Recorded sessions (stories/fixtures/recorded/README.md): a real scenario run,
+// its wire events replayed through the stand-in event bus.
+
+/** GUI over the recorded Codex run: commands, edits, sub-agents, LLM requests. */
+export const RecordedCodexGui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity')),
+};
+
+/** GUI over the recorded Claude Code run: a read, a write, an edit, failed tools. */
+export const RecordedClaudeCodeGui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CLAUDE_CODE_ALL_EVENTS, 'activity')),
+};
+
+/** GUI over the feed-coverage run: a new file, an edit, a pipeline, a failing command. */
+export const RecordedFeedCoverageGui: Story = {
+  render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'activity')),
+};
+
+/** TUI over the recorded Codex run, replayed from `/pty` at its own pace (capped). */
+export const RecordedCodexTui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal')),
+};
+
+/** TUI over the recorded Claude Code run (`claude -p` prints only its answer). */
+export const RecordedClaudeCodeTui: Story = {
+  render: () => page(recordedTaskDetailsFixture(CLAUDE_CODE_ALL_EVENTS, 'terminal')),
+};
+
+/** TUI over the feed-coverage run. */
+export const RecordedFeedCoverageTui: Story = {
+  render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'terminal')),
+};
+
+/** RAW LLM over the recorded Codex run: its 19 exchanges, the newest selected. */
+export const RecordedCodexRawLlm: Story = {
+  render: () => page(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'raw-llm')),
+};
+
+/** RAW LLM over the recorded Claude Code run. */
+export const RecordedClaudeCodeRawLlm: Story = {
+  render: () => page(recordedTaskDetailsFixture(CLAUDE_CODE_ALL_EVENTS, 'raw-llm')),
+};
+
+/** RAW LLM over the feed-coverage run. */
+export const RecordedFeedCoverageRawLlm: Story = {
+  render: () => page(recordedTaskDetailsFixture(WEBUI_FEED_COVERAGE, 'raw-llm')),
 };

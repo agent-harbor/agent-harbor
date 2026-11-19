@@ -2,16 +2,13 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The third option of the task page's centre view switch, after Activity and
- * Terminal: the session's LLM traffic (specs/LLM-Traffic-Visualizer.md). It
- * behaves as the header's "LLM traffic" button did (`LlmTrafficButton`,
- * specs/LLM-Traffic-Sources.md LTS-AREQ2): it asks the session's availability
- * on load; when the server established that there is no traffic (`none`) it is
- * gray and says why on hover, focus and click; otherwise it is the link to
- * `/traffic/{id}`, also while the check runs and when it fails.
- *
- * Drawn as a segment of the view switch, with an arrow that says it opens a
- * page rather than a view in place.
+ * The third option of the task page's centre view switch, after GUI and TUI:
+ * RAW LLM, the session's LLM traffic in the centre column (TDP-AREQ24,
+ * specs/LLM-Traffic-Visualizer.md). It asks the session's availability on
+ * load (specs/LLM-Traffic-Sources.md LTS-AREQ2): when the server established
+ * that there is no traffic (`none`) it is gray and says why on hover, focus
+ * and click; otherwise it is a tab of the switch, also while the check runs
+ * and when it fails.
  */
 
 import { createResource, createSignal, Show, type JSX } from 'solid-js';
@@ -22,21 +19,12 @@ import { trafficButtonState, type TrafficAvailabilityCheck } from '~/viewmodel/l
 export interface LlmTrafficTabProps {
   sessionId: string;
   loadAvailability: (sessionId: string) => Promise<LlmTrafficAvailability>;
-  /** The look of the switch's other segments, unselected. */
+  /** Whether RAW LLM is the view shown. */
+  selected: boolean;
+  /** Shows RAW LLM in the centre column. */
+  onSelect: () => void;
+  /** The look of the switch's other segments, as selected or not. */
   class: string;
-}
-
-function OpensPageIcon(): JSX.Element {
-  return (
-    <svg class="h-3 w-3 opacity-60" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-      <path
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        stroke-width="2"
-        d="M7 17L17 7M9 7h8v8"
-      />
-    </svg>
-  );
 }
 
 export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
@@ -57,16 +45,18 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
     <Show
       when={state().disabled}
       fallback={
-        <a
-          class={`${props.class} inline-flex items-center gap-1`}
-          href={`/traffic/${encodeURIComponent(props.sessionId)}`}
-          title="The session's LLM traffic (opens the traffic page)"
-          data-testid="llm-traffic-link"
+        <button
+          type="button"
+          role="tab"
+          aria-selected={props.selected}
+          class={props.class}
+          title="RAW LLM: the session's LLM requests and responses"
+          data-testid="center-view-tab-raw-llm"
+          onClick={() => props.onSelect()}
         >
           {/* "RAW LLM" (the operator, 2026-11-19: GUI | TUI | RAW LLM). */}
           RAW LLM
-          <OpensPageIcon />
-        </a>
+        </button>
       }
     >
       {/* A span, not a disabled <button>: a disabled button receives no
@@ -78,7 +68,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
         tabIndex={0}
         title={state().tooltip}
         aria-describedby={tooltipId()}
-        data-testid="llm-traffic-link"
+        data-testid="center-view-tab-raw-llm"
         onClick={() => setTooltipOpen(true)}
         onFocus={() => setTooltipOpen(true)}
         onBlur={() => setTooltipOpen(false)}

@@ -1,0 +1,14 @@
+[
+ {
+  "type": "terminal_resize",
+  "cols": 120,
+  "rows": 36,
+  "timestamp": 1795052952346
+ },
+ {
+  "type": "terminal",
+  "encoding": "base64",
+  "data": "VGhlIHV0aWxzIG1vZHVsZSBpcyBjb21wbGV0ZS4gSGVyZSBpcyBhIHN1bW1hcnkgb2Ygd2hhdCB3YXMgZG9uZToNCg0KMS4gUmVhZCBwcm9qZWN0LnRvbWwgdG8gdW5kZXJzdGFuZCBwcm9qZWN0IHN0cnVjdHVyZQ0KMi4gU2VhcmNoZWQgZm9yIGV4aXN0aW5nIHB1YmxpYyBmdW5jdGlvbnMgaW4gdGhlIGNvZGViYXNlDQozLiBMaXN0ZWQgc291cmNlIGZpbGVzIHRvIGRldGVybWluZSBtb2R1bGUgbGF5b3V0DQo0LiBDcmVhdGVkIHNyYy91dGlscy5ycyB3aXRoIGZvcm1hdF9ncmVldGluZygpIGFuZCB3cmFwX2Vycm9yKCkgZnVuY3Rpb25zDQo1LiBFZGl0ZWQgdGhlIGZpbGUgdG8gYWRkIG1vZHVsZS1sZXZlbCBkb2N1bWVudGF0aW9uIHdpdGggZXhhbXBsZXMNCjYuIFJhbiBjbGlwcHkgd2l0aCBubyB3YXJuaW5ncw0KNy4gRGlzcGF0Y2hlZCBhIHN1Yi1hZ2VudCB0byBjcmVhdGUgdGVzdHMvdGVzdF91dGlscy5ycyB3aXRoIDUgdGVzdHMNCjguIFRoZSBzdWItYWdlbnQgdmVyaWZpZWQgYWxsIHRlc3RzIHBhc3MgKDUgdW5pdCB0ZXN0cyArIDEgZG9jIHRlc3QpDQoNCkZpbGVzIGNyZWF0ZWQ6DQotIHNyYy91dGlscy5ycyAodXRpbGl0eSBmdW5jdGlvbnMpDQotIHRlc3RzL3Rlc3RfdXRpbHMucnMgKHVuaXQgdGVzdHMpDQobWz8yNWg=",
+  "timestamp": 1795052960410
+ }
+]

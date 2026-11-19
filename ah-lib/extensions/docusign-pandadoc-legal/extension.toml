@@ -30,9 +30,10 @@
 # which is not what is decided.
 #
 # Each provider has its own credential; a launch needs both today (an open
-# item of M4-M6). Not declared yet: `broker_only` (decision G), the
-# `X-DocuSign-Signature-1` / PandaDoc webhook (decision L), a `service` key on
-# [[credentials]] (decision H).
+# item of M4-M6). Not declared yet: the `X-DocuSign-Signature-1` / PandaDoc
+# webhook (decision L), a `service` key on [[credentials]] (decision H). There
+# is no `broker_only` field: every connector credential is brokered
+# (decision G).
 name = "docusign-pandadoc-legal"
 version = "1.0.0"
 title = "DocuSign & PandaDoc Legal Connector"

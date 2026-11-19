@@ -1089,7 +1089,7 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// executable cannot be located fails every foreign-database operation
 /// instead of running it next to the history key (SDS3, "Foreign opens leave
 /// the daemon").
-fn install_foreign_database_helpers() {
+pub(crate) fn install_foreign_database_helpers() {
     ah_foreign_helper::require_isolation();
     let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
         Some(launcher) => Ok(std::path::PathBuf::from(launcher)),

@@ -1,0 +1,44 @@
+#+TITLE: The REST server's spawn audit fails on =agents=: the changes sidebar's Git runner (=branch_git.rs=) is neither scrubbed nor listed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= @ 7e5bed28770 (a checkout at that tip on nixos-ci-bare-003), and a branch based on it; still present at =origin/agents= @ 7098aa0a1e1 (source unchanged)
+  :area: =crates/ah-rest-server/src/branch_git.rs= (=run_git=), =crates/ah-rest-server/src/spawn_audit.rs= (=UNSCRUBBED=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server -j 4 --lib -E
+  'test(every_server_spawn_is_scrubbed_or_explained)'= fails (rc 100) on a
+  clean checkout of =agents= @ 7e5bed28770:
+
+  #+begin_example
+  panicked at crates/ah-rest-server/src/spawn_audit.rs:568:9:
+  scrub these spawns (ah_core::server_secrets) or list them in UNSCRUBBED with the reason: [
+      "ah-rest-server/src/branch_git.rs:45 in fn run_git",
+  ]
+  #+end_example
+
+  =branch_git.rs= arrived with =7f9a3bbab48= ("feat(rest-server): the changes
+  sidebar's real branch source, tenant scoped"). Its =run_git= starts =git=
+  with the server's inherited environment (=Command::new("git")= with two
+  =env= settings and no =env_clear= or =ah_core::server_secrets= scrub), and
+  =spawn_audit.rs='s =UNSCRUBBED= list has no entry explaining why.
+
+* Expected
+
+  The audit's own rule (its module documentation and the assertion
+  message): every process the server starts either runs with the server's
+  secrets scrubbed (=ah_core::server_secrets=) or is listed in =UNSCRUBBED=
+  with the reason it may inherit them. A Git subprocess reading a tenant's
+  workspace needs neither the server's credentials nor its secret-bearing
+  environment variables, so scrubbing looks like the fix; listing it is the
+  alternative if it must inherit something.
+
+* Found while
+
+  Running the =ah-rest-server= library tests for the NSP3 maintenance
+  trigger (branch =nsp3b=), which does not touch either file. Reproduced on
+  the clean =agents= checkout above before being recorded.

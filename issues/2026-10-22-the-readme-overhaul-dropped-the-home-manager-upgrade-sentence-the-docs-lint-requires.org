@@ -46,3 +46,15 @@
   Found while reviewing the Credential-Automation M23 / CM5 live Claude
   email-login driver, whose full ah-cli run hit it. That change does not
   touch README.md.
+
+* Still failing (2026-11-19)
+
+  Seen again while flipping this lint to the retired Linux AppImage channel
+  (BPP-M2n, =milestones/2026-11-02-Background-Process-Packaging.milestones.org=).
+  On origin/agents @ 45c09250b6a the same check also misses the README link
+  =[Installing and Upgrading](./docs/Installing-And-Upgrading.md)=: since
+  86c82f780d6 (2026-10-22) README.md links the docs site
+  (=https://docs.agent-harbor.com/getting-started/installation=) instead, and
+  it carries none of the other required phrases. BPP-M2n changes neither
+  README.md nor this check, so =verify_user_install_upgrade_docs_describe_installed_version_model=
+  keeps failing for this issue's reason only.

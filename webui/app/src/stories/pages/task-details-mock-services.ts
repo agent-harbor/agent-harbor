@@ -30,6 +30,8 @@ import {
 import type {
   AgentHarborFsBranchDiffResponse,
   ContextBreakdown,
+  LlmTrafficExchangeDetail,
+  LlmTrafficList,
   FeedbackResponseItem,
   MilestoneProgressResponse,
   Session,
@@ -49,6 +51,9 @@ import { createStandInWorkspaceSidebarServices } from '../../components/sidebar/
 import type { VoiceRecorder } from '../../pages/task-details/composer-attachments';
 import { createSessionLinkDirectoryStore } from '../../state/session-link-directory-store';
 import type { CenterView } from '../../viewmodel/center-view-vm';
+import type { RecordingEventSource } from '../../components/task-details/TerminalPanel';
+import type { RecordedPtyFrame } from '../fixtures/recorded';
+import type { LlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
 import type {
   SessionEvents,
@@ -113,13 +118,29 @@ export interface TaskDetailsFixture {
   clipboardRefuses?: boolean;
   /** Answering a feedback request fails with this message (the form says so). */
   feedbackRespondFails?: string;
+  /** How many answers fail before one is recorded (the row's Retry). Absent: every one. */
+  feedbackRespondFailsTimes?: number;
   /**
    * The agent keeps working: a new thinking event every `streamMs` (the
    * centre's follow-the-bottom, the operator 2026-11-19). Absent: no stream.
    */
   streamMs?: number;
-  /** The model service: a switch that fails, and the spend of several models. */
-  models?: { switchFails?: string; multiModelSpend?: boolean };
+  /**
+   * The model service: a switch that fails, the spend of several models, or a
+   * server that does not list the models (the model is plain text).
+   */
+  models?: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean };
+  /**
+   * The terminal recording (`GET …/pty`'s frames) the TUI view replays for an
+   * ended session, paced by their timestamps. Absent: the browser's own
+   * `EventSource` (which a story has no server for).
+   */
+  ptyFrames?: RecordedPtyFrame[];
+  /**
+   * The session's LLM traffic (the RAW LLM view): `GET …/llm-traffic` and
+   * each exchange's detail by id. Absent: no traffic recorded.
+   */
+  llmTraffic?: StandInLlmTraffic;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -495,8 +516,9 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
   let branchCount = 0;
   let shareCount = 0;
   const shares: ShareGrant[] = [];
-  // The feedback requests answered here.
+  // The feedback requests answered here, and the answers that failed so far.
   const answered = new Map<string, unknown>();
+  let feedbackFailures = 0;
   const feedback = (): FeedbackResponseItem[] =>
     (fixture.feedback ?? []).map(item =>
       answered.has(item.id)
@@ -516,13 +538,6 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     getTaskSessions: async () => currentSessions(),
     getSession: async () => currentSession(),
     listSessions: async () => ({ items: [currentSession()], total: 1 }),
-    // The traffic button's check: no report, so the button stays the link to the traffic page.
-    getLlmTrafficAvailability: async () => ({
-      state: 'unknown',
-      reason: 'mock_services',
-      detail: 'The fake services have no traffic report.',
-      sources: [],
-    }),
     listAgentHarborFsBranches: async () => ({ branches: [] }),
     getSessionTimeline: async () =>
       fixture.timeline ?? {
@@ -713,7 +728,14 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       } as SessionEvent);
     },
     respondToFeedback: async (taskId: string, feedbackId: string, body: { response: unknown }) => {
-      if (fixture.feedbackRespondFails) throw new Error(fixture.feedbackRespondFails);
+      if (
+        fixture.feedbackRespondFails &&
+        (fixture.feedbackRespondFailsTimes === undefined ||
+          feedbackFailures < fixture.feedbackRespondFailsTimes)
+      ) {
+        feedbackFailures += 1;
+        throw new Error(fixture.feedbackRespondFails);
+      }
       answered.set(feedbackId, body.response);
       return { id: feedbackId, taskId, status: 'answered', response: body.response };
     },
@@ -868,7 +890,7 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
 
 /** The stand-in model service of the instructions card's centre group. */
 export function createStandInSessionModels(
-  options: { switchFails?: string; multiModelSpend?: boolean } = {},
+  options: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean } = {},
   delayMs = 300,
 ): SessionModelsService & { switches: string[] } {
   const switches: string[] = [];
@@ -902,6 +924,7 @@ export function createStandInSessionModels(
     agents.flatMap(a => a.models).find(m => m.id === modelId)?.name ?? modelId;
   return {
     switches,
+    available: () => !options.unavailable,
     catalog: async () => ({ current, agents }),
     switchModel: async (_id, modelId) => {
       await wait();
@@ -945,6 +968,118 @@ export function createStandInSessionModels(
             },
           ],
   };
+}
+
+/** A session's recorded LLM traffic: the list and each exchange's detail by id. */
+export interface StandInLlmTraffic {
+  list: LlmTrafficList;
+  exchanges: Record<string, LlmTrafficExchangeDetail>;
+}
+
+/**
+ * The RAW LLM view's stand-in services: the recorded list and details; the
+ * body search matches an exchange whose request or response holds the words;
+ * the stream sends the list as one snapshot and ends (the session is over).
+ * Without a recording: an empty list whose availability says none was read.
+ */
+export function createStandInLlmTraffic(
+  traffic: StandInLlmTraffic | undefined,
+  terminalLines: string[] = [],
+): LlmTrafficServices {
+  const empty = (sessionId: string): LlmTrafficList => ({
+    sessionId,
+    captured: false,
+    exchanges: [],
+    threads: [],
+    links: {},
+    availability: {
+      state: 'unknown',
+      reason: 'mock_services',
+      detail: 'The stand-in services have no traffic recording.',
+      sources: [],
+    },
+  });
+  const list = (sessionId: string) => traffic?.list ?? empty(sessionId);
+  return {
+    getLlmTrafficAvailability: async sessionId =>
+      list(sessionId).availability ?? empty(sessionId).availability!,
+    getLlmTraffic: async (sessionId, filter) => {
+      const all = list(sessionId);
+      const q = filter?.q?.trim().toLowerCase();
+      if (!q) return all;
+      return {
+        ...all,
+        exchanges: all.exchanges.filter(summary =>
+          JSON.stringify(traffic?.exchanges[summary.id] ?? {})
+            .toLowerCase()
+            .includes(q),
+        ),
+      };
+    },
+    getLlmTrafficExchange: async (_sessionId, exchangeId) => {
+      const detail = traffic?.exchanges[exchangeId];
+      if (!detail) throw new ApiClientError(`no exchange ${exchangeId}`, 404);
+      return detail;
+    },
+    // The download links: the summaries, as the export's lines.
+    exportUrl: (sessionId, format) =>
+      `data:${format === 'har' ? 'application/json' : 'application/x-ndjson'},${encodeURIComponent(
+        list(sessionId)
+          .exchanges.map(summary => JSON.stringify(summary))
+          .join('\n'),
+      )}`,
+    openStream: (sessionId, handlers) => {
+      const timer = setTimeout(() => {
+        handlers.onSnapshot(list(sessionId));
+        handlers.onEnd();
+      }, 0);
+      return () => clearTimeout(timer);
+    },
+    getTerminalAt: async () => ({ anchorByte: 0, cols: 80, rows: 24, grid: terminalLines }),
+  };
+}
+
+/** The longest pause the recorded terminal replay keeps between two frames. */
+const PTY_REPLAY_MAX_GAP_MS = 400;
+
+/**
+ * The `/pty` stream of an ended session over recorded frames: each frame is a
+ * `pty` event, after the pause the recording had before it (capped at
+ * `maxGapMs`), and then the stream ends (`error`, as an `EventSource` reports
+ * the server closing it), so the panel prints "[end of recording]".
+ */
+export function createRecordedPtySource(
+  frames: readonly RecordedPtyFrame[],
+  maxGapMs = PTY_REPLAY_MAX_GAP_MS,
+): RecordingEventSource {
+  const ptyHandlers: Array<(event: { data: string }) => void> = [];
+  const errorHandlers: Array<() => void> = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const step = (index: number) => {
+    if (closed) return;
+    if (index >= frames.length) {
+      for (const handler of errorHandlers) handler();
+      return;
+    }
+    const frame = frames[index]!;
+    for (const handler of ptyHandlers) handler({ data: JSON.stringify(frame) });
+    const next = frames[index + 1];
+    const gap = next ? Math.min(maxGapMs, Math.max(0, next.timestamp - frame.timestamp)) : 0;
+    timer = setTimeout(() => step(index + 1), gap);
+  };
+  // Start once the panel has added its listeners.
+  timer = setTimeout(() => step(0), 0);
+  return {
+    close: () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+    },
+    addEventListener: (type: 'pty' | 'error', handler: never) => {
+      if (type === 'pty') ptyHandlers.push(handler);
+      else errorHandlers.push(handler);
+    },
+  } as RecordingEventSource;
 }
 
 /** A stand-in clipboard: keeps the copied texts, or refuses each copy. */
@@ -1015,6 +1150,16 @@ export function createMockTaskDetailsServices(
       setSearchParams: () => undefined,
     },
     platform: { capabilities: () => fixture.capabilities },
+    // The RAW LLM view: the recorded traffic, or none.
+    llmTraffic: createStandInLlmTraffic(fixture.llmTraffic, fixture.terminalLines ?? []),
+    // The TUI view's replay of an ended session: the recorded frames, paced.
+    ...(fixture.ptyFrames
+      ? {
+          terminal: {
+            createEventSource: () => createRecordedPtySource(fixture.ptyFrames ?? []),
+          },
+        }
+      : {}),
     // The breadcrumb's workspace switcher: three workspaces and the template picker.
     workspaceSwitcher: createFakeWorkspaceSwitcher(),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
