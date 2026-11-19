@@ -152,6 +152,14 @@ export const MultiModelSpend: Story = {
     ),
 };
 
+/**
+ * A server that does not list the models (production until that route
+ * exists): the model is the session's, as plain text, not a dialog trigger.
+ */
+export const ModelNotListed: Story = {
+  render: () => page({ ...defaultTaskDetailsFixture(), models: { unavailable: true } }),
+};
+
 /** The session's feedback requests with the agent's rich content, collapsed at the top of the centre. */
 function richFeedbackFixture(fails?: string): TaskDetailsFixture {
   const base = defaultTaskDetailsFixture();

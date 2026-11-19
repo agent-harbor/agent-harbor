@@ -36,6 +36,7 @@ import { ActivityTimeline } from '../../components/task-details/ActivityTimeline
 import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
+import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -786,7 +787,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       {rows => (
         <section aria-label="Spend per model" data-testid="spend-by-model">
           <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Per model, with the sub-agents
+            By model, with the sub-agents
           </h3>
           <For each={rows()}>
             {row => (
@@ -818,7 +819,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <StatusRowChips
         grouped={{ leading: modelSegment() }}
         chips={statusChips.chips()}
-        costPopup={statusChips.costPopup()}
+        costPopup={
+          // One per-model table (TDP-AREQ24): the page's, with the sub-agents,
+          // in place of the popup's own "By model" when the page has one.
+          modelSwitch.spend() && statusChips.costPopup()
+            ? withoutByModel(statusChips.costPopup()!)
+            : statusChips.costPopup()
+        }
         contextPopup={statusChips.contextPopup()}
         contextBreakdown={contextBreakdown.view()}
         onContextOpen={contextBreakdown.open}

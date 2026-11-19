@@ -123,8 +123,11 @@ export interface TaskDetailsFixture {
    * centre's follow-the-bottom, the operator 2026-11-19). Absent: no stream.
    */
   streamMs?: number;
-  /** The model service: a switch that fails, and the spend of several models. */
-  models?: { switchFails?: string; multiModelSpend?: boolean };
+  /**
+   * The model service: a switch that fails, the spend of several models, or a
+   * server that does not list the models (the model is plain text).
+   */
+  models?: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean };
   /**
    * The terminal recording (`GET …/pty`'s frames) the TUI view replays for an
    * ended session, paced by their timestamps. Absent: the browser's own
@@ -877,7 +880,7 @@ function createMockStatusChips(fixture: TaskDetailsFixture): StatusChipsServices
 
 /** The stand-in model service of the instructions card's centre group. */
 export function createStandInSessionModels(
-  options: { switchFails?: string; multiModelSpend?: boolean } = {},
+  options: { switchFails?: string; multiModelSpend?: boolean; unavailable?: boolean } = {},
   delayMs = 300,
 ): SessionModelsService & { switches: string[] } {
   const switches: string[] = [];
@@ -911,6 +914,7 @@ export function createStandInSessionModels(
     agents.flatMap(a => a.models).find(m => m.id === modelId)?.name ?? modelId;
   return {
     switches,
+    available: () => !options.unavailable,
     catalog: async () => ({ current, agents }),
     switchModel: async (_id, modelId) => {
       await wait();

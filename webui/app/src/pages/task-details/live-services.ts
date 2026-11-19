@@ -9,7 +9,7 @@
  */
 
 import { createBrowserVoiceRecorder } from '../../lib/voice/audio-capture';
-import type { SessionModelsService } from './session-models';
+import { spendByModelFromSummary, type SessionModelsService } from './session-models';
 
 /**
  * The model service in production. The hub has no route yet that lists the
@@ -23,10 +23,14 @@ export function createLiveSessionModels(): SessionModelsService {
   const unavailable = () =>
     Promise.reject(new Error("This server cannot change a session's model yet"));
   return {
+    // No route lists the models yet: the model is plain text, not a dialog.
+    available: () => false,
     catalog: () => Promise.reject(new Error('This server does not list the models yet')),
     switchModel: unavailable,
     switchAgent: unavailable,
-    spendByModel: async () => null,
+    // The per-model table from the usage summary, the cost popup's own source.
+    spendByModel: async sessionId =>
+      spendByModelFromSummary(await apiClient.getSessionUsageSummary(sessionId)),
   };
 }
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';

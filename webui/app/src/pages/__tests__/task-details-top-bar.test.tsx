@@ -418,8 +418,19 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
       expect.stringContaining('Sonnet 4.6'),
     ]);
     expect(rows[1]!.textContent).toContain('Explore: token storage');
+    // One per-model table: the summary's own "By model" section is not drawn too.
+    expect(within(popup).getAllByText(/^By model/)).toHaveLength(1);
     // The choice of agents left the spend popup for the model dialog.
     expect(within(popup).queryByTestId('composer-agents')).toBeNull();
+  });
+
+  it('shows the model as plain text when the server does not list the models', async () => {
+    renderPage({ ...defaultTaskDetailsFixture(), models: { unavailable: true } });
+    const model = await screen.findByTestId('usage-model');
+    expect(model.tagName).toBe('SPAN');
+    expect(model.getAttribute('aria-haspopup')).toBeNull();
+    fireEvent.click(model);
+    expect(screen.queryByTestId('model-switch-dialog')).toBeNull();
   });
 
   it("switches the model from the model's dialog; another agent asks to stop and resume first", async () => {
