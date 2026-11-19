@@ -3,9 +3,10 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-11-19
-  :current_milestone: IS-M2
+  :current_milestone: IS-M3
   :executive_summary: install.agent-harbor.com serves a bash bundle of install/ that fails under `curl | sh` on Debian, Ubuntu and Alpine, installs nothing on Alpine, Arch, Fedora/RHEL or derivative distributions, and offers a Nix route that cannot install anything and never installed the system services Agent Harbor needs. A second installer, scripts/install.sh, is not served but is the only one CI's end-to-end test runs. IS-M1 makes install/ the one installer, with a POSIX sh entry and one dispatcher, and moves the tests onto it. IS-M2 retires the Nix route: NixOS hosts are pointed at the agent-harbor/nixpkgs fork's NixOS module, and every other Linux host gets the native packages. IS-M3 makes the native path work on every listed distribution, upgrade on re-run, verify each variant and print its commands with --dry-run.
   :status: active
+  :next_steps: The operator's approval of the S and D text and answers to Q1-Q13 (install-script-and-nix-route-draft.md); then IS-M3's Arch and Alpine signing (A9/Q1) and the DNF gpgcheck change (draft item 24) once decided; the fork-side oq and polkit work through agent-harbor/nixpkgs; the end-to-end runs on every listed distribution once build-linux-packages completes.
   :END:
 
 * Introduction
@@ -48,7 +49,7 @@
 
 ** IS-M1: One installer: install/ is served, runs under any sh, has one dispatcher, and is what the tests run
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :landed: agent-harbor agents 3ad08abc318 (commit c04e819ff2f, 2026-11-19); spec and doc text pending approval
    :complexity: medium
    :requires: linux, docker
@@ -110,7 +111,7 @@
       allowed_mocks: As the posix-entry test (tests/lib/install-script-harness.sh, whose header justifies each fake).
     - test_name: ci.yml verify-install-script (just verify-install-script-e2e <distro>)
       description: The bundle, piped into sh, installs from unsigned test repositories built from the run's packages (SKIP_GPG_CHECK=true) on ubuntu:24.04, debian:12, fedora:41, rockylinux:9, archlinux:latest and alpine:latest. `ah --version`, `oq --version` and `ah --help` work.
-      status: not yet run (the harness now bundles install/ and pipes it into sh; fails first on ubuntu, debian and alpine at the sh parse. In CI it runs only once build-linux-packages completes (dormant since at least 2026-10-22); until then locally on home-pc.)
+      status: pending (not yet run: the harness now bundles install/ and pipes it into sh; fails first on ubuntu, debian and alpine at the sh parse. In CI it runs only once build-linux-packages completes (dormant since at least 2026-10-22); until then locally on home-pc.)
 
 *** Outstanding Tasks
     - [ ] Operator approval of S1, S8, S12b, S13, S14 and D2 to D5 (install-script-and-nix-route-draft.md).
@@ -124,7 +125,7 @@
 
 ** IS-M2: The Nix route is retired; NixOS hosts get the fork's NixOS module
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :landed: agent-harbor agents (commit 172e79376fc, 2026-11-19); fork changes, the portable-tarball polkit file and the spec and doc text outstanding
    :note: code and tests written test-first on home-pc 2026-11-19; the NixOS --nix exit code (2 in code, 0 in S3 item 4) is open question Q7
    :depends_on: IS-M1
@@ -183,15 +184,27 @@
       allowed_mocks: A fake docker recording its arguments and stdin; real containers would test the distributions rather than the harness, and the harness itself (below) is the unmocked counterpart.
     - test_name: nix-ci test-distro (tests/install-script-distro-test)
       description: The branch's bundle against production, per distribution, with the expected outcome.
-      status: dry-run passing locally for debian:12, alpine:3.20 and opensuse/leap:15.6 (2026-11-19); the full run is nix-ci's (the Nix-route version failed on every distribution)
+      status: pending (dry-run passing locally for debian:12, alpine:3.20 and opensuse/leap:15.6 (2026-11-19); the full run is nix-ci's (the Nix-route version failed on every distribution))
 
 *** Outstanding Tasks
     - [ ] Operator approval of S2, S3, S5, S6, S7, S9, S10, S11, S12a and D1, D6 to D11.
     - [ ] Fork changes (oq and polkit) through agent-harbor/nixpkgs's process. Re-check them against the live agent-harbor branch first: re-checked 2026-11-19 at 114b90db26c: the package still ships no oq, ah-mcp-connector, llm-api-proxy or polkit action.
+    - [X] Record each defect IS-M2 found as an issue. Recorded 2026-11-19 in issues/ (877c335c63b):
+      - 2026-11-19-the-installers-nix-route-installs-a-baked-store-path-no-public-cache-holds.org (resolved, 172e79376fc)
+      - 2026-11-19-the-installers-nix-route-installs-none-of-the-system-services-agent-harbor-needs.org (resolved, 172e79376fc)
+      - 2026-11-19-the-installers-auto-mode-installs-nix-when-the-native-path-fails.org (resolved, 172e79376fc)
+      - 2026-11-19-the-installers-hints-for-unsupported-systems-name-repositories-users-cannot-reach.org (resolved, c04e819ff2f and 172e79376fc; also listed under IS-M3)
+      - 2026-11-19-packaging-md-specifies-the-linux-nix-install-flow-twice-and-both-copies-say-cachix.org (open: S2, S3, S5)
+      - 2026-11-19-packaging-md-specifies-the-macos-install-flow-twice-and-the-second-copy-installs-nix.org (open: S6)
+      - 2026-11-19-packaging-md-says-nix-ci-redeploys-the-production-installer-but-release-yml-does.org (open: S9, S11)
+      - 2026-11-19-the-readme-and-the-docs-site-tell-nix-users-to-install-from-a-private-repository.org (open: D8 to D11)
+      - 2026-11-19-the-release-checklist-still-lists-a-cachix-token.org (open: D7)
+      - 2026-11-19-the-nixpkgs-fork-package-ships-no-oq-ah-mcp-connector-or-llm-api-proxy-beside-ah.org (open: the fork changes)
+      - 2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org (open: the fork changes and the portable-tarball polkit file)
 
 ** IS-M3: The native path works on every listed distribution, upgrades on re-run, and shows its commands
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: IS-M2
    :complexity: medium
    :requires: linux, docker
@@ -211,12 +224,12 @@
    The Arch repository serves no agent-harbor.db, so pacman cannot sync at all.
 
 *** Deliverables
-    - [ ] Detection per §0 A5/A6/A14, with the corrected hint for unsupported hosts (A15).
+    - [X] Detection per §0 A5/A6/A14, with the corrected hint for unsupported hosts (A15).
     - [ ] Prerequisites (A7). Repository lines and keys per A8. Unsigned Arch and Alpine repositories handled per A9.
-    - [ ] The Arch repository publishes agent-harbor.db and agent-harbor.files as regular files (scripts/build-arch-repo.sh replaces repo-add's symlinks before upload). The channel probe reads x86_64/agent-harbor.db, the file pacman fetches.
+    - [X] The Arch repository publishes agent-harbor.db and agent-harbor.files as regular files (scripts/build-arch-repo.sh replaces repo-add's symlinks before upload). The channel probe reads x86_64/agent-harbor.db, the file pacman fetches.
     - [ ] The Arch repository database is signed with the release GPG key and the key is published at arch.agent-harbor.com/gpg-key.asc; the Alpine repository is signed per decision Q1. issues/2026-11-12-the-arch-and-alpine-repositories-… is closed by this deliverable.
-    - [ ] Re-run and upgrade per A11; --dry-run per A12; --version per A13; per-variant verification per A10.
-    - [ ] The completion message enables ah-fs-snapshots-daemon.socket and adds the user to the agent-harbor group, as the package's postinstall says.
+    - [X] Re-run and upgrade per A11; --dry-run per A12; --version per A13; per-variant verification per A10.
+    - [X] The completion message enables ah-fs-snapshots-daemon.socket and adds the user to the agent-harbor group, as the package's postinstall says.
     - [ ] Specs and docs as approved: S4 (with S7's idempotency line) and the S10 row-6 cell.
 
 *** Spec Changes
@@ -229,37 +242,40 @@
     - test_name: just test-install-script-distro-detection
       file: tests/install-script-distro-detection-test
       description: Written first, failing on linuxmint ("Unsupported distribution"). A table of os-release files (and a fake uname) gives the expected route: linuxmint, pop, elementary, zorin, raspbian and kali give apt; ol, rocky, almalinux, centos and amzn give dnf (yum when no dnf); fedora gives dnf; endeavouros and manjaro give pacman; alpine gives apk; opensuse-tumbleweed and sles give unsupported (exit 1, the hint); ID=foo with ID_LIKE="rhel fedora" gives dnf; no os-release with apt-get on PATH gives apt; nixos gives the module; aarch64 gives unsupported.
-      status: pending (not written)
+      status: passing (119 of 390 checks failed on 877c335c63b; all 390 pass at the IS-M3 commit (2026-11-19))
     - test_name: just test-install-script-repo-lines
       file: tests/install-script-repo-lines-test
       description: Written first, failing on the APK line (`${APK_REPO_URL}/@agent-harbor`). From --dry-run output and fakes: the APT source line; the DNF repo file has repo_gpgcheck=1, gpgcheck=0, and `rpm --import` comes first; pacman `Server = ${ARCH_REPO_URL}/$arch`; apk `${APK_REPO_URL}/v3.19/main` with the key in /etc/apk/keys/agent-harbor.rsa.pub. With the Arch or Alpine key answering 404, the run exits 1 before any change and prints the manual unsigned configuration. SKIP_GPG_CHECK=true gives `SigLevel = Never` and `--allow-untrusted`.
-      status: pending (not written)
+      status: passing (not written as its own file: the lines in scope are asserted in tests/install-script-native-routes-test (APT source line, rpm --import before the repository file, pacman Server and SigLevel = Never with SKIP_GPG_CHECK, apk v3.19/main and --allow-untrusted; 24 of 259 checks failed on 877c335c63b, all 259 pass at the IS-M3 commit (2026-11-19)). repo_gpgcheck=1/gpgcheck=0 and the key-404 refusal wait on the unsigned-RPM decision (draft item 24) and A9/Q1)
     - test_name: just test-install-script-prerequisites
       file: tests/install-script-prerequisites-test
       description: Written first, failing on "gpg command not found". On a faked Debian without gpg or ca-certificates, `apt-get install -y ca-certificates gnupg` is recorded before the repository step.
-      status: pending (not written)
+      status: passing (not written as its own file: asserted in tests/install-script-native-routes-test, under --dry-run and in a faked run where `apt-get install -y gnupg ca-certificates` is recorded before the key and the repository (24 of 259 checks failed on 877c335c63b, all 259 pass at the IS-M3 commit (2026-11-19)))
     - test_name: just test-install-script-rerun
       file: tests/install-script-rerun-test
       description: Written first, failing on "Agent Harbor CLI is already installed" (no prompt). With agent-harbor installed (fake dpkg-query): an answer of n changes nothing and exits 0; --yes records the install/upgrade commands; no terminal and no --yes exits 0 with no change. With only agent-harbor-fs installed, --variant agent-harbor proceeds.
-      status: pending (not written)
+      status: passing (32 of 68 checks failed on 877c335c63b; all 68 pass at the IS-M3 commit (2026-11-19))
     - test_name: just test-install-script-dry-run
       file: tests/install-script-dry-run-test
       description: Written first, failing on "Unknown option: --dry-run". For each family, --dry-run prints the full command list in order, the fakes record nothing, and the exit status is 0.
-      status: pending (not written)
+      status: passing (not written as its own file: --dry-run for each family (the plan printed, nothing recorded, exit 0) is asserted by tests/install-script-native-routes-test and tests/install-script-distro-detection-test (see their counts))
     - test_name: just test-install-script-verify
       file: tests/install-script-verify-test
       description: Written first, failing on the agent-harbor-fs case (today it checks ah). agent-harbor-fs runs agentharborfs-fuse --help and not ah. A failing fake `oq --version` exits 1. A non-latest --version on Linux exits 2 before any command; on faked macOS it requests macos/v<version>/AgentHarbor-<version>-arm64.dmg.
-      status: pending (not written)
+      status: passing (32 of 58 checks failed on 877c335c63b; all 58 pass at the IS-M3 commit (2026-11-19). The review added a malformed --version (a path, a URL, a shell metacharacter) refused with exit 2 before any command on Linux and macOS: 84 checks)
     - test_name: just test-arch-repo-files
       file: tests/arch_repo_files_test.py
       description: Written first, failing because agent-harbor.db is a symlink. scripts/build-arch-repo.sh's output holds agent-harbor.db and agent-harbor.files as regular files equal to their .tar.gz files; probe_arch reads x86_64/agent-harbor.db.
-      status: pending (not written)
+      status: passing (15 of 51 checks failed on 877c335c63b; all 51 pass at the IS-M3 commit (2026-11-19), with the real repo-add); the probe fixture test tests/check-public-channels-test: 11 of 960 checks failed on 877c335c63b, all 960 pass at the IS-M3 commit (2026-11-19)
     - test_name: ci.yml verify-install-script and nix-ci test-distro
       description: IS-M1's and IS-M2's end-to-end runs, now passing on every listed distribution.
-      status: pending
+      status: pending (not run for IS-M3; Arch and Alpine still wait on A9/Q1 and on a release that publishes agent-harbor.db)
 
 *** Outstanding Tasks
     - [ ] Operator approval of S4 and the row-6 change; decision Q1 (the Alpine key).
+    - [ ] Operator answers to Q10 to Q13 (draft, "IS-M3 implementation choices"), and a decision on the --version format check the review added (not in A13: any value but latest or a release version such as 0.6.17 exits 2 on every platform).
+    - [X] Marked resolved 2026-11-19 (IS-M3 on agents at ded2ad7cd54): the A11, A13 and A14 issues and the completion-text issue below.
+    - [ ] Mark the Arch agent-harbor.db issue resolved once a release publishes the file.
     - [X] Record the issues listed for IS-M3 in the draft's §5. Recorded 2026-11-19 in issues/:
       - 2026-11-19-the-installer-treats-derivative-distributions-such-as-linux-mint-as-unsupported.org (resolved, c04e819ff2f)
       - 2026-11-19-the-installers-opensuse-branch-is-unreachable-and-would-add-the-fedora-rpm-repository.org (resolved, c04e819ff2f)

@@ -96,7 +96,9 @@ Options:
   --variant NAME      Package variant: agent-harbor (default), agent-harbor-cli, agent-harbor-fs
   --full, --cli-only, --fs-only
                       The same as --variant agent-harbor, agent-harbor-cli, agent-harbor-fs
-  --version VERSION   Specific version to install (default: latest)
+  --version VERSION   macOS only: the version of the DMG to install (default: latest).
+                      Linux installs the repository's current version; any value
+                      but latest stops with exit status 2
   --dry-run           Print every command that would change the system, and change nothing
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
   --no-confirm        Skip confirmation prompts (for automation)
@@ -107,7 +109,7 @@ Options:
   --native, --auto    Former installation methods; accepted, and change nothing
 
 Environment Variables:
-  VERSION             Version to install (default: latest)
+  VERSION             The same as --version (macOS only; default: latest)
   PACKAGE_VARIANT     Package variant (default: agent-harbor)
   NO_CONFIRM          true: the same as --yes
   DRY_RUN             true: the same as --dry-run
@@ -267,6 +269,10 @@ main() {
   # (errexit is off there), so this gate is the one that stops the script
   # (PKG-AREQ4, specs/Packaging.md).
   require_apple_silicon_on_macos
+  # The Linux repositories carry only the current release: a --version other
+  # than latest stops here, before any command runs.
+  require_valid_version
+  require_latest_version_on_linux
 
   # NixOS: Agent Harbor comes from the fork's NixOS module, which sets up the
   # system services; the script changes nothing and prints its configuration.
@@ -276,8 +282,10 @@ main() {
     return 0
   fi
   refuse_retired_option
+  # Not x86_64: no repository carries this machine's packages.
+  require_supported_linux_arch
 
-  # An existing installation is left as it is.
+  # An installed variant is offered the upgrade, or left as it is.
   check_existing_installation || return 0
 
   print_banner
@@ -300,13 +308,50 @@ main() {
   if [[ "$DRY_RUN" == "true" ]]; then
     info "Dry run: nothing was changed"
   else
-    info ""
-    if [[ "$PACKAGE_VARIANT" == "agent-harbor-fs" ]]; then
-      info "Agent Harbor (${PACKAGE_VARIANT}) installed. Run 'agentharborfs-fuse --help' for its options."
-    else
-      info "Agent Harbor (${PACKAGE_VARIANT}) installed. Run 'ah --help' to get started."
-    fi
+    print_completion_message "$(detect_os)"
   fi
+}
+
+# print_completion_message FAMILY: what to do next. On Linux, the agent-harbor
+# and agent-harbor-cli packages install the snapshot daemon as a
+# socket-activated systemd pair whose socket admits the agent-harbor group,
+# which the package creates empty; the steps are the ones the package's
+# postinstall prints (packaging/nfpm/scripts/postinstall.sh). Alpine runs no
+# systemd, so the step is left out there.
+print_completion_message() {
+  local family="$1" n=1
+  info ""
+  if [[ "$PACKAGE_VARIANT" == "agent-harbor-fs" ]]; then
+    info "Agent Harbor (${PACKAGE_VARIANT}) installed. Run 'agentharborfs-fuse --help' for its options."
+    return 0
+  fi
+  if [[ "$family" == "darwin" ]]; then
+    info "Agent Harbor (${PACKAGE_VARIANT}) installed. Run 'ah --help' to get started."
+    return 0
+  fi
+  printf '%s\n' \
+    "╭─────────────────────────────────────────╮" \
+    "│  Agent Harbor installation complete! ✅  │" \
+    "╰─────────────────────────────────────────╯" \
+    "" \
+    "Next steps:"
+  if [[ "$family" != "alpine" ]]; then
+    # shellcheck disable=SC2016 # $USER is for the user's shell to expand
+    printf '%s\n' \
+      "  ${n}. Let yourself use the snapshot daemon, and enable its socket:" \
+      '     sudo gpasswd -a "$USER" agent-harbor' \
+      "     sudo systemctl enable --now ah-fs-snapshots-daemon.socket" \
+      ""
+    n=$((n + 1))
+  fi
+  printf '%s\n' \
+    "  ${n}. Run onboarding wizard:" \
+    "     ah onboard" \
+    "" \
+    "  $((n + 1)). Launch TUI dashboard:" \
+    "     ah tui" \
+    "" \
+    "For help: ah --help"
 }
 
 # Execute main with all arguments
