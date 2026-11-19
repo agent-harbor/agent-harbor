@@ -360,6 +360,32 @@ pub fn served_directories(
     )
 }
 
+/// The host's own configuration layers (system, user, environment), from which
+/// an executor reads `enrollment.workspace-roots` and the guest-session
+/// runtime's keys (`enrollment.session-runtime`, `[enrollment.guest]`).
+///
+/// Never a workspace's or a repository's: the daemon is shared by every
+/// session it serves, so the directory it happened to be started in (whose
+/// workspace file [`crate::config::load_config`] would merge) must not decide
+/// which directories it serves or where its sessions run (Batch K2c-2; the
+/// review of K2c-1 found both keys readable from a workspace file). A
+/// configuration that cannot be loaded reads as empty, with an error logged,
+/// so every key takes its default.
+pub fn host_configuration() -> serde_json::Value {
+    match crate::config::load_host_config() {
+        Ok(config) => config.resolved_json,
+        Err(error) => {
+            tracing::error!(
+                component = "executor-workspace",
+                error = %format!("{error:#}"),
+                "could not load the host configuration; enrollment.workspace-roots and the \
+                 guest-session runtime's keys read as unset"
+            );
+            serde_json::Value::Null
+        }
+    }
+}
+
 /// The policy an enrollment daemon serves hosted workspaces under
 /// (`specs/Executor-Enrollment.md` §6.9, "Workspace roots").
 ///
@@ -379,9 +405,7 @@ pub fn served_directories(
 /// servable.
 pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
     let mut policy = WorkspaceRootPolicy::default();
-    let resolved_config = crate::config::load_config(None, None, None)
-        .map(|config| config.resolved_json)
-        .unwrap_or(serde_json::Value::Null);
+    let resolved_config = host_configuration();
     let (identity_home, sessions_run_as_another_identity) =
         crate::server::in_vm_local_services::default_session_identity_home();
     let environment = std::env::var_os(WORKSPACE_ROOTS_ENV);

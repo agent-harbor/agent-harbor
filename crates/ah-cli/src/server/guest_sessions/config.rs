@@ -169,30 +169,23 @@ pub fn guest_runtime_config_from(config: &serde_json::Value) -> GuestRuntimeConf
 pub fn configured() -> (SessionRuntime, GuestRuntimeConfig) {
     static DECIDED: std::sync::OnceLock<(SessionRuntime, GuestRuntimeConfig)> =
         std::sync::OnceLock::new();
-    DECIDED.get_or_init(read_configured).clone()
+    DECIDED.get_or_init(read_host).clone()
 }
 
-/// [`configured`]'s one read.
+/// [`configured`]'s one read, uncached: the runtime and the guest settings
+/// the override variable and the host's own configuration layers select.
 ///
-/// A configuration that cannot be loaded reads as unset, exactly as the
-/// daemon's other host keys do (`enrollment.workspace-roots`,
-/// `[enrollment] state-dir`), so a personal, BYO or operator host with a
-/// broken file keeps today's behaviour. A guest-mode host therefore names its
-/// runtime with [`SESSION_RUNTIME_ENV`] as well (the NixOS module does), which
-/// no configuration file can break, and the failure is logged as an error.
-fn read_configured() -> (SessionRuntime, GuestRuntimeConfig) {
-    let config = match crate::config::load_config(None, None, None) {
-        Ok(config) => config.resolved_json,
-        Err(error) => {
-            tracing::error!(
-                component = "guest-sessions",
-                error = %format!("{error:#}"),
-                "could not load the host configuration; enrollment.session-runtime reads as \
-                 unset (host) unless AH_EXECUTOR_SESSION_RUNTIME names it"
-            );
-            serde_json::Value::Null
-        }
-    };
+/// Read from the host's layers only ([`crate::server::executor_workspace::host_configuration`]):
+/// a workspace file in the directory the daemon was started in never decides
+/// where its sessions run. A configuration that cannot be loaded reads as
+/// unset, exactly as the daemon's other host keys do
+/// (`enrollment.workspace-roots`, `[enrollment] state-dir`), so a personal,
+/// BYO or operator host with a broken file keeps today's behaviour. A
+/// guest-mode host therefore names its runtime with [`SESSION_RUNTIME_ENV`]
+/// as well (the NixOS module does), which no configuration file can break,
+/// and the failure is logged as an error.
+pub fn read_host() -> (SessionRuntime, GuestRuntimeConfig) {
+    let config = crate::server::executor_workspace::host_configuration();
     let environment = std::env::var_os(SESSION_RUNTIME_ENV);
     let runtime = session_runtime_from(environment.as_deref(), &config);
     tracing::info!(
