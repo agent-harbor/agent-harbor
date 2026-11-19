@@ -1,0 +1,142 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# OCI Resource Manager schema of the Agent Harbor OSS hub stack:
+# https://docs.oracle.com/en-us/iaas/Content/ResourceManager/Concepts/terraformconfigresourcemanager_topic-schema.htm
+# The variables are those of main.tf.
+title: Agent Harbor OSS fleet hub
+description: Deploys a self-hosted Agent Harbor hub on one compute instance with a separate Block Volume for its state.
+schemaVersion: 1.1.0
+version: '1.0.0'
+locale: en
+
+variableGroups:
+  - title: Placement
+    variables:
+      - ${compartment_ocid}
+  - title: Compute
+    variables:
+      - ${shape}
+      - ${ocpus}
+      - ${memory_in_gbs}
+      - ${data_volume_size_gb}
+      - ${image_ocid}
+  - title: Access
+    variables:
+      - ${ssh_public_key}
+      - ${ssh_source_cidr}
+  - title: TLS (optional)
+    variables:
+      - ${public_domain}
+      - ${acme_email}
+      - ${tls_mode}
+      - ${tls_extra_sans}
+  - title: Hidden
+    visible: false
+    variables:
+      - ${region}
+
+variables:
+  region:
+    type: oci:identity:region:name
+    title: Region
+    required: true
+  compartment_ocid:
+    type: oci:identity:compartment:id
+    title: Compartment
+    description: The compartment the hub's network, instance and volume are created in.
+    required: true
+  shape:
+    type: enum
+    title: Shape
+    description: VM.Standard.A1.Flex is arm64 and Always Free compatible (2-4 OCPUs, 12-24 GiB); VM.Standard.E4.Flex is x86_64.
+    enum:
+      - VM.Standard.E4.Flex
+      - VM.Standard.A1.Flex
+    default: VM.Standard.E4.Flex
+    required: true
+  ocpus:
+    type: integer
+    title: OCPUs
+    minimum: 1
+    maximum: 64
+    default: 2
+    required: true
+  memory_in_gbs:
+    type: integer
+    title: Memory (GiB)
+    minimum: 1
+    maximum: 1024
+    default: 12
+    required: true
+  data_volume_size_gb:
+    type: integer
+    title: Data volume size (GB)
+    description: Block Volume mounted at /var/lib/ah. It is kept when the instance is terminated.
+    minimum: 50
+    default: 100
+    required: true
+  image_ocid:
+    type: string
+    title: Image OCID (optional)
+    description: Leave empty to use the agent-harbor-oss-hub image for the shape's architecture in the compartment.
+    pattern: "^(ocid1\\.image\\.[A-Za-z0-9._-]+)?$"
+    required: false
+  ssh_public_key:
+    type: oci:core:ssh:publickey
+    title: SSH public key
+    description: Break-glass access as user opc, and the creator credential of the hub's first-boot payload.
+    required: true
+  ssh_source_cidr:
+    type: string
+    title: SSH source CIDR
+    description: The address range SSH (TCP 22) is open to. Use your own address, for example 203.0.113.7/32.
+    pattern: '^[0-9a-fA-F.:]+/[0-9]{1,3}$'
+    required: true
+  public_domain:
+    type: string
+    title: Public domain (optional)
+    description: A DNS name that resolves to the hub's public address; the hub then obtains a Let's Encrypt certificate (needs the ACME email).
+    pattern: '^([A-Za-z0-9.-]+)?$'
+    required: false
+  acme_email:
+    type: string
+    title: ACME contact email
+    description: Required when a public domain is given.
+    pattern: '^([A-Za-z0-9._+-]+@[A-Za-z0-9.-]+)?$'
+    required: false
+  tls_mode:
+    type: enum
+    title: TLS mode
+    description: auto chooses custom files, else the public domain (ACME), else the internal CA.
+    enum:
+      - auto
+      - acme
+      - internal-ca
+      - custom
+    default: auto
+    required: true
+  tls_extra_sans:
+    type: string
+    title: Extra certificate names (optional)
+    description: Comma-separated addresses and names the internal-CA certificate must cover. OCI assigns the public address after launch, so add a reserved public IP here if the certificate must cover it.
+    pattern: '^([A-Za-z0-9.:_-]+(,[A-Za-z0-9.:_-]+)*)?$'
+    required: false
+
+outputs:
+  public_ip:
+    type: string
+    title: Public IP
+  hub_url:
+    type: link
+    title: Hub URL
+  data_volume:
+    type: string
+    title: Data volume
+
+outputGroups:
+  - title: Hub
+    outputs:
+      - ${public_ip}
+      - ${hub_url}
+      - ${data_volume}
