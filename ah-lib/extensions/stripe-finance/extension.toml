@@ -16,8 +16,6 @@
 # - [[trigger_adapters]]: the `Stripe-Signature` webhook waits on decision L
 #   (where deliveries are received and which process holds the signing
 #   secret), which may add a field to the adapter.
-# - a `service` key on [[credentials]]: decision H. Until it lands the vault
-#   entry is found by the credential name alone.
 #
 # Until credential brokering lands (M7d), a launch refuses this connector in
 # its default `write-gated` mode because its credential would reach the
@@ -41,6 +39,7 @@ args = ["stripe", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "stripe-restricted-key"
+service = "stripe"
 kind = "api_key"
 scopes = [
   "balance:read",

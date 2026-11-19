@@ -19,6 +19,7 @@ import { richFeedbackRequests } from '../../stories/fixtures/feedback';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
+import type { SessionEvent } from '@agent-harbor/rest-client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -81,6 +82,10 @@ function renderPage(
   ));
   return { navigated, history, vm: () => vm! };
 }
+
+// The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
+// hand-written events it replaced.
+vi.setConfig({ testTimeout: 30_000 });
 
 describe('the task details top bar', () => {
   it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
@@ -319,7 +324,7 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
     // The feed's rows (the starting point leads them, outside the rows).
     const cards = [
       ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
-    ];
+    ].filter(card => !card.parentElement?.closest('[data-testid="activity-card"]'));
     const senders = cards.map(
       card => card.querySelector('[data-testid="card-sender"]')?.textContent,
     );
@@ -330,13 +335,38 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
         expect(card.querySelector('[data-testid="card-sender"]')?.textContent).toBe('Opus 4.7');
       }
     }
-    // Alternating tint, as in c09a6c019.
+    // Alternating tint (as in c09a6c019): by the card's index in the
+    // timeline, which also counts the rows drawn without an activity card, so
+    // over a recorded run both kinds of row show.
     const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
-    expect(tinted.slice(0, 4)).toEqual([true, false, true, false]);
+    expect(tinted).toContain(true);
+    expect(tinted).toContain(false);
   });
 
   it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
-    renderPage({ ...defaultTaskDetailsFixture(), centerView: 'activity' });
+    // The recorded runs carry no per-stage byte counts (the command tracer is
+    // off in a bare recording): the pipeline is this test's own event.
+    const base = defaultTaskDetailsFixture();
+    renderPage({
+      ...base,
+      centerView: 'activity',
+      events: [
+        {
+          type: 'tool_execution',
+          sessionId: base.session.id,
+          tool_name: 'bash',
+          tool_args: { command: "cat src/auth/oauth2.ts | grep -n 'async' | head -5" },
+          tool_output: '4:export async function authenticate(config: AuthConfig) {',
+          exit_code: 0,
+          pipeline_stages: [
+            { command: 'cat', exit_code: 0, output_bytes: 1240, skipped: false },
+            { command: 'grep', exit_code: 0, output_bytes: 186, skipped: false },
+            { command: 'head', exit_code: 0, output_bytes: 186, skipped: false },
+          ],
+          ts: '2026-01-26T10:24:10Z',
+        } as SessionEvent,
+      ],
+    });
     const feed = await screen.findByTestId('activity-timeline-scroll-container');
     const pipeline = await waitFor(() => {
       const found = within(feed)
@@ -364,11 +394,16 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
       ).toEqual(['GUI', 'TUI', 'RAW LLM']),
     );
     const center = within(row).getByTestId('instructions-center');
+    // The TUI session viewer's order: model · spend · context · halts
+    // prevented · changes recorded.
     const order = [
       tabs,
       within(center).getByTestId('usage-model'),
       await within(center).findByTestId('status-chip-cost'),
+      await within(center).findByTestId('status-chip-rate'),
       await within(center).findByTestId('status-chip-context'),
+      await within(center).findByTestId('usage-halts'),
+      await within(center).findByTestId('usage-changes'),
       within(row).getByTestId('composer-attach'),
       within(row).getByTestId('composer-record'),
       within(row).getByTestId('submit-button'),
@@ -379,27 +414,91 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         `element ${i} precedes element ${i + 1}`,
       ).toBeTruthy();
     }
-    // One rounded chip: model | spend | context pie; the rate is in the popup.
+    // One rounded chip: model | spend | rate | context pie. The spend and its
+    // rate apart, in the TUI's formats.
     const group = within(center).getByTestId('usage-chip-group');
     expect(group.className).toContain('rounded-full');
-    expect(within(group).queryByTestId('status-chip-rate')).toBeNull();
+    expect(within(group).getByTestId('status-chip-cost').textContent).toMatch(/^~?\$[\d,]+\.\d\d$/);
+    expect(within(group).getByTestId('status-chip-rate').textContent).toMatch(
+      /^~?\$[\d,]+\.\d\d\/h$/,
+    );
     // The context is a pie; its figure is the tooltip.
     const context = within(group).getByTestId('status-chip-context');
     expect(within(context).getByTestId('context-pie')).toBeTruthy();
     expect(context.getAttribute('title')).toMatch(/% ctx$/);
     expect(context.textContent).toBe('');
-    // The group is dropped on a narrow card, the halts chip before it (container queries).
+    // Squeezed, the changes recorded go first (below 960 px of card), then
+    // the halts (740 px), the spending rate (600 px) and the whole group
+    // (540 px): container queries, each where the group's next item no longer
+    // fits beside the view switch and the composer's buttons (measured with
+    // the default story's figures).
     expect(center.className).toContain('hidden');
     expect(center.className).toContain('@min-[540px]:flex');
+    expect(within(group).getByTestId('status-chip-rate').className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['hidden', '@min-[600px]:inline-flex']),
+    );
     expect(row.className).toContain('flex-nowrap');
-    // The halts prevented are the group's, not the status bar's.
     const halts = await within(row).findByTestId('usage-halts');
-    expect(halts.className).toContain('@min-[680px]:flex');
-    expect(halts.textContent).toContain('2 halts prevented');
-    expect(
-      screen.getByTestId('task-details-status-bar').querySelector('[data-testid^="status-chip-"]'),
-    ).toBeNull();
-    expect(screen.getByTestId('task-details-status-bar').textContent).not.toContain('halts');
+    expect(halts.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['hidden', '@min-[740px]:flex']),
+    );
+    const changes = await within(row).findByTestId('usage-changes');
+    expect(changes.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['hidden', '@min-[960px]:flex']),
+    );
+    // No symbol before either count (the operator, 2026-11-19), as the TUI.
+    expect(halts.textContent!.trim()).toBe('2 halts prevented');
+    expect(changes.textContent!.trim()).toBe('3 changes recorded · 144 MB');
+    // The halts and the changes are the group's, not the status bar's.
+    const status = screen.getByTestId('task-details-status-bar');
+    expect(status.querySelector('[data-testid^="status-chip-"]')).toBeNull();
+    expect(status.querySelector('[data-testid^="task-health-chip-"]')).toBeNull();
+    expect(status.textContent).not.toContain('halts');
+    expect(status.textContent).not.toContain('recorded');
+  });
+
+  it('shows the changes recorded as the TUI does: at 0 while the session takes snapshots, never when it takes none', async () => {
+    renderPage(defaultTaskDetailsFixture({ recordedChanges: { snapshots: [] } }));
+    const row = await screen.findByTestId('instructions-bottom-row');
+    const changes = await within(row).findByTestId('usage-changes');
+    expect(changes.textContent).toContain('0 snapshots recorded');
+    cleanup();
+    renderPage(
+      defaultTaskDetailsFixture({ recordedChanges: { snapshots: [], snapshotsDisabled: true } }),
+    );
+    const off = await screen.findByTestId('instructions-bottom-row');
+    await within(off).findByTestId('usage-halts');
+    expect(within(off).queryByTestId('usage-changes')).toBeNull();
+  });
+
+  it("keeps the composer buttons' box in every view; Watch only takes it in the TUI view", async () => {
+    // The pixel check (the group's box equal in the three views at 1280 px)
+    // runs in a browser; here: the box is never removed, only hidden.
+    for (const centerView of ['activity', 'terminal', 'raw-llm'] as const) {
+      renderPage({ ...defaultTaskDetailsFixture(), centerView });
+      const row = await screen.findByTestId('instructions-bottom-row');
+      const slot = within(row).getByTestId('instructions-composer-slot');
+      const buttons = within(slot).getByTestId('instructions-composer-buttons');
+      // Attach, voice, launch options and Go: in the layout in every view.
+      for (const id of ['composer-attach', 'composer-record', 'options-button', 'submit-button']) {
+        expect(within(buttons).getByTestId(id), `${centerView}: ${id}`).toBeTruthy();
+      }
+      const hidden = centerView !== 'activity';
+      expect(buttons.className.split(/\s+/).includes('invisible'), centerView).toBe(hidden);
+      expect(buttons.getAttribute('aria-hidden'), centerView).toBe(hidden ? 'true' : null);
+      const watch = within(row).queryByTestId('terminal-watch-only-toggle');
+      if (centerView === 'terminal') {
+        expect(watch).toBeTruthy();
+        expect(within(slot).getByTestId('instructions-collapsed-controls').contains(watch)).toBe(
+          true,
+        );
+        // Not beside the view switch any more.
+        expect(within(row).getByTestId('center-view-switch').contains(watch)).toBe(false);
+      } else {
+        expect(watch).toBeNull();
+      }
+      cleanup();
+    }
   });
 
   it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
@@ -522,7 +621,10 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     const host = await screen.findByTestId('instructions-card-host');
     await waitFor(() => expect(host.hasAttribute('data-collapsed')).toBe(true));
     expect(within(host).queryByTestId('instructions-input')).toBeNull();
-    expect(within(host).queryByTestId('submit-button')).toBeNull();
+    // The composer's buttons keep their box, hidden (the group keeps its x).
+    expect(within(host).getByTestId('instructions-composer-buttons').className).toContain(
+      'invisible',
+    );
     expect(within(host).getByTestId('center-view-tabs')).toBeTruthy();
     fireEvent.click(within(host).getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(within(host).getByTestId('instructions-input')).toBeTruthy());
@@ -566,6 +668,44 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
       expect(screen.queryByTestId('feedback-request-fb-rotation-window')).toBeNull(),
     );
     expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
+  });
+
+  it('names each row "Question" ("Notice" for information), who asks and the title, as the opened form does', async () => {
+    const base = defaultTaskDetailsFixture();
+    const notice = {
+      ...base.feedback![0]!,
+      id: 'fb-notice',
+      type: 'information',
+      question: 'The staging database was reset.',
+    } as NonNullable<typeof base.feedback>[number];
+    renderPage({ ...base, feedback: [...base.feedback!, notice] });
+    const rows = await screen.findByTestId('feedback-requests');
+    expect(rows.getAttribute('aria-label')).toBe('Questions');
+    expect(rows.textContent).not.toMatch(/feedback/i);
+    const kind = (id: string) => screen.getByTestId(`feedback-request-kind-${id}`).textContent;
+    expect(kind('fb-rotation-window')).toBe('Question');
+    expect(kind('fb-token-store')).toBe('Question');
+    expect(kind('fb-notice')).toBe('Notice');
+    const asker = screen.getByTestId('feedback-request-asker-fb-rotation-window').textContent!;
+    expect(asker.length).toBeGreaterThan(0);
+    const row = screen.getByTestId('feedback-request-fb-rotation-window');
+    // The kind, then who asks, then the title.
+    expect(row.textContent!.indexOf('Question')).toBeLessThan(row.textContent!.indexOf(asker));
+    expect(row.textContent!.indexOf(asker)).toBeLessThan(
+      row.textContent!.indexOf('How long may a rotated refresh token'),
+    );
+    fireEvent.click(row);
+    const header = within(
+      screen.getByTestId('feedback-request-form-fb-rotation-window'),
+    ).getByTestId('feedback-response-kind');
+    expect(header.textContent).toBe(`Question · ${asker}`);
+    fireEvent.click(row);
+    fireEvent.click(screen.getByTestId('feedback-request-fb-notice'));
+    expect(
+      within(screen.getByTestId('feedback-request-form-fb-notice')).getByTestId(
+        'feedback-response-kind',
+      ).textContent,
+    ).toBe(`Notice · ${asker}`);
   });
 
   it('keeps the form open and says why when the answer is not recorded', async () => {
@@ -612,15 +752,16 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     const buttons = within(form).getAllByTestId('feedback-attachment-fullscreen');
     expect(buttons).toHaveLength(2);
     fireEvent.click(buttons[1]!);
-    const box = await screen.findByTestId('image-lightbox');
-    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('2 / 2');
+    const box = await screen.findByTestId('feedback-fullscreen');
+    expect(within(box).getByTestId('feedback-fullscreen-position').textContent).toBe('2 / 2');
     fireEvent.keyDown(document, { key: 'ArrowRight' });
-    expect(within(box).getByTestId('image-lightbox-position').textContent).toBe('1 / 2');
-    expect(within(box).getByTestId('image-lightbox-image').getAttribute('alt')).toBe(
+    expect(within(box).getByTestId('feedback-fullscreen-position').textContent).toBe('1 / 2');
+    expect(within(box).getByTestId('feedback-fullscreen-caption').textContent).toBe(
       'Mockup A: passkey first',
     );
+    expect(within(box).getByTestId('feedback-fullscreen-option').textContent).toBe('Passkey first');
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByTestId('image-lightbox')).toBeNull();
+    expect(screen.queryByTestId('feedback-fullscreen')).toBeNull();
     // The request's form stays open behind it.
     expect(screen.getByTestId('feedback-request-form-fb-signin-mockup')).toBeTruthy();
   });
@@ -817,7 +958,7 @@ describe('the task details status bar', () => {
     }
     expect(within(header).queryByTestId('task-details-starting-point-summary')).toBeNull();
     expect(status.className).toContain('h-8');
-    // No halts and no snapshots in the fixture: neither chip.
+    // The halts and the changes recorded are the instructions card's: neither chip here.
     expect(within(status).queryByTestId('task-health-chip-halts-prevented')).toBeNull();
     expect(within(status).queryByTestId('task-health-chip-changes-recorded')).toBeNull();
   });
@@ -849,8 +990,12 @@ describe('the Terminal view download', () => {
       reader.onload = () => resolve(String(reader.result));
       reader.readAsText(blobs[0]!);
     });
-    expect(text).toContain('$ npx vitest run tests/auth.test.ts');
-    expect(text.endsWith('Tests  12 passed (12)\n')).toBe(true);
+    // The recorded run's terminal, as text (the default recording's lines).
+    const lines = defaultTaskDetailsFixture().terminalLines ?? [];
+    expect(lines.join('').trim()).not.toBe('');
+    const last = [...lines].reverse().find(line => line.trim() !== '')!;
+    expect(text).toContain(lines.find(line => line.trim() !== '')!);
+    expect(text.trimEnd().endsWith(last.trimEnd())).toBe(true);
   });
 
   it('says so when the terminal recorded no text', async () => {

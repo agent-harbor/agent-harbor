@@ -187,6 +187,25 @@ The hosted service at [agent-harbor.com](https://agent-harbor.com) employs **Tru
 If you prefer to run your own infrastructure, we also provide ready-to-use cloud images for the **self-hosted Agent Harbor OSS edition**, which is well suited for a single organization:
 
 - **Prepared Cloud Images** on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, and **Oracle Cloud Infrastructure (OCI)**.
+- **1-Click launchers** (the images and release artifacts behind the _(provisional)_ links are not published yet; the templates are in [`packaging/cloud-launchers/`](./packaging/cloud-launchers/)). Full guide and per-cloud Terraform quickstarts: [`docs/guides/self-hosted-cloud-launchers.md`](./docs/guides/self-hosted-cloud-launchers.md).
+
+  | Cloud           | Launch _(provisional)_                                                                                                                                                                                                                    | Template                                                                                 |
+  | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+  | AWS             | [Launch Stack](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?stackName=agent-harbor-hub&templateURL=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fcloudformation.yaml) | [`aws/cloudformation.yaml`](./packaging/cloud-launchers/aws/cloudformation.yaml)         |
+  | Google Cloud    | [Open in Cloud Shell](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor&cloudshell_workspace=packaging%2Fcloud-launchers%2Fterraform%2Fgcp)                     | [`gcp/deployment.yaml`](./packaging/cloud-launchers/gcp/deployment.yaml)                 |
+  | Microsoft Azure | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fazuredeploy.json)                                                       | [`azure/azuredeploy.json`](./packaging/cloud-launchers/azure/azuredeploy.json)           |
+  | Oracle Cloud    | [Deploy to Oracle Cloud](https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https%3A%2F%2Fgithub.com%2Fagent-harbor%2Fagent-harbor%2Freleases%2Flatest%2Fdownload%2Fstack.zip)                                                 | [`oci/main.tf`](./packaging/cloud-launchers/oci/main.tf)                                 |
+  | Hetzner Cloud   | `launch-hcloud.sh` or Terraform                                                                                                                                                                                                           | [`hetzner/launch-hcloud.sh`](./packaging/cloud-launchers/hetzner/launch-hcloud.sh)       |
+  | DigitalOcean    | Marketplace listing not submitted yet; Terraform                                                                                                                                                                                          | [`digitalocean/packer.pkr.hcl`](./packaging/cloud-launchers/digitalocean/packer.pkr.hcl) |
+
+  Terraform quickstart (every cloud has a module under [`packaging/cloud-launchers/terraform/`](./packaging/cloud-launchers/terraform/); AWS shown):
+
+  ```bash
+  cd packaging/cloud-launchers/terraform/aws
+  terraform init && terraform apply -var vpc_id=vpc-0123456789abcdef0 -var subnet_id=subnet-0123456789abcdef0 \
+    -var ssh_cidr=203.0.113.7/32 -var "ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
+  ```
+
 - **Docker Compose, Kubernetes, or NixOS / ReproOS modules**.
 - **Direct CLI Server**:
 

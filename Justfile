@@ -6057,9 +6057,9 @@ replay-mock-agent-sessions:
 # (GUI activity feed, TUI terminal replay, RAW LLM traffic) by running scenario
 # files through `ah agent record` with the real codex/claude CLI on the mock
 # LLM. Uses the prebuilt `ah` and its `llm-api-proxy`; no cargo build, no
-# provider credentials. Output: webui/app/src/stories/fixtures/recorded/<name>/
-# (see its README.md). With no names, records every fixture.
-[doc('Regenerate recorded WebUI fixtures: just record-webui-fixtures [name...]')]
+# provider credentials. Output: target/webui-recordings/manual/<name>/
+# (webui/app/src/stories/fixtures/recorded/README.md). With no names, records every recordable scenario.
+[doc('Record WebUI scenario recordings (the ah-recording plugin runs it on a cache miss): just record-webui-fixtures [name...]')]
 record-webui-fixtures *names:
     scripts/record-webui-fixtures.sh {{names}}
 

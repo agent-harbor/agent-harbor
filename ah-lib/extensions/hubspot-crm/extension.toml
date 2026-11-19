@@ -25,7 +25,6 @@
 #   connector credential is brokered.
 # - [[trigger_adapters]]: the `X-HubSpot-Signature-v3` webhook waits on
 #   decision L.
-# - a `service` key on [[credentials]]: decision H.
 #
 # Until credential brokering lands (M7d), a launch refuses this connector
 # because its credential would reach the sandbox in cleartext (operator
@@ -48,6 +47,7 @@ args = ["hubspot", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "hubspot-oauth"
+service = "hubspot"
 kind = "oauth_subscription"
 scopes = [
   "crm.objects.contacts.read",
