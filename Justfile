@@ -6049,6 +6049,16 @@ test-mock-agent-integration:
 replay-mock-agent-sessions:
     tests/tools/mock-agent/replay-recording.sh
 
+# Record REAL session data for the WebUI task page's Storybook stand-ins
+# (GUI activity feed, TUI terminal replay, RAW LLM traffic) by running scenario
+# files through `ah agent record` with the real codex/claude CLI on the mock
+# LLM. Uses the prebuilt `ah` and its `llm-api-proxy`; no cargo build, no
+# provider credentials. Output: webui/app/src/stories/fixtures/recorded/<name>/
+# (see its README.md). With no names, records every fixture.
+[doc('Regenerate recorded WebUI fixtures: just record-webui-fixtures [name...]')]
+record-webui-fixtures *names:
+    scripts/record-webui-fixtures.sh {{names}}
+
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:
     tests/tools/mock-agent/replay-recording.sh --latest

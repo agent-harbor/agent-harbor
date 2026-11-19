@@ -242,7 +242,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Create Key Form Modal */}
       <Show when={showCreateForm()}>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div class="popup-surface w-full max-w-md rounded-xl p-6">
             <h3 class="text-lg font-medium text-heading">Create New API Key</h3>
 
@@ -299,7 +299,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* New Key Display Modal */}
       <Show when={newKey()}>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div class="popup-surface w-full max-w-lg rounded-xl p-6">
             <div class="flex items-start">
               <div class="flex h-10 w-10 items-center justify-center rounded-full bg-green-900/30">
@@ -420,7 +420,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Revoke Confirmation Modal */}
       <Show when={keyToRevoke()}>
-        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div class="popup-surface w-full max-w-md rounded-xl p-6">
             <div class="flex items-start">
               <div class="flex h-10 w-10 items-center justify-center rounded-full bg-red-900/30">

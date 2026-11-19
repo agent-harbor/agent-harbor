@@ -158,7 +158,7 @@ export const Footer = (props: FooterProps = {}) => {
     <footer
       class={`
         grid h-8 min-w-0 flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-4
-        border-t border-bdr/60 bg-surface-card px-3 font-mono text-[9px] text-muted sm:px-4
+        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-[9px] text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"

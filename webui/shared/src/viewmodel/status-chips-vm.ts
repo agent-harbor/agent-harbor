@@ -218,6 +218,21 @@ export interface CostPopup {
   notes: string[];
 }
 
+/** The heading of the cost popup's per-model breakdown. */
+export const BY_MODEL_HEADING = 'By model';
+
+/**
+ * The cost popup without its own per-model breakdown, for a page that shows
+ * one per-model table of its own (the main session and the sub-agents,
+ * TDP-AREQ24), so the popup never has two per-model sections that disagree.
+ */
+export function withoutByModel(popup: CostPopup): CostPopup {
+  return {
+    ...popup,
+    breakdowns: popup.breakdowns.filter(section => section.heading !== BY_MODEL_HEADING),
+  };
+}
+
 function figureName(figure: CostFigure): string {
   return figure === 'real' ? 'Real cost' : 'API-equivalent cost';
 }
@@ -345,7 +360,7 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
       history: [...history],
     },
     breakdowns: [
-      groupRows('By model', summary.cost.byModel, shown, summary),
+      groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary),
       groupRows('By role', summary.cost.byRole, shown, summary, roleLabel),
       {
         heading: 'By token kind (API-equivalent)',
