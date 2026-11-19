@@ -365,6 +365,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractGrants,
             ContractLaunchSlot,
             ContractLlmPolicy,
+            ContractContraction,
             ExecutionContract,
             ExecutionContractRecord,
             PutBindingBudgetRequest,

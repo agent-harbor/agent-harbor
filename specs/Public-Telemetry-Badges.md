@@ -38,8 +38,10 @@ unassisted or third-party activity on a Git forge:
    2026-11-19): a request counts as merged when an Agent Harbor session's checkout shows its
    head on the request's target branch, or on the repository's default branch when the target
    is unknown (§1 item 5, "Merges observed in Git"; operator decision 2026-11-19), with no
-   GitHub App or webhook involved. That observation only marks a request **already recorded by
-   an Agent Harbor session**, at a head a session of the same user produced or saw. When a user
+   GitHub App or webhook involved; the daemon's periodic detector (☐ planned, §1 item 5,
+   "Periodic detection") makes the same observation from its own fetch of the remote. That
+   observation only marks a request **already recorded by an Agent Harbor session**, at a head a
+   session of the same user produced or saw. When a user
    optionally connects the Agent Harbor GitHub App or GitLab integration, webhook events
    (`pull_request` / `merge_request`) additionally mark such a request forge-verified, again
    strictly as a confirmation over PRs and commit SHAs already recorded by an Agent Harbor
@@ -329,6 +331,19 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
        request the owner's sessions recorded, at a head they produced or saw (§2 item 2), and a
        user who wants forge-confirmed merges alone sets `require_forge_verified_commits`
        (§ "Configuration Schema").
+     - **Periodic detection** (☐ planned, badge milestone M6; approved 2026-11-19 by operator,
+       relayed by fm-mgr). Besides the finalization check, the daemon (and a single-tenant
+       server) runs the same checks periodically as a consumer of the
+       [repository state fetcher](Repository-State-Fetcher.md#badge-merge-detection-public-telemetry-badges-m6-the-periodic-detector),
+       so a request merged after its last session ended is observed within one fetch interval
+       instead of at the next finalization that happens to look. The candidates are the same open
+       requests, of the owners of the sessions recorded on that machine, folded the same way. `D`
+       is chosen by the same rule and the same function (`deciding_commit`): the recorded target
+       branch, else the default branch, read from the fetcher's model of the remote (what its last
+       round confirmed) instead of a checkout's remote-tracking refs. The checks run in the
+       fetcher's mirror, with the session's checkout as a transient alternate when the head is only
+       there. Such an observation belongs to no session; §2 item 2, "Session-less merge
+       observations", says where it is recorded.
 
 6. **Deep research briefs** (`ah ask --deep-research`, which `ah research` delegates to): when
    the run is inside a recorded Agent Harbor session — the recorder's IPC endpoint is in its
@@ -451,6 +466,19 @@ or `/finalize`:
      owner's sessions at materialization), the merge observations are written after every
      commit and request observation, so one finds the row of a request that another session of
      the set opened.
+   - **Session-less merge observations** (☐ planned, badge milestone M6; operator decision
+     2026-11-19, option (a), relayed by fm-mgr). A merge the periodic detector observes (§1
+     item 5, "Periodic detection") is not a session event and is recorded in no session's
+     recording. It carries the fields of `SessionPullRequestMergeObserved` without
+     `session_id`: `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and
+     `timestamp` (when the fetch round that showed the merge confirmed it). The daemon applies it
+     to its own ledger through the update-only rule above, for the owner whose request it was a
+     candidate for. Where that user's badge ledger is on another server (the hosted plane, or the
+     server the user's sessions upload their recordings to), the daemon sends it there with
+     `POST /api/v1/user/badge-observations` (§ "HTTP Endpoints & Caching Contract", item 4) under
+     the user's own credential, and that server applies the same rule to the caller's own rows
+     only. A delivery that fails is retried later; the rule is idempotent, so a repeat changes
+     nothing. It carries no repository, branch or remote name, no URL and no patch id.
    - **Organization of a row**: each commit and request row records the organization it is
      counted under (`org_id`): that of the session that first observed it. A row whose
      organization no longer feeds the user's badge (§ "Badge Scope Across Organizations"), or
@@ -757,9 +785,10 @@ hold a look-alike of another's badge address, and the handle is always one URL p
    `wip` or `Fix typo` is recovered by hashing it, so a message digest is never in any public
    output, response header, error body or `ETag` input either.
    A request's base branch name (`SessionPullRequestBaseBranch`, §1) is private data too: it is
-   kept in the owner's session events, read only by the finalization's merge check, and never
-   in any public output, response header, error body or `ETag` input, nor in the merge
-   observation or the ledger.
+   kept in the owner's session events, read only by the merge checks (the finalization's, and
+   the daemon's periodic detector, ☐ planned), and never in any public output, response header,
+   error body or `ETag` input, nor in a merge observation, `POST /api/v1/user/badge-observations`
+   or the ledger.
 
 ---
 
@@ -876,6 +905,32 @@ milestone.
   refused with `403` unless the caller is an administrator of that organization (role `owner`,
   `admin` or `platform_admin`, or a role granting the executor-management permission: the
   gate configuration changes use).
+
+### 4. `POST /api/v1/user/badge-observations`
+
+☐ Planned (badge milestone M6; the route is the operator's decision of 2026-11-19, option (a),
+relayed by fm-mgr). The authenticated route by which a daemon delivers its periodic detector's
+session-less merge observations (§2 item 2, "Session-less merge observations") to a badge
+ledger on this server.
+
+- **Caller**: a user credential (the `ah login` session or a user API key). A session-scoped
+  recording token (`AhRecordingToken`) or an SDK token is refused with `403`, as is a
+  multi-tenant request that names no user. On a single-user installation the principal is the
+  local owner, as in §2 item 2 "Who the user is".
+- **Body**: `{"observations": [ … ]}`, each observation an object with exactly
+  `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and `timestamp`: at
+  most 256 observations and 64 KiB; `repo_fingerprint` 64 lowercase hex characters, `head_sha` 40 or 64, `forge_kind` and `evidence` from their
+  enumerations (§1 item 4), `timestamp` in Unix seconds. Unknown fields, and a malformed body or
+  field, are refused with `400` and nothing is written.
+- **Effect**: each observation goes through the update-only merge-observation rule of §2 item 2
+  for the **caller's own rows only** (the row's user is the caller): it never inserts, never
+  changes another user's row, keeps the earlier merge time, leaves `forge_verified`, the head
+  and the organization as they are, and a repeat changes nothing. A `timestamp` later than the
+  request's receipt counts as the receipt time. The caller's materialized rollup is dropped when
+  a row changed. On the real-hosted plane the write runs on the badge service pool, as the forge
+  confirmation does (§2 item 3).
+- **Answer**: `204` whether or not a row changed. Logs carry the number of observations, never
+  a fingerprint or a head.
 
 ---
 

@@ -834,6 +834,8 @@ mod tests {
                 commit_map: BTreeMap::new(),
                 tracked_heads: BTreeMap::from([("app:main".to_string(), Some(app.to_string()))]),
             },
+            snapshot_id: None,
+            descriptor: None,
         }
     }
 

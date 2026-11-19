@@ -283,7 +283,11 @@ commit and reasons, the grant references (repositories, capabilities,
 credential references, the credentials released to materialization), a
 child's launch slot, the repository LLM policy when the resolution made one
 (`llmPolicy`: `governedRepositories`, `allowedProviders`, `allowedAccounts`,
-`associatedAccount`; a child carries its parent's forward), and the policy
+`associatedAccount`; a child carries its parent's forward), the contraction
+of a session started from a named starting point (`contraction`: the
+remaining and removed repositories, the cache artifacts removed or rebuilt,
+the reason; an empty one for a session over the full selection; [Named
+Starting Points](Named-Starting-Points.md#a-contracted-session-nsp4)), and the policy
 revision (`sha256:` of the admission rules and the configuration pins in
 force) — content-addressed by `digest`
 (`sha256:` of its RFC 8785 canonical JSON). Caller-owned facts are outside the

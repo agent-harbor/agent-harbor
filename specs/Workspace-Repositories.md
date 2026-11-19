@@ -886,6 +886,19 @@ hidden, so the parking directory is not the only place excluded code exists:
   sessions' instances (fallback instances included), since another session's
   instance may hold this session's excluded repositories not parked; the session's own
   root, a writable path below it, stays reachable.
+  A copy-on-write clone may hold more than the baseline's directory: a ZFS
+  clone is a clone of the whole dataset the baseline was captured from, so the
+  rest of the clone (other baselines, other preparations' state) is hidden as
+  well, the session's root below it staying reachable
+  (`CowProvider::instance_private_paths`; amended 2026-11-19 for NSP4). Today
+  the snapshots daemon mounts clones below `/tmp`, which the session sandbox
+  replaces with a private mount, so this is defense in depth that keeps the
+  guarantee independent of where a provider mounts its clones. An executor whose
+  preparation keeps other state beside the baselines registers it with the
+  store (`SessionViewStore::with_private_paths`), and hosted sessions hide it
+  too: the named starting-point preparer registers its whole state directory
+  and its materializer's cache and state ([Named Starting
+  Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
 - **A developer's own machine — a focus and speed aid, not a boundary.** Only the
   parking directory is hidden. The developer's live checkout and the shared clones
   cache stay readable, as everything else on the machine does. The session records
