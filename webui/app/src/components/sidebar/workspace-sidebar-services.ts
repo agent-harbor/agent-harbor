@@ -5,15 +5,22 @@
  * What the left sidebar's ViewModel may reach (specs/WebUI-Testing-
  * Architecture.md, WTA-AREQ3/4): the workspace tree's reads (conversations,
  * initiatives, sessions), the history search, the plans the progress popup
- * draws, and navigation. The home page and the task page give their sidebar
+ * draws, what the dashboard's session cards reach once the sidebar is wide
+ * enough to show them (WHOME-AREQ3), and navigation. The home page and the task page give their sidebar
  * the same services: production builds them in `live-services.ts`, Storybook
  * and tests in `stand-in.ts`.
  *
  * Types only.
  */
 
+import type { SessionPriority } from '@agent-harbor/rest-client';
 import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
+import type {
+  SessionDiffRead,
+  SessionEventsSubscribe,
+  SessionShareCreate,
+} from '../../contexts/SessionCardServicesContext';
 import type { HomeApi } from '../../pages/home/services';
 import type { CampaignNode, InitiativeNode, SessionNode } from '../../pages/home/home-tree';
 import type { ChatHistorySessionItemDto } from '../../pages/task-details/history-types';
@@ -44,9 +51,29 @@ export interface SidebarHistoryServices {
   facets(): Promise<HistoryFacets>;
 }
 
+/**
+ * What the dashboard's session cards reach (the dashboard wires the same in
+ * `pages/dashboard/live-services.ts`): the session's live events, a finished
+ * session's change summary, the share dialog's links, and Stop and Cancel.
+ */
+export interface SidebarCardServices {
+  /** The live session event subscription (one multiplexed SSE per session). */
+  events: SessionEventsSubscribe;
+  /** `GET /api/v1/sessions/{id}/diff`. */
+  diffSession: SessionDiffRead;
+  /** `POST /api/v1/agentharborfs/share`. */
+  createShare: SessionShareCreate;
+  /** `POST /api/v1/sessions/{id}/stop`. */
+  stop(sessionId: string): Promise<void>;
+  /** `DELETE /api/v1/sessions/{id}`. */
+  cancel(sessionId: string): Promise<void>;
+}
+
 export interface WorkspaceSidebarServices {
   tree: WorkspaceTreeApi;
   history: SidebarHistoryServices;
+  /** The session cards' reads and actions, at the widths that show cards. */
+  cards: SidebarCardServices;
   /**
    * The plan a row's progress pie opens: a session's from
    * `GET /api/v1/tasks/{id}/milestones`, a campaign's or an initiative's from its
@@ -56,6 +83,16 @@ export interface WorkspaceSidebarServices {
   navigate(path: string): void;
   /** How often the tree is re-read while the page is on screen; 0 never. */
   pollMs: number;
+  /**
+   * The inbox priority of a session waiting on the operator: the effective
+   * priority of its item in the inbox's order (`GET /api/v1/inbox`, the
+   * InboxContext), which orders the Active branches; reactive. Absent, or
+   * `undefined` for a session: a session whose badge counts waiting requests
+   * is taken at `normal`.
+   */
+  inboxPriority?: (sessionId: string) => SessionPriority | undefined;
+  /** The clock that paces the Active branches' re-sorting; default `Date.now`. */
+  now?: () => number;
   /** The tree's reads a fixture serves because the server lacks their route. */
   mocked?: () => string[];
   /**

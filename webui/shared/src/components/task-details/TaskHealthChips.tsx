@@ -35,6 +35,11 @@ export interface TaskHealthChipsProps {
    * halts prevented and the snapshots recorded only when relevant).
    */
   hideEmpty?: boolean;
+  /**
+   * Only one of the chips: the instructions card's centre group shows the
+   * halts prevented, the status bar the snapshots (the operator, 2026-11-19).
+   */
+  only?: 'halts' | 'changes';
 }
 
 export const TaskHealthChips = (props: TaskHealthChipsProps) => {
@@ -46,7 +51,11 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
       class="flex min-w-0 flex-shrink-0 flex-wrap items-center gap-1 sm:gap-2"
       data-testid="task-health-chips"
     >
-      <Show when={!props.hideEmpty || props.chips.haltsPrevented.count > 0}>
+      <Show
+        when={
+          props.only !== 'changes' && (!props.hideEmpty || props.chips.haltsPrevented.count > 0)
+        }
+      >
         <button
           type="button"
           class={chipClass}
@@ -58,10 +67,14 @@ export const TaskHealthChips = (props: TaskHealthChipsProps) => {
           onClick={() => props.onActivate(props.chips.haltsPrevented.nav)}
         >
           <span aria-hidden="true">{CHIP_GLYPH['halts-prevented']}</span>
-          <span class="hidden sm:inline">{props.chips.haltsPrevented.label}</span>
+          <span class={props.only === 'halts' ? '' : 'hidden sm:inline'}>
+            {props.chips.haltsPrevented.label}
+          </span>
         </button>
       </Show>
-      <Show when={!props.hideEmpty || props.chips.changesRecorded.count > 0}>
+      <Show
+        when={props.only !== 'halts' && (!props.hideEmpty || props.chips.changesRecorded.count > 0)}
+      >
         <button
           type="button"
           class={chipClass}

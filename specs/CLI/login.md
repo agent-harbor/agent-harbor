@@ -226,9 +226,17 @@ hub form takes `--server`, `--device-name` and `--json`; it refuses
 `--server` must be the hub's raw `https://` URL (there is no catalog entry
 yet). Plain `http://` is accepted only to a loopback host (an SSH tunnel), so
 the token that mints the owner's key never crosses a network in clear text. A
-token that carries a `_fp_<sha256>` TLS pin is refused with a message until
-`ah` can verify the pin (One-Click-Cloud-Launchers.md M2); ignoring the pin
-would silently accept any certificate.
+token that carries a `_fp_<sha256>` TLS pin (a hub using its internal CA,
+One-Click-Cloud-Launchers.md § "Mode 2") is redeemed over a connection that is
+verified against that pin and nothing else, so no certificate vouched for only
+by the system's roots receives the token. The chain the server presents must
+contain a certificate whose SHA-256 SPKI fingerprint is the pinned value, and
+the server's certificate must validate against it for the host or IP address
+given in `--server` (name or `iPAddress` SAN, validity, signature). Otherwise
+the handshake fails before any HTTP request, the command exits non-zero with a
+message naming the pin, the token stays unconsumed and nothing is written on
+the workstation. A malformed pin is refused the same way. Over the loopback
+`http://` form there is no handshake and so nothing to pin.
 
 The command, in order:
 
@@ -239,7 +247,11 @@ The command, in order:
    `0700`), first, because from then on the key exists nowhere else;
 3. writes `[servers.<name>]` (`auth_mode = "api_key"`, `api_key_file` naming that
    file) to the user configuration. `<name>` is the hub's host, with `-<port>`
-   appended for a non-default port;
+   appended for a non-default port. For a pinned token the verified root CA
+   certificate is stored first in `<config dir>/certs/<name>.crt` (`0600`,
+   directory `0700`) and the entry also carries `ca_cert_file` naming it, which
+   every later `ah` and daemon REST connection to that server trusts in
+   addition to the system roots;
 4. stores the session in the session store, like an API-key login, and never
    stores the API key there;
 5. signals the per-user daemon to reconcile the fleet, which self-enrolls this

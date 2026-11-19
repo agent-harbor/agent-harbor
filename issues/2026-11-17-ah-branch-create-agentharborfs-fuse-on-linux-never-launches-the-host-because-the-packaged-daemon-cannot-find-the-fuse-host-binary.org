@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-17
+  :resolved: 2026-11-19
   :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= = =/nix/store/v35zcz736cp6731bbhvgnyp0f46980dd-agent-harbor-cli-0.6.17/bin/ah=, =ah 0.6.17-dev= (channel release) — a packaged install, no source checkout on =PATH=. Reproduced on =nixos-ci-bare-001= (same =ah 0.6.17-dev=). Code read at =agents= =bfb585d1e59=.
   :area: =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs= (=host_bin_from_env= / the bare-name spawn and the 15 s mount-readiness wait), and the fleet/release packaging that is expected to ship =agentharborfs-fuse-host= beside the daemon (=crates/ah-activation-store= tests expect =libexec/agentharborfs-fuse-host=)
   :END:
@@ -114,6 +115,40 @@
     advertise =AgentHarborFs= available on Linux when the host binary is
     undiscoverable for the running =ah= (the same false-positive the Windows issue
     flags).
+
+* Resolution
+
+  Fixed on =agents= (branch =fix/agentharborfs-fuse-packaging-and-reaper=).
+
+  - =crates/ah-fs-snapshots-daemon/src/fuse_manager.rs=: =host_bin_from_env= is
+    replaced by =locate_host_bin= / =host_bin_candidates=, a deterministic
+    resolver that searches, in order, =$AGENTHARBORFS_FUSE_HOST_BIN= (an
+    unset-vs-bad-path distinction), then **beside the running daemon**
+    (=current_exe()='s directory — the real binary behind =/proc/self/exe=, so
+    it works through a =symlinkJoin= bundle), then a sibling
+    =../libexec/agentharborfs-fuse-host= (and =../libexec/agent-harbor/=). It
+    **never** falls back to the ambient =PATH=. The resolution now happens
+    **up front** in =AgentHarborFsFuseManager::mount= (before any runtime dir,
+    tmpfs or mount point is created), so an unresolvable host fails the mount
+    **immediately** with the real cause instead of the blind 15 s
+    "mount did not become ready" (the restart-with-backoff loop no longer
+    swallows the =ENOENT=).
+  - =nix/packages.nix=: a new =agentharborfs-fuse-host-binary= derivation builds
+    the helper (=--package agentharborfs-fuse-host --bin agentharborfs-fuse-host
+    --features fuse=), and =ah-fs-snapshot-daemon-binary= gains a Linux
+    =postInstall= that installs it into the daemon derivation's own =bin/=, so
+    it is a true sibling of =ah-fs-snapshots-daemon= in every bundle that
+    carries the daemon (the fleet-server / unified =agent-harbor= packages reach
+    the daemon through that derivation).
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= gains a
+    "How the daemon resolves the FUSE host binary" subsection closing the spec
+    gap (the resolution order, the ship-beside-the-daemon packaging rule, and
+    the fail-fast behaviour).
+  - Unit tests in =fuse_manager.rs= cover the search order
+    (=host_bin_candidates_*=), and the packaged-layout resolution is validated
+    end to end by running the daemon from a =bin/= + sibling-host layout with a
+    scrubbed =PATH= and confirming =ah branch create --fs-snapshots
+    agentharborfs-fuse --working-copy cow-overlay= mounts.
 
 * Cross-references
   - This is the **Linux facet** of the shared theme *"the packaged/fleet install

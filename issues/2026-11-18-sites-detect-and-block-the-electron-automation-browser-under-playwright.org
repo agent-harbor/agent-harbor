@@ -54,21 +54,34 @@
   browsers", and its "Field refinement (2026-09)" already records that "the
   Electron host is sometimes flagged by vendor anti-bot".
 
-  The specs conflict on how far this goes, so part of the expectation needs
-  the operator's decision: [[file:../specs/Browser-Automation/Browser-Command.md][Browser-Command.md]] BRW-AREQ3 says Agent
-  Harbor "does not spoof or rotate fingerprints beyond what Electron
-  provides", and its Non-Goals (v1) put "Sites that detect Electron-as-host on
-  top of the existing protections" out of scope. The VMP-M7 entry says an
-  amendment of BRW-AREQ3 "is drafted separately for the operator"; no such
-  draft is in agent-harbor on origin/agents (searched =milestones/=, =issues/=
-  and =specs/= for BRW-AREQ3). Not specified beyond the policy. Proposed: the
-  2026-11-16 policy governs the Electron automation browser too, and
-  BRW-AREQ3 and the Non-Goal are amended to say so.
+  When this issue was recorded the specs conflicted on how far this goes:
+  [[file:../specs/Browser-Automation/Browser-Command.md][Browser-Command.md]] BRW-AREQ3 said Agent Harbor "does not spoof or
+  rotate fingerprints beyond what Electron provides", and its Non-Goals (v1)
+  put "Sites that detect Electron-as-host on top of the existing protections"
+  out of scope. The operator, Zahary Karadjov, approved an amendment on
+  2026-11-18, and it landed in the same commit as this update: BRW-AREQ3 now
+  states the 2026-11-16 policy (every automation tell a site can observe,
+  including the ones that reveal Electron or Playwright as the host, is
+  removed; a site that still tells our browser apart from a regular end-user
+  browser is a defect to fix, not an accepted limitation), the Non-Goal is
+  replaced by "No headless browsing", and § "Why Electron, not standalone
+  Playwright" makes a detectable Electron host or Playwright driver a defect.
+  The specs therefore no longer conflict, and the expectation of this issue
+  is BRW-AREQ3 as amended.
+
+  [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Login-Browser Engine & Anti-Detection" was
+  reviewed against the same policy on 2026-11-18, and a matching amendment is
+  drafted and awaits the operator's decision
+  (=~/.local/state/voice-mgr/credential-automation-anti-detection-review.md=);
+  it is not applied.
 
 * Evidence
 
   - The operator's report above (=~/.local/state/voice-mgr/bpp-18h-options.md=,
     "The operator's answer (Zahary Karadjov, 2026-11-18)").
+  - The approval of the BRW-AREQ3 amendment (=~/.local/state/voice-mgr/bpp-answers-2026-11-18b.md=,
+    item 1, Zahary Karadjov, 2026-11-18: "APPROVED as written (changes 1-3)")
+    and the approved text (=~/.local/state/voice-mgr/brw-areq3-amendment-draft.md=).
   - The code facts are read from =electron-app/src/main/index.ts=,
     =electron-app/src/main/real-chromium.ts= and =electron-app/package.json= on
     origin/agents. No site was contacted for this issue.

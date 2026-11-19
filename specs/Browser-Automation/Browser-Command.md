@@ -1,4 +1,4 @@
-<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL microdata preorder backorder -->
+<!-- cspell:words userdatadir runscript devtools dompath xpath cdp turnstile webdriver navigator pageerror permissionrequest screencast Cloudflare TEMPFAIL microdata preorder backorder minimised -->
 
 ## `ah browser` — Profile-Bound Browser Scripting CLI
 
@@ -54,10 +54,18 @@ so the cost of a browser path in the person's time is known.
 
 #### BRW-AREQ3: Look like one consistent person; captchas go to a granted solver or to the person; each site has a mode `[status:approved]`
 
-Decided by the operator on 2026-11-12. Agent Harbor removes automation tells and
-keeps each profile's fingerprint, locale, time zone and pacing stable and
-plausible for the person or company it belongs to; it does not spoof or rotate
-fingerprints beyond what Electron provides (Non-Goals below). A captcha is
+Decided by the operator on 2026-11-12, amended on 2026-11-18 by Zahary
+Karadjov to state the browser policy he decided on 2026-11-16: our browsers
+are indistinguishable from a regular end-user browser, so upstream providers
+have no basis on which to block our functionality. Agent Harbor therefore
+removes every automation tell a site can observe, including the ones that
+reveal Electron or Playwright as the host, and keeps each profile's
+fingerprint, locale, time zone and pacing stable and plausible for the
+person or company it belongs to. It presents one consistent person per
+profile: it does not rotate fingerprints between sessions, and it does not
+invent a fingerprint that differs from the real browser engine it runs. A
+site that still tells our browser apart from a regular end-user browser is
+a defect to fix, not an accepted limitation. A captcha is
 solved by a **captcha-solver provider** only when the session holds the
 captcha capability
 ([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)):
@@ -75,11 +83,13 @@ whose terms forbid agents should be set `operator-only`.
 - No video recording. Use `ah desktop` or the per-service automations when recording is required.
 - No OCR or screenshot diffing. Screenshots are produced verbatim.
 - No cross-executor dispatch. v1 runs on the local machine only; `--executor`/`--os` flags are reserved for future expansion to keep the surface aligned with `ah desktop`.
-- No headless browser fingerprint hardening beyond what Electron already provides. Sites that detect Electron-as-host on top of the existing protections are out of scope; users should fall back to the per-site automations in this folder.
+- No headless browsing. A browser that a site can see is always a full,
+  headed browser engine (its window may be minimised or offscreen); BRW-AREQ3
+  requires it to be indistinguishable from a regular end-user browser.
 
 ### Why Electron, not standalone Playwright
 
-This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
+This is the same constraint that governs the rest of this spec folder — see [README › Why Electron](README.md#why-electron-not-standalone-playwrightchromium). Standalone Playwright/Chromium is reliably detected and blocked by Cloudflare Turnstile and the bot-detection used by Claude, ChatGPT, Gemini, and Grok. Electron embeds a stock Chromium engine, presents as a regular desktop application, and does not trip `navigator.webdriver` heuristics. Where a site can still detect the Electron host or the Playwright driver, BRW-AREQ3 makes that a defect: the host must hide it. `ah browser` therefore runs Playwright **inside** an Electron host process spawned by the CLI, not as a standalone Playwright client.
 
 Concretely, the CLI spawns the same Electron binary that powers `ah ask`. The Electron host registers a small set of JSON-RPC methods (extending the existing `automation-rpc.ts` surface) that:
 
@@ -139,6 +149,10 @@ ah browser instance kill enroll
 ```
 ah browser doctor       [--profile NAME] [--instance ID|NAME] [--new] [--json]
 ah browser run-script   [SCRIPT_PATH] [--profile NAME] [--service SVC]
+                        [--instance ID|NAME] [--new]
+                        [--output-dir DIR] [--headed] [--timeout SECS]
+                        [--json]
+ah browser run-script   --pack PACK SCRIPT [--profile NAME]
                         [--instance ID|NAME] [--new]
                         [--output-dir DIR] [--headed] [--timeout SECS]
                         [--json]
@@ -234,6 +248,12 @@ Script execution follows the same lifecycle as [`ah desktop run-script`](../Comp
 3. The CLI writes artifacts under `--output-dir` and prints a manifest.
 
 The script does **not** run in the user's Node.js — it runs inside the Electron host, sharing the renderer's event loop with the page itself. Long-running synchronous code in the user script blocks the page, so scripts must `await`.
+
+With `--pack PACK SCRIPT` the command runs the script named `SCRIPT` of the
+installed or bundled site pack `PACK` (`<pack>` or `<extension>/<pack>`)
+instead of a file, after the pack passed the trust gate, and confined to the
+pack's declared domains ([Site packs](#site-packs)). `--service` and `--os`
+cannot be combined with it.
 
 `--url` on the convenience commands below is optional when the command targets a durable instance ([The durable host and its page](#the-durable-host-and-its-page)): omitted, the command acts on the instance's current page.
 
@@ -677,8 +697,9 @@ browser-profile:<name>`), which puts it in the session's capability token.
   request is a `network_refused` event; `browser.goto` and `browser.fetch`
   reject with `NETWORK_REFUSED`. A navigation to any scheme but `http(s)`,
   `ws(s)`, `data:`, `blob:` and `about:blank` (or a frame's inline document)
-  (`chrome-extension:`, `devtools:`, `file:`, …) is refused, and WebRTC
-  sends no UDP outside the proxy (`disable_non_proxied_udp`).
+  (`chrome-extension:`, `devtools:`, `file:`, …) is refused, and a page's
+  WebRTC sends no UDP and opens no tunnel through the proxy that no web
+  request asked for ([Site modes › Side channels](#site-modes)).
 - **Bounds.** A session has at most four browser calls running at once
   (`429`, `TOO_MANY_RUNS`, beyond), and the daemon reads at most 64 MiB of a
   helper's output. A session cannot flood the person's inbox with handoffs:
@@ -1513,6 +1534,42 @@ profile's pages; they do not restrict the person's own use of the profile
   popup at a refused site in the same step is refused too. A navigation that
   commits on a refused site anyway is recorded as a refusal and its frame is
   sent back to `about:blank`.
+- **Side channels.** A page cannot reach a site the modes refuse without a
+  request (`electron-app/src/main/browser-automation/side-channels.ts`):
+  - _WebRTC._ Every webContents of the automation host has the WebRTC IP
+    handling policy `disable_non_proxied_udp`, a renderer preference that
+    holds in every frame and realm of the page (a fresh iframe's global
+    included): ICE sends no UDP at all, so no STUN, no TURN over UDP and no
+    UDP to a peer. A peer connection's TCP (TURN over TCP or TLS, ICE-TCP)
+    goes through the session's proxy as a `CONNECT` tunnel, which Chromium
+    builds exactly as it does a page's HTTPS. When the profile restricts any
+    site, or a site pack runs, the session has a proxy for that even outside
+    an agent session: its HTTPS goes through the host's own proxy, which
+    reaches what the machine reaches but opens a tunnel only to a host and
+    port one of the session's own web requests, already admitted by the
+    modes, named within the last two minutes. A peer connection makes no web
+    request, so its TCP reaches no host and port the page could not already
+    reach with a request; only one such a request named moments before. The
+    daemon's browser host applies the same tunnel check to its egress proxy.
+    Pages keep `RTCPeerConnection`: it gathers host candidates only.
+  - _Limits._ A ticket belongs to the session, not to a page: while another
+    instance shares the profile's session, a host and port one of its
+    admitted requests named is open to a tunnel for two minutes, whatever
+    the modes of the page that opens it (such a tunnel carries no cookie of
+    the site). A connection Chromium opens for the session without a web
+    request (a speculative preconnect, or a background service routed
+    through the session) is refused at the proxy; agent-driven pages do not
+    depend on any.
+  - _DNS prefetch._ The automation host runs Chromium with Blink's
+    `dnsPrefetchingEnabled` setting off (`--blink-settings`), so neither
+    `<link rel=dns-prefetch>` nor a link's implicit prefetch resolves a
+    name.
+  - _Preconnect._ `<link rel=preconnect>` only emits the session's
+    `preconnect` event, which the host never acts on; no socket is opened.
+
+  A profile whose modes restrict nothing keeps direct connections; its
+  pages' WebRTC still sends no UDP.
+
 - **What is refused.** `operator-only`: every request to the site.
   `read-only`: every request whose method is not safe (RFC 9110 §9.2.1), such
   as a `POST` form submission or a `POST` fetch, and every WebSocket
@@ -1543,6 +1600,67 @@ profile's pages; they do not restrict the person's own use of the profile
   profile restricts a site) is not driven by `ah browser`. The local and
   Playwright test backends (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site
   modes and refuse a profile that restricts any site with `PROFILE_NOT_READY`.
+
+### Site packs
+
+How `ah browser` runs a site pack's scripts
+([Extensions.md § Site packs](../Extensions.md#site-packs-site-areq1site-areq6),
+SITE-AREQ3). The format, the trust gate (signed or approved by a person for
+that exact version) and the approval request are specified there; this
+section is the browser's half.
+
+- **The gate comes first.** `ah browser run-script --pack PACK SCRIPT` finds
+  the pack, checks that it is signed or that a person approved its exact
+  version, and refuses the run otherwise (`SITE_PACK_UNAPPROVED`, naming the
+  approval request it raised or found; `SITE_PACK_INVALID` for an unknown
+  pack or script), before any instance is created or Electron started. The
+  script that runs is the pack's own bytes, those its version hash covers.
+  Inside an agent session the daemon's browser host runs the gate on its own
+  store and database (`POST /api/v1/browser-runs` with `site_pack: { pack,
+script }` and an empty `script`).
+- **Confinement in the host.** The run's `sessionEvalScript` carries
+  `options.sitePack: { name, domains, defaultMode }`. For the run's duration
+  the Electron host decides the instance's requests and checks by the pack's
+  policy (`sitePackPolicy` in
+  `electron-app/src/main/browser-automation/site-modes.ts`): the profile's
+  site modes confined to the declared domains, every other host
+  `operator-only`. It is enforced at every point the profile's modes are
+  ([Site modes](#site-modes)): `webRequest.onBeforeRequest` for every request
+  of the session, each redirect hop and WebSocket included (a request no
+  window owns, such as a service worker's, is decided by the running pack's
+  policy even when another agent-driven instance shares the profile), the
+  navigation gate of every
+  window and popup (installed on every agent-driven window, whatever the
+  profile's modes, so a pack can be confined on a profile that restricts
+  nothing), the window-open handler, and the `browser.goto`/`browser.fetch`
+  pre-checks, so a refused host receives no connection. A page has no side
+  channel past it either ([Site modes › Side channels](#site-modes)): its
+  WebRTC sends no UDP, and from the start of the run the session's HTTPS goes
+  through the host's proxy, which forgets every tunnel admitted before the
+  run and opens none a web request of the run did not ask for, so a peer
+  connection's TCP reaches no host outside the pack's domains while the run
+  has the profile's session to itself. The policy is cleared
+  when the run ends, however it ends.
+- **What else the run sees.** Before the script runs, a page or popup an
+  earlier command left on a host outside the pack's domains is sent to
+  `about:blank` (popups are closed). During the run `browser.cookies()` and
+  `browser.network()` answer only for the pack's domains.
+- **How a refusal looks.** As a site-mode refusal (`SITE_MODE_REFUSED`), whose
+  `refusal` carries `reason: "outside-pack-domains"` and `pack`, and an
+  `events[]` entry `{ "type": "site_mode_refused", "url", "text", "reason":
+"outside-pack-domains", "pack" }`. A refusal of a declared domain by the
+  operator's own modes has no `reason`.
+- **Audit.** After the run, `ah browser` (or the daemon's browser host)
+  appends one `domain_refused` record per such event to the site-pack audit
+  log (`<Extensions store>/site-pack-audit.jsonl`) and to the `ah_audit`
+  tracing target, beside the gate's own decisions.
+- **Engines that cannot confine.** The local and Playwright test backends
+  (`AH_BROWSER_SCRIPT_BACKEND`) and guest VMs (`--os`) refuse a pack run
+  (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`).
+- **Durable instances.** A pack's run on a durable instance carries the same
+  option through the instance's host. The confinement belongs to the run, not
+  to the instance: the next command that is not a pack's run follows the
+  profile's modes again.
 
 ### Integration with the rest of the platform
 

@@ -79,7 +79,7 @@ export function resolveNetworkProfile(value: unknown): NetworkProfile | undefine
 
 let selectedProfile: NetworkProfile = NETWORK_PROFILES[DEFAULT_NETWORK_PROFILE_ID];
 
-/** The profile selected in Storybook (the toolbar global, or the story's `network` parameter). */
+/** The profile selected in Storybook (the toolbar's "Network" global). */
 export function currentNetworkProfile(): NetworkProfile {
   return selectedProfile;
 }
@@ -87,6 +87,104 @@ export function currentNetworkProfile(): NetworkProfile {
 /** Publish the selected profile. Called by the Storybook decorator, and by tests. */
 export function setNetworkProfile(profile: NetworkProfile): void {
   selectedProfile = profile;
+}
+
+/** The id of a named profile given by id or name, case insensitively; `undefined` otherwise. */
+export function networkProfileId(value: unknown): NetworkProfileId | undefined {
+  if (typeof value !== 'string') return undefined;
+  const key = value.trim().toLowerCase();
+  for (const [id, profile] of Object.entries(NETWORK_PROFILES)) {
+    if (id === key || profile.name.toLowerCase() === key) return id as NetworkProfileId;
+  }
+  return undefined;
+}
+
+/**
+ * A story's declared default profile: `parameters.network.default`, a profile
+ * id or name (`{ network: { default: 'slow-3g' } }` on a story or its meta).
+ */
+export function storyNetworkDefault(parameters: unknown): NetworkProfileId | undefined {
+  const network = (parameters as { network?: unknown } | undefined)?.network;
+  if (!network || typeof network !== 'object') return undefined;
+  return networkProfileId((network as { default?: unknown }).default);
+}
+
+export interface NetworkSelectionInput {
+  /** The story being rendered. */
+  storyId: string;
+  /** The toolbar's current `network` global. */
+  selected: unknown;
+  /** The story's declared default (`storyNetworkDefault`), if any. */
+  storyDefault: NetworkProfileId | undefined;
+  /**
+   * True when the page was opened with `network` in its URL globals
+   * (`&globals=network:4g`): an explicit choice that the first story's
+   * default does not replace.
+   */
+  explicitInUrl?: boolean;
+}
+
+export interface NetworkSelectionDecision {
+  /** The profile this render runs under. */
+  profileId: NetworkProfileId;
+  /** Set the toolbar's `network` global to this value, so it shows the profile. */
+  update?: NetworkProfileId;
+}
+
+/**
+ * Which profile applies, as the operator decided for the preview surface:
+ * a story's declared profile is the default shown in the toolbar on arrival;
+ * the toolbar can switch it for the current viewing; navigating to another
+ * story applies that story's own default. A story that declares none runs
+ * under the operator's own last choice made on such a story (the project
+ * default, Instant, until one is made), so a profile one story declared does
+ * not follow the operator to the next.
+ *
+ * Storybook's story-level `globals` are not used for the default: they lock
+ * the toolbar item while the story is shown.
+ */
+export function createNetworkSelection(
+  initial: NetworkProfileId = DEFAULT_NETWORK_PROFILE_ID,
+): (input: NetworkSelectionInput) => NetworkSelectionDecision {
+  let storyId: string | undefined;
+  let declares = false;
+  let userChoice: NetworkProfileId = initial;
+  let expected: NetworkProfileId = initial;
+  let pending = false;
+
+  return input => {
+    const selected = networkProfileId(input.selected) ?? initial;
+    if (input.storyId !== storyId) {
+      const first = storyId === undefined;
+      storyId = input.storyId;
+      declares = input.storyDefault !== undefined;
+      pending = false;
+      if (first) {
+        // The toolbar's value before any story applied a default.
+        if (!(input.explicitInUrl && declares)) userChoice = selected;
+        if (input.explicitInUrl) {
+          expected = selected;
+          return { profileId: selected };
+        }
+      }
+      const target = input.storyDefault ?? userChoice;
+      expected = target;
+      if (selected === target) return { profileId: target };
+      pending = true;
+      return { profileId: target, update: target };
+    }
+    if (pending) {
+      // Until the toolbar reports the applied default, keep running under it.
+      if (selected !== expected) return { profileId: expected };
+      pending = false;
+    }
+    if (selected !== expected) {
+      // The operator switched the toolbar on this story.
+      expected = selected;
+      if (!declares) userChoice = selected;
+    }
+    return { profileId: selected };
+  };
 }
 
 export interface WithNetworkOptions {

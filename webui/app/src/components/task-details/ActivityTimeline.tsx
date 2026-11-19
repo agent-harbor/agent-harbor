@@ -436,10 +436,19 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     triggerUpdate();
   };
 
+  // The scroll position is only recorded: whether the feed follows the bottom
+  // is the View's follow-the-bottom (createStickToBottom, TDP-AREQ25), which
+  // tells the user's scroll up from the feed's own scrolls and its growth. A
+  // position test here paused it whenever a smooth scroll to the bottom was
+  // overtaken by new content.
   const handleScroll = (scrollTop: number, scrollHeight: number, clientHeight: number) => {
-    timelineVM.updateScrollPosition(scrollTop, scrollHeight - clientHeight);
-    setIsAutoFollowPaused(!timelineVM.isAutoFollowing);
+    timelineVM.recordScrollPosition(scrollTop, scrollHeight - clientHeight);
     triggerUpdate();
+  };
+  const handleFollowChange = (following: boolean) => {
+    if (following) timelineVM.enableAutoFollow();
+    else timelineVM.disableAutoFollow();
+    setIsAutoFollowPaused(!following);
   };
 
   const handleBranch = (position: number, momentId?: string) => {
@@ -455,7 +464,9 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
 
   return (
     <ActivityTimelineView
+      agentName={props.agentName}
       sessionId={props.sessionId}
+      leading={props.leading}
       timeline={timeline()}
       // A stopped or interrupted (dormant) session's question stays
       // answerable: answering resumes it (Agent-Question-Automation,
@@ -473,6 +484,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
       onEventSelect={handleEventSelect}
       onJumpToLatest={handleJumpToLatest}
       onScroll={handleScroll}
+      onFollowChange={handleFollowChange}
       {...(props.readOnly ? {} : { onBranch: handleBranch })}
       {...(heroCardId() !== null
         ? {

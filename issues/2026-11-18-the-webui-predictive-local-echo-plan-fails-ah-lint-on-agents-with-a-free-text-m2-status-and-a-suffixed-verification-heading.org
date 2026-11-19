@@ -26,6 +26,19 @@
   and the required-subsection check wants a subsection titled exactly
   =Verification=, so it reports the subsection as missing.
 
+  The same free-text value also fails
+  =cargo nextest run -p ah-cli --test milestone_parser_conformance=
+  (=milestone_parser_conformance_specs_public=, observed 2026-11-18 at
+  b55d1279c2e), which holds the Rust and TypeScript parsers to the same ids
+  and statuses on every plan under =milestones/=: Rust keeps the whole value
+  and TypeScript only its first word.
+
+  #+begin_example
+  Webui-Predictive-Local-Echo.milestones.org:
+      rust: [("M1", "in_progress"), ("M2", "wiring reviewed and fixed; on agents"), ("M3", "planned")]
+      ts:   [("M1", "in_progress"), ("M2", "wiring"), ("M3", "planned")]
+  #+end_example
+
 * Expected
 
   =ah-lib/specs/Milestones-Files.md=: "Milestone Properties" (=:status:= is

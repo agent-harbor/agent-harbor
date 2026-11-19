@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Awaiting the manager's confirmation. Then STL-M0 (the operator answers Q1 to Q6 and Q19 in tray-audit-questions.md and approves the spec changes), after which STL-M1, STL-M2 and STL-M18 can start in parallel on m3 and a Linux host.
+  :next_steps: The operator decided all 20 questions on 2026-11-18 (~/ah/tray-decisions.md) and the decisions are recorded in the specs. Awaiting the manager's confirmation of the executor table; then STL-M1, STL-M2, STL-M3, STL-M18 and FBAL-M0 can start, and the Windows host (STL-M20) is named.
   :last_updated: 2026-11-18
   :current_milestone: STL-M0
   :executive_summary: The Slint Background Process (crates/ah-background) already has the launcher, tray icon, fleet menu, voice dictation and autostart; this plan closes the audited gaps: web chat sends nothing, the Fleet popup and its balance feed do not exist, hotkey failure kills the tray, always-on voice predates the Manager-name design.
@@ -44,11 +44,13 @@
   | Host              | Milestones                                       | Why                                                                                       |
   |-------------------+--------------------------------------------------+-------------------------------------------------------------------------------------------|
   | m4                | STL-M0, plan upkeep, reviews                     | spec and plan edits, =just lint-specs=, =ah lint=; m4's disk is too full for Rust builds  |
-  | m3                | STL-M1 to STL-M5, STL-M9, STL-M11 to STL-M13, STL-M16 | aarch64-darwin builds and cargo tests; =just background-app=; macOS-only assertions       |
+  | m3                | STL-M1 to STL-M5, STL-M9, STL-M11 to STL-M13, STL-M16, STL-M19 | aarch64-darwin builds and cargo tests; =just background-app=; macOS-only assertions       |
   | m1 (not m1-mini)  | second macOS builder for STL-M6 to STL-M8, STL-M10, STL-M14 | keeps m3 free; never the operator's desktop (m1-mini)                                     |
   | Linux host        | the Linux half of STL-M1, STL-M2, STL-M13, STL-M16, STL-M17 | tray and D-Bus: needs Xvfb, a session bus and a StatusNotifierWatcher test host           |
   | home-pc           | Linux host of last resort                        | x86_64-linux, but BPP-M2 is driven there; use it only when that campaign is idle          |
-  | GUI-session host  | STL-M17                                          | a host with a real login session (see Q16); no host is assigned yet                       |
+  | m3 console session | STL-M17 (macOS pass), STL-M13 live checks       | Q16: the operator's agreement is needed for EACH live run; ask the manager, who asks the operator; never start a GUI run unasked |
+  | win-ci-bare-001 | STL-M20, STL-M21 (non-visual parts) | Windows host named by the operator on 2026-11-19: a bare-metal Windows CI host, headless, nobody's desktop; checkout layout per ~/dotfiles/docs/home-fleet.md. It has no desktop session, so the tray, click and live checks of STL-M21 need a Windows desktop session that the manager names later. |
+  | Linux desktop session | STL-M17 (Linux pass)                         | a Linux host with a real desktop session; chosen when STL-M17 starts, with the same per-run agreement |
 
   Rules for executors: =just= recipes must run through the dev shell. Unset
   =IN_NIX_SHELL= (=env -u IN_NIX_SHELL ./scripts/nix-env.sh -c 'just <recipe>'=),
@@ -78,24 +80,26 @@
 
 ** STL-M0: Reconcile the specs with the code and record the decisions
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: small
    :requires: os.macos
    :END:
 
    Spec text first, as the repository's spec-driven rule requires. No code
-   changes. An agent cannot approve a spec: every Spec Changes entry below
-   carries a named human's approval or stays unticked. Open questions are in
-   =~/ah/tray-audit-questions.md=; Q1 to Q6 and Q19 gate the next milestones.
+   changes. The operator answered all 20 questions on 2026-11-18
+   (=~/ah/tray-decisions.md=); the decisions are recorded in the specs as
+   "operator, 2026-11-18". An agent cannot approve a spec, so every entry
+   below cites the operator's decision.
 
 *** Deliverables
-    - [ ] The operator answers Q1 to Q6 and Q19, and the answers are recorded in this file's Implementation Details with date and name.
-    - [ ] Correct the stale spec text: fleet tooltip and =degraded= wording (Agent-Harbor-GUI.md L476-479) to match =tray_activity.rs=; the context-menu description (L412) to the Tier 1 menu; the 50 ms dismissal (Auto-Daemonization.md L2068-2071) per Q7; hold-to-talk wording per Q8; Regime A versus B per Q19; the "Health page is unimplemented" claim (L1041 area) now that the Health window exists.
-    - [ ] Refresh =milestones/Auto-Daemonization.status.md= M12 with the real names (=ah-background=, =com.agent-harbor.background=) and reopen the items the audit found unsupported: L1d, L6b, L9b to L9f, L7b, L7d.
+    - [x] The operator's decisions Q1 to Q20 are recorded in the governing specs (Slint-Tier1-Launcher-PRD.md, Agent-Harbor-GUI.md, Auto-Daemonization.md, Communication-Channels.md, Fleet-Popup.md approved).
+    - [x] Q5: one "Start at startup" toggle covers the daemon and Tier 1 (Agent-Harbor-GUI.md B7 and "Turning it off"; the Auto-Daemonization mode matrix).
+    - [x] Q19: Regime A recorded as decided, Open question 4 resolved.
+    - [ ] Correct the remaining stale spec text: fleet tooltip and =degraded= wording (Agent-Harbor-GUI.md L476-479) to match =tray_activity.rs=; the "Health page is unimplemented" claim (L1041 area) now that the Health window exists.
+    - [ ] Refresh =milestones/Auto-Daemonization.status.md= M12 with the real names (=ah-background=, =com.agent-harbor.background=), rewrite the L9c wording to say hold-to-talk is dictation (Q8), and reopen the items the audit found unsupported: L1d, L6b, L9b to L9f, L7b, L7d.
     - [ ] Correct =milestones/2026-10-01-design-first-product-development.milestones.org= lines 45 and 71-72: the launcher PRD does have an implementing crate and the tray is Rust.
-    - [ ] Put the Fleet Popup spec to the operator for approval (it is Draft) together with Q2 and Q3, and record the outcome.
-    - [ ] Propose, for approval, the spec text each later milestone needs: Q5 (Background Process setting), Q6 (quick-launch semantics), Q10 (origin in the RPC), Q11 (last-used keys), Q13 (tray states), Q14 (shortcut ownership).
+    - [ ] The operator approves Balance-Model.md and Remedies.md (FBAL-M0 in the Fleet Balance feed plan).
 
 *** Verification
     - test_name: just lint-specs
@@ -115,7 +119,7 @@
 ** STL-M1: Hold the tray and launcher behaviour that has no test
    :PROPERTIES:
    :status: planned
-   :depends_on: STL-M0
+   :depends_on:
    :complexity: large
    :requires: os.macos os.linux
    :END:
@@ -126,60 +130,68 @@
    fixed. No new features.
 
 *** Deliverables
-    - [ ] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass.
-    - [ ] Remove the =TRAY_MENU_SHOW_ID= action or add the menu item, per the STL-M0 outcome, so no mapped action is unreachable.
-    - [ ] Per-state colour and period assertions from the spec table; all eight audio overlay states pairwise distinct; the macOS light/dark colour selection and the dark-appearance repaint asserted through the model.
-    - [ ] The options shortcut (Cmd+, on macOS, Ctrl+, elsewhere), Esc ordering, launcher position surviving hide and show, and prompt text surviving a mode switch, all asserted under the Slint testing backend.
-    - [ ] =submit_task_to_daemon= tested through the real =ensure_daemon_running= with a stub =ah= that records its arguments, proving the hidden =daemon serve --daemon-child= spawn and the RPC call.
-    - [ ] Per Q18: announced feedback request ids survive a daemon or Tier 1 restart, so a request is not announced twice.
-    - [ ] A Linux test that a StatusNotifierItem appears with its menu under a session bus and Xvfb (the pattern BPP-M2b established).
+    - [x] Tests written first (see Verification); the audit's predictions recorded: which are red on =origin/agents= and which pass. (Recorded in ~/ah/fixes/tray-audit/stl-m1-evidence.md (outside the repo, on m3): red on the baseline were the menu-ids test, the two Q18 tests; the rest passed; two launcher tests were red on their first draft because of defects in the tests and were rewritten.)
+    - [x] Remove the dead =TRAY_MENU_SHOW_ID= action: the menu has no Show Window item (the Tier 1 menu, Agent-Harbor-GUI.md), so no mapped action stays unreachable.
+    - [x] Per-state colour and period assertions from the spec table; all eight audio overlay states pairwise distinct; the macOS light/dark colour selection and the dark-appearance repaint asserted through the model.
+    - [ ] The options shortcut (Cmd+, on macOS, Ctrl+, elsewhere), Esc ordering, launcher position surviving hide and show, and prompt text surviving a mode switch, all asserted under the Slint testing backend. (Done under the testing backend: Ctrl+, opens the panel, Esc ordering, prompt and coding selections across a mode switch, and the launcher is placed only on its first show. Not shown: the macOS Command key reaching Slint as =control= (Slint's winit backend does that mapping) and the window manager keeping the moved position; the testing backend has neither. Both stay for STL-M17.)
+    - [x] =submit_task_to_daemon= tested through the real =ensure_daemon_running= with a stub =ah= that records its arguments, proving the hidden =daemon serve --daemon-child= spawn and the RPC call.
+    - [x] Q18 (decided A): announced feedback request ids are remembered across a daemon or Tier 1 restart and only new ones are announced.
+    - [ ] A Linux test that a StatusNotifierItem appears with its menu under a session bus and Xvfb (the pattern BPP-M2b established). (Written as =crates/ah-background/tests/linux_sni_tray.rs= and compile-checked on macOS; NOT RUN: a Linux host must run it.)
 
 *** Verification
     - test_name: test_tray_menu_ids_all_map_to_reachable_actions
-      description: Every id in the built tray menu model maps to an action and every mapped id appears in the menu; fails today on the dead Show Window id.
-      status: pending
+      description: Every id in the built tray menu model maps to an action and every id in the declared action list appears in the menu; fails today on the dead Show Window id. A dead mapping that is not in the list is caught only by the m12g id assertion (verifier finding).
+      status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline (show-window id mapped but not in the menu), green after the fix, red again with the fix reverted
 
     - test_name: test_tray_click_mapping_per_platform
       description: Left and right clicks map to the documented action on macOS, Windows and Linux, asserted per cfg.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when the left-click mapping is broken; only the macOS arm ran here
 
     - test_name: test_tray_state_colours_and_periods_match_spec_table
       description: Each of the eight activity states has the body colour, period and depth in Agent-Harbor-GUI.md.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when a colour is changed
 
     - test_name: test_tray_audio_overlay_states_are_pairwise_distinct
       description: All eight overlay states render non-empty and no two renderings are equal.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when one overlay is removed; 28 pairs compared
       vacuity_guard: Asserts all 28 pairs were compared and that each image has at least one non-transparent overlay pixel.
 
     - test_name: test_launcher_options_shortcut_opens_panel
       description: Ctrl+, opens the options panel in a testing-backend window, and the macOS key mapping is asserted.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when the modifier is changed; the macOS Command key mapping is not shown (see the deliverable)
 
     - test_name: test_escape_closes_autocomplete_then_picker_then_panel_then_launcher
       description: Four Esc presses close the four layers in the PRD's order.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline code; red when the panel's Esc handler or the autocomplete's is broken (mutation checks in the evidence file)
 
     - test_name: test_launcher_position_survives_hide_show
       description: After a move, hide and show, the window position is unchanged.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); asserts the launcher is placed on the first show only (the testing backend keeps no window position); red with the placement guard removed
 
     - test_name: test_launcher_prompt_survives_mode_switch
       description: Text typed in task mode is intact after switching to chat and back, with coding selections restored.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); red when the prompt is cleared on a switch
 
     - test_name: test_submit_task_to_daemon_spawns_hidden_serve_when_absent
       description: With no daemon, the real ensure path launches the stub with the hidden serve arguments and then calls the RPC.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline code; red with --daemon-child removed from the spawn argv
       allowed_mocks: The spawned ah is a stub script that records its argv; the socket and PID file are real.
 
     - test_name: test_tray_does_not_renotify_seen_requests_after_restart
       description: A request announced before a feed restart is not announced again.
-      status: pending
+      status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline (a second Tier 1 announced f1 again), green after the fix, red again with the fix reverted
 
     - test_name: e2e_linux_status_notifier_item_appears_with_menu
       description: Under Xvfb and a session bus with a test StatusNotifierWatcher, the tray registers an item and its menu lists the expected entries.
-      status: pending
+      status: pending (written in crates/ah-background/tests/linux_sni_tray.rs, compile-checked on macOS only; NOT RUN, a Linux host must run it)
+
+    - test_name: test_tray_does_not_renotify_seen_requests_after_daemon_restart
+      description: A request announced before the daemon went away is not announced again when the daemon returns with it pending (the same record serves a Tier 1 restart).
+      status: passing 2026-11-18 on m3 (aarch64-darwin); red on the baseline, green after the fix, red again with the fix reverted
+
+    - test_name: test_tray_macos_ink_follows_dark_appearance_and_repaints
+      description: On macOS the tray ink is black on a light menu bar and white on a dark one, and a dark-appearance update repaints the next frame; elsewhere the state colour is used whatever the appearance.
+      status: passing 2026-11-18 on m3 (aarch64-darwin); green on the baseline (as predicted); the non-macOS arm did not run here
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/tray.rs= =action_for_tray_input=, =TrayModel=, =build_tray_components=.
@@ -196,23 +208,65 @@
 
    Contradiction C1: the PRD requires registration failures, conflicts and
    permission problems to be explained "without crashing the launcher"; the code
-   exits before installing the tray (=lib.rs:2348-2359=). Per Q1.
+   exits before installing the tray (=lib.rs:2348-2359=). Decided (Q1, A): install the tray anyway, mark the failed shortcut disabled in the menu with the reason, write a diagnostic, keep the other shortcuts.
 
 *** Deliverables
-    - [ ] Tests first: a registrar that fails for one shortcut, for all, and for a permission error.
-    - [ ] Registration failures become a typed diagnostic per shortcut; the tray installs regardless.
-    - [ ] The tray menu shows each failed shortcut with its reason, and the launcher stays reachable from the menu.
-    - [ ] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
+    - [x] Tests first: a registrar that fails for one shortcut, for all, and for a permission error. (=crates/ah-background/tests/stl_m2_shortcut_failure.rs=; the registrar seam =shortcuts::HotKeyRegistrar= did not exist, so the red run is against the seam carrying the old behaviour, the first refusal ends registration and nothing reaches the tray; recorded in ~/ah/fixes/tray-audit/stl-m2-evidence.md, outside the repo, on m3: 7 of 10 red, the 3 that passed are guards that cannot see the old abort.)
+    - [x] Registration failures become a typed diagnostic per shortcut; the tray installs regardless. (=shortcuts::ShortcutFailure= with a kind: conflict, permission denied, other; =run_until_quit= no longer returns on a registration error, and a missing hotkey manager fails all three shortcuts instead of ending the process. The native tray install after a failed registration was not run live, see STL-M17.)
+    - [x] The tray menu shows each failed shortcut as a disabled item with its reason, a diagnostic is written, and the launcher stays reachable from the menu; the other shortcuts stay registered. (Shown through the tray model and menu entries, which the native menu is built from; the native menu itself and the Wayland portal path were not run.)
+    - [x] The hotkey diagnostics tests the PRD lists: conflict, registration failure, permission denied.
 
 *** Verification
     - test_name: test_hotkey_registration_failure_keeps_tray_and_reports
       description: With a registrar that fails, the run loop continues, the tray model is installed and the failure is reported per shortcut.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the seam with the old abort-on-first-failure behaviour, green after the fix, red again with it restored; exercises the registration step of the run loop and the tray model, not the native tray; the Linux arm did not run here
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
       falsifying_mutation: Restoring the =?= on the registration call makes it fail.
 
     - test_name: test_hotkey_conflict_diagnostic_names_the_shortcut
       description: The diagnostic names the shortcut and the reason for a conflict and for a permission error.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored and with the diagnostic write removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_one_failed_shortcut_leaves_the_other_shortcuts_registered
+      description: A registrar that refuses one shortcut still has the other two registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_all_shortcuts_failing_still_yields_a_tray_with_each_failure
+      description: With every shortcut refused there is one diagnostic and one disabled menu item per shortcut, and the launcher entries and Quit remain.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_missing_hotkey_manager_fails_every_shortcut_with_its_reason
+      description: When the OS hotkey manager cannot be created, all three shortcuts fail with that reason and the tray model still lists them.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_permission_error_is_reported_as_a_permission_problem_not_a_conflict
+      description: A permission refusal is typed as permission denied, not as a conflict, and the other shortcuts stay registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red on the old behaviour, green after the fix, red again with it restored
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_global_hotkey_errors_map_to_conflict_permission_and_other
+      description: The global-hotkey library's own error values map to conflict (already registered), permission denied (by error kind and by message) and other.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); new code, so there was no baseline; red when the error-kind mapping or the message mapping is removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_menu_shows_each_failed_shortcut_as_a_disabled_item_with_its_reason
+      description: Each failed shortcut is a disabled menu item without an action, naming the shortcut, the hotkey and the reason; a shortcut that registered is not listed.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); red before the menu listed failures, green after, red again with the menu section removed
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_launcher_stays_reachable_from_the_menu_when_every_shortcut_failed
+      description: With every shortcut refused, New Task, New Chat and Quit are enabled and map to their actions.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); green on the old behaviour too (a guard on the menu, not on the abort); the native menu did not run here
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
+
+    - test_name: test_no_failures_adds_nothing_to_the_menu
+      description: With no failure there are no diagnostics, no extra rows and all three shortcuts registered.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); green on the old behaviour too (a guard against listing healthy shortcuts)
+      file: crates/ah-background/tests/stl_m2_shortcut_failure.rs
 
 *** Modules to Study & Entry Points
     - =crates/ah-background/src/lib.rs= =RegisteredLauncherShortcuts::new=, =run_until_quit=, the tray install timer.
@@ -220,31 +274,31 @@
 
 ** STL-M3: The tray does not keep the daemon awake
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: STL-M0
    :complexity: medium
    :requires: os.macos os.linux
    :END:
 
-   Contradiction C2 (Q4): an open SSE stream counts as activity, so with a
+   Contradiction C2. Decided (Q4, A): tray traffic does not count as daemon activity and the 24 h default stays until a separate decision. An open SSE stream counts as activity, so with a
    resident Tier 1 the daemon never idles out; the "static icon while the
    daemon is asleep" state and the popup's Wake button cannot occur.
 
 *** Deliverables
-    - [ ] Tests first: a daemon with a short idle window and one tray-class client; it must idle out.
-    - [ ] The daemon distinguishes the tray's feed and polling requests from user activity, by the means the Q4 answer allows.
-    - [ ] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
-    - [ ] Whether the default idle window changes from 24 h is the operator's decision under Q4 and is not changed here.
+    - [x] Tests first: a daemon with a short idle window and one tray-class client; it must idle out. Red on the baseline (=e2e_daemon_idles_out_with_a_resident_tray_client=, =test_tray_feed_requests_do_not_hold_the_daemon_awake=, =test_tray_marks_its_feed_and_polls_as_tray_traffic=), green after; evidence in ~/ah/fixes/tray-audit/stl-m3-evidence.md.
+    - [x] The Background Process marks its feed and polling requests as tray traffic and the daemon excludes them from its activity observer (Auto-Daemonization.md, Activity and idle shutdown, "Tray traffic"). Mechanism: the header =X-AH-Client: tray=, honoured only on =GET= of the two tray feed endpoints, never on a mutation or a WebSocket; =ah_rest_server::request_activity::is_tray_traffic=.
+    - [x] Tier 1 no longer wakes the daemon or defeats its idle timer while its icon is static.
+    - [x] The default idle window stays 24 h (unchanged; asserted by =the_flag_wins_over_the_key_and_zero_disables= in =idle.rs=); changing it is a separate operator decision and is not made here.
 
 *** Verification
     - test_name: test_tray_feed_requests_do_not_hold_the_daemon_awake
       description: A request tagged as the tray feed does not count in the daemon's activity observer, while an ordinary request does.
-      status: pending
+      status: passing 2026-11-19 on m3 (aarch64-darwin); in =crates/ah-rest-server/src/request_activity.rs= (with its abuse tests: the tag is ignored on mutations, other paths, other channels, WebSockets and near-miss values); red on the baseline, green after the fix, red again with the old counting restored and with a permissive classifier
 
     - test_name: e2e_daemon_idles_out_with_a_resident_tray_client
       description: A real daemon with a one-second idle window and a connected tray client stops, and the client stays quiet without restarting it.
-      status: pending
-      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up.
+      status: passing 2026-11-19 on m3 (aarch64-darwin); =crates/ah-cli/tests/stl_m3_tray_idle_e2e.rs=; red on the baseline, green after the fix, red again with the old counting restored; the client there is the test's own HTTP client sending the tray's requests (the real feed threads are exercised by =crates/ah-background/tests/stl_m3_tray_traffic.rs=, which shows they send the tag and never start a daemon)
+      negative_control: The same run with an ordinary REST client holding the stream keeps the daemon up (=e2e_daemon_stays_up_with_an_ordinary_stream_client=, passing).
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/daemon/idle.rs= (=DaemonActivity=, =hold_while_connected=).
@@ -259,15 +313,15 @@
    :requires: os.macos os.linux
    :END:
 
-   Rows AD-RM-01, AD-RM-02, AD-GNOME-01, AD-AS-18 (Q5, Q6, Q20). Coordinate
+   Rows AD-RM-01, AD-RM-02, AD-GNOME-01, AD-AS-18 (Q5, Q6, Q20, all decided A). Coordinate
    with BPP-M2i as described in the Introduction.
 
 *** Deliverables
     - [ ] Tests first for each item below.
     - [ ] =background.quick-launch-shortcuts= is read at startup; off means the global shortcuts are not registered and the launcher stays reachable from the tray and the CLI.
     - [ ] =ah server show-launcher= shows the resident launcher through the control socket; the GNOME keybinding fallback is documented.
-    - [ ] The Background Process setting from Q5, if approved, makes the login item and the tray honour one switch.
-    - [ ] Tier 1 relaunch after a crash with a throttle, on all platforms, if Q20 is answered A.
+    - [ ] One "Start at startup" toggle covers the daemon and Tier 1: off removes both login registrations, on writes both (Q5). The onboarding text and the GUI's "Turning it off" behaviour follow.
+    - [ ] Tier 1 is relaunched after a crash on every platform, throttled like the daemon's unit (Q20).
 
 *** Verification
     - test_name: test_quick_launch_off_registers_no_global_shortcuts
@@ -278,8 +332,8 @@
       description: A running ah-background shows its window when =ah server show-launcher= is run, and the command fails clearly when none is running.
       status: pending
 
-    - test_name: test_background_process_setting_off_exits_cleanly_at_login
-      description: With the Q5 setting off, the login launch exits 0 without a tray and without error output.
+    - test_name: test_start_at_startup_off_removes_both_login_registrations
+      description: Turning the one toggle off removes the daemon's and the Background Process's registrations; on writes both.
       status: pending
 
     - test_name: test_macos_login_item_relaunches_after_crash_with_throttle
@@ -304,9 +358,9 @@
 
 *** Deliverables
     - [ ] Tests first.
-    - [ ] A task the launcher submits records =origin: launcher= through the transport chosen in Q10.
+    - [ ] A task the launcher submits records =origin: launcher=: the control-socket RPC gains an =origin= field and the daemon records it (Q10, A).
     - [ ] Feedback requests from such a task arrive on the launcher channel (=channel=launcher=) and reach the app's notification.
-    - [ ] Last-used coding and chat selections persist separately (Q11), and the coding prefill reads the TUI keys when the launcher has none.
+    - [ ] Last-used coding and chat selections persist separately as launcher-only keys in the local database for both modes (Q11, B), and are seeded once from the TUI keys when the launcher has none.
 
 *** Verification
     - test_name: test_launcher_task_declares_origin_launcher
@@ -338,13 +392,13 @@
    :requires: os.macos os.linux
    :END:
 
-   Row PRD-26, PRD-27 (Q9). Today services and profiles are static metadata
+   Row PRD-26, PRD-27. Decided (Q9, B): the launcher goes through the daemon's REST API; chat adapters are never linked into the resident process. Today services and profiles are static metadata
    (=view_model.rs:738=, =:3338-3347=), so "unauthenticated" cannot occur.
 
 *** Deliverables
-    - [ ] Find out whether the daemon already has a chat-submit and adapter-listing endpoint; record the finding and the Q9 choice in Implementation Details.
+    - [ ] Find out whether the daemon already has a chat-submit and adapter-listing endpoint and record the finding; add the endpoints to the daemon if they are missing (with their spec text and tests) rather than linking adapters into ah-background.
     - [ ] Tests first against an adapter double.
-    - [ ] The service list and each service's availability, capabilities and the browser profiles with their auth state come from the adapter path, never from constants.
+    - [ ] The service list and each service's availability, capabilities and the browser profiles with their auth state come from the daemon's REST API, never from constants.
     - [ ] The capability row and the toolbar chips reflect them, and unsupported controls are hidden or disabled with a reason.
 
 *** Verification
@@ -428,11 +482,12 @@
    :external_prereqs: Voice-Channel.md
    :END:
 
-   Rows PRD-09, PRD-10, PRD-07 (Q12). The interim guard from the approved
+   Rows PRD-09, PRD-10, PRD-07. Decided (Q12, A): add the gate now and also find out why a default launch started the listener. The interim guard from the approved
    Manager-naming decisions (MN-Q14, 2026-11-04); the spotter is STL-M10.
 
 *** Deliverables
     - [ ] Tests first, including a test that a default launch with an empty configuration does not listen (the audit saw a default launch listening on a machine with a saved choice; evidence runs must be isolated from the user's configuration).
+    - [ ] Find out which saved setting or default started the listener during the audit (=audio: state=listening enabled= with the variable unset) and record it.
     - [ ] =ModeUnavailable::NoManagerName=, rendered "Name your Manager first"; the menu item reads "Listen for your Manager's name", is disabled, and opens the naming step.
     - [ ] The built-in =Harbor= leader is removed and never offered.
     - [ ] Hold-to-talk is inactive under secure-input states, with a diagnostic (macOS =IsSecureEventInputEnabled=, the Linux equivalents).
@@ -532,8 +587,8 @@
    :external_prereqs: Fleet-Balance.md
    :END:
 
-   Rows FPOP-13 to FPOP-16, FPOP-36 to FPOP-41. It needs the operator's
-   approval of Fleet-Popup.md (STL-M0, Q2). The window and its states are built
+   Rows FPOP-13 to FPOP-16, FPOP-36 to FPOP-41. The operator approved
+   Fleet-Popup.md as written on 2026-11-18 (Q2, A; not staged). The window and its states are built
    from fixture snapshots so that nothing here waits for the daemon.
 
 *** Deliverables
@@ -572,7 +627,7 @@
    :requires: os.macos os.linux
    :END:
 
-   Rows FPOP-3 to FPOP-12 (Q2, staged as C if approved). Linux needs a real
+   Rows FPOP-3 to FPOP-12 (Q2, A: the primary click opens the popup now, not staged). Linux needs a real
    StatusNotifierItem host that sends =Activate= and =ContextMenu=; whether the
    current =tray-icon= GTK backend delivers them is unknown and is the first
    thing this milestone finds out.
@@ -581,7 +636,7 @@
     - [ ] Find out whether the =tray-icon= GTK backend delivers =Activate= and =ContextMenu=, and whether it reports the icon position; if not, record the finding and choose between a patch upstream and direct StatusNotifierItem.
     - [ ] Tests first.
     - [ ] "Fleet overview..." is the first menu item and opens the popup.
-    - [ ] Per platform: primary click opens the popup and the menu is the secondary click (macOS right or Control click; Windows right click; Linux =ContextMenu=), once the Q2 stage allows it.
+    - [ ] Per platform: primary click opens the popup and the menu is the secondary click (macOS right or Control click; Windows right click; Linux =ContextMenu=), 
     - [ ] The popup closes on Esc, a second click on the icon and focus loss, and after an action has started.
     - [ ] Anchoring: below the icon on a top bar, above on a bottom taskbar, inside the icon's monitor work area, at the pointer when the position is unreported.
     - [ ] The optional =AH_BACKGROUND_POPUP_HOTKEY= toggles it.
@@ -615,19 +670,20 @@
 ** STL-M14: The popup reads the live balance and sleeps with the daemon
    :PROPERTIES:
    :status: planned
-   :depends_on: STL-M13 STL-M3
+   :depends_on: STL-M13 STL-M3 FBAL-M3
    :complexity: large
    :requires: os.macos os.linux
    :external_prereqs: Fleet-Balance.md
    :END:
 
    Rows FPOP-17 to FPOP-35 (live parts). It cannot start until the daemon serves
-   =GET /api/v1/fleet/balance= and its =balance= SSE event, which no crate
-   implements and no plan covers (Q3). Everything the Background Process does
+   =GET /api/v1/fleet/balance= and its =balance= SSE event: the Fleet Balance
+   feed plan (=2026-11-18-Fleet-Balance-Feed.milestones.org=, FBAL-M3) builds
+   them (Q3, A). Until FBAL-M3 completes the popup runs on fixtures. Everything the Background Process does
    here is against that contract.
 
 *** Deliverables
-    - [ ] Confirm the endpoint and event exist and are specified; otherwise stop and report it, as the shared rules require.
+    - [ ] Confirm FBAL-M3 has landed and the endpoint and event match the schema; otherwise stop and report it.
     - [ ] Tests first against a daemon serving scripted =balance= events.
     - [ ] Subscribe only while the popup is open; keep the last snapshot in memory; render at once from it and then live; show the age when older than one sample interval.
     - [ ] With the daemon asleep: the last snapshot with "as of ... ago" and a Wake Agent Harbor button; with no snapshot, the button and the footer. The Background Process never starts the daemon for the popup.
@@ -659,14 +715,14 @@
    :requires: os.macos os.linux
    :END:
 
-   Rows GUI health-page#1, bpp-diagnostics#2, layered-display#2 (Q13). Builds on
+   Rows GUI health-page#1, bpp-diagnostics#2, layered-display#2. Decided (Q13, A): keep asleep and awake only; the GUI spec is amended accordingly. Builds on
    BPP-M3's problem record, which is completed and not edited here.
 
 *** Deliverables
     - [ ] Tests first.
     - [ ] A Health item in the Tier 1 menu opening the Health window through a deep link.
     - [ ] The Health page lists =background.missing=, =background.failed-to-start= and =background.exited= from the BPP-M3 record, and the interim "Background Process Status..." dialog is removed once it does.
-    - [ ] Tray status states exactly as Q13 decides.
+    - [ ] The tray shows only the asleep and awake daemon states; no amber or red daemon icon is added.
 
 *** Verification
     - test_name: test_tray_menu_has_a_health_entry
@@ -690,14 +746,14 @@
    :requires: os.macos os.linux
    :END:
 
-   Rows AD-T1-22, AD-T1-25, AD-RES-01 (Q17). The current gate samples a bare
+   Rows AD-T1-22, AD-T1-25, AD-RES-01. Decided (Q17, A). The current gate samples a bare
    process before the window and tray exist (=lib.rs:3489=).
 
 *** Deliverables
     - [ ] Tests first for the measurement harness against a fake resident process.
     - [ ] Measure the release build with the launcher hidden, the tray installed, the feeds running and always-on off, after a settle period; report RSS, idle CPU, threads and open descriptors.
     - [ ] Always-on reported as a separate delta using a fixture audio stream.
-    - [ ] Run on macOS and Linux and record the numbers against 50 MiB; if over, report and ask, do not change the budget.
+    - [ ] Run on macOS and Linux and record the numbers against 50 MiB (Windows against 120 MiB in STL-M21); if over, report and let the operator choose, do not change the budget.
     - [ ] Automated in a =just= recipe that the status file's L1d, L9f items point at.
 
 *** Verification
@@ -725,12 +781,13 @@
 
    Everything the audit could not observe from an SSH session: the tray icon
    in the menu bar or panel, its menu, the global shortcuts, the launcher
-   window over a full-screen app, notifications. It needs a host with a real
-   login session that no one is using (Q16). It follows BPP-M0's bundle on
+   window over a full-screen app, notifications. Decided (Q16, B): the live pass runs in m3's console
+   session, and each run needs the operator's agreement first: ask the manager,
+   who asks the operator, before every live run; none is started unasked. It follows BPP-M0's bundle on
    macOS and, for the packaged Linux pass, BPP-M2 and BPP-M2i.
 
 *** Deliverables
-    - [ ] A host for the live pass is named and recorded (Q16).
+    - [ ] Each live run has the operator's recorded go-ahead (relayed by the manager) before it starts, naming the host and the time.
     - [ ] A scripted checklist driven by the desktop automation harness, with screenshots, for macOS: icon visible and animating, menu entries, click behaviour, the shortcuts opening each mode, the window over a full-screen app without stealing focus (resolves AD-ENTRY-01), notifications.
     - [ ] The same for a Linux desktop session, including the StatusNotifierItem click and the shortcut portal path.
     - [ ] Findings are filed as issues; none is fixed in this milestone.
@@ -756,13 +813,13 @@
    :requires: os.macos
    :END:
 
-   Row GUI animated-tray-icon#2 (Q14). Independent of the Rust work.
+   Row GUI animated-tray-icon#2. Decided (Q14, A): delete the dead Electron tray code and its tests; Electron's shortcuts become in-app and non-global. Independent of the Rust work.
 
 *** Deliverables
-    - [ ] Tests first: a test that the Electron main process creates no tray and registers no global shortcut the Q14 answer retires.
+    - [ ] Tests first: a test that the Electron main process creates no tray and registers no global shortcut.
     - [ ] Remove =electron-app/src/main/tray.ts=, =tray-activity.ts=, =tray-metrics-feed.ts= and their tests, which have no production caller.
-    - [ ] Resolve the Electron global shortcuts as Q14 decides.
-    - [ ] Spec text for who owns what (Agent-Harbor-GUI.md L302-313).
+    - [ ] Electron's keyboard shortcuts become in-app (menu accelerators or renderer handlers) and no global shortcut is registered by the Electron main process.
+    - [x] Spec text for who owns what (Agent-Harbor-GUI.md, Animated Tray Icon ownership note).
 
 *** Verification
     - test_name: the Electron main process creates no tray
@@ -778,7 +835,106 @@
 *** Modules to Study & Entry Points
     - =electron-app/src/main/index.ts= (the comment at lines 312-316), =shortcuts.ts=.
 
+** STL-M19: The tray hides after 30 minutes of calm
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M3
+   :complexity: medium
+   :requires: os.macos os.linux
+   :END:
+
+   Q19, decided A (Regime A, 2026-11-18). The tray icon is hidden, not the
+   process; the daemon keeps serving and the global shortcuts keep working.
+
+*** Deliverables
+    - [ ] Tests first under a test clock.
+    - [ ] After 30 minutes in the =idleCalm= state with no feedback requests, the tray icon is removed from the menu bar or panel; any activity, a pending feedback request or a launcher shortcut brings it back.
+    - [ ] The threshold is a setting with 30 minutes as the default.
+    - [ ] The Linux StatusNotifierItem and the Windows notification area behave the same.
+
+*** Verification
+    - test_name: test_tray_hides_after_thirty_minutes_of_calm_and_returns_on_activity
+      description: With a test clock, the icon is hidden at 30 minutes of calm and shown again by a new active agent.
+      status: pending
+      falsifying_mutation: Removing the hide timer leaves the icon visible and fails the test.
+
+    - test_name: test_pending_feedback_request_keeps_the_tray_visible
+      description: A pending request prevents hiding and a new one shows the icon again.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/tray_activity.rs= (the calm classification), =tray.rs= (install and visibility).
+
+** STL-M20: Windows: control channel and Tier 1 submission
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M3
+   :complexity: large
+   :requires: os.windows
+   :END:
+
+   Q15: Windows is in scope (operator, 2026-11-18). Tier 1 launch submission is
+   unsupported on Windows today (=lib.rs:1917=). Auto-Daemonization.md now
+   names a named-pipe control channel.
+
+*** Deliverables
+    - [x] Host: win-ci-bare-001, named by the operator on 2026-11-19 (headless CI host). Launch its driver with fleet-campaign when STL-M3 and STL-M2 have landed.
+    - [ ] Tests first on the Windows host: the daemon's control channel over a named pipe, restricted to the user.
+    - [ ] Tier 1 submits a launch over the named pipe, with =origin: launcher=, and reports success and failure as on macOS and Linux.
+    - [ ] A hidden daemon start on Windows (the =setsid= equivalent) so =ensure_daemon_running= works.
+    - [ ] The Windows hold-to-talk and quick-launch shortcuts register through =global-hotkey= with the same degrade-on-failure behaviour as STL-M2.
+
+*** Verification
+    - test_name: e2e_windows_named_pipe_control_accepts_only_the_owning_user
+      description: A second user's connection to the pipe is refused and the owner's succeeds.
+      status: pending
+
+    - test_name: e2e_windows_launcher_submits_a_task_over_the_named_pipe
+      description: A Tier 1 test harness submits a launch over the pipe and the daemon records the task with the launcher origin.
+      status: pending
+
+    - test_name: test_windows_failed_shortcut_registration_degrades
+      description: A shortcut already held by another process is reported and the others stay registered.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/lib.rs= (the unsupported-on-Windows branch), =crates/ah-core/src/resident/=, =milestones/Windows-Test-Parity.plan.org=.
+
+** STL-M21: Windows: tray parity, residency and a live pass
+   :PROPERTIES:
+   :status: planned
+   :depends_on: STL-M20 STL-M13 STL-M16
+   :complexity: large
+   :requires: os.windows desktop.automation
+   :END:
+
+*** Deliverables
+    - [ ] The notification-area icon, menu, animation states and tooltip behave as on macOS (the tray gallery and activity states).
+    - [ ] A primary click opens the Fleet popup and a secondary click the menu, anchored above the taskbar (STL-M13's rules on Windows).
+    - [ ] Login registration for the Background Process through the one "Start at startup" toggle, with crash relaunch (STL-M4's rules on Windows).
+    - [ ] Residency of the release build measured as in STL-M16 against the 120 MiB budget; if over, report and let the operator choose.
+    - [ ] A live pass in a real Windows desktop session. win-ci-bare-001 has none, so this needs a host with one (to be named by the operator, with his agreement for each run, as in STL-M17); the other STL-M21 deliverables run on win-ci-bare-001 where a headless test can show them.
+
+*** Verification
+    - test_name: test_windows_tray_click_mapping
+      description: Primary and secondary clicks map to the popup and the menu on Windows.
+      status: pending
+
+    - test_name: just measure-background-residency
+      file: Justfile
+      description: Runs the residency harness on the Windows host and compares against 120 MiB.
+      status: pending
+
+    - test_name: verify_live_tray_and_shortcuts_windows
+      description: Runs the live checklist in a Windows desktop session and stores screenshots, printing only paths.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-background/src/tray.rs= (non-Linux install), =autostart.rs=, =specs/Windows-E2E-Test-Remaining-Work.md=.
+
 * References
   - =~/ah/tray-audit.md=: the audit tables this plan is derived from.
   - =~/ah/tray-audit-questions.md=: Q1 to Q20, with options and recommendations.
+  - =~/ah/tray-decisions.md=: the operator's decisions on all 20 (2026-11-18).
+  - [[file:2026-11-18-Fleet-Balance-Feed.milestones.org][Fleet Balance Feed]]: the daemon-side balance feed, FBAL-M3 gates STL-M14.
   - [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: packaging only; not edited by this plan.

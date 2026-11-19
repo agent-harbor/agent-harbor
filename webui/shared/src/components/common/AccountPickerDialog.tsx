@@ -111,7 +111,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
         aria-modal="true"
         aria-label={`Choose an account for ${props.vm.agent}`}
         data-testid="account-picker"
-        class="w-full max-w-lg rounded-xl border border-bdr bg-surface-overlay shadow-2xl"
+        class="popup-surface w-full max-w-lg rounded-xl"
         onClick={event => event.stopPropagation()}
         onKeyDown={onKeyDown}
       >

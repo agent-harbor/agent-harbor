@@ -1,0 +1,16 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-bundled-oq"
+description = "Pins the bundled oq CLI (org-query-cli) into the workspace Cargo.lock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The only dependency, and the reason this crate exists: see src/lib.rs.
+org-query-cli = { workspace = true }

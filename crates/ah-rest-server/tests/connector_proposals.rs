@@ -22,6 +22,13 @@
 //!   the proposal id as idempotency key, a lost answer is recovered only as the
 //!   registration allows), and only a listener that records what arrives can
 //!   show that. It honours `Idempotency-Key` as a receiver that offers one does.
+//! - **The person's UI credentials are minted in process** (`UiAuth::mint`),
+//!   as the daemon's control socket mints them for an unsandboxed peer: the
+//!   claim under test is what the server accepts on a decision; the control
+//!   socket's refusal of a sandboxed peer is
+//!   `e2e_webui_decision_credentials_are_not_reachable_from_a_sandbox`
+//!   (`crates/ah-cli/tests/daemon_rest.rs`). The WebUI session, which a
+//!   decision must refuse, is the real one-time login exchange over HTTP.
 //! - **The notification router is a recorder**, as in the moderated-driving
 //!   tests: the notification store and its sinks are another subsystem's; the
 //!   claim here is that the right `DraftApproval` notices are handed to the
@@ -1774,4 +1781,406 @@ async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a
         effects[1].outcome.as_ref().map(|outcome| outcome.outcome.as_str()),
         Some("executed")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Operator decision Q: the GUI token decides on a single-user server, and the
+// WebUI's session cookie does not while a sandboxed agent can read it from the
+// browser's cookie store (`specs/Department-SaaS-Connectors.md` § Approval
+// Proposals, "The WebUI decides as the local owner"; REST-Service/API.md
+// § Proposals; issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org).
+//
+// These run the real server over loopback HTTP, so the data-auth middleware,
+// the tenant middleware and the handlers decide together, as for the WebUI.
+// The person's UI credentials are minted as the control socket mints them
+// (`UiAuth::mint`), and the WebUI session is the real one-time login exchange.
+
+/// A server for `state` on a loopback port: its base URL, and the task that
+/// serves it (aborted by the caller).
+async fn serve(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
+    let mut config = state.config.clone();
+    config.bind_addr = "127.0.0.1:0".parse().expect("a loopback address");
+    let server = ah_rest_server::Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let base = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    (base, handle)
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client")
+}
+
+/// Sign the WebUI in as `ah webui --open` does: redeem a login code for the
+/// `ah_ui_session` cookie. Returns the `name=value` pair.
+async fn webui_session_cookie(state: &AppState, base: &str) -> String {
+    let code = state
+        .ui_auth
+        .mint(ah_rest_server::data_auth::UiCredentialKind::LoginCode)
+        .expect("mint a login code");
+    let login = http()
+        .get(format!(
+            "{base}{}?code={code}",
+            ah_rest_server::data_auth::UI_LOGIN_PATH
+        ))
+        .send()
+        .await
+        .expect("login exchange");
+    assert_eq!(login.status(), reqwest::StatusCode::SEE_OTHER);
+    let set_cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("the exchange sets the session cookie")
+        .to_string();
+    set_cookie.split(';').next().expect("name=value").trim().to_string()
+}
+
+/// `POST /api/v1/proposals/{id}/{verdict}` with `headers`, answering the status
+/// and the body.
+async fn decide_over_http(
+    base: &str,
+    id: &str,
+    verdict: &str,
+    note: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (reqwest::StatusCode, String) {
+    let mut request = http()
+        .post(format!("{base}/api/v1/proposals/{id}/{verdict}"))
+        .json(&json!({ "note": note }));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.expect("decide");
+    let status = response.status();
+    (status, response.text().await.expect("body"))
+}
+
+/// On a single-user server the GUI token decides a proposal, and the WebUI's
+/// session cookie does not, even with the full proof of the WebUI's own page
+/// (`Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`): it is
+/// refused with a reason naming the cookie, pending the operator's ruling on
+/// the sandbox-readable browser cookie store. Every other cookie variant, a
+/// forged token and no credential at all are refused too, change nothing and
+/// run nothing; the approver credential still decides; each decision records
+/// which proof decided.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_gui_token_decides_a_proposal_and_the_webui_cookie_is_refused() {
+    let fx = fixture(
+        "the_gui_token_decides_a_proposal_and_the_webui_cookie_is_refused",
+        None,
+    );
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    let mut held = Vec::new();
+    for charge in ["ch_reject", "ch_token", "ch_approver"] {
+        let proposal = create(
+            &state,
+            refund_request(json!({ "amount_usd": 150, "charge": charge })),
+        )
+        .await
+        .expect("held");
+        held.push(proposal.id);
+    }
+    let (base, server) = serve(state.clone()).await;
+    let cookie = webui_session_cookie(&state, &base).await;
+    let gui_token = state
+        .ui_auth
+        .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+        .expect("mint a GUI token");
+    let gui_authorization = format!("AhUiToken {gui_token}");
+    let approver = owner_headers(&state)
+        .get(APPROVER_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .expect("the approver credential")
+        .to_string();
+    fx.note(format_args!("server: {base}; held: {held:?}"));
+
+    // The WebUI's live cookie with everything the SDS5 CSRF rule asks for is
+    // refused, with the reason, and every proposal stays pending.
+    let webui = [
+        ("cookie", cookie.as_str()),
+        ("sec-fetch-site", "same-origin"),
+        ("x-ah-requested-with", "webui"),
+    ];
+    for id in &held {
+        for (verdict, note) in [("approve", None), ("reject", Some("no"))] {
+            let (status, body) = decide_over_http(&base, id, verdict, note, &webui).await;
+            fx.note(format_args!("webui cookie {verdict} {id}: {status} {body}"));
+            assert_eq!(
+                status,
+                reqwest::StatusCode::FORBIDDEN,
+                "the WebUI cookie must not decide: {body}"
+            );
+            assert!(
+                body.contains("ah_ui_session") && body.contains("not accepted"),
+                "the refusal names the cookie: {body}"
+            );
+        }
+        assert_eq!(show(&state, id).await.status, ProposalStatus::Pending);
+    }
+    assert!(fx.stub.calls().is_empty(), "the cookie ran nothing");
+
+    // Refused too: nothing, a forged token, the cookie without the WebUI's
+    // proof (alone, each header alone, a same-site or cross-site fetch, a
+    // foreign requested-with value), and the WebUI headers without the cookie.
+    let forged = "AhUiToken not-a-token".to_string();
+    let refusals: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("no credential", vec![]),
+        ("forged GUI token", vec![("authorization", forged.as_str())]),
+        ("cookie alone", vec![("cookie", cookie.as_str())]),
+        (
+            "cookie, same-origin, no requested-with",
+            vec![
+                ("cookie", cookie.as_str()),
+                ("sec-fetch-site", "same-origin"),
+            ],
+        ),
+        (
+            "cookie, requested-with, no fetch metadata",
+            vec![
+                ("cookie", cookie.as_str()),
+                ("x-ah-requested-with", "webui"),
+            ],
+        ),
+        (
+            "cookie, requested-with, same-site",
+            vec![
+                ("cookie", cookie.as_str()),
+                ("sec-fetch-site", "same-site"),
+                ("x-ah-requested-with", "webui"),
+            ],
+        ),
+        (
+            "cookie, requested-with, cross-site",
+            vec![
+                ("cookie", cookie.as_str()),
+                ("sec-fetch-site", "cross-site"),
+                ("x-ah-requested-with", "webui"),
+            ],
+        ),
+        (
+            "cookie, same-origin, foreign requested-with",
+            vec![
+                ("cookie", cookie.as_str()),
+                ("sec-fetch-site", "same-origin"),
+                ("x-ah-requested-with", "XMLHttpRequest"),
+            ],
+        ),
+        (
+            "WebUI headers without the cookie",
+            vec![
+                ("sec-fetch-site", "same-origin"),
+                ("x-ah-requested-with", "webui"),
+            ],
+        ),
+        (
+            "forged cookie with the WebUI headers",
+            vec![
+                ("cookie", "ah_ui_session=forged"),
+                ("sec-fetch-site", "same-origin"),
+                ("x-ah-requested-with", "webui"),
+            ],
+        ),
+    ];
+    for (label, headers) in &refusals {
+        for (verdict, note) in [("approve", None), ("reject", Some("no"))] {
+            let (status, body) = decide_over_http(&base, &held[0], verdict, note, headers).await;
+            fx.note(format_args!("{label} {verdict}: {status} {body}"));
+            assert!(
+                status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::UNAUTHORIZED,
+                "{label} {verdict} must be refused: {status} {body}"
+            );
+        }
+    }
+    assert_eq!(show(&state, &held[0]).await.status, ProposalStatus::Pending);
+    assert!(
+        fx.stub.calls().is_empty(),
+        "no refused decision ran anything"
+    );
+
+    // The Electron GUI's token rejects, with feedback ...
+    let token = [("authorization", gui_authorization.as_str())];
+    let (status, body) = decide_over_http(
+        &base,
+        &held[0],
+        "reject",
+        Some("Refund the original card instead"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let rejected: Proposal = serde_json::from_str(&body).expect("a proposal");
+    assert_eq!(rejected.status, ProposalStatus::Rejected);
+    let decision = rejected.decision.expect("decided");
+    assert_eq!(decision.subject, "owner");
+    assert_eq!(decision.credential.as_deref(), Some("gui_token"));
+    assert_eq!(
+        decision.note.as_deref(),
+        Some("Refund the original card instead")
+    );
+    let artifact = artifact_text(&fx, &show(&state, &held[0]).await);
+    assert!(artifact.contains("`gui_token`"), "{artifact}");
+    assert!(
+        artifact.contains("Refund the original card instead"),
+        "{artifact}"
+    );
+    assert!(fx.stub.calls().is_empty(), "a rejection runs nothing");
+
+    // ... and approves, which runs the held call once.
+    let (status, body) = decide_over_http(&base, &held[1], "approve", None, &token).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let approved: Proposal = serde_json::from_str(&body).expect("a proposal");
+    assert_eq!(approved.status, ProposalStatus::Approved);
+    assert_eq!(
+        approved.decision.and_then(|d| d.credential).as_deref(),
+        Some("gui_token")
+    );
+    assert_eq!(fx.stub.calls().len(), 1);
+
+    // The approver credential still decides, and says so.
+    let (status, body) = decide_over_http(
+        &base,
+        &held[2],
+        "approve",
+        None,
+        &[(APPROVER_HEADER, approver.as_str())],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let approved: Proposal = serde_json::from_str(&body).expect("a proposal");
+    assert_eq!(
+        approved.decision.and_then(|d| d.credential).as_deref(),
+        Some("approver_token")
+    );
+    assert_eq!(fx.stub.calls().len(), 2);
+
+    // A decided proposal stays decided whatever credential is presented.
+    let (status, body) = decide_over_http(&base, &held[0], "approve", None, &token).await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    assert_eq!(fx.stub.calls().len(), 2);
+    server.abort();
+}
+
+/// With REST authentication configured, a single-user server still admits the
+/// GUI token's decision (the person's UI credential is the deployment owner's,
+/// as on the data endpoints), while an unauthenticated decision and one with
+/// only the WebUI's cookie (which the hub admits beyond the data endpoints,
+/// Self-Hosted-Fleet § 3.9) are refused.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_single_user_server_with_rest_authentication_admits_the_gui_tokens_decision() {
+    let fx = fixture(
+        "a_single_user_server_with_rest_authentication_admits_the_gui_tokens_decision",
+        None,
+    );
+    let mut state = state(&fx, &refund_action(&fx, false)).await;
+    let held = create(
+        &state,
+        refund_request(json!({ "amount_usd": 20, "charge": "ch_rest" })),
+    )
+    .await
+    .expect("held");
+    state.config.api_key = Some("rest-api-key-for-this-test-only".to_string());
+    let (base, server) = serve(state.clone()).await;
+
+    let (status, body) = decide_over_http(&base, &held.id, "approve", None, &[]).await;
+    assert!(
+        status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN,
+        "{status} {body}"
+    );
+    let cookie = webui_session_cookie(&state, &base).await;
+    let (status, body) = decide_over_http(
+        &base,
+        &held.id,
+        "approve",
+        None,
+        &[
+            ("cookie", cookie.as_str()),
+            ("sec-fetch-site", "same-origin"),
+            ("x-ah-requested-with", "webui"),
+        ],
+    )
+    .await;
+    assert!(
+        status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN,
+        "the WebUI cookie must not decide: {status} {body}"
+    );
+    assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
+    assert!(fx.stub.calls().is_empty());
+    let gui_token = state
+        .ui_auth
+        .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+        .expect("mint a GUI token");
+    let (status, body) = decide_over_http(
+        &base,
+        &held.id,
+        "approve",
+        None,
+        &[("authorization", format!("AhUiToken {gui_token}").as_str())],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(fx.stub.calls().len(), 1);
+    server.abort();
+}
+
+/// A multi-tenant server serves no proposals: a decision is `404` even with a
+/// valid GUI token, so the local credentials decide nothing there.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_multi_tenant_server_refuses_a_decision_with_the_webui_credentials() {
+    let fx = fixture(
+        "a_multi_tenant_server_refuses_a_decision_with_the_webui_credentials",
+        None,
+    );
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    let held = create(&state, refund_request(json!({ "amount_usd": 5 }))).await.expect("held");
+    let mut multi = state.clone();
+    multi.config.deployment_mode = ah_rest_server::config::DeploymentMode::MultiTenant;
+    let token = multi
+        .ui_auth
+        .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+        .expect("mint a GUI token");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("AhUiToken {token}").parse().unwrap(),
+    );
+    let approve = approve_proposal(
+        Extension(tenant()),
+        Extension(owner()),
+        State(multi.clone()),
+        headers.clone(),
+        Path(held.id.clone()),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(approve, Err(ServerError::NotFound(_))),
+        "{approve:?}"
+    );
+    let reject = reject_proposal(
+        Extension(tenant()),
+        Extension(owner()),
+        State(multi),
+        headers,
+        Path(held.id.clone()),
+        Some(Json(DecideProposalRequest {
+            note: Some("no".to_string()),
+        })),
+    )
+    .await;
+    assert!(
+        matches!(reject, Err(ServerError::NotFound(_))),
+        "{reject:?}"
+    );
+    assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
+    assert!(fx.stub.calls().is_empty());
 }

@@ -267,11 +267,34 @@ fn render_onboard_summary(saved: &OnboardSaved) -> String {
 /// Extracted so the production write is the one under test: a test that called
 /// `write_config_key` itself proved only that the helper works, and a mutation
 /// swapping this call to `toml::Value::String` survived it.
+///
+/// It goes through the same guarded write as `ah server autostart`
+/// ([`crate::daemon::modes::write_mode_setting`]), so a test process can never
+/// record the intent in the developer's own configuration.
 fn record_autostart_intent(target: &std::path::Path, enabled: bool) -> anyhow::Result<()> {
-    crate::config_commands::write_config_key(
+    record_autostart_intent_with(
+        target,
+        enabled,
+        ah_domain_types::test_harness::under_test_process(),
+        ah_core::user_home::resolve_os_account_home().as_deref(),
+    )
+}
+
+/// [`record_autostart_intent`] with the test-process verdict and the OS
+/// account's home injected
+/// ([`crate::daemon::modes::write_mode_setting_with`]).
+fn record_autostart_intent_with(
+    target: &std::path::Path,
+    enabled: bool,
+    under_test: bool,
+    os_home: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    crate::daemon::modes::write_mode_setting_with(
         target,
         ah_core::resident::ResidentMode::Autostart.config_key(),
-        toml::Value::Boolean(enabled),
+        enabled,
+        under_test,
+        os_home,
     )
 }
 
@@ -702,6 +725,58 @@ mod tests {
         assert!(
             !written.contains("\"true\""),
             "a quoted value is the failure this test exists for:\n{written}"
+        );
+    }
+
+    /// In a test process, the wizard's autostart answer is never recorded in
+    /// the real user's configuration directory; outside a test it is, and a
+    /// test's own file elsewhere is written as before.
+    ///
+    /// Regression: `ah server autostart` and `remote-tasks` refused that write
+    /// from a test, but the wizard's own `daemon.autostart` write bypassed the
+    /// guard. The decision runs over a temporary "real home", so a broken
+    /// guard writes into it and never into the developer's own.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_test_process_never_records_the_autostart_intent_in_the_real_users_configuration() {
+        let os_home = tempfile::tempdir().expect("tempdir");
+        let real = os_home.path().join(".config").join("agent-harbor").join("config.toml");
+        let per_test = os_home.path().join("per-test").join("config.toml");
+
+        let refused = record_autostart_intent_with(&real, true, true, Some(os_home.path()));
+        let refused_left_no_file = !real.exists();
+        let outside_test = record_autostart_intent_with(&real, true, false, Some(os_home.path()));
+        let written_outside_test = std::fs::read_to_string(&real).unwrap_or_default();
+        let in_test_own_file =
+            record_autostart_intent_with(&per_test, false, true, Some(os_home.path()));
+        let written_per_test = std::fs::read_to_string(&per_test).unwrap_or_default();
+
+        crate::unit_test_log::logged(
+            "a_test_process_never_records_the_autostart_intent_in_the_real_users_configuration",
+            |log| {
+                log.ensure(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("real user's configuration")),
+                    format!("the real configuration is refused in a test: {refused:?}"),
+                )?;
+                log.ensure(
+                    refused_left_no_file,
+                    format!("a refused write creates nothing at {}", real.display()),
+                )?;
+                log.ensure(
+                    outside_test.is_ok() && written_outside_test.contains("autostart = true"),
+                    format!(
+                        "outside a test it is recorded: {outside_test:?}\n{written_outside_test}"
+                    ),
+                )?;
+                log.ensure(
+                    in_test_own_file.is_ok() && written_per_test.contains("autostart = false"),
+                    format!(
+                        "a test's own file is written: {in_test_own_file:?}\n{written_per_test}"
+                    ),
+                )
+            },
         );
     }
     use super::*;

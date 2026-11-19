@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * TDP-AREQ7 (specs/WebUI-Task-Details-Page.md): the session timeline as a
- * discreet activity strip, the bottom edge of the task header. One hairline
+ * discreet activity strip, the top edge of the task header (flush with the
+ * top of the viewport). One hairline
  * track over the session's span: active time in a faint brand tint, idle time
  * a fainter hatch. Events are small, faded dots on the track, tinted by kind.
  * At rest the strip stays in the background ("the timeline can be more
@@ -16,7 +17,7 @@
  * its label, its time and, for a moment with a snapshot, that it is a branch
  * point; a click (or Enter / Space on a dot) jumps to what the event is about
  * (its first link: a recorded moment seeks); a right-click on a branch point
- * offers Create Branch. While the operator views a past moment, a bright
+ * offers Fork here. While the operator views a past moment, a bright
  * marker with a knob shows where; a running session ends in a soft pulse.
  * Hovering anywhere on the strip still opens the popup with the nearest event
  * and the state (active or idle) at that instant. The strip carries no text of
@@ -59,9 +60,9 @@ export interface ActivityStripProps {
   /** The session still runs: the strip's right end pulses softly. */
   live?: boolean;
   /**
-   * Where the popup opens. The page's strip is the header's bottom edge, so
-   * the default is below it, over the content; `above` suits a strip at the
-   * bottom of a surface.
+   * Where the popup opens. The page's strip is the header's top edge, at the
+   * top of the viewport, so the default is below it, over the bar and the
+   * content; `above` suits a strip at the bottom of a surface.
    */
   placement?: 'above' | 'below';
   /** The operator followed a link of an event (a click on its dot follows its first link). */
@@ -210,7 +211,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
     }
   };
 
-  // The Create Branch menu closes on Escape and on a press outside it.
+  // The Fork here menu closes on Escape and on a press outside it.
   createEffect(() => {
     if (!menuEvent() || typeof document === 'undefined') return;
     const onDown = (e: PointerEvent) => {
@@ -291,7 +292,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                 tabIndex={-1}
                 class="absolute top-1/2 z-10 flex h-3 w-3 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full focus:outline-none"
                 style={{ left: `${pct(marker.tMs)}%` }}
-                aria-label={`${marker.label}, ${clockTime(marker.tMs)}${branchPoint ? ', branch point' : ''}`}
+                aria-label={`${marker.label}, ${clockTime(marker.tMs)}${branchPoint ? ', fork point' : ''}`}
                 data-testid={`activity-strip-marker-${marker.id}`}
                 data-branch-point={branchPoint ? 'true' : undefined}
                 onClick={() => jump(marker)}
@@ -364,7 +365,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
             aria-label="Session activity details"
             data-testid="activity-strip-popup"
           >
-            <div class="rounded-lg border border-bdr bg-surface-overlay/95 px-3 py-2 text-xs shadow-xl shadow-black/30 backdrop-blur-sm">
+            <div class="popup-surface px-3 py-2 text-xs backdrop-blur-sm">
               <Present
                 when={event()}
                 fallback={
@@ -420,7 +421,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                           class="mb-1 text-[11px] text-brand/80"
                           data-testid="activity-strip-branch-point"
                         >
-                          Branch point · right-click the dot
+                          Fork point · right-click the dot
                         </div>
                         <button
                           type="button"
@@ -428,7 +429,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                           data-testid="activity-strip-create-branch"
                           onClick={() => props.onCreateBranch?.(current())}
                         >
-                          Create Branch
+                          Fork here
                         </button>
                         <p class="mt-1 text-muted">
                           Starts a new session from this moment’s files and conversation.
@@ -452,7 +453,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               aria-label={`Moment ${target().label}`}
               data-testid="activity-strip-context-menu"
             >
-              <div class="rounded-lg border border-bdr bg-surface-overlay/95 p-1 shadow-xl shadow-black/30 backdrop-blur-sm">
+              <div class="popup-surface p-1 backdrop-blur-sm">
                 <button
                   type="button"
                   role="menuitem"
@@ -461,7 +462,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                   ref={element => queueMicrotask(() => element.focus())}
                   onClick={() => createBranch(target())}
                 >
-                  Create Branch
+                  Fork here
                 </button>
               </div>
             </div>

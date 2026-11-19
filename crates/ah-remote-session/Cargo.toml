@@ -32,3 +32,8 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+
+# The session hold (`src/hold.rs`) is an AgentHarborFS client of the forwarded
+# AF_UNIX socket; on other clients it is a no-op.
+[target.'cfg(unix)'.dependencies]
+agentharborfs-client = { workspace = true }

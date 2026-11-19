@@ -1031,6 +1031,31 @@ in v1 because postcard cannot encode the adjacently-tagged enums or
 require — a more compact codec may be introduced later if storage
 size becomes a bottleneck.
 
+### Storage by deployment profile
+
+On the default SQLite hub all three tables live in the daemon's SQLite file.
+In the single-owner PostgreSQL mode
+([One-Click Cloud Launchers](One-Click-Cloud-Launchers.md), "Single-owner
+PostgreSQL mode") the hub state moves to the hub's PostgreSQL: the **routing
+store**, the `notification_routes` table behind `/api/v1/notification-routes` and
+the resolver, and the **inbox tables**, `notifications` and
+`notification_deliveries`, behind `/api/v1/notifications` and every sink's
+delivery bookkeeping. They keep the same columns and the same mandatory `org_id`
+predicate on every query (PostgreSQL types: `bytea` for the JSON blobs, `boolean`
+and `bigint` for flags and counters, RFC 3339 text for timestamps), and the SQLite
+copies of those tables in the per-host file are then never read or written. The
+crate creates and validates the PostgreSQL tables itself from `pg-migrations/`
+under an advisory lock and refuses a table that lost a column.
+
+The **agent-notification queue** (`agent_session_events` and its reader cursors,
+see [Agent-Notification-Channel](Agent-Notification-Channel.md)) stays in the
+host's local SQLite file in that mode, by design: it is per-machine daemon state
+addressed by file path (as are the recorder's own database and the account-limits
+snapshot import), not part of the hub's shared state. No data flows from that
+queue into the inbox: the router writes the inbox when it publishes, and the
+agent-session sink writes the queue as one delivery of that notification. The
+hosted multi-tenant schema is unchanged and carries no notification table.
+
 ## Quiet Hours
 
 Quiet hours in `[communication.quiet_hours]` continue to apply as a

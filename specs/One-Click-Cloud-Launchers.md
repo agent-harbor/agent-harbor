@@ -190,13 +190,37 @@ third combination: **the single-owner hub's own database, on PostgreSQL.**
   and also overrides `AH_HUB_POSTGRES_URL` through `environment` (a remote PostgreSQL, a password
   in a file-backed URL) is on their own for that connection; the mode and its checks are the same.
 
-_Not settled by the 2026-11-15 decision, `approval: pending` (see the milestone's Spec Changes):_
-two stores of the SQLite hub are not yet portable to PostgreSQL. The notification-routing store
-(`/api/v1/notification-routes`, `ah-notification-routing`) opens its own SQLite pool and answers
-`503` in this mode, and the per-host daemon state that is addressed by file path (the
-agent-notification queue writer, the recorder's own database, the account-limits snapshot import)
-still uses `daemon.sqlite` on the volume. Whether these move to PostgreSQL, or stay a documented
-limit of the profile, is for the operator to decide.
+**Where each store lives in this mode** (operator decisions 2026-11-17, relayed by
+fm-mgr; `approval: approved 2026-11-17` in the milestone's Spec Changes):
+
+- **The notification-routing store and the notification inbox are in the hub's
+  PostgreSQL.** They are hub state: what the hub routes, what it told its owner and
+  what the owner answered. The routing configuration behind
+  `/api/v1/notification-routes` (the `notification_routes` table; the resolver reads
+  it too) and the inbox tables behind `/api/v1/notifications` (`notifications` and
+  `notification_deliveries`) are tables of the single-owner PostgreSQL database,
+  split out of the agent-notification queue's SQLite file. The route and inbox
+  endpoints answer as they do on SQLite instead of `503`, every query keeps the
+  mandatory `org_id` predicate, and the SQLite copies of these three tables are
+  never read or written (they remain in the per-host file only because its
+  genesis migration creates them, empty). The crate that owns the tables
+  (`ah-notification-routing`) creates and validates them itself on every start
+  (`pg-migrations/`, under a PostgreSQL advisory lock, refusing a table that lost
+  a column), so the hosted multi-tenant schema and its tenant-isolation
+  classification are unchanged. A hub that cannot create them stops the start; it
+  never falls back to SQLite. Nothing flows from the per-host queue into the hub
+  inbox: the router writes the inbox itself when a notification is published, and
+  the agent-session sink writes the queue as one of that notification's
+  deliveries.
+- **Per-host daemon state stays on local SQLite, by design.** The
+  agent-notification queue writer (`agent_session_events` and its reader cursors),
+  the recorder's own database and the account-limits snapshot import address a
+  file path on the machine that runs the daemon: they describe that machine (its
+  agent sessions, its recordings, the accounts logged in on it), not the hub's
+  shared configuration, so they are per-machine state by design and an intended
+  property of the profile, not a gap in it. The file is the daemon database
+  path (`--db-path` / `AH_DAEMON_DB_PATH`); the server refuses to build in this
+  mode without it.
 
 The NixOS module `services.agent-harbor.fleet-hub` selects the profile and the layout with
 `dataVolume.enable`, `dataVolume.device` (declares the `ext4`, `nosuid,nodev` mount),
@@ -217,36 +241,71 @@ QUIC fleet gateway (default UDP port `9443`, authenticated via the hub's SVID CA
 supports three TLS modes selected automatically from first-boot parameters (`cloud-init` / stack
 inputs):
 
+### Mode selection
+
+The mode is chosen once, from the first-boot parameters, and is an option of the
+hub's NixOS module (`services.agent-harbor.fleet-hub.tls`), which a launcher's
+stack parameters set (`AH_PUBLIC_DOMAIN` becomes `tls.publicDomain`,
+`AH_ACME_EMAIL` becomes `tls.acmeEmail`, the certificate and key paths or
+secrets become `tls.custom.certificateFile` / `tls.custom.keyFile`). With
+`tls.mode` left unset the module selects: **custom** when an operator
+certificate is given, else **acme** when a public domain is given, else
+**internal-ca**. `tls.mode` forces one. The load balancer module
+(`ah-load-balancer.nix`, nginx) implements all three as `tls.mode`; the hub
+module turns it on in front of the loopback REST listener
+(`rest.host = "127.0.0.1"`, which the module requires with TLS), so HTTPS is the
+only way in.
+
 ### Mode 1: Public Domain with Automatic ACME (`tls_mode = "acme"`)
 
 Activated whenever the operator provides a public DNS hostname (`AH_PUBLIC_DOMAIN=ah.example.com`)
-and an optional ACME contact email (`AH_ACME_EMAIL=ops@example.com`):
+and an ACME contact email (`AH_ACME_EMAIL=ops@example.com`):
 
-1. The reverse proxy (`ah-load-balancer` / Caddy) binds TCP ports `80` and `443`.
+1. The reverse proxy (`ah-load-balancer`, nginx) binds TCP ports `80` and `443`.
 2. Port `80` serves ACME HTTP-01 challenges and redirects all other traffic (`308 Permanent Redirect`)
    to `https://<AH_PUBLIC_DOMAIN>`.
-3. Port `443` negotiates TLS 1.3 / TLS 1.2 via Let's Encrypt (HTTP-01 or TLS-ALPN-01) and proxies
-   `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket attach upgrades) to the
-   local `ah server start` listener on `127.0.0.1:3000`.
+3. Port `443` negotiates TLS 1.3 / TLS 1.2 with a Let's Encrypt certificate (HTTP-01, through NixOS's
+   ACME module) and proxies `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket
+   attach upgrades) to the local `ah server start` listener on `127.0.0.1:3001` (the module's
+   `rest.port`).
+
+The contact email is required (amended M2): NixOS's ACME module refuses to register an account
+without one, so a launcher whose user supplies none must supply its own address. TLS-ALPN-01 is not
+offered (amended M2): the nginx and NixOS ACME path validates by HTTP-01 only.
 
 ### Mode 2: Raw IP or Tailnet Hostname with Internal CA (`tls_mode = "internal-ca"`)
 
-Activated automatically when `AH_PUBLIC_DOMAIN` is omitted (for example, launching on a raw EC2 /
-Hetzner IP address or a Tailscale / NetBird tailnet IP):
+Activated automatically when no public domain and no operator certificate is given (for example,
+launching on a raw EC2 / Hetzner IP address or a Tailscale / NetBird tailnet IP):
 
-1. On first boot, `ah-hub-first-boot.service` generates a dedicated TLS Root CA
-   (`/var/lib/ah/identity/tls-internal/root-ca.crt`) and a leaf certificate carrying Subject
-   Alternative Names (SANs) for the instance's public IPv4/IPv6 addresses, private VPC IP, and
-   discovered hostname.
-2. The SHA-256 SPKI fingerprint of `root-ca.crt` is encoded directly into the initial bootstrap
-   token (`bootstrap_v1_<token>_fp_<sha256>`) so `ah login --server https://<ip> --bootstrap-token ...`
-   verifies and pins the hub's TLS root certificate on first contact without insecure
-   `--insecure-skip-tls-verify` flags.
+1. On first boot, `ah-hub-tls-internal.service` (a oneshot as the hub's account, ordered before
+   `ah-hub-first-boot.service` and `nginx.service`, which require it) runs `ah server tls-internal`,
+   which generates a dedicated TLS root CA in `/var/lib/ah/identity/tls-internal/` (`root-ca.crt`,
+   `root-ca.key`) and a server certificate carrying Subject Alternative Names for the machine's host
+   name, the global addresses of its network interfaces (private VPC IP, tailnet IP) and the
+   addresses the launcher passes (`tls.internalCa.extraSans`, or `AH_TLS_SANS` in
+   `/etc/ah/hub-tls.env`): the public IPv4/IPv6 address a cloud NATs to the instance is on no
+   interface, so the launcher supplies it. The server certificate and its key are
+   `server-chain.crt` (the certificate followed by the root) and `server.key`. nginx serves that
+   chain, handed to it as systemd credentials because the files are the hub account's, so the TLS
+   server presents the root and a client can pin it without a second request.
+2. The root is never replaced while its files exist (replacing it would invalidate every pinned
+   client). The server certificate is valid two years and is re-issued, by the same command run
+   weekly by `ah-hub-tls-internal-renew.timer` (which restarts nginx onto the new certificate), when
+   it is within 60 days of expiry or when the machine's addresses changed.
+3. The SHA-256 SPKI fingerprint of `root-ca.crt` is encoded directly into the initial bootstrap
+   token (`bootstrap_v1_<token>_fp_<sha256>`; `ah server bootstrap-token --init --tls-ca-cert-file
+root-ca.crt`) so `ah login --server https://<ip> --bootstrap-token ...` verifies and pins the
+   hub's TLS root certificate on first contact without insecure `--insecure-skip-tls-verify` flags.
+   `ah login` verifies the server's certificate for the address it was given against that root, as
+   specified in § CLI & WebUI Redemption below.
 
 ### Mode 3: Operator-Supplied Certificate (`tls_mode = "custom"`)
 
 Activated when TLS certificate and private key PEM paths or cloud secret ARNs are passed via
-stack parameters.
+stack parameters. The files are handed to nginx as systemd credentials (they may be readable by
+root only), and the certificate is served as given. No CA is generated and the bootstrap token
+carries no `_fp_` suffix; the operator's certificate must be trusted by the clients' system store.
 
 ---
 
@@ -295,8 +354,19 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
 ```
 
 1. **TLS Pin Verification**: If the token contains an `_fp_<sha256>` suffix (`internal-ca` mode),
-   `ah-cli` verifies that the server's presented TLS certificate chain anchors to the matching
-   CA fingerprint and stores the CA certificate under `~/.config/agent-harbor/certs/<server>.crt`.
+   `ah-cli` verifies the connection that carries the redemption against the pin and against nothing
+   else: the chain the server presents must contain a certificate whose SHA-256 SPKI fingerprint is
+   the pinned value, and the server's certificate must validate against that certificate as the sole
+   trust anchor for the host or IP address the user gave (SAN match, validity, signature), so the
+   system's roots play no part. A chain without the pinned certificate, a server certificate that
+   does not validate against it for the address, a different fingerprint, or a malformed pin fails
+   the TLS handshake before any HTTP request, so the token is never sent: the command exits non-zero
+   naming the pin, the hub's token is unconsumed and nothing is written on the workstation. On
+   success the pinned certificate is stored under `~/.config/agent-harbor/certs/<server>.crt` (the
+   directory of the user configuration, `0600`) and the `[servers.<name>]` entry references it as
+   `ca_cert_file`, which every later REST client of that server trusts in addition to the system
+   roots ([Configuration.md](Configuration.md) § servers catalog). A token without `_fp_` (ACME or
+   custom mode) is redeemed over a connection verified by the system's roots, as before.
 2. **Atomic Redemption**: `ah-cli` calls `POST /api/v1/auth/bootstrap-token/redeem` with the
    bootstrap token and the workstation's hostname.
 3. **Server State Transition**:
@@ -332,8 +402,9 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
      first executor. The command line, flag disambiguation against the executor enrollment token
      and failure messages are specified in
      [`CLI/login.md` § Claiming a new hub](CLI/login.md#claiming-a-new-hub).
-   - Until M2 lands the TLS pin check of step 1, `ah login` refuses a token that carries a
-     `_fp_` suffix, and sends a token over plain `http://` only to a loopback host.
+   - `ah login` sends a token over plain `http://` only to a loopback host (an SSH tunnel to the
+     hub's loopback listener); there is no TLS handshake to pin on that connection, so a `_fp_`
+     suffix is validated but has nothing to verify, and no CA is stored.
 
 ---
 

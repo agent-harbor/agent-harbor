@@ -605,7 +605,10 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
 /// The conversation a launch runs under by its own passthrough arguments,
 /// which the launcher pins instead of a new one: the Claude Code session it
 /// resumes in place (a live agent upgrade, `specs/Live-Upgrades.md` § Stop and
-/// resume) or the one it starts with `--session-id <uuid>` (the Manager's
+/// resume), the one a fork names for itself with `--session-id <uuid>` beside
+/// `--fork-session` (the Manager's proxy-fed baseline forks, whose recorder
+/// follows that id's transcript: `specs/AHR-Event-Fusion.md` rule 4, the fork
+/// exception), or the one it starts with `--session-id <uuid>` (the Manager's
 /// proxy-fed baseline, `specs/Manager-Agent.md` § "the proxy-fed baseline
 /// host"). `None` for every other launch and agent: the launcher then pins a
 /// new id.
@@ -667,6 +670,35 @@ pub(crate) fn manager_feed_launch_check(
         anyhow::bail!(
             "--manager-feed is not carried into a devcontainer or VM sandbox: the baseline would \
              run without the feed stage"
+        );
+    }
+    Ok(())
+}
+
+/// A Manager feed spec of role `fork` that names the fork's own conversation
+/// F (`fork_conversation`) must be a launch whose Claude Code arguments fork
+/// under that same F (`--resume S --fork-session --session-id F`,
+/// [`ah_agents::passthrough_args::claude_fork_session_id`]). The recorder
+/// follows the transcript the arguments name and the proxy's feed stage reads
+/// the spec, so the two must not disagree; a launch where they do is refused
+/// before anything starts. A spec that names no F (a host from before forks
+/// named theirs) and every other launch pass.
+pub(crate) fn manager_feed_fork_check(
+    spec: Option<&ah_domain_types::manager_feed::ManagerFeedSpec>,
+    passthrough: &[String],
+) -> anyhow::Result<()> {
+    let Some(fork) = spec.and_then(|spec| spec.fork_conversation.as_deref()) else {
+        return Ok(());
+    };
+    let named = ah_agents::passthrough_args::claude_fork_session_id(passthrough);
+    if named.as_deref() != Some(fork) {
+        anyhow::bail!(
+            "--manager-feed names the fork's conversation {fork}, but the agent's arguments \
+             {}: the fork must be launched with `--fork-session --session-id {fork}`",
+            named.map_or_else(
+                || "fork under no id of their own".to_string(),
+                |named| format!("fork under {named}")
+            )
         );
     }
     Ok(())
@@ -8872,6 +8904,7 @@ impl AgentStartArgs {
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
+        manager_feed_fork_check(self.manager_feed.as_ref(), &self.passthrough_args)?;
         acp_stdio_launch_check(
             self.acp_stdio,
             self.manager_feed.as_ref().is_some_and(|spec| {
@@ -15438,7 +15471,8 @@ impl AgentStartArgs {
     /// [`Self::load_credentials_config`] for callers without launch arguments
     /// (the end-of-session re-import of a host-home projection). The
     /// configuration depends on the process environment only.
-    fn credentials_config_from_env() -> anyhow::Result<ah_credentials::CredentialsConfig> {
+    pub(crate) fn credentials_config_from_env() -> anyhow::Result<ah_credentials::CredentialsConfig>
+    {
         // `$AH_HOME`, else `<effective config dir>/agent-harbor`. One shared
         // definition — this rule used to be open-coded here, in `review.rs`, in
         // `health/credentials.rs` and in the Extras store, each ending in a
@@ -15450,6 +15484,13 @@ impl AgentStartArgs {
         // otherwise use default configuration
         let mut config =
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+
+        // `[credentials.selection]` (the cap per account and the overdue
+        // boost) comes from the user's resolved configuration: every launch
+        // path that selects an account reads it here (`MAS-INV7`). The
+        // end-of-session host-home re-import also passes through here and
+        // simply carries the unused table.
+        config.selection = super::credential_selection::configured_selection();
 
         if let Some(storage_path) = std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV) {
             if storage_path.is_empty() {

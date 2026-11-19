@@ -8,7 +8,8 @@
  * chevrons) to indicate the priority. Clicking on it brings a menu to set the
  * priority. This can be just in front of the task name in the top bar."
  *
- * Three upward chevrons, the lit ones showing the level, drawn as the other
+ * Three chevrons in a row (horizontal since 2026-11-19), the lit ones showing
+ * the level, between the progress ring and the task's title, drawn as the other
  * crumb icons are (monochrome, 14 px, the same hover and focus ring), with a
  * small dot in the level's colour as its only accent. A menu button (the WAI-ARIA menu button pattern,
  * https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/): the button has
@@ -39,7 +40,7 @@ export interface PriorityLightProps {
   onChange: (level: SessionPriority) => Promise<SessionPriority>;
   /** Disables the control, e.g. while a session is not known yet. */
   disabled?: boolean;
-  /** 24 px tall, as the breadcrumb's small icons (the copy-branch button); 28 px otherwise. */
+  /** 24 px tall, as the breadcrumb's small icons (share, open in IDE); 28 px otherwise. */
   compact?: boolean;
 }
 
@@ -56,30 +57,32 @@ const ACCENT_CLASS: Record<PriorityLightTone, string> = {
 };
 
 /**
- * Three stacked upward chevrons in the crumb icons' 14 px, 2-stroke style;
- * the lit ones (from the bottom) in the icon's colour, the others faint.
+ * Three chevrons side by side, pointing right (the operator, 2026-11-19: "make
+ * it horizontal instead of vertical … the individual chevrons would be a bit
+ * bolder"), in the crumb icons' 14 px box with a 2.75 stroke; the lit ones
+ * (from the left) in the icon's colour, the others faint, so the level reads
+ * left to right as it rises.
  */
 function PriorityGlyph(props: {
   lit: number;
   total: number;
   tone: PriorityLightTone;
 }): JSX.Element {
-  // Top to bottom, so the lit chevrons are the lower ones and read as a rising level.
-  const rows = () => Array.from({ length: props.total }, (_, index) => index);
-  const y = (index: number) => 5 + index * 6;
+  const columns = () => Array.from({ length: props.total }, (_, index) => index);
+  const x = (index: number) => 3.5 + index * 6.5;
   return (
     <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <For each={rows()}>
+      <For each={columns()}>
         {index => (
           <path
-            d={`M6 ${y(index) + 4}l6-5 6 5`}
+            d={`M${x(index)} 8.5l4.5 5-4.5 5`}
             stroke="currentColor"
-            stroke-width="2"
+            stroke-width="2.75"
             stroke-linecap="round"
             stroke-linejoin="round"
-            stroke-opacity={props.total - index <= props.lit ? 1 : 0.3}
+            stroke-opacity={index < props.lit ? 1 : 0.3}
             data-chevron
-            data-lit={props.total - index <= props.lit ? 'true' : 'false'}
+            data-lit={index < props.lit ? 'true' : 'false'}
           />
         )}
       </For>
@@ -222,7 +225,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           id={menuId}
           role="menu"
           aria-label="Priority"
-          class="absolute left-0 top-full z-50 mt-1 w-40 rounded-lg border border-bdr-subtle bg-surface-page py-1 shadow-lg"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 w-40 py-1"
           data-testid="priority-light-menu"
           onKeyDown={onMenuKeyDown}
         >

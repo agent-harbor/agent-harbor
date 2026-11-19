@@ -7,16 +7,22 @@
  * (WTA-AREQ3/4), and its View. Navigation is recorded; no network.
  */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HistoryReadRefused } from '../../../pages/task-details/history-types';
 import { buildHomeTree } from '../../../pages/home/home-tree';
 import { createFixtureHomeApi } from '../../../pages/home/fixture-api';
-import { createStandInWorkspaceSidebarServices, type StandInSidebarOptions } from '../stand-in';
+import { SESSION_CARD_FRAME } from '../../task-feed/session/SessionCardView';
+import {
+  createStandInCardServices,
+  createStandInWorkspaceSidebarServices,
+  type StandInSidebarOptions,
+} from '../stand-in';
 import { WorkspaceSidebar } from '../WorkspaceSidebar';
 import {
+  CARD_MIN_WIDTH,
   createWorkspaceSidebarVM,
   type SidebarSelection,
   type WorkspaceSidebarVM,
@@ -29,13 +35,11 @@ function setup(selection: SidebarSelection = { kind: 'new' }, options: StandInSi
   const navigate = vi.fn();
   const services = createStandInWorkspaceSidebarServices({ navigate, ...options });
   const [selected, setSelected] = createSignal<SidebarSelection>(selection);
-  const toggleFullWidth = vi.fn();
   let vm!: WorkspaceSidebarVM;
   render(() => {
     vm = createWorkspaceSidebarVM(services, {
       selection: selected,
       fullWidth: () => false,
-      toggleFullWidth,
     });
     return <WorkspaceSidebar vm={vm} />;
   });
@@ -43,7 +47,7 @@ function setup(selection: SidebarSelection = { kind: 'new' }, options: StandInSi
   const row = (id: string, node = '') =>
     sidebar.querySelector<HTMLElement>(`[data-node${node ? `="${node}"` : ''}][data-id="${id}"]`);
   const loaded = () => waitFor(() => expect(row('conv-areq-ledger')).toBeTruthy());
-  return { vm, navigate, services, sidebar, row, loaded, setSelected, toggleFullWidth };
+  return { vm, navigate, services, sidebar, row, loaded, setSelected };
 }
 
 const FCM = 'agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org';
@@ -121,15 +125,16 @@ describe('the workspace tree reads', () => {
 });
 
 describe('the left sidebar', () => {
-  it('has the header, New conversation, the history search and the groups', async () => {
-    const { sidebar, loaded, toggleFullWidth } = setup();
+  it('has New Conversation, the history search and the groups, and no header row', async () => {
+    const { sidebar, loaded } = setup();
     await loaded();
     expect(
       [...sidebar.querySelectorAll('[data-group]')].map(g => g.getAttribute('data-group')),
-    ).toEqual(['conversations', 'initiatives', 'other-sessions', 'history']);
+    ).toEqual(['conversations', 'initiatives', 'history']);
     expect(sidebar.querySelector('input')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('left-sidebar-fullscreen'));
-    expect(toggleFullWidth).toHaveBeenCalledTimes(1);
+    // Maximizing is the top bar's toggle's double click (operator, 2026-11-18).
+    expect(screen.queryByTestId('left-sidebar-fullscreen')).toBeNull();
+    expect(sidebar.textContent).not.toContain('Agent Harbor');
   });
 
   it("gives every row kind the task list's spacing and size", async () => {
@@ -148,23 +153,21 @@ describe('the left sidebar', () => {
     );
   });
 
-  it('ends a row with more than one active session with a count pill that shows the indented tree', async () => {
+  it('ends a row with the number of its sub-sessions, which collapses and expands the whole sub-tree', async () => {
     const { row, loaded } = setup();
     await loaded();
     const campaign = row(FCM, 'campaign')!;
-    const pill = campaign.querySelector<HTMLButtonElement>('[data-testid="sidebar-active-count"]')!;
-    expect(pill.textContent).toBe('6');
-    expect(pill.getAttribute('aria-label')).toBe('6 active sessions');
-    expect(pill.getAttribute('aria-expanded')).toBe('false');
-    // The pill ends the row: no chevron leads it.
+    const pill = campaign.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-subsession-count"]',
+    )!;
+    expect(pill.textContent).toBe('7');
+    expect(pill.getAttribute('aria-label')).toBe('7 sub-sessions');
+    expect(pill.getAttribute('aria-expanded')).toBe('true');
+    // The pill ends the row; the pie leads it.
     expect(pill.parentElement!.lastElementChild).toBe(pill);
     expect(pill.parentElement!.firstElementChild!.getAttribute('aria-label')).toBe(
       '9 of 19 milestones',
     );
-    expect(row('sess-fm-mgr')).toBeNull();
-
-    fireEvent.click(pill);
-    expect(pill.getAttribute('aria-expanded')).toBe('true');
     // The whole tree, finished sessions included, indented by depth.
     for (const id of [
       'sess-fm-mgr',
@@ -180,37 +183,110 @@ describe('the left sidebar', () => {
     expect(indent('sess-ux-ledger-explore')).toContain('56px');
     expect(row('sess-ux-ledger-explore')!.getAttribute('data-kind')).toBe('observed');
     expect(row('sess-ux-ledger-fork')!.getAttribute('data-kind')).toBe('fork');
-    // Inside the opened tree the rows have no pill of their own.
-    expect(row('sess-ux-ledger')!.querySelector('[data-testid="sidebar-active-count"]')).toBeNull();
 
     fireEvent.click(pill);
-    expect(row('sess-fm-mgr')).toBeNull();
+    expect(pill.getAttribute('aria-expanded')).toBe('false');
+    for (const id of ['sess-fm-mgr', 'sess-ux-ledger', 'sess-ux-ledger-explore'])
+      expect(row(id), id).toBeNull();
+    fireEvent.click(pill);
+    expect(row('sess-ux-ledger-explore')).toBeTruthy();
   });
 
-  it('shows no pill for one active session (the session itself shows) or none', async () => {
+  it('collapses a branch row with its campaigns and sessions', async () => {
     const { row, loaded } = setup();
     await loaded();
+    const branch = row('initiative:Manager UX', 'initiative')!;
+    const pill = branch.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-subsession-count"]',
+    )!;
+    fireEvent.click(pill);
+    expect(row(FCM, 'campaign')).toBeNull();
+    expect(row(INBOX, 'campaign')).toBeNull();
+    expect(row('sess-typeahead')).toBeNull();
+    fireEvent.click(pill);
+    expect(row(FCM, 'campaign')).toBeTruthy();
+    expect(row('sess-typeahead')).toBeTruthy();
+  });
+
+  it('groups every live session under its branch: Active branches, no Other sessions', async () => {
+    const { sidebar, row, loaded } = setup();
+    await loaded();
+    const group = sidebar.querySelector<HTMLElement>('[data-group="initiatives"]')!;
+    expect(group.querySelector('h3')!.textContent).toBe('Active branches');
+    expect(sidebar.textContent).not.toContain('Other sessions');
+    expect(sidebar.textContent).not.toContain('Initiatives');
+    const rows = [...group.querySelectorAll<HTMLElement>('[data-node="initiative"]')];
+    // By the inbox priority waiting in them, then how many wait, then by name;
+    // every top-level row titled by its branch (WHOME-AREQ2).
     expect(
-      row(INBOX, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]'),
-    ).toBeNull();
-    expect(row('sess-inbox')).toBeTruthy();
+      rows.map(r => [
+        r.getAttribute('data-kind'),
+        r.querySelector('[data-row-title]')!.textContent,
+      ]),
+    ).toEqual([
+      ['plan', 'agents'],
+      ['plan', 'fleet-capacity'],
+      ['branch', 'hub-https'],
+      ['branch', 'oauth2-refresh'],
+      ['workdir', '~/ah (no branch)'],
+    ]);
+    // A plan's row: only its pie, its branch and its count; the plan is in the tooltip.
+    const planRow = row('initiative:Manager UX', 'initiative')!;
+    const title = planRow.querySelector('[data-row-title]')!;
+    expect(title.getAttribute('title')).toBe('agents\nPlan: Manager UX');
+    expect(planRow.querySelector('[data-testid="initiative-plan-title"]')).toBeNull();
+    expect(planRow.textContent).not.toMatch(/\d+\/\d+|undelivered/);
+    // The session on the plan's branch is in the plan's row, not a row of its own.
     expect(
-      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]'),
+      group.querySelector(
+        '[data-block="initiative"][data-id="initiative:Manager UX"] [data-id="sess-typeahead"]',
+      ),
+    ).toBeTruthy();
+    // A plan-less branch has no pie unless a session reports progress.
+    expect(
+      row('branch:agent-harbor:hub-https', 'initiative')!.querySelector(
+        '[data-testid="initiative-progress-dot"]',
+      ),
     ).toBeNull();
-    expect(row('sess-capacity')).toBeNull();
-    // A session with two active sub-sessions has its own pill.
-    const own = row('session-detail')!.querySelector('[data-testid="sidebar-active-count"]')!;
-    expect(own.getAttribute('aria-label')).toBe('2 active sessions');
-    expect(row('sess-typeahead')!.querySelector('[data-testid="sidebar-active-count"]')).toBeNull();
+    expect(row('sess-ah-claude')).toBeTruthy();
+  });
+
+  it('shows a count only where more than one session is under the row, and no other figures or tags', async () => {
+    const { row, loaded } = setup();
+    await loaded();
+    const own = row('session-detail')!.querySelector('[data-testid="sidebar-subsession-count"]')!;
+    expect(own.getAttribute('aria-label')).toMatch(/^\d+ sub-sessions$/);
+    expect(Number(own.textContent)).toBeGreaterThan(1);
+    // One session under it (WHOME-AREQ8): no count, and the session is always shown.
+    expect(
+      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-subsession-count"]'),
+    ).toBeNull();
+    expect(row('sess-capacity')).toBeTruthy();
+    const typeahead = row('sess-typeahead')!;
+    expect(typeahead.querySelector('[data-testid="sidebar-subsession-count"]')).toBeNull();
+    // No agent tag, no inbox badge, no handle line: the handle is in the tooltip.
+    expect(typeahead.querySelector('[data-testid="tree-badge"]')).toBeNull();
+    expect(typeahead.textContent!.trim()).toBe(
+      typeahead.querySelector('[data-row-title]')!.textContent!.trim(),
+    );
+    expect(
+      row(FCM, 'campaign')!.textContent!.replace(
+        row(FCM, 'campaign')!.querySelector('[data-row-title]')!.textContent!,
+        '',
+      ),
+    ).toMatch(/^\d+$/);
   });
 
   it('highlights the selection, and the collapsed rows that hold it', async () => {
     const { row, loaded, setSelected } = setup({ kind: 'session', id: 'sess-ux-ledger-explore' });
     await loaded();
-    expect(row('initiative:Manager UX')!.hasAttribute('data-holds-selection')).toBe(true);
+    expect(row('initiative:Manager UX')!.hasAttribute('data-holds-selection')).toBe(false);
+    const pill = () =>
+      row(FCM, 'campaign')!.querySelector<HTMLElement>('[data-testid="sidebar-subsession-count"]')!;
+    fireEvent.click(pill());
     expect(row(FCM, 'campaign')!.hasAttribute('data-holds-selection')).toBe(true);
     expect(row(INBOX, 'campaign')!.hasAttribute('data-holds-selection')).toBe(false);
-    fireEvent.click(row(FCM, 'campaign')!.querySelector('[data-testid="sidebar-active-count"]')!);
+    fireEvent.click(pill());
     expect(row(FCM, 'campaign')!.hasAttribute('data-holds-selection')).toBe(false);
     const selected = row('sess-ux-ledger-explore')!;
     expect(selected.hasAttribute('data-selected')).toBe(true);
@@ -358,5 +434,97 @@ describe('the left sidebar', () => {
     );
     expect((await screen.findByTestId('sidebar-error')).textContent).toContain('500');
     await waitFor(() => expect(screen.queryAllByTestId('home-tree-loading')).toHaveLength(0));
+  });
+});
+
+describe('the widened sidebar (the operator, 2026-11-18)', () => {
+  it('shows rows while narrow, and the dashboard cards from the card width up', async () => {
+    const { vm, sidebar, loaded } = setup();
+    await loaded();
+    vm.setWidth(320);
+    expect(sidebar.hasAttribute('data-cards')).toBe(false);
+    expect(sidebar.querySelector('[data-testid="task-card"]')).toBeNull();
+    expect(sidebar.querySelector('[data-node="session"][data-id="sess-typeahead"]')).toBeTruthy();
+
+    vm.setWidth(CARD_MIN_WIDTH);
+    expect(sidebar.hasAttribute('data-cards')).toBe(true);
+    // The other sessions are the dashboard's session cards...
+    const card = await waitFor(() => {
+      const el = sidebar.querySelector<HTMLElement>(
+        '[data-card="session"][data-id="sess-typeahead"] [data-testid="task-card"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(card.querySelector('[data-testid="session-card-status-line"]')).toBeTruthy();
+    expect(card.querySelector('[data-testid="session-activity-rows"]')).toBeTruthy();
+    // ...and conversations and initiatives sit in the same card frame.
+    for (const kind of ['conversation', 'initiative']) {
+      const frame = sidebar.querySelector<HTMLElement>(
+        `[data-testid="sidebar-card"][data-card="${kind}"]`,
+      );
+      expect(frame, kind).toBeTruthy();
+      for (const cls of SESSION_CARD_FRAME.split(' '))
+        expect(frame!.classList, kind).toContain(cls);
+    }
+  });
+
+  it('lays the cards out in 2, 3 and 4 columns by container queries', async () => {
+    const { sidebar, loaded } = setup();
+    await loaded();
+    const grid = sidebar.querySelector('[data-group="conversations"] > div')!;
+    for (const cls of [
+      '@min-[600px]:grid-cols-2',
+      '@min-[900px]:grid-cols-3',
+      '@min-[1200px]:grid-cols-4',
+    ])
+      expect(grid.classList).toContain(cls);
+  });
+
+  it('shows cards at the full width whatever was measured', async () => {
+    const navigate = vi.fn();
+    const services = createStandInWorkspaceSidebarServices({ navigate });
+    render(() => (
+      <WorkspaceSidebar
+        vm={createWorkspaceSidebarVM(services, {
+          selection: () => null,
+          fullWidth: () => true,
+        })}
+      />
+    ));
+    await waitFor(() => expect(screen.getAllByTestId('task-card').length).toBeGreaterThan(0));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("a card opens its session; its Stop and Share reach the sidebar's services", async () => {
+    const cards = createStandInCardServices();
+    const { vm, sidebar, loaded, navigate } = setup({ kind: 'new' }, { cards });
+    await loaded();
+    vm.setWidth(1280);
+    const card = await waitFor(() => {
+      const el = sidebar.querySelector<HTMLElement>(
+        '[data-card="session"][data-id="sess-typeahead"] [data-testid="task-card"]',
+      );
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    fireEvent.click(card.querySelector('[data-testid="task-title-link"]')!);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith('/tasks/sess-typeahead');
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Stop session' }));
+    await waitFor(() =>
+      expect(cards.actions).toContainEqual({ kind: 'stop', id: 'sess-typeahead' }),
+    );
+    // The stand-in's event stream answers with the new status, as the server's does.
+    await waitFor(() => expect(within(card).getByText('Stopped')).toBeTruthy());
+
+    fireEvent.click(within(card).getByTestId('task-share-button'));
+    fireEvent.click(await screen.findByTestId('share-create-button'));
+    await waitFor(() =>
+      expect((screen.getByTestId('share-url-output') as HTMLTextAreaElement).value).toContain(
+        'ahfs-typeahead',
+      ),
+    );
   });
 });

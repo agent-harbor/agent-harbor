@@ -15,7 +15,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+import { render, screen, cleanup, fireEvent, within } from '@solidjs/testing-library';
 
 import { SessionBreadcrumbs } from '../SessionBreadcrumbs';
 
@@ -99,7 +99,13 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       // Clipped sideways only, so the crumbs' menus (share, editor, priority) open below it.
       expect(nav.className).toContain('overflow-x-clip');
       expect(dropdown.className).toContain('min-w-0');
-      expect(dropdown.className).toContain('sm:max-w-[22rem]');
+      // Up to 40rem (operator, 2026-11-19), and it shrinks when the bar is short of room.
+      expect(dropdown.className).toContain('sm:max-w-[40rem]');
+      expect(dropdown.parentElement!.className).toContain('sm:flex-initial');
+      expect(dropdown.getAttribute('title')).toBe('Sessions of this task');
+      expect(dropdown.getAttribute('aria-label')).toBe(
+        'ah review security-lifecycle reviewer: sessions of this task',
+      );
       const label = dropdown.querySelector('span');
       expect(label?.className).toContain('flex-1');
       expect(label?.className).toContain('truncate');
@@ -885,6 +891,72 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       ));
       expect(screen.getByTestId('manager-popover')).toBeTruthy();
       expect(screen.getByTestId('popup-body')).toBeTruthy();
+    });
+
+    it('is as small as the crumb icons: 24 px tall, 16 px avatars, a named group', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      const pill = screen.getByTestId('active-agents-row');
+      expect(pill.className.split(/\s+/)).toContain('h-6');
+      expect(pill.getAttribute('role')).toBe('group');
+      expect(pill.getAttribute('aria-label')).toBe('3 live agents: Manager, Reviewer, Reviewer');
+      expect(pill.getAttribute('title')).toBe(pill.getAttribute('aria-label'));
+      for (const id of ['mgr-1', 'rev-sec', 'rev-test']) {
+        const avatar = screen.getByTestId(`agent-avatar-${id}`);
+        expect(avatar.style.width).toBe('16px');
+        expect(avatar.style.height).toBe('16px');
+        // No double outline: no border, no offset ring.
+        expect(avatar.style.border).toBe('');
+        expect(avatar.className).not.toContain('ring-offset');
+      }
+      // Liveness is a small dot, not a ring.
+      expect(
+        within(screen.getByTestId('agent-avatar-rev-sec')).getByTestId('agent-avatar-status').style
+          .width,
+      ).toBe('5px');
+      expect(pill.textContent).not.toContain('live');
+    });
+
+    it('shows three avatars, then "+N" that shows the rest; a hidden agent stays focusable', async () => {
+      const onFocusAgent = vi.fn();
+      const many = [
+        ...baseAgents,
+        { id: 'rev-perf', role: 'reviewer' as const, label: 'Perf', status: 'running' as const },
+        { id: 'res-1', role: 'research' as const, label: 'Research', status: 'running' as const },
+        { id: 'plan-1', role: 'planning' as const, label: 'Plan', status: 'running' as const },
+      ];
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={many}
+          onFocusAgent={onFocusAgent}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      expect(screen.getByTestId('active-agents-row').getAttribute('aria-label')).toMatch(
+        /^6 live agents: /,
+      );
+      // Five leaf agents: three shown, "+2", and the Manager.
+      expect(screen.getByTestId('agent-avatar-rev-sec')).toBeTruthy();
+      expect(screen.getByTestId('agent-avatar-rev-perf')).toBeTruthy();
+      expect(screen.queryByTestId('agent-avatar-res-1')).toBeNull();
+      expect(screen.queryByTestId('agent-avatar-plan-1')).toBeNull();
+      expect(screen.getByTestId('agent-avatar-mgr-1')).toBeTruthy();
+      const more = screen.getByTestId('active-agents-more');
+      expect(more.textContent).toBe('+2');
+      await fireEvent.click(more);
+      expect(more.getAttribute('aria-expanded')).toBe('true');
+      await fireEvent.click(screen.getByTestId('agent-avatar-plan-1'));
+      expect(onFocusAgent).toHaveBeenCalledWith('plan-1');
     });
 
     it('marks the focused leaf avatar as selected via data attribute', () => {

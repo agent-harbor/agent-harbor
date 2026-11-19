@@ -6,11 +6,12 @@
  * "circular progress bar that also double as activity indicators … A subtle
  * difference in the main color can be used to render a pie chart indicator").
  *
- * The dot's colour is the state (green running, yellow waiting, red stalled or
- * failed, grey planned or done, brand while starting). With a `fraction`, the
- * part done is a pie wedge in the full colour, clockwise from twelve o'clock,
- * and the rest of the disc a fainter shade of the same colour; without one it
- * is a plain dot. Used by the home tree (initiatives, campaigns, sessions) and
+ * The colour is the state (green running, yellow waiting, red stalled or
+ * failed, grey planned or done, brand while starting). It is a ring with an
+ * empty centre (operator, 2026-11-18: "they might look better if we make them
+ * colored outlines with an empty center"): with a `fraction`, the part done
+ * is an arc in the full colour, clockwise from twelve o'clock, over a faint
+ * track of the same hue; without one it is a plain ring. Used by the home tree (initiatives, campaigns, sessions) and
  * the task page's session list, in place of progress bars and row fills.
  *
  * A pure view.
@@ -42,9 +43,9 @@ const TONE_LABEL: Record<ProgressDotTone, string> = {
 
 export interface ProgressDotProps {
   tone: ProgressDotTone;
-  /** The part done, 0 to 1; absent: a plain dot. */
+  /** The part done, 0 to 1; absent: a plain ring. */
   fraction?: number | undefined;
-  /** The diameter in pixels; 10 by default. */
+  /** The diameter in pixels; 10 by default (operator, 2026-11-19: a bit smaller). */
   size?: number;
   /** Pulses softly (a running or starting session). */
   pulse?: boolean;
@@ -82,19 +83,40 @@ export function progressDotTone(status: string | null | undefined): ProgressDotT
 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
-/** The SVG path of a pie wedge of `fraction` of a circle of radius `r` centred on (r, r). */
-export function pieWedgePath(fraction: number, r: number): string {
-  const f = clamp(fraction);
-  const angle = f * 2 * Math.PI;
-  const x = r + r * Math.sin(angle);
-  const y = r - r * Math.cos(angle);
-  const largeArc = f > 0.5 ? 1 : 0;
-  return `M ${r} ${r} L ${r} 0 A ${r} ${r} 0 ${largeArc} 1 ${x.toFixed(3)} ${y.toFixed(3)} Z`;
+/**
+ * The one pace of every ring's animation (the operator, 2026-11-19: "Let's try
+ * slightly slower pie indicators everywhere"): a change of the part done or of
+ * the colour eases over this many milliseconds, and a pulse's cycle lasts
+ * {@link PROGRESS_DOT_PULSE_CYCLES} of them.
+ */
+export const PROGRESS_DOT_ANIMATION_MS = 700;
+
+/** How many {@link PROGRESS_DOT_ANIMATION_MS} a pulse's cycle lasts (4 × 700 = 2.8 s; Tailwind's is 2 s). */
+export const PROGRESS_DOT_PULSE_CYCLES = 4;
+
+const ARC_TRANSITION = `stroke-dasharray ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out, color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`;
+
+/** The ring's stroke width for a ring `size` px across: 2 px at 12, never under 1.5. */
+export function ringStroke(size: number): number {
+  return Math.max(1.5, Math.round((size / 6) * 2) / 2);
+}
+
+/**
+ * The `stroke-dasharray` of the arc for `fraction` of a ring of radius `r`:
+ * the arc's length, then the rest of the circumference.
+ */
+export function ringDashArray(fraction: number, r: number): string {
+  const circumference = 2 * Math.PI * r;
+  const arc = clamp(fraction) * circumference;
+  return `${arc.toFixed(3)} ${circumference.toFixed(3)}`;
 }
 
 export function ProgressDot(props: ProgressDotProps): JSX.Element {
   const size = () => props.size ?? 10;
-  const r = () => size() / 2;
+  const stroke = () => ringStroke(size());
+  const c = () => size() / 2;
+  // The stroke is centred on the circle: inset by half of it so it fits.
+  const r = () => (size() - stroke()) / 2;
   const fraction = () => (props.fraction === undefined ? undefined : clamp(props.fraction));
   const percent = () => {
     const f = fraction();
@@ -108,7 +130,14 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
   return (
     <span
       class={`inline-flex flex-none ${TONE_CLASS[props.tone]} ${props.pulse ? 'animate-pulse' : ''} ${props.class ?? ''}`}
-      style={{ width: `${size()}px`, height: `${size()}px` }}
+      style={{
+        width: `${size()}px`,
+        height: `${size()}px`,
+        transition: `color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`,
+        ...(props.pulse
+          ? { 'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms` }
+          : {}),
+      }}
       title={title()}
       role="img"
       aria-label={title()}
@@ -125,27 +154,42 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
       >
         <Show
           when={fraction() !== undefined}
-          fallback={<circle cx={r()} cy={r()} r={r()} fill="currentColor" />}
-        >
-          {/* The rest of the disc, a fainter shade of the state's colour. */}
-          <circle cx={r()} cy={r()} r={r()} fill="currentColor" fill-opacity="0.5" />
-          <Show
-            when={fraction()! >= 1}
-            fallback={
-              <Show when={fraction()! > 0}>
-                <path
-                  d={pieWedgePath(fraction()!, r())}
-                  fill="currentColor"
-                  data-testid="progress-dot-wedge"
-                />
-              </Show>
-            }
-          >
+          fallback={
             <circle
-              cx={r()}
-              cy={r()}
+              cx={c()}
+              cy={c()}
               r={r()}
-              fill="currentColor"
+              fill="none"
+              stroke="currentColor"
+              stroke-width={stroke()}
+              data-testid="progress-dot-ring"
+            />
+          }
+        >
+          {/* The track: the whole ring, a faint shade of the state's colour. */}
+          <circle
+            cx={c()}
+            cy={c()}
+            r={r()}
+            fill="none"
+            stroke="currentColor"
+            stroke-opacity="0.25"
+            stroke-width={stroke()}
+            data-testid="progress-dot-track"
+          />
+          <Show when={fraction()! > 0}>
+            {/* The part done, clockwise from twelve o'clock. */}
+            <circle
+              cx={c()}
+              cy={c()}
+              r={r()}
+              fill="none"
+              stroke="currentColor"
+              stroke-width={stroke()}
+              stroke-dasharray={ringDashArray(fraction()!, r())}
+              stroke-linecap={fraction()! >= 1 ? 'butt' : 'round'}
+              transform={`rotate(-90 ${c()} ${c()})`}
+              style={{ transition: ARC_TRANSITION }}
               data-testid="progress-dot-wedge"
             />
           </Show>

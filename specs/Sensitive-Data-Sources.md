@@ -576,7 +576,7 @@ accepts only these credentials, and answers `401` with problem type
 | Credential                              | Principal     | Notes                                                                                                                                                                                                                                                                                                                                                                                      |
 | --------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `Authorization: AhSessionToken <token>` | Agent session | Accepted only when the token lists **every** source the endpoint serves (both, for the unified chat-history endpoint; at least one on the per-source history tree of SDS8, which then serves only what the token lists); otherwise `403 data-source-not-granted`                                                                                                                           |
-| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below)                                                                                                                                                                                                                                                                                                                                                     |
+| `Authorization: AhUiToken <token>`      | Electron GUI  | Minted over the control socket (below). Also decides connector proposals on a single-user server (operator decision Q, Department-SaaS-Connectors.md § Approval Proposals), where the cookie does not: the browser's cookie store is readable from a Linux sandbox (`issues/2026-11-18-the-linux-sandbox-does-not-hide-browser-cookie-stores.org`), pending the operator's ruling          |
 | Cookie `ah_ui_session`                  | WebUI         | Set by the one-time login exchange; accepted on data endpoints only, for `GET` and `HEAD` only (and on the two account limits refresh `POST`s with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`, pending the SDS owner's decision: Account-Limits-Dashboard.md § Open Questions 1), and refused when `Sec-Fetch-Site` is present and is neither `same-origin` nor `none` |
 | `ApiKey` or `Bearer` REST credential    | REST client   | Only when REST authentication is configured (`AH_API_KEY`, `AH_JWT_SECRET`), so the tenant middleware has validated it. Without it such a header proves nothing and is refused                                                                                                                                                                                                             |
 
@@ -1874,7 +1874,13 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   per-query index with the on-disk FTS5 indexes it already plans; the query
   language, the model and every caller stay as they are. `Fts5HistoryStore`
   implements the whole seam with these semantics (built and tested on Linux,
-  2026-11-17); the daemon does not use it yet (see
+  2026-11-17). What a chat or coding session keeps beside its transcript
+  (origin, surface, profile, account key and label, source capture, summary)
+  has no place in the model; the `ah chat-history` and
+  `/api/v1/chat-history/*` readers reach it through a second seam,
+  `ChatSessionStore`, which both stores implement alike (SDS3 cutover step
+  2, 2026-11-18), and which `history.sqlite` keeps page-encrypted. The
+  daemon does not use either SDS3 store yet (see
   [Encrypted-Chat-History-Database.md § Page-level encryption](Encrypted-Chat-History-Database.md#-page-level-encryption-of-the-history-database-sds2-sds3),
   "What the live cutover still needs");
 - **content is filtered before it is indexed.** The REST layer passes the

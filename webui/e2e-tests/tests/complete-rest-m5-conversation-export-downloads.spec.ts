@@ -16,12 +16,21 @@ async function saveDownload(download: Download, testInfo: TestInfo) {
   return readFile(path);
 }
 
+/** Opens the Share popup, whose Download section holds the downloads. */
+async function openShareDownloads(page: Page) {
+  if (await page.getByTestId('share-downloads').isVisible()) return;
+  await page.getByTestId('task-details-header').getByTestId('share-button').click();
+  await page.getByTestId('share-downloads').waitFor();
+}
+
 async function downloadConversation(page: Page, testId: string, format: string) {
   const responsePromise = page.waitForResponse(response => {
     const url = response.url();
     return url.includes(`/api/v1/sessions/${leafSessionId}/conversation`) && url.includes(format);
   });
   const downloadPromise = page.waitForEvent('download');
+  // The downloads are the Share popup's Download section (operator, 2026-11-19).
+  await openShareDownloads(page);
   await page.getByTestId(testId).click();
   const [response, download] = await Promise.all([responsePromise, downloadPromise]);
   return { response, download };
@@ -245,21 +254,15 @@ test.describe('Complete REST M5 Conversation Export Downloads', () => {
     });
 
     try {
-      await context.gotoWithMockData(
-        page,
-        `/tasks/${taskId}`,
-        '[data-testid="conversation-export-actions"]',
-      );
+      await context.gotoWithMockData(page, `/tasks/${taskId}`, '[data-testid="share-button"]');
+      await openShareDownloads(page);
       await expect(page.getByTestId('export-markdown-button')).toBeVisible();
       await expect(page.getByTestId('export-html-button')).toBeVisible();
       await expect(page.getByTestId('export-pdf-button')).toHaveCount(0);
 
       pdfExport = true;
-      await context.gotoWithMockData(
-        page,
-        `/tasks/${taskId}`,
-        '[data-testid="conversation-export-actions"]',
-      );
+      await context.gotoWithMockData(page, `/tasks/${taskId}`, '[data-testid="share-button"]');
+      await openShareDownloads(page);
       await expect(page.getByTestId('export-pdf-button')).toBeVisible();
 
       const markdown = await downloadConversation(page, 'export-markdown-button', 'markdown');

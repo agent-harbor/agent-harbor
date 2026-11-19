@@ -1,0 +1,168 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The bottom of a page is ONE row (the operator, 2026-11-19: "the status bar
+ * should be a single row") of three groups, as before the merge: the New
+ * conversation hint at the left, the shortcuts in the middle, the page's
+ * status bar (its chips and the inbox) at the right. As the window narrows
+ * the page's chips go first, then the shortcuts, then the hint; the inbox stays.
+ */
+
+import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createSignal } from 'solid-js';
+
+import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import { StorybookProviders } from '../../../stories/MockProviders';
+import { FakeInboxProvider } from '../../../stories/fixtures/inbox';
+import { StatusBarInbox } from '../../common/InboxNavigation';
+import { inboxStepForKey } from '../../../contexts/InboxContext';
+import { AppFrame } from '../AppFrame';
+
+afterEach(cleanup);
+
+function renderFrame(active: () => boolean = () => true) {
+  const history = createMemoryHistory();
+  history.set({ value: '/' });
+  render(() => (
+    <StorybookProviders>
+      <MemoryRouter history={history}>
+        <Route
+          path="/"
+          component={() => (
+            <AppFrame>
+              <div data-testid="page">
+                <PageStatusBar
+                  testId="the-status-bar"
+                  active={active()}
+                  start={<span data-testid="chip-start">handle</span>}
+                  end={<span data-testid="chip-end">$0.42</span>}
+                  trailing={
+                    <FakeInboxProvider>
+                      <span data-testid="inbox">
+                        <StatusBarInbox />
+                      </span>
+                    </FakeInboxProvider>
+                  }
+                />
+              </div>
+            </AppFrame>
+          )}
+        />
+      </MemoryRouter>
+    </StorybookProviders>
+  ));
+}
+
+describe('the app frame and a page status bar', () => {
+  it("draws the page bar as the footer's right group: hint, shortcuts, then chips and inbox", async () => {
+    renderFrame();
+    const footer = await screen.findByTestId('app-footer');
+    const bar = await screen.findByTestId('the-status-bar');
+    expect(footer.contains(bar)).toBe(true);
+    expect(screen.getByTestId('page').contains(bar)).toBe(false);
+    expect(footer.hasAttribute('data-page-bar')).toBe(true);
+    expect(footer.className).toContain('h-8');
+    // Three groups: the middle one centred between two equal sides.
+    expect(footer.className).toContain('grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]');
+    const left = screen.getByTestId('app-footer-left');
+    const middle = screen.getByTestId('app-footer-middle');
+    const right = screen.getByTestId('app-footer-right');
+    expect([...footer.children]).toEqual([left, middle, right]);
+    expect(left.textContent).toContain('New conversation');
+    // The session's chips are the left group's, after the hint.
+    expect(left.contains(screen.getByTestId('chip-start'))).toBe(true);
+    expect(middle.textContent).toContain('Navigate');
+    expect(right.contains(bar)).toBe(true);
+    const trailing = screen.getByTestId('page-status-bar-trailing');
+    expect(trailing.contains(screen.getByTestId('inbox'))).toBe(true);
+  });
+
+  it('hides the chips first, then the shortcuts, then the hint, and never the inbox', async () => {
+    renderFrame();
+    await screen.findByTestId('app-footer');
+    expect(screen.getByTestId('page-status-bar-start').className).toContain('hidden 2xl:flex');
+    expect(screen.getByTestId('chip-end').parentElement!.className).toContain('hidden xl:flex');
+    expect(screen.getByTestId('app-footer-middle').className).toContain('lg:flex');
+    expect(screen.getByTestId('app-footer-left').querySelector('button')!.className).toContain(
+      'hidden md:block',
+    );
+    expect(screen.getByTestId('page-status-bar-trailing').className).not.toContain('hidden');
+  });
+
+  it('takes only the bar of the page on screen (a warm page draws none)', async () => {
+    const [active, setActive] = createSignal(false);
+    renderFrame(active);
+    await screen.findByTestId('app-footer');
+    expect(screen.queryByTestId('the-status-bar')).toBeNull();
+    setActive(true);
+    expect(await screen.findByTestId('the-status-bar')).toBeTruthy();
+  });
+});
+
+describe("the status bar's inbox", () => {
+  it('shows Alt+[ before Prev and Alt+] after Next, for symmetry', async () => {
+    renderFrame();
+    const prev = await screen.findByTestId('inbox-prev');
+    const next = screen.getByTestId('inbox-next');
+    expect(prev.textContent!.replace(/\s+/g, ' ').trim()).toBe('Alt+[ ‹ Prev');
+    expect(next.textContent!.replace(/\s+/g, ' ').trim()).toBe('Next › Alt+]');
+    expect(screen.getByTestId('inbox-prev-key').className).toContain('font-bold');
+    expect(prev.getAttribute('aria-keyshortcuts')).toBe('Alt+[');
+    expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
+  });
+
+  it("walks the stories' stand-in inbox with Alt+] and Alt+[ from a text field", async () => {
+    const history = createMemoryHistory();
+    history.set({ value: '/' });
+    render(() => (
+      <StorybookProviders>
+        <MemoryRouter history={history}>
+          <Route
+            path="/"
+            component={() => (
+              <FakeInboxProvider>
+                <StatusBarInbox />
+              </FakeInboxProvider>
+            )}
+          />
+        </MemoryRouter>
+      </StorybookProviders>
+    ));
+    const prev = (await screen.findByTestId('inbox-prev')) as HTMLButtonElement;
+    const next = screen.getByTestId('inbox-next') as HTMLButtonElement;
+    const field = document.createElement('textarea');
+    document.body.append(field);
+    try {
+      field.focus();
+      // Onto the first item, then the second: Prev opens, Next closes.
+      fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
+      const press = fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
+      expect(press).toBe(false);
+      expect(prev.disabled).toBe(false);
+      expect(next.disabled).toBe(true);
+      fireEvent.keyDown(field, { key: '“', code: 'BracketLeft', altKey: true });
+      expect(prev.disabled).toBe(true);
+      // A bare ] types: nothing steps and nothing is prevented.
+      expect(fireEvent.keyDown(field, { key: ']', code: 'BracketRight' })).toBe(true);
+      expect(prev.disabled).toBe(true);
+    } finally {
+      field.remove();
+    }
+  });
+});
+
+describe('the inbox keys', () => {
+  it('are Alt+[ and Alt+] by the physical key, whatever character they type', () => {
+    const key = (code: string, mods: Partial<KeyboardEvent> = {}) =>
+      inboxStepForKey({ altKey: true, ctrlKey: false, metaKey: false, code, ...mods });
+    expect(key('BracketRight')).toBe('next');
+    expect(key('BracketLeft')).toBe('prev');
+    expect(key('BracketLeft', { altKey: false })).toBeNull();
+    expect(key('BracketLeft', { ctrlKey: true })).toBeNull();
+    expect(key('BracketLeft', { metaKey: true })).toBeNull();
+    expect(key('KeyA')).toBeNull();
+  });
+});
