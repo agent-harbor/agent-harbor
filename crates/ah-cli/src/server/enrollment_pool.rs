@@ -2764,14 +2764,20 @@ async fn advertised_features(
     // for nothing else; appended after the manifest merge so a manifest
     // cannot claim a guest runtime the daemon does not run.
     //
-    // Batch K2c-1: a guest-mode host still reports `bare` (it reports `guest`
-    // only from K2c-2, once its runtime is ready), and withdraws what it does
-    // not serve yet.
+    // Batch K2c-2: a guest-mode host reports `guest` only when its guest
+    // runtime is ready (its provisioner's probe passed), and withdraws what
+    // it does not serve yet.
     //
     // This executor also understands `EndSession` (D8), so the gateway
     // delivers it the end of every session placed here (`sessions.end`).
-    let (session_runtime, _) = crate::server::guest_sessions::config::configured();
-    crate::server::guest_sessions::apply_session_runtime_to_hello(&mut features, &session_runtime);
+    let (session_runtime, guest_config) = crate::server::guest_sessions::config::configured();
+    let (_, readiness) =
+        crate::server::guest_sessions::production_runtime(&session_runtime, &guest_config).await;
+    crate::server::guest_sessions::apply_session_runtime_to_hello(
+        &mut features,
+        &session_runtime,
+        readiness.as_ref(),
+    );
     features
 }
 

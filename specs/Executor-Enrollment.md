@@ -884,9 +884,10 @@ platform-provisioned host, and only the platform makes an executor one:
     become root (`session.root_access = no`). A bare host whose account can
     (`yes`) or may (`unknown`) become root takes nobody's work; when it was the
     only candidate the placement answers
-    `409 managed_host_sessions_not_isolated`. The guest runtime is K2c, so
-    until then every unbound managed host that can become root is refused,
-    which leaves hosted placement onto BYO executors, the only kind production
+    `409 managed_host_sessions_not_isolated`. A managed host reports `guest`
+    only once its QEMU/KVM guest runtime is configured and ready (K2c-2);
+    every other unbound managed host that can become root is refused, which
+    leaves hosted placement onto BYO executors, the only kind production
     runs today, unchanged.
 
   A personal, BYO or operator executor is placed exactly as before, whatever
@@ -944,7 +945,7 @@ platform-provisioned host, and only the platform makes an executor one:
      work for a Windows managed host that serves more than one principal is
      refused with `409`.
 
-   <!-- cspell:words passt -->
+   <!-- cspell:words passt nodefaults -->
 
    The owner settled the questions the K2c plan left open on 2026-11-05:
    - **D7. The guest's network.** Each guest runs in a network namespace of
@@ -1068,13 +1069,64 @@ platform-provisioned host, and only the platform makes an executor one:
        - **`EndSession`** (D8), end to end: the server emits it and the
          executor acts on it (§6.3), with the deadline backstop.
 
-       The `Hello` still reports `session.shape = bare` on every host.
+       With K2c-1 alone, the `Hello` reported `session.shape = bare` on every
+       host.
 
-     - **K2c-2 (pending)**: the QEMU/KVM provisioner (no shares, `pasta`
-       networking per D7, serial console off or bounded, the pinned host key
-       injected through cloud-init, crash-safe lifecycle and orphan
-       reconcile), the real-KVM security tests, and only then the `Hello`
-       reporting `guest` on a host whose runtime is configured and ready.
+     - **K2c-2 (delivered)**: the real guest runtime, and only then the
+       `Hello` reporting `guest`.
+       - **The QEMU/KVM provisioner** (Linux, `QemuGuestProvisioner`): one
+         KVM guest per session (D1: `/dev/kvm` is required, no emulated
+         fallback), named `ah-guest-<session>`, booted from a QCOW2 overlay
+         on the starting point's image (D10; the configured
+         `[enrollment.guest] image` until the server selects one, K2d). No
+         9p, no virtio-fs, no host directory of any kind; no serial console
+         (`-nodefaults`, nothing the guest prints reaches the host). Its
+         network is a namespace of its own made by `pasta` with
+         `--no-map-gw` and every automatic forward off (D7): its loopback
+         and its user-network gateway (`10.0.2.2`) are its own, the host's
+         addresses reach nothing bound on the host's loopback, and the only
+         port forwarded in is its SSH port on the host's `127.0.0.1`;
+         ordinary egress stays open. Its SSH host key is generated on the
+         host before it boots and injected through cloud-init (`ssh_keys`,
+         no generated key), so the host pins it from the first connection.
+         Everything it owns on the host (its overlay, its key, its seed ISO,
+         its suspended memory) is in its VM directory (mode 0700), written
+         before QEMU starts so a daemon that dies mid-launch finds it at its
+         next start (adopt or reap), and removed when it is torn down.
+       - **The starting point's delta** (D10) is applied inside the guest
+         (`GuestRequest::ApplyStartingPoint`, through `ah-repo` and
+         `ah-workspace-delta`), before the bundle. Which image a session
+         starts from is still the host's configuration: the server carries
+         no starting-point selection yet (K2d).
+       - **The server's deadline** (D5): `ExecuteAgent` carries the session's
+         hard deadline (`session_deadline_unix`, placed plus
+         `max_session_lifetime_secs`); the guest never outlives it nor the
+         host's own `max-session-lifetime-secs`, and a session already past
+         it gets no guest. The reaper ends a hosted session past it
+         (`EndSession`) whether or not it has a `session_instance` lease.
+       - **Capacity**: a finished session's guest (its run answered) is
+         suspended to disk (QEMU migration to a file in its VM directory)
+         after `suspend-idle-secs` without a call, or when the host is at
+         `max-guests` and a new session needs the room; a suspended guest
+         does not count toward `max-guests`, and the next call for its
+         session resumes it, its memory (and so its runner's state) intact.
+         Its session is not ended by any of this.
+       - **Host-only configuration**: the runtime's keys and
+         `enrollment.workspace-roots` are read from the host's own layers
+         only, never from a workspace file in the daemon's working
+         directory.
+       - **`session.shape = guest`** is reported only by a host configured
+         for guest sessions whose runtime is ready: `/dev/kvm` opens, the
+         image exists, and QEMU, `pasta` and a cloud-init seed tool are on
+         the daemon's `PATH`. Every other host reports `bare`.
+
+       The real-KVM tests (`guest_session_kvm_e2e`, gated on `/dev/kvm` and
+       `AH_GUEST_E2E_IMAGE`) show root in a guest cannot read the host's
+       identity, reach the host or another guest, or reach the gateway, that
+       egress works, that teardown discards the key and the disk, that a
+       whole session writes nothing session-scoped to the host, and that a
+       suspended guest resumes with its finished session's diff.
+
      - **K2c-3 (pending)**: workspace parity (the hosted-workspace corpus run
        through the router) and task state (D9): each guest session its own
        replica in the server's task-state sync; a fork seeded into a guest of
@@ -2065,8 +2117,10 @@ is no error).
   rejected for D8. The cost is capacity: a finished session's guest keeps one
   of its host's guests (`enrollment.guest.max-guests`) until the session is
   deleted or its deadline passes, and a host at its maximum refuses new
-  sessions (`guest_runtime_unavailable`). Reclaiming an idle guest's capacity
-  without losing its state (suspending it to disk) is left to K2c-2 and K2d.
+  sessions (`guest_runtime_unavailable`) only while every one of its guests is
+  still running its agent: since Batch K2c-2 a finished session's guest is
+  suspended to disk when idle, or to make room, and resumed by the next call
+  for its session, so it keeps its state without holding a live guest.
 - **When the server sends it.** Deleting a session enqueues its `EndSession`
   in the delete's own transaction (`ah_local_db::SessionStore::delete`), before
   the row and its placement go, so the end is recorded exactly when the
@@ -2074,7 +2128,9 @@ is no error).
   whose cancellation fails leaves the session, and its guest, in place). On a
   hosted server that transaction is the organization's signed one, under
   forced row-level security. The reaper's deadline pass (D5) also enqueues it
-  for a `session_instance` lease's session past its deadline.
+  for every hosted session past its deadline (placed plus the maximum
+  session lifetime), whether or not the session has a `session_instance`
+  lease (Batch K2c-2: a session on a managed host has none).
 - **Exactly once, durably.** The command id is derived from the session
   (`end-session:<session>`), so a second end is a no-op; it waits in the
   durable command queue for its executor (up to seven days) and is delivered
@@ -2506,10 +2562,12 @@ value this server does not recognise also reads as `unknown`.
 Every enrollment daemon advertises it (version `1.0.0`, `SystemWide`,
 `Available`) after the manifest merge, with one attribute, `shape`: `guest`
 when each session runs in a guest VM of its own, `bare` when sessions run on
-the host. Daemons report `bare` until the guest-session runtime exists: a
-host configured to run sessions in guests (`enrollment.session-runtime =
-"guest"`, Batch K2c-1) still reports `bare`, and reports `guest` only from
-Batch K2c-2, once its runtime is configured and ready. An executor that
+the host. A daemon reports `guest` only when it is configured to run its
+sessions in guests (`enrollment.session-runtime = "guest"`) **and** its guest
+runtime is ready (Batch K2c-2: `/dev/kvm` opens, the configured image exists,
+and QEMU, `pasta` and a cloud-init seed tool are on its `PATH`); every other
+daemon, a guest-mode one whose runtime is not ready among them, reports
+`bare`, and a guest-mode one that reports `bare` also refuses every session. An executor that
 advertises no such feature, or any other value, reads as `bare`. Placement trusts it only from a managed-class issuance (§3.1.1, D4);
 for every other executor it means nothing.
 

@@ -728,7 +728,11 @@ async fn guest_mode_without_a_runtime_refuses_sessions_and_reports_bare() {
             "{case}"
         );
         assert_eq!(
-            advertised_session_shape(Some(guest_router.readiness())).as_str(),
+            advertised_session_shape(
+                &ah_cli::server::guest_sessions::config::SessionRuntime::Guest,
+                Some(guest_router.readiness())
+            )
+            .as_str(),
             "bare",
             "{case}: a host whose guest runtime is not usable reports bare"
         );

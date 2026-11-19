@@ -145,14 +145,24 @@ pub enum GuestReadiness {
     Unavailable(String),
 }
 
-/// The `session.shape` a host advertises (§6.8). Batch K2c-1 reports `bare`
-/// whatever the runtime's readiness: a host reports `guest` only once the
-/// real-KVM security tests pass (Batch K2c-2), and only when its runtime is
-/// configured and ready.
+/// The `session.shape` a host advertises (§6.8, Batch K2c-2): `guest` only
+/// when the host is configured to run its sessions in guests
+/// (`enrollment.session-runtime = "guest"`) **and** its guest runtime is ready
+/// (its provisioner's probe passed: for QEMU/KVM, `/dev/kvm`, the image,
+/// `qemu`, `pasta` and a cloud-init seed tool are all there). Everything else
+/// is `bare`: a host-mode host, a misconfigured one, and a guest-mode host
+/// whose runtime is unavailable or was never probed (`None`). A guest-mode
+/// host that reports `bare` also refuses every session, so placement never
+/// counts on a guest it cannot boot.
 pub fn advertised_session_shape(
-    _readiness: Option<&GuestReadiness>,
+    runtime: &config::SessionRuntime,
+    readiness: Option<&GuestReadiness>,
 ) -> ah_domain_types::executor_features::session_shape::SessionShape {
-    ah_domain_types::executor_features::session_shape::SessionShape::Bare
+    use ah_domain_types::executor_features::session_shape::SessionShape;
+    match (runtime, readiness) {
+        (config::SessionRuntime::Guest, Some(GuestReadiness::Ready)) => SessionShape::Guest,
+        _ => SessionShape::Bare,
+    }
 }
 
 /// Remove from a guest-mode host's `Hello` what it does not serve until Batch
@@ -173,18 +183,20 @@ pub fn withdraw_guest_unsupported_features(
 ///
 /// - a guest-mode host (configured or misconfigured) withdraws what it does
 ///   not serve yet ([`withdraw_guest_unsupported_features`]);
-/// - `session.shape` is [`advertised_session_shape`] (`bare` until K2c-2),
-///   whatever a manifest said;
+/// - `session.shape` is [`advertised_session_shape`] of the runtime and its
+///   readiness (`guest` only for a configured, ready guest runtime), whatever
+///   a manifest said;
 /// - `sessions.end`: every daemon understands `EndSession` (D8), so a
 ///   guest-mode host is always told when its sessions end.
 pub fn apply_session_runtime_to_hello(
     features: &mut Vec<ah_domain_types::executor_features::FeatureDescriptor>,
     runtime: &config::SessionRuntime,
+    readiness: Option<&GuestReadiness>,
 ) {
     if runtime.is_guest() {
         withdraw_guest_unsupported_features(features);
     }
-    let session_shape = advertised_session_shape(None).to_feature();
+    let session_shape = advertised_session_shape(runtime, readiness).to_feature();
     features.retain(|f| f.name != session_shape.name);
     features.push(session_shape);
     let session_end = crate::server::enrollment_pool::session_end_feature();
@@ -1538,10 +1550,10 @@ mod tests {
     /// guest-mode host is always told when its sessions end.
     #[test]
     fn the_session_runtime_shapes_the_hello() {
-        let bare = advertised_session_shape(None).to_feature();
+        let bare = advertised_session_shape(&SessionRuntime::Host, None).to_feature();
 
         let mut host = merged();
-        apply_session_runtime_to_hello(&mut host, &SessionRuntime::Host);
+        apply_session_runtime_to_hello(&mut host, &SessionRuntime::Host, None);
         assert_eq!(
             names(&host),
             vec![
@@ -1563,7 +1575,7 @@ mod tests {
             SessionRuntime::Misconfigured("enrollment.session-runtime is \"gues\"".to_string()),
         ] {
             let mut guest = merged();
-            apply_session_runtime_to_hello(&mut guest, &runtime);
+            apply_session_runtime_to_hello(&mut guest, &runtime, None);
             let mut expected = vec![
                 ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE,
                 "session.shape",
@@ -1572,6 +1584,42 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(names(&guest), expected, "{runtime:?}");
             assert_eq!(shape(&guest), bare, "{runtime:?}: reports bare");
+        }
+    }
+
+    /// Batch K2c-2: a host reports `session.shape = guest` only when it is
+    /// configured for guest sessions **and** its guest runtime is ready (its
+    /// provisioner's probe passed). A host-mode host, a misconfigured one, and
+    /// a guest-mode host whose runtime is unavailable or unprobed all report
+    /// `bare`, whatever the manifest claims; the readiness of a host-mode
+    /// host's (unused) runtime changes nothing.
+    #[test]
+    fn hello_reports_guest_only_when_the_guest_runtime_is_ready() {
+        use ah_domain_types::executor_features::session_shape::SessionShape;
+        let ready = GuestReadiness::Ready;
+        let unavailable = GuestReadiness::Unavailable("no /dev/kvm".to_string());
+        let misconfigured = SessionRuntime::Misconfigured("gues".to_string());
+        let cases: [(&SessionRuntime, Option<&GuestReadiness>, SessionShape); 7] = [
+            (&SessionRuntime::Guest, Some(&ready), SessionShape::Guest),
+            (
+                &SessionRuntime::Guest,
+                Some(&unavailable),
+                SessionShape::Bare,
+            ),
+            (&SessionRuntime::Guest, None, SessionShape::Bare),
+            (&SessionRuntime::Host, Some(&ready), SessionShape::Bare),
+            (&SessionRuntime::Host, None, SessionShape::Bare),
+            (&misconfigured, Some(&ready), SessionShape::Bare),
+            (&misconfigured, Some(&unavailable), SessionShape::Bare),
+        ];
+        for (runtime, readiness, expected) in cases {
+            let mut features = merged();
+            apply_session_runtime_to_hello(&mut features, runtime, readiness);
+            assert_eq!(
+                shape(&features),
+                expected.to_feature(),
+                "{runtime:?} with {readiness:?}"
+            );
         }
     }
 }
