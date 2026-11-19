@@ -1296,6 +1296,14 @@ the field refuses it rather than running the pack unconfined.
 which confines it to the declared domains in the same choke point that
 enforces the profile's site modes
 ([Browser-Command.md § Site packs](Browser-Automation/Browser-Command.md#site-packs)).
+The confinement has no side channel a page opens on its own: the pack's pages
+send no WebRTC UDP, their HTTPS goes through the host's proxy for the run,
+which opens no tunnel a web request of the run did not ask for (so a peer
+connection's TURN over TCP reaches no host outside the declared domains), DNS
+prefetch is off, and a
+preconnect hint opens no socket
+([Browser-Command.md § Site modes](Browser-Automation/Browser-Command.md#site-modes),
+"Side channels").
 
 **Default mode.** Inside the pack's domains the operator's explicit site-mode
 rules hold; a declared domain the profile names no rule for gets the stricter

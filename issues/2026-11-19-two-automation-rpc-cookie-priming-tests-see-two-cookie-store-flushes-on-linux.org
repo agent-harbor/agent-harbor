@@ -1,0 +1,44 @@
+#+TITLE: Two automation-rpc cookie-priming unit tests see two cookie-store flushes on Linux where they expect one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor =agents= =0899453f79= (clean, as the base of the WebRTC side-channel fix) and the same tests with that fix on top; NixOS, the dev shell's Node
+  :area: electron-app/src/main/__tests__/automation-rpc.test.ts (expectLinuxCookiePriming), electron-app/src/main/automation-rpc.ts (startSession, primeLinuxChromiumCookiesIntoSession)
+  :END:
+
+* Observed
+
+  =yarn workspace agent-harbor-gui run test --project=unit
+  src/main/__tests__/automation-rpc.test.ts= passes 223 of 225 on Linux. The
+  two failures fail the same way on all three retries, with and without
+  unrelated changes on top:
+
+  #+begin_example
+  ✘ automation-rpc.test.ts:1553 startSession keeps the Chromium root and primes cookies when the real-browser cookie store lives in root Network/Cookies
+  ✘ automation-rpc.test.ts:1811 startSession skips oversized Chromium cookie databases instead of loading them into memory
+
+  Error: expect(received).toBe(expected) // Object.is equality
+  Expected: 1
+  Received: 2
+  > 756 |     expect(state.sessions[0].cookieFlushCount).toBe(1);
+        at expectLinuxCookiePriming (automation-rpc.test.ts:756:48)
+  #+end_example
+
+  =startSession= calls =primeLinuxChromiumCookiesIntoSession= once for the
+  =Default= profile's cookie store when it differs from the Electron
+  session's profile path, and once more for the session's own store, and
+  every call ends in =cookies.flushStore()=. Both tests lay out a profile
+  where both calls run, so the session's store is flushed twice; the
+  Linux branch of =expectLinuxCookiePriming= expects exactly one flush.
+
+  This is not the macOS failure of
+  issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org,
+  which concerns the non-Linux branch of the same helper.
+
+* Expected
+
+  Not specified. Proposed: either flush once after both primes (a
+  =flush= option, or the caller flushing), or let =expectLinuxCookiePriming=
+  take the expected flush count, so the unit project passes on Linux.
