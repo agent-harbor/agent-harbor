@@ -656,7 +656,8 @@
 
 ** M7: Account runway and the operator-initiated switch (AL-AREQ13, SVSB-AREQ7, Operator-initiated switch)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :implemented_by: c44706fc152 (agents, part 1: the hub's runway and the operator-initiated switch), 262df82ce67 (part 2: feat(tui): the runway segment and the account popup on the shared status-row popup)
    :depends_on: M2 M5
    :END:
 
@@ -665,8 +666,8 @@
    The account popup is a status-row popup (Session-Viewer-Status-Bar.md SVSB-AREQ11): its frame, placement, closing, focus, scrolling and resize are the shared popup's, which M15a builds, and M7 supplies its title and rows only. When M15a has landed first, M7 builds the popup on it; when M7 lands first, M15a moves the popup onto it with the context and cost popups.
 
 *** Deliverables
-    - [ ] Fleet-wide 30-minute burn rate per account and window, served by the hub as =runway= on each account of =GET /api/v1/account-limits= (=ah_account_limits::runways_with=, from every device's merged observations); the runway segment (or reset) in the status row is pending (part 2).
-    - [ ] Account popup with windows and alternates (AL-AREQ13), its rows only; the Switch Account button is M7b. It opens from the runway segment, the command palette and the leader follower =a= (=keys:show-account-popup=, ah-agent-record.md LRK-AREQ2), which M7 adds to =LIVE_RECORDER_COMMANDS= and to the leader-mode row after =$ Cost=.
+    - [X] Fleet-wide 30-minute burn rate per account and window, served by the hub as =runway= on each account of =GET /api/v1/account-limits= (=ah_account_limits::runways_with=, from every device's merged observations); the runway segment (or the account's nearest reset) in the status row renders what the hub serves (=view_model/account_popup.rs= =runway_segment=, =StatusWidget::runway=, the =runway= widget of the default templates; the viewer reads =GET /api/v1/account-limits= every 30 seconds through =RestAccountSource= and computes no rate).
+    - [X] Account popup with windows and alternates (AL-AREQ13), its rows only (=view/account_popup.rs= on the shared popup); the Switch Account button is M7b. It opens from the runway segment, the command palette and the leader follower =a= (=keys:show-account-popup=, ah-agent-record.md LRK-AREQ2), which M7 adds to =LIVE_RECORDER_COMMANDS= and to the leader-mode row after =$ Cost=, while a hub serves the session's account (a remote-proxy launch). It is in the live recorder's two views and in the post-record viewer when its template names the runway; the =.ahr= replay viewer has no hub and its leader row lists no =a= (SVSB § Click targets and mouse).
     - [X] POST /api/v1/sessions/{id}/account-switch with =target_account= or the new =strategy= (REST-Service/API.md § Switch Session Account; ASTR-AREQ1: =balanced= when neither is given and =auto= is accepted as its alias, both together or a strategy the proxy host does not serve is 400, the response names the strategy of an automatic choice), forwarded by the daemon through the hub to the proxy holding the credential, which performs it, recorded as SessionAccountSwitched (reason operator); the 409 reasons =pinned=, =no_alternate= and =target_not_permitted= as specified.
 
 *** Verification
@@ -678,10 +679,13 @@
       evidence: =e2e_remote_proxy_account_switch_moves_the_next_request_to_the_chosen_account=, =e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted= and =e2e_remote_proxy_account_switch_by_strategy_orders_by_headroom_and_recency= in =crates/ah-cli/tests/remote_llm_proxy_e2e.rs= (the real hub, remote proxy and a replayed upstream; the runway is read from the hub's account limits). The burn-rate rule is =e2e_al_areq13_the_list_carries_the_fleets_runway= and the runway unit tests; the hub's statuses are =crates/ah-rest-server/tests/account_switch_hub.rs=; the strategies are =crates/llm-api-proxy/tests/remote_account_selection_strategies.rs=.
 
     - test_name: status row runway segment and account popup, in the session viewer's pseudo-terminal (part 2)
-      description: The row's runway segment and the account popup render the runway the hub serves, and the popup's Switch Account sends the switch; the leader follower =a= opens the popup.
-      status: pending
-      vacuity_guard: Part 2 is not built.
-      negative_control: Part 2 is not built.
+      description: The row's runway segment and the account popup render the runway the hub serves; the leader follower =a= opens the popup. The popup's Switch Account is M7b's.
+      status: passed 2026-11-19 (reviewed): =status_row_account= 18 of 18 and =status_row_popup= 1 of 1; the pseudo-terminal test 1 of 1; =just test-rust-package ah-tui= 2686 of 2703, the 17 failures (Claude Opus catalog 7, =native_question_answer_followups= 4, =snapshot_indicator_integration= 6) re-run by name at =267de3236e9=, where all 17 fail too
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+      evidence: =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view= (the real =ah= recorder's live view in a pseudo-terminal read through vt100, a real hub whose account limits are seeded with the fleet's observations, the real remote proxy and a replayed provider: the status row ends in =⟳ 1h39m= against the hub's served 100 minutes, the leader's row lists =a Account= after =$ Cost=, the leader then =a= opens the popup with the hub's utilization, burn rate =30.0%/h=, runway and the alternate the hub's picker serves). The row's exact text at 80 and 120 columns, the popup's rows, placement, scrolling and closing, the three routes in both views, the post-record viewer and the hub's failure are =crates/ah-tui/tests/status_row_account.rs= (real =SwitchableSession=, real =RestClient= against a loopback hub serving written JSON, pinned clock).
+      vacuity_guard: Every expected row is worked out in the test file from the served fixture and the spec's layout rules; every popup case asserts the title =Account= in the frame and the hub's request log (the alternates are asked for =agent=claude&sessionId=…=); the pseudo-terminal test compares the screen with the runway the hub itself serves over HTTP and with the seeds' arithmetic ((100 - 50) / 30 per hour).
+      negative_control: Each mutation alone, the file restored and its sha256 checked after each: the binding window read as =weekly= fails 13 of the 18 =status_row_account= tests; =a Account= always listed in the leader row fails 2 (=the_leader_mode_row_lists_the_follower_after_cost= and =a_popup_whose_segment_is_not_drawn_opens_at_the_rows_right_end=); the runway's click zone no longer an anchor of the popup fails 1 (=the_popup_aligns_its_left_edge_with_the_segment_and_sits_on_the_row_above=); a warning threshold of 60 instead of 30 minutes passed all 18, so the unit test =the_binding_window_gives_the_countdown= now pins 45m, 30m and 29m. A session with no hub shows no runway, no follower and opens nothing (=no_hub_means_no_runway_no_follower_and_no_popup=).
+    - Notes: the popup is offered while a hub serves the session's account (a remote-proxy launch); the alternates are the picker's choosable accounts in its order, not the proxy's scored order (issues/2026-11-19-the-account-popup-spec-does-not-say-when-it-is-offered-or-in-what-order-its-alternates-come.org). Spec text added by this part is marked =[status:proposed]= in Session-Viewer-Status-Bar.md; =keys:show-account-popup= is added to TUI-Keyboard-Shortcuts.md. The attach viewer and the =.ahr= replay viewer do not offer the popup.
 
 ** M8: macOS terminal check
    :PROPERTIES:
