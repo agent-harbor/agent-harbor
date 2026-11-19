@@ -416,9 +416,9 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     expect(changes.className.split(/\s+/)).toEqual(
       expect.arrayContaining(['hidden', '@min-[960px]:flex']),
     );
-    // No symbol before the halts' count; the changes keep theirs (◳), as the TUI.
+    // No symbol before either count (the operator, 2026-11-19), as the TUI.
     expect(halts.textContent!.trim()).toBe('2 halts prevented');
-    expect(changes.textContent!.trim()).toMatch(/^◳\s*3 changes recorded · 144 MB$/);
+    expect(changes.textContent!.trim()).toBe('3 changes recorded · 144 MB');
     // The halts and the changes are the group's, not the status bar's.
     const status = screen.getByTestId('task-details-status-bar');
     expect(status.querySelector('[data-testid^="status-chip-"]')).toBeNull();

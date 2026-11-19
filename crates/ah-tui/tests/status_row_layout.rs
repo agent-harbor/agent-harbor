@@ -81,9 +81,9 @@ const MIB: u64 = 1024 * 1024;
 
 const HALTS: &str = "3 halts prevented";
 const HALTS_COMPACT: &str = "3 halts";
-const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
-const CHANGES_COMPACT: &str = "\u{25F3} 5 \u{00B7} 412 MB";
-const CHANGES_NO_DISK: &str = "\u{25F3} 5";
+const CHANGES: &str = "5 changes recorded \u{00B7} 412 MB";
+const CHANGES_COMPACT: &str = "5 changes \u{00B7} 412 MB";
+const CHANGES_NO_DISK: &str = "5 changes";
 const CONTEXT: &str = "30% ctx";
 /// The cost of the fixture's one request (60,000 uncached input tokens of
 /// Claude Sonnet 4.5 at its $3 per million, LRC-AREQ2), and its spending
@@ -350,11 +350,7 @@ fn native_live_row_at_80_120_and_202_columns() {
                     assert!(!row.contains(gone), "`{gone}` in {row:?}");
                 }
                 // ... and the changes segment follows the snapshot mode.
-                assert_eq!(
-                    row.contains("changes recorded") || row.contains('\u{25F3}'),
-                    on,
-                    "{snapshots:?}: {row:?}"
-                );
+                assert_eq!(row.contains(" changes"), on, "{snapshots:?}: {row:?}");
             }
         }
     }
@@ -397,37 +393,37 @@ fn native_live_row_narrows_in_the_specified_order() {
     let mut log = TestLog::new("native_live_row_narrows_in_the_specified_order");
     let row_of = |left: String, right: &str| words(&format!("{left} {right}"));
     let with_snapshots: Vec<(u16, u16, String)> = vec![
-        (112, 202, row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION)),
+        (110, 202, row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION)),
         (
-            101,
-            111,
+            99,
+            109,
             row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION_SHORT),
         ),
         (
-            74,
-            100,
+            80,
+            98,
             row_of(
                 with_cost(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
                 CAPTION_SHORT,
             ),
         ),
         (
-            65,
-            73,
+            71,
+            79,
             row_of(
                 with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
                 CAPTION_SHORT,
             ),
         ),
         (
-            53,
-            64,
+            59,
+            70,
             row_of(with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)), CAPTION_KEY),
         ),
         // 7. The spending rate.
         (
-            43,
-            52,
+            49,
+            58,
             row_of(
                 sep(&sep(&sep(COST, CONTEXT), HALTS_COMPACT), CHANGES_NO_DISK),
                 CAPTION_KEY,
@@ -436,7 +432,7 @@ fn native_live_row_narrows_in_the_specified_order() {
         // 10. The changes, then the halts.
         (
             37,
-            42,
+            48,
             row_of(sep(&sep(COST, CONTEXT), HALTS_COMPACT), CAPTION_KEY),
         ),
         (27, 36, row_of(sep(COST, CONTEXT), CAPTION_KEY)),

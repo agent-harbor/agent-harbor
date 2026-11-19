@@ -51,8 +51,8 @@ const HEIGHT: u16 = 12;
 
 const HALTS: &str = "3 halts prevented";
 const HALTS_SHORT: &str = "3 halts";
-const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
-const CHANGES_SHORTEST: &str = "\u{25F3} 5";
+const CHANGES: &str = "5 changes recorded \u{00B7} 412 MB";
+const CHANGES_SHORTEST: &str = "5 changes";
 const COST: &str = "$3.12";
 const RATE: &str = "$4.20/h";
 const CONTEXT: &str = "45% ctx";
@@ -409,7 +409,7 @@ fn deploy_row(table: &str, width: u16) -> String {
 /// Without a drop order, at 120 columns the row first takes steps 1 to 5
 /// (the switch's short form, the compact halts and changes, the changes
 /// without their size), then the contributed widget its shorter form
-/// (step 6); at 80 the same row fits. With `drop-order = ["cost-rate",
+/// (step 6); at 82 the same row fits. With `drop-order = ["cost-rate",
 /// "ops.deploy", "cost"]` the widgets it does not list go first, in the
 /// default order: at 120 the changes, the halts and `N% ctx` drop and the
 /// widget keeps its full form; at 80 the spending rate (the first listed)
@@ -424,7 +424,7 @@ fn a_drop_order_override_at_80_and_120_columns() {
         )
     };
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 120), default_row(120));
-    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 80), default_row(80));
+    assert_eq!(deploy_row(DEPLOY_TEMPLATE, 82), default_row(82));
 
     let table =
         format!("{DEPLOY_TEMPLATE}\ndrop-order = [\"cost-rate\", \"ops.deploy\", \"cost\"]");

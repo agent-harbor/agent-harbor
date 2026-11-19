@@ -818,7 +818,7 @@ fn native_and_activity_share_identical_footer_spine() {
     // Both footers carry the identical health + `N% ctx` spine segments.
     for seg in [
         "0 halts prevented",
-        "\u{25F3} 0 changes recorded \u{b7} 0 MB",
+        "0 changes recorded \u{b7} 0 MB",
         "30% ctx",
     ] {
         assert!(
@@ -834,8 +834,7 @@ fn native_and_activity_share_identical_footer_spine() {
     // The left health group is identical (the Activity view keeps a one-column
     // outer content indent, so compare after trimming leading padding); the
     // vi-mode text and the inline shortcut chips are gone from both.
-    let left =
-        "30% ctx \u{2022} 0 halts prevented \u{2022} \u{25F3} 0 changes recorded \u{b7} 0 MB";
+    let left = "30% ctx \u{2022} 0 halts prevented \u{2022} 0 changes recorded \u{b7} 0 MB";
     assert!(native_footer.contains(left), "native: {native_footer:?}");
     assert!(
         activity_footer.contains(left),

@@ -492,7 +492,7 @@ export function defaultTaskDetailsFixture(
     capabilities: LOCAL_CAPABILITIES,
     timeline,
     // The snapshots of its timeline's snapshot moments: the instructions
-    // card's "◳ 3 changes recorded".
+    // card's "3 changes recorded".
     recordedChanges: { snapshots: snapshotsOfTimeline(timeline, 48 * 1024 * 1024) },
     milestones: oauth2Milestones,
     terminalLines: terminalTranscript,

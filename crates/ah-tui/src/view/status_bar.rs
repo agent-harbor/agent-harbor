@@ -17,7 +17,7 @@
 //! changes recorded; the TUI shows no model):
 //!
 //! ```text
-//!   $3.12 • 34% ctx • 0 halts prevented • ◳ 5 changes recorded · 412 MB      Ctrl+6 to execute AH commands
+//!   $3.12 • 34% ctx • 0 halts prevented • 5 changes recorded · 412 MB      Ctrl+6 to execute AH commands
 //! ```
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
@@ -126,7 +126,7 @@ pub enum WidgetKind {
     Inbox,
     /// `N halts prevented`.
     Halts,
-    /// `◳ N changes recorded · S MB` (SVSB-AREQ1).
+    /// `N changes recorded · S MB` (SVSB-AREQ1).
     Changes,
     /// `$12.34` / `~$12.34` (SVSB-AREQ6).
     Cost,
@@ -495,7 +495,7 @@ impl<K> StatusWidget<K> {
         }
     }
 
-    /// `◳ N changes recorded · S MB`, then `◳ N · S MB`, then `◳ N`; `None`
+    /// `N changes recorded · S MB`, then `N changes · S MB`, then `N changes`; `None`
     /// when the session takes no snapshots (SVSB-AREQ1).
     pub fn changes(indicators: &SessionIndicatorsViewModel, theme: &Theme) -> Option<Self> {
         if !indicators.shows_changes() {
@@ -1282,34 +1282,34 @@ mod tests {
     fn status_row_narrows_in_the_specified_order() {
         let row = full_row(1, false, FsSnapshotMode::Enabled);
         let halts = "3 halts prevented";
-        let changes = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
-        let compact = "3 halts \u{2022} \u{25F3} 5 \u{00B7} 412 MB";
+        let changes = "5 changes recorded \u{00B7} 412 MB";
+        let compact = "3 halts \u{2022} 5 changes \u{00B7} 412 MB";
         let cases: &[(u16, String)] = &[
             (
                 125,
                 format!("{halts} \u{2022} {changes} 45% ctx {SWITCH} {CAPTION}"),
             ),
             (
-                111,
+                109,
                 format!("{halts} \u{2022} {changes} 45% ctx {SWITCH} {CAPTION_SHORT}"),
             ),
             (
-                100,
+                98,
                 format!("{halts} \u{2022} {changes} 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                87,
+                85,
                 format!("{compact} 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                60,
-                format!("3 halts \u{2022} \u{25F3} 5 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
+                66,
+                format!("3 halts \u{2022} 5 changes 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                51,
-                format!("3 halts \u{2022} \u{25F3} 5 45% ctx {SWITCH_SHORT} {CAPTION_KEY}"),
+                57,
+                format!("3 halts \u{2022} 5 changes 45% ctx {SWITCH_SHORT} {CAPTION_KEY}"),
             ),
-            (39, format!("3 halts 45% ctx {SWITCH_SHORT} {CAPTION_KEY}")),
+            (45, format!("3 halts 45% ctx {SWITCH_SHORT} {CAPTION_KEY}")),
             (33, format!("45% ctx {SWITCH_SHORT} {CAPTION_KEY}")),
             (16, format!("{SWITCH_SHORT} {CAPTION_KEY}")),
             // Too narrow for the switch affordance: it is given up and the
@@ -1333,7 +1333,7 @@ mod tests {
         for width in 1..=210u16 {
             let (cells, _) = render(width, &row);
             let text = text(&cells);
-            assert!(!text.contains('\u{25F3}'), "width {width}: {text:?}");
+            assert!(!text.contains("changes"), "width {width}: {text:?}");
             assert!(
                 !text.contains("changes recorded"),
                 "width {width}: {text:?}"
@@ -1357,7 +1357,7 @@ mod tests {
             let pad = " ".repeat(usize::from(inset));
             let left = format!(
                 "{pad}\u{2039} 3 \u{203a} \u{2022} 3 halts prevented \u{2022} \
-                 \u{25F3} 5 changes recorded \u{00B7} 412 MB"
+                 5 changes recorded \u{00B7} 412 MB"
             );
             let right = format!("45% ctx  {SWITCH}  {CAPTION}{pad}");
             let spacer = 160 - left.width() - right.width();
@@ -1459,11 +1459,11 @@ mod tests {
         let cases: &[(usize, &str)] = &[
             (
                 80,
-                "3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB",
+                "3 halts prevented \u{2022} 5 changes recorded \u{00B7} 412 MB",
             ),
-            (48, "3 halts \u{2022} \u{25F3} 5 \u{00B7} 412 MB"),
-            (21, "3 halts \u{2022} \u{25F3} 5"),
-            (12, "3 halts"),
+            (46, "3 halts \u{2022} 5 changes \u{00B7} 412 MB"),
+            (27, "3 halts \u{2022} 5 changes"),
+            (18, "3 halts"),
             (6, ""),
         ];
         for &(budget, expected) in cases {
@@ -1503,7 +1503,7 @@ mod tests {
     /// SVSB-AREQ6, SVSB-AREQ10, § Layout: the cost and the spending rate
     /// lead the row, then `N% ctx`, the halts and the changes (the WebUI
     /// instructions card's order), separated by `•`, at 202 and 120 columns
-    /// in full; at 100 the halts and changes take their compact forms first
+    /// in full; at 98 the halts and changes take their compact forms first
     /// (steps 1 to 3). Below that the steps of § "When the row is too
     /// narrow" give the segments up in their places: the spending rate at
     /// step 7 (after the leader's key-only form, before the changes and
@@ -1512,7 +1512,7 @@ mod tests {
     fn the_cost_segments_render_and_drop_in_their_order() {
         let row = cost_row(false);
         let halts = "3 halts prevented";
-        let changes = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
+        let changes = "5 changes recorded \u{00B7} 412 MB";
         let cases: &[(u16, String)] = &[
             (
                 202,
@@ -1527,28 +1527,26 @@ mod tests {
                 ),
             ),
             (
-                100,
+                98,
                 format!(
-                    "$3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts \u{2022} \u{25F3} 5 \u{00B7} 412 MB \
+                    "$3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts \u{2022} 5 changes \u{00B7} 412 MB \
                      {CAPTION_SHORT}"
                 ),
             ),
             (
-                64,
+                70,
                 format!(
-                    "$3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts \u{2022} \u{25F3} 5 {CAPTION_KEY}"
+                    "$3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts \u{2022} 5 changes {CAPTION_KEY}"
                 ),
             ),
             // 7. The spending rate.
             (
-                52,
-                format!(
-                    "$3.12 \u{2022} 45% ctx \u{2022} 3 halts \u{2022} \u{25F3} 5 {CAPTION_KEY}"
-                ),
+                58,
+                format!("$3.12 \u{2022} 45% ctx \u{2022} 3 halts \u{2022} 5 changes {CAPTION_KEY}"),
             ),
             // 10. The changes, then the halts.
             (
-                42,
+                48,
                 format!("$3.12 \u{2022} 45% ctx \u{2022} 3 halts {CAPTION_KEY}"),
             ),
             (36, format!("$3.12 \u{2022} 45% ctx {CAPTION_KEY}")),
@@ -1581,7 +1579,7 @@ mod tests {
         };
         let order = [
             gone_below("$4.20/h"),
-            gone_below("\u{25F3}"),
+            gone_below("changes"),
             gone_below("halts"),
             gone_below("$3.12"),
             gone_below("45% ctx"),

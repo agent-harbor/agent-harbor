@@ -55,10 +55,11 @@ describe('TaskHealthChips', () => {
 
     expect(halts.getAttribute('aria-label')).toBe('0 halts prevented');
     expect(changes.getAttribute('aria-label')).toBe('0 snapshots recorded · 0 B');
-    // No symbol before the halts' count (the operator, 2026-11-19): its label
-    // is its only content, at every width.
+    // No symbol before either count (the operator, 2026-11-19): each label
+    // is its chip's only content, at every width.
     expect(halts.textContent).toBe('0 halts prevented');
     expect(halts.querySelector('[aria-hidden="true"]')).toBeNull();
-    expect(changes.querySelector('span:last-child')?.className).toContain('hidden sm:inline');
+    expect(changes.textContent).toBe('0 snapshots recorded · 0 B');
+    expect(changes.querySelector('[aria-hidden="true"]')).toBeNull();
   });
 });

@@ -166,10 +166,7 @@ fn test_status_bar_viewmodel_indicators() {
     assert_eq!(on.changes_recorded, 5);
     assert_eq!(on.disk_mb(), 412);
     assert_eq!(on.halts_label(), "3 halts prevented");
-    assert_eq!(
-        on.changes_label(),
-        "\u{25F3} 5 changes recorded \u{00B7} 412 MB"
-    );
+    assert_eq!(on.changes_label(), "5 changes recorded \u{00B7} 412 MB");
     assert!(
         on.shows_changes(),
         "snapshots on: the changes segment shows"
@@ -344,7 +341,7 @@ fn e2e_session_viewer_without_snapshots_offers_no_recorded_changes() {
     let row = row_text(&render_to_buffer(&mut vm, 120, 24), 23);
     assert!(row.contains("3 halts prevented"), "{row:?}");
     assert!(
-        !row.contains("changes recorded") && !row.contains('\u{25F3}'),
+        !row.contains(" changes"),
         "no changes segment without snapshots: {row:?}"
     );
 
@@ -438,8 +435,5 @@ fn e2e_changes_modal_reclaims_disk() {
     let ind = vm.status_bar_indicators();
     assert_eq!(ind.changes_recorded, 2);
     assert_eq!(ind.disk_mb(), remaining / MIB);
-    assert_eq!(
-        ind.changes_label(),
-        "\u{25F3} 2 changes recorded \u{00B7} 184 MB"
-    );
+    assert_eq!(ind.changes_label(), "2 changes recorded \u{00B7} 184 MB");
 }

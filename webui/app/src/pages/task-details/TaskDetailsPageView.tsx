@@ -745,7 +745,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The bottom row's centre group (the operator, 2026-11-19), in the TUI
   // session viewer's order: model · spend · context · halts prevented ·
   // changes recorded. One rounded chip "[model | $spent | $rate/h | ◔]", then
-  // "[N halts prevented]" and "[◳ N changes recorded · S]". The model opens
+  // "[N halts prevented]" and "[N changes recorded · S]". The model opens
   // the model dialog; the spend and its rate the cost popup, with the spend
   // per model and the sub-agents'; the pie the context popup (its figure is
   // its tooltip). As the card narrows the changes recorded go first, then the

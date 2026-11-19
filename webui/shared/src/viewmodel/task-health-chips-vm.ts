@@ -11,7 +11,7 @@
  *   session (`specs/Prevented-Halts-Metric.md`). Clicking it deep-links
  *   into the Session Analytics session view (the destination screen lands in
  *   SA M5 — this module only produces the navigation intent / route seam).
- * - **◳ N changes recorded · S MB** — the session's recorded-change count
+ * - **N changes recorded · S MB** — the session's recorded-change count
  *   (filesystem snapshots, one per top-level tool execution) and the disk they
  *   consume (`specs/Session-Analytics.md`). Clicking it opens the
  *   recorded-changes management surface (the AgentHarborFS Snapshot Browser).
@@ -178,7 +178,7 @@ export type HealthChipIcon = 'halts-prevented' | 'changes-recorded';
 
 /** A derived, render-ready health chip. */
 export interface HealthChipVM {
-  /** Semantic icon id; the View maps this to a glyph (none / ◳). */
+  /** Semantic icon id (the View draws no glyph for either, the operator 2026-11-19). */
   icon: HealthChipIcon;
   /** The primary numeric value the chip reports. */
   count: number;
