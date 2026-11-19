@@ -499,13 +499,16 @@ pub struct BadgeOwnedSession {
 /// decides which branch the merge check reads.
 ///
 /// [`BadgeLedgerStore::owned_request_event_payloads`] reads these alone,
-/// through the partial index `idx_session_events_badge_requests` (created by
-/// migration `20261119000100_session_events_badge_request_index` and widened
-/// to the base-branch kind by
-/// `20261119000200_session_events_badge_request_index_base_kind`), whose
-/// predicate spells the same list in the same order: the two must change
-/// together, and a change to the list is a new migration that recreates the
-/// index.
+/// through the partial index `idx_session_events_badge_requests_v2`
+/// (migration `20261119000200_session_events_badge_request_index_base_kind`),
+/// whose predicate spells the same list in the same order: the two must
+/// change together. A change to the list is a new migration that creates a
+/// new, separately named index (an index already in the freeze set is never
+/// dropped or altered outside a flatten, docs/Database-Migrations.md rule 8).
+/// The two-kind `idx_session_events_badge_requests` of
+/// `20261119000100_session_events_badge_request_index` is kept for builds that
+/// predate the base-branch kind; this build's read does not use it, and a
+/// future flatten can remove it.
 pub const BADGE_REQUEST_EVENT_KINDS: [&str; 3] = [
     "session_pull_request_attributed",
     "session_pull_request_merge_observed",
@@ -516,7 +519,7 @@ pub const BADGE_REQUEST_EVENT_KINDS: [&str; 3] = [
 /// with `?` placeholders (the owner's user id, then `1` when the owner also
 /// owns the sessions of tasks with no recorded creator, else `0`). Public so
 /// a plan test can show it is answered by
-/// `idx_session_events_badge_requests`.
+/// `idx_session_events_badge_requests_v2`.
 ///
 /// The kinds are spelled as literals, exactly as the partial index predicate
 /// spells them, so both backends can prove the index applies (a bound
@@ -1302,7 +1305,7 @@ impl<'a> BadgeLedgerStore<'a> {
     /// Only these events are read, never the rest of a session's log, so the
     /// cost follows the owner's request events rather than everything their
     /// sessions recorded: the kind filter is answered by the partial index
-    /// `idx_session_events_badge_requests`, which holds the request events
+    /// `idx_session_events_badge_requests_v2`, which holds the request events
     /// alone ([`badge_owned_request_events_sql`]).
     ///
     /// Like [`Self::owned_sessions`] it reads `sessions`, `tasks` and

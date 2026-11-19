@@ -1,10 +1,8 @@
 -- Copyright 2026 Schelling Point Labs Inc
 -- SPDX-License-Identifier: AGPL-3.0-only
 
--- Widen the partial index of the request events in `session_events`
--- (`idx_session_events_badge_requests`, migration
--- 20261119000100_session_events_badge_request_index) to the request
--- base-branch kind, `session_pull_request_base_branch`
+-- A partial index of the request events in `session_events` that includes
+-- the request base-branch kind, `session_pull_request_base_branch`
 -- (specs/Public-Telemetry-Badges.md §1 items 4 and 5, "Target branch").
 --
 -- A session's finalization folds its badge owner's still-open requests, and
@@ -12,29 +10,22 @@
 -- of every session the owner has (`BadgeLedgerStore::owned_request_event_payloads`).
 -- The read spells the kinds of `BADGE_REQUEST_EVENT_KINDS` as literals, and
 -- SQLite uses a partial index only when the query's WHERE clause contains the
--- index predicate's term, so the predicate must list exactly those three
--- kinds, in that order, for the read to keep using the index.
+-- index predicate's term, so the predicate lists exactly those three kinds,
+-- in that order.
 --
--- A new migration rather than an edit of 20261119000100, which was already
--- on its way to `agents` (docs/Database-Migrations.md rules 1, 2 and 6).
+-- A new, separately named index rather than a change to
+-- `idx_session_events_badge_requests` (migration
+-- 20261119000100_session_events_badge_request_index, already on `agents`):
+-- that migration may reach the freeze set before this one, and the `dev`
+-- gate's rule 8 allow-list (`scripts/hooks/check-migrations-append-only.py
+-- --range`) refuses dropping an index the freeze set has. So nothing
+-- 20261119000100 created is dropped or altered here. Its two-kind index is
+-- kept: this build's read cannot use it (the three-kind query does not
+-- contain its predicate's term), a build that predates this migration still
+-- reads through it, and a future flatten can remove it.
 --
 -- Backward compatible within the lineage (docs/Database-Migrations.md
--- rule 8): the index stays one non-unique index, so it rejects nothing any
--- build writes. A build that predates this migration reads with the two-kind
--- list, which PostgreSQL still answers from the wider index; SQLite answers
--- it through `idx_session_events_session` instead (same rows, no index on
--- the kind), as before 20261119000100.
---
--- The `DROP INDEX` is outside rule 8's allow-list for an object the freeze
--- set already has, so the `dev` gate's allow-list
--- (`scripts/hooks/check-migrations-append-only.py --range`) accepts this
--- migration only while 20261119000100 is not yet on `dev`: the two must be
--- promoted from `agents` to `dev` together, the index being then one the
--- added migrations create themselves. If 20261119000100 reaches `dev` first,
--- this migration must instead create a separately named index (and leave the
--- two-kind one in place) before it is promoted.
-DROP INDEX IF EXISTS idx_session_events_badge_requests;
-
-CREATE INDEX idx_session_events_badge_requests ON session_events (session_id, seq)
+-- rule 8): one new non-unique index.
+CREATE INDEX idx_session_events_badge_requests_v2 ON session_events (session_id, seq)
     WHERE kind IN ('session_pull_request_attributed', 'session_pull_request_merge_observed',
                    'session_pull_request_base_branch');

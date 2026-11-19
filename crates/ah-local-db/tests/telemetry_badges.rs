@@ -1151,9 +1151,22 @@ async fn owned_request_events(log: &mut TestLog, db: &Database) {
         .collect();
     tx.rollback().await.unwrap();
     log.record(format!("{backend} owner request events plan: {plan:#?}"));
+    // The three-kind index of 20261119000200, not the two-kind one of
+    // 20261119000100 that stays for older builds (its predicate is not
+    // implied by this build's three-kind list, so it must never be chosen).
+    let uses = |index: &str| {
+        plan.iter().any(|line| {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word == index)
+        })
+    };
     assert!(
-        plan.iter().any(|line| line.contains("idx_session_events_badge_requests")),
-        "{backend}: the read searches idx_session_events_badge_requests: {plan:#?}"
+        uses("idx_session_events_badge_requests_v2"),
+        "{backend}: the read searches idx_session_events_badge_requests_v2: {plan:#?}"
+    );
+    assert!(
+        !uses("idx_session_events_badge_requests"),
+        "{backend}: the read does not use the two-kind index: {plan:#?}"
     );
 }
 
