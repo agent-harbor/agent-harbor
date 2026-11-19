@@ -8,7 +8,9 @@
  * conversation (TDP-AREQ17) both render their turns with it.
  */
 
-import { Show, type JSX } from 'solid-js';
+import { type JSX } from 'solid-js';
+
+import { ActivityCard } from '@agent-harbor/webui-shared/components/task-details/ActivityCard';
 
 import { CitationChips } from '../markdown/CitationChips';
 import { Markdown } from '../markdown/Markdown';
@@ -16,7 +18,7 @@ import { Markdown } from '../markdown/Markdown';
 export interface ConversationTurnCardProps {
   /** Who spoke, as shown (`user`, `assistant`, `You`, `Manager`). */
   speaker: string;
-  /** The operator's own turn, drawn in the brand colour. */
+  /** The operator's own turn: the feed's user row (its avatar in the user colour). */
   mine: boolean;
   /** Markdown. */
   content: string;
@@ -25,35 +27,35 @@ export interface ConversationTurnCardProps {
   timestamp?: string | null | undefined;
   /** The turn's raw citations; `CitationChips` validates them and shows none when empty. */
   citations?: unknown;
-  /** More of the header's right side, e.g. a link to the fork that served the turn. */
+  /** More of the header, e.g. a link to the fork that served the turn. */
   meta?: JSX.Element;
   /** `data-turn-role`. */
   role: string;
+  /** The turn's place in the conversation: every other row gets the feed's faint tint. */
+  index?: number;
 }
 
+/**
+ * A turn drawn as a row of the task page's activity feed (the shared
+ * `ActivityCard`: avatar, speaker, model, time; no border, no card of its own),
+ * so a conversation reads like the feed (WHOME-AREQ7, the operator 2026-11-19).
+ */
 export function ConversationTurnCard(props: ConversationTurnCardProps): JSX.Element {
   return (
-    <div
-      class={`rounded-lg border p-3 ${
-        props.mine ? 'border-brand/25 bg-brand/5' : 'border-bdr-subtle bg-surface-card'
-      }`}
-      data-testid="chat-conversation-turn"
-      data-turn-role={props.role}
-    >
-      <div class="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-muted">
-        <span class="font-semibold uppercase tracking-wider text-secondary">{props.speaker}</span>
-        <div class="flex items-center gap-2">
-          {props.meta}
-          <Show when={props.model}>
-            <span class="font-mono">{props.model}</span>
-          </Show>
-          <Show when={props.timestamp}>
-            <span>{props.timestamp}</span>
-          </Show>
-        </div>
-      </div>
-      <Markdown source={props.content} testId="chat-conversation-turn-content" />
-      <CitationChips citations={props.citations} />
+    <div data-testid="chat-conversation-turn" data-turn-role={props.role}>
+      <ActivityCard
+        type={props.mine ? 'user' : 'thought'}
+        title={props.speaker}
+        senderName={props.speaker}
+        actionLabel={props.model ?? undefined}
+        timestamp={props.timestamp ?? ''}
+        index={props.index}
+        meta={props.meta}
+        collapsedBodyClass=""
+      >
+        <Markdown source={props.content} testId="chat-conversation-turn-content" />
+        <CitationChips citations={props.citations} />
+      </ActivityCard>
     </div>
   );
 }

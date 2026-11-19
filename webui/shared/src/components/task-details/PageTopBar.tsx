@@ -61,8 +61,15 @@ export interface PageTopBarProps {
 export function PageTopBar(props: PageTopBarProps): JSX.Element {
   const testId = () => props.testId ?? 'page-top-bar';
   const edgeAt = () => props.edgePlacement ?? 'top';
+  // The top edge keeps its strip's height (10 px) on every page, with or
+  // without a strip, so the bar is as tall on the home and conversation pages
+  // as on a task page (WHOME-AREQ7, the operator 2026-11-19).
   const edge = () => (
-    <div class="relative" data-testid={`${testId()}-edge`} data-placement={edgeAt()}>
+    <div
+      class={`relative ${edgeAt() === 'top' ? 'sm:min-h-2.5' : ''}`}
+      data-testid={`${testId()}-edge`}
+      data-placement={edgeAt()}
+    >
       {props.edge}
     </div>
   );
@@ -71,7 +78,7 @@ export function PageTopBar(props: PageTopBarProps): JSX.Element {
       class={`relative z-30 flex-none border-b border-bdr bg-surface-card ${props.class ?? ''}`}
       data-testid={testId()}
     >
-      <Show when={props.edge && edgeAt() === 'top'}>{edge()}</Show>
+      <Show when={edgeAt() === 'top'}>{edge()}</Show>
       <div
         class="flex h-11 min-w-0 items-center gap-1 px-2 sm:gap-1.5 sm:px-3"
         data-testid={`${testId()}-main`}

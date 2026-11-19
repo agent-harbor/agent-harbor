@@ -283,13 +283,11 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         </div>
       </div>
 
-      <div
-        class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
-        data-testid="chat-conversation-turns-list"
-      >
+      <div class="min-h-0 flex-1 overflow-y-auto py-2" data-testid="chat-conversation-turns-list">
         <For each={props.detail.turns}>
-          {turn => (
+          {(turn, index) => (
             <ConversationTurnCard
+              index={index()}
               speaker={turn.role}
               role={turn.role}
               mine={turn.role === 'user'}
