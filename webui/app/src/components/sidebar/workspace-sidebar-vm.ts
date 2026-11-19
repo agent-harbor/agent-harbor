@@ -144,7 +144,8 @@ export function createWorkspaceSidebarVM(
   const [loaded, setLoaded] = createSignal(false);
   const [error, setError] = createSignal<string>();
 
-  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set());
+  // The rows whose sub-tree is collapsed (every row starts expanded).
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
   const [historyOpen, setHistoryOpen] = createSignal(false);
   const [allInitiatives, setAllInitiatives] = createSignal(false);
   const urlQuery = services.urlQuery;
@@ -376,10 +377,10 @@ export function createWorkspaceSidebarVM(
     /** The new-conversation entry is what the page shows. */
     newSelected: () => selection()?.kind === 'new',
 
-    /** A row shows its nested sessions (its count pill was pressed). */
-    isExpanded: (key: string) => expanded().has(key),
+    /** A row shows its sub-tree (expanded unless its count was pressed to collapse it). */
+    isExpanded: (key: string) => !collapsed().has(key),
     toggleExpanded: (key: string) =>
-      setExpanded(prev => {
+      setCollapsed(prev => {
         const next = new Set(prev);
         if (next.has(key)) next.delete(key);
         else next.add(key);

@@ -36,6 +36,11 @@ export function activeSessions(nodes: readonly SessionNode[]): SessionNode[] {
     .filter(node => !isFinished(node.status));
 }
 
+/** How many sessions a forest holds, at every depth (a row's sub-session count). */
+export function countSessions(nodes: readonly SessionNode[]): number {
+  return flattenSessions(nodes).length;
+}
+
 /** Whether `id` is a session of the forest. */
 export function forestHas(nodes: readonly SessionNode[], id: string | undefined): boolean {
   if (!id) return false;
