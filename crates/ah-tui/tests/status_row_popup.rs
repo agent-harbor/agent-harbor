@@ -6,10 +6,13 @@
 //! status-row popup in every view that opens it.
 //!
 //! One table of cases runs over every (view, popup) pair: the context
-//! breakdown, the cost popup and a contributed widget's panel popup, each in
-//! the live recorder's native view, its Agent Activity view and the `.ahr`
-//! replay viewer (`ViewerContextBreakdown`). The account popup does not exist
-//! yet (M7), and the version popup is M15's. Each case builds its own view,
+//! breakdown, the cost popup, a contributed widget's panel popup and the
+//! version popup, each in the live recorder's native view, its Agent
+//! Activity view and the `.ahr` replay viewer (`ReplayViewer`, whose leader
+//! and leader-mode row open the version popup:
+//! `specs/ah-agent-record.md` §6.0.5 LRK-AREQ9). The account popup does not
+//! exist yet (M7).
+//! Each case builds its own view,
 //! opens the popup through its real routes (a click on its segment, its
 //! leader follower, the command palette), draws it on ratatui's
 //! `TestBackend` and checks what the spec says of every popup: the frame,
@@ -20,13 +23,17 @@
 //!
 //! The production chain runs end to end: the views are the real
 //! `SwitchableSession` the live recorder builds
-//! (`SwitchableSession::for_live_recording`) and the real replay viewer's
-//! status row, fed usage records as the recorder feeds them (the replay
+//! (`SwitchableSession::for_live_recording`) and the real replay viewer
+//! with its key and mouse routing, fed usage records as the recorder feeds them (the replay
 //! viewer reads them from a real `.ahr` recording), and the panel popup's
 //! widget comes from the real plugin host (`PluginHostSupervisor` running
 //! `js-libs/plugin-host` with the `ci-status` fixture plugin) through the
 //! server's `GET /api/v1/plugin/tui-frames` stream, as in
-//! `status_row_contributed_widgets.rs`. Nothing is mocked. The stand-ins are
+//! `status_row_contributed_widgets.rs`. The version popup's hubs are listed
+//! by a real daemon control socket (`tests/support/version_daemon.rs`) whose
+//! two hubs are ports nothing listens on, so their rows settle at once and
+//! the content is taller than the 12-row screen. Nothing is mocked. The
+//! stand-ins are
 //! the terminal (a `TestBackend` instead of a TTY), the terminal-mode switch
 //! (`NoSwitch`: the live recorder never changes modes) and the agent's PTY:
 //! the live recorder's loop writes exactly the bytes its key and mouse
@@ -53,7 +60,6 @@ use ah_recorder::TerminalState;
 use ah_rest_api_contract::{SessionEvent, SessionLlmUsageEvent, TokenUsage};
 use ah_rest_server::plugin_frames::routes;
 use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
-use ah_tui::ViewerContextBreakdown;
 use ah_tui::live_mouse::{AgentMouseEncoding, AgentMouseMode, AgentMouseTracking};
 use ah_tui::settings::Settings;
 use ah_tui::status_widgets::StatusWidgetHost;
@@ -70,6 +76,8 @@ use ah_tui::view::status_popup::{
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
+use ah_tui::view_model::version_popup::{LocalVersion, VersionSources};
+use ah_tui::{ReplayKeyOutcome, ReplayViewer};
 use axum::Router;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -79,6 +87,9 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use tokio::net::TcpListener;
+
+#[path = "support/version_daemon.rs"]
+mod version_daemon;
 
 // ---------------------------------------------------------------------------
 // Logging (AGENTS.md "Test writing guidelines")
@@ -134,7 +145,7 @@ enum View {
     LiveNative,
     /// The live recorder's Agent Activity view.
     LiveActivity,
-    /// The `.ahr` replay viewer's status row (`ViewerContextBreakdown`).
+    /// The `.ahr` replay viewer (`ReplayViewer`).
     Replay,
 }
 
@@ -145,9 +156,10 @@ enum Popup {
     Context,
     Cost,
     Panel,
+    Version,
 }
 
-const POPUPS: [Popup; 3] = [Popup::Context, Popup::Cost, Popup::Panel];
+const POPUPS: [Popup; 4] = [Popup::Context, Popup::Cost, Popup::Panel, Popup::Version];
 
 impl Popup {
     /// The title the spec gives it (the panel's from its manifest).
@@ -156,6 +168,7 @@ impl Popup {
             Self::Context => "Context",
             Self::Cost => "Session cost",
             Self::Panel => "CI",
+            Self::Version => "Versions",
         }
     }
 
@@ -165,7 +178,15 @@ impl Popup {
             Self::Context => 48,
             Self::Cost => 56,
             Self::Panel => 60,
+            Self::Version => 64,
         }
+    }
+
+    /// Whether the popup sits at the status row's right end once open: the
+    /// version popup's item is drawn in leader mode only, which its click
+    /// ends (§ The shared status-row popup, "The anchor").
+    fn at_right_end(self) -> bool {
+        self == Self::Version
     }
 
     /// Whether its content scrolls: the panel never does (§ Contributed
@@ -180,6 +201,7 @@ impl Popup {
             Self::Context => Some('c'),
             Self::Cost => Some('$'),
             Self::Panel => None,
+            Self::Version => Some('v'),
         }
     }
 
@@ -189,6 +211,7 @@ impl Popup {
             Self::Context => Some("Show the context breakdown"),
             Self::Cost => Some("Show the session cost"),
             Self::Panel => None,
+            Self::Version => Some("Show the Agent Harbor versions"),
         }
     }
 
@@ -198,6 +221,7 @@ impl Popup {
             (Self::Context, StatusPopupKind::ContextBreakdown)
                 | (Self::Cost, StatusPopupKind::Cost)
                 | (Self::Panel, StatusPopupKind::Panel { .. })
+                | (Self::Version, StatusPopupKind::Version)
         )
     }
 
@@ -205,7 +229,7 @@ impl Popup {
     fn other(self) -> Self {
         match self {
             Self::Context => Self::Cost,
-            Self::Cost | Self::Panel => Self::Context,
+            Self::Cost | Self::Panel | Self::Version => Self::Context,
         }
     }
 
@@ -236,6 +260,14 @@ impl Popup {
                     };
                     let end = tokens[last].0 + tokens[last].1.chars().count();
                     (*start, end - start)
+                })
+            }),
+            // The leader-mode row's version item: `Agent Harbor <version>`.
+            Self::Version => tokens.iter().enumerate().find_map(|(index, (start, text))| {
+                let next = |n: usize| tokens.get(index + n);
+                (text == "Agent" && next(1).is_some_and(|(_, t)| t == "Harbor")).then(|| {
+                    let (version_start, version) = next(2).expect("the version");
+                    (*start, version_start + version.chars().count() - start)
                 })
             }),
         };
@@ -529,12 +561,14 @@ const TRACKING: AgentMouseTracking = AgentMouseTracking {
 /// One view under test.
 struct Fixture {
     live: Option<SwitchableSession>,
-    replay: Option<(ViewerContextBreakdown, SessionViewerViewModel)>,
+    replay: Option<ReplayViewer>,
     /// Every byte the live recorder would have written to the agent's PTY.
     agent: Vec<u8>,
     /// The size of the last frame.
     size: (u16, u16),
     _recording: Option<tempfile::TempDir>,
+    /// The daemon the version popup lists hubs from.
+    _daemon: Option<version_daemon::TestDaemon>,
 }
 
 impl Fixture {
@@ -570,6 +604,22 @@ impl Fixture {
                     session.feed_contract_session_event(event);
                 }
                 session.set_status_widgets(feed);
+                // The version popup: a development build's version line, a
+                // real daemon with two stopped hubs (their rows settle at
+                // once), the agent's recorded version.
+                let daemon = version_daemon::TestDaemon::start(&[
+                    ("hub-a", &stopped_hub_url()),
+                    ("hub-b", &stopped_hub_url()),
+                ]);
+                session.set_version_sources(VersionSources {
+                    local: Some(LocalVersion::from_version_line(
+                        "0.6.17-dev+a1b2c3d.status-bar (debug, 2026-11-15, channel dev)",
+                    )),
+                    daemon_pid_file: Some(daemon.pid_file.clone()),
+                    agent_software: Some(ah_domain_types::AgentSoftware::Claude),
+                    agent_version: Some("9.8.7-fixture".to_string()),
+                    ..VersionSources::default()
+                });
                 if view == View::LiveActivity {
                     session.set_active(ActiveUi::Activity, &mut NoSwitch).expect("switch");
                 }
@@ -579,6 +629,7 @@ impl Fixture {
                     agent: Vec::new(),
                     size: (WIDTH, HEIGHT),
                     _recording: None,
+                    _daemon: Some(daemon),
                 }
             }
             View::Replay => {
@@ -590,15 +641,40 @@ impl Fixture {
                     .expect("read the recording");
                 let mut usage = ah_tui::replay::recording_usage(&recorded);
                 usage.pin_now_ms(Some(NOW_MS));
-                let mut context = ViewerContextBreakdown::with_settings(usage, &settings);
-                context.set_status_widgets(feed);
                 let vm = make_native(&settings, SessionViewerMode::SessionReview);
+                let mut viewer = ReplayViewer::new(vm, Theme::default());
+                // The viewer opens with its instruction overlay focused, which
+                // takes the leader; `Esc` closes it, and a key the viewer does
+                // not use disarms the exit confirmation the `Esc` armed.
+                viewer.handle_key(key(KeyCode::Esc));
+                viewer.handle_key(key(KeyCode::Char('x')));
+                assert!(!viewer.view_model().task_entry_visible);
+                viewer.set_session_usage_with_settings(usage, &settings);
+                viewer.context_mut().set_status_widgets(feed);
+                // The version popup in a replay: the version handed to the
+                // viewer, the same daemon with two stopped hubs, and the
+                // recording's agent.
+                let daemon = version_daemon::TestDaemon::start(&[
+                    ("hub-a", &stopped_hub_url()),
+                    ("hub-b", &stopped_hub_url()),
+                ]);
+                viewer.set_version_sources(VersionSources {
+                    local: Some(LocalVersion::from_version_line(
+                        "0.6.17-dev+a1b2c3d.status-bar (debug, 2026-11-15, channel dev)",
+                    )),
+                    daemon_pid_file: Some(daemon.pid_file.clone()),
+                    agent_software: Some(ah_domain_types::AgentSoftware::Claude),
+                    agent_version: Some("9.8.7-fixture".to_string()),
+                    agent_pending: false,
+                    replay: true,
+                });
                 Self {
                     live: None,
-                    replay: Some((context, vm)),
+                    replay: Some(viewer),
                     agent: Vec::new(),
                     size: (WIDTH, HEIGHT),
                     _recording: Some(dir),
+                    _daemon: Some(daemon),
                 }
             }
         };
@@ -625,8 +701,8 @@ impl Fixture {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         if let Some(session) = self.live.as_mut() {
             session.render(&mut terminal).expect("render");
-        } else if let Some((context, vm)) = self.replay.as_mut() {
-            terminal.draw(|f| context.render(f, vm, &Theme::default())).expect("draw");
+        } else if let Some(viewer) = self.replay.as_mut() {
+            terminal.draw(|f| viewer.render(f)).expect("draw");
         }
         terminal.backend().buffer().clone()
     }
@@ -639,7 +715,7 @@ impl Fixture {
     fn popup(&self) -> Option<&StatusPopup> {
         match (&self.live, &self.replay) {
             (Some(session), _) => session.status_popup(),
-            (None, Some((context, _))) => context.status_popup(),
+            (None, Some(viewer)) => viewer.status_popup(),
             (None, None) => None,
         }
     }
@@ -649,7 +725,8 @@ impl Fixture {
     }
 
     /// A key press through the view's real key router; returns whether it
-    /// reached the agent.
+    /// reached the agent (in the replay viewer, which has none: whether it
+    /// reached the view's own keys).
     fn key(&mut self, key: KeyEvent) -> bool {
         if let Some(session) = self.live.as_mut() {
             match session.handle_live_key(key, false, &mut NoSwitch).expect("key") {
@@ -659,10 +736,8 @@ impl Fixture {
                 }
                 _ => false,
             }
-        } else if let Some((context, _)) = self.replay.as_mut() {
-            // The replay viewer's loop gives a key the popup did not take to
-            // the view (`ViewerEventLoop::handle_key`).
-            !context.handle_key(&key)
+        } else if let Some(viewer) = self.replay.as_mut() {
+            viewer.handle_key(key) != ReplayKeyOutcome::Taken
         } else {
             false
         }
@@ -676,10 +751,8 @@ impl Fixture {
             {
                 self.agent.extend_from_slice(&bytes);
             }
-        } else if let Some((context, _)) = self.replay.as_mut() {
-            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-                context.handle_click(event.column, event.row);
-            }
+        } else if let Some(viewer) = self.replay.as_mut() {
+            viewer.handle_mouse(event);
         }
     }
 
@@ -689,6 +762,7 @@ impl Fixture {
 
     fn leader_pending(&self) -> bool {
         self.live.as_ref().is_some_and(SwitchableSession::leader_pending)
+            || self.replay.as_ref().is_some_and(ReplayViewer::leader_pending)
     }
 
     /// Open `popup` by a click on its segment in a `width` x `height` frame.
@@ -698,12 +772,23 @@ impl Fixture {
         width: u16,
         height: u16,
     ) -> Result<(u16, u16), String> {
+        // The version item is drawn in leader mode only.
+        if popup == Popup::Version {
+            self.key(leader());
+        }
         let row = self.status_row(width, height);
         let (column, cells) = popup
             .segment(&row)
             .ok_or_else(|| format!("{popup:?}'s segment is not in the row {row:?}"))?;
         self.click(column, height - 1);
         Ok((column, cells))
+    }
+
+    /// Whether this view draws `popup`'s item, so a click can open it: the
+    /// Agent Activity view's leader mode draws no version item (§ Leader
+    /// mode).
+    fn has_item(&self, popup: Popup) -> bool {
+        !(popup == Popup::Version && self.live.as_ref().is_some_and(|s| s.active().is_activity()))
     }
 
     /// Open `popup` by its leader follower.
@@ -832,6 +917,26 @@ fn full_content(fixture: &mut Fixture, popup: Popup) -> Result<Vec<String>, Stri
 /// does not change under a case when its frame arrives. Other popups draw
 /// their content at once.
 async fn settle(fixture: &mut Fixture, popup: Popup, width: u16, height: u16) -> Outcome {
+    if popup == Popup::Version {
+        // Every hub has answered (its port refuses at once), so the content
+        // no longer changes under a case.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let buffer = fixture.draw(WIDTH, TALL);
+            let layout = drawn(fixture, &buffer, popup)?;
+            let lines = body_lines(&buffer, &layout);
+            if lines.iter().any(|line| line.contains("unknown"))
+                && !lines.iter().any(|line| line.contains("checking\u{2026}"))
+            {
+                return Ok(());
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the version popup's hubs never answered: {lines:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     if popup != Popup::Panel {
         return Ok(());
     }
@@ -852,20 +957,51 @@ async fn settle(fixture: &mut Fixture, popup: Popup, width: u16, height: u16) ->
     }
 }
 
-/// Open `popup` in `fixture` the plain way: a click on its segment.
-fn open(
+/// Open `popup` in `fixture` the plain way: a click on its segment, or its
+/// follower where the view draws no item for it (the version popup in the
+/// Agent Activity view). Returns the clicked segment's cells, or where the
+/// popup's left edge belongs when it opens at the row's right end. The
+/// version popup's hubs have answered when this returns.
+async fn open(
     fixture: &mut Fixture,
     popup: Popup,
     width: u16,
     height: u16,
 ) -> Result<(u16, u16), String> {
-    let anchor = fixture.open_by_click(popup, width, height)?;
+    let anchor = if fixture.has_item(popup) {
+        fixture.open_by_click(popup, width, height)?
+    } else {
+        fixture.open_by_follower(popup)?;
+        (width.saturating_sub(popup.width()), 0)
+    };
     ensure!(
         fixture.popup().is_some_and(|open| popup.is(open.kind())),
-        "the click on {popup:?}'s segment opened {:?}",
+        "opening {popup:?} opened {:?}",
         fixture.popup().map(StatusPopup::kind)
     );
+    if popup == Popup::Version {
+        settle(fixture, popup, width, height).await?;
+    }
     Ok(anchor)
+}
+
+/// Where `popup`'s left edge belongs on a `width`-column screen when it was
+/// opened from the segment at `column`: the segment's column, or the row's
+/// right end for a popup whose item is not drawn once it is open.
+fn expected_left(popup: Popup, column: u16, width: u16) -> u16 {
+    if popup.at_right_end() {
+        width.saturating_sub(popup.width())
+    } else {
+        column
+    }
+}
+
+/// A port nothing listens on: bound, then released.
+fn stopped_hub_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("address");
+    drop(listener);
+    format!("http://{addr}")
 }
 
 // ---------------------------------------------------------------------------
@@ -883,24 +1019,28 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
         Case::Routes => {
             // A click on its segment, then its follower and the palette where
             // the view has them.
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             drawn(&fx, &buffer, popup)?;
             fx.key(key(KeyCode::Esc));
             ensure!(fx.popup().is_none(), "Esc did not close it");
-            if fx.is_live() && popup.follower().is_some() {
+            // The replay viewer's leader reaches its popups too
+            // (LRK-AREQ9); it has no command palette.
+            if popup.follower().is_some() {
                 fx.open_by_follower(popup)?;
                 let buffer = fx.draw(WIDTH, HEIGHT);
                 drawn(&fx, &buffer, popup)?;
                 fx.key(key(KeyCode::Esc));
-                fx.open_by_palette(popup)?;
-                let buffer = fx.draw(WIDTH, HEIGHT);
-                drawn(&fx, &buffer, popup)?;
+                if fx.is_live() {
+                    fx.open_by_palette(popup)?;
+                    let buffer = fx.draw(WIDTH, HEIGHT);
+                    drawn(&fx, &buffer, popup)?;
+                }
             }
             Ok(())
         }
         Case::Frame => {
-            open(&mut fx, popup, WIDTH, TALL)?;
+            open(&mut fx, popup, WIDTH, TALL).await?;
             settle(&mut fx, popup, WIDTH, TALL).await?;
             let buffer = fx.draw(WIDTH, TALL);
             let layout = drawn(&fx, &buffer, popup)?;
@@ -968,15 +1108,12 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
         }
         Case::Placement => {
             let before = fx.status_row(WIDTH, TALL);
-            let (column, _) = open(&mut fx, popup, WIDTH, TALL)?;
+            let (column, _) = open(&mut fx, popup, WIDTH, TALL).await?;
             let buffer = fx.draw(WIDTH, TALL);
             let layout = drawn(&fx, &buffer, popup)?;
             let r = layout.rect;
-            ensure!(
-                r.x == column,
-                "the left edge {} is not the segment's {column}",
-                r.x
-            );
+            let left = expected_left(popup, column, WIDTH);
+            ensure!(r.x == left, "the left edge {} is not {left}", r.x);
             ensure!(
                 r.y + r.height == TALL - 1,
                 "the bottom border is not on the row above the status row: {r:?}"
@@ -994,13 +1131,21 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::ClampRight => {
-            let row = fx.status_row(WIDTH, TALL);
-            let (column, _) = popup.segment(&row).ok_or("no segment")?;
-            ensure!(
-                column + popup.width() > WIDTH,
-                "vacuous: the segment at {column} leaves room for the popup"
-            );
-            open(&mut fx, popup, WIDTH, TALL)?;
+            if fx.has_item(popup) {
+                if popup == Popup::Version {
+                    fx.key(leader());
+                }
+                let row = fx.status_row(WIDTH, TALL);
+                if popup == Popup::Version {
+                    fx.key(key(KeyCode::Esc));
+                }
+                let (column, _) = popup.segment(&row).ok_or("no segment")?;
+                ensure!(
+                    column + popup.width() > WIDTH,
+                    "vacuous: the segment at {column} leaves room for the popup"
+                );
+            }
+            open(&mut fx, popup, WIDTH, TALL).await?;
             let buffer = fx.draw(WIDTH, TALL);
             let r = drawn(&fx, &buffer, popup)?.rect;
             ensure!(
@@ -1010,13 +1155,28 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::ClampLeft => {
-            open(&mut fx, popup, WIDTH, TALL)?;
+            open(&mut fx, popup, WIDTH, TALL).await?;
             let buffer = fx.draw(30, TALL);
             let r = drawn(&fx, &buffer, popup)?.rect;
             ensure!(
                 r.x == 0 && r.width == 30,
                 "not clamped to a 30-column screen: {r:?}"
             );
+            Ok(())
+        }
+        Case::AnchorNotDrawn if popup.at_right_end() => {
+            // The version item is drawn in leader mode only, and the popup's
+            // opening ends leader mode: on every screen it is at the row's
+            // right end, and stays there as the screen changes.
+            open(&mut fx, popup, WIDTH, TALL).await?;
+            for width in [WIDTH - 20, WIDTH] {
+                let buffer = fx.draw(width, TALL);
+                let r = drawn(&fx, &buffer, popup)?.rect;
+                ensure!(
+                    r.x + r.width == width && r.y + r.height == TALL - 1,
+                    "not at the row's right end of a {width}-column screen: {r:?}"
+                );
+            }
             Ok(())
         }
         Case::AnchorNotDrawn => {
@@ -1030,7 +1190,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             if fx.is_live() && popup.follower().is_some() {
                 fx.open_by_follower(popup)?;
             } else {
-                open(&mut fx, popup, WIDTH, TALL)?;
+                open(&mut fx, popup, WIDTH, TALL).await?;
             }
             let buffer = fx.draw(narrow, TALL);
             let r = drawn(&fx, &buffer, popup)?.rect;
@@ -1050,7 +1210,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::Esc => {
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             drawn(&fx, &buffer, popup)?;
             ensure!(!fx.key(key(KeyCode::Esc)), "Esc reached the agent");
@@ -1066,7 +1226,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
         Case::ClickOutside => {
             // On another popup's segment: this one closes, that one does not
             // open.
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             drawn(&fx, &buffer, popup)?;
             let row = row_text(&buffer, HEIGHT - 1);
@@ -1080,7 +1240,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             );
             // Over the agent's screen: closes it, and the agent, which
             // tracks the mouse, receives nothing.
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             let r = drawn(&fx, &buffer, popup)?.rect;
             let (x, y) = if r.x > 0 { (0, 0) } else { (WIDTH - 1, 0) };
@@ -1098,7 +1258,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::ClickInside => {
-            open(&mut fx, popup, WIDTH, TALL)?;
+            open(&mut fx, popup, WIDTH, TALL).await?;
             settle(&mut fx, popup, WIDTH, TALL).await?;
             let before = fx.draw(WIDTH, TALL);
             let r = drawn(&fx, &before, popup)?.rect;
@@ -1133,7 +1293,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::Scroll => {
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let full = full_content(&mut fx, popup)?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             let layout = drawn(&fx, &buffer, popup)?;
@@ -1190,7 +1350,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::Resize => {
-            let (column, _) = open(&mut fx, popup, WIDTH, HEIGHT)?;
+            let (column, _) = open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             let before = drawn(&fx, &buffer, popup)?;
             // Each resize keeps the position, moved up only as far as the new
@@ -1212,7 +1372,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
                     "not placed again on the {height}-row screen: {r:?}"
                 );
                 ensure!(
-                    r.x == column,
+                    r.x == expected_left(popup, column, width),
                     "not anchored again on the {width}-column screen: {r:?}"
                 );
                 let max = layout.total_rows - layout.shown_rows;
@@ -1226,7 +1386,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::TooSmall => {
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, 2);
             let layout = drawn(&fx, &buffer, popup)?;
             ensure!(
@@ -1245,7 +1405,7 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             Ok(())
         }
         Case::Focus => {
-            open(&mut fx, popup, WIDTH, HEIGHT)?;
+            open(&mut fx, popup, WIDTH, HEIGHT).await?;
             let buffer = fx.draw(WIDTH, HEIGHT);
             drawn(&fx, &buffer, popup)?;
             for k in [
@@ -1334,7 +1494,13 @@ async fn the_shared_popup_behaves_the_same_for_every_popup_in_every_view() {
         })
         .collect();
     assert_eq!(ran, expected, "the suite ran every case for every popup");
-    assert_eq!(ran.len(), VIEWS.len() * POPUPS.len() * CASES.len());
+    // Four popups in each view, the replay viewer's version popup among
+    // them.
+    assert_eq!(ran.len(), (4 + 4 + 4) * CASES.len());
+    assert!(
+        CASES.iter().all(|&case| ran.contains(&(View::Replay, Popup::Version, case))),
+        "the replay viewer's version popup ran every case"
+    );
     assert!(
         failures.is_empty(),
         "{} of {} cases failed:\n{}",

@@ -1,0 +1,37 @@
+#+TITLE: =just conf-schema-validate= cannot run, because the dev shell has no =ajv=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: agent-harbor =nsp2= (from =agents= =b5e2eb4fc62=), nixos-ci-bare-003, NSP2 review
+  :area: flake.nix (dev shell), scripts/conf-schema-validate.sh
+  :END:
+
+* Observed
+
+  =direnv exec . bash scripts/conf-schema-validate.sh= exits 127 inside the
+  dev shell: "'ajv' is missing inside Nix dev shell. Add
+  pkgs.nodePackages."ajv-cli" to flake.nix devShell inputs." =flake.nix= has
+  no =ajv= at all, and no workflow runs the recipe, so nothing compiles the
+  published schemas against the draft 2020-12 meta-schema or validates the
+  protocol golden documents with an independent validator.
+
+* Expected
+
+  The recipe the Justfile documents ("Validate all JSON Schemas with ajv")
+  runs in the dev shell the repository pins, as the script's own message
+  says: =ajv-cli= is in the dev shell, and a CI job (or an existing lint job)
+  runs it, so a schema or golden that only the Rust schema validator
+  accepts is caught.
+
+* Evidence
+
+  - =scripts/conf-schema-validate.sh= exit 127 with the message above.
+  - =grep ajv flake.nix= finds nothing; =grep -rn conf-schema-validate
+    .github/= finds nothing.
+  - NSP2 added the cache backend goldens (=specs/Schemas/cache-backend.v1.golden/=)
+    to the script's golden loop beside the materializer's; with a stub =ajv=
+    on =PATH= the loop reaches all 19. The Rust test
+    =test_backend_wire_form_golden= validates each against exactly its own
+    definition meanwhile.

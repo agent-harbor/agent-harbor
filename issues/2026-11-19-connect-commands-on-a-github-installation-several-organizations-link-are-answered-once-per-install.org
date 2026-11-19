@@ -1,0 +1,47 @@
+#+TITLE: /connect commands on a GitHub installation several organizations link are answered once per install
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 4a998ecf62 (working tree of the Public-Telemetry-Badges M3 "apply in each" change)
+  :area: crates/ah-rest-server/src/handlers/chat_webhook.rs (handle_github_flow_a_token, handle_github_flow_b_open_picker, handle_github_picker_select)
+  :END:
+
+* Observed
+
+  By the operator decision of 2026-11-18 ("apply in each, rows decide";
+  [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
+  "Webhook receivers"), a verified GitHub delivery whose =installation.id=
+  several organizations' installs link is processed once per install. The
+  comment dispatch follows the rows: only the install of the organization
+  holding the repository's project binding dispatches it. The three
+  =/connect= commands run before any binding exists and are not gated, so on
+  a single-database deployment each install's share runs them:
+
+  - =/connect <token>=: the first share consumes the token and binds the
+    repository to the token's organization; every later share finds the
+    token replayed and replies "This connect link has already been used".
+  - bare =/connect=: every share posts the workspace picker (the second
+    overwrites the first's picker state, keyed by repository and commenter).
+  - =/connect <n>=: the first share consumes the picker; every later share
+    replies "No pending picker for this repo".
+
+  No row of another organization is changed (the binding is created for the
+  token's or the picker's organization, as with one install), but the
+  commenter sees duplicate or contradictory replies.
+
+* Expected
+
+  The spec states which share answers a =/connect= command when several
+  organizations link the installation (for instance the share of the
+  organization the token or the commenter's user binding names, with the
+  others silent), and the handler answers it once.
+
+* Notes
+
+  Found by the review of the M3 "apply in each" change. Not fixed there: the
+  decision settles the rows (the binding) but not who answers a command that
+  precedes any binding, which is a product choice for the chat-integration
+  area. No production dispatcher is wired yet, but the =/connect= replies do
+  run in production.

@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-17 (agent-harbor half; the home-pc allow-list is the dotfiles half)
   :recorded: 2026-11-12
   :observed_in: home-pc, ah-fs-snapshots-daemon, dotfiles machines/home-pc/configuration.nix
   :area: dotfiles machines/home-pc/configuration.nix (services.agent-harbor.snapshotDaemon.allowedZfsDatasets)
@@ -55,6 +56,47 @@
 
   Owner: none yet. It is not part of the supervision plan; it belongs to the
   agent-harbor development environment.
+
+* Resolution (2026-11-17, agent-harbor half)
+
+  The dev environments no longer select the test daemon: =nix/devshell.nix=,
+  the =just= shell =scripts/nix-env.sh=, the Windows dev env =repro.nim= and
+  the VM agents' cached dev-shell wrapper
+  (=scripts/dev-vm/stages/agent-harbor-project-common.sh=) set no
+  =AH_DEV_MODE=, so an =ah= run in the dev shell resolves the production
+  socket (=/run/agentharborfsd/ah-fs-snapshots-daemon= on a host with the
+  system service, else the per-user one). Every way of running tests selects
+  it itself:
+
+  - =scripts/run-test-suite.sh= (every =just test-*= recipe that runs cargo,
+    nextest or anything else through it, and the CI steps that call it);
+  - the nextest =resource-guard= setup script
+    (=scripts/check-test-resource-guard.sh=, bound to =all()= in
+    =.config/nextest.toml= and in both platform profiles of
+    =.config/nextest-platform.toml=), which writes it to =$NEXTEST_ENV= for
+    every test process of every =cargo nextest run=, including a hand-typed
+    =AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p <crate> <filter>=;
+  - =dev-bin/cargo= and =dev-bin/cargo.cmd=, which admit a hand-typed
+    =cargo test= only with =AH_TEST_RESOURCE_GUARD=1= and then export it;
+  - the test-daemon scripts (=start=, =stop=, =check-ah-fs-snapshots-daemon.sh=,
+    =scripts/test-filesystems-config.sh= and every script that sources it), the
+    display-server test wrappers (=xvfb-run-test.sh=, =wayland-run-test.sh=),
+    and the 32 shell and Python harnesses that drive the daemon or an
+    AgentHarborFS mount (=scripts/test-fuse-*=, =scripts/test-agentharborfs-*=,
+    =scripts/test-ah-fs-snapshots-daemon-records.sh=, =scripts/test-pjdfstest-full.sh=,
+    =scripts/test-macos-interpose-e2e.sh=, =scripts/test-fs-daemon-mount.sh=,
+    =scripts/tests/test-*.sh=, =tests/fskit/test_basic_mount.sh=,
+    =scripts/manual-test-agent-start.py=).
+
+  CI jobs that set =AH_DEV_MODE: '1'= at job level are test jobs and keep it.
+  =scripts/check_test_daemon_selection.py= (prek hook
+  =verify-test-daemon-selection=) fails when a dev environment sets the
+  variable or a test entry point does not. The requirement is stated in
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= § "Development Mode".
+
+  Still open in dotfiles (operator, root): home-pc's production daemon allows
+  only =rpool/AH_test_zfs/test_dataset= (=allowedZfsDatasets=). Follow-up found
+  here: [[file:2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org]].
 
 * Related
 

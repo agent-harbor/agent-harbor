@@ -1,0 +1,9069 @@
+{
+ "schema": "voice-poc.latency.brain.v1",
+ "stamp": "20261118-m1-gemini-brain-b",
+ "host": "m1-mini",
+ "workspace": "/Users/zahary/ah/dev",
+ "utterances": {
+  "branch": "Which branch is the platform repo on?",
+  "repos": "Which repositories are in this workspace?"
+ },
+ "variants": {
+  "late": {
+   "brain_early": false,
+   "prefetch_facts": false
+  },
+  "early": {
+   "brain_early": true,
+   "prefetch_facts": false
+  },
+  "early-facts": {
+   "brain_early": true,
+   "prefetch_facts": true
+  }
+ },
+ "partials_secs": 0.5,
+ "repeat": 3,
+ "threshold": {
+  "load_fraction": null,
+  "memory_pressure": null,
+  "feed_lag_max": null,
+  "server_load_fraction": null,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1,
+  "mode": "m1-mini-everyday",
+  "host": "m1-mini",
+  "stop_memory_pressure": "critical"
+ },
+ "host_mode": "m1-mini",
+ "load_control": null,
+ "cloud": "gemini",
+ "cases": [
+  [
+   "early-facts",
+   "branch"
+  ],
+  [
+   "early-facts",
+   "repos"
+  ]
+ ],
+ "brain_route": "ah-acp-server",
+ "brain_agent_argv": [
+  "--ah-acp-server"
+ ],
+ "ah_build": {
+  "bin": "/Users/zahary/vmp-m11b.noindex/gcroots/ah/bin/ah",
+  "version": "ah 0.6.17-dev (channel dev, checkout 449337be5a0f)",
+  "commit": "f54f288fe2",
+  "adapter": "claude-code-acp"
+ },
+ "runs": [
+  {
+   "name": "20261118-m1-gemini-brain-b-brain-early-facts-branch-r1",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 1,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794998763.211,
+    "loadavg": [
+     12.51,
+     13.39,
+     11.49
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 34,
+    "swap_used_mb": 16592.4
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794998812.359,
+    "loadavg": [
+     9.01,
+     12.33,
+     11.21
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 34,
+    "swap_used_mb": 16278.8
+   },
+   "server_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998763.228
+   },
+   "server_after": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998812.383
+   },
+   "talker_health_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998763.228
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "talker_clients_max": null,
+   "feed_lag_max": 0.2031,
+   "rc": 0,
+   "brain_start_secs": 6.911205053329468,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "66605-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1794998800.6552708,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "66605-1",
+       "t": 1794998800.6553
+      },
+      {
+       "event": "note",
+       "id": "66605-1",
+       "t": 1794998802.823,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "66605-1",
+       "t": 1794998802.823,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 2.168,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794998800.6682398,
+        "what": "prompt_sent",
+        "chars": 2378
+       },
+       {
+        "t": 1794998801.794083,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998801.794139,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1794998802.730388,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1794998802.730439,
+        "what": "text",
+        "chars": 10
+       },
+       {
+        "t": 1794998802.730478,
+        "what": "text",
+        "chars": 26
+       },
+       {
+        "t": 1794998802.730491,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1794998802.740514,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998802.822847,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998802.822927,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 20,
+         "cachedReadTokens": 20838,
+         "cachedWriteTokens": 813,
+         "totalTokens": 21673
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1794998800.701,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:46:40.701Z",
+        "prompt_length": "2378"
+       }
+      },
+      {
+       "t": 1794998800.7020001,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:46:40.702Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998800.754,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:46:40.754Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "52"
+       }
+      },
+      {
+       "t": 1794998802.741,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-18T10:46:42.741Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 20,
+        "cache_read_tokens": 20838,
+        "cache_creation_tokens": 813,
+        "duration_ms": 1975,
+        "ttft_ms": 1024,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1794998802.742,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-18T10:46:42.741Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1794998802.748,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:46:42.748Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998802.82,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:46:42.820Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "70"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 2.155,
+      "first_update": 1.126,
+      "first_text": 1.126,
+      "last_update_to_result": 0.0,
+      "acp_updates": 8,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 1.975,
+        "ttft": 1.024,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20838,
+        "cache_creation_tokens": 813,
+        "output_tokens": 20
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.052
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.07
+       }
+      ],
+      "hook_secs": 0.122,
+      "model_secs": 1.975,
+      "model_ttft_secs": 1.024,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.058,
+      "before_first_model_call": 0.098
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "66605-1",
+     "sent": 1794998800.6522791,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?",
+       "partial": true
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794998800.6561332,
+       "server_t": 1794998800.6553
+      },
+      {
+       "event": "note",
+       "t": 1794998802.823251,
+       "server_t": 1794998802.823,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1794998802.8232691,
+       "server_t": 1794998802.823,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1794998800.6560159,
+     "confirmed": 1794998801.41655,
+     "first_note": 1794998802.823251,
+     "done": 1794998802.823348,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 2.168
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "wav": "/Users/zahary/vmp-m11b.noindex/ah/cache.noindex/latency/utts/brain-branch.wav",
+    "speech_secs": 2.22,
+    "true_speech_start": 1794998797.39985,
+    "true_speech_end": 1794998799.617729,
+    "vad_turns": [
+     1
+    ],
+    "split": false,
+    "transcript": "Which branch is the platform repo on?",
+    "turn_end_how": "smart turn",
+    "smart_turn_p": 0.9823201894760132,
+    "retractions": [],
+    "reply_text": "Let me check.",
+    "note": "The platform repo is on the agents branch.",
+    "early": {
+     "text": "Which branch is the platform repo on?",
+     "confirmed": true,
+     "superseded": false,
+     "change": null
+    },
+    "absolute": {
+     "vad_speech_start": 1794998797.678649,
+     "vad_speech_detected": 1794998797.881494,
+     "vad_eos": 1794998799.63803,
+     "vad_pause": 1794998799.83803,
+     "turn_complete": 1794998800.175091,
+     "commit_sent": 1794998800.1752388,
+     "stt_request": 1794998800.1754618,
+     "stt_result": 1794998801.41655,
+     "stt_partial_first": 1794998798.953355,
+     "stt_partial_matched_final": 1794998800.646492,
+     "talker_first_append": 1794998797.8868039,
+     "talker_last_append": 1794998800.158072,
+     "talker_response_created": 1794998802.347281,
+     "talker_first_text": 1794998802.347303,
+     "talker_first_audio_chunk": 1794998803.59819,
+     "talker_first_audible_audio": 1794998803.59819,
+     "playback_start": 1794998803.599885,
+     "audible_playback": 1794998803.599885,
+     "talker_response_done": 1794998804.453405,
+     "brain_sent": 1794998800.6522791,
+     "brain_first_event": 1794998800.6560159,
+     "brain_done": 1794998802.823348,
+     "brain_early_sent": 1794998800.6522791,
+     "brain_early_done": 1794998802.823348,
+     "brain_first_note": 1794998802.823251,
+     "note_injected": 1794998805.120446,
+     "note_spoken": 1794998807.078469,
+     "note_audible": 1794998807.078469
+    },
+    "from_true_end": {
+     "vad_speech_start": -1.9391,
+     "vad_speech_detected": -1.7362,
+     "vad_eos": 0.0203,
+     "vad_pause": 0.2203,
+     "turn_complete": 0.5574,
+     "commit_sent": 0.5575,
+     "stt_request": 0.5577,
+     "stt_result": 1.7988,
+     "stt_partial_first": -0.6644,
+     "stt_partial_matched_final": 1.0288,
+     "talker_first_append": -1.7309,
+     "talker_last_append": 0.5403,
+     "talker_response_created": 2.7296,
+     "talker_first_text": 2.7296,
+     "talker_first_audio_chunk": 3.9805,
+     "talker_first_audible_audio": 3.9805,
+     "playback_start": 3.9822,
+     "audible_playback": 3.9822,
+     "talker_response_done": 4.8357,
+     "brain_sent": 1.0346,
+     "brain_first_event": 1.0383,
+     "brain_done": 3.2056,
+     "brain_early_sent": 1.0346,
+     "brain_early_done": 3.2056,
+     "brain_first_note": 3.2055,
+     "note_injected": 5.5027,
+     "note_spoken": 7.4607,
+     "note_audible": 7.4607
+    },
+    "from_true_start": {
+     "vad_speech_start": 0.2788,
+     "vad_speech_detected": 0.4816,
+     "vad_eos": 2.2382,
+     "vad_pause": 2.4382,
+     "turn_complete": 2.7752,
+     "commit_sent": 2.7754,
+     "stt_request": 2.7756,
+     "stt_result": 4.0167,
+     "stt_partial_first": 1.5535,
+     "stt_partial_matched_final": 3.2466,
+     "talker_first_append": 0.487,
+     "talker_last_append": 2.7582,
+     "talker_response_created": 4.9474,
+     "talker_first_text": 4.9475,
+     "talker_first_audio_chunk": 6.1983,
+     "talker_first_audible_audio": 6.1983,
+     "playback_start": 6.2,
+     "audible_playback": 6.2,
+     "talker_response_done": 7.0536,
+     "brain_sent": 3.2524,
+     "brain_first_event": 3.2562,
+     "brain_done": 5.4235,
+     "brain_early_sent": 3.2524,
+     "brain_early_done": 5.4235,
+     "brain_first_note": 5.4234,
+     "note_injected": 7.7206,
+     "note_spoken": 9.6786,
+     "note_audible": 9.6786
+    },
+    "from_vad_end": {
+     "vad_speech_start": -1.9594,
+     "vad_speech_detected": -1.7565,
+     "vad_eos": 0.0,
+     "vad_pause": 0.2,
+     "turn_complete": 0.5371,
+     "commit_sent": 0.5372,
+     "stt_request": 0.5374,
+     "stt_result": 1.7785,
+     "stt_partial_first": -0.6847,
+     "stt_partial_matched_final": 1.0085,
+     "talker_first_append": -1.7512,
+     "talker_last_append": 0.52,
+     "talker_response_created": 2.7093,
+     "talker_first_text": 2.7093,
+     "talker_first_audio_chunk": 3.9602,
+     "talker_first_audible_audio": 3.9602,
+     "playback_start": 3.9619,
+     "audible_playback": 3.9619,
+     "talker_response_done": 4.8154,
+     "brain_sent": 1.0142,
+     "brain_first_event": 1.018,
+     "brain_done": 3.1853,
+     "brain_early_sent": 1.0142,
+     "brain_early_done": 3.1853,
+     "brain_first_note": 3.1852,
+     "note_injected": 5.4824,
+     "note_spoken": 7.4404,
+     "note_audible": 7.4404
+    },
+    "partials": [
+     {
+      "started": 1794998798.399767,
+      "audio_secs": 1.24,
+      "done": 1794998798.953355,
+      "text": "Which branch is the plant?",
+      "secs": 0.5535881519317627,
+      "after_turn_end": false,
+      "started_from_true_end": -1.218,
+      "done_from_true_end": -0.6644
+     },
+     {
+      "started": 1794998798.95799,
+      "audio_secs": 1.8,
+      "done": 1794998799.502746,
+      "text": "Which branch is the platform?",
+      "secs": 0.5447561740875244,
+      "after_turn_end": false,
+      "started_from_true_end": -0.6597,
+      "done_from_true_end": -0.115
+     },
+     {
+      "started": 1794998799.527293,
+      "audio_secs": 2.36,
+      "done": 1794998800.646492,
+      "text": "Which branch is the platform repo on?",
+      "secs": 1.1191990375518799,
+      "after_turn_end": true,
+      "started_from_true_end": -0.0904,
+      "done_from_true_end": 1.0288
+     }
+    ],
+    "talker_appends": [
+     [
+      0.487,
+      0.02,
+      0.00043
+     ],
+     [
+      0.4874,
+      0.02,
+      0.00012
+     ],
+     [
+      0.4875,
+      0.02,
+      9e-05
+     ],
+     [
+      0.4876,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4877,
+      0.02,
+      0.00024
+     ],
+     [
+      0.488,
+      0.02,
+      0.00011
+     ],
+     [
+      0.4881,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4882,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4883,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4884,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4884,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4885,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4886,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4887,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4887,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4888,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4889,
+      0.02,
+      9e-05
+     ],
+     [
+      0.489,
+      0.02,
+      7e-05
+     ],
+     [
+      0.489,
+      0.02,
+      0.0001
+     ],
+     [
+      0.4892,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4892,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4893,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4894,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4894,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4895,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4896,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4896,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4897,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4898,
+      0.02,
+      0.00012
+     ],
+     [
+      0.4899,
+      0.02,
+      7e-05
+     ],
+     [
+      0.49,
+      0.02,
+      6e-05
+     ],
+     [
+      0.49,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4901,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4902,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4902,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4903,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4974,
+      0.02,
+      0.00012
+     ],
+     [
+      0.5199,
+      0.02,
+      0.00031
+     ],
+     [
+      0.5396,
+      0.02,
+      0.00022
+     ],
+     [
+      0.5575,
+      0.02,
+      0.00023
+     ],
+     [
+      0.5794,
+      0.02,
+      0.00024
+     ],
+     [
+      0.5996,
+      0.02,
+      0.00032
+     ],
+     [
+      0.6195,
+      0.02,
+      0.00036
+     ],
+     [
+      0.6399,
+      0.02,
+      0.00035
+     ],
+     [
+      0.661,
+      0.02,
+      0.00026
+     ],
+     [
+      0.6797,
+      0.02,
+      0.00036
+     ],
+     [
+      0.6997,
+      0.02,
+      0.0004
+     ],
+     [
+      0.718,
+      0.02,
+      0.00055
+     ],
+     [
+      0.7394,
+      0.02,
+      0.00044
+     ],
+     [
+      0.7637,
+      0.02,
+      0.00043
+     ],
+     [
+      0.7808,
+      0.02,
+      0.00016
+     ],
+     [
+      0.8067,
+      0.02,
+      0.00037
+     ],
+     [
+      0.8183,
+      0.02,
+      0.0003
+     ],
+     [
+      0.8397,
+      0.02,
+      0.00021
+     ],
+     [
+      0.858,
+      0.02,
+      0.00017
+     ],
+     [
+      0.8781,
+      0.02,
+      0.00019
+     ],
+     [
+      0.8986,
+      0.02,
+      0.00022
+     ],
+     [
+      0.9184,
+      0.02,
+      0.00019
+     ],
+     [
+      0.9381,
+      0.02,
+      0.00015
+     ],
+     [
+      0.9593,
+      0.02,
+      0.00054
+     ],
+     [
+      0.9776,
+      0.02,
+      0.00016
+     ],
+     [
+      0.9995,
+      0.02,
+      0.00039
+     ],
+     [
+      1.0192,
+      0.02,
+      0.00078
+     ],
+     [
+      1.038,
+      0.02,
+      0.00014
+     ],
+     [
+      1.0599,
+      0.02,
+      0.00042
+     ],
+     [
+      1.0796,
+      0.02,
+      0.00033
+     ],
+     [
+      1.0983,
+      0.02,
+      0.00053
+     ],
+     [
+      1.1236,
+      0.02,
+      0.00049
+     ],
+     [
+      1.1377,
+      0.02,
+      0.00037
+     ],
+     [
+      1.1594,
+      0.02,
+      0.00135
+     ],
+     [
+      1.1792,
+      0.02,
+      0.00031
+     ],
+     [
+      1.1975,
+      0.02,
+      0.0004
+     ],
+     [
+      1.2188,
+      0.02,
+      0.00035
+     ],
+     [
+      1.2395,
+      0.02,
+      0.00044
+     ],
+     [
+      1.2585,
+      0.02,
+      0.00047
+     ],
+     [
+      1.2845,
+      0.02,
+      0.00027
+     ],
+     [
+      1.2974,
+      0.02,
+      0.00012
+     ],
+     [
+      1.322,
+      0.02,
+      0.00068
+     ],
+     [
+      1.3386,
+      0.02,
+      0.00021
+     ],
+     [
+      1.3582,
+      0.02,
+      0.00024
+     ],
+     [
+      1.3796,
+      0.02,
+      0.00067
+     ],
+     [
+      1.3995,
+      0.02,
+      0.00042
+     ],
+     [
+      1.4176,
+      0.02,
+      0.00058
+     ],
+     [
+      1.4395,
+      0.02,
+      0.00028
+     ],
+     [
+      1.4586,
+      0.02,
+      0.00151
+     ],
+     [
+      1.4815,
+      0.02,
+      0.00052
+     ],
+     [
+      1.5001,
+      0.02,
+      0.00044
+     ],
+     [
+      1.5233,
+      0.02,
+      0.00047
+     ],
+     [
+      1.5381,
+      0.02,
+      0.00021
+     ],
+     [
+      1.5579,
+      0.02,
+      0.00019
+     ],
+     [
+      1.5791,
+      0.02,
+      0.00037
+     ],
+     [
+      1.5986,
+      0.02,
+      0.00019
+     ],
+     [
+      1.6181,
+      0.02,
+      0.00017
+     ],
+     [
+      1.6404,
+      0.02,
+      0.00049
+     ],
+     [
+      1.6583,
+      0.02,
+      0.00032
+     ],
+     [
+      1.6798,
+      0.02,
+      0.00019
+     ],
+     [
+      1.6991,
+      0.02,
+      0.00024
+     ],
+     [
+      1.7188,
+      0.02,
+      0.00021
+     ],
+     [
+      1.7382,
+      0.02,
+      0.00022
+     ],
+     [
+      1.7579,
+      0.02,
+      0.00017
+     ],
+     [
+      1.7778,
+      0.02,
+      0.00019
+     ],
+     [
+      1.7988,
+      0.02,
+      0.00022
+     ],
+     [
+      1.8187,
+      0.02,
+      0.00019
+     ],
+     [
+      1.8381,
+      0.02,
+      0.00018
+     ],
+     [
+      1.8587,
+      0.02,
+      0.00019
+     ],
+     [
+      1.8786,
+      0.02,
+      0.00023
+     ],
+     [
+      1.8981,
+      0.02,
+      0.00017
+     ],
+     [
+      1.9186,
+      0.02,
+      0.00016
+     ],
+     [
+      1.938,
+      0.02,
+      0.00018
+     ],
+     [
+      1.9585,
+      0.02,
+      0.00016
+     ],
+     [
+      1.9786,
+      0.02,
+      0.00019
+     ],
+     [
+      1.9981,
+      0.02,
+      0.00016
+     ],
+     [
+      2.0187,
+      0.02,
+      0.0002
+     ],
+     [
+      2.0386,
+      0.02,
+      0.00021
+     ],
+     [
+      2.0582,
+      0.02,
+      0.00023
+     ],
+     [
+      2.0788,
+      0.02,
+      0.00025
+     ],
+     [
+      2.0978,
+      0.02,
+      0.00027
+     ],
+     [
+      2.1271,
+      0.02,
+      0.00038
+     ],
+     [
+      2.1399,
+      0.02,
+      0.00038
+     ],
+     [
+      2.1598,
+      0.02,
+      0.00125
+     ],
+     [
+      2.1964,
+      0.02,
+      0.00017
+     ],
+     [
+      2.1972,
+      0.02,
+      7e-05
+     ],
+     [
+      2.2181,
+      0.02,
+      0.00015
+     ],
+     [
+      2.2407,
+      0.02,
+      0.00077
+     ],
+     [
+      2.258,
+      0.02,
+      0.00133
+     ],
+     [
+      2.2795,
+      0.02,
+      0.00031
+     ],
+     [
+      2.2988,
+      0.02,
+      0.00036
+     ],
+     [
+      2.3189,
+      0.02,
+      0.0003
+     ],
+     [
+      2.3381,
+      0.02,
+      0.00017
+     ],
+     [
+      2.3612,
+      0.02,
+      0.00055
+     ],
+     [
+      2.3791,
+      0.02,
+      0.00039
+     ],
+     [
+      2.3996,
+      0.02,
+      0.00047
+     ],
+     [
+      2.4184,
+      0.02,
+      0.00032
+     ],
+     [
+      2.4449,
+      0.02,
+      0.00657
+     ],
+     [
+      2.4619,
+      0.02,
+      0.00047
+     ],
+     [
+      2.6997,
+      0.02,
+      0.00021
+     ],
+     [
+      2.7007,
+      0.02,
+      0.00013
+     ],
+     [
+      2.7014,
+      0.02,
+      0.00012
+     ],
+     [
+      2.7016,
+      0.02,
+      5e-05
+     ],
+     [
+      2.7021,
+      0.02,
+      5e-05
+     ],
+     [
+      2.7022,
+      0.02,
+      4e-05
+     ],
+     [
+      2.7026,
+      0.02,
+      6e-05
+     ],
+     [
+      2.7031,
+      0.02,
+      9e-05
+     ],
+     [
+      2.7034,
+      0.02,
+      8e-05
+     ],
+     [
+      2.704,
+      0.02,
+      7e-05
+     ],
+     [
+      2.7046,
+      0.02,
+      0.0001
+     ],
+     [
+      2.7049,
+      0.02,
+      7e-05
+     ],
+     [
+      2.7182,
+      0.02,
+      0.00022
+     ],
+     [
+      2.7381,
+      0.02,
+      0.00017
+     ],
+     [
+      2.7582,
+      0.02,
+      0.00023
+     ]
+    ],
+    "talker_timing": []
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "gemini"
+   },
+   "measured": {
+    "first_useful": 3.206,
+    "first_note": 3.2055,
+    "answered": true,
+    "sent": 1.035,
+    "accepted": 1.038,
+    "brain_done": 3.206,
+    "stt_final": 1.7988,
+    "sent_early": true,
+    "early_sent": 1.035,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "66605-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 1.035,
+      "done": 3.206,
+      "first_note": 3.206
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": "Which branch is the platform repo on?",
+    "breakdown": {
+     "wall": 2.155,
+     "first_update": 1.126,
+     "first_text": 1.126,
+     "last_update_to_result": 0.0,
+     "acp_updates": 8,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 1.975,
+       "ttft": 1.024,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20838,
+       "cache_creation_tokens": 813,
+       "output_tokens": 20
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.052
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.07
+      }
+     ],
+     "hook_secs": 0.122,
+     "model_secs": 1.975,
+     "model_ttft_secs": 1.024,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.058,
+     "before_first_model_call": 0.098
+    }
+   }
+  },
+  {
+   "name": "20261118-m1-gemini-brain-b-brain-early-facts-branch-r2",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 2,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794998929.096,
+    "loadavg": [
+     6.05,
+     10.3,
+     10.56
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 31,
+    "swap_used_mb": 16187.1
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794998949.133,
+    "loadavg": [
+     6.36,
+     10.09,
+     10.48
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 33,
+    "swap_used_mb": 16385.4
+   },
+   "server_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998929.11
+   },
+   "server_after": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998949.156
+   },
+   "talker_health_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998929.11
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "talker_clients_max": null,
+   "feed_lag_max": 0.0058,
+   "rc": 0,
+   "brain_start_secs": 5.926265239715576,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "72680-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1794998939.678197,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "72680-1",
+       "t": 1794998939.6782
+      },
+      {
+       "event": "note",
+       "id": "72680-1",
+       "t": 1794998941.8366,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "72680-1",
+       "t": 1794998941.8366,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 2.158,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794998939.68845,
+        "what": "prompt_sent",
+        "chars": 2378
+       },
+       {
+        "t": 1794998940.856856,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998940.85693,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1794998941.711415,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1794998941.711581,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1794998941.71169,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998941.711711,
+        "what": "text",
+        "chars": 12
+       },
+       {
+        "t": 1794998941.715758,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998941.8362901,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998941.836433,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 20,
+         "cachedReadTokens": 20845,
+         "cachedWriteTokens": 831,
+         "totalTokens": 21698
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1794998939.696,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:48:59.696Z",
+        "prompt_length": "2378"
+       }
+      },
+      {
+       "t": 1794998939.697,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:48:59.697Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998939.7500002,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:48:59.750Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "53"
+       }
+      },
+      {
+       "t": 1794998941.764,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-18T10:49:01.764Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 20,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 831,
+        "duration_ms": 2003,
+        "ttft_ms": 1095,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1794998941.764,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-18T10:49:01.764Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1794998941.767,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:49:01.767Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998941.833,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:49:01.833Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "66"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 2.148,
+      "first_update": 1.168,
+      "first_text": 1.168,
+      "last_update_to_result": 0.0,
+      "acp_updates": 8,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.003,
+        "ttft": 1.095,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 831,
+        "output_tokens": 20
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.053
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.066
+       }
+      ],
+      "hook_secs": 0.119,
+      "model_secs": 2.003,
+      "model_ttft_secs": 1.095,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.026,
+      "before_first_model_call": 0.073
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "72680-1",
+     "sent": 1794998939.677019,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?",
+       "partial": true
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794998939.6786911,
+       "server_t": 1794998939.6782
+      },
+      {
+       "event": "note",
+       "t": 1794998941.837031,
+       "server_t": 1794998941.8366,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1794998941.837064,
+       "server_t": 1794998941.8366,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1794998939.678615,
+     "confirmed": 1794998940.297864,
+     "first_note": 1794998941.837031,
+     "done": 1794998941.837277,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 2.158
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "wav": "/Users/zahary/vmp-m11b.noindex/ah/cache.noindex/latency/utts/brain-branch.wav",
+    "speech_secs": 2.22,
+    "true_speech_start": 1794998937.255865,
+    "true_speech_end": 1794998939.4744809,
+    "vad_turns": [
+     1
+    ],
+    "split": false,
+    "transcript": "Which branch is the platform repo on?",
+    "turn_end_how": "smart turn",
+    "smart_turn_p": 0.9823201894760132,
+    "retractions": [],
+    "reply_text": "Let me check.",
+    "note": "The platform repo is on the agents branch.",
+    "early": {
+     "text": "Which branch is the platform repo on?",
+     "confirmed": true,
+     "superseded": false,
+     "change": null
+    },
+    "absolute": {
+     "vad_speech_start": 1794998937.535287,
+     "vad_speech_detected": 1794998937.7359061,
+     "vad_eos": 1794998939.494988,
+     "vad_pause": 1794998939.694988,
+     "turn_complete": 1794998939.768914,
+     "commit_sent": 1794998939.769058,
+     "stt_request": 1794998939.769257,
+     "stt_result": 1794998940.297864,
+     "stt_partial_first": 1794998938.5941892,
+     "stt_partial_matched_final": 1794998939.676832,
+     "talker_first_append": 1794998937.736196,
+     "talker_last_append": 1794998939.7560189,
+     "talker_response_created": 1794998941.0890062,
+     "talker_first_text": 1794998941.089039,
+     "talker_first_audio_chunk": 1794998941.4365911,
+     "talker_first_audible_audio": 1794998941.4365911,
+     "playback_start": 1794998941.438296,
+     "audible_playback": 1794998941.438296,
+     "talker_response_done": 1794998942.207958,
+     "brain_sent": 1794998939.677019,
+     "brain_first_event": 1794998939.678615,
+     "brain_done": 1794998941.837277,
+     "brain_early_sent": 1794998939.677019,
+     "brain_early_done": 1794998941.837277,
+     "brain_first_note": 1794998941.837031,
+     "note_injected": 1794998942.876341,
+     "note_spoken": 1794998943.835092,
+     "note_audible": 1794998943.8552299
+    },
+    "from_true_end": {
+     "vad_speech_start": -1.9392,
+     "vad_speech_detected": -1.7386,
+     "vad_eos": 0.0205,
+     "vad_pause": 0.2205,
+     "turn_complete": 0.2944,
+     "commit_sent": 0.2946,
+     "stt_request": 0.2948,
+     "stt_result": 0.8234,
+     "stt_partial_first": -0.8803,
+     "stt_partial_matched_final": 0.2024,
+     "talker_first_append": -1.7383,
+     "talker_last_append": 0.2815,
+     "talker_response_created": 1.6145,
+     "talker_first_text": 1.6146,
+     "talker_first_audio_chunk": 1.9621,
+     "talker_first_audible_audio": 1.9621,
+     "playback_start": 1.9638,
+     "audible_playback": 1.9638,
+     "talker_response_done": 2.7335,
+     "brain_sent": 0.2025,
+     "brain_first_event": 0.2041,
+     "brain_done": 2.3628,
+     "brain_early_sent": 0.2025,
+     "brain_early_done": 2.3628,
+     "brain_first_note": 2.3626,
+     "note_injected": 3.4019,
+     "note_spoken": 4.3606,
+     "note_audible": 4.3807
+    },
+    "from_true_start": {
+     "vad_speech_start": 0.2794,
+     "vad_speech_detected": 0.48,
+     "vad_eos": 2.2391,
+     "vad_pause": 2.4391,
+     "turn_complete": 2.513,
+     "commit_sent": 2.5132,
+     "stt_request": 2.5134,
+     "stt_result": 3.042,
+     "stt_partial_first": 1.3383,
+     "stt_partial_matched_final": 2.421,
+     "talker_first_append": 0.4803,
+     "talker_last_append": 2.5002,
+     "talker_response_created": 3.8331,
+     "talker_first_text": 3.8332,
+     "talker_first_audio_chunk": 4.1807,
+     "talker_first_audible_audio": 4.1807,
+     "playback_start": 4.1824,
+     "audible_playback": 4.1824,
+     "talker_response_done": 4.9521,
+     "brain_sent": 2.4212,
+     "brain_first_event": 2.4227,
+     "brain_done": 4.5814,
+     "brain_early_sent": 2.4212,
+     "brain_early_done": 4.5814,
+     "brain_first_note": 4.5812,
+     "note_injected": 5.6205,
+     "note_spoken": 6.5792,
+     "note_audible": 6.5994
+    },
+    "from_vad_end": {
+     "vad_speech_start": -1.9597,
+     "vad_speech_detected": -1.7591,
+     "vad_eos": 0.0,
+     "vad_pause": 0.2,
+     "turn_complete": 0.2739,
+     "commit_sent": 0.2741,
+     "stt_request": 0.2743,
+     "stt_result": 0.8029,
+     "stt_partial_first": -0.9008,
+     "stt_partial_matched_final": 0.1818,
+     "talker_first_append": -1.7588,
+     "talker_last_append": 0.261,
+     "talker_response_created": 1.594,
+     "talker_first_text": 1.5941,
+     "talker_first_audio_chunk": 1.9416,
+     "talker_first_audible_audio": 1.9416,
+     "playback_start": 1.9433,
+     "audible_playback": 1.9433,
+     "talker_response_done": 2.713,
+     "brain_sent": 0.182,
+     "brain_first_event": 0.1836,
+     "brain_done": 2.3423,
+     "brain_early_sent": 0.182,
+     "brain_early_done": 2.3423,
+     "brain_first_note": 2.342,
+     "note_injected": 3.3814,
+     "note_spoken": 4.3401,
+     "note_audible": 4.3602
+    },
+    "partials": [
+     {
+      "started": 1794998938.256147,
+      "audio_secs": 1.24,
+      "done": 1794998938.5941892,
+      "text": "Which branch is the plant?",
+      "secs": 0.3380422592163086,
+      "after_turn_end": false,
+      "started_from_true_end": -1.2183,
+      "done_from_true_end": -0.8803
+     },
+     {
+      "started": 1794998938.774893,
+      "audio_secs": 1.76,
+      "done": 1794998939.120909,
+      "text": "Which branch is the platform?",
+      "secs": 0.34601593017578125,
+      "after_turn_end": false,
+      "started_from_true_end": -0.6996,
+      "done_from_true_end": -0.3536
+     },
+     {
+      "started": 1794998939.275989,
+      "audio_secs": 2.26,
+      "done": 1794998939.676832,
+      "text": "Which branch is the platform repo on?",
+      "secs": 0.40084290504455566,
+      "after_turn_end": false,
+      "started_from_true_end": -0.1985,
+      "done_from_true_end": 0.2024
+     }
+    ],
+    "talker_appends": [
+     [
+      0.4803,
+      0.02,
+      5e-05
+     ],
+     [
+      0.4804,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4804,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4805,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4805,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4805,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4805,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4806,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4806,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4806,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4806,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4807,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4807,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4807,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4807,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4808,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4808,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4808,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4808,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4808,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4809,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4809,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4809,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4809,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4809,
+      0.02,
+      2e-05
+     ],
+     [
+      0.481,
+      0.02,
+      2e-05
+     ],
+     [
+      0.481,
+      0.02,
+      2e-05
+     ],
+     [
+      0.481,
+      0.02,
+      2e-05
+     ],
+     [
+      0.481,
+      0.02,
+      2e-05
+     ],
+     [
+      0.481,
+      0.02,
+      2e-05
+     ],
+     [
+      0.481,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      6e-05
+     ],
+     [
+      0.4996,
+      0.02,
+      0.00012
+     ],
+     [
+      0.5223,
+      0.02,
+      0.00028
+     ],
+     [
+      0.5464,
+      0.02,
+      0.00013
+     ],
+     [
+      0.5591,
+      0.02,
+      0.00014
+     ],
+     [
+      0.5814,
+      0.02,
+      0.00031
+     ],
+     [
+      0.6019,
+      0.02,
+      0.0027
+     ],
+     [
+      0.6225,
+      0.02,
+      0.00101
+     ],
+     [
+      0.6419,
+      0.02,
+      0.00044
+     ],
+     [
+      0.66,
+      0.02,
+      0.00059
+     ],
+     [
+      0.6876,
+      0.02,
+      0.00021
+     ],
+     [
+      0.7002,
+      0.02,
+      0.0002
+     ],
+     [
+      0.7188,
+      0.02,
+      0.0002
+     ],
+     [
+      0.7399,
+      0.02,
+      0.0003
+     ],
+     [
+      0.7627,
+      0.02,
+      0.00025
+     ],
+     [
+      0.7798,
+      0.02,
+      0.00035
+     ],
+     [
+      0.8002,
+      0.02,
+      0.00022
+     ],
+     [
+      0.8207,
+      0.02,
+      0.00023
+     ],
+     [
+      0.8415,
+      0.02,
+      0.00023
+     ],
+     [
+      0.866,
+      0.02,
+      0.0011
+     ],
+     [
+      0.8818,
+      0.02,
+      0.00051
+     ],
+     [
+      0.9051,
+      0.02,
+      0.00053
+     ],
+     [
+      0.9241,
+      0.02,
+      0.00025
+     ],
+     [
+      0.939,
+      0.02,
+      0.0003
+     ],
+     [
+      0.9602,
+      0.02,
+      0.00019
+     ],
+     [
+      0.9796,
+      0.02,
+      0.00023
+     ],
+     [
+      1.0001,
+      0.02,
+      0.00017
+     ],
+     [
+      1.0202,
+      0.02,
+      0.00019
+     ],
+     [
+      1.0396,
+      0.02,
+      0.00019
+     ],
+     [
+      1.0597,
+      0.02,
+      0.00024
+     ],
+     [
+      1.0801,
+      0.02,
+      0.00018
+     ],
+     [
+      1.0996,
+      0.02,
+      0.00017
+     ],
+     [
+      1.1199,
+      0.02,
+      0.00016
+     ],
+     [
+      1.1396,
+      0.02,
+      0.00017
+     ],
+     [
+      1.16,
+      0.02,
+      0.00015
+     ],
+     [
+      1.1801,
+      0.02,
+      0.00018
+     ],
+     [
+      1.1997,
+      0.02,
+      0.00019
+     ],
+     [
+      1.2206,
+      0.02,
+      0.00015
+     ],
+     [
+      1.24,
+      0.02,
+      0.00016
+     ],
+     [
+      1.2594,
+      0.02,
+      0.00018
+     ],
+     [
+      1.2801,
+      0.02,
+      0.00016
+     ],
+     [
+      1.2996,
+      0.02,
+      0.00017
+     ],
+     [
+      1.3199,
+      0.02,
+      0.00027
+     ],
+     [
+      1.339,
+      0.02,
+      0.00018
+     ],
+     [
+      1.3595,
+      0.02,
+      0.00019
+     ],
+     [
+      1.3801,
+      0.02,
+      0.00016
+     ],
+     [
+      1.4,
+      0.02,
+      0.00017
+     ],
+     [
+      1.4195,
+      0.02,
+      0.00015
+     ],
+     [
+      1.4401,
+      0.02,
+      0.00017
+     ],
+     [
+      1.4595,
+      0.02,
+      0.00015
+     ],
+     [
+      1.4799,
+      0.02,
+      0.00014
+     ],
+     [
+      1.5,
+      0.02,
+      0.00015
+     ],
+     [
+      1.5189,
+      0.02,
+      0.00013
+     ],
+     [
+      1.5399,
+      0.02,
+      0.00013
+     ],
+     [
+      1.56,
+      0.02,
+      0.00016
+     ],
+     [
+      1.5796,
+      0.02,
+      0.00016
+     ],
+     [
+      1.6002,
+      0.02,
+      0.00021
+     ],
+     [
+      1.6198,
+      0.02,
+      0.00026
+     ],
+     [
+      1.6405,
+      0.02,
+      0.00024
+     ],
+     [
+      1.6604,
+      0.02,
+      0.00031
+     ],
+     [
+      1.6791,
+      0.02,
+      0.00032
+     ],
+     [
+      1.7003,
+      0.02,
+      0.00026
+     ],
+     [
+      1.7205,
+      0.02,
+      0.00027
+     ],
+     [
+      1.7396,
+      0.02,
+      0.00017
+     ],
+     [
+      1.7602,
+      0.02,
+      0.00017
+     ],
+     [
+      1.7796,
+      0.02,
+      0.00016
+     ],
+     [
+      1.8011,
+      0.02,
+      0.00038
+     ],
+     [
+      1.8232,
+      0.02,
+      0.00157
+     ],
+     [
+      1.8389,
+      0.02,
+      0.00018
+     ],
+     [
+      1.8645,
+      0.02,
+      0.00039
+     ],
+     [
+      1.8853,
+      0.02,
+      0.00024
+     ],
+     [
+      1.9001,
+      0.02,
+      0.00037
+     ],
+     [
+      1.9245,
+      0.02,
+      0.00044
+     ],
+     [
+      1.9393,
+      0.02,
+      0.00136
+     ],
+     [
+      1.9635,
+      0.02,
+      0.00107
+     ],
+     [
+      1.9817,
+      0.02,
+      0.00065
+     ],
+     [
+      2.0101,
+      0.02,
+      0.00024
+     ],
+     [
+      2.02,
+      0.02,
+      0.00015
+     ],
+     [
+      2.0392,
+      0.02,
+      0.00013
+     ],
+     [
+      2.0596,
+      0.02,
+      0.00019
+     ],
+     [
+      2.0834,
+      0.02,
+      0.00089
+     ],
+     [
+      2.0996,
+      0.02,
+      0.00022
+     ],
+     [
+      2.1206,
+      0.02,
+      0.0003
+     ],
+     [
+      2.1393,
+      0.02,
+      0.00017
+     ],
+     [
+      2.1597,
+      0.02,
+      0.00013
+     ],
+     [
+      2.18,
+      0.02,
+      0.00017
+     ],
+     [
+      2.1996,
+      0.02,
+      0.00019
+     ],
+     [
+      2.2189,
+      0.02,
+      0.00017
+     ],
+     [
+      2.2392,
+      0.02,
+      0.00017
+     ],
+     [
+      2.2596,
+      0.02,
+      0.00017
+     ],
+     [
+      2.28,
+      0.02,
+      0.00016
+     ],
+     [
+      2.3001,
+      0.02,
+      0.00018
+     ],
+     [
+      2.3193,
+      0.02,
+      0.00015
+     ],
+     [
+      2.3389,
+      0.02,
+      0.00012
+     ],
+     [
+      2.36,
+      0.02,
+      0.00017
+     ],
+     [
+      2.3796,
+      0.02,
+      0.00019
+     ],
+     [
+      2.4001,
+      0.02,
+      0.00016
+     ],
+     [
+      2.4192,
+      0.02,
+      0.00014
+     ],
+     [
+      2.4403,
+      0.02,
+      0.00019
+     ],
+     [
+      2.46,
+      0.02,
+      0.00022
+     ],
+     [
+      2.4789,
+      0.02,
+      0.00016
+     ],
+     [
+      2.5002,
+      0.02,
+      0.00022
+     ]
+    ],
+    "talker_timing": []
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "gemini"
+   },
+   "measured": {
+    "first_useful": 2.363,
+    "first_note": 2.3626,
+    "answered": true,
+    "sent": 0.203,
+    "accepted": 0.204,
+    "brain_done": 2.363,
+    "stt_final": 0.8234,
+    "sent_early": true,
+    "early_sent": 0.203,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "72680-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.203,
+      "done": 2.363,
+      "first_note": 2.363
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": "Which branch is the platform repo on?",
+    "breakdown": {
+     "wall": 2.148,
+     "first_update": 1.168,
+     "first_text": 1.168,
+     "last_update_to_result": 0.0,
+     "acp_updates": 8,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.003,
+       "ttft": 1.095,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 831,
+       "output_tokens": 20
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.053
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.066
+      }
+     ],
+     "hook_secs": 0.119,
+     "model_secs": 2.003,
+     "model_ttft_secs": 1.095,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.026,
+     "before_first_model_call": 0.073
+    }
+   }
+  },
+  {
+   "name": "20261118-m1-gemini-brain-b-brain-early-facts-branch-r3",
+   "variant": "early-facts",
+   "utt": "branch",
+   "repeat": 3,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794999009.723,
+    "loadavg": [
+     7.64,
+     9.79,
+     10.34
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 34,
+    "swap_used_mb": 16458.4
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794999029.112,
+    "loadavg": [
+     6.79,
+     9.46,
+     10.21
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 33,
+    "swap_used_mb": 16576.8
+   },
+   "server_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999009.736
+   },
+   "server_after": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999029.138
+   },
+   "talker_health_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999009.736
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "talker_clients_max": null,
+   "feed_lag_max": 0.0,
+   "rc": 0,
+   "brain_start_secs": 3.8787460327148438,
+   "expected": {
+    "all_of": [
+     "agents"
+    ],
+    "what": "the platform checkout's branch (agents)"
+   },
+   "brain_trace": [
+    {
+     "id": "76157-1",
+     "state": "completed",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1794999018.1666272,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "76157-1",
+       "t": 1794999018.1667
+      },
+      {
+       "event": "note",
+       "id": "76157-1",
+       "t": 1794999020.6146,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "id": "76157-1",
+       "t": 1794999020.6146,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch.",
+       "raw": "NOTE: The platform repo is on the agents branch.",
+       "elapsed": 2.448,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "The platform repo is on the agents branch.",
+     "raw": "NOTE: The platform repo is on the agents branch.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794999018.172884,
+        "what": "prompt_sent",
+        "chars": 2378
+       },
+       {
+        "t": 1794999019.203014,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999019.907274,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1794999020.534427,
+        "what": "text",
+        "chars": 28
+       },
+       {
+        "t": 1794999020.534562,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1794999020.537853,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999020.6143591,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999020.614448,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 51,
+         "cachedReadTokens": 20845,
+         "cachedWriteTokens": 831,
+         "totalTokens": 21729
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1794999018.181,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:50:18.181Z",
+        "prompt_length": "2378"
+       }
+      },
+      {
+       "t": 1794999018.1820002,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:50:18.182Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794999018.234,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:50:18.234Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "51"
+       }
+      },
+      {
+       "t": 1794999020.5379999,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-18T10:50:20.538Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 51,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 831,
+        "duration_ms": 2297,
+        "ttft_ms": 960,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1794999020.539,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-18T10:50:20.539Z",
+        "response_length": 48,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1794999020.54,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:50:20.540Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794999020.612,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:50:20.612Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "70"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 2.442,
+      "first_update": 1.03,
+      "first_text": 1.734,
+      "last_update_to_result": 0.0,
+      "acp_updates": 6,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.297,
+        "ttft": 0.96,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 831,
+        "output_tokens": 51
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.051
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.07
+       }
+      ],
+      "hook_secs": 0.121,
+      "model_secs": 2.297,
+      "model_ttft_secs": 0.96,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.024,
+      "before_first_model_call": 0.068
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "76157-1",
+     "sent": 1794999018.165822,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which branch is the platform repo on?",
+       "partial": true
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794999018.167114,
+       "server_t": 1794999018.1667
+      },
+      {
+       "event": "note",
+       "t": 1794999020.6148639,
+       "server_t": 1794999020.6146,
+       "note": "The platform repo is on the agents branch."
+      },
+      {
+       "event": "done",
+       "t": 1794999020.6148832,
+       "server_t": 1794999020.6146,
+       "status": "completed",
+       "note": "The platform repo is on the agents branch."
+      }
+     ],
+     "first": 1794999018.1670241,
+     "confirmed": 1794999018.813474,
+     "first_note": 1794999020.6148639,
+     "done": 1794999020.614959,
+     "status": "completed",
+     "note": "The platform repo is on the agents branch.",
+     "server_elapsed": 2.448
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "wav": "/Users/zahary/vmp-m11b.noindex/ah/cache.noindex/latency/utts/brain-branch.wav",
+    "speech_secs": 2.22,
+    "true_speech_start": 1794999015.758493,
+    "true_speech_end": 1794999017.978219,
+    "vad_turns": [
+     1
+    ],
+    "split": false,
+    "transcript": "Which branch is the platform repo on?",
+    "turn_end_how": "smart turn",
+    "smart_turn_p": 0.9823201894760132,
+    "retractions": [],
+    "reply_text": "Let me check.",
+    "note": "The platform repo is on the agents branch.",
+    "early": {
+     "text": "Which branch is the platform repo on?",
+     "confirmed": true,
+     "superseded": false,
+     "change": null
+    },
+    "absolute": {
+     "vad_speech_start": 1794999016.038322,
+     "vad_speech_detected": 1794999016.2390552,
+     "vad_eos": 1794999017.998245,
+     "vad_pause": 1794999018.198245,
+     "turn_complete": 1794999018.2614741,
+     "commit_sent": 1794999018.261575,
+     "stt_request": 1794999018.261709,
+     "stt_result": 1794999018.813474,
+     "stt_partial_first": 1794999017.145925,
+     "stt_partial_matched_final": 1794999018.165588,
+     "talker_first_append": 1794999016.2393448,
+     "talker_last_append": 1794999018.258844,
+     "talker_response_created": 1794999019.8769212,
+     "talker_first_text": 1794999019.876937,
+     "talker_first_audio_chunk": 1794999020.501759,
+     "talker_first_audible_audio": 1794999020.501759,
+     "playback_start": 1794999020.51844,
+     "audible_playback": 1794999020.51844,
+     "talker_response_done": 1794999021.3749492,
+     "brain_sent": 1794999018.165822,
+     "brain_first_event": 1794999018.1670241,
+     "brain_done": 1794999020.614959,
+     "brain_early_sent": 1794999018.165822,
+     "brain_early_done": 1794999020.614959,
+     "brain_first_note": 1794999020.6148639,
+     "note_injected": 1794999022.098871,
+     "note_spoken": 1794999024.137932,
+     "note_audible": 1794999024.137932
+    },
+    "from_true_end": {
+     "vad_speech_start": -1.9399,
+     "vad_speech_detected": -1.7392,
+     "vad_eos": 0.02,
+     "vad_pause": 0.22,
+     "turn_complete": 0.2833,
+     "commit_sent": 0.2834,
+     "stt_request": 0.2835,
+     "stt_result": 0.8353,
+     "stt_partial_first": -0.8323,
+     "stt_partial_matched_final": 0.1874,
+     "talker_first_append": -1.7389,
+     "talker_last_append": 0.2806,
+     "talker_response_created": 1.8987,
+     "talker_first_text": 1.8987,
+     "talker_first_audio_chunk": 2.5235,
+     "talker_first_audible_audio": 2.5235,
+     "playback_start": 2.5402,
+     "audible_playback": 2.5402,
+     "talker_response_done": 3.3967,
+     "brain_sent": 0.1876,
+     "brain_first_event": 0.1888,
+     "brain_done": 2.6367,
+     "brain_early_sent": 0.1876,
+     "brain_early_done": 2.6367,
+     "brain_first_note": 2.6366,
+     "note_injected": 4.1207,
+     "note_spoken": 6.1597,
+     "note_audible": 6.1597
+    },
+    "from_true_start": {
+     "vad_speech_start": 0.2798,
+     "vad_speech_detected": 0.4806,
+     "vad_eos": 2.2398,
+     "vad_pause": 2.4398,
+     "turn_complete": 2.503,
+     "commit_sent": 2.5031,
+     "stt_request": 2.5032,
+     "stt_result": 3.055,
+     "stt_partial_first": 1.3874,
+     "stt_partial_matched_final": 2.4071,
+     "talker_first_append": 0.4809,
+     "talker_last_append": 2.5004,
+     "talker_response_created": 4.1184,
+     "talker_first_text": 4.1184,
+     "talker_first_audio_chunk": 4.7433,
+     "talker_first_audible_audio": 4.7433,
+     "playback_start": 4.7599,
+     "audible_playback": 4.7599,
+     "talker_response_done": 5.6165,
+     "brain_sent": 2.4073,
+     "brain_first_event": 2.4085,
+     "brain_done": 4.8565,
+     "brain_early_sent": 2.4073,
+     "brain_early_done": 4.8565,
+     "brain_first_note": 4.8564,
+     "note_injected": 6.3404,
+     "note_spoken": 8.3794,
+     "note_audible": 8.3794
+    },
+    "from_vad_end": {
+     "vad_speech_start": -1.9599,
+     "vad_speech_detected": -1.7592,
+     "vad_eos": 0.0,
+     "vad_pause": 0.2,
+     "turn_complete": 0.2632,
+     "commit_sent": 0.2633,
+     "stt_request": 0.2635,
+     "stt_result": 0.8152,
+     "stt_partial_first": -0.8523,
+     "stt_partial_matched_final": 0.1673,
+     "talker_first_append": -1.7589,
+     "talker_last_append": 0.2606,
+     "talker_response_created": 1.8787,
+     "talker_first_text": 1.8787,
+     "talker_first_audio_chunk": 2.5035,
+     "talker_first_audible_audio": 2.5035,
+     "playback_start": 2.5202,
+     "audible_playback": 2.5202,
+     "talker_response_done": 3.3767,
+     "brain_sent": 0.1676,
+     "brain_first_event": 0.1688,
+     "brain_done": 2.6167,
+     "brain_early_sent": 0.1676,
+     "brain_early_done": 2.6167,
+     "brain_first_note": 2.6166,
+     "note_injected": 4.1006,
+     "note_spoken": 6.1397,
+     "note_audible": 6.1397
+    },
+    "partials": [
+     {
+      "started": 1794999016.758919,
+      "audio_secs": 1.24,
+      "done": 1794999017.145925,
+      "text": "Which branch is the plant?",
+      "secs": 0.3870060443878174,
+      "after_turn_end": false,
+      "started_from_true_end": -1.2193,
+      "done_from_true_end": -0.8323
+     },
+     {
+      "started": 1794999017.282791,
+      "audio_secs": 1.76,
+      "done": 1794999017.627488,
+      "text": "Which branch is the platform?",
+      "secs": 0.3446969985961914,
+      "after_turn_end": false,
+      "started_from_true_end": -0.6954,
+      "done_from_true_end": -0.3507
+     },
+     {
+      "started": 1794999017.7989602,
+      "audio_secs": 2.28,
+      "done": 1794999018.165588,
+      "text": "Which branch is the platform repo on?",
+      "secs": 0.36662769317626953,
+      "after_turn_end": false,
+      "started_from_true_end": -0.1793,
+      "done_from_true_end": 0.1874
+     }
+    ],
+    "talker_appends": [
+     [
+      0.4809,
+      0.02,
+      7e-05
+     ],
+     [
+      0.4809,
+      0.02,
+      5e-05
+     ],
+     [
+      0.481,
+      0.02,
+      4e-05
+     ],
+     [
+      0.481,
+      0.02,
+      4e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4811,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4812,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4812,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4812,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4813,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4813,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4813,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4814,
+      0.02,
+      5e-05
+     ],
+     [
+      0.4814,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4814,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4815,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4815,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4815,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4816,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4816,
+      0.02,
+      8e-05
+     ],
+     [
+      0.4817,
+      0.02,
+      9e-05
+     ],
+     [
+      0.4818,
+      0.02,
+      4e-05
+     ],
+     [
+      0.4818,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4818,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4818,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4819,
+      0.02,
+      3e-05
+     ],
+     [
+      0.4819,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4819,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4819,
+      0.02,
+      2e-05
+     ],
+     [
+      0.482,
+      0.02,
+      2e-05
+     ],
+     [
+      0.482,
+      0.02,
+      2e-05
+     ],
+     [
+      0.482,
+      0.02,
+      2e-05
+     ],
+     [
+      0.482,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4821,
+      0.02,
+      2e-05
+     ],
+     [
+      0.4821,
+      0.02,
+      2e-05
+     ],
+     [
+      0.5,
+      0.02,
+      0.00017
+     ],
+     [
+      0.5203,
+      0.02,
+      0.00016
+     ],
+     [
+      0.5402,
+      0.02,
+      0.00014
+     ],
+     [
+      0.56,
+      0.02,
+      0.00015
+     ],
+     [
+      0.5805,
+      0.02,
+      0.00018
+     ],
+     [
+      0.6005,
+      0.02,
+      0.00017
+     ],
+     [
+      0.6199,
+      0.02,
+      0.00016
+     ],
+     [
+      0.6404,
+      0.02,
+      0.00015
+     ],
+     [
+      0.6595,
+      0.02,
+      0.00015
+     ],
+     [
+      0.6803,
+      0.02,
+      0.00017
+     ],
+     [
+      0.7,
+      0.02,
+      0.00016
+     ],
+     [
+      0.7199,
+      0.02,
+      0.00016
+     ],
+     [
+      0.7404,
+      0.02,
+      0.00017
+     ],
+     [
+      0.7604,
+      0.02,
+      0.00014
+     ],
+     [
+      0.7799,
+      0.02,
+      0.00017
+     ],
+     [
+      0.8004,
+      0.02,
+      0.00017
+     ],
+     [
+      0.8199,
+      0.02,
+      0.00449
+     ],
+     [
+      0.8404,
+      0.02,
+      0.00017
+     ],
+     [
+      0.8603,
+      0.02,
+      0.00016
+     ],
+     [
+      0.8799,
+      0.02,
+      0.00014
+     ],
+     [
+      0.9003,
+      0.02,
+      0.00013
+     ],
+     [
+      0.9203,
+      0.02,
+      0.00012
+     ],
+     [
+      0.9399,
+      0.02,
+      0.00012
+     ],
+     [
+      0.9605,
+      0.02,
+      0.00018
+     ],
+     [
+      0.98,
+      0.02,
+      0.00024
+     ],
+     [
+      1.0002,
+      0.02,
+      0.00019
+     ],
+     [
+      1.0204,
+      0.02,
+      0.00017
+     ],
+     [
+      1.0399,
+      0.02,
+      0.00014
+     ],
+     [
+      1.0607,
+      0.02,
+      0.00018
+     ],
+     [
+      1.0808,
+      0.02,
+      0.00025
+     ],
+     [
+      1.1,
+      0.02,
+      0.0002
+     ],
+     [
+      1.1203,
+      0.02,
+      0.00023
+     ],
+     [
+      1.14,
+      0.02,
+      0.00021
+     ],
+     [
+      1.1608,
+      0.02,
+      0.00024
+     ],
+     [
+      1.1805,
+      0.02,
+      0.00017
+     ],
+     [
+      1.2,
+      0.02,
+      0.0002
+     ],
+     [
+      1.2206,
+      0.02,
+      0.0003
+     ],
+     [
+      1.2407,
+      0.02,
+      0.00027
+     ],
+     [
+      1.2598,
+      0.02,
+      0.00025
+     ],
+     [
+      1.2808,
+      0.02,
+      0.00035
+     ],
+     [
+      1.3001,
+      0.02,
+      0.00024
+     ],
+     [
+      1.3203,
+      0.02,
+      0.00026
+     ],
+     [
+      1.3408,
+      0.02,
+      0.00025
+     ],
+     [
+      1.3601,
+      0.02,
+      0.00029
+     ],
+     [
+      1.3808,
+      0.02,
+      0.00026
+     ],
+     [
+      1.4001,
+      0.02,
+      0.00036
+     ],
+     [
+      1.419,
+      0.02,
+      0.00026
+     ],
+     [
+      1.4406,
+      0.02,
+      0.00018
+     ],
+     [
+      1.4601,
+      0.02,
+      0.00029
+     ],
+     [
+      1.4809,
+      0.02,
+      0.00024
+     ],
+     [
+      1.5001,
+      0.02,
+      0.00027
+     ],
+     [
+      1.5241,
+      0.02,
+      0.00018
+     ],
+     [
+      1.5403,
+      0.02,
+      0.00013
+     ],
+     [
+      1.5605,
+      0.02,
+      0.00016
+     ],
+     [
+      1.5833,
+      0.02,
+      0.00103
+     ],
+     [
+      1.6014,
+      0.02,
+      0.00063
+     ],
+     [
+      1.6225,
+      0.02,
+      0.00048
+     ],
+     [
+      1.6425,
+      0.02,
+      0.00035
+     ],
+     [
+      1.6609,
+      0.02,
+      0.00025
+     ],
+     [
+      1.6801,
+      0.02,
+      0.00026
+     ],
+     [
+      1.7006,
+      0.02,
+      0.00018
+     ],
+     [
+      1.7207,
+      0.02,
+      0.00025
+     ],
+     [
+      1.74,
+      0.02,
+      0.00024
+     ],
+     [
+      1.7608,
+      0.02,
+      0.00025
+     ],
+     [
+      1.7794,
+      0.02,
+      0.00015
+     ],
+     [
+      1.8005,
+      0.02,
+      0.00018
+     ],
+     [
+      1.8207,
+      0.02,
+      0.00025
+     ],
+     [
+      1.84,
+      0.02,
+      0.00025
+     ],
+     [
+      1.8605,
+      0.02,
+      0.00019
+     ],
+     [
+      1.8807,
+      0.02,
+      0.00017
+     ],
+     [
+      1.8999,
+      0.02,
+      0.00015
+     ],
+     [
+      1.9206,
+      0.02,
+      0.00018
+     ],
+     [
+      1.9399,
+      0.02,
+      0.00015
+     ],
+     [
+      1.9607,
+      0.02,
+      0.00021
+     ],
+     [
+      1.9804,
+      0.02,
+      0.00017
+     ],
+     [
+      1.9999,
+      0.02,
+      0.0002
+     ],
+     [
+      2.0202,
+      0.02,
+      0.00017
+     ],
+     [
+      2.0403,
+      0.02,
+      0.00014
+     ],
+     [
+      2.0599,
+      0.02,
+      0.00017
+     ],
+     [
+      2.0805,
+      0.02,
+      0.00018
+     ],
+     [
+      2.1,
+      0.02,
+      0.00021
+     ],
+     [
+      2.1206,
+      0.02,
+      0.00018
+     ],
+     [
+      2.1404,
+      0.02,
+      0.00016
+     ],
+     [
+      2.1599,
+      0.02,
+      0.00013
+     ],
+     [
+      2.1804,
+      0.02,
+      0.00016
+     ],
+     [
+      2.2004,
+      0.02,
+      0.00017
+     ],
+     [
+      2.22,
+      0.02,
+      0.00014
+     ],
+     [
+      2.2394,
+      0.02,
+      0.00015
+     ],
+     [
+      2.26,
+      0.02,
+      0.00017
+     ],
+     [
+      2.2805,
+      0.02,
+      0.00017
+     ],
+     [
+      2.2997,
+      0.02,
+      0.00019
+     ],
+     [
+      2.3199,
+      0.02,
+      0.00017
+     ],
+     [
+      2.3404,
+      0.02,
+      0.00013
+     ],
+     [
+      2.3608,
+      0.02,
+      0.00026
+     ],
+     [
+      2.38,
+      0.02,
+      0.00018
+     ],
+     [
+      2.4006,
+      0.02,
+      0.00018
+     ],
+     [
+      2.42,
+      0.02,
+      0.00015
+     ],
+     [
+      2.4421,
+      0.02,
+      0.00019
+     ],
+     [
+      2.4606,
+      0.02,
+      0.00019
+     ],
+     [
+      2.48,
+      0.02,
+      0.0002
+     ],
+     [
+      2.5004,
+      0.02,
+      0.00016
+     ]
+    ],
+    "talker_timing": []
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "gemini"
+   },
+   "measured": {
+    "first_useful": 2.637,
+    "first_note": 2.6366,
+    "answered": true,
+    "sent": 0.188,
+    "accepted": 0.189,
+    "brain_done": 2.637,
+    "stt_final": 0.8353,
+    "sent_early": true,
+    "early_sent": 0.188,
+    "early_change": null,
+    "requests": [
+     {
+      "id": "76157-1",
+      "early": true,
+      "amends": null,
+      "status": "completed",
+      "superseded": false,
+      "note": "The platform repo is on the agents branch.",
+      "sent": 0.188,
+      "done": 2.637,
+      "first_note": 2.637
+     }
+    ],
+    "note": "The platform repo is on the agents branch.",
+    "transcript": "Which branch is the platform repo on?",
+    "early_text": "Which branch is the platform repo on?",
+    "breakdown": {
+     "wall": 2.442,
+     "first_update": 1.03,
+     "first_text": 1.734,
+     "last_update_to_result": 0.0,
+     "acp_updates": 6,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.297,
+       "ttft": 0.96,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 831,
+       "output_tokens": 51
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.051
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.07
+      }
+     ],
+     "hook_secs": 0.121,
+     "model_secs": 2.297,
+     "model_ttft_secs": 0.96,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.024,
+     "before_first_model_call": 0.068
+    }
+   }
+  },
+  {
+   "name": "20261118-m1-gemini-brain-b-brain-early-facts-repos-r1",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 1,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794998814.529,
+    "loadavg": [
+     8.85,
+     12.24,
+     11.19
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 36,
+    "swap_used_mb": 16254.8
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794998846.363,
+    "loadavg": [
+     6.58,
+     11.39,
+     10.91
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 36,
+    "swap_used_mb": 16350.8
+   },
+   "server_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998814.546
+   },
+   "server_after": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998846.385
+   },
+   "talker_health_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998814.546
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "talker_clients_max": null,
+   "feed_lag_max": 0.0025,
+   "rc": 0,
+   "brain_start_secs": 4.0866379737854,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "68829-1",
+     "state": "superseded",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1794998823.133308,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "68829-1",
+       "t": 1794998823.1335
+      },
+      {
+       "event": "done",
+       "id": "68829-1",
+       "t": 1794998823.966,
+       "status": "superseded",
+       "note": null,
+       "raw": "",
+       "elapsed": 0.833,
+       "stop_reason": "cancelled",
+       "superseded_by": "68829-2",
+       "error": null
+      }
+     ],
+     "note": null,
+     "raw": "",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794998823.1537979,
+        "what": "prompt_sent",
+        "chars": 2378
+       },
+       {
+        "t": 1794998823.958443,
+        "what": "cancel_sent"
+       },
+       {
+        "t": 1794998823.965879,
+        "what": "prompt_result",
+        "stop_reason": "cancelled",
+        "usage": null,
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "cancelled"
+     },
+     "telemetry": [
+      {
+       "t": 1794998823.1699998,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:47:03.170Z",
+        "prompt_length": "2378"
+       }
+      },
+      {
+       "t": 1794998823.1699998,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:47:03.170Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998823.225,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:47:03.225Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "54"
+       }
+      },
+      {
+       "t": 1794998823.976,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:47:03.976Z",
+        "prompt_length": "309"
+       }
+      },
+      {
+       "t": 1794998823.976,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:47:03.976Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998824.015,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:47:04.015Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "38"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 0.812,
+      "first_update": null,
+      "first_text": null,
+      "last_update_to_result": null,
+      "acp_updates": 0,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.054
+       },
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.038
+       }
+      ],
+      "hook_secs": 0.054,
+      "model_secs": 0,
+      "model_ttft_secs": 0,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.758,
+      "before_first_model_call": null
+     },
+     "prefetched_facts": true
+    },
+    {
+     "id": "68829-2",
+     "state": "completed",
+     "amends": "68829-1",
+     "change": "differs",
+     "carried_events": 0,
+     "stopped": {
+      "partial": "Which repositories are in this works?",
+      "change": "differs"
+     },
+     "received": 1794998823.958417,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "68829-2",
+       "t": 1794998823.9585,
+       "amends": {
+        "id": "68829-1",
+        "state": "running"
+       }
+      },
+      {
+       "event": "note",
+       "id": "68829-2",
+       "t": 1794998826.9891,
+       "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "id": "68829-2",
+       "t": 1794998826.9891,
+       "status": "completed",
+       "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+       "raw": "NOTE: There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+       "elapsed": 3.031,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+     "raw": "NOTE: There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794998823.966021,
+        "what": "prompt_sent",
+        "chars": 309
+       },
+       {
+        "t": 1794998823.9748428,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998825.0123441,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998825.4724429,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1794998825.8221922,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1794998825.8222358,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1794998825.82225,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1794998825.8222709,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1794998825.822293,
+        "what": "text",
+        "chars": 24
+       },
+       {
+        "t": 1794998825.8223062,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1794998825.867449,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1794998825.9677,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998826.016873,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1794998826.042706,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1794998826.105222,
+        "what": "text",
+        "chars": 6
+       },
+       {
+        "t": 1794998826.188564,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1794998826.889076,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1794998826.889128,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1794998826.889142,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1794998826.889156,
+        "what": "text",
+        "chars": 18
+       },
+       {
+        "t": 1794998826.8891678,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1794998826.889178,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1794998826.889189,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1794998826.8892002,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998826.8961751,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998826.989002,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998826.9890618,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 123,
+         "cachedReadTokens": 20839,
+         "cachedWriteTokens": 976,
+         "totalTokens": 21940
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1794998823.976,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:47:03.976Z",
+        "prompt_length": "309"
+       }
+      },
+      {
+       "t": 1794998823.976,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:47:03.976Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998824.015,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:47:04.015Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "38"
+       }
+      },
+      {
+       "t": 1794998826.8979998,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-18T10:47:06.898Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 123,
+        "cache_read_tokens": 20839,
+        "cache_creation_tokens": 976,
+        "duration_ms": 2877,
+        "ttft_ms": 989,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1794998826.8979998,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-18T10:47:06.898Z",
+        "response_length": 218,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1794998826.901,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:47:06.901Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998826.9859998,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:47:06.986Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "85"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.023,
+      "first_update": 0.009,
+      "first_text": 1.506,
+      "last_update_to_result": 0.0,
+      "acp_updates": 25,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.877,
+        "ttft": 0.989,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20839,
+        "cache_creation_tokens": 976,
+        "output_tokens": 123
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.038
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.085
+       }
+      ],
+      "hook_secs": 0.123,
+      "model_secs": 2.877,
+      "model_ttft_secs": 0.989,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.023,
+      "before_first_model_call": 0.055
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "68829-1",
+     "sent": 1794998823.1260648,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this works?",
+       "partial": true
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794998823.139035,
+       "server_t": 1794998823.1335
+      },
+      {
+       "event": "done",
+       "t": 1794998823.966308,
+       "server_t": 1794998823.966,
+       "status": "superseded",
+       "note": null
+      }
+     ],
+     "first": 1794998823.1388721,
+     "superseded": 1794998823.956811,
+     "done": 1794998823.966392,
+     "status": "superseded",
+     "note": null,
+     "server_elapsed": 0.833
+    },
+    {
+     "id": "68829-2",
+     "sent": 1794998823.957263,
+     "turns": [
+      1
+     ],
+     "early": false,
+     "amends": "68829-1",
+     "change": "differs",
+     "events": [
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?",
+       "corrects": "Which repositories are in this works?",
+       "change": "differs"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794998823.958976,
+       "server_t": 1794998823.9585,
+       "amends": {
+        "id": "68829-1",
+        "state": "running"
+       }
+      },
+      {
+       "event": "note",
+       "t": 1794998826.98944,
+       "server_t": 1794998826.9891,
+       "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "t": 1794998826.989471,
+       "server_t": 1794998826.9891,
+       "status": "completed",
+       "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose."
+      }
+     ],
+     "first": 1794998823.9589188,
+     "amended_state": "running",
+     "first_note": 1794998826.98944,
+     "done": 1794998826.989687,
+     "status": "completed",
+     "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+     "server_elapsed": 3.031
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "wav": "/Users/zahary/vmp-m11b.noindex/ah/cache.noindex/latency/utts/brain-repos.wav",
+    "speech_secs": 2.3,
+    "true_speech_start": 1794998820.87811,
+    "true_speech_end": 1794998823.17552,
+    "vad_turns": [
+     1
+    ],
+    "split": false,
+    "transcript": "Which repositories are in this workspace?",
+    "turn_end_how": "smart turn",
+    "smart_turn_p": 0.9897372126579285,
+    "retractions": [],
+    "reply_text": "Let me check the repositories in the workspace.",
+    "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+    "early": {
+     "text": "Which repositories are in this works?",
+     "confirmed": false,
+     "superseded": true,
+     "change": "differs"
+    },
+    "absolute": {
+     "vad_speech_start": 1794998820.9961898,
+     "vad_speech_detected": 1794998821.197238,
+     "vad_eos": 1794998823.19615,
+     "vad_pause": 1794998823.39615,
+     "turn_complete": 1794998823.4687119,
+     "commit_sent": 1794998823.4688199,
+     "stt_request": 1794998823.469004,
+     "stt_result": 1794998823.956811,
+     "stt_partial_first": 1794998822.084254,
+     "stt_partial_matched_final": 1794998823.699158,
+     "talker_first_append": 1794998821.197742,
+     "talker_last_append": 1794998823.455758,
+     "talker_response_created": 1794998825.103549,
+     "talker_first_text": 1794998825.103557,
+     "talker_first_audio_chunk": 1794998825.8928158,
+     "talker_first_audible_audio": 1794998825.8928158,
+     "playback_start": 1794998825.8973298,
+     "audible_playback": 1794998825.8973298,
+     "talker_response_done": 1794998828.270419,
+     "brain_sent": 1794998823.957263,
+     "brain_first_event": 1794998823.9589188,
+     "brain_done": 1794998826.989687,
+     "brain_early_sent": 1794998823.1260648,
+     "brain_early_done": 1794998823.966392,
+     "brain_first_note": 1794998826.98944,
+     "note_injected": 1794998828.938003,
+     "note_spoken": 1794998830.041256,
+     "note_audible": 1794998830.041256
+    },
+    "from_true_end": {
+     "vad_speech_start": -2.1793,
+     "vad_speech_detected": -1.9783,
+     "vad_eos": 0.0206,
+     "vad_pause": 0.2206,
+     "turn_complete": 0.2932,
+     "commit_sent": 0.2933,
+     "stt_request": 0.2935,
+     "stt_result": 0.7813,
+     "stt_partial_first": -1.0913,
+     "stt_partial_matched_final": 0.5236,
+     "talker_first_append": -1.9778,
+     "talker_last_append": 0.2802,
+     "talker_response_created": 1.928,
+     "talker_first_text": 1.928,
+     "talker_first_audio_chunk": 2.7173,
+     "talker_first_audible_audio": 2.7173,
+     "playback_start": 2.7218,
+     "audible_playback": 2.7218,
+     "talker_response_done": 5.0949,
+     "brain_sent": 0.7817,
+     "brain_first_event": 0.7834,
+     "brain_done": 3.8142,
+     "brain_early_sent": -0.0495,
+     "brain_early_done": 0.7909,
+     "brain_first_note": 3.8139,
+     "note_injected": 5.7625,
+     "note_spoken": 6.8657,
+     "note_audible": 6.8657
+    },
+    "from_true_start": {
+     "vad_speech_start": 0.1181,
+     "vad_speech_detected": 0.3191,
+     "vad_eos": 2.318,
+     "vad_pause": 2.518,
+     "turn_complete": 2.5906,
+     "commit_sent": 2.5907,
+     "stt_request": 2.5909,
+     "stt_result": 3.0787,
+     "stt_partial_first": 1.2061,
+     "stt_partial_matched_final": 2.821,
+     "talker_first_append": 0.3196,
+     "talker_last_append": 2.5776,
+     "talker_response_created": 4.2254,
+     "talker_first_text": 4.2254,
+     "talker_first_audio_chunk": 5.0147,
+     "talker_first_audible_audio": 5.0147,
+     "playback_start": 5.0192,
+     "audible_playback": 5.0192,
+     "talker_response_done": 7.3923,
+     "brain_sent": 3.0792,
+     "brain_first_event": 3.0808,
+     "brain_done": 6.1116,
+     "brain_early_sent": 2.248,
+     "brain_early_done": 3.0883,
+     "brain_first_note": 6.1113,
+     "note_injected": 8.0599,
+     "note_spoken": 9.1631,
+     "note_audible": 9.1631
+    },
+    "from_vad_end": {
+     "vad_speech_start": -2.2,
+     "vad_speech_detected": -1.9989,
+     "vad_eos": 0.0,
+     "vad_pause": 0.2,
+     "turn_complete": 0.2726,
+     "commit_sent": 0.2727,
+     "stt_request": 0.2729,
+     "stt_result": 0.7607,
+     "stt_partial_first": -1.1119,
+     "stt_partial_matched_final": 0.503,
+     "talker_first_append": -1.9984,
+     "talker_last_append": 0.2596,
+     "talker_response_created": 1.9074,
+     "talker_first_text": 1.9074,
+     "talker_first_audio_chunk": 2.6967,
+     "talker_first_audible_audio": 2.6967,
+     "playback_start": 2.7012,
+     "audible_playback": 2.7012,
+     "talker_response_done": 5.0743,
+     "brain_sent": 0.7611,
+     "brain_first_event": 0.7628,
+     "brain_done": 3.7935,
+     "brain_early_sent": -0.0701,
+     "brain_early_done": 0.7702,
+     "brain_first_note": 3.7933,
+     "note_injected": 5.7419,
+     "note_spoken": 6.8451,
+     "note_audible": 6.8451
+    },
+    "partials": [
+     {
+      "started": 1794998821.700267,
+      "audio_secs": 1.22,
+      "done": 1794998822.084254,
+      "text": "Which repository?",
+      "secs": 0.3839869499206543,
+      "after_turn_end": false,
+      "started_from_true_end": -1.4753,
+      "done_from_true_end": -1.0913
+     },
+     {
+      "started": 1794998822.217078,
+      "audio_secs": 1.74,
+      "done": 1794998822.607998,
+      "text": "Which repositories are in",
+      "secs": 0.39091992378234863,
+      "after_turn_end": false,
+      "started_from_true_end": -0.9584,
+      "done_from_true_end": -0.5675
+     },
+     {
+      "started": 1794998822.73732,
+      "audio_secs": 2.26,
+      "done": 1794998823.124921,
+      "text": "Which repositories are in this works?",
+      "secs": 0.3876011371612549,
+      "after_turn_end": false,
+      "started_from_true_end": -0.4382,
+      "done_from_true_end": -0.0506
+     },
+     {
+      "started": 1794998823.256392,
+      "audio_secs": 2.78,
+      "done": 1794998823.699158,
+      "text": "Which repositories are in this workspace?",
+      "secs": 0.4427659511566162,
+      "after_turn_end": true,
+      "started_from_true_end": 0.0809,
+      "done_from_true_end": 0.5236
+     }
+    ],
+    "talker_appends": [
+     [
+      0.3196,
+      0.02,
+      0.00012
+     ],
+     [
+      0.3198,
+      0.02,
+      8e-05
+     ],
+     [
+      0.3198,
+      0.02,
+      7e-05
+     ],
+     [
+      0.3199,
+      0.02,
+      6e-05
+     ],
+     [
+      0.32,
+      0.02,
+      6e-05
+     ],
+     [
+      0.32,
+      0.02,
+      5e-05
+     ],
+     [
+      0.3201,
+      0.02,
+      6e-05
+     ],
+     [
+      0.3201,
+      0.02,
+      5e-05
+     ],
+     [
+      0.3202,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3202,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3203,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3203,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3203,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3203,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3204,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3204,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3204,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3204,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3205,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3205,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3205,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3205,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3205,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3206,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3206,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3206,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3206,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3206,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3207,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3207,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3207,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3207,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3207,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3208,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3208,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3208,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3392,
+      0.02,
+      0.00046
+     ],
+     [
+      0.3594,
+      0.02,
+      0.00083
+     ],
+     [
+      0.3821,
+      0.02,
+      0.00694
+     ],
+     [
+      0.3975,
+      0.02,
+      0.00025
+     ],
+     [
+      0.4206,
+      0.02,
+      0.00058
+     ],
+     [
+      0.4397,
+      0.02,
+      0.00049
+     ],
+     [
+      0.4577,
+      0.02,
+      0.00068
+     ],
+     [
+      0.4846,
+      0.02,
+      0.00029
+     ],
+     [
+      0.4982,
+      0.02,
+      0.00016
+     ],
+     [
+      0.5184,
+      0.02,
+      0.00021
+     ],
+     [
+      0.5393,
+      0.02,
+      0.00022
+     ],
+     [
+      0.5583,
+      0.02,
+      0.00032
+     ],
+     [
+      0.5793,
+      0.02,
+      0.00029
+     ],
+     [
+      0.6055,
+      0.02,
+      0.00073
+     ],
+     [
+      0.6205,
+      0.02,
+      0.00069
+     ],
+     [
+      0.639,
+      0.02,
+      0.00026
+     ],
+     [
+      0.6607,
+      0.02,
+      0.00101
+     ],
+     [
+      0.6814,
+      0.02,
+      0.00018
+     ],
+     [
+      0.6986,
+      0.02,
+      0.00011
+     ],
+     [
+      0.7186,
+      0.02,
+      0.00064
+     ],
+     [
+      0.7481,
+      0.02,
+      0.0079
+     ],
+     [
+      0.7588,
+      0.02,
+      0.00016
+     ],
+     [
+      0.7783,
+      0.02,
+      0.00022
+     ],
+     [
+      0.8016,
+      0.02,
+      0.0006
+     ],
+     [
+      0.822,
+      0.02,
+      0.00017
+     ],
+     [
+      0.8388,
+      0.02,
+      0.00018
+     ],
+     [
+      0.8589,
+      0.02,
+      0.00023
+     ],
+     [
+      0.8789,
+      0.02,
+      0.00046
+     ],
+     [
+      0.9034,
+      0.02,
+      0.00177
+     ],
+     [
+      0.9254,
+      0.02,
+      0.00044
+     ],
+     [
+      0.9381,
+      0.02,
+      0.00077
+     ],
+     [
+      0.9612,
+      0.02,
+      0.00052
+     ],
+     [
+      0.9793,
+      0.02,
+      0.00151
+     ],
+     [
+      1.0077,
+      0.02,
+      0.00072
+     ],
+     [
+      1.0192,
+      0.02,
+      0.0003
+     ],
+     [
+      1.0383,
+      0.02,
+      0.00024
+     ],
+     [
+      1.0584,
+      0.02,
+      0.00038
+     ],
+     [
+      1.0791,
+      0.02,
+      0.00034
+     ],
+     [
+      1.0983,
+      0.02,
+      0.00028
+     ],
+     [
+      1.1192,
+      0.02,
+      0.00031
+     ],
+     [
+      1.1388,
+      0.02,
+      0.00049
+     ],
+     [
+      1.1609,
+      0.02,
+      0.00031
+     ],
+     [
+      1.1796,
+      0.02,
+      0.00033
+     ],
+     [
+      1.1985,
+      0.02,
+      0.00039
+     ],
+     [
+      1.2196,
+      0.02,
+      0.00039
+     ],
+     [
+      1.2405,
+      0.02,
+      0.00051
+     ],
+     [
+      1.2603,
+      0.02,
+      0.00031
+     ],
+     [
+      1.2832,
+      0.02,
+      0.00352
+     ],
+     [
+      1.2978,
+      0.02,
+      0.0004
+     ],
+     [
+      1.3184,
+      0.02,
+      0.00021
+     ],
+     [
+      1.3387,
+      0.02,
+      0.00023
+     ],
+     [
+      1.3584,
+      0.02,
+      0.00053
+     ],
+     [
+      1.3885,
+      0.02,
+      0.00021
+     ],
+     [
+      1.3986,
+      0.02,
+      0.00016
+     ],
+     [
+      1.4177,
+      0.02,
+      0.00017
+     ],
+     [
+      1.4394,
+      0.02,
+      0.00045
+     ],
+     [
+      1.461,
+      0.02,
+      0.00042
+     ],
+     [
+      1.4797,
+      0.02,
+      0.00057
+     ],
+     [
+      1.4992,
+      0.02,
+      0.00482
+     ],
+     [
+      1.5199,
+      0.02,
+      0.00101
+     ],
+     [
+      1.5386,
+      0.02,
+      0.00033
+     ],
+     [
+      1.5582,
+      0.02,
+      0.00026
+     ],
+     [
+      1.5786,
+      0.02,
+      0.0004
+     ],
+     [
+      1.6063,
+      0.02,
+      0.00058
+     ],
+     [
+      1.6203,
+      0.02,
+      0.00027
+     ],
+     [
+      1.6408,
+      0.02,
+      0.00085
+     ],
+     [
+      1.6593,
+      0.02,
+      0.0024
+     ],
+     [
+      1.6813,
+      0.02,
+      0.00099
+     ],
+     [
+      1.6997,
+      0.02,
+      0.00323
+     ],
+     [
+      1.7252,
+      0.02,
+      0.00431
+     ],
+     [
+      1.7381,
+      0.02,
+      0.00024
+     ],
+     [
+      1.7645,
+      0.02,
+      0.001
+     ],
+     [
+      1.7784,
+      0.02,
+      0.00057
+     ],
+     [
+      1.7996,
+      0.02,
+      0.00215
+     ],
+     [
+      1.8211,
+      0.02,
+      0.00032
+     ],
+     [
+      1.8376,
+      0.02,
+      0.00071
+     ],
+     [
+      1.8589,
+      0.02,
+      0.00027
+     ],
+     [
+      1.8791,
+      0.02,
+      0.0003
+     ],
+     [
+      1.8997,
+      0.02,
+      0.0006
+     ],
+     [
+      1.9233,
+      0.02,
+      0.00023
+     ],
+     [
+      1.9384,
+      0.02,
+      0.00024
+     ],
+     [
+      1.9593,
+      0.02,
+      0.00029
+     ],
+     [
+      1.9796,
+      0.02,
+      0.00074
+     ],
+     [
+      1.998,
+      0.02,
+      0.00023
+     ],
+     [
+      2.0191,
+      0.02,
+      0.00033
+     ],
+     [
+      2.0415,
+      0.02,
+      0.00107
+     ],
+     [
+      2.0595,
+      0.02,
+      0.00027
+     ],
+     [
+      2.079,
+      0.02,
+      0.00022
+     ],
+     [
+      2.0984,
+      0.02,
+      0.00045
+     ],
+     [
+      2.1194,
+      0.02,
+      0.0005
+     ],
+     [
+      2.1391,
+      0.02,
+      0.0003
+     ],
+     [
+      2.1587,
+      0.02,
+      0.0005
+     ],
+     [
+      2.1802,
+      0.02,
+      0.00114
+     ],
+     [
+      2.199,
+      0.02,
+      0.00033
+     ],
+     [
+      2.2186,
+      0.02,
+      0.00079
+     ],
+     [
+      2.2439,
+      0.02,
+      0.00207
+     ],
+     [
+      2.261,
+      0.02,
+      0.00207
+     ],
+     [
+      2.2793,
+      0.02,
+      0.00031
+     ],
+     [
+      2.2985,
+      0.02,
+      0.0002
+     ],
+     [
+      2.3178,
+      0.02,
+      0.0002
+     ],
+     [
+      2.3386,
+      0.02,
+      0.00016
+     ],
+     [
+      2.3587,
+      0.02,
+      0.00014
+     ],
+     [
+      2.3782,
+      0.02,
+      0.00013
+     ],
+     [
+      2.3986,
+      0.02,
+      0.00014
+     ],
+     [
+      2.4182,
+      0.02,
+      0.00019
+     ],
+     [
+      2.4386,
+      0.02,
+      0.00016
+     ],
+     [
+      2.4585,
+      0.02,
+      0.00015
+     ],
+     [
+      2.4781,
+      0.02,
+      0.0001
+     ],
+     [
+      2.4987,
+      0.02,
+      0.00014
+     ],
+     [
+      2.5194,
+      0.02,
+      0.00028
+     ],
+     [
+      2.5379,
+      0.02,
+      0.00016
+     ],
+     [
+      2.5586,
+      0.02,
+      0.0002
+     ],
+     [
+      2.5776,
+      0.02,
+      0.00015
+     ]
+    ],
+    "talker_timing": []
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "gemini"
+   },
+   "measured": {
+    "first_useful": 3.814,
+    "first_note": 3.8139,
+    "answered": true,
+    "sent": 0.782,
+    "accepted": 0.783,
+    "brain_done": 3.814,
+    "stt_final": 0.7813,
+    "sent_early": true,
+    "early_sent": -0.049,
+    "early_change": "differs",
+    "requests": [
+     {
+      "id": "68829-1",
+      "early": true,
+      "amends": null,
+      "status": "superseded",
+      "superseded": true,
+      "note": null,
+      "sent": -0.049,
+      "done": 0.791,
+      "first_note": null
+     },
+     {
+      "id": "68829-2",
+      "early": false,
+      "amends": "68829-1",
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+      "sent": 0.782,
+      "done": 3.814,
+      "first_note": 3.814
+     }
+    ],
+    "note": "There are twenty-one repos here, including agent-harbor, platform, infra, reprobuild plus four related reprobuild repos, reproos, nixpkgs, nix-darwin, and seven third-party agent CLIs like aider, codex and goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": "Which repositories are in this works?",
+    "breakdown": {
+     "wall": 3.023,
+     "first_update": 0.009,
+     "first_text": 1.506,
+     "last_update_to_result": 0.0,
+     "acp_updates": 25,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.877,
+       "ttft": 0.989,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20839,
+       "cache_creation_tokens": 976,
+       "output_tokens": 123
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.038
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.085
+      }
+     ],
+     "hook_secs": 0.123,
+     "model_secs": 2.877,
+     "model_ttft_secs": 0.989,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.023,
+     "before_first_model_call": 0.055
+    }
+   }
+  },
+  {
+   "name": "20261118-m1-gemini-brain-b-brain-early-facts-repos-r2",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 2,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794998951.085,
+    "loadavg": [
+     6.36,
+     10.09,
+     10.48
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 34,
+    "swap_used_mb": 16385.4
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794999007.835,
+    "loadavg": [
+     7.61,
+     9.82,
+     10.35
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 32,
+    "swap_used_mb": 16474.4
+   },
+   "server_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998951.101
+   },
+   "server_after": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999007.859
+   },
+   "talker_health_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794998951.101
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "talker_clients_max": null,
+   "feed_lag_max": 0.0313,
+   "rc": 0,
+   "brain_start_secs": 4.089304208755493,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "73622-1",
+     "state": "superseded",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1794998959.9605088,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "73622-1",
+       "t": 1794998959.9606
+      },
+      {
+       "event": "done",
+       "id": "73622-1",
+       "t": 1794998960.8537,
+       "status": "superseded",
+       "note": null,
+       "raw": "",
+       "elapsed": 0.893,
+       "stop_reason": "cancelled",
+       "superseded_by": "73622-2",
+       "error": null
+      }
+     ],
+     "note": null,
+     "raw": "",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794998959.984684,
+        "what": "prompt_sent",
+        "chars": 2378
+       },
+       {
+        "t": 1794998960.846473,
+        "what": "cancel_sent"
+       },
+       {
+        "t": 1794998960.853504,
+        "what": "prompt_result",
+        "stop_reason": "cancelled",
+        "usage": null,
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "cancelled"
+     },
+     "telemetry": [
+      {
+       "t": 1794998960.0249999,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:49:20.025Z",
+        "prompt_length": "2378"
+       }
+      },
+      {
+       "t": 1794998960.0249999,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:49:20.025Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998960.075,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:49:20.075Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "50"
+       }
+      },
+      {
+       "t": 1794998960.871,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:49:20.871Z",
+        "prompt_length": "309"
+       }
+      },
+      {
+       "t": 1794998960.872,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:49:20.872Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998960.929,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:49:20.929Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "57"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 0.869,
+      "first_update": null,
+      "first_text": null,
+      "last_update_to_result": null,
+      "acp_updates": 0,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.05
+       },
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.057
+       }
+      ],
+      "hook_secs": 0.05,
+      "model_secs": 0,
+      "model_ttft_secs": 0,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.819,
+      "before_first_model_call": null
+     },
+     "prefetched_facts": true
+    },
+    {
+     "id": "73622-2",
+     "state": "completed",
+     "amends": "73622-1",
+     "change": "differs",
+     "carried_events": 0,
+     "stopped": {
+      "partial": "Which repositories are in this works?",
+      "change": "differs"
+     },
+     "received": 1794998960.8463948,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "73622-2",
+       "t": 1794998960.8465,
+       "amends": {
+        "id": "73622-1",
+        "state": "running"
+       }
+      },
+      {
+       "event": "note",
+       "id": "73622-2",
+       "t": 1794998963.9156,
+       "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "id": "73622-2",
+       "t": 1794998963.9156,
+       "status": "completed",
+       "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+       "raw": "NOTE: There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+       "elapsed": 3.069,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+     "raw": "NOTE: There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794998960.8538702,
+        "what": "prompt_sent",
+        "chars": 309
+       },
+       {
+        "t": 1794998960.8682399,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998961.949295,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998962.701979,
+        "what": "text",
+        "chars": 1
+       },
+       {
+        "t": 1794998962.7021801,
+        "what": "text",
+        "chars": 17
+       },
+       {
+        "t": 1794998962.7024808,
+        "what": "text",
+        "chars": 26
+       },
+       {
+        "t": 1794998962.7024992,
+        "what": "text",
+        "chars": 15
+       },
+       {
+        "t": 1794998962.702504,
+        "what": "text",
+        "chars": 20
+       },
+       {
+        "t": 1794998962.702514,
+        "what": "text",
+        "chars": 2
+       },
+       {
+        "t": 1794998962.7026188,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1794998962.702774,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998962.736127,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1794998962.8028412,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998962.874333,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1794998962.910144,
+        "what": "text",
+        "chars": 3
+       },
+       {
+        "t": 1794998963.8181481,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998963.818176,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1794998963.8181849,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1794998963.818191,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1794998963.818198,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1794998963.8182049,
+        "what": "text",
+        "chars": 30
+       },
+       {
+        "t": 1794998963.818211,
+        "what": "text",
+        "chars": 22
+       },
+       {
+        "t": 1794998963.818217,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1794998963.818223,
+        "what": "text",
+        "chars": 6
+       },
+       {
+        "t": 1794998963.818229,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794998963.818516,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998963.915453,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794998963.915505,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 122,
+         "cachedReadTokens": 20845,
+         "cachedWriteTokens": 970,
+         "totalTokens": 21939
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1794998960.871,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:49:20.871Z",
+        "prompt_length": "309"
+       }
+      },
+      {
+       "t": 1794998960.872,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:49:20.872Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998960.929,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:49:20.929Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "57"
+       }
+      },
+      {
+       "t": 1794998963.82,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-18T10:49:23.820Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 122,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 970,
+        "duration_ms": 2884,
+        "ttft_ms": 1012,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1794998963.82,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-18T10:49:23.820Z",
+        "response_length": 258,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1794998963.823,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:49:23.823Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794998963.9129999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:49:23.913Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "90"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.062,
+      "first_update": 0.014,
+      "first_text": 1.848,
+      "last_update_to_result": 0.0,
+      "acp_updates": 26,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.884,
+        "ttft": 1.012,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 970,
+        "output_tokens": 122
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.057
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.09
+       }
+      ],
+      "hook_secs": 0.147,
+      "model_secs": 2.884,
+      "model_ttft_secs": 1.012,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.031,
+      "before_first_model_call": 0.082
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "73622-1",
+     "sent": 1794998959.95793,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this works?",
+       "partial": true
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794998959.963191,
+       "server_t": 1794998959.9606
+      },
+      {
+       "event": "done",
+       "t": 1794998960.854444,
+       "server_t": 1794998960.8537,
+       "status": "superseded",
+       "note": null
+      }
+     ],
+     "first": 1794998959.962056,
+     "superseded": 1794998960.841148,
+     "done": 1794998960.854635,
+     "status": "superseded",
+     "note": null,
+     "server_elapsed": 0.893
+    },
+    {
+     "id": "73622-2",
+     "sent": 1794998960.84402,
+     "turns": [
+      1
+     ],
+     "early": false,
+     "amends": "73622-1",
+     "change": "differs",
+     "events": [
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?",
+       "corrects": "Which repositories are in this works?",
+       "change": "differs"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794998960.84892,
+       "server_t": 1794998960.8465,
+       "amends": {
+        "id": "73622-1",
+        "state": "running"
+       }
+      },
+      {
+       "event": "note",
+       "t": 1794998963.915924,
+       "server_t": 1794998963.9156,
+       "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "t": 1794998963.915947,
+       "server_t": 1794998963.9156,
+       "status": "completed",
+       "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose."
+      }
+     ],
+     "first": 1794998960.8488278,
+     "amended_state": "running",
+     "first_note": 1794998963.915924,
+     "done": 1794998963.9162261,
+     "status": "completed",
+     "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+     "server_elapsed": 3.069
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "wav": "/Users/zahary/vmp-m11b.noindex/ah/cache.noindex/latency/utts/brain-repos.wav",
+    "speech_secs": 2.3,
+    "true_speech_start": 1794998957.734286,
+    "true_speech_end": 1794998960.033705,
+    "vad_turns": [
+     1
+    ],
+    "split": false,
+    "transcript": "Which repositories are in this workspace?",
+    "turn_end_how": "smart turn",
+    "smart_turn_p": 0.9897372126579285,
+    "retractions": [],
+    "reply_text": "Let me check that for you.",
+    "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+    "early": {
+     "text": "Which repositories are in this works?",
+     "confirmed": false,
+     "superseded": true,
+     "change": "differs"
+    },
+    "absolute": {
+     "vad_speech_start": 1794998957.853073,
+     "vad_speech_detected": 1794998958.055257,
+     "vad_eos": 1794998960.053746,
+     "vad_pause": 1794998960.253746,
+     "turn_complete": 1794998960.326336,
+     "commit_sent": 1794998960.326396,
+     "stt_request": 1794998960.326571,
+     "stt_result": 1794998960.841148,
+     "stt_partial_first": 1794998958.9106061,
+     "stt_partial_matched_final": 1794998960.481802,
+     "talker_first_append": 1794998958.055923,
+     "talker_last_append": 1794998960.31393,
+     "talker_response_created": 1794998962.478317,
+     "talker_first_text": 1794998962.478336,
+     "talker_first_audio_chunk": 1794998963.8456519,
+     "talker_first_audible_audio": 1794998963.8456519,
+     "playback_start": 1794998963.853594,
+     "audible_playback": 1794998963.853594,
+     "talker_response_done": 1794998965.1020238,
+     "brain_sent": 1794998960.84402,
+     "brain_first_event": 1794998960.8488278,
+     "brain_done": 1794998963.9162261,
+     "brain_early_sent": 1794998959.95793,
+     "brain_early_done": 1794998960.854635,
+     "brain_first_note": 1794998963.915924,
+     "note_injected": 1794998965.776086,
+     "note_spoken": 1794998984.673698,
+     "note_audible": 1794998984.673698
+    },
+    "from_true_end": {
+     "vad_speech_start": -2.1806,
+     "vad_speech_detected": -1.9784,
+     "vad_eos": 0.02,
+     "vad_pause": 0.22,
+     "turn_complete": 0.2926,
+     "commit_sent": 0.2927,
+     "stt_request": 0.2929,
+     "stt_result": 0.8074,
+     "stt_partial_first": -1.1231,
+     "stt_partial_matched_final": 0.4481,
+     "talker_first_append": -1.9778,
+     "talker_last_append": 0.2802,
+     "talker_response_created": 2.4446,
+     "talker_first_text": 2.4446,
+     "talker_first_audio_chunk": 3.8119,
+     "talker_first_audible_audio": 3.8119,
+     "playback_start": 3.8199,
+     "audible_playback": 3.8199,
+     "talker_response_done": 5.0683,
+     "brain_sent": 0.8103,
+     "brain_first_event": 0.8151,
+     "brain_done": 3.8825,
+     "brain_early_sent": -0.0758,
+     "brain_early_done": 0.8209,
+     "brain_first_note": 3.8822,
+     "note_injected": 5.7424,
+     "note_spoken": 24.64,
+     "note_audible": 24.64
+    },
+    "from_true_start": {
+     "vad_speech_start": 0.1188,
+     "vad_speech_detected": 0.321,
+     "vad_eos": 2.3195,
+     "vad_pause": 2.5195,
+     "turn_complete": 2.592,
+     "commit_sent": 2.5921,
+     "stt_request": 2.5923,
+     "stt_result": 3.1069,
+     "stt_partial_first": 1.1763,
+     "stt_partial_matched_final": 2.7475,
+     "talker_first_append": 0.3216,
+     "talker_last_append": 2.5796,
+     "talker_response_created": 4.744,
+     "talker_first_text": 4.7441,
+     "talker_first_audio_chunk": 6.1114,
+     "talker_first_audible_audio": 6.1114,
+     "playback_start": 6.1193,
+     "audible_playback": 6.1193,
+     "talker_response_done": 7.3677,
+     "brain_sent": 3.1097,
+     "brain_first_event": 3.1145,
+     "brain_done": 6.1819,
+     "brain_early_sent": 2.2236,
+     "brain_early_done": 3.1203,
+     "brain_first_note": 6.1816,
+     "note_injected": 8.0418,
+     "note_spoken": 26.9394,
+     "note_audible": 26.9394
+    },
+    "from_vad_end": {
+     "vad_speech_start": -2.2007,
+     "vad_speech_detected": -1.9985,
+     "vad_eos": 0.0,
+     "vad_pause": 0.2,
+     "turn_complete": 0.2726,
+     "commit_sent": 0.2727,
+     "stt_request": 0.2728,
+     "stt_result": 0.7874,
+     "stt_partial_first": -1.1431,
+     "stt_partial_matched_final": 0.4281,
+     "talker_first_append": -1.9978,
+     "talker_last_append": 0.2602,
+     "talker_response_created": 2.4246,
+     "talker_first_text": 2.4246,
+     "talker_first_audio_chunk": 3.7919,
+     "talker_first_audible_audio": 3.7919,
+     "playback_start": 3.7998,
+     "audible_playback": 3.7998,
+     "talker_response_done": 5.0483,
+     "brain_sent": 0.7903,
+     "brain_first_event": 0.7951,
+     "brain_done": 3.8625,
+     "brain_early_sent": -0.0958,
+     "brain_early_done": 0.8009,
+     "brain_first_note": 3.8622,
+     "note_injected": 5.7223,
+     "note_spoken": 24.62,
+     "note_audible": 24.62
+    },
+    "partials": [
+     {
+      "started": 1794998958.575099,
+      "audio_secs": 1.24,
+      "done": 1794998958.9106061,
+      "text": "Which repository?",
+      "secs": 0.3355071544647217,
+      "after_turn_end": false,
+      "started_from_true_end": -1.4586,
+      "done_from_true_end": -1.1231
+     },
+     {
+      "started": 1794998959.094733,
+      "audio_secs": 1.76,
+      "done": 1794998959.4366899,
+      "text": "Which repositories are in",
+      "secs": 0.34195685386657715,
+      "after_turn_end": false,
+      "started_from_true_end": -0.939,
+      "done_from_true_end": -0.597
+     },
+     {
+      "started": 1794998959.599979,
+      "audio_secs": 2.26,
+      "done": 1794998959.95754,
+      "text": "Which repositories are in this works?",
+      "secs": 0.3575611114501953,
+      "after_turn_end": false,
+      "started_from_true_end": -0.4337,
+      "done_from_true_end": -0.0762
+     },
+     {
+      "started": 1794998960.113717,
+      "audio_secs": 2.78,
+      "done": 1794998960.481802,
+      "text": "Which repositories are in this workspace?",
+      "secs": 0.3680849075317383,
+      "after_turn_end": true,
+      "started_from_true_end": 0.08,
+      "done_from_true_end": 0.4481
+     }
+    ],
+    "talker_appends": [
+     [
+      0.3216,
+      0.02,
+      0.00017
+     ],
+     [
+      0.3218,
+      0.02,
+      0.00015
+     ],
+     [
+      0.322,
+      0.02,
+      0.00023
+     ],
+     [
+      0.3222,
+      0.02,
+      0.00013
+     ],
+     [
+      0.3223,
+      0.02,
+      0.00012
+     ],
+     [
+      0.3225,
+      0.02,
+      0.00032
+     ],
+     [
+      0.3228,
+      0.02,
+      0.00015
+     ],
+     [
+      0.3229,
+      0.02,
+      0.00015
+     ],
+     [
+      0.3231,
+      0.02,
+      0.00016
+     ],
+     [
+      0.3233,
+      0.02,
+      0.00015
+     ],
+     [
+      0.3234,
+      0.02,
+      0.00015
+     ],
+     [
+      0.3236,
+      0.02,
+      0.00027
+     ],
+     [
+      0.3239,
+      0.02,
+      0.00032
+     ],
+     [
+      0.3242,
+      0.02,
+      0.00036
+     ],
+     [
+      0.3245,
+      0.02,
+      0.00182
+     ],
+     [
+      0.3264,
+      0.02,
+      0.00109
+     ],
+     [
+      0.3275,
+      0.02,
+      0.00155
+     ],
+     [
+      0.329,
+      0.02,
+      0.00027
+     ],
+     [
+      0.3293,
+      0.02,
+      0.00041
+     ],
+     [
+      0.3297,
+      0.02,
+      0.0001
+     ],
+     [
+      0.3298,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3299,
+      0.02,
+      0.00033
+     ],
+     [
+      0.3302,
+      0.02,
+      0.00012
+     ],
+     [
+      0.3303,
+      0.02,
+      0.0001
+     ],
+     [
+      0.3305,
+      0.02,
+      0.0001
+     ],
+     [
+      0.3306,
+      0.02,
+      0.00013
+     ],
+     [
+      0.3307,
+      0.02,
+      0.00014
+     ],
+     [
+      0.3308,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3309,
+      0.02,
+      9e-05
+     ],
+     [
+      0.331,
+      0.02,
+      0.00014
+     ],
+     [
+      0.3312,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3312,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3313,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3314,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3315,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3316,
+      0.02,
+      9e-05
+     ],
+     [
+      0.3396,
+      0.02,
+      0.00012
+     ],
+     [
+      0.3609,
+      0.02,
+      0.00037
+     ],
+     [
+      0.3794,
+      0.02,
+      0.00019
+     ],
+     [
+      0.401,
+      0.02,
+      0.00025
+     ],
+     [
+      0.421,
+      0.02,
+      0.00037
+     ],
+     [
+      0.4498,
+      0.02,
+      0.00017
+     ],
+     [
+      0.4596,
+      0.02,
+      0.00021
+     ],
+     [
+      0.4803,
+      0.02,
+      0.00026
+     ],
+     [
+      0.5007,
+      0.02,
+      0.00018
+     ],
+     [
+      0.5218,
+      0.02,
+      0.00047
+     ],
+     [
+      0.5477,
+      0.02,
+      0.00016
+     ],
+     [
+      0.563,
+      0.02,
+      0.00025
+     ],
+     [
+      0.5795,
+      0.02,
+      0.00021
+     ],
+     [
+      0.6002,
+      0.02,
+      0.00018
+     ],
+     [
+      0.6206,
+      0.02,
+      0.00046
+     ],
+     [
+      0.6407,
+      0.02,
+      0.00034
+     ],
+     [
+      0.6669,
+      0.02,
+      0.00231
+     ],
+     [
+      0.6793,
+      0.02,
+      0.00036
+     ],
+     [
+      0.7002,
+      0.02,
+      0.00016
+     ],
+     [
+      0.7197,
+      0.02,
+      0.00018
+     ],
+     [
+      0.7406,
+      0.02,
+      0.0003
+     ],
+     [
+      0.7596,
+      0.02,
+      0.00017
+     ],
+     [
+      0.7798,
+      0.02,
+      0.00041
+     ],
+     [
+      0.8008,
+      0.02,
+      0.00062
+     ],
+     [
+      0.8198,
+      0.02,
+      0.00036
+     ],
+     [
+      0.8405,
+      0.02,
+      0.0003
+     ],
+     [
+      0.8623,
+      0.02,
+      0.00042
+     ],
+     [
+      0.882,
+      0.02,
+      0.00033
+     ],
+     [
+      0.9024,
+      0.02,
+      0.00048
+     ],
+     [
+      0.9215,
+      0.02,
+      0.00017
+     ],
+     [
+      0.9398,
+      0.02,
+      0.00016
+     ],
+     [
+      0.9598,
+      0.02,
+      0.00017
+     ],
+     [
+      0.9796,
+      0.02,
+      0.00021
+     ],
+     [
+      1.0,
+      0.02,
+      0.00016
+     ],
+     [
+      1.0211,
+      0.02,
+      0.00047
+     ],
+     [
+      1.0395,
+      0.02,
+      0.00091
+     ],
+     [
+      1.0647,
+      0.02,
+      0.00063
+     ],
+     [
+      1.0835,
+      0.02,
+      0.00567
+     ],
+     [
+      1.1021,
+      0.02,
+      0.00034
+     ],
+     [
+      1.1207,
+      0.02,
+      0.00032
+     ],
+     [
+      1.1403,
+      0.02,
+      0.00031
+     ],
+     [
+      1.1601,
+      0.02,
+      0.00028
+     ],
+     [
+      1.1803,
+      0.02,
+      0.00037
+     ],
+     [
+      1.2005,
+      0.02,
+      0.00049
+     ],
+     [
+      1.2206,
+      0.02,
+      0.00019
+     ],
+     [
+      1.2411,
+      0.02,
+      0.0008
+     ],
+     [
+      1.26,
+      0.02,
+      0.00056
+     ],
+     [
+      1.2819,
+      0.02,
+      0.00044
+     ],
+     [
+      1.2998,
+      0.02,
+      0.00028
+     ],
+     [
+      1.3218,
+      0.02,
+      0.00049
+     ],
+     [
+      1.3401,
+      0.02,
+      0.00019
+     ],
+     [
+      1.36,
+      0.02,
+      0.00047
+     ],
+     [
+      1.3834,
+      0.02,
+      0.00046
+     ],
+     [
+      1.4084,
+      0.02,
+      0.00063
+     ],
+     [
+      1.4187,
+      0.02,
+      0.00016
+     ],
+     [
+      1.4422,
+      0.02,
+      0.00042
+     ],
+     [
+      1.4591,
+      0.02,
+      0.00044
+     ],
+     [
+      1.482,
+      0.02,
+      0.00046
+     ],
+     [
+      1.5021,
+      0.02,
+      0.00039
+     ],
+     [
+      1.5201,
+      0.02,
+      0.0003
+     ],
+     [
+      1.5513,
+      0.02,
+      0.00037
+     ],
+     [
+      1.5592,
+      0.02,
+      0.00017
+     ],
+     [
+      1.5796,
+      0.02,
+      0.00019
+     ],
+     [
+      1.6008,
+      0.02,
+      0.00063
+     ],
+     [
+      1.6189,
+      0.02,
+      0.00111
+     ],
+     [
+      1.6422,
+      0.02,
+      0.00052
+     ],
+     [
+      1.6597,
+      0.02,
+      0.00038
+     ],
+     [
+      1.6799,
+      0.02,
+      0.00045
+     ],
+     [
+      1.7053,
+      0.02,
+      0.00025
+     ],
+     [
+      1.7264,
+      0.02,
+      0.00044
+     ],
+     [
+      1.7402,
+      0.02,
+      0.00031
+     ],
+     [
+      1.7605,
+      0.02,
+      0.00033
+     ],
+     [
+      1.7794,
+      0.02,
+      0.00028
+     ],
+     [
+      1.8008,
+      0.02,
+      0.00036
+     ],
+     [
+      1.8208,
+      0.02,
+      0.00045
+     ],
+     [
+      1.845,
+      0.02,
+      0.00028
+     ],
+     [
+      1.8652,
+      0.02,
+      0.00047
+     ],
+     [
+      1.8827,
+      0.02,
+      0.00046
+     ],
+     [
+      1.9002,
+      0.02,
+      0.00091
+     ],
+     [
+      1.9252,
+      0.02,
+      0.00742
+     ],
+     [
+      1.9404,
+      0.02,
+      0.0004
+     ],
+     [
+      1.9606,
+      0.02,
+      0.00053
+     ],
+     [
+      1.9806,
+      0.02,
+      0.00066
+     ],
+     [
+      2.0001,
+      0.02,
+      0.00115
+     ],
+     [
+      2.0212,
+      0.02,
+      0.00046
+     ],
+     [
+      2.0422,
+      0.02,
+      0.00049
+     ],
+     [
+      2.0594,
+      0.02,
+      0.00051
+     ],
+     [
+      2.0821,
+      0.02,
+      0.00059
+     ],
+     [
+      2.0997,
+      0.02,
+      0.00062
+     ],
+     [
+      2.1257,
+      0.02,
+      0.00056
+     ],
+     [
+      2.1408,
+      0.02,
+      0.0003
+     ],
+     [
+      2.1593,
+      0.02,
+      0.00047
+     ],
+     [
+      2.1827,
+      0.02,
+      0.00061
+     ],
+     [
+      2.2003,
+      0.02,
+      0.00021
+     ],
+     [
+      2.2197,
+      0.02,
+      0.00027
+     ],
+     [
+      2.242,
+      0.02,
+      0.00065
+     ],
+     [
+      2.2588,
+      0.02,
+      0.00036
+     ],
+     [
+      2.2804,
+      0.02,
+      0.00029
+     ],
+     [
+      2.3003,
+      0.02,
+      0.00017
+     ],
+     [
+      2.3197,
+      0.02,
+      0.00015
+     ],
+     [
+      2.34,
+      0.02,
+      0.00019
+     ],
+     [
+      2.3591,
+      0.02,
+      0.00014
+     ],
+     [
+      2.3793,
+      0.02,
+      0.00016
+     ],
+     [
+      2.4,
+      0.02,
+      0.00016
+     ],
+     [
+      2.419,
+      0.02,
+      0.00016
+     ],
+     [
+      2.44,
+      0.02,
+      0.00015
+     ],
+     [
+      2.4594,
+      0.02,
+      0.00017
+     ],
+     [
+      2.4796,
+      0.02,
+      0.00021
+     ],
+     [
+      2.5065,
+      0.02,
+      0.00035
+     ],
+     [
+      2.5209,
+      0.02,
+      0.00041
+     ],
+     [
+      2.5398,
+      0.02,
+      0.00029
+     ],
+     [
+      2.5602,
+      0.02,
+      0.00065
+     ],
+     [
+      2.5796,
+      0.02,
+      0.00016
+     ]
+    ],
+    "talker_timing": []
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "gemini"
+   },
+   "measured": {
+    "first_useful": 3.882,
+    "first_note": 3.8822,
+    "answered": true,
+    "sent": 0.81,
+    "accepted": 0.815,
+    "brain_done": 3.883,
+    "stt_final": 0.8074,
+    "sent_early": true,
+    "early_sent": -0.076,
+    "early_change": "differs",
+    "requests": [
+     {
+      "id": "73622-1",
+      "early": true,
+      "amends": null,
+      "status": "superseded",
+      "superseded": true,
+      "note": null,
+      "sent": -0.076,
+      "done": 0.821,
+      "first_note": null
+     },
+     {
+      "id": "73622-2",
+      "early": false,
+      "amends": "73622-1",
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+      "sent": 0.81,
+      "done": 3.883,
+      "first_note": 3.882
+     }
+    ],
+    "note": "There are twenty-one repositories here: agent-harbor, platform, infra, reprobuild plus four related repos, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, some others, and seven third-party agent tools like aider, codex and goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": "Which repositories are in this works?",
+    "breakdown": {
+     "wall": 3.062,
+     "first_update": 0.014,
+     "first_text": 1.848,
+     "last_update_to_result": 0.0,
+     "acp_updates": 26,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.884,
+       "ttft": 1.012,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 970,
+       "output_tokens": 122
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.057
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.09
+      }
+     ],
+     "hook_secs": 0.147,
+     "model_secs": 2.884,
+     "model_ttft_secs": 1.012,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.031,
+     "before_first_model_call": 0.082
+    }
+   }
+  },
+  {
+   "name": "20261118-m1-gemini-brain-b-brain-early-facts-repos-r3",
+   "variant": "early-facts",
+   "utt": "repos",
+   "repeat": 3,
+   "accepted": true,
+   "rejected": [],
+   "threshold": {
+    "load_fraction": null,
+    "memory_pressure": null,
+    "feed_lag_max": null,
+    "server_load_fraction": null,
+    "gpu_util_max": 10,
+    "max_talker_clients": 1,
+    "mode": "m1-mini-everyday",
+    "host": "m1-mini",
+    "stop_memory_pressure": "critical"
+   },
+   "load_before": {
+    "host": "m1-mini",
+    "at": 1794999030.883,
+    "loadavg": [
+     6.79,
+     9.46,
+     10.21
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 34,
+    "swap_used_mb": 16576.8
+   },
+   "load_after": {
+    "host": "m1-mini",
+    "at": 1794999063.729,
+    "loadavg": [
+     5.49,
+     8.89,
+     9.97
+    ],
+    "ncpu": 10,
+    "memory_pressure": "warning",
+    "memory_free_pct": 37,
+    "swap_used_mb": 16565.1
+   },
+   "server_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999030.9
+   },
+   "server_after": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999063.751
+   },
+   "talker_health_before": {
+    "cloud": "gemini",
+    "host": "generativelanguage.googleapis.com",
+    "at": 1794999030.9
+   },
+   "talker_recovery": {
+    "oom_recoveries": 0,
+    "replays": 0,
+    "oom_failures": 0
+   },
+   "talker_clients_max": null,
+   "feed_lag_max": 0.0,
+   "rc": 0,
+   "brain_start_secs": 4.289853096008301,
+   "expected": {
+    "at_least": 3,
+    "of": [
+     "agent-harbor",
+     "ah-vm-image-templates",
+     "infra",
+     "metacraft-dev-guidelines",
+     "metacraft-manifests",
+     "nix-darwin",
+     "nixpkgs",
+     "platform",
+     "repo-workspaces",
+     "reprobuild",
+     "reprobuild-llm-agent-packages",
+     "reprobuild-packages",
+     "reprobuild-pm",
+     "reproos"
+    ],
+    "what": "at least three of the workspace's repositories"
+   },
+   "brain_trace": [
+    {
+     "id": "77190-1",
+     "state": "superseded",
+     "amends": null,
+     "change": null,
+     "carried_events": 0,
+     "stopped": null,
+     "received": 1794999039.6533198,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "77190-1",
+       "t": 1794999039.6534
+      },
+      {
+       "event": "done",
+       "id": "77190-1",
+       "t": 1794999040.7458,
+       "status": "superseded",
+       "note": null,
+       "raw": "",
+       "elapsed": 1.092,
+       "stop_reason": "cancelled",
+       "superseded_by": "77190-2",
+       "error": null
+      }
+     ],
+     "note": null,
+     "raw": "",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794999039.65856,
+        "what": "prompt_sent",
+        "chars": 2378
+       },
+       {
+        "t": 1794999040.742904,
+        "what": "cancel_sent"
+       },
+       {
+        "t": 1794999040.745682,
+        "what": "prompt_result",
+        "stop_reason": "cancelled",
+        "usage": null,
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "cancelled"
+     },
+     "telemetry": [
+      {
+       "t": 1794999039.682,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:50:39.682Z",
+        "prompt_length": "2378"
+       }
+      },
+      {
+       "t": 1794999039.683,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:50:39.683Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794999039.7289999,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:50:39.729Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "46"
+       }
+      },
+      {
+       "t": 1794999040.753,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:50:40.753Z",
+        "prompt_length": "309"
+       }
+      },
+      {
+       "t": 1794999040.754,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:50:40.754Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794999040.803,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:50:40.803Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "49"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 1.087,
+      "first_update": null,
+      "first_text": null,
+      "last_update_to_result": null,
+      "acp_updates": 0,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.046
+       },
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.049
+       }
+      ],
+      "hook_secs": 0.046,
+      "model_secs": 0,
+      "model_ttft_secs": 0,
+      "tool_secs_outside_model": 0,
+      "other_secs": 1.041,
+      "before_first_model_call": null
+     },
+     "prefetched_facts": true
+    },
+    {
+     "id": "77190-2",
+     "state": "completed",
+     "amends": "77190-1",
+     "change": "differs",
+     "carried_events": 0,
+     "stopped": {
+      "partial": "Which repositories are in this works?",
+      "change": "differs"
+     },
+     "received": 1794999040.742869,
+     "events": [
+      {
+       "event": "accepted",
+       "id": "77190-2",
+       "t": 1794999040.7429,
+       "amends": {
+        "id": "77190-1",
+        "state": "running"
+       }
+      },
+      {
+       "event": "note",
+       "id": "77190-2",
+       "t": 1794999043.7736,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "id": "77190-2",
+       "t": 1794999043.7736,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+       "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+       "elapsed": 3.031,
+       "stop_reason": "end_turn",
+       "superseded_by": null,
+       "error": null
+      }
+     ],
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+     "raw": "NOTE: There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+     "turn": {
+      "trace": [
+       {
+        "t": 1794999040.7460392,
+        "what": "prompt_sent",
+        "chars": 309
+       },
+       {
+        "t": 1794999040.751113,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999041.914567,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999042.1576371,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1794999042.64015,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1794999042.6402209,
+        "what": "text",
+        "chars": 26
+       },
+       {
+        "t": 1794999042.640245,
+        "what": "text",
+        "chars": 25
+       },
+       {
+        "t": 1794999042.6403992,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1794999042.64044,
+        "what": "text",
+        "chars": 19
+       },
+       {
+        "t": 1794999042.640703,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1794999042.6408179,
+        "what": "text",
+        "chars": 16
+       },
+       {
+        "t": 1794999042.640945,
+        "what": "text",
+        "chars": 5
+       },
+       {
+        "t": 1794999042.685635,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794999042.7950861,
+        "what": "text",
+        "chars": 22
+       },
+       {
+        "t": 1794999042.802274,
+        "what": "text",
+        "chars": 11
+       },
+       {
+        "t": 1794999042.862782,
+        "what": "text",
+        "chars": 14
+       },
+       {
+        "t": 1794999043.687683,
+        "what": "text",
+        "chars": 13
+       },
+       {
+        "t": 1794999043.687715,
+        "what": "text",
+        "chars": 23
+       },
+       {
+        "t": 1794999043.6877792,
+        "what": "text",
+        "chars": 8
+       },
+       {
+        "t": 1794999043.687849,
+        "what": "text",
+        "chars": 18
+       },
+       {
+        "t": 1794999043.6878788,
+        "what": "text",
+        "chars": 7
+       },
+       {
+        "t": 1794999043.687895,
+        "what": "text",
+        "chars": 9
+       },
+       {
+        "t": 1794999043.687934,
+        "what": "text",
+        "chars": 18
+       },
+       {
+        "t": 1794999043.688001,
+        "what": "text",
+        "chars": 4
+       },
+       {
+        "t": 1794999043.697991,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999043.773448,
+        "what": "usage_update"
+       },
+       {
+        "t": 1794999043.7735,
+        "what": "prompt_result",
+        "stop_reason": "end_turn",
+        "usage": {
+         "inputTokens": 2,
+         "outputTokens": 134,
+         "cachedReadTokens": 20845,
+         "cachedWriteTokens": 970,
+         "totalTokens": 21951
+        },
+        "error": null,
+        "error_kind": null
+       }
+      ],
+      "stop_reason": "end_turn"
+     },
+     "telemetry": [
+      {
+       "t": 1794999040.753,
+       "name": "user_prompt",
+       "attrs": {
+        "event.name": "user_prompt",
+        "event.timestamp": "2026-11-18T10:50:40.753Z",
+        "prompt_length": "309"
+       }
+      },
+      {
+       "t": 1794999040.754,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:50:40.754Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794999040.803,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:50:40.803Z",
+        "hook_event": "UserPromptSubmit",
+        "hook_name": "UserPromptSubmit",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "49"
+       }
+      },
+      {
+       "t": 1794999043.698,
+       "name": "api_request",
+       "attrs": {
+        "event.name": "api_request",
+        "event.timestamp": "2026-11-18T10:50:43.698Z",
+        "model": "claude-opus-5",
+        "input_tokens": 2,
+        "output_tokens": 134,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 970,
+        "duration_ms": 2888,
+        "ttft_ms": 1103,
+        "speed": "normal",
+        "query_source": "sdk",
+        "effort": "high"
+       }
+      },
+      {
+       "t": 1794999043.698,
+       "name": "assistant_response",
+       "attrs": {
+        "event.name": "assistant_response",
+        "event.timestamp": "2026-11-18T10:50:43.698Z",
+        "response_length": 285,
+        "model": "claude-opus-5",
+        "query_source": "sdk"
+       }
+      },
+      {
+       "t": 1794999043.7,
+       "name": "hook_execution_start",
+       "attrs": {
+        "event.name": "hook_execution_start",
+        "event.timestamp": "2026-11-18T10:50:43.700Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1"
+       }
+      },
+      {
+       "t": 1794999043.7710001,
+       "name": "hook_execution_complete",
+       "attrs": {
+        "event.name": "hook_execution_complete",
+        "event.timestamp": "2026-11-18T10:50:43.771Z",
+        "hook_event": "Stop",
+        "hook_name": "Stop",
+        "num_hooks": "1",
+        "num_success": "1",
+        "total_duration_ms": "71"
+       }
+      }
+     ],
+     "breakdown": {
+      "wall": 3.027,
+      "first_update": 0.005,
+      "first_text": 1.412,
+      "last_update_to_result": 0.0,
+      "acp_updates": 25,
+      "permission_requests": 0,
+      "permission_answer_max": 0.0,
+      "tools": [],
+      "tool_secs": 0,
+      "otel_tools": [],
+      "model_calls": [
+       {
+        "secs": 2.888,
+        "ttft": 1.103,
+        "model": "claude-opus-5",
+        "source": "sdk",
+        "input_tokens": 2,
+        "cache_read_tokens": 20845,
+        "cache_creation_tokens": 970,
+        "output_tokens": 134
+       }
+      ],
+      "hooks": [
+       {
+        "event": "UserPromptSubmit",
+        "hooks": "1",
+        "secs": 0.049
+       },
+       {
+        "event": "Stop",
+        "hooks": "1",
+        "secs": 0.071
+       }
+      ],
+      "hook_secs": 0.12,
+      "model_secs": 2.888,
+      "model_ttft_secs": 1.103,
+      "tool_secs_outside_model": 0,
+      "other_secs": 0.019,
+      "before_first_model_call": 0.064
+     },
+     "prefetched_facts": true
+    }
+   ],
+   "brain_requests": [
+    {
+     "id": "77190-1",
+     "sent": 1794999039.6508522,
+     "turns": [
+      1
+     ],
+     "early": true,
+     "amends": null,
+     "change": null,
+     "events": [
+      {
+       "type": "conversation_start"
+      },
+      {
+       "type": "user",
+       "text": "Which repositories are in this works?",
+       "partial": true
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794999039.654099,
+       "server_t": 1794999039.6534
+      },
+      {
+       "event": "done",
+       "t": 1794999040.746342,
+       "server_t": 1794999040.7458,
+       "status": "superseded",
+       "note": null
+      }
+     ],
+     "first": 1794999039.654062,
+     "superseded": 1794999040.7414331,
+     "done": 1794999040.746472,
+     "status": "superseded",
+     "note": null,
+     "server_elapsed": 1.092
+    },
+    {
+     "id": "77190-2",
+     "sent": 1794999040.7417119,
+     "turns": [
+      1
+     ],
+     "early": false,
+     "amends": "77190-1",
+     "change": "differs",
+     "events": [
+      {
+       "type": "user",
+       "text": "Which repositories are in this workspace?",
+       "corrects": "Which repositories are in this works?",
+       "change": "differs"
+      }
+     ],
+     "stream": [
+      {
+       "event": "accepted",
+       "t": 1794999040.743381,
+       "server_t": 1794999040.7429,
+       "amends": {
+        "id": "77190-1",
+        "state": "running"
+       }
+      },
+      {
+       "event": "note",
+       "t": 1794999043.77399,
+       "server_t": 1794999043.7736,
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose."
+      },
+      {
+       "event": "done",
+       "t": 1794999043.7740102,
+       "server_t": 1794999043.7736,
+       "status": "completed",
+       "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose."
+      }
+     ],
+     "first": 1794999040.7433422,
+     "amended_state": "running",
+     "first_note": 1794999043.77399,
+     "done": 1794999043.77404,
+     "status": "completed",
+     "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+     "server_elapsed": 3.031
+    }
+   ],
+   "utterance": {
+    "utt": 1,
+    "wav": "/Users/zahary/vmp-m11b.noindex/ah/cache.noindex/latency/utts/brain-repos.wav",
+    "speech_secs": 2.3,
+    "true_speech_start": 1794999037.3442838,
+    "true_speech_end": 1794999039.644314,
+    "vad_turns": [
+     1
+    ],
+    "split": false,
+    "transcript": "Which repositories are in this workspace?",
+    "turn_end_how": "smart turn",
+    "smart_turn_p": 0.9897372126579285,
+    "retractions": [],
+    "reply_text": "Let me check the repositories in the workspace.",
+    "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+    "early": {
+     "text": "Which repositories are in this works?",
+     "confirmed": false,
+     "superseded": true,
+     "change": "differs"
+    },
+    "absolute": {
+     "vad_speech_start": 1794999037.464962,
+     "vad_speech_detected": 1794999037.665853,
+     "vad_eos": 1794999039.6640909,
+     "vad_pause": 1794999039.864091,
+     "turn_complete": 1794999039.9258041,
+     "commit_sent": 1794999039.925907,
+     "stt_request": 1794999039.9260428,
+     "stt_result": 1794999040.7414331,
+     "stt_partial_first": 1794999038.597239,
+     "stt_partial_matched_final": 1794999040.272588,
+     "talker_first_append": 1794999037.666177,
+     "talker_last_append": 1794999039.924337,
+     "talker_response_created": 1794999041.2844758,
+     "talker_first_text": 1794999041.284488,
+     "talker_first_audio_chunk": 1794999041.989857,
+     "talker_first_audible_audio": 1794999041.989857,
+     "playback_start": 1794999042.004395,
+     "audible_playback": 1794999042.004395,
+     "talker_response_done": 1794999044.487531,
+     "brain_sent": 1794999040.7417119,
+     "brain_first_event": 1794999040.7433422,
+     "brain_done": 1794999043.77404,
+     "brain_early_sent": 1794999039.6508522,
+     "brain_early_done": 1794999040.746472,
+     "brain_first_note": 1794999043.77399,
+     "note_injected": 1794999045.164499,
+     "note_spoken": 1794999046.663828,
+     "note_audible": 1794999046.684192
+    },
+    "from_true_end": {
+     "vad_speech_start": -2.1794,
+     "vad_speech_detected": -1.9785,
+     "vad_eos": 0.0198,
+     "vad_pause": 0.2198,
+     "turn_complete": 0.2815,
+     "commit_sent": 0.2816,
+     "stt_request": 0.2817,
+     "stt_result": 1.0971,
+     "stt_partial_first": -1.0471,
+     "stt_partial_matched_final": 0.6283,
+     "talker_first_append": -1.9781,
+     "talker_last_append": 0.28,
+     "talker_response_created": 1.6402,
+     "talker_first_text": 1.6402,
+     "talker_first_audio_chunk": 2.3455,
+     "talker_first_audible_audio": 2.3455,
+     "playback_start": 2.3601,
+     "audible_playback": 2.3601,
+     "talker_response_done": 4.8432,
+     "brain_sent": 1.0974,
+     "brain_first_event": 1.099,
+     "brain_done": 4.1297,
+     "brain_early_sent": 0.0065,
+     "brain_early_done": 1.1022,
+     "brain_first_note": 4.1297,
+     "note_injected": 5.5202,
+     "note_spoken": 7.0195,
+     "note_audible": 7.0399
+    },
+    "from_true_start": {
+     "vad_speech_start": 0.1207,
+     "vad_speech_detected": 0.3216,
+     "vad_eos": 2.3198,
+     "vad_pause": 2.5198,
+     "turn_complete": 2.5815,
+     "commit_sent": 2.5816,
+     "stt_request": 2.5818,
+     "stt_result": 3.3971,
+     "stt_partial_first": 1.253,
+     "stt_partial_matched_final": 2.9283,
+     "talker_first_append": 0.3219,
+     "talker_last_append": 2.5801,
+     "talker_response_created": 3.9402,
+     "talker_first_text": 3.9402,
+     "talker_first_audio_chunk": 4.6456,
+     "talker_first_audible_audio": 4.6456,
+     "playback_start": 4.6601,
+     "audible_playback": 4.6601,
+     "talker_response_done": 7.1432,
+     "brain_sent": 3.3974,
+     "brain_first_event": 3.3991,
+     "brain_done": 6.4298,
+     "brain_early_sent": 2.3066,
+     "brain_early_done": 3.4022,
+     "brain_first_note": 6.4297,
+     "note_injected": 7.8202,
+     "note_spoken": 9.3195,
+     "note_audible": 9.3399
+    },
+    "from_vad_end": {
+     "vad_speech_start": -2.1991,
+     "vad_speech_detected": -1.9982,
+     "vad_eos": 0.0,
+     "vad_pause": 0.2,
+     "turn_complete": 0.2617,
+     "commit_sent": 0.2618,
+     "stt_request": 0.262,
+     "stt_result": 1.0773,
+     "stt_partial_first": -1.0669,
+     "stt_partial_matched_final": 0.6085,
+     "talker_first_append": -1.9979,
+     "talker_last_append": 0.2602,
+     "talker_response_created": 1.6204,
+     "talker_first_text": 1.6204,
+     "talker_first_audio_chunk": 2.3258,
+     "talker_first_audible_audio": 2.3258,
+     "playback_start": 2.3403,
+     "audible_playback": 2.3403,
+     "talker_response_done": 4.8234,
+     "brain_sent": 1.0776,
+     "brain_first_event": 1.0793,
+     "brain_done": 4.1099,
+     "brain_early_sent": -0.0132,
+     "brain_early_done": 1.0824,
+     "brain_first_note": 4.1099,
+     "note_injected": 5.5004,
+     "note_spoken": 6.9997,
+     "note_audible": 7.0201
+    },
+    "partials": [
+     {
+      "started": 1794999038.1911418,
+      "audio_secs": 1.24,
+      "done": 1794999038.597239,
+      "text": "Which repository?",
+      "secs": 0.4060971736907959,
+      "after_turn_end": false,
+      "started_from_true_end": -1.4532,
+      "done_from_true_end": -1.0471
+     },
+     {
+      "started": 1794999038.704403,
+      "audio_secs": 1.76,
+      "done": 1794999039.14038,
+      "text": "Which repositories are in",
+      "secs": 0.4359769821166992,
+      "after_turn_end": false,
+      "started_from_true_end": -0.9399,
+      "done_from_true_end": -0.5039
+     },
+     {
+      "started": 1794999039.204992,
+      "audio_secs": 2.26,
+      "done": 1794999039.650175,
+      "text": "Which repositories are in this works?",
+      "secs": 0.44518303871154785,
+      "after_turn_end": false,
+      "started_from_true_end": -0.4393,
+      "done_from_true_end": 0.0059
+     },
+     {
+      "started": 1794999039.724363,
+      "audio_secs": 2.78,
+      "done": 1794999040.272588,
+      "text": "Which repositories are in this workspace?",
+      "secs": 0.548224925994873,
+      "after_turn_end": true,
+      "started_from_true_end": 0.08,
+      "done_from_true_end": 0.6283
+     }
+    ],
+    "talker_appends": [
+     [
+      0.3219,
+      0.02,
+      6e-05
+     ],
+     [
+      0.322,
+      0.02,
+      4e-05
+     ],
+     [
+      0.322,
+      0.02,
+      3e-05
+     ],
+     [
+      0.322,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3221,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3221,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3221,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3222,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3222,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3222,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3222,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3223,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3223,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3223,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3223,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3224,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3224,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3224,
+      0.02,
+      3e-05
+     ],
+     [
+      0.3224,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3225,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3225,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3225,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3225,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3225,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3226,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3226,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3226,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3226,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3226,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3227,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3227,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3227,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3227,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3227,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3228,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3228,
+      0.02,
+      2e-05
+     ],
+     [
+      0.3403,
+      0.02,
+      0.00031
+     ],
+     [
+      0.3626,
+      0.02,
+      0.00033
+     ],
+     [
+      0.3847,
+      0.02,
+      0.00018
+     ],
+     [
+      0.4005,
+      0.02,
+      0.00052
+     ],
+     [
+      0.4213,
+      0.02,
+      0.00094
+     ],
+     [
+      0.4417,
+      0.02,
+      0.00014
+     ],
+     [
+      0.4602,
+      0.02,
+      0.00126
+     ],
+     [
+      0.4827,
+      0.02,
+      0.00024
+     ],
+     [
+      0.5034,
+      0.02,
+      0.00087
+     ],
+     [
+      0.5232,
+      0.02,
+      0.00048
+     ],
+     [
+      0.546,
+      0.02,
+      0.00028
+     ],
+     [
+      0.5594,
+      0.02,
+      0.00023
+     ],
+     [
+      0.5811,
+      0.02,
+      0.0003
+     ],
+     [
+      0.6006,
+      0.02,
+      0.0002
+     ],
+     [
+      0.6201,
+      0.02,
+      0.00027
+     ],
+     [
+      0.6405,
+      0.02,
+      0.00017
+     ],
+     [
+      0.66,
+      0.02,
+      0.00017
+     ],
+     [
+      0.6808,
+      0.02,
+      0.00022
+     ],
+     [
+      0.7006,
+      0.02,
+      0.00017
+     ],
+     [
+      0.7201,
+      0.02,
+      0.00021
+     ],
+     [
+      0.7404,
+      0.02,
+      0.00016
+     ],
+     [
+      0.7608,
+      0.02,
+      0.00023
+     ],
+     [
+      0.7802,
+      0.02,
+      0.00039
+     ],
+     [
+      0.8004,
+      0.02,
+      0.00015
+     ],
+     [
+      0.82,
+      0.02,
+      0.00015
+     ],
+     [
+      0.8465,
+      0.02,
+      0.00032
+     ],
+     [
+      0.8605,
+      0.02,
+      0.00019
+     ],
+     [
+      0.8846,
+      0.02,
+      0.00027
+     ],
+     [
+      0.9005,
+      0.02,
+      0.00018
+     ],
+     [
+      0.9205,
+      0.02,
+      0.00019
+     ],
+     [
+      0.9403,
+      0.02,
+      0.00037
+     ],
+     [
+      0.9605,
+      0.02,
+      0.00021
+     ],
+     [
+      0.9794,
+      0.02,
+      0.00024
+     ],
+     [
+      1.0008,
+      0.02,
+      0.00024
+     ],
+     [
+      1.0204,
+      0.02,
+      0.00014
+     ],
+     [
+      1.0402,
+      0.02,
+      0.00024
+     ],
+     [
+      1.0632,
+      0.02,
+      0.00039
+     ],
+     [
+      1.0806,
+      0.02,
+      0.00022
+     ],
+     [
+      1.1,
+      0.02,
+      0.0002
+     ],
+     [
+      1.1208,
+      0.02,
+      0.00019
+     ],
+     [
+      1.1401,
+      0.02,
+      0.00021
+     ],
+     [
+      1.1692,
+      0.02,
+      0.00013
+     ],
+     [
+      1.1805,
+      0.02,
+      0.00018
+     ],
+     [
+      1.2,
+      0.02,
+      0.00018
+     ],
+     [
+      1.2208,
+      0.02,
+      0.00023
+     ],
+     [
+      1.2403,
+      0.02,
+      0.00027
+     ],
+     [
+      1.2596,
+      0.02,
+      0.00018
+     ],
+     [
+      1.2808,
+      0.02,
+      0.00026
+     ],
+     [
+      1.3001,
+      0.02,
+      0.00019
+     ],
+     [
+      1.3207,
+      0.02,
+      0.00022
+     ],
+     [
+      1.3402,
+      0.02,
+      0.00022
+     ],
+     [
+      1.36,
+      0.02,
+      0.00015
+     ],
+     [
+      1.3803,
+      0.02,
+      0.00024
+     ],
+     [
+      1.4009,
+      0.02,
+      0.00028
+     ],
+     [
+      1.42,
+      0.02,
+      0.00016
+     ],
+     [
+      1.4402,
+      0.02,
+      0.00032
+     ],
+     [
+      1.4593,
+      0.02,
+      0.00019
+     ],
+     [
+      1.4804,
+      0.02,
+      0.00017
+     ],
+     [
+      1.5007,
+      0.02,
+      0.00021
+     ],
+     [
+      1.52,
+      0.02,
+      0.00017
+     ],
+     [
+      1.5406,
+      0.02,
+      0.00017
+     ],
+     [
+      1.5606,
+      0.02,
+      0.00019
+     ],
+     [
+      1.5801,
+      0.02,
+      0.00024
+     ],
+     [
+      1.6007,
+      0.02,
+      0.00022
+     ],
+     [
+      1.6201,
+      0.02,
+      0.00026
+     ],
+     [
+      1.6408,
+      0.02,
+      0.00025
+     ],
+     [
+      1.6606,
+      0.02,
+      0.0002
+     ],
+     [
+      1.6802,
+      0.02,
+      0.00025
+     ],
+     [
+      1.7011,
+      0.02,
+      0.00033
+     ],
+     [
+      1.7207,
+      0.02,
+      0.00015
+     ],
+     [
+      1.74,
+      0.02,
+      0.00021
+     ],
+     [
+      1.7607,
+      0.02,
+      0.0002
+     ],
+     [
+      1.7791,
+      0.02,
+      0.0002
+     ],
+     [
+      1.7997,
+      0.02,
+      0.00016
+     ],
+     [
+      1.8205,
+      0.02,
+      0.00023
+     ],
+     [
+      1.84,
+      0.02,
+      0.00019
+     ],
+     [
+      1.8605,
+      0.02,
+      0.00019
+     ],
+     [
+      1.8799,
+      0.02,
+      0.00022
+     ],
+     [
+      1.9,
+      0.02,
+      0.00023
+     ],
+     [
+      1.9206,
+      0.02,
+      0.00021
+     ],
+     [
+      1.94,
+      0.02,
+      0.00018
+     ],
+     [
+      1.9607,
+      0.02,
+      0.00019
+     ],
+     [
+      1.9808,
+      0.02,
+      0.00032
+     ],
+     [
+      2.0,
+      0.02,
+      0.00016
+     ],
+     [
+      2.0205,
+      0.02,
+      0.00017
+     ],
+     [
+      2.0399,
+      0.02,
+      0.00018
+     ],
+     [
+      2.06,
+      0.02,
+      0.00016
+     ],
+     [
+      2.0807,
+      0.02,
+      0.00017
+     ],
+     [
+      2.0992,
+      0.02,
+      0.00022
+     ],
+     [
+      2.1204,
+      0.02,
+      0.00015
+     ],
+     [
+      2.14,
+      0.02,
+      0.00019
+     ],
+     [
+      2.16,
+      0.02,
+      0.00017
+     ],
+     [
+      2.1808,
+      0.02,
+      0.00033
+     ],
+     [
+      2.2005,
+      0.02,
+      0.0002
+     ],
+     [
+      2.2199,
+      0.02,
+      0.00016
+     ],
+     [
+      2.242,
+      0.02,
+      0.00052
+     ],
+     [
+      2.2649,
+      0.02,
+      0.00042
+     ],
+     [
+      2.2855,
+      0.02,
+      0.00031
+     ],
+     [
+      2.3076,
+      0.02,
+      0.00029
+     ],
+     [
+      2.32,
+      0.02,
+      0.00018
+     ],
+     [
+      2.3402,
+      0.02,
+      0.00017
+     ],
+     [
+      2.3604,
+      0.02,
+      0.00016
+     ],
+     [
+      2.3799,
+      0.02,
+      0.00015
+     ],
+     [
+      2.3998,
+      0.02,
+      0.00016
+     ],
+     [
+      2.4199,
+      0.02,
+      0.00014
+     ],
+     [
+      2.4401,
+      0.02,
+      0.00014
+     ],
+     [
+      2.4604,
+      0.02,
+      0.00013
+     ],
+     [
+      2.4799,
+      0.02,
+      0.00015
+     ],
+     [
+      2.4997,
+      0.02,
+      0.00017
+     ],
+     [
+      2.5208,
+      0.02,
+      0.0002
+     ],
+     [
+      2.5396,
+      0.02,
+      0.00016
+     ],
+     [
+      2.5604,
+      0.02,
+      0.00016
+     ],
+     [
+      2.5801,
+      0.02,
+      0.00017
+     ]
+    ],
+    "talker_timing": []
+   },
+   "brain_agent_argv": [
+    "--ah-acp-server"
+   ],
+   "config": {
+    "path": "gemini"
+   },
+   "measured": {
+    "first_useful": 4.13,
+    "first_note": 4.1297,
+    "answered": true,
+    "sent": 1.097,
+    "accepted": 1.099,
+    "brain_done": 4.13,
+    "stt_final": 1.0971,
+    "sent_early": true,
+    "early_sent": 0.007,
+    "early_change": "differs",
+    "requests": [
+     {
+      "id": "77190-1",
+      "early": true,
+      "amends": null,
+      "status": "superseded",
+      "superseded": true,
+      "note": null,
+      "sent": 0.007,
+      "done": 1.102,
+      "first_note": null
+     },
+     {
+      "id": "77190-2",
+      "early": false,
+      "amends": "77190-1",
+      "status": "completed",
+      "superseded": false,
+      "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+      "sent": 1.097,
+      "done": 4.13,
+      "first_note": 4.13
+     }
+    ],
+    "note": "There are twenty-one repositories here. The main ones are agent-harbor, platform, infra, reprobuild with its packages, pm and LLM agent packages, reproos, nixpkgs, nix-darwin, the metacraft guidelines and manifests, plus seven third-party agent repos like aider, codex and goose.",
+    "transcript": "Which repositories are in this workspace?",
+    "early_text": "Which repositories are in this works?",
+    "breakdown": {
+     "wall": 3.027,
+     "first_update": 0.005,
+     "first_text": 1.412,
+     "last_update_to_result": 0.0,
+     "acp_updates": 25,
+     "permission_requests": 0,
+     "permission_answer_max": 0.0,
+     "tools": [],
+     "tool_secs": 0,
+     "otel_tools": [],
+     "model_calls": [
+      {
+       "secs": 2.888,
+       "ttft": 1.103,
+       "model": "claude-opus-5",
+       "source": "sdk",
+       "input_tokens": 2,
+       "cache_read_tokens": 20845,
+       "cache_creation_tokens": 970,
+       "output_tokens": 134
+      }
+     ],
+     "hooks": [
+      {
+       "event": "UserPromptSubmit",
+       "hooks": "1",
+       "secs": 0.049
+      },
+      {
+       "event": "Stop",
+       "hooks": "1",
+       "secs": 0.071
+      }
+     ],
+     "hook_secs": 0.12,
+     "model_secs": 2.888,
+     "model_ttft_secs": 1.103,
+     "tool_secs_outside_model": 0,
+     "other_secs": 0.019,
+     "before_first_model_call": 0.064
+    }
+   }
+  }
+ ],
+ "rejected": [],
+ "summary": [
+  {
+   "variant": "early-facts",
+   "utt": "branch",
+   "runs": 3,
+   "answered": 3,
+   "first_useful_median": 2.637,
+   "first_useful_iqr": [
+    2.5,
+    2.921
+   ],
+   "first_note_median": 2.637,
+   "sent_median": 0.203,
+   "accepted_median": 0.204,
+   "wall_median": 2.155,
+   "model_median": 2.003,
+   "model_ttft_median": 1.024,
+   "tools_median": 0,
+   "other_median": 0.026,
+   "hooks_median": 0.121,
+   "before_first_model_call_median": 0.073,
+   "model_calls_median": 1,
+   "tool_calls_median": 0
+  },
+  {
+   "variant": "early-facts",
+   "utt": "repos",
+   "runs": 3,
+   "answered": 3,
+   "first_useful_median": 3.882,
+   "first_useful_iqr": [
+    3.848,
+    4.006
+   ],
+   "first_note_median": 3.882,
+   "sent_median": 0.81,
+   "accepted_median": 0.815,
+   "wall_median": 3.027,
+   "model_median": 2.884,
+   "model_ttft_median": 1.012,
+   "tools_median": 0,
+   "other_median": 0.023,
+   "hooks_median": 0.123,
+   "before_first_model_call_median": 0.064,
+   "model_calls_median": 1,
+   "tool_calls_median": 0
+  }
+ ]
+}

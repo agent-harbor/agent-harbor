@@ -1,0 +1,168 @@
+#+TITLE: collect-electron-artifacts misses the x64 AppImage, so no release carries it
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-18
+  :resolved: 2026-11-18 (agents, commit "fix(release): collect each architecture's Electron AppImage"; confirmed only when a release dry run's electron-linux-x64 artifact carries the x64 AppImage)
+  :observed_in: agent-harbor @ b5e2eb4fc62 (origin/agents; =scripts/collect-electron-artifacts.sh= and =electron-app/electron-builder.yml= unchanged since 4af4d98a6a8); release run 42434308640 (v0.6.17, published) and release dry run 44049785248 (a01dcc6af69)
+  :area: =scripts/collect-electron-artifacts.sh= (=just collect-electron-artifacts x64=), =release.yml= job =build-electron-linux-x64= ("Build Electron Linux (x64)"), the =electron-linux-x64= artifact
+  :END:
+
+* Observed
+
+  electron-builder names the x64 AppImage without an architecture:
+
+  #+begin_example
+  • building        target=AppImage arch=x64 file=release/0.6.17/Agent Harbor-0.6.17.AppImage
+  #+end_example
+
+  (release dry run 44049785248, job 133926127977, 2026-11-17T17:05:11Z; the
+  same line in v0.6.17's run 42434308640, job 128700210033,
+  2026-11-08T03:59:37Z). =scripts/collect-electron-artifacts.sh x64= copies
+  only files matching
+
+  #+begin_example
+  patterns=(-name "*amd64*.deb" -o -name "*x86_64*.rpm" -o -name "*x86_64*.AppImage" -o -name "*x64*.AppImage")
+  #+end_example
+
+  and =Agent Harbor-0.6.17.AppImage= matches none of them, so the step
+  collects only the =.deb= and the =.rpm=:
+
+  #+begin_example
+  Collected x64 artifacts:
+  -rw-------  1 … 221949988 Nov 17 19:12 agent-harbor-gui_0.6.17_amd64.deb
+  -rw-------  1 … 188220125 Nov 17 19:12 agent-harbor-gui-0.6.17.x86_64.rpm
+  Artifact electron-linux-x64 has been successfully uploaded! Final size is 410164974 bytes.
+  #+end_example
+
+  (job 133926127977, 17:12:20Z-17:12:49Z). v0.6.17's run shows the same two
+  files (job 128700210033, 04:02:33Z; artifact 388,457,580 bytes).
+
+  *The published v0.6.17 release is affected.* Its 34 assets
+  (=gh release view v0.6.17 -R agent-harbor/agent-harbor=) include
+  =agent-harbor-gui_0.6.17_amd64.deb= and =agent-harbor-gui-0.6.17.x86_64.rpm=
+  but no AppImage at all. The only other AppImage the release builds, the
+  Nix-bundler one from "Build agent-harbor AppImage (Nix bundler)"
+  (=k6wd1wv79ifjlbhyqsaj9pib1phv10jj-ah.AppImage=, 3,191,782,216 bytes), was
+  moved out by the publish job's 2 GiB asset-size filter (job 128835826760,
+  2026-11-08T20:35:50Z, =dist/k6wd1wv79ifjlbhyqsaj9pib1phv10jj-ah.AppImage=
+  listed under =find dist -maxdepth 1 -type f -size +2147483647c=). So v0.6.17
+  offers Linux users no AppImage.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] lists AppImage among the Linux formats (the platform table:
+  ".deb, .rpm, AppImage, .pkg.tar.zst, .apk, tarball, Docker") and as an
+  install method, "AppImage | Linux | Users without root, portable installs |
+  REQ-IM4"; § "The AppImage runtime and the electron-builder toolset" says
+  "The Linux AppImage is built by electron-builder 26.18.1", with our own
+  type2-runtime, which BPP-M2i was about
+  (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=,
+  BPP-M2i, and BPP-M2's deliverable "The AppImage starts it on a desktop
+  session"). =release.yml='s comment on the Electron Linux jobs names the
+  AppImage among their outputs. The x64 AppImage electron-builder builds and
+  the release verifies (=just verify-electron-linux-appimage-runtime x64=)
+  should reach the =electron-linux-x64= artifact and the release.
+
+* Evidence
+
+  - Job logs read with =gh api repos/agent-harbor/agent-harbor/actions/jobs/<id>/logs=
+    for 133926127977, 128700210033 and 128835826760.
+  - =gh release view v0.6.17 -R agent-harbor/agent-harbor --json assets=.
+  - =scripts/collect-electron-artifacts.sh= and the =linux:= targets of
+    =electron-app/electron-builder.yml= (no =artifactName= for AppImage; the
+    commented-out =artifactName: Agent-Harbor-${version}-${arch}.AppImage=
+    under =appImage:=) on origin/agents.
+
+* Suggested direction
+
+  Either give the AppImage an architecture in its name (=appImage.artifactName=,
+  which also changes the published file name and anything that looks for the
+  current one), or have the collect step match the electron-builder name for
+  the architecture it was asked for. Either way, make the collect step fail
+  when an expected format is missing instead of copying what it finds.
+  Separately, the Nix-bundler AppImage exceeds GitHub's 2 GiB asset limit, so
+  it can never be published as built; that needs its own decision.
+  (Decided 2026-11-18: see "Resolved: the Nix-bundler AppImage" below.)
+
+* Related
+
+  - =issues/2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org=
+    (another defect of the Electron Linux packaging).
+  - BPP-M2i deliverable 6 and the BPP-M2m draft (the Electron x64 job's
+    artifacts), =~/.local/state/voice-mgr/bpp-electron-build-and-A-draft.md=.
+
+* Resolution
+
+  The file names stay as electron-builder writes them: [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]]
+  fact A9 names the AppImage =Agent Harbor-<version>.AppImage=, and the
+  GUI's AppImage tests use that name. Giving the image an architecture
+  (=appImage.artifactName=) would have changed that fact and every consumer
+  of the name for no gain, so the collector was fixed instead.
+
+  The defect was wider than the x64 call: =collect-electron-artifacts.sh
+  arm64= had no AppImage pattern at all, so the arm64 AppImage
+  (=Agent Harbor-<version>-arm64.AppImage=) would have been lost the same way
+  once an arm64 build succeeds.
+
+  - =scripts/collect-electron-artifacts.sh= takes the AppImage from
+    =scripts/appimage-toolset.py release-images= (new subcommand), the same
+    rule the post-build =verify-release= check uses: the untagged image is
+    x64's, the =-arm64= one arm64's, and neither call can take the other's.
+    It requires exactly one AppImage, =.deb= and =.rpm= of its architecture
+    in =electron-app/release/<version>/= and copies nothing otherwise. The
+    fallback to the whole =electron-app/release/= directory, which could
+    collect another version's packages, is gone.
+  - =release.yml= =verify-electron-linux= gains "Require the x64 AppImage,
+    deb and rpm" before =verify-electron-linux.sh=, which skips a format it
+    cannot find and so passed v0.6.17's artifact. The comment on the Electron
+    Linux jobs now gives electron-builder's real names and GitHub's published
+    one (=Agent.Harbor-<version>[-arm64].AppImage=: GitHub replaces the
+    space, as with the Windows installers).
+  - =scripts/collect-size-metrics.sh= names the two Electron AppImages'
+    series without their version; =scripts/install.sh='s manual hint now
+    uses the published name instead of =agent-harbor-*.AppImage=.
+  - No auto-update metadata is involved: the collector never copied
+    =latest-linux*.yml= and still does not, and Agent Harbor ships no in-app
+    updater (fact A9).
+  - [[file:../specs/Packaging.md][Packaging.md]] § "The AppImage runtime and the electron-builder
+    toolset" gains the paragraph "Into the release" stating these names and
+    the collection rule (a factual amendment; the spec was silent).
+
+  Test: =just test-collect-electron-artifacts=
+  (=tests/collect_electron_artifacts_test.py=, also run by =ci.yml=). It runs
+  the real collector on empty files under electron-builder 26.18.1's exact
+  x64 and arm64 output names: each architecture alone and both in one
+  directory must collect exactly their three packages; each missing package
+  must fail and leave =dist/= empty. It runs the real =run:= script of the new
+  release.yml step against the x64 set, without each package and with a
+  second AppImage. Before the fix 5 of its 6 tests failed (x64 and arm64
+  each collected only the =.deb= and =.rpm=); after it all pass. Making the
+  x64 rule take every =*.AppImage= fails the both-architectures case for
+  each architecture.
+
+  Still to confirm: the next release dry run must show the x64 AppImage in
+  the =electron-linux-x64= artifact (BPP-M2 Outstanding Tasks).
+
+* Resolved: the Nix-bundler AppImage, deb and rpm are no longer built
+
+  The AppImage from "Build agent-harbor AppImage (Nix bundler)"
+  (3,191,782,216 bytes in v0.6.17) and the Nix-bundler =agent-harbor= .deb
+  (2,201,490,992) and .rpm (3,261,151,475) were all over GitHub's 2 GiB
+  per-asset limit, so the publish job's size filter moved them out of every
+  release (job 128835826760). This section said the deb and rpm went to the R2
+  repositories instead. That was wrong, and so was the publish step's comment:
+  the repositories take no Nix-bundler package (=linux-repo-packages=
+  excludes =*-nix[_-]*=, PKG-AREQ1), and R2 carries only the portable
+  tarballs, so no channel carried any of the three.
+
+  Operator decisions of 2026-11-18 (Zahary Karadjov): stop producing the
+  AppImage, and the =agent-harbor= deb and rpm too. BPP-M2n removes the three
+  build steps and recipes, keeps the 23 MB =agent-harbor-fs= bundles, and
+  turns the size filter into a guard that fails the release instead of moving
+  a file
+  (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=,
+  BPP-M2n; =specs/Packaging.md= "1. Nix Bundler Packages"). The hot-upgrade
+  "Linux AppImage" activation channel, which only the locally built
+  Nix-bundler AppImage exercised, is retired in the same milestone.

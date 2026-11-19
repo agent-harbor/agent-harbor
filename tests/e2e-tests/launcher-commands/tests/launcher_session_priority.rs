@@ -70,13 +70,18 @@ use std::time::{Duration, Instant};
 use launcher_commands_e2e::{private_daemon, resolve_ah_bin, resolve_llm_api_proxy_bin};
 
 /// How long mock-agent waits for a turn's pending terminal commands before it
-/// ends the turn anyway (`crates/mock-agent/src/executor.rs`).
-const MOCK_AGENT_TERMINAL_WAIT: Duration = Duration::from_secs(10);
+/// ends the turn anyway, as [`Fixture::signal_noting_agent`] tells it
+/// (`--terminal-wait-ms`; `crates/mock-agent/src/executor.rs`): as long as the
+/// turn's tool command sleeps. Its clock starts when mock-agent asks for the
+/// terminal, not when the command starts, so on a loaded host mock-agent's
+/// default 10 s could run out soon after the command started. This bound is
+/// far past anything a test waits for ([`INVOCATION_BUDGET`]).
+const MOCK_AGENT_TERMINAL_WAIT: Duration = Duration::from_secs(600);
 
 /// How soon after a turn's tool command starts a test that interrupts the
 /// turn must signal: under half of [`MOCK_AGENT_TERMINAL_WAIT`], so the turn
 /// cannot end on its own before the signal has taken effect.
-const SIGNAL_WINDOW: Duration = Duration::from_secs(4);
+const SIGNAL_WINDOW: Duration = Duration::from_secs(300);
 
 /// How long any one invocation may take.
 const INVOCATION_BUDGET: Duration = Duration::from_secs(240);
@@ -492,7 +497,7 @@ fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted() {
 /// by `ah tui acp-client`), which is checked to be running, with the agent and
 /// mock-agent, when the signal is sent, and to have started less than
 /// [`SIGNAL_WINDOW`] before it (mock-agent ends such a turn on its own
-/// [`MOCK_AGENT_TERMINAL_WAIT`] after the tool starts).
+/// at most [`MOCK_AGENT_TERMINAL_WAIT`] after it asked for the tool).
 ///
 /// The recorder terminates the recorded process tree; the agent process (a
 /// shell around mock-agent that notes the signals it receives) receives
@@ -879,14 +884,13 @@ fn e2e_cli_recorder_wrapped_agent_start_sigint_to_the_launch_alone_reaches_the_a
 /// § "How an execution ends (operator decisions, 2026-11-12)", decision 1: a
 /// row that reads `stopped` keeps the operator's stop).
 ///
-/// The exit status is not asserted. `specs/CLI/server.md` § "Signals and exit
-/// status" has the launch exit with its agent's code (143 here), but the test
-/// sees only the recorder, which reads a stop it was asked for over its
-/// task-manager connection as a requested termination and exits 0 whatever the
-/// launch exited with (`validate_recorded_process_exit` in
-/// `crates/ah-tui/src/record.rs`). No spec says what a recorder exits with
-/// after a stop it was asked for; that gap is recorded in
-/// `issues/2026-11-14-eight-recorder-wrapped-signal-e2e-tests-of-launcher-session-priority-fail.org`.
+/// The recorder exits 143: a stop it was asked for over its task-manager
+/// connection reports the run interrupted, with the conventional code of the
+/// stop signal (`128 + SIGTERM`), whatever the launch exited with
+/// (`specs/CLI/server.md` § "Signals and exit status", REC-AREQ1, operator
+/// decision of 2026-11-17; `validate_recorded_process_exit` in
+/// `crates/ah-tui/src/record.rs`). The row is not decided by that code: it
+/// keeps the operator's `stopped`.
 ///
 /// Before decision 1 the stop did not reach the recorder, so this test sent
 /// the `SIGTERM` to the launch itself after the stop and checked first that
@@ -930,6 +934,12 @@ fn e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop() {
         },
         "the recorder's tree-wide SIGTERM reaches the agent once: the launch does not \
          forward its own copy\n{}",
+        fixture.describe(&stopped)
+    );
+    assert_eq!(
+        stopped.status.code(),
+        Some(143),
+        "the recorder reports the requested stop as interrupted by SIGTERM (REC-AREQ1):\n{}",
         fixture.describe(&stopped)
     );
     assert_eq!(
@@ -1163,21 +1173,30 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted() 
 /// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_sigterm_settles_interrupted`]
 /// with the **relaunched copy** dying by a signal of its own: `SIGKILL` to
 /// the `ah agent start` the launch relaunched into its delegated scope (the
-/// launch itself is not signalled). The launch reads that as a run that
-/// failed, not one it was told to stop: it terminates the scope with the same
-/// signal, settles the row `failed`, and dies by `SIGKILL` itself, as it would
-/// have had it been the relaunched process — the recorder reports
-/// `128 + SIGKILL`. Nothing the recorder recorded is left running, and the
-/// daemon that ran before is the one that still runs.
+/// launch itself is not signalled). Nobody told the run to stop, so the
+/// launch reads that death by a signal it did not send as a lost execution
+/// (`crate::agent::launch_wait::unstopped_run_end` in `ah-cli`): it terminates
+/// the scope with the same signal, settles the row `interrupted`, and dies by
+/// `SIGKILL` itself, as it would have had it been the relaunched process —
+/// the recorder reports `128 + SIGKILL`. Nothing the recorder recorded is
+/// left running, and the daemon that ran before is the one that still runs.
+/// It expected `failed` until 2026-11-18 (renamed from
+/// `…_relaunch_killed_settles_failed`): a death by a signal nobody recorded a
+/// stop for is `interrupted` since the operator decisions of 2026-11-12
+/// (`specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 2, and the `interrupted` row of
+/// § States: "an agent process killed by a signal the recorder did not
+/// send ..., and likewise an agent a launch runs without a recorder").
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/CLI/server.md#signals-and-exit-status
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed() {
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_interrupted() {
     let fixture = Fixture::new(
-        "e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed",
+        "e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_interrupted",
     );
     fixture.configure_default_priority("high");
     let agent = fixture.signal_counting_claude("exit:143");
@@ -1269,8 +1288,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_relaunch_killed_settles_failed
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "a relaunch that died by a signal of its own is a failed run, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "a relaunch that died by a signal nobody recorded a stop for is a lost execution, \
+         settled interrupted at its level"
     );
     assert_eq!(
         fixture.daemon_pid(),
@@ -1864,7 +1884,7 @@ impl SignalNotingAgent {
     }
 
     /// The pid of the turn's tool command once it runs, and when this saw it
-    /// start — the turn is then in progress, waiting on it, for at most
+    /// start — the turn is then in progress, waiting on it, for less than
     /// [`MOCK_AGENT_TERMINAL_WAIT`]; panics if the recorder exits first or the
     /// turn does not reach it within the budget.
     fn wait_until_mid_turn(
@@ -2274,8 +2294,29 @@ fn is_agent_start(pid: u32) -> bool {
 
 /// Whether `pid` runs: it exists and has not exited (a zombie has; `ps`
 /// reports its state as `Z`, and Linux briefly as `X` while it is reaped).
+///
+/// Whether the process exists is the kernel's answer (`kill(pid, 0)`: `ESRCH`
+/// once it is gone), not `ps`'s: under the load these tests run in, a `ps`
+/// that failed to report a live process read as "gone" — a launch's
+/// `--version` probe that the same test's `ps -A` listed for seconds after
+/// was "not running" (m3, 2026-11-19). `ps` only tells a zombie (exited, not
+/// yet reaped) from a running process. A `ps` that reports nothing leaves an
+/// existing process counted as running: a "nothing left running" check then
+/// waits out its grace and fails rather than passes, and a vacuity check
+/// still requires the process to exist.
 fn is_running(pid: u32) -> bool {
-    ps_field(pid, "stat").is_some_and(|state| !state.starts_with(['Z', 'X']))
+    // Pid 0 (and a value past `pid_t`) names no single process: `kill(0, 0)`
+    // would probe this test's own process group.
+    let Some(pid_t) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid_t, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return false;
+    }
+    ps_field(pid, "stat").is_none_or(|state| !state.starts_with(['Z', 'X']))
 }
 
 /// Every process below `ancestor`, as `ps -A` lists them now.
@@ -2665,22 +2706,22 @@ impl Fixture {
     /// run, and the tool command writes `tool.pid` once the turn has reached
     /// it.
     ///
-    /// The turn is in progress for [`MOCK_AGENT_TERMINAL_WAIT`] after the tool
-    /// starts, not for as long as the tool runs: mock-agent waits that long
-    /// for its pending terminal commands and then ends the turn anyway
+    /// The turn is in progress for at most [`MOCK_AGENT_TERMINAL_WAIT`] after
+    /// mock-agent asks for the tool's terminal: mock-agent waits that long for
+    /// its pending terminal commands and then ends the turn anyway
     /// (`crates/mock-agent/src/executor.rs`, "Timed out waiting for pending
-    /// terminal tasks"). A test that interrupts the turn signals inside that
-    /// window and checks that it did ([`SignalNotingAgent::assert_mid_turn`]).
+    /// terminal tasks"; `--terminal-wait-ms` sets it to the tool's own ten
+    /// minutes). A test that interrupts the turn signals inside that window
+    /// and checks that it did ([`SignalNotingAgent::assert_mid_turn`]).
     fn signal_noting_agent(&self) -> SignalNotingAgent {
         let dir = self.root.path().join("signal-noting-agent");
         std::fs::create_dir_all(&dir).expect("create the probe directory");
         // The turn runs one real tool: a `runCmd` whose command notes its pid
         // and then sleeps for ten minutes. mock-agent asks its ACP client
         // (`ah tui acp-client`) to run it in a terminal and waits for it before
-        // ending the turn — for at most `MOCK_AGENT_TERMINAL_WAIT`, after
-        // which it ends the turn with the command still running. So the turn
-        // is genuinely in progress only for that long after `tool.pid` is
-        // written. (A delayed `assistant` step does not hold a turn open at
+        // ending the turn — for at most `MOCK_AGENT_TERMINAL_WAIT` from its
+        // request, after which it ends the turn with the command still
+        // running. (A delayed `assistant` step does not hold a turn open at
         // all: mock-agent's ACP path sends its scenario's messages without
         // their `relativeTime`.)
         let scenario = dir.join("blocks-on-a-tool.yaml");
@@ -2721,9 +2762,10 @@ impl Fixture {
                 "trap 'note HUP 129' HUP".to_string(),
                 "exec 3<&0".to_string(),
                 format!(
-                    "{} --scenario {} --disable-follower \"$@\" <&3 3<&- &",
+                    "{} --scenario {} --disable-follower --terminal-wait-ms {} \"$@\" <&3 3<&- &",
                     shell_quote(&self.mock_agent.to_string_lossy()),
-                    shell_quote(&scenario.to_string_lossy())
+                    shell_quote(&scenario.to_string_lossy()),
+                    MOCK_AGENT_TERMINAL_WAIT.as_millis()
                 ),
                 "child=$!".to_string(),
                 "echo \"$child\" > \"$dir/mock.pid.tmp\" && mv \"$dir/mock.pid.tmp\" \"$dir/mock.pid\""
@@ -3282,6 +3324,34 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Copy the logs the processes of a failed test wrote under the fixture
+    /// (the recorder's, the launch's and the daemon's, in `$HOME/Library/Logs`
+    /// on macOS and `$HOME/.local/share/agent-harbor` on Linux, both under
+    /// the fixture's temporary `HOME`) next to the test log, before the
+    /// temporary directory is removed: a timing failure is read from their
+    /// timestamps. Only `*.log` files, so what is kept stays small; `None`
+    /// when there were none or nothing could be copied.
+    fn keep_process_logs(&self) -> Option<PathBuf> {
+        let kept = self.log_path.with_extension("processes");
+        let mut copied = 0;
+        for file in walk_files(self.root.path()) {
+            if file.extension().is_none_or(|extension| extension != "log") {
+                continue;
+            }
+            let Ok(relative) = file.strip_prefix(self.root.path()) else {
+                continue;
+            };
+            let target = kept.join(relative);
+            let copied_one =
+                target.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+                    && std::fs::copy(&file, &target).is_ok();
+            copied += usize::from(copied_one);
+        }
+        (copied > 0).then_some(kept)
+    }
+}
+
 impl Drop for Fixture {
     /// Reap any detached child and stop the daemon the launches started, so a
     /// failing test leaves no process behind; on failure, point at the log.
@@ -3303,6 +3373,9 @@ impl Drop for Fixture {
                 "test log: {} ({size} bytes)",
                 self.log_path.display()
             );
+            if let Some(kept) = self.keep_process_logs() {
+                let _ = writeln!(std::io::stderr(), "process logs: {}", kept.display());
+            }
         }
     }
 }
@@ -3642,15 +3715,15 @@ fn warm_cache_reports(
     (reports, recordings)
 }
 
-/// Every file under `root`, recursively.
-#[cfg(target_os = "linux")]
+/// Every file under `root`, recursively. Symbolic links are listed, never
+/// followed, so a link back up the tree cannot make this loop.
 fn walk_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 pending.push(path);
             } else {
                 files.push(path);

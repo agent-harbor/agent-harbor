@@ -20,6 +20,11 @@
 
 set -euo pipefail
 
+# This script manages the sudoers drop-in of this checkout's per-worktree test
+# snapshots daemon, so it resolves that daemon's socket: the dev shell does not
+# select it (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+export AH_DEV_MODE=1
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ACTION="${1:-}"

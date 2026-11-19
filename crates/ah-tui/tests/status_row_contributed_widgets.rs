@@ -62,8 +62,8 @@ use tokio::net::{TcpListener, TcpStream};
 use unicode_width::UnicodeWidthStr;
 
 const HEIGHT: u16 = 40;
-const HALTS: &str = "\u{26E8} 0 halts prevented";
-const HALTS_SHORT: &str = "\u{26E8} 0";
+const HALTS: &str = "0 halts prevented";
+const HALTS_SHORT: &str = "0 halts";
 const DOT: &str = " \u{2022} ";
 /// The widget's forms as the plugin sends them, after the host strips the
 /// widest one's escape sequence and bell.

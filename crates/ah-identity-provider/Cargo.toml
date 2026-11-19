@@ -22,17 +22,35 @@ vault = ["dep:reqwest", "dep:serde", "dep:serde_json"]
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-rustls = { version = "0.23", features = ["std", "tls12", "aws-lc-rs"] }
-rustls-pemfile = "2.1"
-tracing = { workspace = true }
-x509-parser = "0.16"
 
 # Streaming and async utilities for the watch() method on IdentityProvider.
 # futures-core provides the Stream trait; tokio-stream provides combinators
 # and adapters for async streams.
 futures-core = "0.3"
+
+# Cross-platform filesystem notification library for the Files provider's
+# watch() implementation. Uses inotify on Linux, kqueue on macOS/BSD.
+# Reference: https://docs.rs/notify/latest/notify/
+notify = { version = "8", default-features = false, features = [
+  "macos_kqueue",
+] }
 pin-project-lite = "0.2"
-tokio-stream = "0.1"
+
+# Vault PKI identity provider dependencies (optional, behind "vault" feature).
+# reqwest is used for Vault HTTP API calls, serde/serde_json for JSON parsing.
+# Reference: https://developer.hashicorp.com/vault/api-docs/secret/pki
+reqwest = { workspace = true, optional = true }
+rustls = { version = "0.23", features = ["std", "tls12", "aws-lc-rs"] }
+rustls-pemfile = "2.1"
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+# SPIFFE Workload API client (optional, behind "spiffe" feature).
+# Uses the `workload-api` feature for Unix-domain-socket gRPC transport.
+# Reference: https://github.com/maxlambrecht/rust-spiffe
+spiffe = { version = "0.11", default-features = false, features = [
+  "workload-api",
+], optional = true }
 
 # Tokio is needed for the default polling-based watch() implementation,
 # file-system watcher async integration, and the SPIFFE provider.
@@ -43,27 +61,9 @@ tokio = { workspace = true, features = [
   "rt",
   "process",
 ] }
-
-# Cross-platform filesystem notification library for the Files provider's
-# watch() implementation. Uses inotify on Linux, kqueue on macOS/BSD.
-# Reference: https://docs.rs/notify/latest/notify/
-notify = { version = "8", default-features = false, features = [
-  "macos_kqueue",
-] }
-
-# SPIFFE Workload API client (optional, behind "spiffe" feature).
-# Uses the `workload-api` feature for Unix-domain-socket gRPC transport.
-# Reference: https://github.com/maxlambrecht/rust-spiffe
-spiffe = { version = "0.11", default-features = false, features = [
-  "workload-api",
-], optional = true }
-
-# Vault PKI identity provider dependencies (optional, behind "vault" feature).
-# reqwest is used for Vault HTTP API calls, serde/serde_json for JSON parsing.
-# Reference: https://developer.hashicorp.com/vault/api-docs/secret/pki
-reqwest = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+tokio-stream = "0.1"
+tracing = { workspace = true }
+x509-parser = "0.16"
 
 [dev-dependencies]
 futures = "0.3"

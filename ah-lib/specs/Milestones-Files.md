@@ -1,7 +1,7 @@
 ---
 title: Milestone Files Specification
 status: Draft
-last_updated: 2026-11-14
+last_updated: 2026-11-18
 ---
 
 # Milestone Files Specification
@@ -365,14 +365,15 @@ wiki directory, the supervisor updates the detail page only.
 
 Document-level properties are placed in a `* Document` section at the top of the file (after `#+TITLE`):
 
-| Property              | Required | Description                                                                                                                                                                                                                               |
-| --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                                                                                                                                  |
-| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                      |
-| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                          |
-| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                 |
-| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations                                                                                                       |
-| `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned |
+| Property              | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations                                                                                                                                                                                                                                                                                                                       |
+| `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned                                                                                                                                                                                                                 |
+| `:landing_branch:`    | No       | ☐ The **active branch** this plan's work lands on (operator, 2026-11-19; [Manager-Agent.md → FM-AREQ43](../specs/Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)): a branch name shared by the workspace's repositories, such as one made with `repro branch` (not required). Plans naming the same branch are grouped under it. Absent: the plan lands on its repository's agentic mainline |
 
 ### Introduction Section Properties
 
@@ -412,6 +413,12 @@ them is not part of the default work selection (see
 [Ordered Milestone Extraction](#ordered-milestone-extraction)): omitting a
 selector picks up only `planned`, `in_progress`, `partially_completed`, and
 empty.
+
+`completed` means every deliverable row is addressed, not that every row was
+implemented: a row may be addressed as a `finding` or as `not-applicable` by a
+named human's decision ([Deliverable Rows](#deliverable-rows)). That is not a
+fourth terminal status, because the milestone's work is finished; the gates
+list such rows whenever they judge the milestone.
 
 `superseded` names a milestone whose **product path was retired** — the work
 will never be done, because a later plan replaced it. It exists because none of
@@ -534,6 +541,84 @@ one or more uppercase letters, an optional `.`, digits, and an optional lowercas
 suffix — e.g. `M0`, `M0b`, `F.13`, `S.2`, `A.1`, `E.4`. An optional workflow prefix
 such as `IP-` is also accepted (e.g. `IP-M1`). The `:current_milestone:` value may
 carry a trailing annotation after the ID (e.g. `M7 (completed)`).
+
+### Deliverable Rows
+
+> **Status:** Approved 2026-11-18 by Zahary Karadjov.
+
+Each list item under `*** Deliverables` whose first line starts with an Org
+checkbox is a **deliverable row**. Its checkbox says whether the row is
+**addressed**:
+
+| Checkbox       | Meaning                                                                                                                                               |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[ ]`          | Not addressed.                                                                                                                                        |
+| `[-]`          | Not addressed. Org's partial state, which Org sets on a parent when only some of its checkbox children are ticked; no gate treats it as done.         |
+| `[x]` or `[X]` | Addressed. By default this means **implemented**: the row's work was done. A row that was addressed in another way says so with an `addressed:` line. |
+
+**Alternative status.** A ticked row that was addressed without being
+implemented carries exactly one `addressed:` line:
+
+```org
+*** Deliverables
+    - [x] <the row's text, as the plan wrote it>
+      addressed: <status> (decided <YYYY-MM-DD> by <decider>) <reason>
+```
+
+- **Placement.** The line belongs to the row's own paragraph. It is a
+  continuation line, indented deeper than the row's bullet, before any nested
+  item or block. Its trimmed text starts with `addressed:`. A line like this
+  inside a nested item belongs to that nested row. A line inside a block
+  (`#+begin_…`) is not one.
+- **`<status>`** is one of a closed set:
+  - `finding`: the row's work was attempted, and its outcome is a recorded
+    result, not the implementation the row asked for. An example is a
+    provider that offers no control to drive. The finding is recorded in the
+    row or in Implementation Details, and the decider accepted it as the
+    row's outcome.
+  - `not-applicable`: the row is conditional ("if no key is provided ..."),
+    and its condition did not arise.
+
+  There is no `implemented` keyword: a ticked row with no `addressed:` line is
+  implemented.
+
+- **`(decided <YYYY-MM-DD> by <decider>)`** is required:
+  - The date is the day the decider decided. It has the strict calendar form
+    of a Spec Changes approval: exactly ten ASCII characters, naming a real
+    day.
+  - The decider is a named human: the operator or the developer who owns the
+    plan. It is never an agent. An agent may write the line only to record a
+    decision a named human gave, with the date the human gave it, in the same
+    way it records an `approved <date> by <who>` approval.
+  - The decider is non-empty, contains no `)`, does not start with `@` (an
+    agent alias), and is not the bare word `operator`.
+- **`<reason>`** is the rest of the line after the closing parenthesis,
+  trimmed, and must be non-empty. It says in a few words why the row is
+  addressed without being implemented. The detail can stay in the row's text
+  or in Implementation Details.
+
+**Nesting.** A nested checkbox row is a row of its own and inherits nothing
+from its parent or its children:
+
+- A parent row is ticked only when every checkbox row beneath it is ticked,
+  whether implemented or addressed. Org's own `C-c C-c` keeps that invariant.
+- A ticked parent with no `addressed:` line of its own counts as implemented.
+- Every alternative-status row beneath a parent is still reported on its own
+  (see [Closing a Milestone](#closing-a-milestone-ah-milestone-complete)), so
+  the parent's tick never hides it.
+- A parent gets an `addressed:` line only when the parent itself was
+  addressed without being implemented.
+
+**Errors.** `ah lint` reports each of these as an error (schema rule
+`deliverables.addressed`), and gate 2 of `ah milestone check` and
+`ah milestone complete` refuses on them:
+
+- an `addressed:` line on a `[ ]` or `[-]` row;
+- more than one `addressed:` line in a row;
+- a status outside the closed set;
+- a missing or malformed `(decided <date> by <decider>)`, or a decider that
+  breaks the rules above;
+- an empty reason.
 
 ### Verification Entry Properties
 
@@ -875,7 +960,7 @@ When a milestone file is first created, it contains:
 
 As work progresses on a milestone:
 
-1. **Deliverables**: Checkboxes are marked as completed `[x]`
+1. **Deliverables**: Checkboxes are marked `[x]` when the row is addressed: implemented, or, with an `addressed:` line recording a named human's decision, addressed another way ([Deliverable Rows](#deliverable-rows))
 2. **Verification**: Test statuses are updated to `passing` or `failing`
 3. **Implementation Details**: Populated with architectural decisions and technical insights
 4. **Key Source Files**: Populated with paths and descriptions of key files
@@ -903,12 +988,23 @@ This status is appropriate when:
 
 When a milestone is completed:
 
-1. All deliverable checkboxes are marked `[x]`
+1. All deliverable checkboxes are marked `[x]`: every row is addressed. A row
+   is implemented unless it carries an `addressed:` line with an alternative
+   status (`finding` or `not-applicable`), the reason, and the named human
+   who decided it, with the date ([Deliverable Rows](#deliverable-rows)). An
+   agent never decides that a row is addressed without being implemented.
 2. All verification tests have status `passing`
 3. Implementation Details are comprehensive
 4. Key Source Files are fully documented
 5. Outstanding Tasks are either completed or moved to a new milestone
 6. Milestone `:status:` property is set to `completed`
+
+A completed milestone with addressed-but-not-implemented rows is still
+`completed`; `ah milestone check` and `ah milestone complete` list those rows
+every time they judge it, so a reader never mistakes them for implemented work.
+There is no `skipped` milestone status: a plan that says a milestone "is closed
+as skipped" closes it as `completed` with its rows `not-applicable`, each with
+its reason and decider.
 
 ## Session Update Pattern
 
@@ -1027,19 +1123,20 @@ The `ah lint` command validates milestone files (dispatched by the `.milestones.
 
 ### Declarative Org-Document Schema & `oq` (`ah-lib/specs/milestones-file.schema.toml`)
 
-Rather than hardcoding Org parsers and structural lint arrays inside Agent Harbor (`crates/ah-cli/src/lint/rules.rs` and `js-libs/milestones-file/src/parser.ts`), general-purpose Org-mode querying, lossless in-place AST mutation, and declarative schema validation belong in **`oq`** (`github.com/agent-harbor/oq` — a standalone public repository providing the `oq` CLI and the `oq-core` Rust crate as the `jq`/`yq`/`taplo` equivalent for Org-mode documents). Agent Harbor defines the structural grammar of `.milestones.org` files (inline plans, indexed wiki roots, split detail pages, and refinement ledgers) declaratively in `ah-lib/specs/milestones-file.schema.toml` alongside `ah-lib/specs/manager-journal.schema.toml` (for Manager Journal entries under the configured `manager-journal-dir`, default `.ah/manager-journal/**/*.org`), and validates and queries both via **`oq`** (`oq validate --schema <schema.toml>`, `oq query`, `oq set`):
+Rather than hardcoding Org parsers and structural lint arrays inside Agent Harbor (`crates/ah-cli/src/lint/rules.rs` and `js-libs/milestones-file/src/parser.ts`), general-purpose Org-mode querying, lossless in-place AST mutation, and declarative schema validation belong in **`oq`** (`github.com/agent-harbor/oq` — a standalone public repository providing the `oq` CLI (Cargo package `org-query-cli`) and the `org-query` Rust crate (library name `oq_core`) as the `jq`/`yq`/`taplo` equivalent for Org-mode documents). Agent Harbor defines the structural grammar of `.milestones.org` files (inline plans, indexed wiki roots, split detail pages, and refinement ledgers) declaratively in `ah-lib/specs/milestones-file.schema.toml` alongside `ah-lib/specs/manager-journal.schema.toml` (for Manager Journal entries under the configured `manager-journal-dir`, default `.ah/manager-journal/**/*.org`), and validates and queries both via **`oq`** (`oq validate --schema <schema.toml>`, `oq query`, `oq set`):
 
 - **Clean separation between general Org tooling (`oq`) and Agent Harbor**: `oq` provides general-purpose `jq`-style path queries (`oq '.sections["Milestones"].children[] | select(.properties.status == "in_progress")'`), lossless in-place property/checkbox/list mutations (`oq -i`), and schema enforcement (`oq validate --schema`), while Agent Harbor simply supplies its domain schemas (`milestones-file.schema.toml` and `manager-journal.schema.toml`).
-- **How Agent Harbor consumes `oq`** (operator decision 2026-11-08): Rust links the `oq-core` crate as a Cargo git dependency pinned to a reviewed, published revision. TypeScript runs the `oq` CLI as a subprocess and reads its JSON output (`oq query` emits one JSON value per line; `oq validate` emits one JSON report). Agent Harbor consumes no WASM or TypeScript bindings of `oq`, so no WebAssembly toolchain is part of its build.
-  - TypeScript runs the executable named by an explicit `oqPath` option, else by the `AH_OQ_BIN` environment variable, else `oq` resolved from `PATH`; when none can be started it fails with an error that names all three. `oq` reads files only, so text held in memory is written to a private temporary file that is removed when the call returns or throws. The schema is the caller's explicit path, else `specs/<name>.schema.toml` resolved in the `ah-lib-loader` order (`AH_LIB_OVERLAY_DIR`, then `AH_LIB_DIR`, then the checkout's `ah-lib/`), so an `--ah-lib-overlay` schema applies to the TypeScript readers as it does to `ah lint`. The Agent Harbor dev shell provides `oq` built from the revision `Cargo.lock` pins for `oq-core`.
-  - Every packaged `ah` runtime bundles `oq` (operator decision 2026-11-15). It is built from the revision `Cargo.lock` pins for `oq-core` and installed in the directory of the `ah` executable: the Nix packages (`ah`, `ah-release`, `agent-harbor`, `agent-harbor-release`), the native Linux packages and portable tarballs (a static musl build), the Electron packages for Linux, macOS and Windows (`resources/cli/`), and the Nix-built macOS app (`Contents/Resources/cli/`). At start, before it starts any other process, `ah` sets `AH_OQ_BIN` to `oq` (`oq.exe` on Windows) in the directory of its executable, or else in the directory of the file a symbolic link to it resolves to, when `AH_OQ_BIN` is unset, empty or only whitespace and that file exists; every process `ah` starts inherits the value, so the TypeScript readers in its workflows and loops find the bundled `oq` with no configuration. An `AH_OQ_BIN` the operator set is never replaced, even when it names a missing file, and without a bundled `oq` nothing is set and `PATH` applies.
+- **How Agent Harbor consumes `oq`** (operator decision 2026-11-08): Rust links the `org-query` crate (imported as `oq_core`) as a Cargo git dependency pinned to a reviewed, published revision. TypeScript runs the `oq` CLI as a subprocess and reads its JSON output (`oq query` emits one JSON value per line; `oq validate` emits one JSON report). Agent Harbor consumes no WASM or TypeScript bindings of `oq`, so no WebAssembly toolchain is part of its build.
+  - TypeScript runs the executable named by an explicit `oqPath` option, else by the `AH_OQ_BIN` environment variable, else `oq` resolved from `PATH`; when none can be started it fails with an error that names all three. `oq` reads files only, so text held in memory is written to a private temporary file that is removed when the call returns or throws. The schema is the caller's explicit path, else `specs/<name>.schema.toml` resolved in the `ah-lib-loader` order (`AH_LIB_OVERLAY_DIR`, then `AH_LIB_DIR`, then the checkout's `ah-lib/`), so an `--ah-lib-overlay` schema applies to the TypeScript readers as it does to `ah lint`. The Agent Harbor dev shell provides `oq` built from the revision `Cargo.lock` pins for `org-query`.
+  - Every packaged `ah` runtime bundles `oq` (operator decision 2026-11-15). It is built from the revision `Cargo.lock` pins for `org-query` and installed in the directory of the `ah` executable: the Nix packages (`ah`, `ah-release`, `agent-harbor`, `agent-harbor-release`), the native Linux packages and portable tarballs (a static musl build), the Electron packages for Linux, macOS and Windows (`resources/cli/`), and the Nix-built macOS app (`Contents/Resources/cli/`). At start, before it starts any other process, `ah` sets `AH_OQ_BIN` to `oq` (`oq.exe` on Windows) in the directory of its executable, or else in the directory of the file a symbolic link to it resolves to, when `AH_OQ_BIN` is unset, empty or only whitespace and that file exists; every process `ah` starts inherits the value, so the TypeScript readers in its workflows and loops find the bundled `oq` with no configuration. An `AH_OQ_BIN` the operator set is never replaced, even when it names a missing file, and without a bundled `oq` nothing is set and `PATH` applies.
   - `js-libs/milestones-file` admits a document by the schema's diagnostics, in this order: `title.missing`, then `sections.execution`, then `sections.required` (skipped when a caller relaxes the prose sections). The first such error is the parse error, carrying the schema's rule ID, line and message. Every other diagnostic is left to `ah lint`, so incomplete plans stay readable to the execution loops.
   - `packages/workflow-sdk/src/manager-journal.ts` mirrors `ah_domain_types::manager_journal`: an entry is parsed exactly when `manager-journal.schema.toml` reports no error, and a schema that cannot be loaded or evaluated is an error, never a verdict on the entry.
 - **Single source of truth across Rust, TypeScript, and agent shell commands**: Title suffixes, required top-level sections (`* Document`, `* Introduction`, and one of `* Milestones`, `* Milestone Index`, `* Milestone Groups`; split detail pages instead require `* Split Milestone Page`, `* Milestone Page` or `* Document`), required `:PROPERTIES:` drawer keys and value patterns/enums (`* Document`: `:next_steps:`, `:last_updated:` `YYYY-MM-DD`, `:current_milestone:` milestone ID, the optional `:manager:` `@<alias>`; `* Introduction`: `:initiative_goals:`, `:related_specs:`; milestone `:status:` in `planned | in_progress | partially_completed | completed | blocked | superseded`, plus the alias `done`), required milestone subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Deliverables`, `Verification`, `Implementation Details`, `Implementation Notes`, `Key Source Files`, `Modules to Study`, `Outstanding Tasks`, `Goal`, `Current Reality`, `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`, `Deferred`, `Deviations`, `Manual steps required`, `Required Test Roots`, `Supplementary verification`), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and the fields of the `*** Verification` and `*** Spec Changes` list entries are declared once in `ah-lib/specs/milestones-file.schema.toml`.
-- **List-entry records**: Both record rules read an entry as Agent Harbor's Rust readers always have, from the heading's raw lines rather than `oq`'s aligned `fields` view: an item spans from its line to the next non-blank line indented no deeper than its bullet, or to two consecutive blank lines, which end an Org list item; the bullet, counter and checkbox are removed from the first line; every line is trimmed and split at its first `:`, and the name is trimmed and lowercased.
+- **List-entry records**: The record rules read an entry as Agent Harbor's Rust readers always have, from the heading's raw lines rather than `oq`'s aligned `fields` view: an item spans from its line to the next non-blank line indented no deeper than its bullet, or to two consecutive blank lines, which end an Org list item; the bullet, counter and checkbox are removed from the first line; every line is trimmed and split at its first `:`, and the name is trimmed and lowercased.
   - `verification.entry` (an error) reads every item of a milestone's first subsection titled exactly `Verification`, nested items and items under its child headings included, whose lines (including nested lists and blocks) carry `test_name`, `file`, `description`, `status`, `vacuity_guard` (alias `anti_vacuity`), `negative_control` (`control_arm`), `falsifying_mutation` (`mutation`, `falsifier`) or `allowed_mocks`; the last line naming a field wins. When no item is an entry, the subsection's lines up to the first line starting with `*` are read as list text (a list inside a literal block). Per entry, in order: a missing `test_name` (nothing else is checked); a missing `description`; a missing `status` or one whose leading token, less trailing `,;:`, is not `pending`, `passing`, `passed`, `failing`, `failed`, `completed`, `done`, `delivered` or `DELIVERED`; an empty high-assurance property. Messages name the `test_name` without one pair of surrounding quotes.
   - `spec-changes.record` (a warning) reads the records the per-entry approval gate reads ([Review Record](#review-record)): each top-level item of every direct subsection whose title starts with `Spec Changes`, in milestones titled `<ID>: <Name>`, numbered across those subsections, with fields from the record's own lines only (nested lists, `#+begin`…`#+end` blocks and a description tag contribute none). It reports the gate's first refusal, with the gate's message: a field named twice, a missing or blank `spec`, `summary`, `commits` or `approval`, or an approval outside the three forms, with the strict calendar date. `pending` is not reported. The message quotes values as the gate's Rust `{:?}` formatting does (`\"`, `\\`, `\t`, and `\u{…}` for control, invisible, space-like and common combining characters); a rarer combining mark or an unassigned or private-use code point in a refused value may be quoted differently. The gate stays the authority on completion. `ah milestone check` and `ah milestone complete` (and so `ah review milestone`) print none of this rule's warnings: their gate 4 judges the records of the milestones it applies to (every completed milestone for `check`, the target for `complete`), and the records of other milestones are left to `ah lint`. Whether the rule stays a warning or becomes an error is an open operator decision.
-- **Document modes and diagnostics**: The schema classifies each file into one of the modes `split-detail` (a `* Milestone Content` section), `refinement-ledger` (`* Document` `:generated_by:` is `ah spec refine`, `ah research refine` or `ah plan refine`), `wiki-root` (`* Milestone Index`, `* Milestone Groups`, or `* Milestones` stubs naming `:milestone_file:`) and `inline`. Its rule IDs are `title.missing`, `title.suffix` (a warning; not applied to split pages), `sections.required`, `sections.execution`, `sections.split-metadata`, `document.properties`, `document.last-updated`, `document.current-milestone`, `document.manager` (a non-empty `:manager:` must be one `@<alias>` token), `introduction.properties`, `milestone.required` (status, then the required subsections, per milestone in document order), `milestone.recommended` (a warning: title format, then unexpected subsections), `sections.prohibited`, and the list-entry record rules `verification.entry` and `spec-changes.record` (a warning). `ah lint` prints the schema's diagnostics with the same lines and messages, in the same order, as before the schema existed (`document.manager` and `spec-changes.record` are the rules added with it), each followed by its rule ID in brackets (`[ERROR] Line:9: Document section missing required property: :next_steps:  [document.properties]`); `verification.entry` diagnostics are printed in their entry's place among the Rust Verification rules, after the entry's uniqueness error.
+  - `deliverables.addressed` (an error) reads each checkbox item, nested items included, of every milestone's direct subsection titled exactly `Deliverables`. Its `addressed:` line is a line of the item's own paragraph (not of a nested item or a block) whose trimmed text starts with `addressed:`. Per item, in order, it reports: an `addressed:` line on a `[ ]` or `[-]` item; a second `addressed:` line; a leading token, less a trailing `,;:`, other than `finding` or `not-applicable`; a missing or malformed `(decided <YYYY-MM-DD> by <decider>)`, with the strict calendar date of `spec-changes.record`, or a decider that is empty, contains `)`, starts with `@`, or is the bare word `operator`; and an empty reason. Gate 2 of `ah milestone check` and `ah milestone complete` parses the same grammar and refuses on the same conditions, with the same messages. A differential test keeps the two in agreement, as one already does for `spec-changes.record`.
+- **Document modes and diagnostics**: The schema classifies each file into one of the modes `split-detail` (a `* Milestone Content` section), `refinement-ledger` (`* Document` `:generated_by:` is `ah spec refine`, `ah research refine` or `ah plan refine`), `wiki-root` (`* Milestone Index`, `* Milestone Groups`, or `* Milestones` stubs naming `:milestone_file:`) and `inline`. Its rule IDs are `title.missing`, `title.suffix` (a warning; not applied to split pages), `sections.required`, `sections.execution`, `sections.split-metadata`, `document.properties`, `document.last-updated`, `document.current-milestone`, `document.manager` (a non-empty `:manager:` must be one `@<alias>` token), `introduction.properties`, `milestone.required` (status, then the required subsections, per milestone in document order), `milestone.recommended` (a warning: title format, then unexpected subsections), `sections.prohibited`, and the list-entry record rules `verification.entry`, `spec-changes.record` (a warning) and `deliverables.addressed`. `ah lint` prints the schema's diagnostics with the same lines and messages, in the same order, as before the schema existed (`document.manager` and `spec-changes.record` are the rules added with it), each followed by its rule ID in brackets (`[ERROR] Line:9: Document section missing required property: :next_steps:  [document.properties]`); `verification.entry` diagnostics are printed in their entry's place among the Rust Verification rules, after the entry's uniqueness error.
 - **Agent Harbor policy outside the schema**: The `#+PROPERTY:` prohibition is evaluated by `ah lint` over `oq`'s keyword data for the document preamble, with Agent Harbor's literal-example exemption: a keyword inside an Org block (`#+begin_…` to `#+end_…`) or a fenced Markdown example (an opening ` ``` ` line up to a closing line that is exactly ` ``` `) is not reported, and a keyword after a closed fence is. `oq` itself is never asked to mask Markdown or to change Org heading semantics. Verification pointer classification and uniqueness, Verification pointer resolution (`--check-tests`) and Key Source Files existence (`--check-paths`) also remain `ah lint` rules.
 - **Workspace extensibility without recompiling Rust**: Because `ah-lib/specs/milestones-file.schema.toml` is loaded through `ah-lib-loader` and passed to `oq`, a workspace or `--ah-lib-overlay` can declare additional project-specific properties or subsection prefixes without modifying or recompiling `ah-cli`. A malformed overlay schema is a configuration error that fails `ah lint` before any file is judged.
 
@@ -1060,6 +1157,7 @@ Rather than hardcoding Org parsers and structural lint arrays inside Agent Harbo
 4. Each milestone has required subsections (Deliverables, Verification)
 5. No superfluous sections exist
 6. `*** Spec Changes` entries have `spec`, `summary`, `commits` and `approval`, and `approval` uses one of its three forms (schema rule `spec-changes.record`; a warning, the per-entry approval gate refuses completion)
+7. Every `addressed:` line in a deliverable row is on a ticked row, is the row's only one, and has a known status, a well-formed `(decided <date> by <decider>)` and a non-empty reason ([Deliverable Rows](#deliverable-rows); schema rule `deliverables.addressed`, an error, in every milestone whatever its status)
 
 #### Test Name Validation
 
@@ -1129,6 +1227,30 @@ ah milestone complete M2
 ```
 
 This complements `ah milestone check` (which only _checks_ and never writes).
+
+**Deliverable completeness (gate 2)** applies to every completed milestone for
+`check` and to the target for `complete`. It passes when every deliverable row
+is ticked and every `addressed:` line is well formed
+([Deliverable Rows](#deliverable-rows)). A row with an alternative status counts
+as addressed. It never counts as implemented, and it is never silent: for each
+judged milestone that has such rows, the gate prints them after its PASS or
+FAIL line, one per row, in document order:
+
+```text
+  [2/4] Deliverable completeness... PASS
+    VMP-M8 addressed, not implemented: 1
+      not-applicable (decided 2026-11-18 by Zahary Karadjov): If no key is provided, the milestone is closed as skipped with that reason. ...
+        reason: the operator provided the Gemini API key and the bench ran, so the no-key branch did not arise
+```
+
+Each listed row shows its status, its decision, the first line of its text
+(after the checkbox) and its reason. A failing gate prints the list too, after
+the rows that failed it (unticked rows, then malformed `addressed:` lines,
+each naming the milestone and the row). `ah milestone complete` requires
+nothing beyond gate 2 for these rows. When it closes the milestone, its final
+line adds the count, e.g. ``All gates passed. Milestone VMP-M8 status set to
+`completed` (1 deliverable addressed, not implemented).``
+
 Every orchestrator — fixed loop, Manager-assisted, or fully agent-driven — should
 use `ah milestone complete` as the enforced boundary gate, because agents given
 only prompt instructions routinely forget to update the milestone file correctly.

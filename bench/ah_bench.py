@@ -46,6 +46,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
+# The bench snapshots and mounts the test filesystems through this checkout's
+# per-worktree test snapshots daemon, so it selects that daemon for itself and
+# every `ah` it starts: the dev shell does not
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md § "Development Mode").
+os.environ["AH_DEV_MODE"] = "1"
+
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR))
 

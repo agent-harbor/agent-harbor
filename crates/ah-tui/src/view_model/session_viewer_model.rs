@@ -265,6 +265,9 @@ pub enum SessionViewerMouseAction {
     /// Click on the cost or the spending-rate segment: open the cost popup
     /// (SVSB-AREQ6, SVSB-AREQ10).
     OpenCostPopup,
+    /// Click on the leader-mode row's version item: end leader mode and open
+    /// the version popup (SVSB-AREQ12, § The version item).
+    OpenVersionPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
@@ -292,9 +295,34 @@ pub struct LiveStatusRow {
     /// While leader mode is active: the followers that replace the whole row,
     /// in order, truncated from the right to fit.
     pub leader_followers: Option<Vec<String>>,
+    /// While leader mode is active: the version the leader-mode row's
+    /// version item shows at its right end, the local Agent Harbor version
+    /// without its build metadata (`specs/Session-Viewer-Status-Bar.md`
+    /// § The version item).
+    pub version_item: Option<String>,
     /// The inbox item count while an inbox source is attached: the `N` of the
     /// clickable `‹ N ›` segment.
     pub inbox_count: Option<usize>,
+}
+
+/// What the `.ahr` replay viewer's status row shows of its leader
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9,
+/// `specs/Session-Viewer-Status-Bar.md` § Layout and § Leader mode). Set by
+/// the replay viewer before every render. Unlike [`LiveStatusRow`] it keeps
+/// the row on the post-record template, where the `{leader}` widget draws
+/// the caption.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayLeaderRow {
+    /// The caption's forms, widest first (`Ctrl+6 to execute AH commands`,
+    /// `Ctrl+6 AH commands`, `Ctrl+6`); empty when the leader has no
+    /// binding. A click on the caption enters leader mode.
+    pub captions: Vec<String>,
+    /// While leader mode is active: the replay viewer's followers
+    /// (`c Context`, `$ Cost`, `Esc Cancel`), which replace the whole row.
+    pub leader_followers: Option<Vec<String>>,
+    /// While leader mode is active: the version item's version, as for the
+    /// live recorder's row.
+    pub version_item: Option<String>,
 }
 
 /// UI messages for the SessionViewer interface
@@ -572,6 +600,11 @@ pub struct SessionViewerViewModel {
     /// followers, inbox segment); `None` elsewhere.
     pub live_status: Option<LiveStatusRow>,
 
+    /// The `.ahr` replay viewer's leader caption and leader-mode row
+    /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ9); `None` in every other
+    /// view. The row stays laid out from the post-record template.
+    pub replay_leader: Option<ReplayLeaderRow>,
+
     /// The live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
     /// guarantees"), e.g. `agent not reading input (12.0 KiB held)`, shown at
     /// the left of the status row while the relay is degraded. `None` otherwise.
@@ -773,6 +806,7 @@ impl SessionViewerViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             live_status: None,
+            replay_leader: None,
             relay_notice: None,
             moment_notice: None,
             link_spans: Vec::new(),

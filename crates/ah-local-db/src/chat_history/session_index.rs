@@ -517,18 +517,33 @@ pub struct SessionIndexDocument {
 /// An entry rendered, sealed and tokenized, ready to be written
 /// ([`EncryptedChatHistoryStore::prepare_session_index`]).
 pub struct PreparedSessionIndex {
-    org_id: String,
-    session_id: String,
-    payload: ChatConversationPayload,
-    sealed: SealedEntry,
-    tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
-    source_seq: i64,
+    pub(crate) org_id: String,
+    pub(crate) session_id: String,
+    pub(crate) payload: ChatConversationPayload,
+    /// The SDS8 store's sealed row; `None` for an entry the SDS3 store
+    /// prepared, which it frames when it writes.
+    pub(crate) sealed: Option<SealedEntry>,
+    /// The SDS8 store's keyed tokens.
+    pub(crate) tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
+    /// The SDS3 store's tokens, in the clear inside `history.sqlite`.
+    pub(crate) plain_tokens: Vec<(BlindTokenKind, String)>,
+    pub(crate) source_seq: i64,
 }
 
 impl PreparedSessionIndex {
     /// The blind-index rows the entry has (its distinct tokens).
     pub fn token_count(&self) -> usize {
-        self.tokens.len()
+        self.tokens.len() + self.plain_tokens.len()
+    }
+
+    /// The SDS8 store's sealed row, or the error of an entry another store
+    /// prepared.
+    fn sealed(&self) -> ChatHistoryResult<&SealedEntry> {
+        self.sealed.as_ref().ok_or_else(|| {
+            ChatHistoryError::InvalidArgument(
+                "this entry was prepared by another chat-session store".to_string(),
+            )
+        })
     }
 
     /// The turns the entry holds.
@@ -780,15 +795,15 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 /// A query, prepared once per search.
-struct QueryPlan {
+pub(crate) struct QueryPlan {
     /// The whole query, normalized.
-    phrase: String,
+    pub(crate) phrase: String,
     /// Its words, as the blind index tokenizes them.
     words: Vec<String>,
 }
 
 impl QueryPlan {
-    fn new(query: &str) -> Self {
+    pub(crate) fn new(query: &str) -> Self {
         let mut words = tokenize_words(query);
         let mut seen = BTreeSet::new();
         words.retain(|w| seen.insert(w.clone()));
@@ -975,6 +990,19 @@ fn session_index_tokens<'a>(
     title: &str,
     texts: impl IntoIterator<Item = &'a str>,
 ) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
+    session_index_plain_tokens(title, texts)
+        .into_iter()
+        .map(|(kind, token)| (compute_blind_token(key, kind, &token), kind))
+        .collect()
+}
+
+/// The tokens [`session_index_tokens`] keys, in the clear and in its order:
+/// what the SDS3 store keeps inside the page-encrypted `history.sqlite`
+/// (`crate::history::fts_session_index`).
+pub(crate) fn session_index_plain_tokens<'a>(
+    title: &str,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Vec<(BlindTokenKind, String)> {
     let mut title_words = BTreeSet::new();
     let mut words = BTreeSet::new();
     let mut trigrams = BTreeSet::new();
@@ -999,24 +1027,9 @@ fn session_index_tokens<'a>(
         }
     }
     let mut tokens = Vec::with_capacity(title_words.len() + words.len() + trigrams.len());
-    for word in &title_words {
-        tokens.push((
-            compute_blind_token(key, BlindTokenKind::TitleWord, word),
-            BlindTokenKind::TitleWord,
-        ));
-    }
-    for word in &words {
-        tokens.push((
-            compute_blind_token(key, BlindTokenKind::Word, word),
-            BlindTokenKind::Word,
-        ));
-    }
-    for tri in &trigrams {
-        tokens.push((
-            compute_blind_token(key, BlindTokenKind::Trigram, tri),
-            BlindTokenKind::Trigram,
-        ));
-    }
+    tokens.extend(title_words.into_iter().map(|w| (BlindTokenKind::TitleWord, w)));
+    tokens.extend(words.into_iter().map(|w| (BlindTokenKind::Word, w)));
+    tokens.extend(trigrams.into_iter().map(|t| (BlindTokenKind::Trigram, t)));
     tokens
 }
 
@@ -1027,20 +1040,23 @@ fn query_tokens(
     key: &SymmetricKey,
     plan: &QueryPlan,
 ) -> Option<Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>> {
+    let probes: BTreeSet<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> = query_plain_tokens(plan)?
+        .into_iter()
+        .map(|(kind, token)| (compute_blind_token(key, kind, &token), kind))
+        .collect();
+    Some(probes.into_iter().collect())
+}
+
+/// The probes [`query_tokens`] keys, in the clear, distinct.
+pub(crate) fn query_plain_tokens(plan: &QueryPlan) -> Option<Vec<(BlindTokenKind, String)>> {
     let mut probes = BTreeSet::new();
     for word in &plan.words {
         let trigrams = extract_word_trigrams(word);
         if trigrams.is_empty() {
-            probes.insert((
-                compute_blind_token(key, BlindTokenKind::Word, word),
-                BlindTokenKind::Word,
-            ));
+            probes.insert((BlindTokenKind::Word, word.clone()));
         }
         for tri in trigrams {
-            probes.insert((
-                compute_blind_token(key, BlindTokenKind::Trigram, &tri),
-                BlindTokenKind::Trigram,
-            ));
+            probes.insert((BlindTokenKind::Trigram, tri));
         }
     }
     (!probes.is_empty()).then(|| probes.into_iter().collect())
@@ -1097,12 +1113,7 @@ impl EncryptedChatHistoryStore {
         &self,
         doc: &SessionIndexDocument,
     ) -> ChatHistoryResult<PreparedSessionIndex> {
-        let mut builder = EntryBuilder::new(doc.metadata.clone());
-        builder.add_urls(&doc.urls);
-        for entry in &doc.entries {
-            builder.push(entry);
-        }
-        let payload = builder.finish();
+        let payload = entry_payload(doc);
         let sealed = self.seal_entry(&doc.session_id, &doc.metadata.agent, &payload)?;
         let tokens = session_index_tokens(
             self.keys.blind_index_key(),
@@ -1113,8 +1124,9 @@ impl EncryptedChatHistoryStore {
             org_id: doc.org_id.clone(),
             session_id: doc.session_id.clone(),
             payload,
-            sealed,
+            sealed: Some(sealed),
             tokens,
+            plain_tokens: Vec::new(),
             source_seq: doc.source_seq,
         })
     }
@@ -1197,7 +1209,7 @@ impl EncryptedChatHistoryStore {
                 org_id,
                 session_id,
                 &prepared.payload,
-                &prepared.sealed,
+                prepared.sealed()?,
                 PENDING_SOURCE_SEQ,
                 None,
             )
@@ -1234,7 +1246,7 @@ impl EncryptedChatHistoryStore {
             .bind(prepared.source_seq)
             .bind(session_id)
             .bind(org_id)
-            .bind(&prepared.sealed.content_hash)
+            .bind(&prepared.sealed()?.content_hash)
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
@@ -1252,7 +1264,7 @@ impl EncryptedChatHistoryStore {
             &prepared.org_id,
             &prepared.session_id,
             &prepared.payload,
-            &prepared.sealed,
+            prepared.sealed()?,
             prepared.source_seq,
             None,
         )
@@ -1359,41 +1371,19 @@ impl EncryptedChatHistoryStore {
         let stored = self.decrypt_session_row(&stored_row.row)?;
         let content_hash = stored_row.content_hash.clone();
         let stored_seq = stored_row.source_seq;
-        let mut builder = EntryBuilder::resume(&stored);
-        let before = builder.text_turns();
-        builder.metadata.merge_from(&append.metadata);
-        builder.add_urls(&append.urls);
-        let mut new_texts: Vec<String> = Vec::new();
-        for entry in &append.entries {
-            if let (Some(idx), Some(last)) = (entry.event_idx, builder.last_event_idx) {
-                if idx <= last {
-                    continue;
-                }
-            }
-            if let Some(text) = builder.push(entry) {
-                new_texts.push(text);
-            }
-        }
-        let added = builder.text_turns() - before;
-        let payload = builder.finish();
+        let (payload, texts, added, source_seq) = append_payload(append, &stored, stored_seq);
         let sealed = self.seal_entry(
             &append.session_id,
             &payload_agent(&payload, &stored),
             &payload,
         )?;
-        // The new text's tokens, and the rewritten metadata, pull request and
-        // URL turns'; tokens already present are kept.
-        let mut texts: Vec<&str> = new_texts.iter().map(String::as_str).collect();
-        for turn in payload.turns.iter().take(FIRST_EVENT_TURN as usize) {
-            texts.push(&turn.content);
-        }
-        let tokens = session_index_tokens(self.keys.blind_index_key(), &payload.title, texts);
+        let tokens = session_index_tokens(
+            self.keys.blind_index_key(),
+            &payload.title,
+            texts.iter().map(String::as_str),
+        );
         Ok(PreparedSessionIndexAppend {
-            source_seq: if stored_seq == PENDING_SOURCE_SEQ {
-                PENDING_SOURCE_SEQ
-            } else {
-                append.source_seq.max(stored_seq)
-            },
+            source_seq,
             payload,
             sealed,
             expected_hash: content_hash,
@@ -1582,52 +1572,24 @@ impl EncryptedChatHistoryStore {
         if plan.phrase.is_empty() {
             return Ok(SessionIndexSearch::default());
         }
-        let (rows, truncated) = match query_tokens(self.keys.blind_index_key(), &plan) {
-            Some(probes) => {
-                let ids = candidate_ids(conn, org_id, &probes).await?;
-                load_entries(conn, org_id, &ids, SESSION_SEARCH_MAX_CANDIDATES).await?
-            }
-            None => (
-                recent_entries(conn, org_id, SESSION_SEARCH_SCAN_WITHOUT_TOKENS).await?,
-                false,
-            ),
-        };
-        let mut hits = Vec::new();
-        let candidates = rows.len();
-        for row in &rows {
-            let session = self.decrypt_session_row(row)?;
-            if let Some(agent) = &query.agent {
-                if &session.provider != agent {
-                    continue;
+        let (rows, truncated): (Vec<sqlx::any::AnyRow>, bool) =
+            match query_tokens(self.keys.blind_index_key(), &plan) {
+                Some(probes) => {
+                    let ids = candidate_ids(conn, org_id, &probes).await?;
+                    load_entries(conn, org_id, &ids, SESSION_SEARCH_MAX_CANDIDATES).await?
                 }
-            }
-            let Some(found) = best_match(&session, &plan) else {
-                continue;
+                None => (
+                    recent_entries(conn, org_id, SESSION_SEARCH_SCAN_WITHOUT_TOKENS).await?,
+                    false,
+                ),
             };
-            hits.push(SessionIndexHit {
-                session_id: session.session_id.clone(),
-                score: score(&found),
-                tier: found.tier,
-                phrase: found.phrase,
-                matched_turn_index: found.turn_index,
-                matched_kind: found.kind,
-                snippet: snippet_around(&found.snippet_source, plan.needle(), SNIPPET_CHARS),
-                metadata: SessionIndexMetadata::read_back(&session),
-            });
-        }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    parse_chat_timestamp(&b.metadata.updated_at)
-                        .cmp(&parse_chat_timestamp(&a.metadata.updated_at))
-                })
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
-        hits.truncate(query.limit.max(1));
+        let candidates = rows.len();
+        let sessions = rows
+            .iter()
+            .map(|row| self.decrypt_session_row(row))
+            .collect::<ChatHistoryResult<Vec<_>>>()?;
         Ok(SessionIndexSearch {
-            hits,
+            hits: rank_session_hits(sessions, &plan, query),
             candidates,
             truncated,
         })
@@ -1652,52 +1614,7 @@ impl EncryptedChatHistoryStore {
         let Some((session, _, _)) = self.read_entry(conn, org_id, session_id).await? else {
             return Ok(None);
         };
-        let plan = QueryPlan::new(query.trim());
-        let kinds = turn_kinds(&session);
-        let turns = &session.payload.turns;
-        let mut matches = Vec::new();
-        for (i, turn) in turns.iter().enumerate() {
-            if plan.phrase.is_empty() {
-                break;
-            }
-            if let Some(phrase) = plan.match_text(&normalize_for_match(&turn.content)) {
-                matches.push((i, phrase));
-            }
-        }
-        let windows = matches
-            .iter()
-            .take(max_windows.max(1))
-            .map(|&(i, phrase)| {
-                let start = i.saturating_sub(context);
-                let end = (i + context + 1).min(turns.len());
-                SessionExcerptWindow {
-                    matched_turn_index: turns[i].turn_index,
-                    tier: kinds[i].tier(),
-                    phrase,
-                    turns: (start..end)
-                        .map(|j| SessionExcerptTurn {
-                            turn_index: turns[j].turn_index,
-                            kind: kinds[j],
-                            created_at: turns[j].created_at.clone(),
-                            text: if j == i {
-                                snippet_around(&turns[j].content, plan.needle(), 3 * SNIPPET_CHARS)
-                            } else {
-                                truncate_chars(
-                                    &collapse_whitespace(&turns[j].content),
-                                    SNIPPET_CHARS,
-                                )
-                            },
-                            matched: j == i,
-                        })
-                        .collect(),
-                }
-            })
-            .collect();
-        Ok(Some(SessionIndexExcerpt {
-            metadata: SessionIndexMetadata::read_back(&session),
-            total_matches: matches.len(),
-            windows,
-        }))
+        Ok(Some(excerpt_of(&session, query, context, max_windows)))
     }
 
     /// Read the entry of `session_id` in `org_id` with its content hash and
@@ -1727,16 +1644,7 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<SealedEntry> {
         let payload_json = serde_json::to_vec(payload)?;
         let content_hash = hmac_sha256(self.keys.payload_aead_key().as_bytes(), &payload_json);
-        let summary = ChatSessionSummary {
-            title: payload.title.clone(),
-            preview_snippet: payload
-                .turns
-                .first()
-                .map(|t| truncate_chars(&t.content, 160))
-                .unwrap_or_default(),
-            model: payload.model.clone(),
-            tags: Vec::new(),
-        };
+        let summary = entry_summary(payload);
         let summary_json = serde_json::to_vec(&summary)?;
         let dek = self.keys.conversation_dek(session_id);
         let cipher = ChatAeadCipher::Aes256Gcm;
@@ -1885,6 +1793,182 @@ impl EncryptedChatHistoryStore {
     }
 }
 
+/// The ranked hits among `sessions` (the decoded candidate entries) for
+/// `query`: shared by the SDS8 and SDS3 stores.
+pub(crate) fn rank_session_hits(
+    sessions: Vec<DecryptedChatSession>,
+    plan: &QueryPlan,
+    query: &SessionIndexQuery,
+) -> Vec<SessionIndexHit> {
+    let mut hits = Vec::new();
+    for session in &sessions {
+        if let Some(agent) = &query.agent {
+            if &session.provider != agent {
+                continue;
+            }
+        }
+        let Some(found) = best_match(session, plan) else {
+            continue;
+        };
+        hits.push(SessionIndexHit {
+            session_id: session.session_id.clone(),
+            score: score(&found),
+            tier: found.tier,
+            phrase: found.phrase,
+            matched_turn_index: found.turn_index,
+            matched_kind: found.kind,
+            snippet: snippet_around(&found.snippet_source, plan.needle(), SNIPPET_CHARS),
+            metadata: SessionIndexMetadata::read_back(session),
+        });
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                parse_chat_timestamp(&b.metadata.updated_at)
+                    .cmp(&parse_chat_timestamp(&a.metadata.updated_at))
+            })
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    hits.truncate(query.limit.max(1));
+    hits
+}
+
+/// The excerpt of `session` around `query` (see
+/// [`EncryptedChatHistoryStore::session_index_excerpt`]).
+pub(crate) fn excerpt_of(
+    session: &DecryptedChatSession,
+    query: &str,
+    context: usize,
+    max_windows: usize,
+) -> SessionIndexExcerpt {
+    let plan = QueryPlan::new(query.trim());
+    let kinds = turn_kinds(session);
+    let turns = &session.payload.turns;
+    let mut matches = Vec::new();
+    for (i, turn) in turns.iter().enumerate() {
+        if plan.phrase.is_empty() {
+            break;
+        }
+        if let Some(phrase) = plan.match_text(&normalize_for_match(&turn.content)) {
+            matches.push((i, phrase));
+        }
+    }
+    let windows = matches
+        .iter()
+        .take(max_windows.max(1))
+        .map(|&(i, phrase)| {
+            let start = i.saturating_sub(context);
+            let end = (i + context + 1).min(turns.len());
+            SessionExcerptWindow {
+                matched_turn_index: turns[i].turn_index,
+                tier: kinds[i].tier(),
+                phrase,
+                turns: (start..end)
+                    .map(|j| SessionExcerptTurn {
+                        turn_index: turns[j].turn_index,
+                        kind: kinds[j],
+                        created_at: turns[j].created_at.clone(),
+                        text: if j == i {
+                            snippet_around(&turns[j].content, plan.needle(), 3 * SNIPPET_CHARS)
+                        } else {
+                            truncate_chars(&collapse_whitespace(&turns[j].content), SNIPPET_CHARS)
+                        },
+                        matched: j == i,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    SessionIndexExcerpt {
+        metadata: SessionIndexMetadata::read_back(session),
+        total_matches: matches.len(),
+        windows,
+    }
+}
+
+/// The entry payload a document renders to (turns, kinds, metadata).
+pub(crate) fn entry_payload(doc: &SessionIndexDocument) -> ChatConversationPayload {
+    let mut builder = EntryBuilder::new(doc.metadata.clone());
+    builder.add_urls(&doc.urls);
+    for entry in &doc.entries {
+        builder.push(entry);
+    }
+    builder.finish()
+}
+
+/// The summary an entry is stored with: its title, its first turn's first
+/// 160 characters and its model.
+pub(crate) fn entry_summary(payload: &ChatConversationPayload) -> ChatSessionSummary {
+    ChatSessionSummary {
+        title: payload.title.clone(),
+        preview_snippet: payload
+            .turns
+            .first()
+            .map(|t| truncate_chars(&t.content, 160))
+            .unwrap_or_default(),
+        model: payload.model.clone(),
+        tags: Vec::new(),
+    }
+}
+
+/// What an append writes back to the entry `stored` (recording sequence
+/// `stored_seq`): the payload with the new events, the texts whose tokens
+/// the index must gain, how many text turns it adds, and the sequence the
+/// written entry covers. Shared by the SDS8 and SDS3 stores.
+pub(crate) fn append_payload(
+    append: &SessionIndexAppend,
+    stored: &DecryptedChatSession,
+    stored_seq: i64,
+) -> (ChatConversationPayload, Vec<String>, usize, i64) {
+    let mut builder = EntryBuilder::resume(stored);
+    let before = builder.text_turns();
+    builder.metadata.merge_from(&append.metadata);
+    builder.add_urls(&append.urls);
+    let mut new_texts: Vec<String> = Vec::new();
+    for entry in &append.entries {
+        if let (Some(idx), Some(last)) = (entry.event_idx, builder.last_event_idx) {
+            if idx <= last {
+                continue;
+            }
+        }
+        if let Some(text) = builder.push(entry) {
+            new_texts.push(text);
+        }
+    }
+    let added = builder.text_turns() - before;
+    let payload = builder.finish();
+    // The new text's tokens, and the rewritten metadata, pull request and
+    // URL turns'; tokens already present are kept.
+    let mut texts = new_texts;
+    for turn in payload.turns.iter().take(FIRST_EVENT_TURN as usize) {
+        texts.push(turn.content.clone());
+    }
+    let source_seq = if stored_seq == PENDING_SOURCE_SEQ {
+        PENDING_SOURCE_SEQ
+    } else {
+        append.source_seq.max(stored_seq)
+    };
+    (payload, texts, added, source_seq)
+}
+
+/// The provider an appended entry is written under (see [`payload_agent`]).
+pub(crate) fn appended_agent(
+    payload: &ChatConversationPayload,
+    stored: &DecryptedChatSession,
+) -> String {
+    payload_agent(payload, stored)
+}
+
+/// The created/updated times an entry row carries (see [`payload_time`]).
+pub(crate) fn entry_times(payload: &ChatConversationPayload) -> (String, String) {
+    (
+        payload_time(payload, "created_at"),
+        payload_time(payload, "updated_at"),
+    )
+}
+
 /// The sealed row of an entry as read, not yet decrypted
 /// ([`read_entry_row`]).
 struct StoredEntryRow {
@@ -1945,7 +2029,7 @@ struct PreparedSessionIndexAppend {
 }
 
 /// An entry sealed for writing.
-struct SealedEntry {
+pub(crate) struct SealedEntry {
     provider: String,
     content_hash: Vec<u8>,
     summary_blob: Vec<u8>,

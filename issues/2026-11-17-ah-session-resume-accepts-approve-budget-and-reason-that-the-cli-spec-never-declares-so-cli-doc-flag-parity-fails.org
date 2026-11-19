@@ -1,0 +1,56 @@
+#+TITLE: =ah session resume= accepts =--approve-budget= and =--reason=, which =specs/CLI/session.md= never declares, so the =cli_doc_flag_parity= flag test fails on =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor @ e97969e1d3 (agents @ 352b74077f merged)
+  :area: specs/CLI/session.md, crates/ah-cli/src/session_cmd.rs, crates/ah-cli/tests/cli_doc_flag_parity.rs
+  :END:
+
+* Observed
+
+  =every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented=
+  in =crates/ah-cli/tests/cli_doc_flag_parity.rs= fails with, besides the
+  =ah session attach= half already recorded in
+  =issues/2026-11-12-the-session-attach-spec-declares-the-hidden-viewer-upgrade-flags-so-cli-doc-flag-parity-fails.org=:
+
+  #+begin_example
+  `ah session resume`: the binary accepts ["--approve-budget", "--reason"] and the spec's block never declares them. Document them, or take them off the command.
+  #+end_example
+
+  Both flags were added by =863b1ce352= (=feat(spend): approve a tripped budget
+  ceiling and resume its sessions (M5 round B)=), which gives
+  =ah session resume <id> --approve-budget <delta> [--reason]= and does not add
+  them to the =ah session resume= block of =specs/CLI/session.md=. The flag
+  grammar is specified only in =specs/Spend-Circuit-Breakers.md= (lines 67, 119
+  and 463 mention =--approve-budget +$50=).
+
+* Expected
+
+  The flag test passes on =agents=: every flag a command accepts is declared in
+  that command's fenced block of the CLI spec (the test's rule 2, "accepted ⇒
+  documented").
+
+* Evidence
+
+  - Measured on home-pc, 2026-11-17, in the VMP account-pin landing checkout
+    (=~/ah/vmp-land/agent-harbor=), at =0927139d35= before merging
+    =origin/agents= and again at the merge =e97969e1d3=: =cargo nextest run -p
+    ah-cli -E 'binary(cli_doc_flag_parity)'= fails with the message above (and
+    the attach half). The landing touches neither =session_cmd.rs= nor
+    =specs/CLI/session.md=.
+  - =git grep approve-budget -- specs/CLI= finds nothing.
+
+* Suggested direction
+
+  Add =--approve-budget <DELTA>= and =--reason <TEXT>= to the =ah session
+  resume= OPTIONS block of =specs/CLI/session.md=, with the delta grammar of
+  =specs/Spend-Circuit-Breakers.md=, in the Spend-Circuit-Breakers campaign
+  that owns the flags.
+
+* Related
+
+  - =issues/2026-11-12-the-session-attach-spec-declares-the-hidden-viewer-upgrade-flags-so-cli-doc-flag-parity-fails.org=
+    (the other half of the same test failure, still open).
+  - =specs/Spend-Circuit-Breakers.md= (M5 round B, budget approval).

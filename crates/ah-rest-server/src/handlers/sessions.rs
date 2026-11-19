@@ -71,8 +71,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
-#[cfg(not(target_os = "linux"))]
-use std::process::Command;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
@@ -355,10 +353,13 @@ const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
 /// on, for its remote proxy's usage records (LRC-AREQ1): the event stream, the
 /// context breakdown, and the usage summary and its stream, which are computed
 /// from those same records (`specs/REST-Service/API.md` § Session Usage
-/// Summary).
-const PROXY_USAGE_ROUTES: [&str; 4] = [
+/// Summary). The operator's account switch is admitted the same way: the
+/// remote proxy that holds the session's capture session performs it, and the
+/// handler authorizes it itself ([`super::account_switch`]).
+const PROXY_USAGE_ROUTES: [&str; 5] = [
     "/sessions/:id/events",
     CONTEXT_BREAKDOWN_ROUTE,
+    "/sessions/:id/account-switch",
     "/sessions/:id/usage-summary",
     "/sessions/:id/usage-summary/stream",
 ];
@@ -416,40 +417,83 @@ async fn session_row_exists_in_org(
 /// direct session, which has no task, the user its first registration was
 /// authenticated as; `None` when none is recorded), or `None` when it holds
 /// no row for it there (LRC-AREQ1: the remote proxy's usage records of a
-/// session with a row are its launcher's alone).
+/// session with a row are its launcher's alone). One statement: see
+/// [`session_launchers_in_org`].
 pub(crate) async fn session_launcher_in_org(
     state: &AppState,
     org_id: &str,
     session_id: &str,
 ) -> ServerResult<Option<Option<String>>> {
-    if !session_row_exists_in_org(state, org_id, session_id).await? {
-        return Ok(None);
+    // Boxed: the event stream handler awaits this, and its future sits on
+    // every stream request's stack, which a debug build's test thread
+    // barely holds (see `is_proxy_usage_route`); the lookup's database
+    // futures stay on the heap.
+    Ok(
+        Box::pin(session_launchers_in_org(state, org_id, &[session_id]))
+            .await?
+            .remove(session_id),
+    )
+}
+
+/// [`session_launcher_in_org`] for many sessions at once: the launcher on
+/// record of each of `session_ids` the hub holds a row for in organization
+/// `org_id`, keyed by session id; a session with no row there is absent.
+///
+/// The database answers in one statement for up to
+/// [`ah_local_db::SESSION_LAUNCHERS_CHUNK`] sessions, each table reached by
+/// its key (`ah_local_db::session_launchers_on`), in the organization's
+/// tenant read transaction on the database's read pool
+/// (`Database::begin_tenant_read_tx`). The remote proxy's usage post asks
+/// this for every session of its batch, and it must answer well within the
+/// proxy's 10-second timeout while the hub is busy writing
+/// (`specs/REST-Service/API.md` `POST /api/v1/llm-proxy/usage`, "The hub
+/// answers in time"): on the shared pool it queued behind writers that held
+/// every connection while they waited for SQLite's write lock. The direct-session registrations are
+/// joined only off a multi-tenant server: only a single-user server keeps
+/// them, and a hosted deployment's serving role has no authority on that
+/// table. A session the session store holds without a database row (its
+/// cache-before-DB window) has a row with no launcher on record, as when its
+/// row exists and records none; only the ids the statement did not find are
+/// asked of the store, which answers those from memory.
+pub(crate) async fn session_launchers_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_ids: &[&str],
+) -> ServerResult<HashMap<String, Option<String>>> {
+    let unavailable = |error: &dyn std::fmt::Display| {
+        tracing::error!(org_id, error = %error, "failed to read the sessions' launchers");
+        ServerError::Internal("Session launcher lookup is unavailable".to_string())
+    };
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
     }
-    let launcher = ah_local_db::LlmProxyStore::new(state.db.pool())
-        .session_launcher(session_id)
+    let direct_sessions = !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let mut tx = state
+        .db
+        .begin_tenant_read_tx(org_id)
         .await
-        .map_err(|error| {
-            tracing::error!(session_id, error = %error, "failed to read the session's launcher");
-            ServerError::Internal("Session launcher lookup is unavailable".to_string())
-        })?;
-    let launcher = launcher.flatten();
-    // A direct session has no task (`PUT /api/v1/sessions/{id}/direct`): its
-    // registration recorded its launcher. It is read separately, through the
-    // single-user-only route's own store, never joined into the query above:
-    // a hosted deployment's serving role has no authority on that table.
-    if launcher.is_none() {
-        if let Some(direct) =
-            crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id)
-                .await?
-        {
-            return Ok(Some(
-                direct.launcher_user_id.filter(|user| !user.trim().is_empty()),
-            ));
+        .map_err(|error| unavailable(&error))?;
+    let mut launchers =
+        ah_local_db::session_launchers_on(tx.as_mut(), org_id, session_ids, direct_sessions)
+            .await
+            .map_err(|error| unavailable(&error))?;
+    tx.commit().await.map_err(|error| unavailable(&error))?;
+    let without_row: Vec<&str> =
+        session_ids.iter().copied().filter(|id| !launchers.contains_key(*id)).collect();
+    if !without_row.is_empty() {
+        let held = state
+            .session_store
+            .unpersisted_sessions_for_tenant(&without_row, org_id, allow_unscoped_sessions(state))
+            .await
+            .map_err(|error| {
+                tracing::error!(org_id, error = %error, "failed to resolve session ownership");
+                ServerError::Internal("Session ownership authorization is unavailable".to_string())
+            })?;
+        for session_id in held {
+            launchers.insert(session_id, None);
         }
     }
-    // A row the session store sees but the database records no launcher for
-    // is nobody's to post for (unless the deployment's users carry no id).
-    Ok(Some(launcher))
+    Ok(launchers)
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
@@ -1483,6 +1527,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1733,6 +1778,12 @@ fn event_label(event: &SessionEvent) -> String {
             event.forge_kind.as_str(),
             event.pr_number,
             event.state.as_str()
+        ),
+        SessionEvent::SessionPullRequestMergeObserved(event) => format!(
+            "Pull request merge observed: {} #{} ({})",
+            event.forge_kind.as_str(),
+            event.pr_number,
+            event.evidence.as_str()
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
             "Repository inventory: {} code lines, {} doc lines, {}",
@@ -3112,10 +3163,21 @@ fn select_live_codex_session_file(
         .map(|candidate| candidate.path)
 }
 
+/// `ps -axo command=`, which lists every process's command line where there is
+/// no /proc to read. It is the server's child, so it inherits none of the
+/// server's secrets (ah_core::server_secrets).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn agent_record_ps_command() -> std::process::Command {
+    let mut command = std::process::Command::new("ps");
+    ah_core::server_secrets::scrub_std(&mut command);
+    command.args(["-axo", "command="]);
+    command
+}
+
 #[cfg(not(target_os = "linux"))]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return false;
     };
     if !output.status.success() {
@@ -3131,7 +3193,7 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return None;
     };
     if !output.status.success() {
@@ -3147,7 +3209,7 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_session_ids_impl() -> HashSet<String> {
     use ah_process_output::ReliableOutput;
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
+    let Ok(output) = agent_record_ps_command().reliable_output() else {
         return HashSet::new();
     };
     if !output.status.success() {
@@ -4835,6 +4897,7 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
+    crate::session_list_filters::validate(&filters)?;
     let live_recorder_session_ids = live_agent_record_session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
@@ -4969,14 +5032,14 @@ pub async fn list_sessions(
         .await;
     }
     // Each session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
-    // § "Where it lives"), for the page being returned only.
-    state
-        .cache_warmth
-        .attach(&mut filtered_sessions, |session_id| {
-            let state = &state;
-            async move { load_session_events_with_ahr(state, &session_id).await.events }
-        })
-        .await;
+    // § "Where it lives"), for the page being returned only: the estimates
+    // the tracker holds, with the others rebuilt in the background rather
+    // than one whole history per row before the page is answered.
+    // A request for the whole table (`perPage=0`) queues no rebuilds.
+    state.cache_warmth.attach_held(
+        &mut filtered_sessions,
+        !session_list_requests_full_reconciliation(&filters),
+    );
     // The `running` sessions whose recorder has not reconnected since this
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
@@ -5111,6 +5174,15 @@ fn session_list_page_window(
     }
     if let Some(task_id) = &filters.task_id {
         serializer.append_pair("task_id", task_id);
+    }
+    if let Some(handle) = &filters.handle {
+        serializer.append_pair("handle", handle);
+    }
+    if let Some(manager) = &filters.manager {
+        serializer.append_pair("manager", manager);
+    }
+    if let Some(parent) = &filters.parent_session_id {
+        serializer.append_pair("parentSessionId", parent);
     }
     match next_page {
         Some(next_page) => serializer.append_pair("page", &next_page.to_string()),
@@ -5263,9 +5335,12 @@ async fn append_legacy_recording_sessions(
 /// such a session carries no project, task or agent, and belongs to the
 /// caller's organization.
 fn recording_only_sessions_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    // A session known only from its recording has no handle and no parent
+    // edge the list could test, so a list narrowed by either holds none.
     filters.project_id.is_none()
         && filters.task_id.is_none()
         && filters.agent.is_none()
+        && !filters.has_identity_filter()
         && filters.org_id.as_deref().is_none_or(|filter_org| filter_org == org_id)
 }
 
@@ -19541,7 +19616,10 @@ mod tests {
             task_id: Some("task-1".to_string()),
             page: Some(2),
             per_page: Some(2),
-            offset: None,
+            handle: Some("host-a:term@mgr".to_string()),
+            manager: Some("mgr".to_string()),
+            parent_session_id: Some("s-1".to_string()),
+            ..FilterQuery::default()
         };
         let (start, end, next_page) = session_list_page_window(&filters, 5).unwrap();
 
@@ -19549,7 +19627,7 @@ mod tests {
         assert_eq!(
             next_page.as_deref(),
             Some(
-                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&page=3&perPage=2"
+                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&handle=host-a%3Aterm%40mgr&manager=mgr&parentSessionId=s-1&page=3&perPage=2"
             )
         );
     }
@@ -22019,5 +22097,19 @@ mod tests {
 
         let owner = redact_rendered_export(rendered.clone(), RedactionPolicy::None);
         assert_eq!(owner, rendered, "None must leave the export unchanged");
+    }
+}
+
+#[cfg(test)]
+mod agent_record_ps_tests {
+    use super::*;
+
+    /// The `ps` listing used where there is no /proc inherits none of the
+    /// server's secrets; built on every platform so this runs on Linux too.
+    #[test]
+    fn the_process_listing_inherits_no_server_secret() {
+        assert!(ah_core::server_secrets::command_is_scrubbed(
+            &agent_record_ps_command()
+        ));
     }
 }

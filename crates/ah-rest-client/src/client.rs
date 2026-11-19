@@ -210,6 +210,11 @@ pub struct RestClient {
     auth: AuthConfig,
     /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
     renewal: Option<RenewalHook>,
+    /// CA certificates trusted for this server besides the system roots
+    /// ([`crate::trust`]), kept so every rebuild of the HTTP transport
+    /// ([`Self::with_connect_timeout`], [`Self::with_persistent_transport`])
+    /// trusts them too.
+    server_anchors: Vec<reqwest::Certificate>,
 }
 
 /// A [`CredentialRenewal`] plus the credential it last produced.
@@ -239,8 +244,10 @@ impl std::fmt::Debug for RenewalHook {
 impl RestClient {
     /// Create a new REST client
     pub fn new(base_url: Url, auth: AuthConfig) -> Self {
-        let http_client =
-            Self::http_client_builder().build().expect("Failed to create HTTP client");
+        let anchors = crate::trust::anchors_for(&base_url);
+        let http_client = Self::http_client_builder(&anchors)
+            .build()
+            .expect("Failed to create HTTP client");
 
         Self {
             http_client,
@@ -248,6 +255,7 @@ impl RestClient {
             alternate_bases: Arc::new(Vec::new()),
             auth,
             renewal: None,
+            server_anchors: anchors,
         }
     }
 
@@ -463,8 +471,11 @@ impl RestClient {
     }
 
     /// The HTTP client settings every [`RestClient`] shares.
-    fn http_client_builder() -> reqwest::ClientBuilder {
-        HttpClient::builder().user_agent("ah-tui/1.0")
+    fn http_client_builder(anchors: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+        anchors.iter().cloned().fold(
+            HttpClient::builder().user_agent("ah-tui/1.0"),
+            reqwest::ClientBuilder::add_root_certificate,
+        )
     }
 
     /// Bound how long establishing a connection to the server may take
@@ -475,7 +486,9 @@ impl RestClient {
     /// the connection but never answers is bounded by the caller's own request
     /// timeout.
     pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> RestClientResult<Self> {
-        self.http_client = Self::http_client_builder().connect_timeout(timeout).build()?;
+        self.http_client = Self::http_client_builder(&self.server_anchors)
+            .connect_timeout(timeout)
+            .build()?;
         Ok(self)
     }
 
@@ -487,7 +500,8 @@ impl RestClient {
         mut self,
         transport: &PersistentTransport,
     ) -> RestClientResult<Self> {
-        self.http_client = transport.apply(Self::http_client_builder()).build()?;
+        self.http_client =
+            transport.apply(Self::http_client_builder(&self.server_anchors)).build()?;
         Ok(self)
     }
 
@@ -1980,6 +1994,47 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The session a reference names (`GET /api/v1/sessions/resolve`,
+    /// `specs/Session-Handles.md` SH-AREQ7): an exact id, a full or short
+    /// handle, or an id prefix, read by the server.
+    ///
+    /// A `404` is [`SessionResolution::NotFound`] and a `409` with the
+    /// ambiguity body is [`SessionResolution::Ambiguous`]; every other
+    /// failure is an error.
+    pub async fn resolve_session_reference(
+        &self,
+        reference: &str,
+    ) -> RestClientResult<SessionResolution> {
+        let mut url = self.base_url.join("/api/v1/sessions/resolve")?;
+        url.query_pairs_mut().append_pair("ref", reference);
+        let response = self.send_authenticated(self.http_client.get(url.as_str())).await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(SessionResolution::NotFound);
+        }
+        let text = response.text().await?;
+        if status == StatusCode::CONFLICT {
+            // The ambiguity body is not a problem document, so it is read
+            // here whole rather than through the error path, which keeps
+            // only a bounded excerpt of a body it cannot parse.
+            if let Ok(ambiguous) =
+                serde_json::from_str::<ah_rest_api_contract::AmbiguousSessionReference>(&text)
+            {
+                return Ok(SessionResolution::Ambiguous(ambiguous.candidates));
+            }
+        }
+        if !status.is_success() {
+            return Err(error_for_status(status, text));
+        }
+        let resolved: ah_rest_api_contract::ResolvedSession =
+            serde_json::from_str(&text).map_err(|error| {
+                RestClientError::UnexpectedResponse(format!(
+                    "the session resolver answered a body that is not a session: {error}"
+                ))
+            })?;
+        Ok(SessionResolution::Found(Box::new(resolved)))
+    }
+
     /// Get a specific session together with its lifecycle liveness state.
     pub async fn get_session_view(&self, session_id: &str) -> RestClientResult<SessionView> {
         let url = format!("/api/v1/sessions/{}", session_id);
@@ -2008,6 +2063,21 @@ impl RestClient {
         &self,
     ) -> RestClientResult<ah_rest_api_contract::ConnectorCatalogResponse> {
         self.get("/api/v1/extensions?category=department-preset").await
+    }
+
+    /// The state of each credential an Extension declares in the server's
+    /// device vault (`GET /api/v1/extensions/{name}/credential-status`):
+    /// sealed, missing, ambiguous or unknown, with the OAuth expiry and the
+    /// intersected egress hosts. Never carries a secret or token.
+    pub async fn extension_credential_status(
+        &self,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExtensionCredentialStatusResponse> {
+        self.get(&format!(
+            "/api/v1/extensions/{}/credential-status",
+            encode_path_segment(name)
+        ))
+        .await
     }
 
     /// Hold a write-gated connector tool call as an approval proposal
@@ -3076,6 +3146,44 @@ impl RestClient {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
     }
 
+    /// The named starting-point definitions of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/starting-points`).
+    pub async fn list_named_starting_points(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointList> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points"
+        ))
+        .await
+    }
+
+    /// One named starting-point definition of workspace `workspace_id`.
+    pub async fn get_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPoint> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}"
+        ))
+        .await
+    }
+
+    /// Resolve a named starting point of workspace `workspace_id` to its
+    /// descriptor (`GET .../starting-points/{name}/resolution`). Pure: the
+    /// server plans from a recorded snapshot and never fetches.
+    pub async fn resolve_named_starting_point(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> RestClientResult<ah_rest_api_contract::NamedStartingPointResolution> {
+        self.get(&format!(
+            "/api/v1/workspaces/{workspace_id}/starting-points/{name}/resolution"
+        ))
+        .await
+    }
+
     /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
     /// (`GET /api/v1/workspaces/{id}/org-chart`).
     pub async fn get_workspace_org_chart(
@@ -3536,11 +3644,13 @@ impl RestClient {
         }
     }
 
+    /// `params` as a query string, each value form-encoded
+    /// (<https://url.spec.whatwg.org/#urlencoded-serializing>), so a value
+    /// holding `&`, `#`, `+` or a space (a handle filter, a status with
+    /// spaces) reaches the server as one value.
     fn build_query_params<T: serde::Serialize>(&self, params: &T) -> String {
-        let mut pairs = Vec::new();
-        let value = serde_json::to_value(params).unwrap();
-
-        if let serde_json::Value::Object(map) = value {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(params) {
             for (key, val) in map {
                 if !val.is_null() {
                     let val_str = match val {
@@ -3549,13 +3659,24 @@ impl RestClient {
                         serde_json::Value::Bool(b) => b.to_string(),
                         _ => val.to_string().trim_matches('"').to_string(),
                     };
-                    pairs.push(format!("{}={}", key, val_str));
+                    query.append_pair(&key, &val_str);
                 }
             }
         }
-
-        pairs.join("&")
+        query.finish()
     }
+}
+
+/// What the server's resolver answered for a session reference
+/// ([`RestClient::resolve_session_reference`]).
+#[derive(Debug, Clone)]
+pub enum SessionResolution {
+    /// The one session it names, as `GET /api/v1/sessions/{id}` shows it.
+    Found(Box<ah_rest_api_contract::ResolvedSession>),
+    /// It names several sessions (`409`): each candidate's id and handle.
+    Ambiguous(Vec<ah_rest_api_contract::SessionReferenceCandidate>),
+    /// It names no session the caller may address (`404`).
+    NotFound,
 }
 
 /// Why [`RestClient::get_context_breakdown`] failed: the server refused (its
@@ -3996,12 +4117,12 @@ mod tests {
         let filters = FilterQuery {
             status: Some("running".to_string()),
             agent: Some("claude-code".to_string()),
-            project_id: None,
-            org_id: None,
-            task_id: None,
             page: Some(2),
             per_page: Some(25),
-            offset: None,
+            handle: Some("host-a:term@mgr".to_string()),
+            manager: Some("a&b c".to_string()),
+            parent_session_id: Some("s-1".to_string()),
+            ..FilterQuery::default()
         };
 
         let params = client.build_query_params(&filters);
@@ -4009,6 +4130,14 @@ mod tests {
         assert!(params.contains("agent=claude-code"));
         assert!(params.contains("page=2"));
         assert!(params.contains("perPage=25"));
+        assert!(params.contains("parentSessionId=s-1"), "{params}");
+        let decoded: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(params.as_bytes()).into_owned().collect();
+        assert_eq!(
+            decoded.get("handle").map(String::as_str),
+            Some("host-a:term@mgr")
+        );
+        assert_eq!(decoded.get("manager").map(String::as_str), Some("a&b c"));
     }
 
     #[derive(Clone, Debug)]

@@ -7,7 +7,11 @@ use ah_rest_api_contract::SessionEvent;
 use eventsource_client::{Client, ClientBuilder, SSE};
 use futures::StreamExt;
 use futures::stream::Stream;
+use hyper::client::HttpConnector;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use std::pin::Pin;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 
@@ -148,7 +152,7 @@ impl SessionEventStream {
             .map_err(|e| RestClientError::Sse(e.to_string()))?;
 
         // No `auth.headers()`: the `st` token in the query is the authorization.
-        let source = builder.build();
+        let source = builder.build_with_conn(session_event_connector());
         let (tx, rx) = mpsc::channel(32);
         let handle = tokio::spawn(async move {
             if let ConnectionEnd::Unauthorized(message) = forward_events(source, &tx).await {
@@ -176,7 +180,74 @@ fn authenticated_source(url: &url::Url, auth: &AuthConfig) -> RestClientResult<i
                 .map_err(|e| RestClientError::Sse(e.to_string()))?;
         }
     }
-    Ok(builder.build())
+    Ok(builder.build_with_conn(session_event_connector()))
+}
+
+/// How many times this process loaded the platform's root certificates for
+/// session-event streams ([`native_root_store`]). Read by the tests that
+/// guard the once-per-process load.
+static NATIVE_ROOT_LOADS: AtomicUsize = AtomicUsize::new(0);
+
+/// The platform's trusted root certificates, as a rustls root store.
+///
+/// Loading them is expensive: on macOS each call asks `trustd` for the trust
+/// settings of every certificate in the keychains, over XPC
+/// (`SecTrustSettingsCopyTrustSettings`), which costs tens to hundreds of
+/// milliseconds of CPU. Call it once per process ([`session_event_connector`]).
+///
+/// A store that cannot be read, or holds no usable certificate, is logged and
+/// left empty: an `https` stream then fails its TLS handshake with that cause,
+/// while a plain `http` stream (a local server) still connects. The
+/// eventsource client's own `build` panics instead.
+fn native_root_store() -> rustls_021::RootCertStore {
+    NATIVE_ROOT_LOADS.fetch_add(1, Ordering::Relaxed);
+    let mut roots = rustls_021::RootCertStore::empty();
+    match rustls_native_certs_06::load_native_certs() {
+        Ok(certs) => {
+            let (added, ignored) = roots.add_parsable_certificates(
+                &certs.into_iter().map(|cert| cert.0).collect::<Vec<_>>(),
+            );
+            tracing::debug!(added, ignored, "loaded the platform's root certificates");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not load the platform's root certificates");
+        }
+    }
+    if roots.is_empty() {
+        tracing::warn!("no usable platform root certificate: https session streams will fail");
+    }
+    roots
+}
+
+/// The HTTPS-or-HTTP connector a session-event stream connects through, with
+/// the platform's roots, HTTP/1.1 and HTTP/2: what
+/// `eventsource_client::ClientBuilder::build` builds.
+fn build_session_event_connector() -> HttpsConnector<HttpConnector> {
+    let tls = rustls_021::ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(native_root_store())
+        .with_no_client_auth();
+    HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build()
+}
+
+/// The process's one session-event connector ([`session_event_connector`]).
+static SESSION_EVENT_CONNECTOR: LazyLock<HttpsConnector<HttpConnector>> =
+    LazyLock::new(build_session_event_connector);
+
+/// The connector for one session-event stream connection: a clone of the
+/// process's one connector, which shares its TLS configuration and so its
+/// root store (an `Arc`). Each connection still gets its own HTTP client and
+/// TCP connection. `eventsource_client::ClientBuilder::build` would build a
+/// new connector, and load the roots again, on every call, which a stream
+/// reconnecting to a hub that refuses it made a loop of `trustd` calls
+/// (LRC-AREQ1, the usage feed's reconnects).
+fn session_event_connector() -> HttpsConnector<HttpConnector> {
+    SESSION_EVENT_CONNECTOR.clone()
 }
 
 /// Decode `session` SSE frames from one eventsource connection into `tx`
@@ -244,6 +315,118 @@ impl Stream for SessionEventStream {
 
 #[cfg(test)]
 mod tests {
+    //! The once-per-process root load is tested against a real local HTTP
+    //! server (axum) that refuses the stream, with the real eventsource
+    //! client and the real connector; nothing is mocked. The loads are
+    //! counted by [`super::NATIVE_ROOT_LOADS`], incremented by the function
+    //! that loads the roots.
+
+    use super::*;
+    use crate::auth::AuthConfig;
+    use crate::client::RestClient;
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use std::sync::Arc;
+
+    /// A local server answering every session-event stream, generic or
+    /// shared permalink, with `404`; the number of requests it answered.
+    async fn refusing_server() -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (generic, permalink) = (hits.clone(), hits.clone());
+        let app = Router::new()
+            .route(
+                "/api/v1/sessions/:id/events",
+                get(move || {
+                    generic.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::NOT_FOUND }
+                }),
+            )
+            .route(
+                "/s/:id",
+                get(move || {
+                    permalink.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::NOT_FOUND }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// The first item of `stream`, which a refusing server makes an error.
+    async fn refusal(mut stream: SessionEventStream) -> RestClientError {
+        let item = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("an answer within the timeout")
+            .expect("the stream yields an item");
+        item.expect_err("the server refused the stream")
+    }
+
+    /// Asserts, after `attempts` refused connections all reached the server
+    /// (`hits`), that this process loaded the platform's roots exactly once.
+    /// nextest runs each test in its own process, so each test below starts
+    /// from no load: a path that built its own connector (or called
+    /// `ClientBuilder::build`, which loads uncounted roots) fails the test of
+    /// that path alone.
+    fn assert_one_root_load(hits: &AtomicUsize, attempts: usize) {
+        // Vacuity guard: every attempt reached the server, so each one
+        // connected through a connector.
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            attempts,
+            "every attempt connected"
+        );
+        assert_eq!(
+            NATIVE_ROOT_LOADS.load(Ordering::SeqCst),
+            1,
+            "the roots are loaded once per process, not once per connection"
+        );
+    }
+
+    /// How many refused connections each test makes.
+    const ATTEMPTS: usize = 6;
+
+    /// LRC-AREQ1 (the usage feed's reconnects): a session-event stream that
+    /// is refused again and again, as the hub refuses a session it does not
+    /// serve, loads the platform's root certificates once per process, not
+    /// once per connection. On macOS each load is an XPC round trip to
+    /// `trustd` per keychain certificate; loaded per attempt it kept recorder
+    /// wrappers at 12-31% CPU each.
+    #[tokio::test]
+    async fn a_stream_refused_many_times_loads_the_native_roots_once() {
+        let (url, hits) = refusing_server().await;
+        let client = RestClient::from_url(&url, AuthConfig::default()).expect("client");
+        for _ in 0..ATTEMPTS {
+            let stream = client.stream_session_events("s-1").await.expect("connect");
+            let error = refusal(stream).await;
+            assert!(
+                matches!(&error, RestClientError::Sse(message) if message.contains("404")),
+                "{error:?}"
+            );
+        }
+        assert_one_root_load(&hits, ATTEMPTS);
+    }
+
+    /// The same for the shared-permalink stream, which builds its eventsource
+    /// client on its own path ([`SessionEventStream::connect_permalink`]).
+    #[tokio::test]
+    async fn a_permalink_stream_refused_many_times_loads_the_native_roots_once() {
+        let (url, hits) = refusing_server().await;
+        let base = url::Url::parse(&url).expect("url");
+        for _ in 0..ATTEMPTS {
+            let stream = SessionEventStream::connect_permalink(&base, "s-1", "token", None)
+                .await
+                .expect("connect");
+            let error = refusal(stream).await;
+            assert!(
+                matches!(&error, RestClientError::Sse(message) if message.contains("404")),
+                "{error:?}"
+            );
+        }
+        assert_one_root_load(&hits, ATTEMPTS);
+    }
 
     /// Verifies that SessionEvent JSON can be correctly deserialized into the Status variant
     /// with proper field extraction.

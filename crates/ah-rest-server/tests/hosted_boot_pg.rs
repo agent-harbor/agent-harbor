@@ -17629,18 +17629,45 @@ async fn seed_install_channel(seed: &AnyPool, org: &str, label: &str) -> String 
 /// * `GET /api/v1/chat-installs/{id}/placement-info` answers org A's member
 ///   for org A's install (200; the install has no adapter manifest) and
 ///   answers org B's member for it exactly as for a missing install (404).
-/// * The signed GitHub delivery to org A's install URL does not reach the
-///   install on that plane: the route is not tenant-exempt, so the tenant
-///   middleware answers 401 before the handler, and the handler's resolution
-///   by the routing secret alone would be refused by the store (above). Both
-///   are the open decision of Hosted-Tenant-Isolation.md "Open decisions";
-///   nothing in the install changes.
+/// * The id-keyed webhook resolvers (operator decisions of 2026-11-17 and
+///   2026-11-18; Hosted-Tenant-Isolation.md rule 4) resolve a forge delivery's
+///   install before any organization is known, through the request login:
+///   GitHub by the forge installation id (A's and B's to their own install,
+///   an unknown id to none, an id two organizations' installs both link to
+///   both, each read in its own organization's signed transaction: operator
+///   decision 2026-11-18, "apply in each, rows decide"), GitLab by the hook URL's install id and
+///   routing secret together (a wrong secret, another install's id or an
+///   empty secret to none).
+/// * On the served hosted server the GitHub App route and the GitLab
+///   per-install route are tenant-exempt and authenticate by themselves: a
+///   GitHub delivery with a forged or missing App signature is a 401 before
+///   any lookup; a validly signed one naming an unknown installation resolves
+///   no install (404). The installation A and B both link is processed once
+///   per install and the rows decide: the merge of request 7 confirms Alice's
+///   row (her session saw the merged head) and leaves Bob's request 7 (another
+///   head) untouched; the merge of request 8, which both saw, confirms both;
+///   a redelivery under a new id and the same delivery id again answer 200 and
+///   change nothing. Once B revokes its link the installation resolves to A
+///   alone. A GitLab delivery to B's `{install_id}/{secret}` URL confirms B's
+///   merge request; a wrong secret is a 404; the former one-segment GitLab URL
+///   is not exempt (401). No delivery changes an install.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
     use ah_bot_manager::adapters::github::signature::{
         GITHUB_DELIVERY_HEADER, GITHUB_EVENT_HEADER, GITHUB_SIGNATURE_HEADER, compute_signature,
     };
-    use ah_bot_manager::{ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams};
+    use ah_bot_manager::adapters::gitlab::signature::{
+        GITLAB_DELIVERY_HEADER, GITLAB_LEGACY_TOKEN_HEADER,
+    };
+    use ah_bot_manager::{
+        ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams,
+    };
+    use ah_domain_types::telemetry_badge::{
+        BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+        BadgePullRequestStatus,
+    };
+    use ah_local_db::{BadgeLedgerStore, BadgeObserver};
+    use ah_rest_server::badge_forge_webhook::{ForgeMergeEvent, github_merge, gitlab_merge};
 
     let mut log = TestLog::new("chat-org-installs-hosted");
     let admin_url = postgres_url().expect(
@@ -17687,39 +17714,60 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
     let channel_b = seed_install_channel(&seed, &org_b, "b").await;
 
     // ── the request-scoped store ──
+    // GitHub installs as the install callback writes them (the forge
+    // installation id, no per-install secret); B's GitLab install with its
+    // hook URL's routing secret and the hook's token.
     let store = ChatOrgInstallStore::for_database(Arc::clone(&request_db));
-    let routing_secret_a = format!("route-a-{suffix}");
-    let signing_secret_a = format!("sign-a-{suffix}");
+    let gitlab_route_b = format!("gl-route-b-{suffix}");
+    let gitlab_token_b = format!("gl-token-b-{suffix}");
     let install =
-        |org: &str, channel: &str, account: &str, route: &str, sign: &str| CreateOrgInstallParams {
-            channel_id: channel.to_string(),
-            channel_type: "github".to_string(),
-            platform_org_id: account.to_string(),
-            platform_base_url: None,
-            access_token_enc: b"installation-token-minted-on-demand".to_vec(),
-            org_id: org.to_string(),
-            installed_by_ah_user_id: account.to_string(),
-            install_metadata: Some(serde_json::json!({
-                "installation_id": 4242,
-                "webhook_secret": route,
-                "signing_secret": sign,
-            })),
-            enterprise_id: None,
+        |org: &str, channel: &str, network: &str, account: &str, metadata: serde_json::Value| {
+            CreateOrgInstallParams {
+                channel_id: channel.to_string(),
+                channel_type: network.to_string(),
+                platform_org_id: account.to_string(),
+                platform_base_url: None,
+                access_token_enc: b"installation-token-minted-on-demand".to_vec(),
+                org_id: org.to_string(),
+                installed_by_ah_user_id: account.to_string(),
+                install_metadata: Some(metadata),
+                enterprise_id: None,
+            }
         };
     let created_a = store
         .create(install(
             &org_a,
             &channel_a,
+            "github",
             "acme",
-            &routing_secret_a,
-            &signing_secret_a,
+            serde_json::json!({ "installation_id": 4242 }),
         ))
         .await
         .expect("org A's install is created in its signed transaction");
     let created_b = store
-        .create(install(&org_b, &channel_b, "acme", "route-b", "sign-b"))
+        .create(install(
+            &org_b,
+            &channel_b,
+            "github",
+            "acme",
+            serde_json::json!({ "installation_id": 4343 }),
+        ))
         .await
         .expect("org B's install (the same forge account) is created in its own");
+    let gitlab_b = store
+        .create(install(
+            &org_b,
+            &channel_b,
+            "gitlab",
+            "hush",
+            serde_json::json!({
+                "webhook_secret": gitlab_route_b,
+                "signing_secret": gitlab_token_b,
+                "signature_scheme": "legacy",
+            }),
+        ))
+        .await
+        .expect("org B's GitLab install");
     let mut observed = vec![format!(
         "created: A in A={} B in B={} distinct ids={}",
         created_a.org_id == org_a,
@@ -17761,7 +17809,7 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
         "unscoped: by secret {} by id {} by installation id {}",
         scope(
             store
-                .find_by_webhook_secret("github", &routing_secret_a)
+                .find_by_webhook_secret("gitlab", &gitlab_route_b)
                 .await
                 .map(|found| format!("{:?}", found.map(|i| i.id)))
         ),
@@ -17777,6 +17825,71 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
                 .await
                 .map(|found| format!("{:?}", found.map(|i| i.id)))
         ),
+    ));
+
+    // ── the id-keyed webhook resolvers ──
+    let named = |found: Result<Option<ChatOrgInstall>, ChatOrgInstallError>| match found {
+        Ok(Some(found)) if found.id == created_a.id && found.org_id == org_a => "A".to_string(),
+        Ok(Some(found)) if found.id == created_b.id && found.org_id == org_b => "B".to_string(),
+        Ok(Some(found)) if found.id == gitlab_b.id && found.org_id == org_b => {
+            "B's GitLab".to_string()
+        }
+        Ok(Some(found)) => format!("another install {}", found.id),
+        Ok(None) => "none".to_string(),
+        Err(error) => format!("error: {error}"),
+    };
+    // The GitHub resolver returns every install linking the installation.
+    let all_named = |found: Result<Vec<ChatOrgInstall>, ChatOrgInstallError>| match found {
+        Ok(installs) if installs.is_empty() => "none".to_string(),
+        Ok(installs) => installs
+            .into_iter()
+            .map(|install| named(Ok(Some(install))))
+            .collect::<Vec<_>>()
+            .join(","),
+        Err(error) => format!("error: {error}"),
+    };
+    observed.push(format!(
+        "GitHub resolver: 4242={} 4343={} 999={}",
+        all_named(store.find_for_github_delivery(4242).await),
+        all_named(store.find_for_github_delivery(4343).await),
+        all_named(store.find_for_github_delivery(999).await),
+    ));
+    observed.push(format!(
+        "GitLab resolver: B's pair={} wrong secret={} A's id={} empty={}",
+        named(store.find_for_gitlab_webhook(gitlab_b.id, &gitlab_route_b).await),
+        named(store.find_for_gitlab_webhook(gitlab_b.id, "gl-route-b-wrong").await),
+        named(store.find_for_gitlab_webhook(created_a.id, &gitlab_route_b).await),
+        named(store.find_for_gitlab_webhook(gitlab_b.id, "").await),
+    ));
+    let linked_twice = store
+        .create(install(
+            &org_b,
+            &channel_b,
+            "github",
+            "acme-elsewhere",
+            serde_json::json!({ "installation_id": 4242 }),
+        ))
+        .await
+        .expect("org B links A's forge installation too");
+    // Operator decision 2026-11-18, "apply in each, rows decide": both
+    // organizations' installs, each read in its own signed transaction. The
+    // link stays until after the deliveries below.
+    let linked_both = match store.find_for_github_delivery(4242).await {
+        Ok(installs) => installs
+            .into_iter()
+            .map(|install| {
+                if install.id == linked_twice.id && install.org_id == org_b {
+                    "B's link".to_string()
+                } else {
+                    named(Ok(Some(install)))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Err(error) => format!("error: {error}"),
+    };
+    observed.push(format!(
+        "GitHub resolver for an installation two organizations link: {linked_both}"
     ));
 
     // ── forced row security is the boundary ──
@@ -17830,7 +17943,93 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
         .expect("count through the migration identity");
     observed.push(format!("unsigned sees {unsigned}; stored {stored}"));
 
+    // ── the badge ledger the deliveries confirm ──
+    // Under org A, Alice's GitHub request 7 and 8; under org B, Bob's GitHub
+    // request 7 at a head his sessions never saw, his request 8, and his
+    // GitLab merge request 9; recorded on the badge service pool as the
+    // recording ingest writes them. The fingerprints are those the deliveries
+    // below reduce to.
+    let head = "1".repeat(40);
+    let other_head = "2".repeat(40);
+    let github_merge_of = |installation: u64, number: u64| {
+        serde_json::json!({
+            "action": "closed",
+            "number": number,
+            "pull_request": {
+                "number": number,
+                "merged": true,
+                "merged_at": "2026-11-18T00:00:00Z",
+                "head": { "sha": head },
+            },
+            "repository": {
+                "clone_url": "https://github.com/acme/widgets.git",
+                "html_url": "https://github.com/acme/widgets",
+            },
+            "installation": { "id": installation },
+        })
+        .to_string()
+    };
+    let github_delivery = |installation: u64| github_merge_of(installation, 7);
+    let gitlab_delivery = serde_json::json!({
+        "object_kind": "merge_request",
+        "project": {
+            "git_http_url": "https://gitlab.com/hush/tool.git",
+            "web_url": "https://gitlab.com/hush/tool",
+        },
+        "object_attributes": { "iid": 9, "action": "merge", "last_commit": { "id": head } },
+    })
+    .to_string();
+    let fingerprint = |event: ForgeMergeEvent| match event {
+        ForgeMergeEvent::Merge(merge) => merge.repo_fingerprint,
+        other => panic!("the test delivery must be a merge: {other:?}"),
+    };
+    let github_fingerprint = fingerprint(github_merge(
+        "pull_request",
+        &serde_json::from_str(&github_delivery(4242)).expect("GitHub delivery JSON"),
+        "github.com",
+        u64::MAX,
+    ));
+    let gitlab_fingerprint = fingerprint(gitlab_merge(
+        &serde_json::from_str(&gitlab_delivery).expect("GitLab delivery JSON"),
+        "gitlab.com",
+        u64::MAX,
+    ));
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive the badge role");
+    let badge_pool = ah_local_db::connect_badge_service_pool(&request_url, &badge_role, 1)
+        .await
+        .expect("badge service pool");
+    let no_exclusions = BadgeOrgExclusions::default();
+    for (user, org, fingerprint, forge, number, seen_head) in [
+        (&alice, &org_a, &github_fingerprint, "github", 7, &head),
+        (&alice, &org_a, &github_fingerprint, "github", 8, &head),
+        (&bob, &org_b, &github_fingerprint, "github", 7, &other_head),
+        (&bob, &org_b, &github_fingerprint, "github", 8, &head),
+        (&bob, &org_b, &gitlab_fingerprint, "gitlab", 9, &head),
+    ] {
+        BadgeLedgerStore::new(&badge_pool)
+            .record_pull_request(
+                &BadgeObserver {
+                    user_id: user,
+                    org_id: org,
+                    exclusions: &no_exclusions,
+                },
+                &BadgePullRequestObservation {
+                    session_id: format!("s-{forge}-{number}-{suffix}"),
+                    repo_fingerprint: fingerprint.clone(),
+                    forge_kind: forge.into(),
+                    pr_number: number,
+                    head_sha: Some(seen_head.clone()),
+                    action: BadgePullRequestAction::Opened,
+                    observed_at: 1_000,
+                },
+            )
+            .await
+            .expect("record the request");
+    }
+
     // ── the served hosted server ──
+    let app_secret = format!("github-app-webhook-secret-{suffix}");
     let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -17864,6 +18063,7 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
             executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
+        github_webhook_secret: Some(app_secret.clone()),
         ..Default::default()
     };
     let server = Server::new(config)
@@ -17909,33 +18109,188 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
         ));
     }
 
-    let delivery = serde_json::json!({
-        "action": "closed",
-        "number": 7,
-        "pull_request": { "number": 7, "merged": true },
-        "installation": { "id": 4242 },
-    })
-    .to_string();
-    let webhook = client
-        .post(format!(
-            "{base}/api/v1/chat/github/webhook/{routing_secret_a}"
-        ))
+    for (label, body, signature) in [
+        (
+            "forged App signature",
+            github_delivery(4242),
+            Some(compute_signature(
+                b"not-the-app-secret",
+                github_delivery(4242).as_bytes(),
+            )),
+        ),
+        ("no signature", github_delivery(4242), None),
+        (
+            "unknown installation",
+            github_delivery(999),
+            Some(compute_signature(
+                app_secret.as_bytes(),
+                github_delivery(999).as_bytes(),
+            )),
+        ),
+        (
+            "request 7 of the installation A and B link",
+            github_delivery(4242),
+            Some(compute_signature(
+                app_secret.as_bytes(),
+                github_delivery(4242).as_bytes(),
+            )),
+        ),
+    ] {
+        let mut request = client
+            .post(format!("{base}/api/v1/chat/github/webhook/app-route"))
+            .header("host", "agent-harbor.com")
+            .header(GITHUB_DELIVERY_HEADER, format!("delivery-{label}-{suffix}"))
+            .header(GITHUB_EVENT_HEADER, "pull_request")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(signature) = signature {
+            request = request.header(GITHUB_SIGNATURE_HEADER, signature);
+        }
+        let status = request.send().await.expect("send the GitHub delivery").status();
+        observed.push(format!("GitHub delivery, {label}: {}", status.as_u16()));
+    }
+    // Operator decision 2026-11-18, "apply in each, rows decide": the
+    // installation both organizations link is processed once per install;
+    // only rows whose users' sessions saw the merged head are confirmed.
+    // Each GitHub request row as (number, merged, forge-verified).
+    macro_rules! github_rows {
+        ($user:expr) => {
+            BadgeLedgerStore::new(&badge_pool)
+                .pull_requests($user)
+                .await
+                .expect("read the ledger")
+                .iter()
+                .filter(|row| row.forge_kind == "github")
+                .map(|row| {
+                    (
+                        row.pr_number,
+                        row.status == BadgePullRequestStatus::Merged,
+                        row.forge_verified,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+    }
+    observed.push(format!(
+        "after request 7: alice {:?} bob {:?}",
+        github_rows!(&alice),
+        github_rows!(&bob)
+    ));
+    let request_8 = github_merge_of(4242, 8);
+    for delivery in ["request-8", "request-8-redelivered"] {
+        let status = client
+            .post(format!("{base}/api/v1/chat/github/webhook/app-route"))
+            .header("host", "agent-harbor.com")
+            .header(
+                GITHUB_DELIVERY_HEADER,
+                format!("delivery-{delivery}-{suffix}"),
+            )
+            .header(GITHUB_EVENT_HEADER, "pull_request")
+            .header(
+                GITHUB_SIGNATURE_HEADER,
+                compute_signature(app_secret.as_bytes(), request_8.as_bytes()),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(request_8.clone())
+            .send()
+            .await
+            .expect("send the GitHub delivery")
+            .status();
+        observed.push(format!(
+            "GitHub delivery, {delivery}: {} alice {:?} bob {:?}",
+            status.as_u16(),
+            github_rows!(&alice),
+            github_rows!(&bob)
+        ));
+    }
+    let merged_at_8 = |rows: Vec<ah_domain_types::telemetry_badge::BadgeLedgerPullRequest>| {
+        rows.into_iter()
+            .filter(|row| row.pr_number == 8)
+            .map(|row| row.merged_at)
+            .collect::<Vec<_>>()
+    };
+    let before_redelivery = (
+        merged_at_8(BadgeLedgerStore::new(&badge_pool).pull_requests(&alice).await.expect("a")),
+        merged_at_8(BadgeLedgerStore::new(&badge_pool).pull_requests(&bob).await.expect("b")),
+    );
+    let status = client
+        .post(format!("{base}/api/v1/chat/github/webhook/app-route"))
         .header("host", "agent-harbor.com")
-        .header(GITHUB_DELIVERY_HEADER, format!("delivery-{suffix}"))
+        .header(
+            GITHUB_DELIVERY_HEADER,
+            format!("delivery-request-8-{suffix}"),
+        )
         .header(GITHUB_EVENT_HEADER, "pull_request")
         .header(
             GITHUB_SIGNATURE_HEADER,
-            compute_signature(signing_secret_a.as_bytes(), delivery.as_bytes()),
+            compute_signature(app_secret.as_bytes(), request_8.as_bytes()),
         )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(delivery)
+        .body(request_8.clone())
         .send()
         .await
-        .expect("send the GitHub delivery");
+        .expect("send the GitHub delivery")
+        .status();
+    let after_redelivery = (
+        merged_at_8(BadgeLedgerStore::new(&badge_pool).pull_requests(&alice).await.expect("a")),
+        merged_at_8(BadgeLedgerStore::new(&badge_pool).pull_requests(&bob).await.expect("b")),
+    );
     observed.push(format!(
-        "signed GitHub delivery to A's install URL: {}",
-        webhook.status().as_u16()
+        "GitHub delivery, request 8 under its first delivery id again: {} merge times unchanged: {}",
+        status.as_u16(),
+        before_redelivery == after_redelivery
     ));
+    store.revoke_in_org(&org_b, linked_twice.id).await.expect("B revokes its link");
+    observed.push(format!(
+        "GitHub resolver after B revokes its link: {}",
+        all_named(store.find_for_github_delivery(4242).await)
+    ));
+    for (label, path) in [
+        ("former one-segment URL", gitlab_route_b.clone()),
+        ("wrong secret", format!("{}/gl-route-b-wrong", gitlab_b.id)),
+        (
+            "B's install URL",
+            format!("{}/{gitlab_route_b}", gitlab_b.id),
+        ),
+    ] {
+        let status = client
+            .post(format!("{base}/api/v1/chat/gitlab/webhook/{path}"))
+            .header("host", "agent-harbor.com")
+            .header(
+                GITLAB_DELIVERY_HEADER,
+                format!("gl-delivery-{label}-{suffix}"),
+            )
+            .header(GITLAB_LEGACY_TOKEN_HEADER, gitlab_token_b.as_str())
+            .header("X-Gitlab-Event", "Merge Request Hook")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(gitlab_delivery.clone())
+            .send()
+            .await
+            .expect("send the GitLab delivery")
+            .status();
+        observed.push(format!("GitLab delivery, {label}: {}", status.as_u16()));
+    }
+    for (who, user) in [("alice", &alice), ("bob", &bob)] {
+        let rows = BadgeLedgerStore::new(&badge_pool)
+            .pull_requests(user)
+            .await
+            .expect("read the ledger");
+        observed.push(format!("{who}'s request: {:?}", {
+            let mut rows = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.forge_kind.clone(),
+                        row.status == BadgePullRequestStatus::Merged,
+                        row.forge_verified,
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        }));
+    }
+    badge_pool.close().await;
     let metadata_after: Option<String> =
         sqlx::query_scalar("SELECT install_metadata FROM chat_org_installs WHERE id = $1")
             .bind(created_a.id)
@@ -17970,25 +18325,48 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
             "B updates A's metadata: not found=true".to_string(),
             "after B's revoke A's is active: Some(true)".to_string(),
             "unscoped: by secret refused by id refused by installation id refused".to_string(),
+            "GitHub resolver: 4242=A 4343=B 999=none".to_string(),
+            "GitLab resolver: B's pair=B's GitLab wrong secret=none A's id=none empty=none"
+                .to_string(),
+            "GitHub resolver for an installation two organizations link: A,B's link".to_string(),
             "B sees A's: 0; B updates A's: ok:0".to_string(),
             "B inserts a row of A: rls".to_string(),
             "A deletes its own: permission denied".to_string(),
-            "unsigned sees 0; stored 2".to_string(),
+            "unsigned sees 0; stored 4".to_string(),
             "A placement-info of A's install: 200 error=null manifest_registered=false".to_string(),
             "B placement-info of A's install: 404 error=\"install_not_found\" \
              manifest_registered=null"
                 .to_string(),
-            "signed GitHub delivery to A's install URL: 401".to_string(),
+            "GitHub delivery, forged App signature: 401".to_string(),
+            "GitHub delivery, no signature: 401".to_string(),
+            "GitHub delivery, unknown installation: 404".to_string(),
+            "GitHub delivery, request 7 of the installation A and B link: 200".to_string(),
+            "after request 7: alice [(7, true, true), (8, false, false)] \
+             bob [(7, false, false), (8, false, false)]"
+                .to_string(),
+            "GitHub delivery, request-8: 200 alice [(7, true, true), (8, true, true)] \
+             bob [(7, false, false), (8, true, true)]"
+                .to_string(),
+            "GitHub delivery, request-8-redelivered: 200 alice [(7, true, true), (8, true, true)] \
+             bob [(7, false, false), (8, true, true)]"
+                .to_string(),
+            "GitHub delivery, request 8 under its first delivery id again: 200 \
+             merge times unchanged: true"
+                .to_string(),
+            "GitHub resolver after B revokes its link: A".to_string(),
+            "GitLab delivery, former one-segment URL: 401".to_string(),
+            "GitLab delivery, wrong secret: 404".to_string(),
+            "GitLab delivery, B's install URL: 200".to_string(),
+            "alice's request: [(\"github\", true, true), (\"github\", true, true)]".to_string(),
+            "bob's request: [(\"github\", false, false), (\"github\", true, true), \
+             (\"gitlab\", true, true)]"
+                .to_string(),
         ],
         "org-scoped installs on the hosted plane"
     );
     assert_eq!(
         metadata_after.map(|text| serde_json::from_str::<serde_json::Value>(&text).ok()),
-        Some(Some(serde_json::json!({
-            "installation_id": 4242,
-            "webhook_secret": routing_secret_a,
-            "signing_secret": signing_secret_a,
-        }))),
+        Some(Some(serde_json::json!({ "installation_id": 4242 }))),
         "no request changed org A's install"
     );
 }

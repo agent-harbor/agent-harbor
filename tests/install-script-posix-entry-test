@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words doas busybox
+#
+# The served install script works under `curl -fsSL https://install.agent-harbor.com | sh`
+# whatever `sh` is (IS-M1, milestones/2026-11-19-Install-Script-and-Nix-Route).
+#
+# Debian and Ubuntu's sh is dash and Alpine's is busybox ash. Before IS-M1 the
+# bundle was bash from its first line, and both shells stopped at parse time
+# (dash: `Syntax error: "(" unexpected`; busybox: `syntax error: unexpected "("`).
+# The bundle now starts with a POSIX sh entry that runs the bash installer it
+# carries as a quoted here-document. Without bash it offers `apk add bash` on
+# Alpine and stops everywhere else before any change.
+#
+# The bundle is fed on stdin, exactly as curl's pipe feeds it, to dash,
+# busybox sh and bash. The host is faked (fake os-release, fake package
+# managers and sudo on a closed PATH); the mock justification is in
+# tests/lib/install-script-harness.sh.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-posix-entry.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "${work}/home"
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+ish_need_shells
+
+bundle_dir="${work}/bundle"
+if ! ish_bundle "$bundle_dir"; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+bundle="${bundle_dir}/install.sh"
+
+ubuntu="${work}/ubuntu-os-release"
+ish_os_release "$ubuntu" ID=ubuntu ID_LIKE=debian VERSION_ID=24.04
+alpine="${work}/alpine-os-release"
+ish_os_release "$alpine" ID=alpine VERSION_ID=3.20.3
+
+with_bash="${work}/bin-with-bash"
+ish_make_bin "$with_bash"
+
+# --- every sh parses the bundle and reaches the installer's usage -----------
+for shell in dash "busybox sh" bash; do
+  ish_run "$with_bash" "$ubuntu" "stdin:${shell}" "$bundle" --help
+  expect_rc "${shell} --help" 0
+  expect_contains "${shell} --help" "$out" "Usage:"
+  expect_contains "${shell} --help" "$out" "--dry-run"
+  expect_lacks "${shell} --help" "$out" "Syntax error"
+  expect_lacks "${shell} --help" "$out" "syntax error"
+  expect_no_changes "${shell} --help"
+done
+
+# --- dash, faked Ubuntu: --dry-run prints the APT commands, changes nothing --
+for shell in dash "busybox sh"; do
+  ish_run "$with_bash" "$ubuntu" "stdin:${shell}" "$bundle" --native --dry-run --yes
+  expect_rc "${shell} ubuntu dry-run" 0
+  expect_contains "${shell} ubuntu dry-run" "$out" "sudo apt-get install -y agent-harbor tmux"
+  expect_contains "${shell} ubuntu dry-run" "$out" "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
+  expect_no_changes "${shell} ubuntu dry-run"
+done
+
+# --- no bash at all ----------------------------------------------------------
+no_bash="${work}/bin-no-bash"
+
+# Alpine with --yes: the entry installs bash (through sudo, not being root),
+# then the bash installer runs and installs from the APK repository.
+for shell in dash "busybox sh"; do
+  rm -rf "${no_bash:?}"
+  ish_make_bin "$no_bash" bash
+  ish_run "$no_bash" "$alpine" "stdin:${shell}" "$bundle" --native --yes
+  expect_rc "${shell} alpine no-bash --yes" 0
+  first="$(printf '%s\n' "$calls" | grep -m1 '^MUT ')"
+  if [ "$first" = "MUT sudo apk add bash" ]; then pass; else fail "[${shell} alpine no-bash --yes] first change is '${first}', want 'MUT sudo apk add bash'"; fi
+  expect_contains "${shell} alpine no-bash --yes" "$calls" "MUT apk add agent-harbor tmux"
+  expect_contains "${shell} alpine no-bash --yes" "$calls" "RUN ah --version"
+done
+
+# Alpine with neither --yes nor a terminal: nothing changes, the command is named.
+rm -rf "${no_bash:?}"
+ish_make_bin "$no_bash" bash
+ish_run "$no_bash" "$alpine" "stdin:dash" "$bundle" --native
+expect_rc "alpine no-bash no-tty" 1
+expect_contains "alpine no-bash no-tty" "$out" "apk add bash"
+expect_no_changes "alpine no-bash no-tty"
+
+# Alpine --dry-run: names the command, changes nothing.
+ish_run "$no_bash" "$alpine" "stdin:dash" "$bundle" --native --dry-run
+expect_rc "alpine no-bash dry-run" 0
+expect_contains "alpine no-bash dry-run" "$out" "apk add bash"
+expect_no_changes "alpine no-bash dry-run"
+
+# Ubuntu without bash: exit 1 before any change, saying bash is needed.
+ish_run "$no_bash" "$ubuntu" "stdin:dash" "$bundle" --native --yes
+expect_rc "ubuntu no-bash" 1
+expect_contains "ubuntu no-bash" "$out" "needs bash"
+expect_no_changes "ubuntu no-bash"
+
+# --- the bundler refuses a body that would end the here-document early ------
+copy="${work}/tree"
+mkdir -p "${copy}/scripts"
+cp -R "${root}/install" "${copy}/install"
+cp "${root}/scripts/bundle-install-script.sh" "${copy}/scripts/"
+terminator="$(sed -n 's/^AH_BODY_TERMINATOR=\(.*\)$/\1/p' "${root}/scripts/bundle-install-script.sh" | tr -d "'\"")"
+if [ -z "$terminator" ]; then
+  fail "[terminator] scripts/bundle-install-script.sh declares no AH_BODY_TERMINATOR"
+else
+  pass
+  printf '%s\n' "$terminator" >>"${copy}/install/install-native.sh"
+  if "${copy}/scripts/bundle-install-script.sh" "${work}/refused" >>"$log" 2>&1; then
+    fail "[terminator] the bundler accepted a body line equal to '${terminator}'"
+  else
+    pass
+  fi
+  if [ -e "${work}/refused/install.sh" ]; then
+    fail "[terminator] the refused bundle was still written"
+  else
+    pass
+  fi
+fi
+
+ish_finish install-script-posix-entry "the bundle runs under dash, busybox sh and bash; without bash it installs bash on Alpine and stops elsewhere"

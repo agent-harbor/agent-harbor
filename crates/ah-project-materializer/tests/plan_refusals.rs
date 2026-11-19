@@ -138,6 +138,7 @@ fn valid_plan(input: &Input) -> Plan {
         build_inputs: Vec::new(),
         required_credentials: Vec::new(),
         required_capabilities: vec![capability::NETWORK_FETCH.to_string()],
+        path_selection: None,
     }
 }
 

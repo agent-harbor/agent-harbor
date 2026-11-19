@@ -311,6 +311,39 @@ impl VaultSnapshot {
         )
     }
 
+    /// The credential whose secret the **live** account envelope `payload`
+    /// carries (its `entry.primary_credential`), with its effective state,
+    /// when the vault records that credential as retired or removed.
+    ///
+    /// A consistent vault never has this shape: retiring or removing the
+    /// primary credential re-derives the account entry, which then carries
+    /// another reusable credential's secret or none
+    /// (`specs/Vault-Account-Credentials-Operations.md` § Retire and remove at
+    /// both levels). It arises when the account entry and its credential
+    /// entries disagree: a retirement whose credential entry reached this
+    /// vault before the re-derived account entry did, or an account entry
+    /// sealed again from an older version. Whatever the cause, the secret is
+    /// dead ("a retired credential never becomes active again"), so no device
+    /// materializes it, and the account is listed as one without a secret
+    /// here ([`project`]). `None` for a tombstone, an envelope without a
+    /// secret, one naming no primary credential, or a primary the vault has
+    /// no entry of (nothing says it is not active).
+    pub fn inactive_carried_credential(
+        &self,
+        payload: &RegistryVaultPayload,
+    ) -> Option<(&CredentialEntry, EntryState)> {
+        if payload.tombstone || payload.credential.is_null() {
+            return None;
+        }
+        let primary = payload.entry.as_ref()?.primary_credential.as_deref()?;
+        let credential = self
+            .credentials_of(payload)
+            .into_iter()
+            .find(|credential| credential.credential.id == primary)?;
+        let state = self.effective_state_of(credential);
+        (state != EntryState::Active).then_some((credential, state))
+    }
+
     /// The status object of `credential` that its current holder wrote
     /// (`device` and `custody_since` match its holder record; Q70, Q87),
     /// the highest sequence first.
@@ -455,6 +488,10 @@ pub fn project(
         }
 
         let unclaimed = !payload.tombstone && payload.is_rotating();
+        // A live envelope whose secret is a credential the vault retired or
+        // removed is never materialized: listed like an account without
+        // a secret here (`active, no credential`).
+        let dead_secret = snapshot.inactive_carried_credential(payload).is_some();
         let vault_credentials: Vec<LocalCredential> = credentials_view(payload, snapshot, state);
         let index = match index {
             Some(index) => index,
@@ -463,7 +500,7 @@ pub fn project(
                 // the pull itself (it carries its secret); one that was not
                 // (an encrypted origin without a passphrase) is not listed
                 // as metadata here.
-                if !payload.tombstone && !unclaimed {
+                if !payload.tombstone && !unclaimed && !dead_secret {
                     continue;
                 }
                 let mut account = Account::new(name.clone(), agent);
@@ -1202,6 +1239,80 @@ mod tests {
             active_credential(account, Some("dev-laptop")).map(|c| c.id.as_str()),
             Some("c-000000000002")
         );
+    }
+
+    /// A live account envelope whose secret is a credential the vault
+    /// retired (an account entry sealed again from its version before the
+    /// retirement) carries a dead secret: it is named, and the account is
+    /// listed without a secret rather than skipped as "materialized by the
+    /// pull". The same envelope with its credential active, or naming no
+    /// primary, is not affected.
+    #[test]
+    fn a_live_envelope_of_a_retired_credential_is_listed_without_its_secret() {
+        let log = TestLog::new("vault_view_dead_secret");
+        let mut account = Account::new("setup".into(), AgentSoftware::Claude);
+        account.created = at(1);
+        account.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+        let mut primary = credential("c-0000000000a1", holder("dev-a", 3, HolderServes::Device));
+        primary.account.name = "setup".into();
+        primary.account.agent = AgentSoftware::Claude;
+        primary.credential.kind = CredentialReuse::Reusable;
+        primary.credential.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+        primary.holder = None;
+        primary.secret_in = Some(SECRET_IN_ACCOUNT_ENTRY.into());
+        let mut envelope = RegistryVaultPayload::from_account(
+            &account,
+            serde_json::json!({ "token": "sk-ant-oat01-invented-view-test" }),
+            None,
+        );
+        let mut meta =
+            AccountEntryMeta::first("dev-a", AccountIdentity::unknown("anthropic"), at(2));
+        meta.primary_credential = Some(primary.credential.id.clone());
+        envelope.entry = Some(meta);
+        assert!(
+            !envelope.tombstone && !envelope.is_rotating(),
+            "a live, shareable envelope"
+        );
+
+        // Active: the secret is live, and the pull materializes it.
+        let mut snapshot = VaultSnapshot {
+            accounts: vec![envelope.clone()],
+            credentials: vec![primary.clone()],
+            statuses: Vec::new(),
+        };
+        assert!(snapshot.inactive_carried_credential(&envelope).is_none());
+        let mut registry = AccountRegistry::new();
+        assert!(project(&mut registry, &snapshot, Some("dev-b"), at(9)).listed.is_empty());
+
+        // Retired (and removed): named, and listed as a metadata entry.
+        for state in [EntryState::Retired, EntryState::Removed] {
+            let mut retired = primary.clone();
+            retired.entry.state = state;
+            retired.secret_in = None;
+            snapshot.credentials = vec![retired];
+            let (dead, effective) =
+                snapshot.inactive_carried_credential(&envelope).expect("a dead secret");
+            assert_eq!(dead.credential.id, "c-0000000000a1");
+            assert_eq!(effective, state);
+            let mut registry = AccountRegistry::new();
+            let report = project(&mut registry, &snapshot, Some("dev-b"), at(9));
+            log.append(format!("{state:?}: {report:?}"));
+            assert_eq!(report.listed, vec!["claude:setup".to_string()]);
+            assert!(registry.accounts[0].is_metadata_entry());
+            assert!(
+                registry.accounts[0]
+                    .credentials
+                    .iter()
+                    .all(|credential| !credential.secret_here())
+            );
+        }
+
+        // No primary named, or one the vault has no entry of: not decided.
+        let mut unnamed = envelope.clone();
+        unnamed.entry.as_mut().unwrap().primary_credential = None;
+        assert!(snapshot.inactive_carried_credential(&unnamed).is_none());
+        snapshot.credentials.clear();
+        assert!(snapshot.inactive_carried_credential(&envelope).is_none());
     }
 
     #[test]

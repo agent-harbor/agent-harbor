@@ -48,6 +48,21 @@
 # bootstrap token on first boot (`ah-hub-first-boot.service`), and (4) with the
 # sqlite backend, snapshot the database hourly.
 #
+# TLS (specs/One-Click-Cloud-Launchers.md § Automatic TLS Provisioning): with
+# `tls.enable` the hub's REST listener stays on loopback and the module turns on
+# the Agent Harbor load balancer (nginx) in front of it, in the mode the first-boot
+# parameters select:
+#
+#   tls.publicDomain = "ah.example.com";   # AH_PUBLIC_DOMAIN  -> "acme"
+#   tls.acmeEmail = "ops@example.com";      # AH_ACME_EMAIL
+#   (neither)                               # raw IP / tailnet  -> "internal-ca"
+#   tls.custom = { certificateFile = ...; keyFile = ...; };      -> "custom"
+#
+# In `internal-ca` mode `ah-hub-tls-internal.service` creates the hub's TLS root
+# CA and a server certificate for the machine's addresses on the data volume,
+# and the bootstrap token carries the root's SHA-256 SPKI fingerprint
+# (`bootstrap_v1_<secret>_fp_<sha256>`), which `ah login` verifies and pins.
+#
 # Removing an entry from `apiKeyFiles` restarts the hub without that key,
 # which revokes that client and the sessions it exchanged the key for. The
 # server reads its keys only at start; replacing a key file's content at an
@@ -222,6 +237,48 @@ let
     "localhost"
   ];
 
+  # ---- TLS (One-Click-Cloud-Launchers M2) ---------------------------------
+  tlsCfg = cfg.tls;
+  # The mode the first-boot parameters select: an operator-supplied
+  # certificate wins, then a public domain (ACME), else the internal CA. An
+  # explicit `tls.mode` overrides the choice.
+  tlsMode =
+    if tlsCfg.mode != null then
+      tlsCfg.mode
+    else if tlsCfg.custom.certificateFile != null then
+      "custom"
+    else if tlsCfg.publicDomain != null then
+      "acme"
+    else
+      "internal-ca";
+  internalCa = tlsCfg.enable && tlsMode == "internal-ca";
+  tlsDir = "${cfg.stateDir}/identity/tls-internal";
+  tlsInternalArgs = [
+    "${cfg.package}/bin/ah"
+    "server"
+    "tls-internal"
+    "--state-dir"
+    cfg.stateDir
+  ]
+  ++ lib.optional tlsCfg.internalCa.discoverAddresses "--discover-sans"
+  ++ lib.concatMap (san: [
+    "--tls-san"
+    san
+  ]) tlsCfg.internalCa.extraSans;
+  # Creates or renews the CA and server certificate as the hub's account
+  # (the files are its to read), then restarts nginx when the certificate it
+  # holds (a systemd credential, copied at start) changed. Run weekly by a timer.
+  tlsRenewScript = pkgs.writeShellScript "ah-hub-tls-internal-renew" ''
+    set -euo pipefail
+    chain=${lib.escapeShellArg "${tlsDir}/server-chain.crt"}
+    before="$(${pkgs.coreutils}/bin/sha256sum "$chain" 2>/dev/null || true)"
+    ${pkgs.util-linux}/bin/runuser -u ${cfg.user} -- ${lib.escapeShellArgs tlsInternalArgs}
+    after="$(${pkgs.coreutils}/bin/sha256sum "$chain")"
+    if [ "$before" != "$after" ]; then
+      ${config.systemd.package}/bin/systemctl try-restart nginx.service
+    fi
+  '';
+
   fleetPort =
     let
       parts = lib.splitString ":" cfg.fleet.listen;
@@ -231,10 +288,18 @@ let
   # Stages systemd credentials (readable only by this unit) into the layout the
   # server expects, then execs it. Keys never pass through argv or the unit's
   # environment.
+  #
+  # The server accepts a key file only if this unit's user owns it and its mode
+  # is 0600 or stricter (read_private_key_file in ah-rest-server). A
+  # LoadCredential= file is neither: systemd makes it root-owned, and grants the
+  # unit's user read access through an ACL whose mask shows as mode 0440. So
+  # each key is copied, by this script running as the unit's user, into the
+  # unit's 0700 RuntimeDirectory, where the copy is the user's own and 0600.
   startScript = pkgs.writeShellScript "ah-fleet-hub-start" ''
     set -euo pipefail
     ${lib.optionalString (cfg.apiKeyFile != null) ''
-      export AH_API_KEY_FILE="$CREDENTIALS_DIRECTORY/api-key"
+      install -m 0600 "$CREDENTIALS_DIRECTORY/api-key" "$RUNTIME_DIRECTORY/api-key"
+      export AH_API_KEY_FILE="$RUNTIME_DIRECTORY/api-key"
     ''}
     ${lib.optionalString (cfg.apiKeyFiles != { }) ''
       keys_dir="$RUNTIME_DIRECTORY/api-keys"
@@ -279,7 +344,11 @@ in
   # so its options must exist wherever this module is imported (a definition of
   # an undeclared option fails evaluation even under a false mkIf). Imported by
   # path so that a host importing ah-postgresql.nix as well declares it once.
-  imports = [ ./ah-postgresql.nix ];
+  # The same holds for the load balancer, which `tls.enable` configures.
+  imports = [
+    ./ah-postgresql.nix
+    ./ah-load-balancer.nix
+  ];
 
   options.services.agent-harbor.fleet-hub = {
     enable = lib.mkEnableOption "the Agent Harbor OSS fleet hub (REST + fleet QUIC listener)";
@@ -408,6 +477,103 @@ in
         without `apiKeyFile`. The operator reads the token with
         `sudo ah server bootstrap-token`.
       '';
+    };
+
+    tls = {
+      enable = lib.mkEnableOption ''
+        HTTPS for the hub's REST/WebUI endpoint (ports 80 and 443) through the
+        Agent Harbor load balancer, which proxies to the loopback REST listener.
+        The certificate comes from the mode the first-boot parameters select
+        (`mode`)
+      '';
+
+      mode = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.enum [
+            "acme"
+            "internal-ca"
+            "custom"
+          ]
+        );
+        default = null;
+        description = ''
+          `null` selects the mode from the other options, as the appliance's
+          first boot does: `custom` when `custom.certificateFile` is set,
+          `acme` when `publicDomain` is set (`AH_PUBLIC_DOMAIN`), else
+          `internal-ca` (a raw IP address or tailnet name). Set it to force one.
+        '';
+      };
+
+      publicDomain = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "ah.example.com";
+        description = ''
+          The public DNS name of the hub (`AH_PUBLIC_DOMAIN`). It selects
+          `acme` mode: Let's Encrypt issues the certificate over HTTP-01 on
+          port 80, so the name must resolve to this machine.
+        '';
+      };
+
+      acmeEmail = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "ops@example.com";
+        description = ''
+          ACME contact address (`AH_ACME_EMAIL`). NixOS's ACME module refuses
+          to register without one, so `acme` mode requires it.
+        '';
+      };
+
+      custom = {
+        certificateFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "PEM certificate chain of the operator's own certificate (`custom` mode).";
+        };
+        keyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = "PEM private key of the operator's own certificate (`custom` mode).";
+        };
+      };
+
+      internalCa = {
+        extraSans = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [
+            "203.0.113.7"
+            "hub.tailnet.example"
+          ];
+          description = ''
+            IP addresses and names the server certificate must cover besides
+            what is discovered. A public address a cloud provider NATs to the
+            machine is on no network interface, so the launcher passes it here
+            or in `AH_TLS_SANS` of `environmentFile`.
+          '';
+        };
+
+        discoverAddresses = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Also cover the machine's host name and the global addresses of its
+            network interfaces (private VPC address, tailnet address).
+          '';
+        };
+
+        environmentFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = "/etc/ah/hub-tls.env";
+          description = ''
+            Optional systemd environment file read by the certificate unit
+            (a missing file is ignored). `AH_TLS_SANS=<comma-separated>` there
+            adds addresses, which is how a launcher's first-boot script passes
+            the instance's public IP.
+          '';
+        };
+      };
     };
 
     stateDir = lib.mkOption {
@@ -596,6 +762,37 @@ in
         message = "services.agent-harbor.fleet-hub.bootstrap.enable keeps the verifier on the data volume: enable dataVolume as well";
       }
       {
+        assertion = !tlsCfg.enable || lib.elem cfg.rest.host loopbackHosts;
+        message = "services.agent-harbor.fleet-hub.tls.enable: the REST listener must bind a loopback address (rest.host) so that HTTPS through the load balancer is the only way in";
+      }
+      {
+        assertion = !tlsCfg.enable || tlsMode != "acme" || tlsCfg.publicDomain != null;
+        message = "services.agent-harbor.fleet-hub.tls: acme mode needs tls.publicDomain (AH_PUBLIC_DOMAIN); without a domain use the internal CA";
+      }
+      {
+        assertion = !tlsCfg.enable || tlsMode != "acme" || tlsCfg.acmeEmail != null;
+        message = "services.agent-harbor.fleet-hub.tls: acme mode needs tls.acmeEmail (AH_ACME_EMAIL): NixOS's ACME module refuses to register without a contact address";
+      }
+      {
+        assertion =
+          !tlsCfg.enable
+          || tlsMode != "custom"
+          || (tlsCfg.custom.certificateFile != null && tlsCfg.custom.keyFile != null);
+        message = "services.agent-harbor.fleet-hub.tls: custom mode needs both tls.custom.certificateFile and tls.custom.keyFile";
+      }
+      {
+        assertion = !internalCa || volume;
+        message = "services.agent-harbor.fleet-hub.tls: the internal CA's root key lives on the data volume: enable dataVolume as well";
+      }
+      {
+        assertion =
+          !internalCa
+          || tlsCfg.internalCa.discoverAddresses
+          || tlsCfg.internalCa.extraSans != [ ]
+          || tlsCfg.internalCa.environmentFile != null;
+        message = "services.agent-harbor.fleet-hub.tls: the internal CA needs at least one address source (discoverAddresses, extraSans or environmentFile)";
+      }
+      {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
         message = "services.agent-harbor.fleet-hub.apiKeyFiles: names must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}";
       }
@@ -716,7 +913,18 @@ in
     systemd.services.ah-hub-first-boot = lib.mkIf cfg.bootstrap.enable {
       description = "Agent Harbor hub first boot (bootstrap token)";
       before = [ "ah-fleet-hub.service" ];
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      # In internal-ca mode the token carries the root CA's fingerprint, so the
+      # root must exist first.
+      after = lib.optional internalCa "ah-hub-tls-internal.service";
+      requires = lib.optional internalCa "ah-hub-tls-internal.service";
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+        # `--init` refuses a claimed hub (its token is spent), and the hub
+        # requires this unit: without the condition every boot after the claim
+        # would fail here and keep the hub from starting. A skipped unit
+        # satisfies `requires`.
+        ConditionPathExists = "!${cfg.stateDir}/bootstrap/redeemed.marker";
+      };
       environment = bootstrapEnvironment;
       serviceConfig = {
         Type = "oneshot";
@@ -726,7 +934,18 @@ in
         # Root: refuse an unmounted volume and fix the hierarchy before the
         # unprivileged `--init` writes into it.
         ExecStartPre = "+${layoutScript}";
-        ExecStart = "${cfg.package}/bin/ah server bootstrap-token --init";
+        ExecStart = lib.escapeShellArgs (
+          [
+            "${cfg.package}/bin/ah"
+            "server"
+            "bootstrap-token"
+            "--init"
+          ]
+          ++ lib.optionals internalCa [
+            "--tls-ca-cert-file"
+            "${tlsDir}/root-ca.crt"
+          ]
+        );
         RuntimeDirectory = bootstrapRuntimeDirName;
         RuntimeDirectoryMode = "0700";
         # The plaintext must outlive this oneshot: the hub deletes it at
@@ -739,6 +958,100 @@ in
         ProtectHome = true;
         ReadWritePaths = [ cfg.stateDir ];
         SyslogIdentifier = "ah-hub-first-boot";
+      };
+    };
+
+    # HTTPS in front of the loopback REST listener: the load balancer module in
+    # the mode the first-boot parameters selected (`tlsMode`).
+    services.agent-harbor.load-balancer = lib.mkIf tlsCfg.enable {
+      enable = true;
+      domain = lib.mkDefault (if tlsCfg.publicDomain != null then tlsCfg.publicDomain else "");
+      backends = [
+        {
+          address = if cfg.rest.host == "::1" then "[::1]" else cfg.rest.host;
+          port = cfg.rest.port;
+        }
+      ];
+      tls = {
+        enable = true;
+        mode = tlsMode;
+        acmeEmail = tlsCfg.acmeEmail;
+        custom = {
+          inherit (tlsCfg.custom) certificateFile keyFile;
+        };
+        internalCa = {
+          directory = tlsDir;
+          provisionUnit = "ah-hub-tls-internal.service";
+          requiresMountsFor = [ cfg.stateDir ];
+        };
+      };
+      # The appliance's observability is its own concern; the exporter is not
+      # part of the hub.
+      monitoring.enable = lib.mkDefault false;
+    };
+
+    # The internal CA (`tls.mode = "internal-ca"`): created on first boot, on the
+    # data volume, before the bootstrap token (whose `_fp_` pin is the root's
+    # fingerprint) and before nginx, which serves the certificate. The root is
+    # never replaced; the server certificate follows the machine's addresses.
+    systemd.services.ah-hub-tls-internal = lib.mkIf internalCa {
+      description = "Agent Harbor hub internal TLS certificate authority";
+      wantedBy = [ "multi-user.target" ];
+      before = [
+        "ah-hub-first-boot.service"
+        "nginx.service"
+      ];
+      # The addresses of the network interfaces are what the certificate must
+      # cover, so wait for the network to be configured.
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      environment.AH_HUB_STATE_DIR = cfg.stateDir;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = cfg.user;
+        Group = cfg.group;
+        # Root: refuse an unmounted volume and fix the hierarchy first.
+        ExecStartPre = "+${layoutScript}";
+        ExecStart = lib.escapeShellArgs tlsInternalArgs;
+        EnvironmentFile = lib.optional (
+          tlsCfg.internalCa.environmentFile != null
+        ) "-${tlsCfg.internalCa.environmentFile}";
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ cfg.stateDir ];
+        SyslogIdentifier = "ah-hub-tls-internal";
+      };
+    };
+
+    # Weekly: re-issue the server certificate before it expires or when the
+    # machine's addresses changed, and restart nginx onto the new one.
+    systemd.services.ah-hub-tls-internal-renew = lib.mkIf internalCa {
+      description = "Agent Harbor hub internal TLS certificate renewal";
+      after = [ "ah-hub-tls-internal.service" ];
+      requires = [ "ah-hub-tls-internal.service" ];
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      environment.AH_HUB_STATE_DIR = cfg.stateDir;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = tlsRenewScript;
+        EnvironmentFile = lib.optional (
+          tlsCfg.internalCa.environmentFile != null
+        ) "-${tlsCfg.internalCa.environmentFile}";
+        UMask = "0077";
+        SyslogIdentifier = "ah-hub-tls-internal";
+      };
+    };
+    systemd.timers.ah-hub-tls-internal-renew = lib.mkIf internalCa {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "weekly";
+        Persistent = true;
+        RandomizedDelaySec = "1h";
       };
     };
 
@@ -876,8 +1189,12 @@ in
           [ cfg.stateDir ]
           # The hub unlinks the plaintext token at redemption. The directory
           # belongs to ah-hub-first-boot (RuntimeDirectoryPreserve), so it is
-          # opened for writing here rather than declared a second time.
-          ++ lib.optional cfg.bootstrap.enable bootstrapRuntimeDir
+          # opened for writing here rather than declared a second time. `-`
+          # tolerates its absence: on a boot after the claim ah-hub-first-boot
+          # is skipped (ConditionPathExists=!redeemed.marker), nothing creates
+          # the directory on the fresh /run, and without `-` the namespace
+          # setup would fail the hub (status 226/NAMESPACE).
+          ++ lib.optional cfg.bootstrap.enable "-${bootstrapRuntimeDir}"
           ++ map (path: "-${builtins.dirOf path}") [
             cfg.identity.caCertPath
             cfg.identity.caKeyPath

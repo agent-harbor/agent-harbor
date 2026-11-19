@@ -1,0 +1,236 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: webui_feed_coverage
+#
+# Purpose: one recorded session that reaches every activity-feed card kind the
+# WebUI renders (ActivityCardType in webui/shared/src/viewmodel/
+# activity-timeline-vm.ts) that a single real agent turn can produce, so the
+# Storybook stand-ins of the task page can show them from real data. Recorded
+# by `just record-webui-fixtures webui_feed_coverage` (real Claude Code CLI
+# against this scenario on the mock LLM, under `ah agent record`), which the
+# WebUI's `ah-recording:webui_feed_coverage` import runs once and caches under
+# target/webui-recordings/ (webui/app/vite/ah-recording-plugin.ts).
+#
+# It complements claude_code_all_events / codex_all_events (session_format/),
+# which cover sub-agent dispatch, glob/grep, and the per-agent event contract
+# (EVENT-COVERAGE.md), with what those leave out:
+#
+#   step  card kind        source event(s)
+#   ----  ---------------  -------------------------------------------------
+#   1     user             user_input (the prompt)
+#   2     thought          thought (thinking block + narration)
+#   3     read             Read -> file_read
+#   4     ran (search)     Bash grep
+#   5     ran (list)       Bash ls
+#   6     edited (new)     Write -> file_edit + diff (added file)
+#   7     edited (modify)  Edit -> file_edit + diff
+#   8     ran (pipeline)   Bash: a 4-stage shell pipeline
+#   9     ran (failed)     Bash: non-zero exit
+#   10    deleted          Bash rm -> file_edit + diff (deleted file)
+#   11    completed        final answer (asks the open question) -> turn_complete
+#   all   llm-request      one per model call (llm_request)
+#
+# Claude Code 2.1.310 in print mode (`claude -p`) declares only Agent, Bash,
+# Edit, Read, Write, Skill, ToolSearch, ... : no TodoWrite (plan), Grep, Glob or
+# AskUserQuestion. Search and listing therefore go through Bash. The feedback
+# request (agent-question card) is not reachable from any one-shot agent: the
+# mock serves a question only where the capability registry says the agent can
+# ask (Claude's interactive AskUserQuestion; Codex's request_user_input, which
+# exists only in plan mode), so it needs an interactive recording.
+#
+# Workspace: the claude agreement workspace (project.toml, Cargo.toml,
+# src/{main,lib,config}.rs) that scripts/record-webui-fixtures.sh creates.
+
+name: webui_feed_coverage
+description: 'One real agent turn reaching every WebUI activity-feed card kind'
+tags: [webui, fixtures, claude-code, coverage, recorded]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Add a slugify helper to the project, wire it into the library, check
+          the existing public API, clean up the stale project.toml, and ask me
+          before deciding where the changelog entry goes.
+
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              I need to: add src/slug.rs with a slugify() helper, register it
+              in lib.rs, look at the public API first, remove the stale
+              project.toml (Cargo.toml is the real manifest), and ask where the
+              changelog entry should go. A short plan first.
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll start with a short plan, then look at the library before
+              adding the helper.
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: cov-read-lib
+      args:
+        path: 'src/lib.rs'
+      result: |
+        pub mod config;
+        pub mod utils;
+
+        pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              lib.rs declares config and utils. Let me check which public
+              functions already exist and what the src layout is.
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cov-grep-pub
+      args:
+        cmd: "grep -rn 'pub fn' src/"
+        description: 'Find the public functions'
+      result: |
+        src/main.rs:1:pub fn main() {
+        src/lib.rs:4:pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+        src/lib.rs:8:pub fn version() -> &'static str {
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cov-ls-src
+      args:
+        cmd: 'ls src'
+        description: 'List the sources'
+      result: |
+        config.rs
+        lib.rs
+        main.rs
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              No slug helper yet. I'll add src/slug.rs.
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: cov-write-slug
+      args:
+        path: 'src/slug.rs'
+        content: |
+          //! URL slugs.
+
+          /// Lower-case `input`, keep ASCII letters and digits, and join the
+          /// remaining words with single dashes.
+          pub fn slugify(input: &str) -> String {
+              input
+                  .split(|c: char| !c.is_ascii_alphanumeric())
+                  .filter(|word| !word.is_empty())
+                  .map(str::to_ascii_lowercase)
+                  .collect::<Vec<_>>()
+                  .join("-")
+          }
+
+          #[cfg(test)]
+          mod tests {
+              use super::slugify;
+
+              #[test]
+              fn joins_words_with_dashes() {
+                  assert_eq!(slugify("Hello, World!"), "hello-world");
+              }
+          }
+      result: 'File created successfully at: src/slug.rs'
+      status: ok
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: cov-edit-lib
+      args:
+        path: 'src/lib.rs'
+        old_string: |-
+          pub mod config;
+          pub mod utils;
+        new_string: |-
+          pub mod config;
+          pub mod slug;
+          pub mod utils;
+
+          pub use slug::slugify;
+      result: 'The file src/lib.rs has been updated.'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Registered the module. Let me count the public functions across
+              the sources with a quick pipeline.
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cov-bash-pipeline
+      args:
+        cmd: "grep -rhn 'pub fn' src | sed 's/(.*//' | sort | uniq -c"
+        description: 'Count public functions by signature'
+      result: |
+        1 1:pub fn main
+        1 4:pub fn init
+        1 5:pub fn slugify
+        1 8:pub fn version
+      status: ok
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cov-bash-fail
+      args:
+        cmd: 'test -f CHANGELOG.md && cat CHANGELOG.md'
+        description: 'Look for an existing changelog'
+      result: 'Error: Exit code 1'
+      status: error
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              There is no CHANGELOG.md. project.toml duplicates Cargo.toml and
+              nothing reads it, so I'll remove it.
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cov-bash-rm
+      args:
+        cmd: 'rm project.toml && ls'
+        description: 'Remove the stale project.toml'
+      result: |
+        Cargo.toml
+        src
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Done:
+
+              - Added src/slug.rs with slugify() and a unit test
+              - Registered it in src/lib.rs and re-exported slugify
+              - Removed the stale project.toml (Cargo.toml is the manifest)
+              Where should the changelog entry for slugify() go: a new
+              CHANGELOG.md, or a "Changes" section in the README?
+
+  - complete: true
+
+expect:
+  exitCode: 0

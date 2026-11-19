@@ -23,7 +23,10 @@ after announcing its tool call, until the file FAKE_ACP_GATES/<gate> exists
 (the test releases it) or the prompt is cancelled. A rule with a
 `cancel_gate` also holds a cancelled prompt's result until
 FAKE_ACP_GATES/<cancel_gate> exists, as a real agent takes a while to wind
-a turn down after session/cancel. The voice warm-up prompt
+a turn down after session/cancel. A rule with a `delay` (seconds) holds
+its tool call that long before completing it (the latency bench's browser
+tests, latency/tests/test_brain_browser.py: a note a set time after the
+question), unless the prompt is cancelled. The voice warm-up prompt
 ("Reply to this message with just: Ready.") is answered "Ready." at once.
 
 With "limit": {"text", "on": "warmup" | "thinker", "error_kind"} in the
@@ -34,6 +37,10 @@ agent_message_chunk, then a JSON-RPC internal error, code -32603, message
 "Internal error: <text>", data {"errorKind": <error_kind>}; no data when
 error_kind is null, as an adapter without errorKind sends). Seen so on
 2026-11-12 with the text "You've hit your weekly limit · resets ...".
+"on": "all" fails the warm-up and every prompt after it, as a refusal of
+the account itself does (seen 2026-11-17: errorKind "oauth_org_not_allowed",
+"Your organization has disabled Claude subscription access for Claude Code
+..."); "status_code" (default 429) is the api_error event's status.
 
 When brain.py runs with --trace (OTEL_EXPORTER_OTLP_LOGS_ENDPOINT set, as
 telemetry.claude_code_env sets it for Claude Code), each prompt also posts
@@ -115,7 +122,7 @@ def prompt(request_id, params):
     record(event="prompt", id=request_id, text=text)
     limit = SCRIPT.get("limit")
     warmup = "Reply to this message with just: Ready." in text
-    if limit and (limit.get("on") == "thinker") != warmup:
+    if limit and (limit.get("on") == "all" or (limit.get("on") == "thinker") != warmup):
         refuse(request_id, session, limit)
         return
     if warmup:
@@ -135,6 +142,9 @@ def prompt(request_id, params):
             if time.time() > deadline:
                 break
             time.sleep(0.01)
+        held_until = time.time() + float(rule.get("delay") or 0)
+        while time.time() < held_until and not cancelled(request_id):
+            time.sleep(0.01)
         if not cancelled(request_id):
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": tool, "status": "completed"})
     stop = "cancelled" if cancelled(request_id) else "end_turn"
@@ -153,8 +163,8 @@ def prompt(request_id, params):
 
 
 def refuse(request_id, session, limit):
-    """The turn refused for the usage limit, as claude-agent-acp relays it."""
-    otel("api_error", model="fake", status_code=429, duration_ms=20, query_source="sdk")
+    """The turn refused (the usage limit, or the account), as claude-agent-acp relays it."""
+    otel("api_error", model="fake", status_code=limit.get("status_code", 429), duration_ms=20, query_source="sdk")
     update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": limit["text"]}})
     error = {"code": -32603, "message": f"Internal error: {limit['text']}"}
     if limit.get("error_kind"):

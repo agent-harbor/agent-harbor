@@ -1,0 +1,124 @@
+#+TITLE: The YUM repository serves two different agent-harbor 0.6.17-1 x86_64 packages, and electron-builder's installs no /usr/bin/ah
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3e4f6aad817 (bg-packaging, which contains origin/agents 9abc4915f75; the cited lines read the same on both); yum.agent-harbor.com read anonymously 2026-11-19
+  :area: =.github/workflows/release.yml= (=build-and-upload-repos=, steps "Download Electron Linux x64 packages" and "Download Electron Linux arm64 packages"); =electron-app/electron-builder.yml= (=deb.packageName=, =rpm.packageName=); =scripts/collect-electron-artifacts.sh=
+  :END:
+
+* Observed
+
+  The live YUM =primary.xml= lists two packages with the same name, epoch,
+  version, release and architecture:
+
+  | Location                                     | Name           | EVR          | Arch   | Size        | =/usr/bin= entries in the metadata |
+  |----------------------------------------------+----------------+--------------+--------+-------------+------------------------------------|
+  | =packages/agent-harbor-0.6.17-1.x86_64.rpm=  | =agent-harbor= | =0:0.6.17-1= | x86_64 | 360,724,924 | =agentharborfs-daemon=, =agentharborfs-fuse=, =ah=, =ah-fs-snapshots-daemon=, =llm-api-proxy= |
+  | =packages/agent-harbor-gui-0.6.17.x86_64.rpm= | =agent-harbor= | =0:0.6.17-1= | x86_64 | 178,608,177 | none |
+
+  The first is the nFPM unified package. The second is electron-builder's
+  =.rpm=: its 1,373 files are under =/opt/Agent Harbor/= and =/usr/share/=,
+  with =ah= only as =/opt/Agent Harbor/resources/cli/ah=. Its =%post= creates
+  only =/usr/bin/agent-harbor-gui= (=update-alternatives=, else =ln -sf=). It
+  puts no =ah= on PATH.
+
+  =oq=: neither v0.6.17 package has =/usr/bin/oq=, because the nFPM configs
+  gained it after v0.6.17 (=93a7818fac5=, =e3cd5fe392b=). From the next
+  release on, the nFPM =agent-harbor= carries =/usr/bin/oq= and
+  electron-builder's still will not, so the difference grows to =ah= and =oq=.
+
+  How it gets there: =build-and-upload-repos= downloads the artifacts
+  =electron-linux-x64= and =electron-linux-arm64= into =dist/packages/=, the
+  repository input, beside =linux-repo-packages=.
+  =scripts/collect-electron-artifacts.sh= puts the AppImage, the =.deb= and
+  the =.rpm= into those artifacts, and =electron-builder.yml= names both
+  =agent-harbor=. Its own comment says the opposite of what the release does:
+  "electron-builder Linux outputs are used for AppImage only (self-contained).
+  For .deb/.rpm distribution, use nfpm".
+
+  APT is not affected today: =binary-amd64/Packages= lists only the nFPM
+  =agent-harbor= (=0:0.6.17-1=), and =binary-arm64/Packages= is empty.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Package Hierarchy": the
+    package named =agent-harbor= is the unified package and contains =ah=,
+    =ah-fs-snapshots-daemon=, =llm-api-proxy=, =agentharborfs-fuse=, the
+    Electron app and the rest.
+  - § "Package Components": "The =agent-harbor= and =agent-harbor-cli= nFPM
+    packages (=.deb=, =.rpm=, =.pkg.tar.zst=, =.apk=) install =/usr/bin/oq=".
+  - PKG-AREQ1: "a user who installs through it gets that version". The user
+    should get /that/ package, not one of two packages that share its name.
+
+  One name and version should identify one package in a repository. The spec
+  does not say whether electron-builder's =.deb= and =.rpm= are repository
+  input. They are listed as release outputs (§ "WebUI embedding and
+  verification"), and =electron-builder.yml= says they are not for
+  distribution.
+
+* Impact
+
+  - =dnf install agent-harbor= sees two candidates with an identical NEVRA.
+    Which one it installs depends on the solver, not on anything we
+    control (inferred; not run against the live repository). A user who gets
+    electron-builder's package has no =ah= on PATH and, from the next
+    release, no =oq=. They also get none of the nFPM package's system units
+    and activation.
+  - The release's own check, =scripts/verify-yum-repo.sh=, runs
+    =dnf install -y agent-harbor= and then =ah --version=. Its result
+    therefore depends on the same choice.
+  - When an arm64 Electron build succeeds, its =.deb= and =.rpm= would be the
+    only arm64 =agent-harbor= packages in the repositories (inferred from the
+    workflow; the nFPM build is x86_64 only).
+
+* Evidence
+
+  - =curl -s https://yum.agent-harbor.com/repodata/repomd.xml=, then the
+    =primary.xml.zst= and =filelists.xml.zst= it names, decompressed and
+    parsed with =python3 -I= (name, arch, version, location, =/usr/bin=
+    files).
+  - The electron-builder RPM's header, from a 64 KiB range request on
+    =packages/agent-harbor-gui-0.6.17.x86_64.rpm=: =NAME= =agent-harbor=, and
+    the =POSTIN= script quoted above.
+  - =curl -s https://apt.agent-harbor.com/dists/stable/main/binary-{amd64,arm64}/Packages=.
+  - Source: =release.yml= =build-and-upload-repos= (the two Electron download
+    steps, then =scripts/check-repo-package-versions.sh=, which checks
+    versions only); =electron-app/electron-builder.yml= =deb:= and =rpm:=.
+
+* Suggested direction (test first)
+
+  1. *Test first:* a guard test (for example
+     =tests/release_repo_package_names_test.py=, run by =just= and by
+     =ci.yml='s =lint= job beside =test-release-linux-repo-packages=).
+     - Given a repository input directory, the guard refuses two package
+       files with the same (name, architecture) and names both.
+     - It fails first on v0.6.17's real file set: the four nFPM =.rpm= plus
+       =agent-harbor-gui-0.6.17.x86_64.rpm=, whose header name is
+       =agent-harbor=.
+     - Negative control: the nFPM set alone passes.
+  2. Run that guard in =build-and-upload-repos= next to
+     =check-repo-package-versions.sh=.
+  3. Remove the collision. *This is an open operator decision*, and nothing
+     here settles it:
+     - (a) electron-builder's =.deb= and =.rpm= stay release assets and stop
+       being repository input (drop the two Electron download steps there).
+       The unified nFPM package already carries the same Electron tree
+       (BPP-M2m). The draft that found this recommends (a).
+     - (b) rename electron-builder's package (for example
+       =agent-harbor-desktop=) and declare a conflict with =agent-harbor=.
+  4. With either option, =verify-yum-repo.sh= and =verify-apt-repo.sh= also
+     check that =/usr/bin/oq= and =/usr/bin/ah= belong to the nFPM package
+     (=rpm -qf=, =dpkg -S=). See the release-oq issue under Related.
+
+* Related
+
+  - Same class as the resolved
+    =issues/2026-11-12-apt-and-yum-carry-stale-1-0-agent-harbor-packages-that-outrank-the-release.org=
+    (deleted in =bf6282855de=). There, Nix-bundler packages collided with the
+    release by version. This collision is with electron-builder's packages,
+    and the version guard added then cannot see it.
+  - =2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=
+  - =2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org=
+    (electron-builder's Linux packages).

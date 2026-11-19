@@ -1,0 +1,54 @@
+#+TITLE: Packaging.md specifies the installer's Linux Nix flow twice, and both copies say Cachix
+
+* Issue
+  :PROPERTIES:
+  :status: open (IS-M2 deliverable "Specs and docs as approved", draft S2, S3 and S5, pending approval)
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d9b57eca664 (bg-packaging, equal to origin/agents)
+  :area: =specs/Packaging.md= § "Install Script Specification" (Design Principles; Installation Method Selection; Nix Installation Flow (Linux Only); the unheaded block after the macOS DMG flow)
+  :END:
+
+* Observed
+
+  =specs/Packaging.md= describes the installer's Linux Nix route twice:
+  - § "Nix Installation Flow (Linux Only)": "3. *Install Agent Harbor from
+    binary cache* - Download pre-built binaries from Cachix binary cache".
+  - An unheaded block that starts after the macOS DMG flow's closing =---=
+    ("1. *Check for existing installation*" … "3. *Install Agent Harbor CLI
+    from binary cache* - Download pre-built binaries from Cachix binary
+    cache"), with its own steps for the systemd units
+    (=setup_snapshot_daemon_systemd_unit_for_nix_profile()=).
+
+  Both are wrong at HEAD:
+  - The route never used Cachix. It realised a store path baked into the
+    bundle.
+  - 172e79376fc (IS-M2) retired the route, and that function was deleted
+    with it.
+  - § "Design Principles" ("User choice: Prompt for installation method (Nix
+    vs native)") and § "Installation Method Selection" (=--nix=, the
+    interactive prompt, "Default: Option 1 (Nix)") describe a prompt and an
+    option the installer no longer has. =--nix= now exits 2.
+
+* Expected
+
+  The operator's decision of 2026-11-19 (Zahary Karadjov) retires the
+  route: "Nix users should install agent harbor through our nixos modules in
+  our nixpkgs fork". The spec should describe the installer as it is: one
+  route per host, with NixOS pointed at the fork's =services.agent-harbor=
+  module.
+  =metacraft-dev-guidelines/policies/documentation-conventions.md=: the main
+  body describes the implemented state.
+
+* Plan
+
+  Fixed by IS-M2's deliverable "Specs and docs as approved: S2, S3, S5, S6,
+  S7, S9, S10, S11, S12a, and D1 and D6 to D11". S2 replaces § Installation
+  Method Selection, S3 replaces the Nix flow with "NixOS and Hosts with Nix",
+  S5 deletes the unheaded duplicate, and S7 corrects § Error Handling ("Nix
+  installation fails"). The text awaits the operator's approval.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.
+  - =2026-11-19-the-installers-nix-route-installs-a-baked-store-path-no-public-cache-holds.org=
+    (the code; resolved).

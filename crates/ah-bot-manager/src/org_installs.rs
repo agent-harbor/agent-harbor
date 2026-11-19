@@ -19,6 +19,12 @@
 //! `install_metadata.webhook_secret` (JSON).  M1 looks up the
 //! matching install row via [`ChatOrgInstallStore::find_by_webhook_secret`].
 //!
+//! GitHub deliveries all arrive on the App's single webhook URL and resolve
+//! by the App-signed payload's `installation.id`
+//! ([`ChatOrgInstallStore::find_for_github_delivery`]); GitLab hooks are
+//! registered per install at `/api/v1/chat/gitlab/webhook/{install_id}/{secret}`
+//! and resolve by both ([`ChatOrgInstallStore::find_for_gitlab_webhook`]).
+//!
 //! ## Crypto
 //!
 //! For M1 the `access_token_enc` column is opaque: the row carries the
@@ -152,14 +158,16 @@ const INSTALL_COLUMNS: &str = "id, channel_id, channel_type, platform_org_id, pl
 ///   operations — in that organization's signed tenant transaction
 ///   ([`Database::begin_tenant_tx`]), under which the relation's forced row
 ///   security (`specs/Hosted-Tenant-Isolation.md`, class R) admits that
-///   organization's rows only. It refuses every operation that names none
-///   ([`ChatOrgInstallError::Scope`]): the webhook routes' lookups by routing
-///   secret, forge installation id or Slack team, the cross-tenant listings
-///   of the poll supervisors, and the id-keyed reads and writes. No signed
-///   context could bound them, and the class rules admit a cross-org read only
-///   through a capability-keyed resolver
-///   (`specs/Hosted-Tenant-Isolation.md`, "Design rules for hosted data
-///   access" rule 4), which these lookups do not have.
+///   organization's rows only. A GitHub or GitLab webhook delivery finds its
+///   install through a capability-keyed SECURITY DEFINER resolver
+///   ([`Self::find_for_github_delivery`], [`Self::find_for_gitlab_webhook`]),
+///   as `specs/Hosted-Tenant-Isolation.md` ("Design rules for hosted data
+///   access" rule 4) requires of a cross-org read. Every other operation that
+///   names no organization is refused ([`ChatOrgInstallError::Scope`]): a
+///   lookup by a routing secret alone, by forge installation id outside a
+///   verified delivery, or by Slack team, the cross-tenant listings of the
+///   poll supervisors, and the id-keyed reads and writes. No signed context
+///   could bound them, and they have no such resolver.
 #[derive(Clone)]
 pub struct ChatOrgInstallStore {
     db: Arc<Database>,
@@ -184,6 +192,15 @@ impl ChatOrgInstallStore {
             db,
             request_scoped: true,
         }
+    }
+
+    /// Whether this is the real-hosted request store ([`Self::for_database`]),
+    /// on whose plane only the stores of this relation are hosted: the chat
+    /// conversation stores the webhook handlers use after resolving an install
+    /// (`chat_webhook_deliveries`, `chat_project_bindings`) exist only on
+    /// single-database deployments.
+    pub fn is_request_scoped(&self) -> bool {
+        self.request_scoped
     }
 
     /// Open the transaction of an operation on `org_id`'s installs.
@@ -695,6 +712,124 @@ impl ChatOrgInstallStore {
         }))
     }
 
+    /// Resolve the installs a GitHub webhook delivery belongs to, by the forge
+    /// installation id of its payload (`installation.id`).
+    ///
+    /// The caller must have verified the delivery's App-level
+    /// `X-Hub-Signature-256` before it reads that id: the App signature is what
+    /// proves the id is GitHub's (operator decision 2026-11-18;
+    /// `specs/External-Conversation-Routing.md`, "Webhook receivers"). Every
+    /// active GitHub install carrying the id is returned, in install id order:
+    /// when several organizations' installs link the same forge installation,
+    /// the caller processes the delivery once per install, each in its own
+    /// organization's scope, and the rows each organization holds decide what
+    /// changes (operator decision 2026-11-18, "apply in each, rows decide").
+    /// An empty list means no install carries the id.
+    ///
+    /// On the request-scoped (real-hosted) store the lookup goes through the
+    /// SECURITY DEFINER resolver
+    /// [`ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION`], which returns
+    /// only each install's id and organization; each install itself is then
+    /// read in its organization's signed transaction
+    /// (`specs/Hosted-Tenant-Isolation.md`, "Design rules for hosted data
+    /// access" rule 4). The single-database store scans the active GitHub
+    /// installs with the same rule.
+    pub async fn find_for_github_delivery(
+        &self,
+        installation_id: u64,
+    ) -> Result<Vec<ChatOrgInstall>, ChatOrgInstallError> {
+        const GITHUB: &str = "github";
+        if self.request_scoped {
+            // GitHub installation ids are positive 64-bit integers; one that
+            // does not fit PostgreSQL's `bigint` names no stored install.
+            let Ok(installation_id) = i64::try_from(installation_id) else {
+                return Ok(Vec::new());
+            };
+            let sql = format!(
+                "SELECT install_id, org_id FROM {}($1)",
+                ah_local_db::HOSTED_GITHUB_INSTALL_RESOLVER_FUNCTION
+            );
+            let resolved =
+                sqlx::query(&sql).bind(installation_id).fetch_all(self.db.pool()).await?;
+            let mut installs = Vec::with_capacity(resolved.len());
+            for row in resolved {
+                let install_id: i64 = row.try_get("install_id")?;
+                let org_id: String = row.try_get("org_id")?;
+                // Read in the install's own organization's signed
+                // transaction; re-check what the definer matched.
+                if let Some(install) = self.get_in_org(&org_id, install_id).await? {
+                    if install.is_active() && install.channel_type == GITHUB {
+                        installs.push(install);
+                    }
+                }
+            }
+            return Ok(installs);
+        }
+        let mut installs: Vec<ChatOrgInstall> = self
+            .active_rows_of_type("find_for_github_delivery", GITHUB)
+            .await?
+            .into_iter()
+            .filter(|install| {
+                install.metadata_json().get("installation_id").and_then(|v| v.as_u64())
+                    == Some(installation_id)
+            })
+            .collect();
+        installs.sort_by_key(|install| install.id);
+        Ok(installs)
+    }
+
+    /// Resolve the install a GitLab webhook delivery belongs to, by the
+    /// install id and routing secret of its hook URL
+    /// (`POST /api/v1/chat/gitlab/webhook/{install_id}/{secret}`, the URL the
+    /// server registers for each install; operator decision 2026-11-17,
+    /// option (a)). Both must match an active GitLab install: an id alone, a
+    /// secret alone or an empty secret resolves nothing. The secret is
+    /// compared in constant time.
+    ///
+    /// On the request-scoped (real-hosted) store the pair is resolved through
+    /// the SECURITY DEFINER resolver
+    /// [`ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION`] (the
+    /// `share_grant_for_session_token(p_session_id, p_token)` precedent), and
+    /// the install is then read in its organization's signed transaction.
+    pub async fn find_for_gitlab_webhook(
+        &self,
+        install_id: i64,
+        secret: &str,
+    ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
+        const GITLAB: &str = "gitlab";
+        if secret.is_empty() {
+            return Ok(None);
+        }
+        let install = if self.request_scoped {
+            let sql = format!(
+                "SELECT install_id, org_id FROM {}($1, $2)",
+                ah_local_db::HOSTED_GITLAB_INSTALL_RESOLVER_FUNCTION
+            );
+            let resolved = sqlx::query(&sql)
+                .bind(install_id)
+                .bind(secret)
+                .fetch_optional(self.db.pool())
+                .await?;
+            let Some(row) = resolved else {
+                return Ok(None);
+            };
+            let resolved_id: i64 = row.try_get("install_id")?;
+            let org_id: String = row.try_get("org_id")?;
+            self.get_in_org(&org_id, resolved_id).await?
+        } else {
+            self.get_by_id(install_id).await?
+        };
+        Ok(install.filter(|install| {
+            install.is_active()
+                && install.channel_type == GITLAB
+                && install
+                    .metadata_json()
+                    .get("webhook_secret")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|stored| constant_time_eq(stored.as_bytes(), secret.as_bytes()))
+        }))
+    }
+
     /// Every active install of `channel_type`, across organizations, in
     /// table order; refused on the request-scoped store.
     async fn active_rows_of_type(
@@ -714,6 +849,15 @@ impl ChatOrgInstallStore {
         tx.commit().await?;
         Ok(rows.into_iter().map(row_to_install).collect())
     }
+}
+
+/// Compare two byte strings in time independent of where they first differ
+/// (their lengths are not secret: a routing secret has a fixed length).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 /// The active install of `(channel_type, platform_org_id, org_id)` on `conn`.
@@ -987,5 +1131,88 @@ mod tests {
         ));
         assert!(refused(scoped.get_webhook_health(a.id).await.map(drop)));
         assert!(scoped.get_in_org(ORG_A, a.id).await.expect("own").expect("row").is_active());
+    }
+
+    /// The webhook resolutions of a single-database deployment
+    /// (External-Conversation-Routing.md "Webhook receivers"): a GitHub
+    /// delivery resolves by its forge installation id to every active install
+    /// carrying it (operator decision 2026-11-18, "apply in each, rows
+    /// decide"): one, none for an unknown id, both while two organizations'
+    /// installs carry it, in install id order, and a revoked one no longer; a
+    /// GitLab delivery resolves only when the install id and routing secret
+    /// both match an active GitLab install. The real-hosted resolution through
+    /// the definers is proved in `ah-rest-server`'s
+    /// `hosted_chat_org_installs_are_org_scoped_and_serve_placement_info`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn webhook_resolutions_need_one_install_and_the_whole_key() {
+        let store = ChatOrgInstallStore::new(fresh_db().await);
+        let github = |org: &str, account: &str, installation: u64| CreateOrgInstallParams {
+            platform_org_id: account.to_string(),
+            install_metadata: Some(serde_json::json!({ "installation_id": installation })),
+            ..params(org, "")
+        };
+        let a = store.create(github(ORG_A, "acme", 4242)).await.expect("A");
+        let b = store.create(github(ORG_B, "acme", 4343)).await.expect("B");
+        let gitlab = store
+            .create(CreateOrgInstallParams {
+                channel_type: "gitlab".to_string(),
+                platform_org_id: "hush".to_string(),
+                ..params(ORG_B, "gl-route")
+            })
+            .await
+            .expect("B's GitLab install");
+        let id = |found: Option<ChatOrgInstall>| found.map(|install| install.id);
+        let ids = |found: Vec<ChatOrgInstall>| {
+            found
+                .into_iter()
+                .map(|install| (install.id, install.org_id))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ids(store.find_for_github_delivery(4242).await.expect("A")),
+            vec![(a.id, ORG_A.to_string())]
+        );
+        assert_eq!(
+            ids(store.find_for_github_delivery(4343).await.expect("B")),
+            vec![(b.id, ORG_B.to_string())]
+        );
+        assert_eq!(
+            ids(store.find_for_github_delivery(999).await.expect("unknown")),
+            vec![]
+        );
+
+        let twice = store.create(github(ORG_B, "acme-elsewhere", 4242)).await.expect("twice");
+        assert_eq!(
+            ids(store.find_for_github_delivery(4242).await.expect("linked twice")),
+            vec![(a.id, ORG_A.to_string()), (twice.id, ORG_B.to_string())],
+            "an installation two organizations link resolves to both"
+        );
+        store.revoke(twice.id).await.expect("revoke");
+        assert_eq!(
+            ids(store.find_for_github_delivery(4242).await.expect("A")),
+            vec![(a.id, ORG_A.to_string())]
+        );
+
+        let gitlab_found = |install_id: i64, secret: &'static str| {
+            let store = store.clone();
+            async move { id(store.find_for_gitlab_webhook(install_id, secret).await.expect("gl")) }
+        };
+        assert_eq!(gitlab_found(gitlab.id, "gl-route").await, Some(gitlab.id));
+        assert_eq!(gitlab_found(gitlab.id, "gl-routE").await, None);
+        assert_eq!(gitlab_found(gitlab.id, "gl-rout").await, None);
+        assert_eq!(gitlab_found(gitlab.id, "").await, None);
+        assert_eq!(
+            gitlab_found(a.id, "gl-route").await,
+            None,
+            "another network's install"
+        );
+        assert_eq!(gitlab_found(gitlab.id + 100, "gl-route").await, None);
+        store.revoke(gitlab.id).await.expect("revoke GitLab");
+        assert_eq!(
+            gitlab_found(gitlab.id, "gl-route").await,
+            None,
+            "a revoked install"
+        );
     }
 }

@@ -396,6 +396,37 @@ empty mount-point directories whose clone dataset no longer exists and removes
 them with `rmdir`; directories that are non-empty, younger than a few minutes,
 or belong to a dataset that still exists are never touched.
 
+### Reaping orphaned AgentHarborFS FUSE mounts
+
+The ZFS reaper above keys on clone-dataset existence, which does not describe a
+FUSE mount: when an `agentharborfs-fuse-host` dies without an orderly teardown
+(a daemon crash, an idle-exit under `--idle-exit-after`, or an OOM kill) it
+leaves behind (a) a kernel mount entry whose `/dev/fuse` connection is severed —
+any access returns `ENOTCONN` ("transport endpoint is not connected") — and (b)
+a `fuse-runtime/status.json` frozen in a non-terminal state (`starting`). The
+supervisor's own cleanup retries "until gone", so it cannot run once its daemon
+is gone, and nothing else reaped the residue, so it accumulated across daemon
+restarts.
+
+The `ah-fs-snapshots-daemon` therefore runs a **startup reaper** for
+AgentHarborFS FUSE residue:
+
+- It sweeps `/proc/self/mountinfo` for `agentharborfs-*` FUSE mount points,
+  lazily unmounts (`fusermount -u -z`) and `rmdir`s every one whose endpoint
+  reports `ENOTCONN` **and** which no live process serves, and leaves every
+  other mount untouched. A severed FUSE connection is an unambiguous signal
+  that the host is gone — a live host always answers `statfs` — so this is the
+  dead-mount analogue of the ZFS reaper's "clone no longer exists" predicate and
+  needs no wall-clock age guard; the no-owning-process check is the belt-and-
+  suspenders guard against racing a host being (re)started.
+- It transitions this daemon's own `status.json` from a non-terminal state to a
+  terminal `failed` (resetting `restart_count`) and removes the stale
+  `agentharborfs-fuse-host.pid` when the recorded mount is gone and the recorded
+  pid is dead, so `ah health` and status queries stop reporting a host that is
+  not there. A min-age guard (a status younger than a couple of minutes is left
+  alone) protects a status a concurrent/just-started instance may be mid-write
+  on, mirroring the "younger than a few minutes … never touched" guard above.
+
 ## Git‑Based Snapshots (Summary)
 
 Git provider captures the working state as a commit without mutating the user’s branch, then uses `git worktree` for writable workspaces. Details are in "[Git-Based-Snapshots.md](Git-Based-Snapshots.md)". Key properties:
@@ -498,6 +529,34 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 - FUSE mount: `/run/user/{uid}/agentharborfs`
   - Or: `$XDG_RUNTIME_DIR/agentharborfs`
 
+##### How the daemon resolves the FUSE host binary
+
+The `ah-fs-snapshots-daemon` serves an AgentHarborFS FUSE branch by spawning a
+separate `agentharborfs-fuse-host` process. That helper is **part of the
+installed daemon tooling** and the daemon resolves it **deterministically,
+never through the ambient `PATH`** — a packaged/fleet daemon runs with a
+scrubbed `PATH` (zfs, btrfs, coreutils) that never carries the helper, so a
+bare-name lookup could only ever fail. Resolution order (first existing wins):
+
+1. `$AGENTHARBORFS_FUSE_HOST_BIN` — an explicit override (set but not naming an
+   executable is an error, not a fall-through).
+2. Beside the running daemon — the directory of its own `current_exe()`. On
+   Linux `current_exe()` resolves `/proc/self/exe` to the real binary, so this
+   is the daemon's build/install directory whether it was reached through a
+   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and
+   `agentharborfs-fuse-host` side by side in the same cargo target directory,
+   and **the packaged daemon MUST ship `agentharborfs-fuse-host` in the same
+   directory as `ah-fs-snapshots-daemon`** (the fleet-server / Nix bundle
+   installs it into the daemon derivation's own `bin/`).
+3. A sibling `../libexec/agentharborfs-fuse-host` (and
+   `../libexec/agent-harbor/agentharborfs-fuse-host`) — the documented install
+   layout the activation-store upgrade tests assume.
+
+When the helper cannot be resolved for an explicitly requested
+`agentharborfs-fuse` mount, the daemon fails the mount **immediately** with that
+cause, rather than letting the host-restart backoff loop swallow the error until
+the 15 s mount-readiness wait fires with a blind "mount did not become ready".
+
 **macOS:**
 
 - Daemon socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
@@ -514,7 +573,7 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 
 In production, a single daemon instance handles all workspaces on the machine.
 
-During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`, automatically enabled in the nix dev shell) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
+During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
 
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
@@ -522,8 +581,39 @@ During development, different git worktrees may contain incompatible modificatio
 - macOS socket: `~/Library/Caches/agent-harbor/run/{workspace-id}/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
-This ensures tests and CLI commands only interact with their worktree's daemon. Dev
-mode never resolves to the Linux system socket.
+This ensures tests only interact with their worktree's daemon. Dev mode never
+resolves to the Linux system socket.
+
+**The worktree's daemon is a test daemon, selected only by tests** (operator
+requirement of 2026-11-17,
+[issue](../../issues/2026-11-12-home-pc-snapshot-daemon-refuses-the-home-dataset.org)).
+`scripts/start-ah-fs-snapshots-daemon.sh` starts it with only the ZFS test
+pool's dataset allowed, so it must be used only when running the test suite.
+Every other use of `ah` inside the agent-harbor dev shell (an agent session,
+`ah branch create`, `ah branch exec`) reaches the production (system-wide or
+per-user) daemon. The dev environments therefore do not set `AH_DEV_MODE`
+(`nix/devshell.nix`, the `just` shell `scripts/nix-env.sh`, the Windows dev
+env `repro.nim`, the VM agents' cached dev-shell wrapper), and every way of
+running a test selects it itself:
+
+- `scripts/run-test-suite.sh`, the wrapper of every `just test-*` recipe and
+  CI test step, exports it;
+- every `cargo nextest run`, including one typed by hand
+  (`AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p <crate> <filter>`), runs the
+  `resource-guard` setup script (`scripts/check-test-resource-guard.sh`, bound
+  to `all()` in both nextest configurations), which hands it to every test
+  process through `$NEXTEST_ENV`;
+- a hand-typed `cargo test` is admitted by `dev-bin/cargo` (`cargo.cmd` on
+  Windows) only with `AH_TEST_RESOURCE_GUARD=1`, and the shim exports it;
+- the test-daemon scripts (`start`/`stop`/`check-ah-fs-snapshots-daemon.sh`,
+  `scripts/test-filesystems-config.sh` and the scripts that source it), the
+  display-server test wrappers, every shell or Python harness that drives
+  the daemon or an AgentHarborFS mount, the sudoers scripts keyed by the test
+  daemon's socket and the AgentHarborFS benchmark (`bench/ah_bench.py`,
+  `scripts/bench-mount-fuse.sh`) export it at top level.
+
+`scripts/check_test_daemon_selection.py` (the `verify-test-daemon-selection`
+hook) fails when a dev environment sets it or a test entry point does not.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):

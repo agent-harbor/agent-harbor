@@ -34,6 +34,10 @@ import { FileIcon } from '../../common/FileIcon/index.js';
  * Props for the DeletedCard component.
  */
 export interface DeletedCardProps {
+  /** The row's index in the feed: every other row gets a faint tint (ActivityCard). */
+  index?: number | undefined;
+  /** Who acted (the agent's name), the chat-style header's sender. */
+  senderName?: string | undefined;
   /** List of file paths that were deleted */
   files: string[];
   /** Timestamp string for display */
@@ -157,6 +161,9 @@ export function DeletedCard(props: DeletedCardProps): JSX.Element {
 
   return (
     <ActivityCard
+      index={props.index}
+      senderName={props.senderName}
+      actionLabel={`deleted ${props.files.length} file${props.files.length !== 1 ? 's' : ''}`}
       type="deleted"
       title={title()}
       timestamp={props.timestamp}

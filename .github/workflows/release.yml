@@ -4,7 +4,8 @@
 # Release Pipeline
 #
 # Triggered on version tags (v*). Builds and publishes:
-# - Linux: .deb, .rpm, AppImage packages via Nix bundlers
+# - Linux: .deb, .rpm, .apk and Arch packages (nfpm; agent-harbor-fs also via Nix bundlers)
+# - Linux: Electron desktop app (AppImage, .deb, .rpm)
 # - Linux: Portable binaries tarball (ah, agentharborfs-fuse, ah-fs-snapshots-daemon)
 # - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
@@ -143,7 +144,7 @@ jobs:
         run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
 
   # --------------------------------------------------------------------------
-  # Linux Packages (.deb, .rpm, AppImage)
+  # Linux Packages (.deb, .rpm, .apk, Arch)
   #
   # M18: Two package variants are built:
   #   1. Lightweight packages (~15-20MB): Built with nfpm from portable binaries
@@ -151,17 +152,21 @@ jobs:
   #      - Use system dynamic linker, declare fuse3 dependency
   #      - Recommended for standard distribution
   #
-  #   2. Nix bundler packages (~77MB): Built with NixOS/bundlers
-  #      - Named: agent-harbor-nix_*.deb, agent-harbor-nix_*.rpm
-  #      - Fully self-contained with Nix store closure
-  #      - Use for offline/air-gapped environments
+  #   2. Nix bundler package: agent-harbor-fs only (~23 MB), NixOS/bundlers
+  #      - Named: agent-harbor-fs-nix_*.deb, agent-harbor-fs-nix-*.rpm
+  #      - Fully self-contained with its Nix store closure
+  #      - No agent-harbor bundle and no AppImage since BPP-M2n: at 2.2-3.26 GB
+  #        they were over GitHub's 2 GiB asset limit and no channel carried them
   #
-  # Lightweight packages output directly to dist/. Nix bundler packages create
+  # Lightweight packages output directly to dist/. The Nix bundler packages create
   # symlinks (result-*-nix) that are dereferenced into dist/ for upload.
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
-    needs: release-ref-check
+    # The Electron x64 app of the unified agent-harbor packages is the one
+    # build-electron-linux-x64 built (BPP-M2m; see the "Check and unpack the
+    # Electron x64 app" step below), so this job starts when that job ends.
+    needs: [release-ref-check, build-electron-linux-x64]
     # The GPU servers' bare-metal runners, not any x64 runner: the central-GARM
     # guests that also match [self-hosted, linux, x64] start with an empty Nix
     # store of their own (metacraft-pm issues/2026-10-17-central-garm-linux-
@@ -172,8 +177,9 @@ jobs:
     # 22 minutes on gpu-server-001.
     runs-on: [self-hosted, linux, x64, bare-metal, gpu]
     # After a version bump nothing is cached and the job builds every package
-    # format plus the Electron app: the 0.6.2 dry run (37703648951) ran out of
-    # its 240 minutes on the last Nix-bundled .deb, every earlier step green.
+    # format (and, until BPP-M2m, the Electron app): the 0.6.2 dry run
+    # (37703648951) ran out of its 240 minutes on the last Nix-bundled .deb,
+    # every earlier step green.
     # 600, not 360: on a loaded runner this job hit 360 minutes twice while
     # still making progress -- in v0.6.10 two minutes into its last check,
     # with every package built. A timeout costs a full release cycle; the
@@ -181,16 +187,22 @@ jobs:
     # 1080, not 600: v0.6.12 attempt 1 (run 38876245798) hit 600 minutes on
     # high-mem-server while still building -- `ah-musl-static` alone took
     # 4h22m there, against 22 minutes on a 24-core workstation.
+    # Three dry runs in a row (43771904139, 43882771512, 44049785248) still hit
+    # 1080 minutes, after spending 6 h 48 m to 10 h 05 m building the Electron
+    # x64 app that build-electron-linux-x64 built at the same time; BPP-M2m
+    # removed that duplicate instead of raising the limit
+    # (issues/2026-11-16-the-release-dry-runs-linux-packages-and-windows-x64-jobs-ran-past-their-18-hour-limit.org).
     timeout-minutes: 1080
 
     # The release channel, only after release-ref-check passed (see there).
     env:
       AH_BUILD_CHANNEL: release
     steps:
-      # The `platform` workspace (required by `yarn install --immutable`, which the
-      # Electron build below runs) lives in an internal org submodule the default
-      # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token (repository
-      # access: all) so checkout can fetch the submodules.
+      # The `platform` workspace (required by the `yarn install` of the WebUI
+      # embed below, and by every Nix evaluation of the CLI) lives in an
+      # internal org submodule the default GITHUB_TOKEN cannot clone. Mint a CI
+      # Token Provider app token (repository access: all) so checkout can fetch
+      # the submodules.
       - name: Generate token for internal submodules
         id: submodule-token
         uses: actions/create-github-app-token@v1
@@ -222,40 +234,48 @@ jobs:
           df -h / /nix 2>/dev/null || df -h . || true
 
       # The unified agent-harbor package bundles the Electron GUI (browser-use /
-      # computer-use / desktop capabilities), so the Electron app must be built
-      # before any of the agent-harbor deb/rpm/apk/archlinux bundle steps below.
-      # build-lightweight-packages.sh only *references* electron-app/release; it
-      # does not build it. x64-only here (the CI build host has no aarch64 Rust std).
+      # computer-use / desktop capabilities): build-lightweight-packages.sh
+      # maps electron-app/release/<version>/linux-unpacked into it. This job
+      # does not build that app (BPP-M2m): build-electron-linux-x64 built it,
+      # from the same commit, and hands over the very tree its own AppImage,
+      # deb and rpm were packed from as the `electron-linux-x64-app` artifact
+      # (a tar archive, which keeps file modes, and a manifest). Building it
+      # here too took 6 h 48 m to 10 h 05 m of this job's 1080 minutes in the
+      # dry runs that timed out, compiling the same derivations as that job
+      # (specs/Packaging.md § "WebUI embedding and verification").
       #
-      # It must also run BEFORE the WebUI embed below (BPP-M2h). The recipe
-      # stages the release-channel portable CLI (`just
-      # stage-electron-linux-portable-cli-x64`, `*-portable-release`), and those
-      # Nix outputs refuse a dirty tree. The embed `git add --force`s its
-      # build output, which dirties the tree for the rest of the job: in dry run
-      # 41732659870 this step, then placed after the embed, was refused. On the
-      # clean tree the staged `ah` still embeds the WebUI: without a git-tracked
-      # webui/app/dist/client/ the flake builds the bundle itself
-      # (nix/packages.nix webuiClientDir), as in the dedicated
-      # build-electron-linux-x64 job. Pinned by
-      # tests/electron_linux_release_channels.py.
-      #
-      # The electron build (electron-build-webui) needs node_modules populated, so
-      # run yarn install first — same as the dedicated build-electron-linux-x64 job.
-      - name: Install JS dependencies for the Electron build
-        run: yarn install
-      - name: Build Electron Linux app (x64) for the unified agent-harbor package
-        run: just build-electron-linux-x64
+      # The check must run BEFORE the WebUI embed below (BPP-M2h): it
+      # re-evaluates the release-channel CLI derivations the app carries
+      # (`*-portable-release`, `ah-background-portable-release`), and those
+      # Nix outputs refuse a dirty tree already at evaluation. The embed `git
+      # add --force`s its build output, which dirties the tree for the rest of
+      # the job: in dry run 41732659870 a release evaluation placed after the
+      # embed was refused. Pinned by tests/electron_linux_release_channels.py
+      # (`unified_packages_reuse_electron_linux_x64_app`).
+      - name: Download the Electron x64 app built by build-electron-linux-x64
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-x64-app
+          path: ${{ runner.temp }}/electron-linux-x64-app
+
+      # Refuses an archive that differs from its manifest, a commit other than
+      # HEAD, a version other than electron-app/package.json's, or derivations
+      # other than this job's own evaluation; then unpacks the app where the
+      # unified packages read it.
+      - name: Check and unpack the Electron x64 app
+        run: just unpack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-app"
 
       # Build + git-add the WebUI CSR bundle before every other package build.
       # Every `ah` that ships in a Linux package (lightweight nfpm cli/unified,
-      # the Nix bundler deb/rpm/AppImage, the portable + musl tarballs, and the
-      # Homebrew tarball that reuses the portable build) embeds
+      # the portable + musl tarballs, and the Homebrew tarball that reuses the
+      # portable build) embeds
       # webui/app/dist/client/ at compile time via rust-embed. These dev-channel
       # Nix builds use that directory when it exists and is git-tracked
       # (nix/packages.nix webuiCsrExists); the step self-verifies the bundle, so
       # a missing/partial CSR build fails here rather than shipping silently.
-      # Only the Electron x64 build above precedes it, because the
-      # release-channel outputs it stages refuse the tree this step dirties.
+      # Only the Electron app check above precedes it, because the
+      # release-channel derivations it evaluates refuse the tree this step
+      # dirties. `build-webui-csr-embed.sh` runs its own `yarn install`.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
@@ -316,8 +336,15 @@ jobs:
       - name: Build lightweight agent-harbor Arch package
         run: just bundle-archlinux
 
+      # The four unified packages above (.deb, .rpm, .apk, Arch) must carry the
+      # app build-electron-linux-x64 built: each one's
+      # usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/ tree must
+      # have the manifest's content digest (BPP-M2m).
+      - name: Check the unified packages carry the Electron x64 app
+        run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
+
       # =======================================================================
-      # Nix bundler packages (M18) - Fully self-contained (~77MB)
+      # Nix bundler packages (M18) - agent-harbor-fs only, fully self-contained (~23 MB)
       # These bundle the entire Nix store closure for offline/air-gapped use.
       # =======================================================================
       - name: Build Nix bundler agent-harbor-fs .deb package
@@ -326,28 +353,19 @@ jobs:
       - name: Build Nix bundler agent-harbor-fs .rpm package
         run: just bundle-rpm-fs-nix
 
-      # Note: there is intentionally no Nix-bundler agent-harbor-cli package. The
-      # standalone agent-harbor-cli was merged into the unified `agent-harbor`
-      # package in M2 and is no longer a flake output (see nix/packages.nix), so
-      # `nix bundle .#agent-harbor-cli` no longer resolves. The lightweight nfpm
-      # agent-harbor-cli package (built above from portable binaries) still exists
-      # for CLI-only installs; the Nix-bundler variant is covered by `agent-harbor`.
-
-      - name: Build Nix bundler agent-harbor .deb package
-        run: just bundle-deb-nix
-
-      - name: Build Nix bundler agent-harbor .rpm package
-        run: just bundle-rpm-nix
-
-      - name: Build agent-harbor AppImage (Nix bundler)
-        run: just bundle-appimage
+      # No Nix-bundler agent-harbor .deb/.rpm or AppImage (operator decisions of
+      # 2026-11-18, BPP-M2n): at 2.2, 3.26 and 3.19 GB (v0.6.17) they were over
+      # GitHub's 2 GiB asset limit, and the repositories exclude Nix-bundler
+      # packages, so no channel ever carried them. specs/Packaging.md, "1. Nix
+      # Bundler Packages".
 
       # The amd64 Docker image is built here and handed to build-docker-amd64
       # as an artifact (BPP-M2l). Its `ah` is `ah-binary` (nix/packages.nix
-      # `docker-image`), the same derivation as the `ah` of the `agent-harbor`
-      # package the Nix-bundler steps above just built from this tree, after
-      # this job's WebUI embed, so this step compiles no CLI: it only
-      # assembles the image (tests/electron_linux_release_channels.py,
+      # `docker-image`), which this step compiles from this job's tree after
+      # its WebUI embed: the run's only build of `ah-binary`, now that the
+      # Nix-bundler `agent-harbor` packages that compiled it first are gone
+      # (BPP-M2n). The Docker job compiles nothing
+      # (tests/electron_linux_release_channels.py,
       # `docker_amd64_reuses_build_linux_cli`). Built in the Docker job, the
       # image needed its own WebUI embed, whose bundle is not byte-identical to
       # this job's, so its `ah` was a different derivation that an ephemeral
@@ -390,6 +408,9 @@ jobs:
       - name: Build portable oq binary (bundled beside ah)
         run: just build-portable-oq
 
+      - name: Build portable ah-mcp-connector binary (bundled beside ah)
+        run: just build-portable-ah-mcp-connector
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -404,6 +425,7 @@ jobs:
           just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-ah-mcp-connector
 
       # Prove the shipped portable `ah` actually SERVES the WebUI from its
       # embedded CSR bundle (not the "WebUI not available" fallback). This runs
@@ -428,6 +450,7 @@ jobs:
       #   agent-harbor-portable-x86_64-linux/
       #     bin/ah
       #     bin/oq
+      #     bin/ah-mcp-connector
       #     bin/agentharborfs-fuse
       #     bin/ah-fs-snapshots-daemon
       #     share/ah-lib/  (M3: standard library)
@@ -496,7 +519,7 @@ jobs:
           retention-days: 7
 
       # Upload portable binaries as a separate artifact to keep them distinct
-      # from the distribution packages (.deb, .rpm, AppImage).
+      # from the distribution packages (.deb, .rpm, .apk, Arch).
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
         with:
@@ -667,6 +690,9 @@ jobs:
       - name: Build portable oq binary (bundled beside ah)
         run: just build-portable-oq
 
+      - name: Build portable ah-mcp-connector binary (bundled beside ah)
+        run: just build-portable-ah-mcp-connector
+
       - name: Build portable ah-fs-snapshots-daemon binary
         run: just build-portable-ah-fs-snapshots-daemon
 
@@ -681,6 +707,7 @@ jobs:
           just verify-portable-agentharborfs-fuse
           just verify-portable-ah
           just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-ah-mcp-connector
 
       - name: Create portable binaries tarball
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
@@ -701,10 +728,15 @@ jobs:
   #   - .deb: Debian/Ubuntu package
   #   - .rpm: Fedora/RHEL package
   #
-  # Output naming (electron-builder conventions):
-  #   agent-harbor-gui-<version>-<arch>.AppImage
-  #   agent-harbor-gui_<version>_<arch>.deb
-  #   agent-harbor-gui-<version>.<arch>.rpm
+  # Output naming (electron-builder 26.18.1; the AppImage carries the
+  # productName, and only the arm64 one an architecture):
+  #   Agent Harbor-<version>.AppImage, Agent Harbor-<version>-arm64.AppImage
+  #   agent-harbor-gui_<version>_<amd64|arm64>.deb
+  #   agent-harbor-gui-<version>.<x86_64|aarch64>.rpm
+  # GitHub publishes the AppImage as `Agent.Harbor-<version>[-arm64].AppImage`
+  # (it replaces the space). `just collect-electron-artifacts <arch>` copies
+  # exactly one of each format into dist/, or fails
+  # (tests/collect_electron_artifacts_test.py).
   #
   # The x64 build runs on x86-64-v3 runner, arm64 on aarch64 runner.
   # --------------------------------------------------------------------------
@@ -715,11 +747,13 @@ jobs:
     # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
     # gpu-server-001-agent-harbor-002 passed in 1h12m.
     runs-on: [self-hosted, linux, x64, bare-metal, gpu]
-    # Same reasoning as build-linux: this job compiles the CLI twice (the glibc
-    # build, then the static-musl `.#ah-portable` it bundles instead), and after
-    # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
-    # the first and 73 min on the second, and hit the old 120-minute limit
-    # four minutes into electron-builder.
+    # Same reasoning as build-linux: this job compiles the static-musl
+    # portable CLI it bundles, and after a version bump it is in no cache.
+    # Until BPP-M2m it also compiled a glibc CLI first, which the portable
+    # staging overwrote unused (1 h 25 m in dry run 44049785248). The 0.6.2
+    # dry run spent 35 min on the first and 73 min on the second, and hit the
+    # old 120-minute limit four minutes into electron-builder. build-linux now
+    # waits for this job (BPP-M2m), so its time is on that job's path too.
     # 480, not 240: it hit 240 minutes on slow runners in v0.6.10 and
     # v0.6.11 while still building (see build-linux's limit).
     # 720, not 480: v0.6.12 attempt 1 hit 480 minutes in the same musl build
@@ -765,6 +799,13 @@ jobs:
       - name: Install dependencies
         run: yarn install
 
+      # The release CLI derivations the app will carry, for build-linux to
+      # check against its own evaluation (BPP-M2m). Recorded before the build:
+      # the release outputs refuse a dirty tree at evaluation, and the build
+      # rewrites a tracked file (`yarn generate-build-info`).
+      - name: Record the release CLI derivations of the Electron x64 app
+        run: just record-electron-linux-x64-derivations "${RUNNER_TEMP}/electron-linux-x64-derivations.tsv"
+
       - name: Build Electron Linux x64 packages
         run: just build-electron-linux-x64
 
@@ -776,6 +817,24 @@ jobs:
         with:
           name: electron-linux-x64
           path: dist/*
+          retention-days: 7
+
+      # build-linux puts this app in the unified agent-harbor packages instead
+      # of building it again (BPP-M2m; specs/Packaging.md § "WebUI embedding
+      # and verification"): the linux-unpacked tree electron-builder packed
+      # the AppImage, deb and rpm above from, as one tar archive (the artifact
+      # store keeps no file modes) and a manifest of the commit, the version,
+      # the digests and the derivations recorded above. Its own artifact: the
+      # publish jobs download artifacts by exact name and never take it.
+      - name: Pack the Electron x64 app for build-linux
+        run: just pack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-derivations.tsv" "${RUNNER_TEMP}/electron-linux-x64-app"
+
+      - name: Upload the Electron x64 app for build-linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-x64-app
+          path: ${{ runner.temp }}/electron-linux-x64-app/
+          if-no-files-found: error
           retention-days: 7
 
   build-electron-linux-arm64:
@@ -904,6 +963,22 @@ jobs:
 
       - name: List artifacts
         run: ls -la dist/
+
+      # verify-electron-linux.sh skips a format it cannot find, so on its own
+      # it passed v0.6.17's artifact, which had no AppImage
+      # (issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org).
+      # Run by tests/collect_electron_artifacts_test.py.
+      - name: Require the x64 AppImage, deb and rpm
+        run: |
+          missing=0
+          for pattern in '*.AppImage' '*_amd64.deb' '*.x86_64.rpm'; do
+            count="$(find dist -maxdepth 1 -type f -name "$pattern" | wc -l)"
+            if [[ "$count" -ne 1 ]]; then
+              echo "Error: expected one ${pattern} in the electron-linux-x64 artifact, found ${count}" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - name: Verify Electron packages
         run: ./scripts/verify-electron-linux.sh --all --skip-launch dist/
@@ -2189,7 +2264,9 @@ jobs:
   # to verify each package format works correctly:
   #   - .deb in Ubuntu 24.04: install, ah --version, ah webui, uninstall
   #   - .rpm in Fedora 40: install, ah --version, ah webui, uninstall
-  #   - AppImage in Ubuntu 24.04: run, ah --version, ah webui
+  #
+  # The Electron AppImage is checked by verify-electron-linux, and its runtime
+  # by `verify-release` in the Electron build jobs.
   #
   # These tests catch issues like missing dependencies, broken binaries, or
   # packaging errors before the release is published.
@@ -2223,7 +2300,7 @@ jobs:
       - name: Find package files
         id: find-packages
         run: |
-          # Find the .deb, .rpm, and AppImage files.
+          # Find the .deb and .rpm files.
           # Use agent-harbor-fs-* for .deb/.rpm: it is self-contained (no
           # inter-package dependencies) so it can be installed standalone.
           # The -cli package depends on -fs and would fail without it.
@@ -2238,16 +2315,13 @@ jobs:
           # package, which is the one this job verifies.
           DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
           RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
-          APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
-          echo "appimage_file=${APPIMAGE_FILE}" >> $GITHUB_OUTPUT
 
           echo "Found packages:"
           echo "  DEB: ${DEB_FILE:-not found}"
           echo "  RPM: ${RPM_FILE:-not found}"
-          echo "  AppImage: ${APPIMAGE_FILE:-not found}"
 
           if [[ -z "${DEB_FILE}" ]]; then
             echo "Error: agent-harbor-fs .deb package not found in dist/" >&2
@@ -2257,19 +2331,12 @@ jobs:
             echo "Error: agent-harbor-fs .rpm package not found in dist/" >&2
             exit 1
           fi
-          if [[ -z "${APPIMAGE_FILE}" ]]; then
-            echo "Error: AppImage not found in dist/" >&2
-            exit 1
-          fi
 
       - name: Verify .deb package (Ubuntu 24.04)
         run: ./scripts/verify-deb-install.sh "${{ steps.find-packages.outputs.deb_file }}"
 
       - name: Verify .rpm package (Fedora 40)
         run: ./scripts/verify-rpm-install.sh "${{ steps.find-packages.outputs.rpm_file }}"
-
-      - name: Verify AppImage (Ubuntu 24.04)
-        run: ./scripts/verify-appimage.sh "${{ steps.find-packages.outputs.appimage_file }}"
 
   # --------------------------------------------------------------------------
   # Build and Upload APT/YUM Repositories
@@ -2614,43 +2681,18 @@ jobs:
     name: Generate install script
     needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 120
+    # The bundler (scripts/bundle-install-script.sh) is bash, sed and grep over
+    # install/: it evaluates nothing (IS-M2: no Nix store paths), so this job
+    # needs no Nix, no submodules and no store reclamation.
+    timeout-minutes: 10
 
     steps:
-      - name: Generate token for internal submodules
-        id: submodule-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
-
       - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          token: ${{ steps.submodule-token.outputs.token }}
 
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
-          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
-          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
-
-      - name: Reclaim runner disk space
-        run: |
-          echo "=== Disk space before reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
-          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
-          echo "=== Disk space after reclamation ==="
-          df -h / /nix 2>/dev/null || df -h . || true
-
-      - name: Generate install script with embedded store paths
+      - name: Generate install script
         run: |
           mkdir -p dist
-          just generate-install-script dist
+          scripts/bundle-install-script.sh dist
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html
@@ -2817,6 +2859,26 @@ jobs:
       - name: List release artifacts
         run: ls -la dist/
 
+      # GitHub refuses a release asset of 2 GiB or more
+      # (https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas).
+      # Until BPP-M2n this step moved such files out of dist/ and carried on.
+      # That hid the Nix-bundler `agent-harbor` .deb, .rpm and AppImage
+      # (2.2, 3.26 and 3.19 GB in v0.6.17) from every release, while the
+      # repositories exclude Nix-bundler packages (PKG-AREQ1), so no channel
+      # carried them. They are no longer built, and no asset now comes near
+      # the limit. An oversized asset fails the release here, before anything
+      # is published, instead of disappearing (specs/Packaging.md,
+      # "1. Nix Bundler Packages").
+      - name: Refuse oversized release assets
+        run: |
+          # -size +2147483647c: 2,147,483,648 bytes (2 GiB) or more.
+          oversized="$(find dist -maxdepth 1 -type f -size +2147483647c -printf '%s bytes  %f\n')"
+          if [[ -n "${oversized}" ]]; then
+            echo "::error::release assets of 2 GiB or more, which GitHub refuses; nothing was published:"
+            printf '%s\n' "${oversized}"
+            exit 1
+          fi
+
       # Track package sizes over time using github-action-benchmark
       - name: Collect package size metrics
         run: |
@@ -2840,20 +2902,6 @@ jobs:
           fail-on-alert: false
           auto-push: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # GitHub release assets must be < 2 GiB. The Nix-bundler full-closure
-      # packages (versioned 1.0, carrying the whole /nix/store closure) can
-      # exceed that; they are distributed via the apt/yum repositories on R2
-      # instead. Move any oversized file out of dist/ so neither this release
-      # upload nor the public-repository mirror below fails on it.
-      - name: Exclude oversized assets from the GitHub release
-        run: |
-          mkdir -p dist-oversized
-          # -size +2147483647c matches files strictly larger than 2 GiB - 1 byte
-          # (i.e. >= 2147483648, GitHub's hard limit).
-          find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
-          echo "Release assets retained for the GitHub release:"
-          ls -la dist/ || true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

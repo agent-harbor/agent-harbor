@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: SP1 and SP2 run on home-pc after AQ10; SP3 runs on m3 after AQ7 (it needs the real-site suite and a Mac with a browser); SP4 after SP1-SP3.
-:last_updated: 2026-11-17
-:current_milestone: SP1
+:next_steps: SP1 is done (2026-11-18); SP2 runs on home-pc next; SP3 runs on m3 after AQ7 (it needs the real-site suite and a Mac with a browser); SP4 after SP1-SP3.
+:last_updated: 2026-11-18
+:current_milestone: SP2
 :executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -31,7 +31,7 @@ no real account data; real site lists stay in user configuration.
 
 ** SP1: The site-pack piece and its trust rules
 :PROPERTIES:
-:status: planned
+:status: done
 :depends_on:
 :complexity: large
 :external_prereqs: milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ10
@@ -40,23 +40,102 @@ no real account data; real site lists stay in user configuration.
 Serves SITE-AREQ1 and SITE-AREQ3.
 
 *** Deliverables
-- [ ] =[[site_packs]]= in =extension.toml= with the descriptor of SITE-AREQ1,
+- [X] =[[site_packs]]= in =extension.toml= with the descriptor of SITE-AREQ1,
   validated on install; =ah browser= runs a pack's scripts by pack and
-  script name.
-- [ ] A pack runs in a credentialed profile only when signed or when a person
-  approved that exact version; a new version needs approval again.
-- [ ] The browser host refuses origins outside the pack's declared domains.
+  script name (=ah browser run-script --pack <pack> <script>=;
+  =crates/ah-extensions/src/site_pack.rs=, =crates/ah-cli/src/browser_site_pack.rs=).
+- [X] A pack runs in a credentialed profile only when signed or when a person
+  approved that exact version; a new version needs approval again (approval
+  request step kind =site_pack=, category =org.change= (not
+  =publication.approve=, which SP2's publish gate needs; see
+  specs/Extensions.md "Why =org.change="), bound to the pack's content hash
+  and raised only by the gate; =crates/ah-rest-server/src/handlers/site_pack_approvals.rs=).
+- [X] The browser host refuses origins outside the pack's declared domains
+  (=options.sitePack= of =sessionEvalScript=, =sitePackPolicy= in
+  =electron-app/src/main/browser-automation/site-modes.ts=), and audits each
+  refusal (=site-pack-audit.jsonl=).
 
 *** Verification
 - test_name: site_pack_descriptor_validated_on_install
   description: A pack missing domains, login method, terms posture or health check is refused at install with the missing field named.
-  status: pending
+  status: passing
+  file: crates/ah-extensions/tests/site_packs.rs
+  evidence: 2026-11-18 review on home-pc; =just test-rust-package ah-extensions= 269/269 passed. Revert check: =validate_site_packs= returning =Ok(())= makes it fail ("a pack without `domains` was installed").
 - test_name: unreviewed_pack_version_refused_in_credentialed_profile
   description: A workspace pack runs in a credentialed profile only after a person approves that version; a changed script makes it refuse again until re-approved.
-  status: pending
+  status: passing
+  file: crates/ah-cli/tests/browser_site_packs.rs
+  evidence: 2026-11-18 review on home-pc, real =ah= and Electron host. The person's decision is written to the row as the REST decision writes it; the REST rule (only a person holding =org.change= decides; =publication.approve= alone, an agent, or a REST-raised =site_pack= step are refused) is crates/ah-rest-server/tests/approval_requests.rs =site_pack_version_needs_a_person_and_is_bound_to_its_hash= (12/12 in =approval_requests=). Revert check: the gate treating every pack as signed makes it fail ("an unreviewed pack is refused"); the REST test fails when the decision of a =site_pack= step takes =publication.approve= ("a person holding only [PublicationApprove] cannot approve a pack") and when the REST create accepts a =site_pack= step ("an agent cannot raise a site_pack request").
 - test_name: pack_refused_outside_declared_domains
   description: A pack script navigating to a domain it did not declare is refused by the browser host and audited.
-  status: pending
+  status: passing
+  file: crates/ah-cli/tests/browser_site_packs.rs
+  evidence: 2026-11-18 review on home-pc, real Electron host against loopback fixtures (=shop.localhost=, =other.localhost=). Covered with =pack_refused_on_redirects_frames_sockets_and_workers= (added at review): a declared URL redirecting a fetch or a frame to another host, an iframe, =location= set by page script, a =target=_blank= link, a WebSocket and a service worker's own request are each refused, audited, and the undeclared host gets no connection. Revert check: with =sitePackPolicy= not installed in =automation-rpc.ts=, both fail: =goto_other= succeeds, and the other host receives every one of the seven escape paths.
+
+*** Review notes (2026-11-18, review agent, home-pc)
+- Domain confinement is real enforcement in the Electron host: the same
+  =webRequest.onBeforeRequest= choke point as the profile's site modes (every
+  request, each redirect hop, WebSockets, service workers), the navigation
+  gate on every window and popup, the window-open handler, and the
+  =goto=/=fetch= pre-checks. The new e2e test shows Electron calls
+  =onBeforeRequest= again on a redirect hop, so a declared domain cannot
+  bounce the run elsewhere. Fixed at review: a request no window owns (a
+  service worker's) was decided by the most recently opened agent-driven
+  instance's policy, so a second instance on the profile could have let a
+  pack's worker out; a running pack's policy now decides first.
+- The approval is bound to the bytes that run: the payload is captured once,
+  the hash and the script text both come from that capture
+  (=ResolvedSitePack::script_text=), and nothing re-reads the file.
+- Category: changed from =publication.approve= to =org.change= so SP1's run
+  gate and SP2's publish gate are different grants (spec section "Why
+  =org.change="); the REST create now refuses a =site_pack= step, so an agent
+  cannot word a card for a hash of its choosing.
+- Also fixed: the =ApprovalStepKind= union in =js-libs/rest-client= lacked
+  =site_pack=, and its OpenAPI enum test expected the old list; the spec text
+  had code spans broken across lines (the four MD051 errors came from those,
+  not from the lines they were reported on; =markdownlint-cli2= is clean on
+  both specs now and on the base file).
+- Side channels, shared with the profile's site modes: WebRTC is not a web
+  request, a terminal =ah browser= run had no session proxy, so a page could
+  reach a STUN or TURN server on any host; DNS prefetch is not a request
+  either. Recorded as
+  issues/2026-11-18-webrtc-from-a-page-bypasses-site-modes-and-a-site-packs-domains-in-a-terminal-ah-browser-run.org,
+  now fixed (the issue file is deleted): every webContents of the automation
+  host sends no WebRTC UDP (=disable_non_proxied_udp=); a pack's run, and a
+  profile that restricts a site, route HTTPS through the host's own proxy,
+  which opens no =CONNECT= tunnel none of the session's web requests asked
+  for, so a peer connection's TURN over TCP reaches nothing; the automation
+  host runs with DNS prefetch off (=--blink-settings=dnsPrefetchingEnabled=false=)
+  (=electron-app/src/main/browser-automation/side-channels.ts=). Regression
+  tests =browser_site_packs::pack_page_gets_no_webrtc= and
+  =browser_site_modes::operator_only_site_gets_no_webrtc= open a peer
+  connection to a loopback STUN/TURN fixture from the page and from a fresh
+  iframe realm and see no datagram and no connection arrive; the probe
+  first fetches the fixture's TCP port, so a refused request is shown to
+  issue no tunnel ticket. Accepted limits (Browser-Command.md § Site modes,
+  "Side channels"): a ticket is per session and lasts two minutes, so a
+  peer connection can tunnel to a host and port an admitted request named
+  moments before; a profile that restricts nothing keeps direct TCP; a
+  connection Chromium opens for the session without a web request is
+  refused at the proxy.
+- Runs at review: =ah-extensions= package 269/269; =ah-cli=
+  =browser_site_packs= 3/3 and =browser_site_modes= 8/9 (the site-mode
+  tests guard the navigation gate SP1 now installs on every window);
+  =ah-rest-server= =approval_requests= 12/12 and the =site_pack_approvals=
+  unit test; =site-modes.test.ts= 24/24; the rest-client OpenAPI test 5/5.
+- Pre-existing, not SP1's: =browser_site_modes::agent_driven_host_paths_refuse_operator_only_site=
+  dies in Chromium's zygote (=zygote_host_impl_linux.cc:221=) at start-up,
+  before any site-mode code runs;
+  listed failing on a clean tree in
+  issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org.
+  =tsc --noEmit= in =electron-app=: two errors are
+  issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org,
+  the third is
+  issues/2026-11-18-the-electron-type-check-fails-on-appimageextractbase-missing-from-the-background-process-tests-module-interface.org.
+  =automation-rpc.test.ts= 223/225 on Linux, the base included: two
+  cookie-priming tests see two cookie-store flushes where they expect one,
+  recorded in
+  issues/2026-11-19-two-automation-rpc-cookie-priming-tests-see-two-cookie-store-flushes-on-linux.org.
 
 ** SP2: Promotion from a workspace to the organization and the marketplace
 :PROPERTIES:

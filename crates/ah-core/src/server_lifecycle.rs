@@ -692,11 +692,14 @@ async fn launch_server(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// The argv the local server is started with: the per-user daemon's
+/// on-demand spawn, the hidden `ah daemon serve --daemon-child`
+/// (`specs/Auto-Daemonization.md` AD-AREQ7), on the requested loopback port.
 fn server_start_args(port: u16) -> Vec<String> {
     vec![
-        "server".to_string(),
-        "start".to_string(),
-        "--no-access-point-loop".to_string(),
+        "daemon".to_string(),
+        "serve".to_string(),
+        "--daemon-child".to_string(),
         "--rest-host".to_string(),
         "127.0.0.1".to_string(),
         "--rest-port".to_string(),
@@ -1013,16 +1016,17 @@ mod tests {
         assert_eq!(lifecycle.startup_timeout(), Duration::from_secs(60));
     }
 
-    /// Tests the lifecycle launcher uses the current `ah server start` CLI.
+    /// The lifecycle launcher starts the daemon with the on-demand spawn's
+    /// argv (`specs/Auto-Daemonization.md` AD-AREQ7).
     #[test]
     #[serial_test::parallel(env)]
-    fn test_server_start_args_use_current_server_cli() {
+    fn test_server_start_args_use_the_on_demand_spawn() {
         assert_eq!(
             server_start_args(3104),
             vec![
-                "server",
-                "start",
-                "--no-access-point-loop",
+                "daemon",
+                "serve",
+                "--daemon-child",
                 "--rest-host",
                 "127.0.0.1",
                 "--rest-port",

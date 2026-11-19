@@ -340,7 +340,22 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   `model_selected` records the model the session selected at that time; a status
   change recomputes. A session the tracker has
   not seen is rebuilt from its history (the store's events and its recording)
-  on its first event or read.
+  on its first event or read. A session list does not wait for that
+  rebuild `[status:proposed]`: it carries the estimate of each listed session
+  the tracker already holds, and lists one it does not hold yet without
+  `cacheWarmth` while the tracker rebuilds it in the background, a few
+  sessions at a time. A later read shows the estimate, and the session's
+  `cache_warmth` SSE frame announces it. A request for the whole list
+  (`perPage=0`) starts no rebuilds, so it does not queue one per session in
+  the store. A session's detail read still waits for its rebuild, and a live
+  event of a session waiting in that queue rebuilds it at once. _Why:_ a rebuild reads the session's whole history, so a
+  page of sessions the server had not read since it started cost one history
+  per row, read one after another: 7 to 20 s per page of 50 on a hub with
+  4,000 sessions
+  ([issue](../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)).
+  The list's `cost` is kept so that a page costs no re-reading of a history
+  ([REST-Service/API.md § List Sessions](REST-Service/API.md#list-sessions)),
+  and an active session is rebuilt by its first live event anyway.
 - **Surface identification inputs.** The host is the one the capture reported
   for the session, else the host of the session's own endpoint
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
@@ -540,6 +555,28 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   kept per session, hydrated from the session's history (store and recording) the
   first time the inbox reads it and then fed each live event: the store's, and
   for a recorded session the events the daemon's recording aggregator writes.
+  Hydration decodes whole recordings, so the first read after a start is slow
+  on a server with many sessions: the hub's (4.6k sessions) took about five
+  minutes on 2026-11-17, while the clients showed it as empty
+  (`issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org`).
+  A session that one read is hydrating is not loaded again for its wait by
+  another read, which waits for that load instead. ☐ Replacing the
+  replay with a wait state kept per session at ingest, read by the list,
+  the detail and the inbox alike, was decided by the operator on 2026-11-17
+  ([Session-Activity-States.md § NI-OD8](Session-Activity-States.md#ni-od8-what-is-inbox-worthy-and-where-the-state-is-kept);
+  M1 for pin 25). The same decision settles inbox-worthiness. A turn end
+  with background work in flight (Monitors, background tasks, sub-agents,
+  wakeups, an active /goal) is not an item; an explicit question still is.
+  A dead agent's item stays, marked, because a Manager examines it first
+  ([Manager-Agent.md § The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)),
+  and the item says whether it is with the Manager or needs the operator.
+  So that a slow read is never mistaken for an empty inbox, the clients show
+  a pending or failed read as such. The WebUI's bell says "Loading the
+  inbox… N s" until the first order arrives (and while a re-read takes
+  longer than 3 s), and explains a long wait. A failed read is shown with
+  its reason and a Retry button. `ah inbox list` prints
+  `still loading the inbox (N s)` on stderr
+  ([CLI/inbox.md](CLI/inbox.md)).
 - **Kinds.** A question whose options carry ACP permission kinds is a permission
   gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
   any other question or a pending-question refinement is a blocked question; a
@@ -626,8 +663,10 @@ Instead, the header carries two buttons immediately beside the notifications ico
 The notifications icon keeps its counter and the two urgency levels. Answering an
 item on its page does not navigate on its own; the operator presses **Next** when
 ready, so a page is never replaced while being read (the [Stability](#stability)
-rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
-dashboard gets the same two actions.
+rule). Keyboard: in the WebUI, Alt+] for Next and Alt+[ for Prev (⌥] and ⌥[ on
+macOS), matched on the physical key and working in text fields too (operator,
+2026-11-19; the bare `]`and`[` until then); the status bar shows them before
+Prev and after Next. The TUI dashboard gets the same two actions.
 
 **Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
@@ -981,8 +1020,8 @@ test and its harness.
   responses on the server's OpenAPI schema; a TUI golden snapshot.
 - **Navigation.** Playwright against the mock server: Next opens the top item's
   task-details page focused on its question card, or the feedback request screen;
-  Prev walks visit history; answering does not navigate; `[` and `]` work outside
-  text fields; no modal exists.
+  Prev walks visit history; answering does not navigate; Alt+[ and Alt+] work,
+  in text fields too; no modal exists.
 - **Familiarity.** Unit tests of the interaction rules (message, attach, dwell
   threshold) with a test clock; a REST test that an item entering the inbox for an
   unfamiliar session with a stale summary schedules exactly one refresh and a

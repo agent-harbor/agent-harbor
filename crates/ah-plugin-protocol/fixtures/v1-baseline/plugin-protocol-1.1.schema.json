@@ -1,0 +1,515 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-harbor.dev/schemas/plugin-protocol.schema.json",
+  "title": "Agent Harbor Plugin Protocol",
+  "description": "Shared, versioned schema for the JSON-RPC-style Plugin Protocol spoken between the JavaScript Plugin Host and the Rust core. Producers (the host) and consumers (the core) both validate against this schema so a contract change fails loudly on both sides. Per AMPA manifest discipline, message params intentionally allow additional (unknown) properties so a plugin built against a newer minor keeps working: unknown fields are preserved, not rejected.",
+  "type": "object",
+  "required": ["method", "params"],
+  "properties": {
+    "id": {
+      "description": "Optional request id for request/response methods; absent for notifications.",
+      "type": ["string", "number", "null"]
+    },
+    "method": { "type": "string" },
+    "params": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "method": { "const": "hello" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/HelloParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panels/register" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelsRegisterParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panel/web/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelWebFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panel/tui/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelTuiFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/open" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionOpenParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/event" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionEventParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/resize" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionResizeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/close" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionCloseParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/subscribe" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataSubscribeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/sample" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataSampleParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "timeseries/append" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesAppendParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "timeseries/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "inbox/upsert" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/InboxUpsertParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "inbox/retract" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/InboxRetractParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "activity/item" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ActivityItemParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "slot/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SlotFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "slot/upsert" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SlotUpsertParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "service/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ServiceResultParams" } } }
+    }
+  ],
+  "$defs": {
+    "HelloParams": {
+      "type": "object",
+      "description": "Host -> Core handshake. Negotiates the protocol version and announces the loaded plugins.",
+      "required": ["protocol", "plugins"],
+      "properties": {
+        "protocol": {
+          "description": "Protocol version the peer speaks, as a semver-ish string (e.g. \"1\" or \"1.3\"). The receiver negotiates down to the highest common minor.",
+          "type": "string"
+        },
+        "plugins": { "type": "array", "items": { "$ref": "#/$defs/PluginManifest" } }
+      }
+    },
+    "PluginManifest": {
+      "type": "object",
+      "description": "The static manifest for one loaded plugin. additionalProperties is true so newer-minor manifest fields survive round-trips unmodified. Contributions (under `contributes`) and services (under `provides`/`consumes`) may each carry an optional `scope` (see TenancyScope) selecting the shared or tenant execution tier; absent means `tenant`.",
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "string" },
+        "experimental": { "type": "boolean" },
+        "surfaces": { "type": "array", "items": { "type": "string", "enum": ["web", "tui"] } },
+        "contributes": {
+          "type": "object",
+          "properties": {
+            "slots": {
+              "description": "Protocol 1.1: the slots the plugin fills, each naming the host location it targets. Untyped beyond its entries' fields, as 1.0 left contributes free-form.",
+              "items": { "$ref": "#/$defs/SlotContribution" }
+            }
+          }
+        },
+        "consumes": { "type": "array" },
+        "provides": { "type": "array" },
+        "capabilities": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "PanelContribution": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "minSize": { "$ref": "#/$defs/Size" },
+        "scope": { "$ref": "#/$defs/TenancyScope" }
+      },
+      "additionalProperties": true
+    },
+    "TenancyScope": {
+      "description": "The tenancy tier a contribution or service runs in (X9b, additive & optional; default \"tenant\"). \"tenant\": work touches tenant secrets/data/config, runs per-tenant with a tenant CallContext, and its state is tenant-namespaced. \"shared\": tenant-agnostic work that runs once in a shared execution with no tenant context and whose output is reusable across every tenant. Any manifest contribution or provides/consumes entry may carry this optional field.",
+      "type": "string",
+      "enum": ["shared", "tenant"],
+      "default": "tenant"
+    },
+    "Size": {
+      "type": "object",
+      "required": ["w", "h"],
+      "properties": {
+        "w": { "type": "integer", "minimum": 0 },
+        "h": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "PanelsRegisterParams": {
+      "type": "object",
+      "description": "A loaded plugin registers one panel contribution.",
+      "required": ["pluginId", "panel"],
+      "properties": {
+        "pluginId": { "type": "string" },
+        "panel": { "$ref": "#/$defs/PanelContribution" }
+      },
+      "additionalProperties": true
+    },
+    "PanelWebFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: a static or streamed HTML fragment for a contribution box on the WebUI.",
+      "required": ["contributionId", "html"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "html": { "type": "string" },
+        "morph": { "type": "string", "enum": ["outer", "inner"] }
+      },
+      "additionalProperties": true
+    },
+    "PanelTuiFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: an ANSI terminal frame (or an equivalent structured cell buffer) for a contribution box on the TUI.",
+      "required": ["contributionId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "ansi": { "type": "string" },
+        "cells": { "type": "array" },
+        "cursor": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionOpenParams": {
+      "type": "object",
+      "description": "Core -> Host: open a contribution into a host-allocated box.",
+      "required": ["contributionId", "surface", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "surface": { "type": "string", "enum": ["web", "tui"] },
+        "viewer": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" },
+        "scope": { "type": "string" },
+        "timeRange": { "type": "string" },
+        "theme": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "EventPayload": {
+      "type": "object",
+      "description": "A typed interaction the container forwards to a panel.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["action", "input", "key", "scope", "timeRange", "theme"]
+        },
+        "name": { "type": "string" },
+        "value": {}
+      },
+      "additionalProperties": true
+    },
+    "ContributionEventParams": {
+      "type": "object",
+      "description": "Core -> Host: an interaction (action/input/key/scope/timeRange/theme) routed to a contribution.",
+      "required": ["contributionId", "surface", "event"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "surface": { "type": "string", "enum": ["web", "tui"] },
+        "event": { "$ref": "#/$defs/EventPayload" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionResizeParams": {
+      "type": "object",
+      "description": "Core -> Host: the host-allocated box changed size.",
+      "required": ["contributionId", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionCloseParams": {
+      "type": "object",
+      "description": "Core -> Host: the contribution box was removed.",
+      "required": ["contributionId"],
+      "properties": {
+        "contributionId": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "DataSubscribeParams": {
+      "type": "object",
+      "description": "Host -> Core: subscribe to streamed analytics metric samples for a contribution, scoped to the container's current scope + time range. Resolved against the viewer's tenant.",
+      "required": ["contributionId", "scope", "metrics"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "metrics": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DataQueryParams": {
+      "type": "object",
+      "description": "Host -> Core: a one-shot scoped rollup read (counters + samples) confined to the viewer's tenant.",
+      "required": ["scope", "metrics"],
+      "properties": {
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "metrics": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DataSamplePoint": {
+      "type": "object",
+      "required": ["metric", "bucket", "timestamp", "value"],
+      "properties": {
+        "metric": { "type": "string" },
+        "bucket": { "type": "string" },
+        "timestamp": { "type": "integer", "minimum": 0 },
+        "value": { "type": "number" }
+      },
+      "additionalProperties": true
+    },
+    "DataSampleParams": {
+      "type": "object",
+      "description": "Core -> Host: streamed metric samples for a subscription, confined to the viewer's tenant and the subscribed scope + range.",
+      "required": ["contributionId", "scope", "samples"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "samples": { "type": "array", "items": { "$ref": "#/$defs/DataSamplePoint" } }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesPoint": {
+      "type": "object",
+      "required": ["value", "ts"],
+      "properties": {
+        "labels": { "type": "object" },
+        "value": { "type": "number" },
+        "unit": { "type": "string" },
+        "ts": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesAppendParams": {
+      "type": "object",
+      "description": "Host -> Core: append points to a plugin-namespaced series (isolated per plugin + tenant).",
+      "required": ["series", "points"],
+      "properties": {
+        "series": { "type": "string" },
+        "points": { "type": "array", "items": { "$ref": "#/$defs/TimeseriesPoint" } }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesQueryParams": {
+      "type": "object",
+      "description": "Host -> Core: query a plugin-namespaced series rolled up to the requested scope over a time range.",
+      "required": ["series", "scope"],
+      "properties": {
+        "series": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 },
+        "rollup": { "type": "string", "enum": ["sum", "avg", "raw"] }
+      },
+      "additionalProperties": true
+    },
+    "ItemLink": {
+      "type": "object",
+      "description": "A deep-link target carried by an inbox or activity item.",
+      "required": ["label", "href"],
+      "properties": {
+        "label": { "type": "string" },
+        "href": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "InboxAction": {
+      "type": "object",
+      "description": "One typed, actionable button on an inbox-item. The kind is drawn from the closed X3 vocabulary.",
+      "required": ["id", "label", "kind"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "kind": { "type": "string", "enum": ["open", "approve", "snooze", "dismiss"] },
+        "href": { "type": "string" },
+        "confirm": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "InboxItem": {
+      "type": "object",
+      "description": "An actionable dashboard Input-Required inbox item upserted by an inbox-item contribution (OSS tier).",
+      "required": ["id", "kind", "title", "urgency", "state", "ts"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "urgency": { "type": "string", "enum": ["low", "normal", "high", "critical"] },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/InboxAction" } },
+        "state": { "type": "string", "enum": ["pending", "done", "dismissed"] },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/ItemLink" } },
+        "ts": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "InboxUpsertParams": {
+      "type": "object",
+      "description": "Host -> Core: upsert one actionable item into the dashboard inbox. Attribution is carried by contributionId.",
+      "required": ["contributionId", "item"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "item": { "$ref": "#/$defs/InboxItem" }
+      },
+      "additionalProperties": true
+    },
+    "InboxRetractParams": {
+      "type": "object",
+      "description": "Host -> Core: retract a previously-upserted inbox item.",
+      "required": ["contributionId", "itemId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "itemId": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityFrame": {
+      "type": "object",
+      "description": "An optional size-limited per-item frame on an activity-feed item (host-sanitized).",
+      "properties": {
+        "web": { "type": "string" },
+        "tui": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityItem": {
+      "type": "object",
+      "description": "An informational per-user activity item (commercial tier). The host owns ordering and sanitization.",
+      "required": ["kind", "sortKey", "ts", "title"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "sortKey": { "type": "integer" },
+        "ts": { "type": "integer", "minimum": 0 },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/ItemLink" } },
+        "frame": { "$ref": "#/$defs/ActivityFrame" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityItemParams": {
+      "type": "object",
+      "description": "Host -> Core: contribute one informational activity item into the per-user activity feed (commercial tier).",
+      "required": ["contributionId", "item"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "item": { "$ref": "#/$defs/ActivityItem" }
+      },
+      "additionalProperties": true
+    },
+    "SlotFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: a tiny typed widget/frame for a host-managed inline location. The host clamps to the location's size limit.",
+      "required": ["contributionId", "location", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "location": { "type": "string", "enum": ["status-bar", "task-card-badge", "indicator"] },
+        "web": { "type": "string" },
+        "tui": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "SlotContribution": {
+      "description": "Protocol 1.1: one slot a plugin contributes (contributes.slots[]). location names the host-managed location; for session-viewer.status-bar the slot is a status row widget a template names <plugin-id>.<id>, and its content arrives as slot/upsert. No field is required: a 1.0 manifest's slots carried no location and must stay valid (V1 Contract Freeze: a minor adds no required field); a slot without an id or a location targets no location.",
+      "properties": {
+        "id": { "type": "string" },
+        "location": { "type": "string" },
+        "scope": { "$ref": "#/$defs/TenancyScope" }
+      },
+      "additionalProperties": true
+    },
+    "SlotForm": {
+      "type": "object",
+      "description": "Protocol 1.1: one form of a slot/upsert widget: a short text and an optional theme role. Unknown roles are drawn as text.",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string" },
+        "style": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SlotAction": {
+      "type": "object",
+      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`.",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["panel", "command", "link"] },
+        "panel": { "type": "string" },
+        "command": { "type": "string" },
+        "href": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SlotUpsertParams": {
+      "type": "object",
+      "description": "Protocol 1.1, Host -> Core: a slot's typed content for a host location that fits and degrades it like its own widgets (session-viewer.status-bar): its forms widest first, whether it is shown, and its action. contributionId is <plugin-id>:<slot-id>. The host sanitizes the text and drops a plugin's updates beyond 4 per second.",
+      "required": ["contributionId", "visible", "forms"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "visible": { "type": "boolean" },
+        "forms": { "type": "array", "items": { "$ref": "#/$defs/SlotForm" } },
+        "action": { "$ref": "#/$defs/SlotAction" }
+      },
+      "additionalProperties": true
+    },
+    "ServiceInvokeParams": {
+      "type": "object",
+      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
+      "required": ["requestId", "interface", "method", "args"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "interface": { "type": "string" },
+        "method": { "type": "string" },
+        "args": {}
+      },
+      "additionalProperties": true
+    },
+    "ServiceResultParams": {
+      "type": "object",
+      "description": "Provider -> broker: the result of a brokered service call. Exactly one of value/error is set. Unknown fields are preserved.",
+      "required": ["requestId"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "value": {},
+        "error": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

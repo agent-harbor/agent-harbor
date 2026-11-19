@@ -43,7 +43,10 @@
 //!    ([`ah_notification_routing::session_handoff::remote_view_endpoint`]),
 //!    and its `payload.extras.raised_by_host` attestation verifies against a
 //!    helper the daemon is running now, for the session and the view URL the
-//!    request names ([`crate::handoff_hosts`]); otherwise `404`. A request
+//!    request names, or, for a request that names no session, against a
+//!    person's terminal command registered with a UI credential that is
+//!    still live (`POST /api/v1/browser-handoff-hosts`, below;
+//!    [`crate::handoff_hosts`]); otherwise `404`. A request
 //!    inserted any other way (the loopback `POST /api/v1/notifications`
 //!    takes one from an unauthenticated caller) is never proxied, so no
 //!    process can put a page of its own in front of the person through the
@@ -264,10 +267,109 @@ async fn view_of(state: &AppState, org: &str, id: &str) -> Result<RemoteViewEndp
         .and_then(serde_json::Value::as_str)
         .ok_or(Refusal::NoView)?;
     let endpoint = remote_view_endpoint(url).ok_or(Refusal::NoView)?;
-    if !state.handoff_hosts.attests(org, extras, url) {
+    let live = |credential: &crate::data_auth::UiCredentialId| {
+        state.ui_auth.credential_is_live(credential)
+    };
+    if !state.handoff_hosts.attests(org, extras, url, &live) {
         return Err(Refusal::NotRaisedByHost);
     }
     Ok(endpoint)
+}
+
+/// What a person's terminal command must present to register its handoff
+/// view (`crate::handoff_hosts`, "A person's terminal command"): a `Host`
+/// this daemon answers to, no `Origin` (no web page registers a view), and
+/// the person's UI credential as an `AhUiToken` (the connection-bound token
+/// the daemon mints on its control socket for an attested, unsandboxed
+/// process; the WebUI's cookie is not taken). Returns the credential.
+fn terminal_host_credential(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Result<crate::data_auth::UiCredentialId, Refusal> {
+    check_host(state, headers)?;
+    if headers.contains_key(header::ORIGIN) {
+        return Err(Refusal::Origin);
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .strip_prefix(crate::data_auth::UI_TOKEN_SCHEME)
+                .is_some_and(|rest| rest.starts_with(' '))
+        });
+    if !bearer {
+        return Err(Refusal::Credential);
+    }
+    crate::data_auth::person_ui_credential(state, headers, method).ok_or(Refusal::Credential)
+}
+
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// `POST /api/v1/browser-handoff-hosts`: register a person's terminal
+/// command whose handoffs' views this daemon may then serve
+/// (`crate::handoff_hosts::HandoffHosts::register_terminal_host`). Answers
+/// `{ "id", "key", "org" }`; the key is the registration's secret.
+pub async fn register_terminal_host(
+    State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
+    headers: HeaderMap,
+) -> Response {
+    let credential = match terminal_host_credential(&state, &headers, &Method::POST) {
+        Ok(credential) => credential,
+        Err(refusal) => return refuse(refusal, "-"),
+    };
+    let org = org_of(tenant.as_ref());
+    let live = |credential: &crate::data_auth::UiCredentialId| {
+        state.ui_auth.credential_is_live(credential)
+    };
+    match state.handoff_hosts.register_terminal_host(&org, credential, &live) {
+        Ok((id, key)) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "handoff_terminal_host_registered",
+                host_id = %id,
+                credential = %credential.short(),
+                "registered a person's terminal command as a handoff view host"
+            );
+            no_store(
+                axum::Json(serde_json::json!({ "id": id, "key": key.as_str(), "org": org }))
+                    .into_response(),
+            )
+        }
+        Err(crate::handoff_hosts::TerminalHostError::TooMany) => no_store(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many terminal handoff hosts are registered",
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// `DELETE /api/v1/browser-handoff-hosts/{id}`: end a terminal command's
+/// registration; only the credential that made it can.
+pub async fn unregister_terminal_host(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let credential = match terminal_host_credential(&state, &headers, &Method::DELETE) {
+        Ok(credential) => credential,
+        Err(refusal) => return refuse(refusal, "-"),
+    };
+    if state.handoff_hosts.unregister_terminal_host(&id, &credential) {
+        no_store(StatusCode::NO_CONTENT.into_response())
+    } else {
+        no_store((StatusCode::NOT_FOUND, "no such registration").into_response())
+    }
 }
 
 /// The `<meta>` carrying the page's one-time socket ticket, put right after

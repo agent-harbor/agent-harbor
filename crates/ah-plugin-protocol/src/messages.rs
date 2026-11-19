@@ -82,6 +82,14 @@ pub struct PanelWebFrameParams {
     pub html: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub morph: Option<String>,
+    /// The contribution's placement hint (protocol 1.2), copied by the host from
+    /// the panel declaration: `"row"` asks the WebUI for the whole row of its
+    /// plugin-panel grid. Kept as raw JSON rather than a string or an enum so a
+    /// value from a newer minor (a column count, say) is carried, not rejected:
+    /// a typed field would fail the whole frame's deserialization on it. Only
+    /// the browser interprets it; the TUI never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -520,6 +528,28 @@ pub struct SlotUpsertParams {
     pub extra: Map<String, Value>,
 }
 
+/// `plugin/options` — Core→Host (protocol 1.2): the resolved option values of
+/// one plugin for one tenant changed after a configuration reload
+/// (`specs/Plugin-Framework.md` § Plugin Options). `options` holds the values
+/// configured under `extensions.<name>.options.<key>` for that tenant (an
+/// empty object when none is set any more); the host checks them against the
+/// plugin's declared `options`, fills in the defaults, and hands the result to
+/// the plugin's `ctx.onOptionsChanged` handler without restarting its worker.
+/// A host of an older minor drops the method as unknown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOptionsParams {
+    /// The plugin id.
+    pub plugin: String,
+    /// The tenant whose values changed.
+    pub tenant: String,
+    /// The configured values, by option key.
+    pub options: Map<String, Value>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 impl Message {
     /// Build a Core→Host notification message from typed params.
     pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {
@@ -533,10 +563,14 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 1, the
-/// `slot/upsert` method and the manifest's slot `location`
-/// (`specs/Plugin-Framework.md` § Extension Points, `slot`).
-pub const PROTOCOL_MINOR: u32 = 1;
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 2. Minor 1
+/// is the `slot/upsert` method and the manifest's slot `location`
+/// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
+/// 2026-11-11 additions (§ Plugin Protocol): the optional `span` on `panels[]`
+/// and `panel/web/frame`, the optional `options` in the manifest and in the
+/// enablement projection, and the `plugin/options` notification
+/// ([`PluginOptionsParams`]).
+pub const PROTOCOL_MINOR: u32 = 2;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

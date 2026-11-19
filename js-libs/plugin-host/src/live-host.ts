@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { DiscoveredPlugin, WorkerFactory, WorkerHandle } from './host.js';
 import type { ContributionEvent, FixedClock, WorkerToHost } from './plugin-api.js';
+import { type PanelSpan, PanelSpans } from './panel-span.js';
+import { defaultPluginOptions } from './plugin-options.js';
 
 /** Per-frame size and per-contribution frame-rate budgets. */
 export interface FrameBudget {
@@ -73,6 +75,8 @@ export interface DeliveredFrame {
   html?: string;
   ansi?: string;
   morph?: 'outer' | 'inner';
+  /** A web frame's placement hint, copied from its panel declaration. */
+  span?: PanelSpan;
   bytes: number;
 }
 
@@ -103,9 +107,9 @@ export interface LiveSessionOptions {
 /** The default (real) worker factory, mirroring the batch host's. */
 const WORKER_URL = new URL('./worker.mjs', import.meta.url);
 export function defaultLiveWorkerFactory(): WorkerFactory {
-  return ({ pluginDir, main, pluginId, clock, onMessage, onExit, onError }) => {
+  return ({ pluginDir, main, pluginId, clock, options, onMessage, onExit, onError }) => {
     const worker = new Worker(fileURLToPath(WORKER_URL), {
-      workerData: { pluginDir, main, pluginId, clock },
+      workerData: { pluginDir, main, pluginId, clock, options },
     });
     worker.on('message', (m: WorkerToHost) => onMessage(m));
     worker.on('error', (e: Error) => onError(e));
@@ -219,6 +223,7 @@ export class LiveSession {
     const discovered = this.discovered;
     const main = (discovered.manifest.main as string | undefined) ?? 'index.mjs';
     return new Promise<void>((resolve, reject) => {
+      const spans = new PanelSpans(discovered.manifest.id, discovered.manifest);
       let settled = false;
 
       const fail = (err: Error) => {
@@ -261,17 +266,25 @@ export class LiveSession {
         main,
         pluginId: discovered.manifest.id,
         clock: this.clock,
+        // A live session has no configuration: the plugin gets its defaults.
+        options: defaultPluginOptions(discovered.manifest.id, discovered.manifest),
         onMessage: (m: WorkerToHost) => {
           switch (m.type) {
-            case 'webFrame':
+            case 'registerPanel':
+              spans.register(m.panel);
+              break;
+            case 'webFrame': {
+              const span = spans.spanOf(m.contributionId);
               deliver({
                 contributionId: m.contributionId,
                 surface: 'web',
                 html: m.html,
                 morph: m.morph,
+                ...(span ? { span } : {}),
                 bytes: Buffer.byteLength(m.html, 'utf8'),
               });
               break;
+            }
             case 'tuiFrame':
               deliver({
                 contributionId: m.contributionId,
@@ -291,7 +304,6 @@ export class LiveSession {
                 resolve();
               }
               break;
-            // registerPanel is recorded elsewhere; ignored for framing.
           }
         },
         onError: err => fail(err),

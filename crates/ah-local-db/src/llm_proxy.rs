@@ -30,6 +30,8 @@
 //!
 //! Times are Unix milliseconds of the server clock, supplied by the caller.
 
+use std::collections::HashMap;
+
 use sqlx::{AnyPool, Row};
 
 use crate::Result;
@@ -355,27 +357,6 @@ impl<'a> LlmProxyStore<'a> {
         row.as_ref().map(token_row).transpose()
     }
 
-    /// The user who launched session `session_id` (the creator of its task,
-    /// `tasks.created_by_user_id`): `None` when the database holds no such
-    /// session, `Some(None)` when it does but records no launcher (a session
-    /// with no task, or a task created without a user). The remote proxy's
-    /// usage records of a session with a row are accepted only from that
-    /// user's device (`specs/LLM-Request-Capture.md` LRC-AREQ1).
-    pub async fn session_launcher(&self, session_id: &str) -> Result<Option<Option<String>>> {
-        let sql = portable(
-            self.pool,
-            "SELECT t.created_by_user_id AS user_id FROM sessions s \
-             LEFT JOIN tasks t ON t.id = s.task_id WHERE s.id = ?",
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
-        row.map(|row| {
-            let user: Option<String> = row.try_get("user_id")?;
-            Ok(user.filter(|user| !user.trim().is_empty()))
-        })
-        .transpose()
-    }
-
     /// The token `token_id` of `org_id`.
     pub async fn get_token(&self, org_id: &str, token_id: &str) -> Result<Option<ProxyTokenRow>> {
         let sql = portable(
@@ -572,6 +553,81 @@ impl<'a> LlmProxyStore<'a> {
         let row = sqlx::query(&sql).bind(org_id).fetch_optional(self.pool).await?;
         row.as_ref().map(registration_row).transpose()
     }
+}
+
+/// The most session ids one [`session_launchers_on`] statement names: a whole
+/// usage batch of the remote proxy (`ah_rest_api_contract`'s
+/// `LLM_PROXY_USAGE_BATCH_MAX`, 500) is one statement.
+pub const SESSION_LAUNCHERS_CHUNK: usize = 500;
+
+/// The statement of [`session_launchers_on`] for `count` session ids, with `?`
+/// placeholders: with `direct_sessions`, the organization of the direct-session
+/// join first; then the organization; then the ids. Each table is reached by
+/// its key (`sessions` by `id`, `tasks` by `id`, `direct_sessions` by
+/// `session_id`), never scanned. Public so the query-plan test
+/// (`tests/session_lookup_plans.rs`) explains exactly this statement.
+pub fn session_launchers_sql(count: usize, direct_sessions: bool) -> String {
+    let placeholders = vec!["?"; count.max(1)].join(", ");
+    let (direct_columns, direct_join) = if direct_sessions {
+        (
+            ", d.session_id AS direct_session_id, d.launcher_user_id AS direct_launcher",
+            " LEFT JOIN direct_sessions d ON d.session_id = s.id AND d.org_id = ?",
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        "SELECT s.id AS session_id, t.created_by_user_id AS task_launcher{direct_columns} \
+           FROM sessions s LEFT JOIN tasks t ON t.id = s.task_id{direct_join} \
+          WHERE CAST(s.org_id AS TEXT) = ? AND s.id IN ({placeholders})"
+    )
+}
+
+/// The launcher on record of each of `session_ids` that has a row in
+/// organization `org_id`, in one statement per [`SESSION_LAUNCHERS_CHUNK`]
+/// ids, on `conn` (the caller's tenant transaction). A session with no row
+/// there is absent from the map. The launcher is the user who created the
+/// session's task (`tasks.created_by_user_id`), or, for a direct session,
+/// which has no task, the user its first registration was authenticated as
+/// (`direct_sessions.launcher_user_id`); `None` when neither is recorded, a
+/// blank id counting as none. The remote proxy's usage records of a session
+/// with a row are accepted only from that user's device
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+///
+/// `direct_sessions` joins the direct-session registrations, which only a
+/// single-user server keeps: a hosted deployment's serving role has no
+/// authority on that table, so a multi-tenant caller passes `false`.
+pub async fn session_launchers_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_ids: &[&str],
+    direct_sessions: bool,
+) -> Result<HashMap<String, Option<String>>> {
+    let nonblank = |user: Option<String>| user.filter(|user| !user.trim().is_empty());
+    let mut launchers = HashMap::new();
+    for chunk in session_ids.chunks(SESSION_LAUNCHERS_CHUNK) {
+        let sql = portable_conn(conn, &session_launchers_sql(chunk.len(), direct_sessions));
+        let mut query = sqlx::query(&sql);
+        if direct_sessions {
+            query = query.bind(org_id);
+        }
+        query = query.bind(org_id);
+        for id in chunk {
+            query = query.bind(*id);
+        }
+        for row in query.fetch_all(&mut *conn).await? {
+            let session_id: String = row.try_get("session_id")?;
+            let mut launcher = nonblank(row.try_get("task_launcher")?);
+            if launcher.is_none() && direct_sessions {
+                let direct: Option<String> = row.try_get("direct_session_id")?;
+                if direct.is_some() {
+                    launcher = nonblank(row.try_get("direct_launcher")?);
+                }
+            }
+            launchers.insert(session_id, launcher);
+        }
+    }
+    Ok(launchers)
 }
 
 #[cfg(test)]

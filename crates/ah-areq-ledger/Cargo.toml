@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-areq-ledger"
+description = "The AREQ ledger: every operator requirement of the workspace and where it stands, computed level-triggered from spec files, milestones, branches, release tags and .ah/areqs records (specs/Manager-Agent.md FM-AREQ39..44)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-process-output = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+
+chrono = { workspace = true }
+
+fs2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,62 @@
+#+TITLE: The installer's hints for unsupported systems name repositories users cannot reach, or there are none
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1), NixOS line by 172e79376fc (IS-M2); live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f); the served script, read anonymously 2026-11-19
+  :area: =install/lib/common.sh= (=print_unsupported_routes=); the deleted =install/lib/github-fallback.sh=
+  :END:
+
+* Observed
+
+  On a host the installer could not serve, its hints either:
+  - said =git clone https://github.com/agent-harbor/agent-harbor-public=,
+    as the served script's Nix route still does when it has no store path
+    for the platform ("No store path available for this platform"). That repository is internal and
+    answers 404 to an anonymous request. The Nix route's agents hint said
+    =nix profile add github:agent-harbor/agent-harbor#ah-agents=, and
+    =github.com/agent-harbor/agent-harbor= is internal too (anonymous
+    =curl -sI= gives 404, 2026-11-19);
+  - or, on a distribution the native backend did not know, offered nothing:
+    =die "Unsupported distribution: $distro"=.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ1 and its "Not a
+  public channel" note: the GitHub release repository is not a public
+  channel. The draft's §0 A15 (pending approval) points unsupported hosts at
+  the x86_64 portable tarball on =downloads.agent-harbor.com=, at
+  =ghcr.io/agent-harbor/agent-harbor= and, on NixOS, at the module, and
+  names no internal repository.
+
+* Resolution
+
+  c04e819ff2f adds =print_unsupported_routes=. It stops with exit 1 before
+  any change and lists the portable tarball
+  (=https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz=,
+  200 on 2026-11-19) and =docker pull ghcr.io/agent-harbor/agent-harbor=
+  (the package page answers an anonymous request, 2026-11-19).
+  172e79376fc points its NixOS line at the services.agent-harbor module of
+  https://github.com/agent-harbor/nixpkgs (public), and deletes
+  =install/lib/github-fallback.sh=.
+
+  Test: =tests/install-script-native-routes-test= (=just
+  test-install-script-native-routes=, run by ci.yml). It runs both entry
+  points (=install/install.sh= under bash, and the bundle on stdin under
+  dash) on faked hosts. It failed 128 of 205 checks on the old tree, and
+  passes 224 of 224 at HEAD d9b57eca664 (run 2026-11-19). The openSUSE, SLES and Gentoo fixtures require the
+  tarball URL and the ghcr image, and refuse =agent-harbor-public= and
+  =github.com/agent-harbor/agent-harbor=.
+
+  Not live yet: https://install.agent-harbor.com still serves the v0.6.17
+  bundle (read 2026-11-19), which has the defect. =release.yml=
+  =generate-install-script= deploys the live script, so the fix reaches users
+  with the next release.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=:
+    IS-M3 deliverable "the corrected hint for unsupported hosts (A15)"; IS-M1
+    fixed it.
+  - =2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org=.

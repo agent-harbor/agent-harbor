@@ -244,6 +244,18 @@ pub async fn config_reload(
     // A configuration reload: the practice-owned resources of the
     // organization follow it (Enabled-Practices EP5).
     state.practice_resources.request(tenant_ctx.org_id().as_str());
+
+    // And so do the option values of the plugins the organization runs
+    // (protocol 1.2, `specs/Plugin-Framework.md` § Plugin Options): a changed
+    // `extensions.<plugin>.options` reaches the running plugin as a
+    // `plugin/options` notification, without reloading the host. Inert unless
+    // `experimental.plugins` is on; a failure here does not fail the reload.
+    if crate::plugin_frames::plugin_frames_enabled() {
+        let org = [tenant_ctx.org_id().as_str().to_string()];
+        if let Err(error) = crate::plugin_tenancy::reload_plugin_options(&state.db, &org).await {
+            tracing::warn!(%error, "config reload: re-projecting plugin options failed");
+        }
+    }
     Ok(Json(ConfigReloadResponse { subsystems }))
 }
 

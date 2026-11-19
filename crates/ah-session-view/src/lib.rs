@@ -39,8 +39,9 @@ pub use isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isol
 pub use layout::{RepositoryLayout, TenantClonesCache, classify_repository};
 pub use provider::{ClonedInstance, CowProvider, ZfsDaemonProvider};
 pub use view::{
-    BaselineRecord, CleanupReport, ClosureMaterializer, InstancePhase, InstanceRecord,
-    PreparationPath, PublishedSessionView, SessionViewRequest, SessionViewStore, ViewRepository,
+    BaselineRecord, BuiltBaseline, CleanupReport, ClosureMaterializer, InstancePhase,
+    InstanceRecord, PreparationPath, PublishedSessionView, SessionViewRequest, SessionViewStore,
+    ViewRepository,
 };
 
 /// Why preparing or cleaning up a session view failed.

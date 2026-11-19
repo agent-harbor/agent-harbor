@@ -1,0 +1,66 @@
+#+TITLE: The installer's Nix route installs a baked store path that no public cache holds, so it fails for everyone
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by 172e79376fc (IS-M2), the route retired; live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3fa6597d860 (the parent of 172e79376fc); the served script and cache.nixos.org, read anonymously 2026-11-19
+  :area: the deleted =install/install-nix.sh= and =scripts/generate-install-script.sh=; =install/lib/common.sh= (=STORE_PATH_*=); =.github/workflows/release.yml= (=generate-install-script=), =.github/workflows/nix-ci.yml=
+  :END:
+
+* Observed
+
+  =--nix= realised a store path baked into the bundle when it was built
+  (=STORE_PATH_<system>=, =STORE_PATH_AGENTS_<system>=, from
+  =scripts/generate-install-script.sh=). The script served on 2026-11-19
+  still carries the v0.6.17 values, for example
+  =STORE_PATH_x86_64_linux=/nix/store/93852gvfj7xqbk4smqpmivs4wc42mlf6-agent-harbor=
+  and
+  =STORE_PATH_aarch64_darwin=/nix/store/kgn0fbxs1s6935acmzj52i7ksg7ghv0h-agent-harbor-cli-0.6.17=.
+  Neither is in the public cache:
+  =https://cache.nixos.org/93852gvfj7xqbk4smqpmivs4wc42mlf6.narinfo= and
+  =…/kgn0fbxs1s6935acmzj52i7ksg7ghv0h.narinfo= answer 404 (=curl -sI=,
+  2026-11-19). Without a cache that holds them, the route cannot install.
+  The plan records nix-ci =test-distro= failing on every distribution with
+  the Nix route (IS-M2, Verification).
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ1: a user who installs
+  through channel 9 (the install script) gets the release. Row 9 of §
+  "Public Release Channels" said "the Nix path installs a store path baked
+  in when the script was built". The operator retired the route on
+  2026-11-19 (Zahary Karadjov): "I consider the --nix route a deadend …
+  Nix users should install agent harbor through our nixos modules in our
+  nixpkgs fork".
+
+* Resolution
+
+  172e79376fc ("feat(install): retire the installer's Nix route (IS-M2)")
+  deletes =install/install-nix.sh=, =install/lib/github-fallback.sh=,
+  =scripts/generate-install-script.sh= and the =STORE_PATH_*= variables. The
+  release and nix-ci bundle =install/= without store paths. =--nix=,
+  =--with-agents=, =--without-agents= and =INSTALL_MODE=nix= now exit 2
+  before any change, naming the host's route.
+
+  Tests, both passing at HEAD d9b57eca664 (run 2026-11-19):
+  - =tests/install-script-nix-route-test= (=just
+    test-install-script-nix-route=): the retired options exit 2 before any
+    fake runs, and the bundle contains no =STORE_PATH_=, =nix-store= or
+    =artifacts.nixos.org/nix-installer=. 380 of 469 checks failed on the old
+    tree; 469 of 469 pass.
+  - =tests/install-script-release-contract-test= (=just
+    test-install-script-release-contract=): =release.yml=
+    =generate-install-script= and nix-ci =build-install-script= set no
+    =STORE_PATH_*=. 39 of 51 failed on the old tree; 51 of 51 pass.
+
+  Not live yet: the served script is still the v0.6.17 bundle with its
+  store paths. It changes with the next release.
+
+  Still open: the spec text that describes this route, row 9 among it
+  (draft S2, S3, S5, S10), awaits approval. See
+  =2026-11-19-packaging-md-specifies-the-linux-nix-install-flow-twice-and-both-copies-say-cachix.org=.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.

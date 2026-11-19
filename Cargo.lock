@@ -202,9 +202,11 @@ name = "agent-browser-profiles-utils"
 version = "0.6.17"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
+ "serde",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -929,6 +931,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
@@ -1081,6 +1084,7 @@ version = "0.6.17"
 dependencies = [
  "ah-approval-surface",
  "async-trait",
+ "cc",
  "libc",
  "serde",
  "serde_json",
@@ -1090,6 +1094,22 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ah-areq-ledger"
+version = "0.6.17"
+dependencies = [
+ "ah-process-output",
+ "ah-rest-api-contract",
+ "chrono",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -1213,6 +1233,7 @@ dependencies = [
  "toml 0.8.2",
  "tray-icon",
  "x11rb",
+ "zbus 5.16.0",
 ]
 
 [[package]]
@@ -1242,6 +1263,7 @@ dependencies = [
 name = "ah-badge-attribution"
 version = "0.6.17"
 dependencies = [
+ "ah-proc-contain",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
@@ -1349,6 +1371,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.17"
 dependencies = [
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-proc-contain",
  "ah-process-output",
@@ -1363,6 +1386,28 @@ dependencies = [
  "which 7.0.3",
  "zbus 3.15.2",
  "zvariant 3.15.2",
+]
+
+[[package]]
+name = "ah-bundled-oq"
+version = "0.6.17"
+dependencies = [
+ "org-query-cli",
+]
+
+[[package]]
+name = "ah-cache-algebra"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-process-output",
+ "clap",
+ "jsonschema 0.29.1",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -1387,6 +1432,7 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-authenticator",
  "ah-automation-pacing",
  "ah-automation-sessions",
@@ -1422,6 +1468,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
@@ -1445,6 +1492,7 @@ dependencies = [
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-native-root",
  "ah-notification-routing",
  "ah-org-context",
@@ -1488,6 +1536,7 @@ dependencies = [
  "ah-static-inject",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -1555,7 +1604,7 @@ dependencies = [
  "nix 0.30.1",
  "nucleo-matcher",
  "once_cell",
- "oq-core",
+ "org-query",
  "orgize",
  "pbkdf2",
  "pem",
@@ -1664,9 +1713,11 @@ dependencies = [
 name = "ah-cloud-bootstrap"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "hcl-rs",
  "hex",
  "hyper 1.10.1",
  "hyper-util",
@@ -2256,7 +2307,7 @@ dependencies = [
  "jsonschema 0.29.1",
  "libc",
  "once_cell",
- "oq-core",
+ "org-query",
  "postcard",
  "quote",
  "regex",
@@ -2411,6 +2462,7 @@ dependencies = [
 name = "ah-extensions"
 version = "0.6.17"
 dependencies = [
+ "agent-browser-profiles",
  "ah-active-proxy",
  "ah-config-types",
  "ah-core",
@@ -2426,6 +2478,7 @@ dependencies = [
  "chrono",
  "config-core",
  "dirs 5.0.1",
+ "dunce",
  "fs2",
  "hex",
  "libc",
@@ -2436,6 +2489,7 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -2528,6 +2582,19 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-foreign-helper"
+version = "0.6.17"
+dependencies = [
+ "ah-foreign-sqlite",
+ "ah-process-output",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2644,15 +2711,21 @@ dependencies = [
 name = "ah-git-materializer"
 version = "0.6.17"
 dependencies = [
+ "ah-cache-algebra",
  "ah-config-types",
+ "ah-domain-types",
  "ah-execution-profiles",
+ "ah-fs-snapshots-daemon",
+ "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
  "ah-rest-api-contract",
+ "ah-session-view",
  "ah-test-paths",
  "ci-skip-tracker",
  "nix 0.30.1",
+ "sandbox-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -3314,6 +3387,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-named-starting-points"
+version = "0.6.17"
+dependencies = [
+ "ah-cache-algebra",
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-process-output",
+ "ah-project-materializer",
+ "ah-session-view",
+ "hex",
+ "jsonschema 0.29.1",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-native-root"
 version = "0.6.17"
 dependencies = [
@@ -3510,6 +3603,7 @@ name = "ah-plugin-protocol"
 version = "0.6.17"
 dependencies = [
  "ah-analytics",
+ "ah-config-types",
  "ah-rest-api-contract",
  "anyhow",
  "hex",
@@ -3843,6 +3937,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-reprobuild-materializer"
+version = "0.6.17"
+dependencies = [
+ "ah-git-materializer",
+ "ah-process-output",
+ "ah-project-materializer",
+ "ah-repo",
+ "ah-test-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ah-reproos-protocol"
 version = "0.1.0"
 dependencies = [
@@ -3895,7 +4004,11 @@ dependencies = [
  "chrono",
  "eventsource-client",
  "futures",
+ "hyper 0.14.32",
+ "hyper-rustls 0.24.2",
  "reqwest 0.12.28",
+ "rustls 0.21.12",
+ "rustls-native-certs 0.6.3",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -3960,11 +4073,13 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-approval-surface",
+ "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
+ "ah-cache-algebra",
  "ah-cli",
  "ah-command-trace-proto",
  "ah-config-types",
@@ -3985,6 +4100,7 @@ dependencies = [
  "ah-executor-control-proto",
  "ah-extensions",
  "ah-followerd",
+ "ah-foreign-helper",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -3999,6 +4115,7 @@ dependencies = [
  "ah-logging",
  "ah-manager-agent",
  "ah-migrate",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-org-context",
  "ah-otel",
@@ -4024,6 +4141,7 @@ dependencies = [
  "ah-screen-archive",
  "ah-semantic-index",
  "ah-session-supervision",
+ "ah-session-view",
  "ah-snapshot-service",
  "ah-spend-gate",
  "ah-starting-point",
@@ -4074,6 +4192,7 @@ dependencies = [
  "lettre",
  "libc",
  "llm-api-proxy",
+ "log",
  "mailparse",
  "mime_guess",
  "mock-agent",
@@ -4093,6 +4212,7 @@ dependencies = [
  "rustls 0.23.40",
  "rustls-native-certs 0.8.4",
  "rustls-pemfile 2.2.0",
+ "sandbox-core",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -4393,6 +4513,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
@@ -4769,6 +4890,7 @@ dependencies = [
  "ah-server",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
@@ -6917,6 +7039,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-helper",
  "ah-foreign-sqlite",
  "ah-process-output",
  "cbc",
@@ -10874,6 +10997,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "hcl-edit"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88489f7cdf733b4c7798403f72d2c16fdc2b720e82c5151055f618a9b49afc1c"
+dependencies = [
+ "fnv",
+ "hcl-primitives",
+ "vecmap-rs",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "hcl-primitives"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c35ea757c1bdfa0bdfe8f65771be944d199a7f379b739c8f6fe2ad2f92d18ecb"
+dependencies = [
+ "itoa",
+ "kstring",
+ "ryu",
+ "serde",
+ "unicode-ident",
+]
+
+[[package]]
+name = "hcl-rs"
+version = "0.18.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48af7144c49a8db969e8a9d00cd470e1a446a3a73f6fa5eafc1eeb3d44d61ff4"
+dependencies = [
+ "hcl-edit",
+ "hcl-primitives",
+ "indexmap 2.14.0",
+ "itoa",
+ "serde",
+ "vecmap-rs",
+]
+
+[[package]]
 name = "headers"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12542,6 +12704,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kstring"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a09b82a7f771ed02dc0dd9b27130a0fa5499fa15ed3027116c1e5e4e591bd9e"
+dependencies = [
+ "serde",
+ "static_assertions",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12957,6 +13129,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rustc-hash 2.1.2",
+ "rustls-native-certs 0.8.4",
  "rustls-pemfile 2.2.0",
  "sandbox-landlock",
  "serde",
@@ -14799,21 +14972,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "oq-core"
-version = "0.1.0"
-source = "git+https://github.com/agent-harbor/oq.git?rev=4a2b979480ea1bf1c2ef28133762b5e0006dabd8#4a2b979480ea1bf1c2ef28133762b5e0006dabd8"
-dependencies = [
- "jaq-core",
- "jaq-json",
- "jaq-std",
- "orgize",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14841,6 +14999,31 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "org-query"
+version = "0.1.0"
+source = "git+https://github.com/agent-harbor/oq.git?rev=e6c2c57710ef913763614c1070a932de73ea91ab#e6c2c57710ef913763614c1070a932de73ea91ab"
+dependencies = [
+ "jaq-core",
+ "jaq-json",
+ "jaq-std",
+ "orgize",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "org-query-cli"
+version = "0.1.0"
+source = "git+https://github.com/agent-harbor/oq.git?rev=e6c2c57710ef913763614c1070a932de73ea91ab#e6c2c57710ef913763614c1070a932de73ea91ab"
+dependencies = [
+ "org-query",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -20512,6 +20695,15 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "vecmap-rs"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58c1dc449b873236909c7f325adf395071c209047737d831183e95c692413adf"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "version-compare"

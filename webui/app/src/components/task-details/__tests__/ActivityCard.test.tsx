@@ -341,6 +341,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
         delegation: 'text-teal-400',
         orchestration: 'text-amber-400',
         'llm-request': 'text-sky-400',
+        started: 'text-brand',
       };
 
       Object.entries(typeColors).forEach(([type, expectedColor]) => {

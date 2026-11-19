@@ -2264,6 +2264,14 @@ fn settle_detached_run(
                 .and_then(|(format, tail)| recover_final_message(tail, format));
             (failure, conclusion)
         }
+        // The recorder stopped its agent because it was asked to (`ah session
+        // stop`): it reports the run interrupted with the stop signal's code
+        // (REC-AREQ1), but the stop is no failure of the run. The recorder's
+        // own `stopped` decides the row (`recorded_end`), and the stop's
+        // message is not the run's failure cause.
+        Err(error) if error.downcast_ref::<ah_tui::record::RequestedStopExit>().is_some() => {
+            (None, None)
+        }
         // A provider usage limit is the cause when the agent's output names
         // one: the error `ah` itself exits with is only "the process it ran
         // exited 1" (`specs/Sub-Session-Reporting.md` § "How the result
@@ -3324,6 +3332,34 @@ mod tests {
         let failed = settle_detached_run(&Err(anyhow::anyhow!("exit 1")), Some(dir.path()), format);
         assert_eq!(failed.outcome, TerminalOutcome::Failed);
         assert_eq!(failed.conclusion, None);
+    }
+
+    /// REC-AREQ1: a recorder that stopped its agent on request ends with
+    /// `RequestedStopExit` (it exits 143 after a `SIGTERM`), which is no
+    /// failure of the run: the settlement names no failure cause and reads no
+    /// conclusion, and the recorder's own `stopped` decides the row. A
+    /// fatal diagnosis in the log is not read for it either.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_requested_stop_is_no_failure_of_the_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(DETACHED_LOG_NAME),
+            "Error: something the agent printed while it was stopped\n",
+        )
+        .expect("write");
+        let stopped: anyhow::Result<()> =
+            Err(ah_tui::record::RequestedStopExit::for_signal(15).into());
+        assert_eq!(
+            settle_detached_run(&stopped, Some(dir.path()), None),
+            SettledRun {
+                outcome: TerminalOutcome::Succeeded,
+                failure: None,
+                conclusion: None,
+                conclusion_truncated: false,
+                background_terminated: false,
+            }
+        );
     }
 
     /// The two settlements of one detached launch merge: the inner one's

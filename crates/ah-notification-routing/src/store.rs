@@ -586,13 +586,119 @@ async fn validate_notification_schema(
 #[derive(Clone)]
 pub struct NotificationStore {
     pool: SqlitePool,
+    /// Where the routing configuration (`notification_routes`) lives (see
+    /// [`RouteBackend`]).
+    routes: RouteBackend,
+    /// Where the inbox tables (`notifications`, `notification_deliveries`) live
+    /// (see [`InboxBackend`]). The agent-notification queue always lives in
+    /// `pool`: it is per-machine state.
+    inbox: InboxBackend,
+}
+
+/// Where a [`NotificationStore`] keeps its routes.
+#[derive(Clone)]
+enum RouteBackend {
+    /// The same SQLite file as everything else (the default).
+    Sqlite,
+    /// The hub's PostgreSQL, in the single-owner PostgreSQL deployment mode
+    /// (`specs/One-Click-Cloud-Launchers.md` § Database Profile Selection). The
+    /// SQLite `notification_routes` table is then never read or written.
+    Postgres(sqlx::PgPool),
+}
+
+/// Where a [`NotificationStore`] keeps its inbox tables.
+#[derive(Clone)]
+enum InboxBackend {
+    /// The same SQLite file as everything else (the default).
+    Sqlite,
+    /// The hub's PostgreSQL, in the single-owner PostgreSQL deployment mode:
+    /// the inbox is hub state. The SQLite `notifications` and
+    /// `notification_deliveries` tables are then never read or written.
+    Postgres(sqlx::PgPool),
 }
 
 impl NotificationStore {
     /// Wrap an existing [`SqlitePool`].  The caller is responsible for
     /// running migrations (call [`Self::run_migrations`] after `new`).
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            routes: RouteBackend::Sqlite,
+            inbox: InboxBackend::Sqlite,
+        }
+    }
+
+    /// Keep this store's hub state, the routes and the inbox tables, in the
+    /// PostgreSQL database `postgres_url` names instead of the SQLite file: the
+    /// single-owner PostgreSQL mode's notification store. Connects, creates or
+    /// validates the schema ([`crate::postgres_routes::migrate`]) and fails,
+    /// rather than falling back to SQLite, when it cannot.
+    ///
+    /// Only the agent-notification queue stays in the SQLite pool this store
+    /// was built over, as per-machine state. Nothing flows from the queue into
+    /// the inbox: the router writes the inbox itself when it publishes.
+    pub async fn with_postgres_hub_at_url(
+        mut self,
+        postgres_url: &str,
+    ) -> Result<Self, StoreError> {
+        // Three connections, the bound the hub puts on each of its stores' pools
+        // so they together stay inside a server's default `max_connections`.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(postgres_url)
+            .await?;
+        crate::postgres_routes::migrate(&pool).await?;
+        self.routes = RouteBackend::Postgres(pool.clone());
+        self.inbox = InboxBackend::Postgres(pool);
+        Ok(self)
+    }
+
+    /// Whether the routes are in PostgreSQL ([`Self::with_postgres_hub_at_url`]).
+    pub fn routes_in_postgres(&self) -> bool {
+        matches!(self.routes, RouteBackend::Postgres(_))
+    }
+
+    /// Whether the inbox tables are in PostgreSQL
+    /// ([`Self::with_postgres_hub_at_url`]).
+    pub fn inbox_in_postgres(&self) -> bool {
+        matches!(self.inbox, InboxBackend::Postgres(_))
+    }
+
+    /// Whether the database holding the inbox answers a trivial query: the
+    /// reachability probe of the WebUI inbox sink, against the store the inbox
+    /// is actually in.
+    pub async fn inbox_is_reachable(&self) -> bool {
+        match &self.inbox {
+            InboxBackend::Sqlite => {
+                sqlx::query("SELECT 1").fetch_optional(&self.pool).await.is_ok()
+            }
+            InboxBackend::Postgres(pg) => crate::postgres_inbox::is_reachable(pg).await,
+        }
+    }
+
+    /// `(id, org_id)` of the notifications still in flight whose `expires_at`
+    /// is before `now`; the TTL reaper's candidate query.
+    pub async fn expirable_notifications(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::expirable_notifications(pg, now).await;
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT id, org_id
+            FROM notifications
+            WHERE expires_at IS NOT NULL
+              AND expires_at < ?
+              AND state IN ('pending', 'routing', 'delivering', 'awaiting_response')
+            "#,
+        )
+        .bind(now.to_rfc3339())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|row| (row.get("id"), row.get("org_id"))).collect())
     }
 
     /// Convenience constructor that opens a SqlitePool against the
@@ -826,17 +932,12 @@ impl NotificationStore {
             updated_at: now,
         };
 
-        let match_filter_blob =
-            serde_json::to_vec(&route.match_filter).map_err(|e| StoreError::Blob(e.to_string()))?;
-        let sink_config_blob =
-            serde_json::to_vec(&route.sink_config).map_err(|e| StoreError::Blob(e.to_string()))?;
-        let failover_blob = match &route.failover {
-            Some(f) => Some(serde_json::to_vec(f).map_err(|e| StoreError::Blob(e.to_string()))?),
-            None => None,
-        };
-
-        sqlx::query(
-            r#"
+        match &self.routes {
+            RouteBackend::Postgres(pg) => crate::postgres_routes::insert(pg, &route).await?,
+            RouteBackend::Sqlite => {
+                let blobs = encode_route_blobs(&route)?;
+                sqlx::query(
+                    r#"
             INSERT INTO notification_routes (
                 id, org_id, owner_scope, owner_id, name,
                 match_filter, sink_kind, sink_config, priority, fanout,
@@ -847,23 +948,25 @@ impl NotificationStore {
                 ?, ?, ?, ?
             )
             "#,
-        )
-        .bind(route.id.to_string())
-        .bind(&route.org_id)
-        .bind(route.owner_scope.as_str())
-        .bind(&route.owner_id)
-        .bind(&route.name)
-        .bind(&match_filter_blob)
-        .bind(route.sink_kind.as_db_string())
-        .bind(&sink_config_blob)
-        .bind(route.priority)
-        .bind(route.fanout.as_db_string())
-        .bind(failover_blob.as_deref())
-        .bind(i64::from(route.enabled))
-        .bind(route.created_at.to_rfc3339())
-        .bind(route.updated_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
+                )
+                .bind(route.id.to_string())
+                .bind(&route.org_id)
+                .bind(route.owner_scope.as_str())
+                .bind(&route.owner_id)
+                .bind(&route.name)
+                .bind(&blobs.match_filter)
+                .bind(route.sink_kind.as_db_string())
+                .bind(&blobs.sink_config)
+                .bind(route.priority)
+                .bind(route.fanout.as_db_string())
+                .bind(blobs.failover.as_deref())
+                .bind(i64::from(route.enabled))
+                .bind(route.created_at.to_rfc3339())
+                .bind(route.updated_at.to_rfc3339())
+                .execute(&self.pool)
+                .await?;
+            }
+        }
 
         Ok(route)
     }
@@ -878,16 +981,21 @@ impl NotificationStore {
         org_id: &str,
         id: RouteId,
     ) -> Result<NotificationRoute, StoreError> {
-        let row = sqlx::query("SELECT * FROM notification_routes WHERE id = ?")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        let row = row.ok_or(StoreError::RouteNotFound(id))?;
-        let row_tenant: String = row.get("org_id");
-        if row_tenant != org_id {
+        let route = match &self.routes {
+            RouteBackend::Postgres(pg) => crate::postgres_routes::fetch(pg, id).await?,
+            RouteBackend::Sqlite => {
+                let row = sqlx::query("SELECT * FROM notification_routes WHERE id = ?")
+                    .bind(id.to_string())
+                    .fetch_optional(&self.pool)
+                    .await?;
+                row.as_ref().map(row_to_route).transpose()?
+            }
+        };
+        let route = route.ok_or(StoreError::RouteNotFound(id))?;
+        if route.org_id != org_id {
             return Err(StoreError::RouteTenantMismatch(id));
         }
-        row_to_route(&row)
+        Ok(route)
     }
 
     /// List routes belonging to the tenant, optionally narrowed by
@@ -898,6 +1006,9 @@ impl NotificationStore {
         org_id: &str,
         filter: &ListRoutesFilter,
     ) -> Result<Vec<NotificationRoute>, StoreError> {
+        if let RouteBackend::Postgres(pg) = &self.routes {
+            return crate::postgres_routes::list(pg, org_id, filter).await;
+        }
         // sqlx's compile-time-typed query macros don't compose well with
         // dynamic WHERE clauses (and we don't want to take a build-time
         // DATABASE_URL dependency in this workspace).  Build the SQL
@@ -965,17 +1076,14 @@ impl NotificationStore {
         }
         existing.updated_at = Utc::now();
 
-        let match_filter_blob = serde_json::to_vec(&existing.match_filter)
-            .map_err(|e| StoreError::Blob(e.to_string()))?;
-        let sink_config_blob = serde_json::to_vec(&existing.sink_config)
-            .map_err(|e| StoreError::Blob(e.to_string()))?;
-        let failover_blob = match &existing.failover {
-            Some(f) => Some(serde_json::to_vec(f).map_err(|e| StoreError::Blob(e.to_string()))?),
-            None => None,
-        };
-
-        sqlx::query(
-            r#"
+        match &self.routes {
+            RouteBackend::Postgres(pg) => {
+                crate::postgres_routes::update(pg, org_id, &existing).await?
+            }
+            RouteBackend::Sqlite => {
+                let blobs = encode_route_blobs(&existing)?;
+                sqlx::query(
+                    r#"
             UPDATE notification_routes
             SET name = ?,
                 match_filter = ?,
@@ -988,20 +1096,22 @@ impl NotificationStore {
                 updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
-        )
-        .bind(&existing.name)
-        .bind(&match_filter_blob)
-        .bind(existing.sink_kind.as_db_string())
-        .bind(&sink_config_blob)
-        .bind(existing.priority)
-        .bind(existing.fanout.as_db_string())
-        .bind(failover_blob.as_deref())
-        .bind(i64::from(existing.enabled))
-        .bind(existing.updated_at.to_rfc3339())
-        .bind(existing.id.to_string())
-        .bind(org_id)
-        .execute(&self.pool)
-        .await?;
+                )
+                .bind(&existing.name)
+                .bind(&blobs.match_filter)
+                .bind(existing.sink_kind.as_db_string())
+                .bind(&blobs.sink_config)
+                .bind(existing.priority)
+                .bind(existing.fanout.as_db_string())
+                .bind(blobs.failover.as_deref())
+                .bind(i64::from(existing.enabled))
+                .bind(existing.updated_at.to_rfc3339())
+                .bind(existing.id.to_string())
+                .bind(org_id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
 
         Ok(existing)
     }
@@ -1012,11 +1122,16 @@ impl NotificationStore {
     pub async fn delete_route(&self, org_id: &str, id: RouteId) -> Result<(), StoreError> {
         // Pre-check so we can distinguish 404 from 403.
         let _ = self.get_route(org_id, id).await?;
-        sqlx::query("DELETE FROM notification_routes WHERE id = ? AND org_id = ?")
-            .bind(id.to_string())
-            .bind(org_id)
-            .execute(&self.pool)
-            .await?;
+        match &self.routes {
+            RouteBackend::Postgres(pg) => crate::postgres_routes::delete(pg, org_id, id).await?,
+            RouteBackend::Sqlite => {
+                sqlx::query("DELETE FROM notification_routes WHERE id = ? AND org_id = ?")
+                    .bind(id.to_string())
+                    .bind(org_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -1063,6 +1178,9 @@ impl NotificationStore {
     }
 
     async fn insert_notification(&self, notif: &Notification) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::insert_notification(pg, notif).await;
+        }
         let payload_blob = serde_json::to_vec(&notif.payload)
             .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
         let response_schema_blob = match &notif.response_schema {
@@ -1117,6 +1235,9 @@ impl NotificationStore {
         org_id: &str,
         id: NotificationId,
     ) -> Result<Option<Notification>, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::get_notification(pg, org_id, id).await;
+        }
         let row = sqlx::query("SELECT * FROM notifications WHERE id = ? AND org_id = ?")
             .bind(id.to_string())
             .bind(org_id)
@@ -1137,6 +1258,9 @@ impl NotificationStore {
         recipient: &NotificationRecipient,
         filters: &ListNotificationsFilters,
     ) -> Result<Vec<Notification>, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::list_notifications(pg, org_id, recipient, filters).await;
+        }
         let mut sql = String::from(
             "SELECT * FROM notifications \
              WHERE org_id = ? AND recipient_kind = ? AND recipient_id = ?",
@@ -1239,6 +1363,10 @@ impl NotificationStore {
             responded_at: None,
             response_payload: None,
         };
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            crate::postgres_inbox::insert_delivery(pg, &delivery).await?;
+            return Ok(delivery);
+        }
         sqlx::query(
             r#"
             INSERT INTO notification_deliveries (
@@ -1283,6 +1411,15 @@ impl NotificationStore {
         new_state: DeliveryState,
         response: Option<&ResponsePayload>,
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::update_delivery_state(
+                pg,
+                delivery_id,
+                new_state,
+                response,
+            )
+            .await;
+        }
         let now = Utc::now();
         // First fetch the current row so we can derive `attempts`.
         let row = sqlx::query("SELECT * FROM notification_deliveries WHERE id = ?")
@@ -1358,6 +1495,10 @@ impl NotificationStore {
         delivery_id: DeliveryId,
         external_ref: Option<&str>,
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::set_delivery_external_ref(pg, delivery_id, external_ref)
+                .await;
+        }
         sqlx::query("UPDATE notification_deliveries SET external_ref = ? WHERE id = ?")
             .bind(external_ref)
             .bind(delivery_id.to_string())
@@ -1373,6 +1514,9 @@ impl NotificationStore {
         delivery_id: DeliveryId,
         error: Option<&str>,
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::set_delivery_last_error(pg, delivery_id, error).await;
+        }
         sqlx::query("UPDATE notification_deliveries SET last_error = ? WHERE id = ?")
             .bind(error)
             .bind(delivery_id.to_string())
@@ -1393,6 +1537,9 @@ impl NotificationStore {
         id: NotificationId,
         recipient: &NotificationRecipient,
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::set_recipient(pg, org_id, id, recipient).await;
+        }
         sqlx::query(
             r#"
             UPDATE notifications
@@ -1418,6 +1565,10 @@ impl NotificationStore {
         id: NotificationId,
         new_state: NotificationState,
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::update_notification_state(pg, org_id, id, new_state)
+                .await;
+        }
         let now = Utc::now();
         let completed_at = match new_state {
             NotificationState::Completed
@@ -1454,6 +1605,10 @@ impl NotificationStore {
         org_id: &str,
         correlation_id: &str,
     ) -> Result<Option<Notification>, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::find_live_by_correlation(pg, org_id, correlation_id)
+                .await;
+        }
         let rows = sqlx::query(
             "SELECT * FROM notifications \
              WHERE org_id = ? AND correlation_id = ? \
@@ -1481,6 +1636,10 @@ impl NotificationStore {
         org_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<Notification>, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::find_by_idempotency_key(pg, org_id, idempotency_key)
+                .await;
+        }
         let row = sqlx::query(
             "SELECT * FROM notifications WHERE org_id = ? AND idempotency_key = ? LIMIT 1",
         )
@@ -1502,6 +1661,10 @@ impl NotificationStore {
         id: NotificationId,
         payload: &NotificationPayload,
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::update_notification_payload(pg, org_id, id, payload)
+                .await;
+        }
         let payload_blob =
             serde_json::to_vec(payload).map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
         sqlx::query(
@@ -1526,6 +1689,15 @@ impl NotificationStore {
         org_id: &str,
         id: NotificationId,
     ) -> Result<bool, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::close_if_open(
+                pg,
+                org_id,
+                id,
+                NotificationState::Expired,
+            )
+            .await;
+        }
         let done = sqlx::query(
             "UPDATE notifications \
              SET state = 'expired', completed_at = COALESCE(completed_at, ?) \
@@ -1548,6 +1720,15 @@ impl NotificationStore {
         org_id: &str,
         id: NotificationId,
     ) -> Result<bool, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::close_if_open(
+                pg,
+                org_id,
+                id,
+                NotificationState::Retracted,
+            )
+            .await;
+        }
         let done = sqlx::query(
             "UPDATE notifications \
              SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
@@ -1612,6 +1793,9 @@ impl NotificationStore {
         id: NotificationId,
         update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
     ) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::update_payload_extras(pg, org_id, id, update).await;
+        }
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let result: Result<(), StoreError> = async {
@@ -1658,6 +1842,9 @@ impl NotificationStore {
     /// `retract_by_correlation` path; the caller is responsible for
     /// superseding the deliveries and calling `Sink::retract`.
     pub async fn mark_retracted(&self, org_id: &str, id: NotificationId) -> Result<(), StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::mark_retracted(pg, org_id, id).await;
+        }
         sqlx::query(
             "UPDATE notifications \
              SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
@@ -1676,6 +1863,9 @@ impl NotificationStore {
         &self,
         notification_id: NotificationId,
     ) -> Result<Vec<Delivery>, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::list_deliveries(pg, notification_id).await;
+        }
         let rows = sqlx::query(
             "SELECT * FROM notification_deliveries WHERE notification_id = ? \
              ORDER BY id ASC",
@@ -1689,6 +1879,11 @@ impl NotificationStore {
     /// Fetch a single delivery by id.  Returns
     /// [`StoreError::DeliveryNotFound`] when missing.
     pub async fn get_delivery(&self, id: DeliveryId) -> Result<Delivery, StoreError> {
+        if let InboxBackend::Postgres(pg) = &self.inbox {
+            return crate::postgres_inbox::get_delivery(pg, id)
+                .await?
+                .ok_or(StoreError::DeliveryNotFound(id));
+        }
         let row = sqlx::query("SELECT * FROM notification_deliveries WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
@@ -1778,7 +1973,7 @@ fn is_terminal_delivery_state(state: DeliveryState) -> bool {
 /// Stable lower-camel-ish string used as the DB column value for
 /// `notifications.kind`.  We use the same wire name as the JSON
 /// representation so it's easy to hand-read in `sqlite3` shells.
-fn notification_kind_as_str(k: NotificationKind) -> &'static str {
+pub(crate) fn notification_kind_as_str(k: NotificationKind) -> &'static str {
     match k {
         NotificationKind::TaskCompletion => "TaskCompletion",
         NotificationKind::TaskFailure => "TaskFailure",
@@ -1843,7 +2038,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
     })
 }
 
-fn urgency_as_str(u: Urgency) -> &'static str {
+pub(crate) fn urgency_as_str(u: Urgency) -> &'static str {
     match u {
         Urgency::Low => "Low",
         Urgency::Medium => "Medium",
@@ -1864,7 +2059,7 @@ fn urgency_from_str(s: &str) -> Option<Urgency> {
 
 /// The states [`NotificationState::is_terminal`] holds for, which
 /// [`ListNotificationsFilters::open_only`] leaves out.
-const TERMINAL_NOTIFICATION_STATES: [NotificationState; 4] = [
+pub(crate) const TERMINAL_NOTIFICATION_STATES: [NotificationState; 4] = [
     NotificationState::Completed,
     NotificationState::Failed,
     NotificationState::Expired,
@@ -1874,7 +2069,10 @@ const TERMINAL_NOTIFICATION_STATES: [NotificationState; 4] = [
 /// Check whether a [`NotificationKindMatcher`] accepts `kind`.  Lives in
 /// the store so `list_notifications` can apply it without importing the
 /// resolver crate (A.3 spawns one).
-fn kind_matcher_matches(matcher: &NotificationKindMatcher, kind: NotificationKind) -> bool {
+pub(crate) fn kind_matcher_matches(
+    matcher: &NotificationKindMatcher,
+    kind: NotificationKind,
+) -> bool {
     match matcher {
         NotificationKindMatcher::AnyOf(kinds) => kinds.contains(&kind),
         NotificationKindMatcher::NoneOf(kinds) => !kinds.contains(&kind),
@@ -1942,193 +2140,283 @@ fn source_from_db(kind: &str, ref_value: Option<&str>) -> Result<NotificationSou
     })
 }
 
-fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, StoreError> {
-    let id_str: String = row.get("id");
-    let id = Uuid::parse_str(&id_str)
-        .map_err(|e| StoreError::Blob(format!("invalid notification id in DB: {e}")))?;
-    let org_id: String = row.get("org_id");
-    let recipient_kind: String = row.get("recipient_kind");
-    let recipient_id: String = row.get("recipient_id");
-    let recipient = recipient_from_db(&recipient_kind, &recipient_id)?;
-    let kind_str: String = row.get("kind");
-    let kind = notification_kind_from_str(&kind_str).ok_or_else(|| StoreError::UnknownEnum {
-        column: "notifications.kind",
-        value: kind_str.clone(),
-    })?;
-    let urgency_str: String = row.get("urgency");
-    let urgency = urgency_from_str(&urgency_str).ok_or_else(|| StoreError::UnknownEnum {
-        column: "notifications.urgency",
-        value: urgency_str.clone(),
-    })?;
-    let source_kind: String = row.get("source_kind");
-    let source_ref: Option<String> = row.get("source_ref");
-    let source = source_from_db(&source_kind, source_ref.as_deref())?;
-    let payload_blob: Vec<u8> = row.get("payload");
-    let payload: NotificationPayload = serde_json::from_slice(&payload_blob)
-        .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
-    let expect_response_i: i64 = row.get("expect_response");
-    let response_schema_blob: Option<Vec<u8>> = row.get("response_schema");
-    let response_schema = match response_schema_blob {
-        Some(b) => Some(
-            serde_json::from_slice::<serde_json::Value>(&b)
-                .map_err(|e| StoreError::Blob(format!("response_schema: {e}")))?,
-        ),
-        None => None,
-    };
-    let state_str: String = row.get("state");
-    let state =
-        NotificationState::from_str_db(&state_str).ok_or_else(|| StoreError::UnknownEnum {
-            column: "notifications.state",
-            value: state_str.clone(),
-        })?;
-    let correlation_id: Option<String> = row.get("correlation_id");
-    let idempotency_key: Option<String> = row.get("idempotency_key");
-    let trust_str: String = row.get("trust");
-    // An unknown value is an error, not a default: silently reading an
-    // unrecognized label as `substrate` would be the exact
-    // trust-laundering the field exists to prevent.
-    let trust = Trust::from_str_db(&trust_str).ok_or_else(|| StoreError::UnknownEnum {
-        column: "notifications.trust",
-        value: trust_str.clone(),
-    })?;
-    let created_at_str: String = row.get("created_at");
-    let created_at = parse_rfc3339(&created_at_str, "created_at")?;
-    let expires_at_str: Option<String> = row.get("expires_at");
-    let expires_at =
-        expires_at_str.as_deref().map(|s| parse_rfc3339(s, "expires_at")).transpose()?;
-    let completed_at_str: Option<String> = row.get("completed_at");
-    let completed_at = completed_at_str
-        .as_deref()
-        .map(|s| parse_rfc3339(s, "completed_at"))
-        .transpose()?;
+/// One `notifications` row as its columns hold it, independent of the database
+/// it came from, so SQLite and PostgreSQL decode through one function.
+pub(crate) struct RawNotification {
+    pub(crate) id: String,
+    pub(crate) org_id: String,
+    pub(crate) recipient_kind: String,
+    pub(crate) recipient_id: String,
+    pub(crate) kind: String,
+    pub(crate) urgency: String,
+    pub(crate) source_kind: String,
+    pub(crate) source_ref: Option<String>,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) expect_response: bool,
+    pub(crate) response_schema: Option<Vec<u8>>,
+    pub(crate) state: String,
+    pub(crate) correlation_id: Option<String>,
+    pub(crate) idempotency_key: Option<String>,
+    pub(crate) trust: String,
+    pub(crate) created_at: String,
+    pub(crate) expires_at: Option<String>,
+    pub(crate) completed_at: Option<String>,
+}
 
-    Ok(Notification {
-        id,
-        org_id,
-        recipient,
-        kind,
-        urgency,
-        source,
-        trust,
-        payload,
-        expect_response: expect_response_i != 0,
-        response_schema,
-        state,
-        created_at,
-        expires_at,
-        completed_at,
-        correlation_id,
-        idempotency_key,
-    })
+impl RawNotification {
+    pub(crate) fn into_notification(self) -> Result<Notification, StoreError> {
+        let id = Uuid::parse_str(&self.id)
+            .map_err(|e| StoreError::Blob(format!("invalid notification id in DB: {e}")))?;
+        let recipient = recipient_from_db(&self.recipient_kind, &self.recipient_id)?;
+        let kind =
+            notification_kind_from_str(&self.kind).ok_or_else(|| StoreError::UnknownEnum {
+                column: "notifications.kind",
+                value: self.kind.clone(),
+            })?;
+        let urgency = urgency_from_str(&self.urgency).ok_or_else(|| StoreError::UnknownEnum {
+            column: "notifications.urgency",
+            value: self.urgency.clone(),
+        })?;
+        let source = source_from_db(&self.source_kind, self.source_ref.as_deref())?;
+        let payload: NotificationPayload = serde_json::from_slice(&self.payload)
+            .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+        let response_schema = match &self.response_schema {
+            Some(b) => Some(
+                serde_json::from_slice::<serde_json::Value>(b)
+                    .map_err(|e| StoreError::Blob(format!("response_schema: {e}")))?,
+            ),
+            None => None,
+        };
+        let state =
+            NotificationState::from_str_db(&self.state).ok_or_else(|| StoreError::UnknownEnum {
+                column: "notifications.state",
+                value: self.state.clone(),
+            })?;
+        // An unknown value is an error, not a default: silently reading an
+        // unrecognized label as `substrate` would be the exact
+        // trust-laundering the field exists to prevent.
+        let trust = Trust::from_str_db(&self.trust).ok_or_else(|| StoreError::UnknownEnum {
+            column: "notifications.trust",
+            value: self.trust.clone(),
+        })?;
+        let created_at = parse_rfc3339(&self.created_at, "created_at")?;
+        let expires_at =
+            self.expires_at.as_deref().map(|s| parse_rfc3339(s, "expires_at")).transpose()?;
+        let completed_at = self
+            .completed_at
+            .as_deref()
+            .map(|s| parse_rfc3339(s, "completed_at"))
+            .transpose()?;
+        Ok(Notification {
+            id,
+            org_id: self.org_id,
+            recipient,
+            kind,
+            urgency,
+            source,
+            trust,
+            payload,
+            expect_response: self.expect_response,
+            response_schema,
+            state,
+            created_at,
+            expires_at,
+            completed_at,
+            correlation_id: self.correlation_id,
+            idempotency_key: self.idempotency_key,
+        })
+    }
+}
+
+fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, StoreError> {
+    let expect_response: i64 = row.get("expect_response");
+    RawNotification {
+        id: row.get("id"),
+        org_id: row.get("org_id"),
+        recipient_kind: row.get("recipient_kind"),
+        recipient_id: row.get("recipient_id"),
+        kind: row.get("kind"),
+        urgency: row.get("urgency"),
+        source_kind: row.get("source_kind"),
+        source_ref: row.get("source_ref"),
+        payload: row.get("payload"),
+        expect_response: expect_response != 0,
+        response_schema: row.get("response_schema"),
+        state: row.get("state"),
+        correlation_id: row.get("correlation_id"),
+        idempotency_key: row.get("idempotency_key"),
+        trust: row.get("trust"),
+        created_at: row.get("created_at"),
+        expires_at: row.get("expires_at"),
+        completed_at: row.get("completed_at"),
+    }
+    .into_notification()
+}
+
+/// One `notification_deliveries` row as its columns hold it (see
+/// [`RawNotification`]).
+pub(crate) struct RawDelivery {
+    pub(crate) id: String,
+    pub(crate) notification_id: String,
+    pub(crate) sink_id: String,
+    pub(crate) state: String,
+    pub(crate) attempts: i64,
+    pub(crate) last_attempt_at: Option<String>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) external_ref: Option<String>,
+    pub(crate) delivered_at: Option<String>,
+    pub(crate) responded_at: Option<String>,
+    pub(crate) response_payload: Option<Vec<u8>>,
+}
+
+impl RawDelivery {
+    pub(crate) fn into_delivery(self) -> Result<Delivery, StoreError> {
+        let id = Uuid::parse_str(&self.id)
+            .map_err(|e| StoreError::Blob(format!("invalid delivery id in DB: {e}")))?;
+        let notification_id = Uuid::parse_str(&self.notification_id)
+            .map_err(|e| StoreError::Blob(format!("invalid notification_id in DB: {e}")))?;
+        let state =
+            DeliveryState::from_str_db(&self.state).ok_or_else(|| StoreError::UnknownEnum {
+                column: "notification_deliveries.state",
+                value: self.state.clone(),
+            })?;
+        let ts = |value: &Option<String>, col: &str| {
+            value.as_deref().map(|s| parse_rfc3339(s, col)).transpose()
+        };
+        let response_payload = match &self.response_payload {
+            Some(b) => Some(
+                serde_json::from_slice::<ResponsePayload>(b)
+                    .map_err(|e| StoreError::Blob(format!("response_payload: {e}")))?,
+            ),
+            None => None,
+        };
+        Ok(Delivery {
+            id,
+            notification_id,
+            sink_id: self.sink_id,
+            state,
+            attempts: self.attempts as u32,
+            last_attempt_at: ts(&self.last_attempt_at, "last_attempt_at")?,
+            last_error: self.last_error,
+            external_ref: self.external_ref,
+            delivered_at: ts(&self.delivered_at, "delivered_at")?,
+            responded_at: ts(&self.responded_at, "responded_at")?,
+            response_payload,
+        })
+    }
 }
 
 fn row_to_delivery(row: &sqlx::sqlite::SqliteRow) -> Result<Delivery, StoreError> {
-    let id_str: String = row.get("id");
-    let id = Uuid::parse_str(&id_str)
-        .map_err(|e| StoreError::Blob(format!("invalid delivery id in DB: {e}")))?;
-    let notif_id_str: String = row.get("notification_id");
-    let notification_id = Uuid::parse_str(&notif_id_str)
-        .map_err(|e| StoreError::Blob(format!("invalid notification_id in DB: {e}")))?;
-    let sink_id: String = row.get("sink_id");
-    let state_str: String = row.get("state");
-    let state = DeliveryState::from_str_db(&state_str).ok_or_else(|| StoreError::UnknownEnum {
-        column: "notification_deliveries.state",
-        value: state_str.clone(),
-    })?;
-    let attempts: i64 = row.get("attempts");
-    let last_attempt_at_str: Option<String> = row.get("last_attempt_at");
-    let last_attempt_at = last_attempt_at_str
-        .as_deref()
-        .map(|s| parse_rfc3339(s, "last_attempt_at"))
-        .transpose()?;
-    let last_error: Option<String> = row.get("last_error");
-    let external_ref: Option<String> = row.get("external_ref");
-    let delivered_at_str: Option<String> = row.get("delivered_at");
-    let delivered_at = delivered_at_str
-        .as_deref()
-        .map(|s| parse_rfc3339(s, "delivered_at"))
-        .transpose()?;
-    let responded_at_str: Option<String> = row.get("responded_at");
-    let responded_at = responded_at_str
-        .as_deref()
-        .map(|s| parse_rfc3339(s, "responded_at"))
-        .transpose()?;
-    let response_blob: Option<Vec<u8>> = row.get("response_payload");
-    let response_payload = match response_blob {
-        Some(b) => Some(
-            serde_json::from_slice::<ResponsePayload>(&b)
-                .map_err(|e| StoreError::Blob(format!("response_payload: {e}")))?,
-        ),
-        None => None,
-    };
-    Ok(Delivery {
-        id,
-        notification_id,
-        sink_id,
-        state,
-        attempts: attempts as u32,
-        last_attempt_at,
-        last_error,
-        external_ref,
-        delivered_at,
-        responded_at,
-        response_payload,
+    RawDelivery {
+        id: row.get("id"),
+        notification_id: row.get("notification_id"),
+        sink_id: row.get("sink_id"),
+        state: row.get("state"),
+        attempts: row.get("attempts"),
+        last_attempt_at: row.get("last_attempt_at"),
+        last_error: row.get("last_error"),
+        external_ref: row.get("external_ref"),
+        delivered_at: row.get("delivered_at"),
+        responded_at: row.get("responded_at"),
+        response_payload: row.get("response_payload"),
+    }
+    .into_delivery()
+}
+
+/// The BLOB columns of a route, JSON-encoded, as both backends store them.
+pub(crate) struct RouteBlobs {
+    pub(crate) match_filter: Vec<u8>,
+    pub(crate) sink_config: Vec<u8>,
+    pub(crate) failover: Option<Vec<u8>>,
+}
+
+pub(crate) fn encode_route_blobs(route: &NotificationRoute) -> Result<RouteBlobs, StoreError> {
+    let blob = |e: serde_json::Error| StoreError::Blob(e.to_string());
+    Ok(RouteBlobs {
+        match_filter: serde_json::to_vec(&route.match_filter).map_err(blob)?,
+        sink_config: serde_json::to_vec(&route.sink_config).map_err(blob)?,
+        failover: route.failover.as_ref().map(serde_json::to_vec).transpose().map_err(blob)?,
     })
 }
 
-fn row_to_route(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationRoute, StoreError> {
-    let id_str: String = row.get("id");
-    let id = Uuid::parse_str(&id_str)
-        .map_err(|e| StoreError::Blob(format!("invalid route id in DB: {e}")))?;
-    let org_id: String = row.get("org_id");
-    let owner_scope_str: String = row.get("owner_scope");
-    let owner_scope = OwnerScope::from_str_db(&owner_scope_str)
-        .ok_or_else(|| StoreError::UnknownOwnerScope(owner_scope_str.clone()))?;
-    let owner_id: String = row.get("owner_id");
-    let name: Option<String> = row.get("name");
-    let match_filter_blob: Vec<u8> = row.get("match_filter");
-    let match_filter: MatchFilter = serde_json::from_slice(&match_filter_blob)
-        .map_err(|e| StoreError::Blob(format!("match_filter: {e}")))?;
-    let sink_kind_str: String = row.get("sink_kind");
-    let sink_kind = SinkKind::from_db_string(&sink_kind_str)
-        .ok_or_else(|| StoreError::UnknownSinkKind(sink_kind_str.clone()))?;
-    let sink_config_blob: Vec<u8> = row.get("sink_config");
-    let sink_config: serde_json::Value = serde_json::from_slice(&sink_config_blob)
-        .map_err(|e| StoreError::Blob(format!("sink_config: {e}")))?;
-    let priority: i64 = row.get("priority");
-    let fanout_str: String = row.get("fanout");
-    let fanout = FanoutMode::from_db_string(&fanout_str)
-        .ok_or_else(|| StoreError::UnknownFanout(fanout_str.clone()))?;
-    let failover_blob: Option<Vec<u8>> = row.get("failover");
-    let failover = match failover_blob {
-        Some(b) => Some(
-            serde_json::from_slice::<FailoverChain>(&b)
-                .map_err(|e| StoreError::Blob(format!("failover: {e}")))?,
-        ),
-        None => None,
-    };
-    let enabled_int: i64 = row.get("enabled");
-    let created_at_str: String = row.get("created_at");
-    let created_at = parse_rfc3339(&created_at_str, "created_at")?;
-    let updated_at_str: String = row.get("updated_at");
-    let updated_at = parse_rfc3339(&updated_at_str, "updated_at")?;
+/// One `notification_routes` row as its columns hold it, independent of the
+/// database it came from, so SQLite and PostgreSQL decode through one function.
+pub(crate) struct RawRoute {
+    pub(crate) id: String,
+    pub(crate) org_id: String,
+    pub(crate) owner_scope: String,
+    pub(crate) owner_id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) match_filter: Vec<u8>,
+    pub(crate) sink_kind: String,
+    pub(crate) sink_config: Vec<u8>,
+    pub(crate) priority: i64,
+    pub(crate) fanout: String,
+    pub(crate) failover: Option<Vec<u8>>,
+    pub(crate) enabled: bool,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
 
-    Ok(NotificationRoute {
-        id,
-        org_id,
-        owner_scope,
-        owner_id,
-        name,
-        match_filter,
-        sink_kind,
-        sink_config,
-        priority: priority as i32,
-        fanout,
-        failover,
+impl RawRoute {
+    pub(crate) fn into_route(self) -> Result<NotificationRoute, StoreError> {
+        let id = Uuid::parse_str(&self.id)
+            .map_err(|e| StoreError::Blob(format!("invalid route id in DB: {e}")))?;
+        let owner_scope = OwnerScope::from_str_db(&self.owner_scope)
+            .ok_or_else(|| StoreError::UnknownOwnerScope(self.owner_scope.clone()))?;
+        let match_filter: MatchFilter = serde_json::from_slice(&self.match_filter)
+            .map_err(|e| StoreError::Blob(format!("match_filter: {e}")))?;
+        let sink_kind = SinkKind::from_db_string(&self.sink_kind)
+            .ok_or_else(|| StoreError::UnknownSinkKind(self.sink_kind.clone()))?;
+        let sink_config: serde_json::Value = serde_json::from_slice(&self.sink_config)
+            .map_err(|e| StoreError::Blob(format!("sink_config: {e}")))?;
+        let fanout = FanoutMode::from_db_string(&self.fanout)
+            .ok_or_else(|| StoreError::UnknownFanout(self.fanout.clone()))?;
+        let failover = match self.failover {
+            Some(b) => Some(
+                serde_json::from_slice::<FailoverChain>(&b)
+                    .map_err(|e| StoreError::Blob(format!("failover: {e}")))?,
+            ),
+            None => None,
+        };
+        Ok(NotificationRoute {
+            id,
+            org_id: self.org_id,
+            owner_scope,
+            owner_id: self.owner_id,
+            name: self.name,
+            match_filter,
+            sink_kind,
+            sink_config,
+            priority: self.priority as i32,
+            fanout,
+            failover,
+            enabled: self.enabled,
+            created_at: parse_rfc3339(&self.created_at, "created_at")?,
+            updated_at: parse_rfc3339(&self.updated_at, "updated_at")?,
+        })
+    }
+}
+
+fn row_to_route(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationRoute, StoreError> {
+    let enabled_int: i64 = row.get("enabled");
+    RawRoute {
+        id: row.get("id"),
+        org_id: row.get("org_id"),
+        owner_scope: row.get("owner_scope"),
+        owner_id: row.get("owner_id"),
+        name: row.get("name"),
+        match_filter: row.get("match_filter"),
+        sink_kind: row.get("sink_kind"),
+        sink_config: row.get("sink_config"),
+        priority: row.get("priority"),
+        fanout: row.get("fanout"),
+        failover: row.get("failover"),
         enabled: enabled_int != 0,
-        created_at,
-        updated_at,
-    })
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+    .into_route()
 }
 
 fn parse_rfc3339(s: &str, col: &str) -> Result<DateTime<Utc>, StoreError> {

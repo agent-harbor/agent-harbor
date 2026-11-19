@@ -87,6 +87,10 @@
       "then": { "properties": { "params": { "$ref": "#/$defs/SlotUpsertParams" } } }
     },
     {
+      "if": { "properties": { "method": { "const": "plugin/options" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PluginOptionsParams" } } }
+    },
+    {
       "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
     },
@@ -128,6 +132,11 @@
         },
         "consumes": { "type": "array" },
         "provides": { "type": "array" },
+        "options": {
+          "description": "Protocol 1.2: the plugin's settings (specs/Plugin-Framework.md, Plugin Options), each declared with the fields of an Extension's [[options]]. The host passes the resolved values to the plugin as ctx.options.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/PluginOption" }
+        },
         "capabilities": { "type": "object" }
       },
       "additionalProperties": true
@@ -139,7 +148,8 @@
         "id": { "type": "string" },
         "title": { "type": "string" },
         "minSize": { "$ref": "#/$defs/Size" },
-        "scope": { "$ref": "#/$defs/TenancyScope" }
+        "scope": { "$ref": "#/$defs/TenancyScope" },
+        "span": { "$ref": "#/$defs/PanelSpan" }
       },
       "additionalProperties": true
     },
@@ -176,9 +186,13 @@
         "contributionId": { "type": "string" },
         "viewer": { "type": "string" },
         "html": { "type": "string" },
-        "morph": { "type": "string", "enum": ["outer", "inner"] }
+        "morph": { "type": "string", "enum": ["outer", "inner"] },
+        "span": { "$ref": "#/$defs/PanelSpan" }
       },
       "additionalProperties": true
+    },
+    "PanelSpan": {
+      "description": "Panel placement hint (protocol 1.2, optional). On a panel declaration (contributes.panels[] or panels/register) and on that panel's panel/web/frame, which the host copies it into: \"row\" asks the WebUI Analytics screen for the whole row of its plugin-panel grid; the TUI ignores it. Any other value, including a non-string, is ignored by consumers and never rejected, so this definition places no constraint on the value and a later minor can add values."
     },
     "PanelTuiFrameParams": {
       "type": "object",
@@ -485,6 +499,32 @@
         "visible": { "type": "boolean" },
         "forms": { "type": "array", "items": { "$ref": "#/$defs/SlotForm" } },
         "action": { "$ref": "#/$defs/SlotAction" }
+      },
+      "additionalProperties": true
+    },
+    "PluginOption": {
+      "type": "object",
+      "description": "Protocol 1.2: one declared plugin option. type is string, bool, int, enum, duration or json (secret-ref is refused at install: a plugin reads credentials through the secrets capability); enum lists an enum option's values; schema is a json option's JSON Schema (draft 2020-12); default is a valid value of the type. Install-time validation, not this schema, enforces those rules, so a later minor can add a type without making this schema reject it. Values are configured as extensions.<name>.options.<key>.",
+      "properties": {
+        "key": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "description": { "type": "string" },
+        "default": {},
+        "enum": { "type": "array", "items": { "type": "string" } },
+        "required": { "type": "boolean" },
+        "schema": {}
+      },
+      "additionalProperties": true
+    },
+    "PluginOptionsParams": {
+      "type": "object",
+      "description": "Protocol 1.2, Core -> Host: the configured option values of one plugin for one tenant changed after a configuration reload. options holds the values of extensions.<name>.options.<key> for that tenant (an empty object when none is set); the host checks them against the plugin's declared options, fills in defaults and calls the plugin's onOptionsChanged handler without restarting its worker. A host of an older minor drops it as an unknown method.",
+      "required": ["plugin", "tenant", "options"],
+      "properties": {
+        "plugin": { "type": "string" },
+        "tenant": { "type": "string" },
+        "options": { "type": "object" }
       },
       "additionalProperties": true
     },

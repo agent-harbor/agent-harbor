@@ -242,6 +242,22 @@ when the sidebar opens (never pushed): the same content as the status bar's
 `N% ctx` popup, with its files and their line ranges replacing that grouping
 once the answer arrives.
 
+### Changes Pane
+
+Decided (operator, 2026-11-18; aligned with the WebUI 2026-11-19). In a Manager conversation and in a branch
+session, `keys:toggle-changes-pane` shows the changes sidebar on the
+right, as the WebUI's
+([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)
+own its content): the Requirements, Specs, Implementation Details, Tests and
+Code tabs (`Tab` / `Shift+Tab`), in the scope of the session. On the
+Requirements tab, `keys:approve-areq`, `keys:reword-areq` (an inline edit in the
+Task Entry text area), `keys:reject-areq` and `keys:comment-areq` act on the selected
+proposed AREQ, and `keys:cycle-changes-grouping` cycles the grouping (per
+milestone, per commit) in a branch session; the keys are assigned in
+[TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md) (the **Conversations and
+AREQs** group). The pane and the Context Sidebar share the right column; opening
+one closes the other.
+
 ### Real-Time Behavior
 
 - Cards slide in from the bottom.
@@ -634,6 +650,12 @@ context-sensitive shortcuts with key labels sourced from the live keymap:
   `F1` Dashboard • `F2` Context sidebar
 - **View switching**: `F4` switch native ⇄ Agent Activity UI • `F6` view
   switcher • `Ctrl+Shift+T` sandbox execution follower
+- **Workspace tools**: `keys:open-workspace-terminal` terminal •
+  `keys:open-workspace-changes` changes viewer • `keys:open-workspace-editor`
+  editor in the task's workspace (leader `t`, `g`, `e`); the command palette's
+  "Open another …" commands open a second one instead of focusing the open one ([TUI-PRD.md § Task Window and Workspace Tools](TUI-PRD.md#task-window-and-workspace-tools)).
+  These are also listed in the status row (Session-Viewer-Status-Bar.md
+  SVSB-AREQ13), the one exception to keeping shortcut hints out of it.
 - **Search Mode** footer: `keys:incremental-search-forward` Next •
   `keys:incremental-search-backward` Prev • `keys:activate-current-item` Select •
   `keys:dismiss-overlay` Cancel

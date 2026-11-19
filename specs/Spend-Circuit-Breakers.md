@@ -672,11 +672,26 @@ the trip's window at or after the trip, and the Smart Inbox fold ignores a
 trip of the same window below the ceiling a `BudgetOverrideApproved` raised.
 The recorder writes one `BudgetCircuitBreakerTripped` per ceiling (scope,
 window, unit and the limit in force) and window epoch. The agent's refused
-retries while it is paused write no further trip events. Whether the agent
-process of a paused session is retired, as a parked rate-limit wait's is, or
-kept idle, as an `AwaitingInput` session's is, is an open operator question.
-Round B keeps the round A behaviour (the process is kept) and wakes it as
-§ "Authority Check and Audit Trail" describes.
+retries while it is paused write no further trip events. Round B keeps the
+round A behaviour (the process is kept) and wakes it as § "Authority Check
+and Audit Trail" describes.
+
+**Proposed (awaiting operator approval of the exact rule and default; not
+implemented).** A `paused_by_budget` session's agent process is kept idle
+for a grace period, `[spend] paused_process_retire_after_secs` (default
+3600), and then retired the way a parked rate-limit wait is: the session
+goes dormant with its pause intact, and an approval resumes it through the
+dormant continuation (`--resume`), as the § "Authority Check and Audit
+Trail" wake rule already does for a session with no live process. `0`
+retires it at once. The default matches the longest prompt-cache TTL the
+Smart Inbox countdown tracks (1 hour). An approval inside that window
+resumes the live process with no restart, and that is the window in which
+an approval is cheapest. After it the prefix is cold anyway, so a restart
+costs little more, while an idle process would keep holding an executor
+slot and memory for a pause that may last days. The key is not in the
+`[spend]` schema above until this is approved, because strict schema
+validation refuses a key the resolver does not implement. Until this is
+approved the process is kept idle (the round A and B behaviour).
 
 ### Smart Inbox Escalation & Notification Routing
 
@@ -710,6 +725,54 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    (`BudgetOverrideApproved`), a resume, or a final status other than `stopped`
    and `interrupted` releases a budget pause. The tool calls of the in-flight
    turn and the recorder's published states do not release it.
+
+   **M5 status (round C).** `InboxBudgetApproval.spend` carries what consumed
+   the tripped window, read from `spend_ledger_entries`: the turns that fall
+   under the pause's scope (their `session_id`, `campaign_id`, `role` or
+   `team_id`, or any turn of the organization) in the window instance (the
+   branch for `per_branch`, the campaign for `per_campaign`, otherwise the
+   calendar interval from the window's start to the next window's start).
+   It holds the window's tokens in the card's four categories (`cacheWrite`
+   sums the 5-minute, 1-hour and default-lifetime writes), the priced turns'
+   cost in microdollars, the number of unpriced turns, and the top five
+   sessions and top five models with their tokens and cost, ranked by the
+   tripped unit (cost for `usd`, tokens otherwise). It is absent when the
+   window has no turns or the ledger cannot be read, and the item is shown
+   without it. The WebUI shows the card on the item's page, which is the
+   session's task-details page, and a compact card (the banner line, the
+   countdown and the one-click top-ups) beside the item in the bell's list.
+   A sibling session's task-details page finds the campaign's item through
+   `pausedSessions`.
+
+   The card follows
+   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
+   and shows no dollar value derived from API prices. A USD ceiling is shown
+   as the percentage used, and a token ceiling as its token figures. The
+   breakdown is in tokens, and the top sessions and models are shares of the
+   window in the tripped unit. The cache line is time left ("Cache warm for
+   3m 40s"), with no "$ saved". The card contents listed above quote a spent
+   amount and a saving in dollars, and they await the reconciliation that
+   WUI-AREQ1 requires, which is an operator decision. Dollars appear only as
+   the top-up the operator authorizes. A USD ceiling offers **Approve +$10 &
+   Resume** and **Approve +$50 & Resume**. A dollar top-up cannot raise a
+   token ceiling, so a token ceiling offers its suggested top-up instead
+   (for example **Approve +600k tokens & Resume**). A subscription-window
+   ceiling offers none, because no approval clears it. **Custom Top-Up…**
+   takes the CLI's `--approve-budget` grammar and a reason. **Cancel
+   Session** is the WebUI's confirmed session cancellation.
+
+   An item with several sessions of one campaign is approved through
+   `POST /api/v1/tasks/{taskId}/approve-budget`. On
+   `spend_approval_ambiguous` the WebUI approves the session's own pause
+   instead. Any other item is approved through the session's route. A
+   refusal is shown with its meaning. `spend_approval_forbidden` without a
+   next approver (a solo workspace) shows the
+   `ah session resume <id> --approve-budget <delta>` command for the
+   operator's terminal. A refusal that names a next approver names its role
+   and people. A `spend_top_up_invalid` refusal of a USD top-up is explained
+   without the server's `detail`, which quotes the window's spend in dollars;
+   a token ceiling's detail is in tokens and is shown. `spend_pause_already_approved` and `not_paused_by_budget`
+   re-read the inbox.
 
 2. **Escalation Chain Routing (`[org.escalation]."spend.approve"`)**:
    - `NotificationRouter` resolves `[org.escalation]."spend.approve"` through
@@ -860,7 +923,7 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    since the start of the calendar month (UTC), this one included, are
    within the envelope (`403 spend_envelope_exceeded`). Third, the window's
    committed spend is below the raised ceiling's hard threshold,
-   `spent * 100 < (limit + delta) * hard_limit_percent`
+   `spent * 100 < new_ceiling * hard_limit_percent`
    (`422 spend_top_up_invalid`). That is the trip rule of
    `ah_llm_cost::SpendEnforcer`, which is `spent < new_effective_ceiling` at
    the default `hard_limit_percent` of 100. A failed check rolls the row
@@ -869,8 +932,19 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    again. Approvals of one organization are serialized: by a
    transaction-scoped advisory lock on PostgreSQL, and by the insert being
    the first statement on SQLite. The table has no `new_ceiling` column.
-   The new ceiling is derived (the trip's limit plus the delta) and carried
-   in `BudgetOverrideApproved.new_limit` and the response.
+   The new ceiling is derived and carried in
+   `BudgetOverrideApproved.new_limit` and the response. Round B derived it
+   as the trip's limit plus the delta. Round C recomputes it inside the
+   transaction, after the row is written, as step 3 of the specification
+   above says (`base_policy_ceiling + sum(active_overrides)`): the policy's
+   cap of the window as the layers resolve it at the approval, plus every
+   approved top-up of the window, this one included. Its hard threshold is
+   the policy's too. A policy edited since the trip is honoured, so the
+   ceiling an approval checks and reports is the one the gates weigh. When
+   the policy no longer caps the window in the tripped unit, the base is the
+   ceiling the trip recorded, plus this top-up. An absolute (`set`) ceiling
+   is measured against the ceiling in force at the approval (the policy's
+   cap plus the window's approved top-ups), not the trip's.
 3. _The effective ceiling._ No ceiling is stored as a number. Every
    `SpendGate`, which is the proxies' turn gate, the dispatch gate and the
    Manager's turn gate, adds the approved top-ups of each limit's window

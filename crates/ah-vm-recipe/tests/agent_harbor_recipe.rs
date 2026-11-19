@@ -418,7 +418,6 @@ fi
 cat <<'ENV'
 export PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}:$PATH"
 export IN_NIX_SHELL="${IN_NIX_SHELL:-impure}"
-export AH_DEV_MODE="${AH_DEV_MODE:-1}"
 ENV
 "#,
     )
@@ -7390,6 +7389,9 @@ AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
         .arg("--")
         .arg(&common_script)
         .arg(&project)
+        // The test runner selects the test snapshots daemon for this test
+        // process; the wrapper's own environment is what is under test.
+        .env_remove("AH_DEV_MODE")
         .env(
             "PATH",
             format!(
@@ -7433,8 +7435,10 @@ AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
         "cached wrapper must expose a non-empty IN_NIX_SHELL for scripts/nix-env.sh; stdout={stdout:?}; {evidence}"
     );
     assert!(
-        stdout.contains("mode=1"),
-        "cached wrapper must preserve AH dev-mode paths; stdout={stdout:?}; {evidence}"
+        stdout.lines().any(|line| line == "mode="),
+        "cached wrapper must not select the test snapshots daemon (AH_DEV_MODE): agents it \
+         runs reach the production daemon (specs/FS-Snapshots/FS-Snapshots-Overview.md \
+         § \"Development Mode\"); stdout={stdout:?}; {evidence}"
     );
     assert!(
         stdout.contains("pkg=/cached/pkgconfig"),

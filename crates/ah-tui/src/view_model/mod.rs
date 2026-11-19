@@ -90,6 +90,7 @@ pub mod task_execution;
 pub mod task_title;
 pub mod team_management;
 pub mod token_usage;
+pub mod version_popup;
 
 // Re-export the main types
 pub use account_picker::{

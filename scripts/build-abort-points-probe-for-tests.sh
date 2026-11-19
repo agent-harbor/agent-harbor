@@ -6,7 +6,7 @@
 # example (a program linking the preparer crate) twice, in the
 # `release-check` profile (the release configuration; see the root
 # `Cargo.toml`) and in the dev profile (the test build), and hand both paths
-# to `tests/wa3_abort_points_release.rs`:
+# to `tests/wa3_abort_points_release.rs` and `tests/nsp3_abort_points_release.rs`:
 #
 #   AH_WA3_ABORT_PROBE_RELEASE=<release-check build>
 #   AH_WA3_ABORT_PROBE_DEV=<dev build>

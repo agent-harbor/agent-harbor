@@ -1254,7 +1254,8 @@ Acceptance checklist (M12i):
       **Linux 2026-05-18:** Tier-1 records WAV only and invokes
       `ah task --voice-prompt-file`; always-on uses the new
       `--voice-required-leader` CLI guard instead of Tier-1 ASR or intent
-      parsing.
+      parsing. Hold-to-talk is dictation: the transcript goes to the task
+      prompt, not straight to the Manager (operator, 2026-11-18).
 - [x] L9d Always-on mode detects `<leader>, please ...`, strips the activation
       phrase from the submitted content, bounds capture by silence/max duration,
       and is privacy-visible in tray/menu state while enabled and while active.

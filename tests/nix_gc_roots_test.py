@@ -298,9 +298,10 @@ def electron_stager_survives_collection(sandbox):
         # the contract this case checks at runtime.
         print("  skipped: the Linux portable stager only runs on Linux; the source scan still covers it")
         return
-    # `oq` has no build channel, so the stager selects `oq-portable` in either
-    # channel, which is also the name this fixture gives it.
-    binaries = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq")
+    # `oq` and `ah-mcp-connector` have no build channel, so the stager selects
+    # `oq-portable` and `ah-mcp-connector-portable` in either channel, which is
+    # also the name this fixture gives them.
+    binaries = ("ah", "ah-fs-snapshots-daemon", "ah-mcp-connector", "llm-api-proxy", "oq")
     for binary in binaries:
         sandbox.fixture(f"{binary}-portable", f"bin/{binary}")
     sandbox.run(["bash", "scripts/stage-electron-linux-portable-cli.sh"])

@@ -262,6 +262,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
         }
+        // A recorder whose agent ended because it was asked to stop it over
+        // its task-manager connection (`ah session stop`) reports the run
+        // interrupted and exits with the stop signal's conventional code,
+        // `128 + N` (`specs/CLI/server.md` § Signals and exit status,
+        // REC-AREQ1). The launch's settlement, which ran before this, read it
+        // as no failure of its own.
+        if let Some(exit) = error.downcast_ref::<ah_tui::record::RequestedStopExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         // `ah sandbox` whose command failed exits with the command's status
         // (`specs/CLI/sandbox.md` § Exit Codes). The launch has cleaned up
         // (private temporary directory, drain endpoints, workspace) before
@@ -270,6 +281,13 @@ fn main() -> Result<()> {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
             std::process::exit(failed.exit_code());
+        }
+        // A Manager tool run outside a Manager session (specs/CLI/manager.md:
+        // "refused (exit 2, naming the reason)").
+        if error.downcast_ref::<ah_cli::agent_manager_cmd::ManagerOnlyRefused>().is_some() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(ah_cli::agent_manager_cmd::ManagerOnlyRefused::EXIT_STATUS);
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
@@ -530,6 +548,9 @@ async fn run() -> Result<()> {
                 | AgentCommands::TurnBoundary(_)
                 // And the status line, whose stdout Claude Code draws.
                 | AgentCommands::StatusLine(_)
+                // The Manager's tools run inside its agent, which reads their stdout.
+                | AgentCommands::Areq { .. }
+                | AgentCommands::Conversation { .. }
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -809,6 +830,22 @@ async fn run() -> Result<()> {
                 subcommand: ref cmd,
             } => cmd.clone().run(cli.fs_snapshots).await,
             AgentCommands::Workspace(ref args) => args.clone().run(cli.fs_snapshots).await,
+            AgentCommands::Areq { ref subcommand } => {
+                ah_cli::agent_manager_cmd::run_areq(
+                    subcommand.clone(),
+                    &config_result.config,
+                    cli.json,
+                )
+                .await
+            }
+            AgentCommands::Conversation { ref subcommand } => {
+                ah_cli::agent_manager_cmd::run_conversation(
+                    subcommand.clone(),
+                    &config_result.config,
+                    cli.json,
+                )
+                .await
+            }
             AgentCommands::AccessPoint(ref args) => (**args).clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
@@ -941,6 +978,9 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                // The live viewer's version item and popup name this binary's
+                // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
+                args.ah_version = Some(ah_cli::long_version_string());
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
@@ -973,7 +1013,14 @@ async fn run() -> Result<()> {
                 }
                 result
             }
-            AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
+            AgentCommands::Replay(args) => {
+                let mut args = args.clone();
+                // The replay viewer's version item and popup name this
+                // binary's version (`specs/Session-Viewer-Status-Bar.md`
+                // § Version popup, "In a replay").
+                args.ah_version = Some(ah_cli::long_version_string());
+                ah_tui::replay::execute(args).await
+            }
             AgentCommands::BranchPoints(args) => {
                 ah_tui::record::execute_branch_points(args.clone()).await
             }
@@ -1235,7 +1282,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::milestone::run(args, &repo_root, &config_result.config).await
+            ah_cli::milestone::run(args, &repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {
@@ -1261,6 +1308,7 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
+        Some(Commands::ForeignHelper(args)) => args.run(),
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
