@@ -201,8 +201,14 @@ command-timeout = 5
   session in this window). The command's stderr is shown as a status-row
   notice.
 
-- **Scope.** Both keys are read from the user configuration only, never from
-  a repository or session layer, because they run programs. They apply to
+- **Scope.** Both keys are read from the host's own layers (system, user,
+  environment), never from a repository or session layer, because they run
+  programs. As for every key, the environment form follows
+  [Configuration.md](../Configuration.md) (`AH_` prefix, dashes as
+  underscores; an array as JSON), so a wrapper script can pass them to the
+  sessions it starts (operator, 2026-11-19: "it makes sense if the
+  multiplexer commands can be passed in the environment (which should be the
+  case as any agent harbor configuration variable can be passed this way)"). They apply to
   every backend: tier 1 and tier 2 call them after their own focus fails;
   tier 3 calls them for sessions on other hosts.
 - **Nothing personal ships.** The defaults are empty. The documentation may
@@ -215,7 +221,8 @@ command-timeout = 5
   - an integration test with a fake focus command that records its argv and
     exits 0 or 1, showing that Next focuses (and the window keeps its
     session) on 0 and follows in the window on 1;
-  - a test that a repository-level config cannot set either key.
+  - a test that a repository-level config cannot set either key, and that
+    the environment can.
 
 ### Pane output delivery (normative)
 
