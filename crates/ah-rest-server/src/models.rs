@@ -1443,6 +1443,25 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(events)
     }
 
+    /// The stored events of every session of `session_id`'s badge owner
+    /// (`specs/Public-Telemetry-Badges.md` §2, "Who the user is"), this one
+    /// included, by session id: what a session's finalization folds into the
+    /// owner's still-open requests to check them for merges in its checkout
+    /// (§1 item 5, "Merges observed in Git"). Empty for a session that
+    /// belongs to no badge.
+    ///
+    /// The default knows no owner and returns this session's own events
+    /// alone; the database store reads the owner's sessions.
+    async fn badge_owner_session_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        Ok(vec![(
+            session_id.to_string(),
+            self.get_session_events(session_id).await?,
+        )])
+    }
+
     /// Publish an already-persisted event to live subscribers without storing
     /// it again. Recording append uses this for remote executor uploads: the
     /// durable source is the uploaded AHR frame, while SSE/WebUI subscribers
@@ -2375,6 +2394,14 @@ pub struct DatabaseSessionStore {
     /// tenant-chosen path on its organization's executor and the server never
     /// reads or writes it ([`Self::with_server_workspace_inspection`]).
     server_workspace_inspection: bool,
+    /// The deployment's mode, which decides whose badge a session of a task
+    /// without a recorded creator is
+    /// ([`crate::telemetry_badges::BadgeOwner::for_principal`]); read when a
+    /// session's finalization looks up its owner's open requests
+    /// ([`SessionStore::badge_owner_session_events`],
+    /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
+    /// configuration's default.
+    badge_deployment_mode: crate::DeploymentMode,
     /// The agent notification channel's class-3 publisher, over the queue the
     /// recipient's `ah agent monitor` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
@@ -2647,6 +2674,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
+            badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2705,6 +2733,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
             server_workspace_inspection: true,
+            badge_deployment_mode: crate::DeploymentMode::default(),
             inbound_messages: None,
             session_credentials: None,
             #[cfg(feature = "test-support")]
@@ -2740,6 +2769,7 @@ impl DatabaseSessionStore {
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
+            badge_deployment_mode: self.badge_deployment_mode,
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
             #[cfg(feature = "test-support")]
@@ -2848,6 +2878,13 @@ impl DatabaseSessionStore {
 
     pub fn with_server_workspace_inspection(mut self, allowed: bool) -> Self {
         self.server_workspace_inspection = allowed;
+        self
+    }
+
+    /// Set the deployment mode that decides whose badge a session of a task
+    /// without a recorded creator is (see the field).
+    pub fn with_badge_deployment_mode(mut self, mode: crate::DeploymentMode) -> Self {
+        self.badge_deployment_mode = mode;
         self
     }
 
@@ -5679,6 +5716,50 @@ impl SessionStore for DatabaseSessionStore {
         session_ids: &[String],
     ) -> anyhow::Result<HashMap<String, Vec<SessionEvent>>> {
         self.load_session_events_batch(session_ids).await
+    }
+
+    async fn badge_owner_session_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
+        use ah_local_db::BadgeLedgerStore;
+        // A database whose request connections see tenant rows only inside a
+        // signed organization transaction is the hosted plane's, where no
+        // session's workspace is inspected on the server; an owner's sessions
+        // across organizations are not read from here.
+        if self.db.has_tenant_transaction_context() {
+            return Ok(vec![(
+                session_id.to_string(),
+                self.get_session_events(session_id).await?,
+            )]);
+        }
+        let ownership = {
+            let mut conn = self.db.pool().acquire().await?;
+            BadgeLedgerStore::session_owner_on(&mut conn, session_id).await?
+        };
+        let Some(ownership) = ownership else {
+            return Ok(Vec::new());
+        };
+        let Some(owner) = crate::telemetry_badges::BadgeOwner::for_principal(
+            self.badge_deployment_mode,
+            ownership.created_by_user_id.as_deref(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let session_ids: Vec<String> = BadgeLedgerStore::new(self.db.pool())
+            .owned_sessions(&owner.user_id, owner.owns_unattributed_sessions)
+            .await?
+            .into_iter()
+            .map(|owned| owned.session_id)
+            .collect();
+        let mut events = self.get_session_events_batch(&session_ids).await?;
+        Ok(session_ids
+            .into_iter()
+            .map(|id| {
+                let session_events = events.remove(&id).unwrap_or_default();
+                (id, session_events)
+            })
+            .collect())
     }
 
     async fn publish_session_event(

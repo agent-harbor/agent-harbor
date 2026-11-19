@@ -2712,6 +2712,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitMessageDigest(
                             _,
                         ) => "SessionGitCommitMessageDigest".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::SessionPullRequestMergeObserved(
+                            _,
+                        ) => "SessionPullRequestMergeObserved".to_string(),
                         ah_rest_api_contract::types::SessionEvent::AgentCacheReport(_) => {
                             "AgentCacheReport".to_string()
                         }
@@ -4345,6 +4348,7 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionRepoInventorySample(_)
         | ApiSessionEvent::SessionGitCommitPatchId(_)
         | ApiSessionEvent::SessionGitCommitMessageDigest(_)
+        | ApiSessionEvent::SessionPullRequestMergeObserved(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
         | ApiSessionEvent::AgentCacheReport(_) => None,
         // A usage record (LRC-AREQ1) is bridged 1:1, as
