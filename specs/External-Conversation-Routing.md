@@ -471,13 +471,33 @@ at App registration and is not read. The handler:
    anything else** — the delivery id, the payload or any install. A missing
    or wrong signature, or a server with no App secret configured, is answered
    `401`;
-2. resolves the install by the signed payload's `installation.id`: the one
+2. resolves the installs by the signed payload's `installation.id`: every
    active GitHub install whose `install_metadata.installation_id` is that id.
-   A payload without an installation, an id no active install carries, and an
-   id that more than one organization's active install carries all resolve no
-   install (the generic `404`), so a delivery is never handed to an
-   organization it may not belong to. The App signature is what proves the id
-   is GitHub's, so this is not a lookup by a token alone (Hosted-Tenant-Isolation
+   A payload without an installation, or an id no active install carries,
+   resolves no install (the generic `404`). An id that several organizations'
+   active installs carry resolves to each of them (operator decision
+   2026-11-18, "apply in each, rows decide"): the delivery is processed once
+   per install, each install read in its own organization's scope (on the
+   real-hosted plane its signed transaction), and the rows decide what
+   changes. The badge confirmation is the same ledger statement in every
+   share: it confirms only the rows whose repository, number and merged head
+   match a commit their users' sessions produced or saw
+   ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3,
+   "Matching"), so an organization with no such row is untouched and a repeat
+   changes nothing. On a single-database deployment the conversation half
+   (delivery dedupe, management events, bindings, dispatch) runs per install
+   too: each install records its own delivery key
+   (`{delivery id}/install/{install id}`; with a single linked install the key
+   is the delivery id), and a share dispatches a comment only when the
+   repository's project binding belongs to that install's organization, so a
+   conversation is dispatched once, through the binding owner's install, and
+   never through another organization's (the pause sweeper re-dispatches a
+   queued copy under the same rule). Because the key depends on how many
+   installs link the installation, a redelivery that arrives after a link was
+   added or revoked can be processed once more. A failure in any install's
+   processing answers `500`, so GitHub redelivers, and the installs that
+   completed see a duplicate. The App signature is what proves the id is
+   GitHub's, so this is not a lookup by a token alone (Hosted-Tenant-Isolation
    rule 4).
 
 A GitHub install therefore carries no per-install routing secret or signing

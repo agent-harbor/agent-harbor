@@ -862,21 +862,19 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
         }
     };
 
-    // Step 4: resolve the install by the signed payload's `installation.id`.
+    // Step 4: resolve the installs by the signed payload's `installation.id`.
     // The App signature proves the id is GitHub's, which is what lets the
     // real-hosted store resolve it through its id-keyed definer
     // (Hosted-Tenant-Isolation.md rule 4). A delivery without an installation,
-    // for an installation no active install carries, or for one linked to more
-    // than one organization's install resolves to none: the same generic 404.
-    let installation_id = github_installation_id_from_envelope(&envelope);
-    let Some(forge_installation_id) = installation_id else {
+    // or for an installation no active install carries, is the generic 404.
+    let Some(forge_installation_id) = github_installation_id_from_envelope(&envelope) else {
         tracing::info!("chat_webhook/github: delivery names no installation; returning 404");
         return generic_404();
     };
-    let install =
+    let installs =
         match state.chat_org_installs.find_for_github_delivery(forge_installation_id).await {
-            Ok(Some(i)) => i,
-            Ok(None) => {
+            Ok(installs) if !installs.is_empty() => installs,
+            Ok(_) => {
                 tracing::info!(
                     installation_id = forge_installation_id,
                     "chat_webhook/github: no install for the delivery's installation; returning 404"
@@ -892,6 +890,76 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
             }
         };
 
+    // Operator decision 2026-11-18, "apply in each, rows decide"
+    // (External-Conversation-Routing.md "Webhook receivers"): when several
+    // organizations' installs link the forge installation, the delivery is
+    // processed once per install, each in its own organization's scope, and
+    // what each organization holds decides what changes. With one install the
+    // answer is that install's; with several, a server error in any of them
+    // is answered so GitHub redelivers (the installs that completed see a
+    // duplicate: the badge confirmation is idempotent and the conversation
+    // half dedupes per install), and otherwise 200.
+    if let [install] = installs.as_slice() {
+        return handle_github_for_install(
+            &state,
+            install,
+            &delivery_id,
+            &delivery_id,
+            false,
+            forge_installation_id,
+            event_type_header.as_deref(),
+            &envelope,
+            &body,
+        )
+        .await;
+    }
+    let mut failure = None;
+    for install in &installs {
+        // The delivery-id table's key is the delivery id alone, so each
+        // install records its own key to keep the redelivery dedupe per
+        // install.
+        let dedupe_key = format!("{delivery_id}/install/{}", install.id);
+        let response = handle_github_for_install(
+            &state,
+            install,
+            &delivery_id,
+            &dedupe_key,
+            true,
+            forge_installation_id,
+            event_type_header.as_deref(),
+            &envelope,
+            &body,
+        )
+        .await;
+        if response.status().is_server_error() && failure.is_none() {
+            failure = Some(response);
+        }
+    }
+    failure.unwrap_or_else(ok_empty_json)
+}
+
+/// One install's share of a verified GitHub delivery: the badge confirmation,
+/// then (on single-database deployments) the delivery dedupe under
+/// `dedupe_key`, the management events and the conversation dispatch, all
+/// acting on `install` alone. `shared` is set when several organizations'
+/// installs link the forge installation: a share then dispatches only for a
+/// project binding its own organization holds
+/// ([`crate::github_inbound::binding_routes_through`]).
+#[allow(clippy::too_many_arguments)]
+async fn handle_github_for_install(
+    state: &AppState,
+    install: &ChatOrgInstall,
+    delivery_id: &str,
+    dedupe_key: &str,
+    shared: bool,
+    forge_installation_id: u64,
+    event_type_header: Option<&str>,
+    envelope: &serde_json::Value,
+    body: &Bytes,
+) -> Response {
+    let state = state.clone();
+    let delivery_id = delivery_id.to_string();
+
     // Public-Telemetry-Badges M3: a verified merged `pull_request` confirms
     // the badge ledger's rows of that request, and nothing else. It runs
     // before the delivery is recorded as seen so a ledger failure (500) is
@@ -900,10 +968,10 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
     // whether the ledger held the request.
     if let Some(retry) = crate::badge_forge_webhook::apply_verified_delivery(
         &state,
-        &install,
+        install,
         ah_rest_api_contract::BadgeForgeKind::Github,
-        event_type_header.as_deref().unwrap_or(""),
-        &body,
+        event_type_header.unwrap_or(""),
+        body,
     )
     .await
     {
@@ -930,12 +998,7 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
     // this is a retry — return 200 immediately.
     match state
         .chat_webhook_deliveries
-        .record_if_new(
-            &delivery_id,
-            "github",
-            Some(install.id),
-            event_type_header.as_deref(),
-        )
+        .record_if_new(dedupe_key, "github", Some(install.id), event_type_header)
         .await
     {
         Ok(true) => { /* fresh delivery — proceed */ }
@@ -956,13 +1019,13 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
         }
     }
 
-    let event_type = event_type_header.as_deref().unwrap_or("");
+    let event_type = event_type_header.unwrap_or("");
 
     // GitHub-Channel M2: maintenance events (repo.renamed,
     // installation_repositories.*) + M3 (installation.deleted).
     // Handled inline (no dispatcher invocation; no binding lookup).
-    if let Some(mgmt) = github_events::parse_management_event(event_type, &envelope) {
-        handle_github_management_event(&state, &install, mgmt).await;
+    if let Some(mgmt) = github_events::parse_management_event(event_type, envelope) {
+        handle_github_management_event(&state, install, mgmt).await;
         return ok_empty_json();
     }
 
@@ -971,28 +1034,29 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
     // delivery in-memory so the sweeper can re-dispatch it once the
     // pause window expires.  We still return 200 so GitHub does not
     // retry.
-    if let Some(install_id) = installation_id {
+    {
         let now = chrono::Utc::now().timestamp();
-        if state.github_pause_state.is_paused(install_id, now) {
+        if state.github_pause_state.is_paused(forge_installation_id, now) {
             tracing::info!(
                 install_id = install.id,
-                installation_id = install_id,
+                installation_id = forge_installation_id,
                 delivery_id = %delivery_id,
                 "chat_webhook/github: install paused; queuing delivery"
             );
             state.github_pause_state.enqueue(
-                install_id,
+                forge_installation_id,
                 ah_bot_manager::QueuedDelivery {
                     delivery_id: delivery_id.clone(),
                     event_type: event_type.to_string(),
                     body: body.to_vec(),
+                    install_id: Some(install.id),
                 },
             );
             return ok_empty_json();
         }
     }
 
-    let parsed = match github_events::parse_inbound(event_type, &delivery_id, &envelope) {
+    let parsed = match github_events::parse_inbound(event_type, &delivery_id, envelope) {
         Some(p) => p,
         None => {
             // Acknowledge with 200 — events we don't model are not
@@ -1001,7 +1065,7 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
         }
     };
 
-    let client = resolve_github_client(&state, &install);
+    let client = resolve_github_client(&state, install);
 
     // GitHub-Channel M2: `/connect <token>` and bare `/connect` are
     // carved out from the binding-lookup path so an unbound repo can
@@ -1039,11 +1103,24 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
         _ => None,
     };
 
-    if binding.is_none() {
+    let Some(binding) = binding else {
         tracing::info!(
             install_id = install.id,
             repo_id = %parsed.repo_id,
             "chat_webhook/github: no active project binding; dropping"
+        );
+        return ok_empty_json();
+    };
+    // "Apply in each, rows decide" (External-Conversation-Routing.md
+    // "Webhook receivers"): the binding is a row of one organization, so of
+    // the installs sharing a forge installation only that organization's
+    // dispatches it.
+    if !crate::github_inbound::binding_routes_through(&binding, install, shared) {
+        tracing::info!(
+            install_id = install.id,
+            repo_id = %parsed.repo_id,
+            "chat_webhook/github: the project binding belongs to another organization \
+             linking this installation; dropping this install's share"
         );
         return ok_empty_json();
     }
@@ -1068,25 +1145,24 @@ async fn handle_github(state: AppState, headers: HeaderMap, body: Bytes) -> Resp
         // pause-until in `github_pause_state`.  In that case we
         // queue the delivery for retry and 200 the caller (GitHub
         // must not retry — we own the retry policy).
-        if let Some(install_id) = installation_id {
-            let now = chrono::Utc::now().timestamp();
-            if state.github_pause_state.is_paused(install_id, now) {
-                tracing::info!(
-                    install_id = install.id,
-                    installation_id = install_id,
-                    delivery_id = %delivery_id,
-                    "chat_webhook/github: dispatch hit secondary rate limit; queuing delivery for retry"
-                );
-                state.github_pause_state.enqueue(
-                    install_id,
-                    ah_bot_manager::QueuedDelivery {
-                        delivery_id: delivery_id.clone(),
-                        event_type: event_type.to_string(),
-                        body: body.to_vec(),
-                    },
-                );
-                return ok_empty_json();
-            }
+        let now = chrono::Utc::now().timestamp();
+        if state.github_pause_state.is_paused(forge_installation_id, now) {
+            tracing::info!(
+                install_id = install.id,
+                installation_id = forge_installation_id,
+                delivery_id = %delivery_id,
+                "chat_webhook/github: dispatch hit secondary rate limit; queuing delivery for retry"
+            );
+            state.github_pause_state.enqueue(
+                forge_installation_id,
+                ah_bot_manager::QueuedDelivery {
+                    delivery_id: delivery_id.clone(),
+                    event_type: event_type.to_string(),
+                    body: body.to_vec(),
+                    install_id: Some(install.id),
+                },
+            );
+            return ok_empty_json();
         }
         tracing::warn!(
             install_id = install.id,
@@ -1142,8 +1218,7 @@ async fn handle_github_management_event(
             }
         }
         InstallationRepositoriesAdded {
-            installation_id,
-            repositories_added,
+            repositories_added, ..
         } => {
             // Refresh the install's cached repo allowlist.  We add the
             // newly-accessible repos to the existing list rather than
@@ -1152,7 +1227,6 @@ async fn handle_github_management_event(
             if let Err(err) = update_install_repos_with_delta(
                 state,
                 install,
-                installation_id,
                 &repositories_added,
                 /*add=*/ true,
             )
@@ -1166,8 +1240,8 @@ async fn handle_github_management_event(
             }
         }
         InstallationRepositoriesRemoved {
-            installation_id,
             repositories_removed,
+            ..
         } => {
             // Revoke any matching project bindings.
             for repo in &repositories_removed {
@@ -1187,7 +1261,6 @@ async fn handle_github_management_event(
             if let Err(err) = update_install_repos_with_delta(
                 state,
                 install,
-                installation_id,
                 &repositories_removed,
                 /*add=*/ false,
             )
@@ -1204,36 +1277,23 @@ async fn handle_github_management_event(
             installation_id,
             repositories,
         } => {
-            // Find every install row matching this installation_id and
-            // mark it revoked.  The dispatcher's
-            // `chat_org_installs.revoked_at` filter then makes future
-            // webhook deliveries for the same installation 404 silently.
-            let target = match state
-                .chat_org_installs
-                .find_by_installation_id("github", installation_id)
-                .await
-            {
-                Ok(Some(t)) => Some(t),
-                Ok(None) => Some(install.clone()),
-                Err(err) => {
-                    tracing::warn!(error = %err, "find_by_installation_id failed; using the delivery's resolved install");
-                    Some(install.clone())
-                }
-            };
-            if let Some(t) = target {
-                if let Err(err) = state.chat_org_installs.revoke(t.id).await {
-                    tracing::warn!(
-                        install_id = t.id,
-                        error = %err,
-                        "chat_webhook/github: installation.deleted revoke failed"
-                    );
-                } else {
-                    tracing::info!(
-                        install_id = t.id,
-                        installation_id = installation_id,
-                        "chat_webhook/github: installation.deleted; install row revoked"
-                    );
-                }
+            // Revoke the install this share of the delivery was resolved
+            // to. Every install linking the installation receives its own
+            // share (one per organization), so each linked install is
+            // revoked, and the `chat_org_installs.revoked_at` filter then
+            // makes future deliveries for the same installation 404.
+            if let Err(err) = state.chat_org_installs.revoke(install.id).await {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "chat_webhook/github: installation.deleted revoke failed"
+                );
+            } else {
+                tracing::info!(
+                    install_id = install.id,
+                    installation_id = installation_id,
+                    "chat_webhook/github: installation.deleted; install row revoked"
+                );
             }
             // And revoke every project binding for the repos last known
             // to be accessible to this install.
@@ -1261,25 +1321,13 @@ async fn handle_github_management_event(
 async fn update_install_repos_with_delta(
     state: &AppState,
     install: &ChatOrgInstall,
-    installation_id: u64,
     delta: &[github_events::GitHubInstallRepoRef],
     add: bool,
 ) -> anyhow::Result<()> {
-    // Resolve the install row matching `installation_id`.  Falls back
-    // to the delivery's resolved install when no row matches (that
-    // resolution already used the payload's installation id).
-    let target = match state
-        .chat_org_installs
-        .find_by_installation_id("github", installation_id)
-        .await
-    {
-        Ok(Some(t)) => t,
-        Ok(None) => install.clone(),
-        Err(err) => {
-            tracing::warn!(error = %err, "find_by_installation_id failed; using the delivery's resolved install");
-            install.clone()
-        }
-    };
+    // The install this share of the delivery was resolved to by the payload's
+    // installation id; an installation several organizations link updates
+    // each linked install in its own share.
+    let target = install.clone();
 
     let mut metadata = target.metadata_json();
     let map = metadata

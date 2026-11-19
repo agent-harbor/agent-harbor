@@ -40,8 +40,14 @@ use ah_bot_manager::adapters::gitlab::signature::{
     compute_signature as gitlab_signature,
 };
 use ah_bot_manager::{CreateChannelParams, CreateOrgInstallParams};
-use ah_domain_types::telemetry_badge::{BadgeWindow, TelemetryBadgeConfig};
-use ah_local_db::{CreateTaskParams, DEFAULT_TENANT_ID, TaskId, TaskStore, TenantContext};
+use ah_domain_types::telemetry_badge::{
+    BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation, BadgeWindow,
+    TelemetryBadgeConfig,
+};
+use ah_local_db::{
+    BadgeLedgerStore, BadgeObserver, CreateTaskParams, DEFAULT_TENANT_ID, TaskId, TaskStore,
+    TenantContext,
+};
 use ah_process_output::ReliableOutput;
 use ah_recorder::format::{RecAgentEvent, Record, session_event_kind_tag};
 use ah_rest_api_contract::{
@@ -1127,9 +1133,14 @@ async fn gitlab_merge_confirms_only_with_the_install_token() {
 /// * GitHub: every installation's deliveries arrive on the App's one URL, so
 ///   an App-signed merge resolves by its `installation.id`. One naming an
 ///   installation no install carries, or none, resolves no install (404) and
-///   changes nothing. While a second organization's install links the same
-///   forge installation the delivery resolves to neither (404); once that
-///   install is revoked, the same merge confirms the request.
+///   changes nothing. When a second organization's install links the same
+///   forge installation, the delivery is processed once per install and the
+///   rows decide (operator decision 2026-11-18, "apply in each, rows
+///   decide"): the merge of request 5 confirms alice's row and leaves bob's
+///   request 5 (in the other organization, at a head his sessions never saw)
+///   untouched; the merge of request 6, which both saw, confirms both. Each
+///   install records its own delivery key, and a redelivery under the same id
+///   changes nothing.
 /// * GitLab: the server registers each hook at `{install_id}/{secret}`, and
 ///   both must match: a wrong secret, another install's id (the GitHub one),
 ///   an unknown id or a non-numeric one is a 404 that writes nothing. The
@@ -1194,7 +1205,7 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
         404
     );
 
-    // A second organization links the same forge installation: ambiguous.
+    // A second organization links the same forge installation.
     let channel = h
         .state
         .channel_store
@@ -1216,8 +1227,7 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
         )
         .await
         .expect("channel");
-    let second = h
-        .state
+    h.state
         .chat_org_installs
         .create(CreateOrgInstallParams {
             channel_id: channel.record.id.clone(),
@@ -1232,11 +1242,6 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
         })
         .await
         .expect("second organization's install");
-    assert_eq!(
-        h.github_signed("ambiguous", "pull_request", &merge).await,
-        404,
-        "an installation linked to two organizations resolves to neither"
-    );
 
     // ── GitLab: the hook URL's id and secret must both match ──
     let github_install_id: i64 = sqlx::query_scalar(
@@ -1277,14 +1282,114 @@ async fn forge_deliveries_resolve_their_install_by_signed_installation_or_hook_u
         log.hint()
     );
 
-    // ── resolved deliveries confirm ──
-    h.state.chat_org_installs.revoke(second.id).await.expect("revoke");
+    // ── resolved deliveries confirm, once per linked install ──
+    // Bob, in the second organization, holds request 5 at a head his sessions
+    // never saw, and request 6 at the head both his and alice's sessions saw.
+    let fingerprint: String = sqlx::query_scalar(
+        "SELECT repo_fingerprint FROM badge_attributed_prs \
+         WHERE user_id = ? AND forge_kind = 'github' AND pr_number = 5",
+    )
+    .bind(ALICE)
+    .fetch_one(h.state.db.pool())
+    .await
+    .expect("alice's request fingerprint");
+    let no_exclusions = BadgeOrgExclusions::default();
+    for (user, org, number, head) in [
+        (BOB, "another-organization", 5, "9".repeat(40)),
+        (BOB, "another-organization", 6, github_head.clone()),
+        (ALICE, DEFAULT_TENANT_ID, 6, github_head.clone()),
+    ] {
+        BadgeLedgerStore::new(h.state.db.pool())
+            .record_pull_request(
+                &BadgeObserver {
+                    user_id: user,
+                    org_id: org,
+                    exclusions: &no_exclusions,
+                },
+                &BadgePullRequestObservation {
+                    session_id: format!("s-{user}-{number}"),
+                    repo_fingerprint: fingerprint.clone(),
+                    forge_kind: "github".into(),
+                    pr_number: number,
+                    head_sha: Some(head),
+                    action: BadgePullRequestAction::Opened,
+                    observed_at: now - 300,
+                },
+            )
+            .await
+            .expect("record a request");
+    }
+    let pool = h.state.db.pool().clone();
+    let rows = |number: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, i64)>(
+                "SELECT user_id, status, forge_verified FROM badge_attributed_prs \
+                 WHERE forge_kind = 'github' AND pr_number = ? ORDER BY user_id",
+            )
+            .bind(number)
+            .fetch_all(&pool)
+            .await
+            .expect("request rows")
+        }
+    };
     assert_eq!(
         h.github_signed("resolved", "pull_request", &merge).await,
         200
     );
-    let (status, verified, _) = h.request_row("github", 5).await;
-    assert_eq!((status.as_str(), verified), ("merged", 1), "{}", log.hint());
+    assert_eq!(
+        rows(5).await,
+        vec![
+            (ALICE.to_string(), "merged".to_string(), 1),
+            (BOB.to_string(), "opened".to_string(), 0),
+        ],
+        "only the rows whose users' sessions saw the merged head; {}",
+        log.hint()
+    );
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT delivery_id FROM chat_webhook_deliveries WHERE channel_type = 'github' \
+         ORDER BY install_id",
+    )
+    .fetch_all(h.state.db.pool())
+    .await
+    .expect("delivery keys");
+    assert_eq!(
+        keys.len(),
+        2,
+        "one delivery key per linked install: {keys:?}"
+    );
+    assert!(
+        keys.iter().all(|key| key.starts_with("resolved/install/")),
+        "{keys:?}"
+    );
+    let mut request_6 = merge.clone();
+    request_6["number"] = json!(6);
+    request_6["pull_request"]["number"] = json!(6);
+    assert_eq!(
+        h.github_signed("request-6", "pull_request", &request_6).await,
+        200
+    );
+    assert_eq!(
+        rows(6).await,
+        vec![
+            (ALICE.to_string(), "merged".to_string(), 1),
+            (BOB.to_string(), "merged".to_string(), 1),
+        ],
+        "both organizations' rows saw the merged head; {}",
+        log.hint()
+    );
+    let confirmed = h.snapshot().await;
+    assert_eq!(
+        h.github_signed("request-6", "pull_request", &request_6).await,
+        200,
+        "a redelivery"
+    );
+    assert_eq!(
+        h.snapshot().await,
+        confirmed,
+        "a redelivery changes no row and records no new delivery; {}",
+        log.hint()
+    );
     assert_eq!(
         h.gitlab("install-url", &gitlab_merge, &token).await,
         200,
