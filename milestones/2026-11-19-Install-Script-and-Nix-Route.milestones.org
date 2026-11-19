@@ -114,7 +114,13 @@
 
 *** Outstanding Tasks
     - [ ] Operator approval of S1, S8, S12b, S13, S14 and D2 to D5 (install-script-and-nix-route-draft.md).
-    - [ ] Record each defect IS-M1 found and fixed as an issue (draft §5).
+    - [X] Record each defect IS-M1 found and fixed as an issue (draft §5). Recorded 2026-11-19 in issues/:
+      - 2026-11-19-the-served-install-script-fails-under-curl-pipe-sh-on-debian-ubuntu-and-alpine.org (resolved, c04e819ff2f)
+      - 2026-11-19-ci-tests-scripts-install-sh-which-is-not-the-install-script-users-are-served.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-install-bundler-carries-its-own-dispatcher-which-disagrees-with-install-install-sh.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-install-script-test-repositories-use-an-alpine-layout-production-does-not-have.org (resolved, c04e819ff2f)
+      - 2026-11-19-packaging-md-and-user-onboarding-md-cite-a-nonexistent-scripts-test-install-nix-sh.org (open: S8, S12b)
+      - 2026-11-19-five-documents-point-at-the-retired-scripts-install-sh-and-options-the-served-installer-rejects.org (open: D2 to D5, S14)
 
 ** IS-M2: The Nix route is retired; NixOS hosts get the fork's NixOS module
    :PROPERTIES:
@@ -254,4 +260,20 @@
 
 *** Outstanding Tasks
     - [ ] Operator approval of S4 and the row-6 change; decision Q1 (the Alpine key).
-    - [ ] Record the issues listed for IS-M3 in the draft's §5.
+    - [X] Record the issues listed for IS-M3 in the draft's §5. Recorded 2026-11-19 in issues/:
+      - 2026-11-19-the-installer-treats-derivative-distributions-such-as-linux-mint-as-unsupported.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-installers-opensuse-branch-is-unreachable-and-would-add-the-fedora-rpm-repository.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-installer-stops-on-minimal-debian-and-ubuntu-images-without-gnupg-and-ca-certificates.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-installer-writes-a-malformed-alpine-repository-line-and-a-gpg-key-into-etc-apk-keys.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-installers-pacman-server-line-does-not-match-the-arch-repository-layout.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-installer-verifies-ah-for-the-agent-harbor-fs-variant-and-never-fails-verification.org (resolved, c04e819ff2f)
+      - 2026-11-19-the-installers-hints-for-unsupported-systems-name-repositories-users-cannot-reach.org (resolved, c04e819ff2f and 172e79376fc)
+      - 2026-11-19-the-arch-repository-serves-no-agent-harbor-db-so-pacman-cannot-sync-it-and-the-channel-probe-does-not-notice.org (open, filed earlier today; updated)
+      - 2026-11-19-the-installers-dnf-and-yum-path-requires-package-signatures-that-the-published-rpms-do-not-carry.org (open, filed earlier today; updated)
+      - 2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org (open; updated with the installer's side, A9)
+      - 2026-11-19-re-running-the-installer-never-upgrades-and-ignores-the-requested-variant.org (open: A11)
+      - 2026-11-19-the-installer-ignores-version-on-linux.org (open: A13)
+      - 2026-11-19-on-aarch64-linux-the-installer-adds-repositories-that-carry-no-aarch64-packages.org (open: A14)
+      - 2026-11-19-the-install-completion-text-enables-the-snapshot-daemons-service-instead-of-its-socket-and-omits-the-group.org (open)
+      - 2026-11-19-the-alpine-package-installs-only-systemd-units-which-alpine-does-not-run.org (open: decision Q3)
+      - 2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org (open: decision Q2)
