@@ -13,7 +13,7 @@
  * the same fixture shows in the tree on its next read.
  */
 
-import type { Session, SessionEvent } from '@agent-harbor/rest-client';
+import type { Session, SessionEvent, SessionPriority } from '@agent-harbor/rest-client';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
 
 import { createFixtureHomeApi } from '../../pages/home/fixture-api';
@@ -220,6 +220,14 @@ export interface StandInSidebarOptions {
   urlQuery?: SidebarUrlQuery;
   /** The session cards' reads and actions; default: `createStandInCardServices()`. */
   cards?: SidebarCardServices;
+  /**
+   * The inbox priority of each waiting session (the inbox's effective
+   * priority), which orders the Active branches; absent: none, and a session
+   * whose badge counts waiting requests is taken at `normal`.
+   */
+  inboxPriorities?: Readonly<Record<string, SessionPriority>>;
+  /** The clock pacing the branches' re-sorting; default `Date.now`. */
+  now?: () => number;
 }
 
 export function createStandInWorkspaceSidebarServices(
@@ -270,6 +278,10 @@ export function createStandInWorkspaceSidebarServices(
     cards: options.cards ?? createStandInCardServices(),
     navigate: options.navigate ?? (() => undefined),
     pollMs: options.pollMs ?? 0,
+    ...(options.inboxPriorities
+      ? { inboxPriority: (id: string) => options.inboxPriorities![id] }
+      : {}),
+    ...(options.now ? { now: options.now } : {}),
     ...(options.mocked ? { mocked: options.mocked } : {}),
     ...(options.urlQuery ? { urlQuery: options.urlQuery } : {}),
   };

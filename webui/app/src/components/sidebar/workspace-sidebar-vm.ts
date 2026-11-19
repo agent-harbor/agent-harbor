@@ -46,7 +46,13 @@ import {
 import { sortByLastActivity } from '../../lib/chat-history-time';
 import type { StepUpRequirement } from '../../lib/data-access';
 import { HOME_PATH, INITIATIVES_SHOWN, conversationPath } from '../../pages/home/config';
-import { buildHomeTree, type HomeTree, type SessionNode } from '../../pages/home/home-tree';
+import {
+  buildHomeTree,
+  calmBranchOrder,
+  type BranchOrderState,
+  type HomeTree,
+  type SessionNode,
+} from '../../pages/home/home-tree';
 import {
   HistoryReadRefused,
   type ChatHistorySessionItemDto,
@@ -197,19 +203,20 @@ export function createWorkspaceSidebarVM(
   const [view, setView] = createStore<{ tree: HomeTree }>({
     tree: buildHomeTree({ conversations: [], initiatives: [], sessions: [] }),
   });
-  createEffect(() =>
-    setView(
-      'tree',
-      reconcile(
-        buildHomeTree({
-          conversations: conversations() ?? [],
-          initiatives: initiatives() ?? [],
-          sessions: sessions() ?? [],
-        }),
-        { key: 'id', merge: true },
-      ),
-    ),
-  );
+  // The Active branches keep their order between reads (calmBranchOrder): a
+  // re-sort waits for BRANCH_RESORT_MS, or for a row's inbox priority to change.
+  let branchOrder: BranchOrderState | null = null;
+  createEffect(() => {
+    const built = buildHomeTree({
+      conversations: conversations() ?? [],
+      initiatives: initiatives() ?? [],
+      sessions: sessions() ?? [],
+      ...(services.inboxPriority ? { inboxPriority: services.inboxPriority } : {}),
+    });
+    const calm = calmBranchOrder(built.initiatives, branchOrder, (services.now ?? Date.now)());
+    branchOrder = calm.state;
+    setView('tree', reconcile({ ...built, initiatives: calm.rows }, { key: 'id', merge: true }));
+  });
   const tree = () => view.tree;
 
   // The History group's search: the history list follows the query once typing pauses.

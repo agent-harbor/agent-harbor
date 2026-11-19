@@ -100,8 +100,8 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           <div class="p-4" data-testid="home-changes-placeholder">
             <h2 class="mb-2 text-xs font-bold tracking-wider text-muted uppercase">Changes</h2>
             <p class="text-xs text-secondary">
-              AREQs to approve, feedback requests and the changes of the Manager's branches appear
-              here (the changes sidebar, coming from the ux-changes track).
+              AREQs to approve and the changes of the Manager's branches appear here (the changes
+              sidebar, coming from the ux-changes track).
             </p>
           </div>
         }
@@ -110,8 +110,9 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
           <ReviewSidebar
             api={api()}
             scope={scope()}
-            onOpenConversation={props.vm.openConversation}
             onOpenSession={props.vm.openSession}
+            // A comment sent to the Manager opens the conversation it went to.
+            onCommentSent={props.vm.openConversation}
             class="min-h-0 flex-1"
           />
         )}
@@ -164,6 +165,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               active={vm.layout().isTaskListVisible}
               onClick={() => vm.toggleTree()}
               maximized={vm.fullWidth() === 'left'}
+              otherMaximized={vm.fullWidth() === 'right'}
               onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'left' : null)}
             />
             <Show when={vm.menuSections}>
@@ -234,6 +236,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
             maximized={vm.fullWidth() === 'right'}
+            otherMaximized={vm.fullWidth() === 'left'}
             onMaximizedChange={maximized => vm.setFullWidth(maximized ? 'right' : null)}
           />
         }

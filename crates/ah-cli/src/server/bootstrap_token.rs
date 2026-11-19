@@ -64,6 +64,19 @@ pub struct BootstrapTokenArgs {
     /// certificate on first contact (`tls_mode = "internal-ca"`).
     #[arg(long, value_name = "HEX", requires = "init")]
     pub tls_ca_fingerprint: Option<String>,
+
+    /// With `--init`: the internal TLS root CA certificate (PEM) whose SHA-256
+    /// SPKI fingerprint is appended to the token, instead of passing the digest
+    /// itself (`ah server tls-internal` creates `root-ca.crt`). The command
+    /// fails when the file cannot be read, rather than issuing an unpinned
+    /// token the operator believes is pinned.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "init",
+        conflicts_with = "tls_ca_fingerprint"
+    )]
+    pub tls_ca_cert_file: Option<PathBuf>,
 }
 
 /// What a run produced, for the caller to print.
@@ -130,8 +143,16 @@ impl BootstrapTokenArgs {
                 state.state_dir().join("bootstrap/redeemed.marker"),
             )));
         }
+        let from_file = match &self.tls_ca_cert_file {
+            Some(path) => Some(
+                ah_rest_server::tls_internal::root_fingerprint_of_file(path)
+                    .context("the TLS root CA certificate to pin")?,
+            ),
+            None => None,
+        };
+        let fingerprint = from_file.as_deref().or(self.tls_ca_fingerprint.as_deref());
         let identity_generated = ensure_identity(&self.state_dir.join("identity"))?;
-        match state.init(self.tls_ca_fingerprint.as_deref()).map_err(anyhow::Error::new)? {
+        match state.init(fingerprint).map_err(anyhow::Error::new)? {
             InitOutcome::Generated => Ok(Outcome::Initialised { identity_generated }),
             InitOutcome::AlreadyPending => Ok(Outcome::AlreadyPending),
         }
@@ -179,6 +200,7 @@ mod tests {
             state_dir: dir.join("ah"),
             runtime_dir: dir.join("run"),
             tls_ca_fingerprint: None,
+            tls_ca_cert_file: None,
         }
     }
 
@@ -226,6 +248,34 @@ mod tests {
         let mut bad = args(tmp.path(), true);
         bad.tls_ca_fingerprint = Some("xyz".to_string());
         assert!(bad.execute().is_err());
+        assert!(!tmp.path().join("ah/bootstrap/bootstrap-token.hash").exists());
+    }
+
+    #[test]
+    fn a_root_ca_file_pins_its_fingerprint_into_the_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tls = tmp.path().join("tls");
+        let report =
+            ah_rest_server::tls_internal::ensure_internal_tls(&tls, &["192.0.2.1".to_string()])
+                .unwrap();
+        let mut pinned = args(tmp.path(), true);
+        pinned.tls_ca_cert_file = Some(tls.join("root-ca.crt"));
+        pinned.execute().unwrap();
+        let Outcome::Token(token) = args(tmp.path(), false).execute().unwrap() else {
+            panic!("show must print the token");
+        };
+        assert!(
+            token.ends_with(&format!("_fp_{}", report.root_fingerprint)),
+            "the token carries the root's fingerprint: {token}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_root_ca_file_stops_the_init_without_an_unpinned_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut pinned = args(tmp.path(), true);
+        pinned.tls_ca_cert_file = Some(tmp.path().join("missing.crt"));
+        assert!(pinned.execute().is_err());
         assert!(!tmp.path().join("ah/bootstrap/bootstrap-token.hash").exists());
     }
 }

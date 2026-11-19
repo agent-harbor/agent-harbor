@@ -92,6 +92,7 @@ describe('history query parser', () => {
         key: 'provider',
         negated: true,
         values: ['grok'],
+        canonical: '-provider:grok',
       },
     ]);
 

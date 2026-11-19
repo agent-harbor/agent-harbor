@@ -8,6 +8,9 @@
  * mechanically from the route component so behaviour is unchanged.
  */
 
+import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
+import { attachmentsNote, createComposerAttachments } from './composer-attachments';
+import { agentDisplayName } from '../../viewmodel/agent-display-name';
 import type { StepUpRequirement } from '../../lib/data-access';
 import {
   createSignal,
@@ -376,7 +379,20 @@ export function createTaskDetailsPageVM(
   const browserTaskId = createMemo(() => (clientMounted() ? taskId() : undefined));
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
-  const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
+  /**
+   * The open feedback request whose form is open above the instructions card
+   * (the operator, 2026-11-19: the changes sidebar's "Needs you" strip gives
+   * way to rows in the centre column); null: none.
+   */
+  const [openFeedbackId, setOpenFeedbackId] = createSignal<string | null>(null);
+  /** The composer's attachments: picked files and recorded voice clips. */
+  const composer = createComposerAttachments(services.voice);
+  /**
+   * The agents the composer's messages go to, chosen in the spend popup (the
+   * operator, 2026-11-19: "The choice of agents is nested inside the popup menu
+   * for the money spend").
+   */
+  const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
   const [isTaskListVisible, setTaskListVisible] =
     options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
@@ -1213,20 +1229,10 @@ export function createTaskDetailsPageVM(
   const workspaceName = createMemo(() =>
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
-  /** The session's branch, for the breadcrumb's copy button (the April design). */
+  /** The session's branch, which the status bar shows (selectable, to copy). */
   const branchName = createMemo(() => task()?.vcs?.branch ?? null);
-  const [branchCopied, setBranchCopied] = createSignal(false);
-  const copyBranchName = async () => {
-    const branch = branchName();
-    if (!branch || typeof navigator === 'undefined' || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(branch);
-      setBranchCopied(true);
-      setTimeout(() => setBranchCopied(false), 1500);
-    } catch {
-      // The clipboard refused (no permission): nothing to undo.
-    }
-  };
+  /** The activity feed's sender of the agent's rows ("Opus 4.7"), from the session's agent. */
+  const agentName = createMemo(() => agentDisplayName(task()?.agent));
   // A session restored by prompt replay (`contextReconstruction: "replay"`,
   // specs/Agent-Time-Travel.md) is marked with the server's warning.
   const contextReconstructionHint = createMemo(() =>
@@ -1519,6 +1525,14 @@ export function createTaskDetailsPageVM(
 
   const pendingFeedbackCount = createMemo(() => settledList(pendingFeedbackItems).length);
 
+  /** The focused session's open feedback requests (a request naming no session is the task's). */
+  const focusedFeedbackRequests = createMemo((): FeedbackResponseItem[] => {
+    const focused = focusedSessionId();
+    return pendingFeedbackItems().filter(
+      item => !item.sessionId || !focused || item.sessionId === focused,
+    );
+  });
+
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();
     if (!currentTask || currentTask.id !== focusedSessionId()) return [];
@@ -1628,9 +1642,13 @@ export function createTaskDetailsPageVM(
     }
   };
 
-  const handleSubmitPrompt = async (text: string) => {
+  const handleSubmitPrompt = async (typed: string) => {
     const sessionId = focusedSessionId();
     if (!sessionId) return;
+    // The composer's attachments ride along as a named line (the prompt route
+    // takes text only), and leave the composer once the message is sent.
+    const note = attachmentsNote(composer.attachments());
+    const text = note ? `${typed}\n\n${note}` : typed;
 
     setPromptSubmissionState('submitting');
     try {
@@ -1644,6 +1662,7 @@ export function createTaskDetailsPageVM(
         setSelectedSessionId(response.id);
         setSelectedBranchId(response.branchId);
         setPendingBranchPoint(null);
+        composer.clear();
         refetchTaskSessions();
         refetchSessionTimeline();
         setPromptSubmissionState('confirmed');
@@ -1652,6 +1671,7 @@ export function createTaskDetailsPageVM(
       }
 
       const response = await services.api.promptSession(sessionId, text);
+      if (response.accepted) composer.clear();
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
     } catch (error) {
@@ -2274,7 +2294,10 @@ export function createTaskDetailsPageVM(
     setOpenedReadonlyFile,
     setRecordingHadNoTerminal,
     setSearchQuery,
-    setShowFeedbackPanel,
+    setOpenFeedbackId,
+    composer,
+    composerModels,
+    setComposerModels,
     setShowSemanticSearch,
     setShowSnapshotBrowser,
     setStatusFilter,
@@ -2283,7 +2306,8 @@ export function createTaskDetailsPageVM(
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
-    showFeedbackPanel,
+    openFeedbackId,
+    focusedFeedbackRequests,
     showSemanticSearch,
     showSnapshotBrowser,
     statusChips,
@@ -2317,8 +2341,7 @@ export function createTaskDetailsPageVM(
     workspaceName,
     workspacePath,
     branchName,
-    branchCopied,
-    copyBranchName,
+    agentName,
     breadcrumbProgress,
     progressMilestones,
     showTaskProgress,

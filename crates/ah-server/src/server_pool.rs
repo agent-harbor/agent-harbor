@@ -769,12 +769,23 @@ impl WeakServerConnectionPool {
 /// [`ServerEntry::validate`]; each invalid one is logged and skipped, so one
 /// bad entry does not disconnect every other server. Fails only when the body
 /// does not parse.
+///
+/// Each valid entry's `ca_cert_file` is registered as a trust anchor for that
+/// server's addresses ([`ah_rest_client::trust`]) on every read, so a CA
+/// pinned by `ah login --bootstrap-token` is trusted by the pool's connections
+/// from the first reconcile, and an entry edited to drop it stops trusting it.
 pub fn parse_valid_catalog(body: &str) -> Result<BTreeMap<String, ServerEntry>, String> {
     let catalog = ah_config_types::server::parse_servers_catalog(body)?;
     Ok(catalog
         .into_iter()
         .filter(|(name, entry)| match entry.validate() {
-            Ok(()) => true,
+            Ok(()) => {
+                ah_rest_client::trust::sync_catalog_entry(
+                    &entry.addresses().collect::<Vec<_>>(),
+                    entry.resolved_ca_cert_file().as_deref(),
+                );
+                true
+            }
             Err(err) => {
                 warn!(server = %name, error = %err, "skipping an invalid servers catalog entry");
                 false
@@ -1882,6 +1893,7 @@ mod tests {
             api_key_file: None,
             user_id: Some("operator".to_string()),
             enabled: true,
+            ca_cert_file: None,
         };
         let target = CatalogOnlyResolver.resolve("hub", &entry).expect("resolves");
         assert_eq!(
@@ -1902,6 +1914,7 @@ mod tests {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         };
         let mut status = ServerConnectionStatus::new("hub", &entry);
         status.state = ConnectionState::Offline;
@@ -1929,6 +1942,7 @@ mod connect_timeout_tests {
             api_key_file: None,
             user_id: None,
             enabled: true,
+            ca_cert_file: None,
         }
     }
 

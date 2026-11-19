@@ -95,11 +95,29 @@ Serves SITE-AREQ1 and SITE-AREQ3.
   had code spans broken across lines (the four MD051 errors came from those,
   not from the lines they were reported on; =markdownlint-cli2= is clean on
   both specs now and on the base file).
-- Known limit, shared with the profile's site modes: WebRTC is not a web
-  request, and a terminal =ah browser= run has no session proxy, so a page
-  could reach a TURN server over TCP; DNS prefetch is not a request either.
-  Recorded in
-  issues/2026-11-18-webrtc-from-a-page-bypasses-site-modes-and-a-site-packs-domains-in-a-terminal-ah-browser-run.org.
+- Side channels, shared with the profile's site modes: WebRTC is not a web
+  request, a terminal =ah browser= run had no session proxy, so a page could
+  reach a STUN or TURN server on any host; DNS prefetch is not a request
+  either. Recorded as
+  issues/2026-11-18-webrtc-from-a-page-bypasses-site-modes-and-a-site-packs-domains-in-a-terminal-ah-browser-run.org,
+  now fixed (the issue file is deleted): every webContents of the automation
+  host sends no WebRTC UDP (=disable_non_proxied_udp=); a pack's run, and a
+  profile that restricts a site, route HTTPS through the host's own proxy,
+  which opens no =CONNECT= tunnel none of the session's web requests asked
+  for, so a peer connection's TURN over TCP reaches nothing; the automation
+  host runs with DNS prefetch off (=--blink-settings=dnsPrefetchingEnabled=false=)
+  (=electron-app/src/main/browser-automation/side-channels.ts=). Regression
+  tests =browser_site_packs::pack_page_gets_no_webrtc= and
+  =browser_site_modes::operator_only_site_gets_no_webrtc= open a peer
+  connection to a loopback STUN/TURN fixture from the page and from a fresh
+  iframe realm and see no datagram and no connection arrive; the probe
+  first fetches the fixture's TCP port, so a refused request is shown to
+  issue no tunnel ticket. Accepted limits (Browser-Command.md § Site modes,
+  "Side channels"): a ticket is per session and lasts two minutes, so a
+  peer connection can tunnel to a host and port an admitted request named
+  moments before; a profile that restricts nothing keeps direct TCP; a
+  connection Chromium opens for the session without a web request is
+  refused at the proxy.
 - Runs at review: =ah-extensions= package 269/269; =ah-cli=
   =browser_site_packs= 3/3 and =browser_site_modes= 8/9 (the site-mode
   tests guard the navigation gate SP1 now installs on every window);
@@ -114,6 +132,10 @@ Serves SITE-AREQ1 and SITE-AREQ3.
   issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org,
   the third is
   issues/2026-11-18-the-electron-type-check-fails-on-appimageextractbase-missing-from-the-background-process-tests-module-interface.org.
+  =automation-rpc.test.ts= 223/225 on Linux, the base included: two
+  cookie-priming tests see two cookie-store flushes where they expect one,
+  recorded in
+  issues/2026-11-19-two-automation-rpc-cookie-priming-tests-see-two-cookie-store-flushes-on-linux.org.
 
 ** SP2: Promotion from a workspace to the organization and the marketplace
 :PROPERTIES:

@@ -108,7 +108,11 @@ impl DetachedRemoteSession {
 
 impl Drop for DetachedRemoteSession {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take() {
+        if let Some(mut session) = self.session.take() {
+            // The detached agent is not tracked by this process, so it must
+            // not keep the remote daemon's idle clock paused: release the
+            // hold so the idle timeout still bounds the remote side.
+            session.release_hold();
             // Detach: keep the forwards alive for the detached agent. The
             // `ssh -N -L` children survive this process's exit (they are
             // separate processes); the remote daemon's idle-timeout reaps only
