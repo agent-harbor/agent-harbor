@@ -317,7 +317,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         </button>
         <Show when={editorMenuOpen()}>
           <div
-            class="absolute left-0 top-full z-50 mt-1 w-44 rounded-lg border border-bdr bg-surface-card py-1 shadow-lg shadow-black/40"
+            class="popup-surface absolute left-0 top-full z-50 mt-1 w-44 py-1"
             role="listbox"
             aria-label="Editor"
             data-testid="open-ide-editor-menu"
@@ -352,7 +352,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
         <div
           role="dialog"
           aria-label="Remote IDE instructions"
-          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-8 z-20 w-96 max-w-[calc(100vw-2rem)] rounded border border-bdr bg-surface-card p-3 shadow-xl`}
+          class={`absolute ${props.small ? 'left-0' : 'right-0'} top-8 z-20 w-96 max-w-[calc(100vw-2rem)] popup-surface p-3`}
           data-testid="open-ide-remote-instructions"
         >
           <div class="mb-2 flex items-center justify-between gap-3">

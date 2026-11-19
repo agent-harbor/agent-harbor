@@ -539,7 +539,45 @@ For a local launch, native discovery is fail-closed and requires all of:
    process (the user running the agent directly with the same home and
    workspace) continuing that one session during the recording: its turns
    are ingested into this recording. Every other baseline file stays
-   ineligible. Discovery evaluates a
+   ineligible.
+
+   A third exception is a Claude Code fork that names its own id
+   (operator decision, 2026-11-18, relayed by agent-upgrades; inbox7's
+   question in `~/ah/inbox7-questions.md`). A launch whose agent arguments
+   fork a session with `--fork-session` and name the fork's id with
+   `--session-id F` (the Manager's proxy-fed baseline forks,
+   `--resume S --fork-session --session-id F`, Manager-Agent.md § "the
+   proxy-fed baseline host") names F to the recorder:
+   `ah agent record --fork-native-session F`, with
+   `--fork-native-origin S`, or else the recorded command's own
+   `ah claude … --` arguments (`ah_agents::launch_fork`). The fork writes a
+   new transcript, `F.jsonl`, that opens with S's copied history. Those
+   records keep their own times, all before the launch, so the first-record
+   time bound rejects the file. Discovery accepts it instead when it is a
+   new main transcript named `F.jsonl` (not in the pre-spawn baseline, not
+   a sub-agent's), a regular file with one link, whose first complete
+   record declares F (or S, whose records open it) and the launch's
+   canonical workspace, and that was born at or after the launch. Its file
+   system birth time (`statx` `STATX_BTIME` on Linux, `st_birthtime` on
+   macOS, the creation time on Windows) bounds it in place of the first
+   record's time, with the same 2 s lower tolerance. A file system that
+   reports no birth time cannot bound it, so the transcript is not
+   accepted, and a debug line says why. Rule 3 attribution and the lease
+   apply exactly as for any other candidate. The copied history is
+   skipped: a record is forwarded only when its own time is at or after the
+   launch, to the millisecond and with no tolerance, since a copied fed
+   reply written just before the fork must never pass as the fork's. A
+   record that carries no time is forwarded only after such a record. The
+   record's own time decides, not a byte offset, because the end of the
+   copy is not known when the file is found and Claude Code's watcher
+   releases a turn's records in causal order. Each forwarded event is
+   revalidated: the same filesystem object with one link and the same
+   birth time, still named `F.jsonl`, still declaring F or S and the
+   launch's workspace. The transcript is left out of the ledger of recorded
+   native sessions, as an in-place resume's is, because it holds history
+   this recording never saw.
+
+   Discovery evaluates a
    poll's candidates as a set, leaving out every session rule 3 makes
    another's, or unmapped where this recording may not follow one: more
    than one launch-valid session ID is
@@ -561,6 +599,7 @@ For a local launch, native discovery is fail-closed and requires all of:
    host cannot check), and once the agent has exited, it stops all
    forwarding at once, as before. The leases remain held until all per-file
    forwarders stop.
+
 5. Discovery canonicalizes roots, pins each root's filesystem identity while
    acquiring its lease, and rejects session-file symlinks. A replaced root
    terminates discovery. The recorder never creates a root: one that does not

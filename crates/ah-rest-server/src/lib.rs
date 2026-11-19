@@ -12,6 +12,7 @@ pub use ah_extensions;
 
 pub mod account_limits;
 pub mod account_limits_facts;
+pub mod account_switch_asks;
 pub mod acp;
 pub mod acp_bridge;
 pub mod acp_bridge_terminals;
@@ -233,6 +234,7 @@ mod test_env;
 /// See [`test_harness`] for why this is in the crate rather than `tests/`.
 #[cfg(feature = "test-support")]
 pub mod test_harness;
+pub mod tls_internal;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;

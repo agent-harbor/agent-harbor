@@ -1,0 +1,59 @@
+#+TITLE: The FSKit->interpose auto-select downgrade on macOS is silent and is not surfaced by =ah health= or provider-selection reporting
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: source read at agent-harbor @ origin/agents f6e88ccdba; behaviour reasoned from the code path on m4 (macOS 26.5.1)
+  :area: crates/ah-fs-snapshots/src/agentharborfs.rs (effective_mode, detect_capabilities); crates/ah-cli/src/health/fs_snapshot.rs
+  :END:
+
+* Observed
+
+  When =supports_fskit()= is false on a macOS 15.4+ host (e.g. because the
+  FSKit extension is not registered — see sibling issue), AgentHarborFS falls
+  back to interpose with nothing told to the operator:
+
+  - =effective_mode()= logs =tracing::info!("FSKit available: auto-selecting
+    FSKit mode")= only on the *success* branch
+    (=crates/ah-fs-snapshots/src/agentharborfs.rs:1163=); the else branch that
+    returns =AgentHarborFsMode::Interpose= (=agentharborfs.rs:1166=) emits no
+    log or warning.
+  - =detect_capabilities()= on macOS with =supports_fskit()= false leaves the
+    provider score at 0 and pushes *no* note explaining that FSKit was
+    detected-but-unavailable. The "AgentHarborFS provider is not available on
+    this platform" note is gated behind =!experimental_flag_enabled()=
+    (=agentharborfs.rs:1440-1444=), and =experimental_flag_enabled()= is
+    hardcoded to =true=. The FSKit-available note at =agentharborfs.rs:1569=
+    fires only when =supports_fskit()= is true. So in the unregistered case
+    the capability report carries no signal at all.
+
+  The operator sees interpose and cannot distinguish "FSKit was downgraded
+  because the extension is unregistered" from "interpose is the intended
+  default on this host".
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md:67=:
+
+  #+begin_quote
+  Commands that report on provider selection SHOULD surface the notes of every
+  probed provider, not only the winner. [...] a detected-but-unusable provider
+  [...] is otherwise invisible and its fallback looks identical to the provider
+  not existing. =probe_all_providers= exists for this.
+  #+end_quote
+
+  An FSKit-capable macOS host whose extension is not registered is exactly a
+  detected-but-unusable provider, so the downgrade must be surfaced — both in
+  the structured logs of the branch-create path and in =ah health=.
+
+* Suggested direction
+
+  - On macOS 15.4+ when =supports_fskit()= is false, emit a note/warn that
+    names the unmet condition (version gate vs extension-not-registered) and
+    the remedy (register the AgentHarborFS FSKit extension). Distinguish the
+    two cases =is_macos_15_4_or_later()= and =is_fskit_extension_active()=
+    already separate (=fskit.rs:216,239=).
+  - Surface the same note through =ah health='s fs-snapshot check
+    (=crates/ah-cli/src/health/fs_snapshot.rs=) using =probe_all_providers= so
+    the operator can see the degraded selection without running a session.

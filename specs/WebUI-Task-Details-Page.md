@@ -151,6 +151,35 @@ removed or recorded as a decision in the PRD.
 
 In the Terminal view the Instructions Card is not rendered.
 
+☐ Amended (operator, 2026-11-19): the card keeps its bottom row in the
+Terminal view. The operator: "The Rich Text / Terminal / LLM Traffic toggle
+can be placed at the bottom of the instruction card. When I choose Terminal
+or LLM traffic, the bottom row stays, but the rest of the instruction input
+box disappears (the focus is moved to the terminal where its own input box
+will receive my input)." The bottom row is, left to right: the view switch,
+the spend indicator (its popup holds the choice of agents), flexible space,
+the context indicator, and in Rich Text only the composer's buttons (attach
+files, record a voice message, the launch options) and Go. The spend and
+context indicators and their popups are the status row's chips (WPAR-AREQ1,
+WPAR-AREQ2), moved here from the page status bar. The downloads moved to the
+Share popup's Download section; the view switch has no line of its own.
+
+Amended again the same day (operator, 2026-11-19): the views are labelled
+"GUI", "TUI" and "RAW LLM". The spend and the context form one group in the
+centre of the row, as rounded chips: `[ <model> | $<spent> <context pie> ]
+[ N halts prevented ]`. The model opens the model dialog (the main session's
+model: the models of its agent software, a live switch; another agent
+software after a confirmation that the session is stopped and resumed and
+some tool history may not carry over, Agent-Session-Supervision.md); the
+spend opens the cost popup, which also lists the spend per model with the
+sub-agents' (the choice of agents moved to the model dialog); the pie opens
+the context popup and shows its figure as a tooltip. The halts prevented
+(Prevented-Halts-Metric.md) leave the status bar for this group. A container
+query on the card drops the halts chip below 680 px and the whole group below
+540 px, so the row never wraps or clips (measured at 360, 480, 640 px and at
+full width). The model catalog and switch routes are not served yet: in
+production the dialog says so.
+
 - _Rationale:_ the operator: "When the terminal is displayed, the agent
   instructions card at the bottom of the screen doesn't need to be displayed
   because the native TUI of the third party agent has its own input box."

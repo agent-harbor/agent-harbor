@@ -80,6 +80,7 @@ import type {
   ConnectorCatalogResponse,
   ExtensionCredentialStatusResponse,
   ConnectorProposal,
+  ConnectorProposalDecideRequest,
   ConnectorProposalListQuery,
   ConnectorProposalListResponse,
   ApplyWorkspaceTemplateRequest,
@@ -3708,6 +3709,59 @@ export class ApiClient {
    */
   async getConnectorProposal(id: string): Promise<ConnectorProposal> {
     return this.request(`/proposals/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Approves a held write-gated tool call, which runs it once
+   * (`POST /api/v1/proposals/{id}/approve`). Answers the updated proposal,
+   * whose `execution` says whether the effect ran.
+   *
+   * On a single-user server the WebUI decides as the local owner with the
+   * Electron GUI's token, which the app adds (operator decision Q,
+   * `specs/Department-SaaS-Connectors.md` § Approval Proposals). The WebUI's
+   * session cookie is refused for decisions pending the operator's ruling,
+   * so from a plain browser this answers 403. A refusal throws
+   * `ApiClientError`: 403 (no accepted credential, the cookie included, or
+   * over the approver's spend envelope and escalated), 404
+   * (no such proposal, or a multi-tenant server), 409 (already decided) and
+   * 422 (no integration action is registered for the tool).
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @param request - An optional note
+   * @returns The proposal after the decision
+   */
+  async approveConnectorProposal(
+    id: string,
+    request: ConnectorProposalDecideRequest = {},
+  ): Promise<ConnectorProposal> {
+    return this.decideConnectorProposal(id, 'approve', request);
+  }
+
+  /**
+   * Rejects a held write-gated tool call, which then never runs
+   * (`POST /api/v1/proposals/{id}/reject`). The feedback is the `note`, which
+   * the server requires (400 when blank); it is recorded on the proposal and
+   * appended to its artifact for the requesting agent. Credentials and
+   * refusals as {@link approveConnectorProposal}.
+   *
+   * @param id - The proposal id (`prop_<ULID>`)
+   * @param note - The feedback
+   * @returns The rejected proposal
+   */
+  async rejectConnectorProposal(id: string, note: string): Promise<ConnectorProposal> {
+    return this.decideConnectorProposal(id, 'reject', { note });
+  }
+
+  /** `POST /api/v1/proposals/{id}/{verdict}`. */
+  private async decideConnectorProposal(
+    id: string,
+    verdict: 'approve' | 'reject',
+    request: ConnectorProposalDecideRequest,
+  ): Promise<ConnectorProposal> {
+    return this.request(`/proposals/${encodeURIComponent(id)}/${verdict}`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

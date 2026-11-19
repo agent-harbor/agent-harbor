@@ -461,7 +461,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
         onClick={() => props.onClose()}
       >
         <div
-          class="w-full max-w-2xl rounded-xl border border-bdr bg-surface-overlay shadow-2xl"
+          class="popup-surface w-full max-w-2xl rounded-xl"
           role="dialog"
           aria-modal="true"
           aria-labelledby={titleId}

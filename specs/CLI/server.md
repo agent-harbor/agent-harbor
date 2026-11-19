@@ -742,7 +742,8 @@ browser-length (WSIGN-AREQ4). Check:
 ### ah server bootstrap-token
 
 ```text
-ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX>]]
+ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX> |
+                                    --tls-ca-cert-file <PATH>]]
                           [--state-dir <PATH>] [--runtime-dir <PATH>]
 ```
 
@@ -768,7 +769,7 @@ With `--init` it is the first-boot step (`ah-hub-first-boot.service`):
    invalidate every enrolled executor.
 2. It generates a 256-bit single-use secret, formatted
    `bootstrap_v1_<43 base62 characters>`, with `_fp_<sha256>` appended when
-   `--tls-ca-fingerprint` is given.
+   `--tls-ca-fingerprint` or `--tls-ca-cert-file` is given.
 3. It writes the SHA-256 of the secret (the fingerprint suffix is not part of
    the secret) to `<state-dir>/bootstrap/bootstrap-token.hash` (`0600`) and the
    plaintext token to `<runtime-dir>/initial-token`. The plaintext is never
@@ -800,6 +801,66 @@ OPTIONS
 - `--tls-ca-fingerprint <HEX>`: With `--init`, the SHA-256 (64 hex characters)
   of the hub's internal TLS root, appended to the token so the client can pin
   it (`tls_mode = "internal-ca"`, One-Click-Cloud-Launchers.md M2).
+- `--tls-ca-cert-file <PATH>`: With `--init`, the internal TLS root CA
+  certificate (PEM, `ah server tls-internal`'s `root-ca.crt`) whose SHA-256
+  SPKI fingerprint is appended to the token. Mutually exclusive with
+  `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
+  command before anything is written, rather than issuing a token the operator
+  believes is pinned.
+
+### ah server tls-internal
+
+```text
+ah server tls-internal [--state-dir <PATH>] [--dir <PATH>]
+                       [--tls-san <ADDRESS>]... [--discover-sans]
+                       [--print-fingerprint]
+```
+
+DESCRIPTION
+
+Creates or renews the self-hosted hub's internal TLS certificate authority
+(`tls_mode = "internal-ca"`,
+[One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md) § "Mode 2").
+It is the `ExecStart` of `ah-hub-tls-internal.service` and of the weekly
+renewal, and runs as the account that owns the state directory. In
+`<state-dir>/identity/tls-internal/` (`--dir` overrides it, mode `0700`) it
+keeps:
+
+- `root-ca.crt` / `root-ca.key`: a dedicated root CA (ECDSA P-256, ten years,
+  path length 0, key usage `keyCertSign` and `cRLSign`). Created when both are
+  absent; never replaced. One without the other is refused (a new root would
+  invalidate every pinned client), as is a key that does not belong to the
+  certificate.
+- `server-chain.crt` / `server.key` / `server.sans`: the server certificate
+  (ECDSA P-256, two years, `serverAuth`, not a CA) followed by the root in the
+  chain file, its key (`0600`) and the SAN set it was issued for. Every
+  `--tls-san`, the host name and (with `--discover-sans`) the global
+  addresses of the machine's network interfaces (no loopback, no link-local)
+  become Subject Alternative Names: an IP address as an `iPAddress` name, the
+  rest as DNS names. It is re-issued, under the same root, when the SAN set
+  changed or fewer than 60 days of validity remain, and left alone otherwise,
+  so the command is safe to run at every boot and from a timer.
+
+Files are written atomically (temporary file, `fsync`, `rename`), so the TLS
+terminator never reads a torn file.
+
+It prints the root's SHA-256 SPKI fingerprint (public information, the value of
+the bootstrap token's `_fp_` suffix) and whether the server certificate was
+issued, never a key. With no address at all (no `--tls-san`, nothing
+discovered) it fails and writes nothing.
+
+OPTIONS
+
+- `--state-dir <PATH>`: The hub state directory. Default `$AH_HUB_STATE_DIR`,
+  else `/var/lib/ah`.
+- `--dir <PATH>`: The directory of the CA files, instead of
+  `<state-dir>/identity/tls-internal`.
+- `--tls-san <ADDRESS>`: An IP address or host name the certificate must cover.
+  Repeatable; `$AH_TLS_SANS` (comma-separated) is read too.
+- `--discover-sans`: Also cover the machine's host name and interface
+  addresses. A public address that a cloud provider NATs to the instance is on
+  no interface: pass it with `--tls-san`.
+- `--print-fingerprint`: Print only the fingerprint.
 
 ### ah server autostart / ah server remote-tasks
 

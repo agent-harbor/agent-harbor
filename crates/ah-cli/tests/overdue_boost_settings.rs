@@ -23,17 +23,21 @@
 use std::collections::HashSet;
 
 use ah_cli::agent::credential_selection::{
-    SelectionReason as LocalReason, select_credential_with_load,
+    SelectionReason as LocalReason, launcher_credentials_config, select_credential_with_load,
 };
 use ah_credentials::{
     Account, AccountCandidate, CredentialsConfig, LiveSessionCounts, PolicyWeights, RotationState,
-    candidates_with_live_counts, overdue_boost,
+    SelectionStrategy, candidates_with_live_counts, overdue_boost,
 };
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
 use llm_api_proxy::remote::selection::{
     LimitBook, OrderInputs, SelectionSettings, candidate_order_explained,
 };
+
+#[path = "common/env_restore.rs"]
+mod env_restore;
+use env_restore::EnvRestore;
 
 const NOW_SECS: i64 = 1_800_000_000;
 const HOUR: i64 = 3_600;
@@ -133,8 +137,16 @@ fn proxy_first(selection: &str) -> String {
 /// * an unusable table keeps the defaults at the proxy host and refuses the
 ///   launch at the launcher, naming the key.
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn test_operator_overdue_settings_change_the_ranking_at_both_sites() {
     let home = tempfile::tempdir().expect("tempdir");
+    let _env = EnvRestore::redirect(&[
+        ("AH_HOME", Some(home.path())),
+        ("XDG_CONFIG_HOME", Some(&home.path().join("xdg"))),
+        ("HOME", Some(home.path())),
+        ("AH_USER_CONFIG_LOCATION", None),
+        ("_AH_INTERNAL_CREDENTIALS_STORAGE_PATH", None),
+    ]);
 
     // The proxy site and the pure library first, at the fixture's fixed
     // instant; the launcher reads the wall clock, so it is checked below on
@@ -276,12 +288,18 @@ async fn test_operator_overdue_settings_change_the_ranking_at_both_sites() {
         let launcher_book = &launcher_book;
         let home = &home;
         async move {
-            let mut config: CredentialsConfig = toml::from_str(&format!(
-                "selection-strategy = \"balanced\"\nstorage-path = {:?}\n[selection]\nmax-concurrent-per-account = 2\n{}",
-                home.path().join("credentials").to_string_lossy(),
-                selection.replace("credentials.selection.", "selection.")
-            ))
-            .expect("the launcher reads the document");
+            // The launcher's configuration is read the real way: the document
+            // is the user's configuration file, loaded by the function every
+            // launch path builds its credentials configuration with.
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!("[credentials.selection]\nmax-concurrent-per-account = 2\n{selection}"),
+            )
+            .expect("write the configuration");
+            let mut config =
+                launcher_credentials_config().expect("the launcher's configuration loads");
+            config.selection_strategy = SelectionStrategy::Balanced;
+            config.storage_path = Some(home.path().join("credentials"));
             config.ah_home_override = Some(home.path().to_path_buf());
             let selected = select_credential_with_load(
                 &config,

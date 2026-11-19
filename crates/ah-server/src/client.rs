@@ -638,6 +638,9 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
+        // Whether the daemon's home (the directory of its PID file) is there
+        // before this attempt: see the `Died` arm below.
+        let state_dir_before_spawn = existing_state_dir(&opts.pid_file_path);
         let waiter = if no_autospawn {
             None
         } else {
@@ -654,6 +657,22 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                         // one). Talk to the winner instead of respawning.
                         wait_for_pid_file(&opts.pid_file_path, deadline).await?;
                         return connect_with_retry(&opts.control_sock_path, deadline).await;
+                    }
+                    if let Some(removed) =
+                        state_dir_before_spawn.as_deref().filter(|dir| state_dir_removed(dir))
+                    {
+                        // The home was removed while the daemon started (a
+                        // test that ended dropped it, or the user deleted
+                        // it): that, not load, is why it died. A respawn
+                        // would recreate the home for a daemon nobody asked
+                        // to live there (`specs/Auto-Daemonization.md`
+                        // § On-demand spawn).
+                        return Err(anyhow!(
+                            "daemon exited during initialisation after its state directory {} \
+                             was removed; not starting another one there{}",
+                            removed.display(),
+                            daemon_log_excerpt(&opts.spawn_args, DaemonFate::Exited)
+                        ));
                     }
                     if attempt < MAX_SPAWN_ATTEMPTS && Instant::now() < deadline {
                         warn!(
@@ -691,6 +710,19 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
         }
         return connect_with_retry(&opts.control_sock_path, deadline).await;
     }
+}
+
+/// The directory holding `pid_file` when it exists, as the daemon's home whose
+/// removal [`ensure_daemon_running_after_lock`] does not undo.
+fn existing_state_dir(pid_file: &Path) -> Option<PathBuf> {
+    pid_file.parent().filter(|dir| dir.is_dir()).map(Path::to_path_buf)
+}
+
+/// Whether `dir`, seen to exist before, is now gone. Only a definite
+/// `NotFound` counts: a directory that cannot be read for another reason is
+/// not taken for one that was removed.
+fn state_dir_removed(dir: &Path) -> bool {
+    matches!(std::fs::metadata(dir), Err(error) if error.kind() == ErrorKind::NotFound)
 }
 
 /// Maximum number of times [`ensure_daemon_running_after_lock`] respawns a

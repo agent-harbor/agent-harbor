@@ -2172,6 +2172,34 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   that file's `[credentials.switching]` threshold, and applies both to every device's
   capture sessions
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  The local launcher applies the same cap: it reads `[credentials.selection]` from
+  the resolved configuration of the launch (`ah_cli::agent::credential_selection::configured_selection`)
+  and builds its weights through the same library function as the proxy host
+  (`PolicyWeights::with_configured_cap`), so one configuration places a launch in
+  the same account at both sites (`MAS-CON1`, `MAS-INV7`). A cap of 0 is read as 1.
+  A `[credentials.selection]` table that does not parse is reported by name only
+  and read as the defaults (cap 2) at both sites.
+- **`[credentials.selection.overdue-boost]`** (`ah_config_types::llm_policy::OverdueBoostConfig`,
+  resolved by `ah_credentials::OverdueBoostSettings`; `MAS-AREQ7`,
+  [Credentials-Management.md § Expiry-weighted ordering](Credentials-Management.md))
+  sets the exponential overdue boost of the scored selection. Under
+  `agents.<agent>` (the agent's name, such as `claude`): `target` (`N`, a duration:
+  how far into the weekly window the account should be depleted; default 2 days),
+  `time-constant` (`τ`, a duration above zero; default **0.5 days**, chosen by the
+  operator on 2026-11-17) and `scale` (`B`, finite and positive; default the
+  dominant scale, and a `B` below the other score terms' spread is raised to just
+  above it so the boost still dominates). Under `accounts."<agent>:<name>"`:
+  `target` (`N` for that one account; its agent's `τ` and `B` still apply). A key
+  that names no agent or no `<agent>:<name>`, a `time-constant` of zero and a key
+  set twice are unusable. The proxy host and the local launcher read the same table
+  through the same library (`MAS-INV7`): an unusable table keeps the defaults at the
+  proxy host (a warning names the key) and refuses the launch at the local launcher,
+  naming the key.
+  **Deploy order.** Every table rejects unknown keys, so a proxy build that predates
+  this table rejects `overdue-boost` as an unknown field and drops the whole
+  `[credentials.selection]` table, including `max-concurrent-per-account`, falling
+  back to a cap of 2. The table must not reach a machine before the proxy build that
+  understands it.
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
   values and malformed strings are schema/deserialization errors. Its default is
@@ -3468,6 +3496,8 @@ kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profil
 ```
 
 Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
+
+`ca_cert_file` (optional, `ca-cert-file` accepted) names a PEM file holding the CA certificate the server's HTTPS endpoint is verified against **in addition to** the system roots (`~` is expanded). `ah login --bootstrap-token` writes it, to `<config dir>/certs/<name>.crt`, when it pinned a hub's internal TLS root (One-Click-Cloud-Launchers.md § "Mode 2"); a hand-written entry may name any CA file. The CLI registers the file when it loads the catalog and the daemon when it reads it, for the entry's `url` and each `fallback_urls` address, so the REST clients (`RestClient`, the session exchange and refresh, the fleet self-enroll mint) built for that origin trust it, and for no other origin. An unreadable or certificate-less file is logged and ignored: the connection then fails the TLS handshake instead of falling back to trusting anything. The fleet QUIC connection is unaffected: it authenticates with the hub's SVID CA, not with this certificate.
 
 `enroll = true` declares that this host's per-user daemon keeps the host signed in to the server and enrolled in its fleet, with no `ah login` (Self-Hosted-Fleet.md §3.2.1, _Headless enrollment through the per-user daemon_). It is valid only together with `auth_mode = "api_key"` and `api_key_file`: an entry that sets it beside an inline `api_key`, without `api_key_file`, with another `auth_mode`, or with a non-boolean value is reported by name (in the daemon log and as the `last_error` of the server's enrollment row in `ah login status`) and not honoured; the message never quotes a value. `enroll = false`, an absent key, and `enabled = false` declare nothing. A declaration is read from the system, managed and user layers only, never from a repository, workspace or environment layer, because it names a key file and a server to send the key to.
 

@@ -127,13 +127,15 @@ describe('TaskDetailsPageView over fake services', () => {
     expect(
       within(screen.getByTestId('task-details-status-bar')).getByTestId('task-details-handle'),
     ).toBeTruthy();
-    // The left sidebar's rows show the handles of the tree's own records (the stand-in's).
+    // The left sidebar's rows carry the handles of the tree's own records (the
+    // stand-in's) in the title's tooltip.
     await waitFor(() =>
       expect(
-        within(screen.getByTestId('task-details-task-list-panel')).getByTestId(
-          `sidebar-handle-${base.session.id}`,
-        ).textContent,
-      ).toBe('nixos-ci-bare-001:oauth2'),
+        within(screen.getByTestId('task-details-task-list-panel'))
+          .getByTestId(`sidebar-row-${base.session.id}`)
+          .querySelector('[data-row-title]')!
+          .getAttribute('title'),
+      ).toContain('nixos-ci-bare-001:oauth2'),
     );
     // The breadcrumb's current segment stays what it was.
     expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(

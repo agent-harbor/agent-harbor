@@ -69,7 +69,7 @@ export interface ActivityCardProps {
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
   /** Index in the timeline (used for alternating backgrounds) */
-  index?: number;
+  index?: number | undefined;
   /** Children content for the card body */
   children: JSX.Element;
   /** Callback when copy button is clicked */
@@ -78,6 +78,8 @@ export interface ActivityCardProps {
   onExpand?: ((expanded: boolean) => void) | undefined;
   /** Classes applied to the body while the card is collapsed */
   collapsedBodyClass?: string | undefined;
+  /** More of the header after the action label, e.g. a link to the fork that served a turn. */
+  meta?: JSX.Element;
 }
 
 // =============================================================================
@@ -235,12 +237,18 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               </>
             }
           >
-            <span class="min-w-0 text-xs font-semibold text-primary break-words">
+            <span
+              class="min-w-0 text-xs font-semibold text-primary break-words"
+              data-testid="card-sender"
+            >
               {props.senderName}
             </span>
             <Show when={props.actionLabel}>
               <span class="text-muted/50 text-[10px]">·</span>
               <span class="min-w-0 text-[10px] text-muted/50 break-words">{props.actionLabel}</span>
+            </Show>
+            <Show when={props.meta}>
+              <span class="min-w-0 text-[10px] text-muted">{props.meta}</span>
             </Show>
           </Show>
         </div>

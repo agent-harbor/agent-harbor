@@ -123,7 +123,7 @@ test.describe('AQA M6 — inbox-on-stop', () => {
 
     // A coding session opens on its native terminal (the WebUI terminal
     // bridge); the inline card is on the Activity tab.
-    await page.getByRole('tab', { name: 'Rich Text' }).click();
+    await page.getByRole('tab', { name: 'GUI' }).click();
     // Answer the single-choice question on its inline card.
     const card = page.locator('[data-testid="agent-question-card"]:visible').first();
     await expect(card).toContainText('Which database should the module use?');
