@@ -1512,7 +1512,7 @@ request, which is such an item.
 
 ## The conversation-kind router
 
-☐ Proposed (operator, 2026-11-18). The operator: "By default the messages sent
+Decided (operator, 2026-11-18; the details below decided 2026-11-19). The operator: "By default the messages sent
 to the new conversation input box are first router through the simple cheap
 model that decides whether this is a manager conversation or a web chat (this is
 already specified I think, with the trigger words that can force a mode, etc)."
@@ -1537,19 +1537,19 @@ model): **Manager conversation** (anything about the workspace, its repositories
 sessions, plans or the fleet, or that asks for work to be done) or **web chat**
 (a self-contained question for a web chat service, run as `ah ask` /
 [`ah chat`](CLI/chat.md#ah-chat) runs it). The call sees the message and a
-fixed list of the workspace's repository and initiative names, nothing else. It
+fixed list of the workspace's repository and active branch names, nothing else. It
 returns its choice within `[router] timeout` (2 seconds) or the message goes to
 the Manager. When the model is unsure, or the call fails, the message goes to a
 **Manager conversation**: the Manager can hand a pure question to web chat,
 while the reverse loses the workspace's context. The timeout, its value, this
-Manager fallback and the `[router]` keys are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator). The choice and its reason are
+Manager fallback and the `[router]` keys are decided (operator, 2026-11-19). The choice and its reason are
 recorded on the new conversation and shown with it.
 
 ### CKR-AREQ2: Trigger words force a mode
 
 A trigger word at the very start of the message skips the router. The operator
 said trigger words exist ("with the trigger words that can force a mode") but no
-spec named any; the words below are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator), open for the operator:
+spec named any; the words below were decided on 2026-11-19 (operator, Q16):
 
 | Trigger                                                                                                                  | Forces                                              | Removed from the message                 |
 | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |

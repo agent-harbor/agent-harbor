@@ -198,16 +198,15 @@ DESCRIPTION
 
 ## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
 
-☐ Proposed (operator, 2026-11-18: "When I say that the manager is given tools to
+Decided (operator, 2026-11-18: "When I say that the manager is given tools to
 do something, I typically mean having suitable `ah agent` commands and having
-corresponding instructions how to use them."). The requirements are
-[Manager-Agent.md → FM-AREQ41..FM-AREQ49](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
+corresponding instructions how to use them."; details accepted 2026-11-19). The
+requirements are [Manager-Agent.md → FM-AREQ41..FM-AREQ50](../Manager-Agent.md#fm-areq45-the-manager-can-start-conversations);
 this section owns the commands' syntax. They run inside a session. A
 Manager-only command is refused with exit 2, naming the reason, unless
 `AH_SESSION_ID` names a session whose task carries the `ah.manager.role` label
 (the label every Manager session's task carries:
-[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler));
-this gate is ☐ Proposed (from the ux-ledger implementation, not the operator).
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
 Every command takes `--json`.
 
 ### ah agent conversation
@@ -239,35 +238,43 @@ ah agent conversation current
   the fresh fork of a continuation, never an event fork. `--turns` keeps the
   last N.
 - `current` prints the conversation the calling fork is serving, if any.
-- `reopen` and `current` are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator); the operator asked
-  for starting and settling.
 - Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
   subcommand except `list` and `show`.
-- `reply` and `start --why` are ☐ Proposed (from the ux-ledger implementation, not the operator), as built on the
-  ux-ledger track (nixos-ci-bare-002:ux-ledger, 2026-11-18).
 
 ### ah agent areq
 
 ```text
-ah agent areq propose --repo <REPO> --spec <PATH> [--namespace <NS>] --title <TITLE>
-                      (--text <TEXT>|--text-file <FILE>) [--origin <TEXT>]
-ah agent areq track <ID|PROPOSAL> [--initiative <NAME>] [--milestone <FILE>#<ID>]...
-                    [--session <ALIAS|ID>]... [--remove]
-ah agent areq withdraw <PROPOSAL> [--reason <TEXT>]
-ah agent areq list [--stage <STAGE>]... [--undelivered] [--stuck] [--repo <REPO>]
-ah agent areq show <ID|PROPOSAL>
+ah agent areq propose --repo <REPO> --spec <PATH> [--branch <BRANCH>] [--namespace <NS>]
+                      --title <TITLE> (--text <TEXT>|--text-file <FILE>) --origin <TEXT>
+                      [--status proposed|approved]
+ah agent areq track <ID> [--milestone <FILE>#<ID>]... [--session <ALIAS|ID>]... [--remove]
+ah agent areq withdraw <ID> [--reason <TEXT>]
+ah agent areq list [--stage <STAGE>]... [--undelivered] [--stuck] [--approved-by-policy]
+                   [--repo <REPO>] [--branch <BRANCH>]
+ah agent areq show <ID>
 ```
 
-- `propose` writes a proposal record (`FM-AREQ41`, `FM-AREQ43`) attributed to
-  the calling conversation; it is in the ledger, and in every session's changes
-  sidebar, when the command returns.
-- `track` sets the record's `:INITIATIVE:`, `:MILESTONES:` and `:SESSIONS:`
-  (`FM-AREQ43`); `--remove` removes the named values.
-- `withdraw` retracts the caller's own proposal (stage `withdrawn`).
+- `propose` writes the card into the governing spec file (`FM-AREQ41`): on
+  `--branch` (default: the repository's agentic mainline; any other branch must
+  be an active branch), with the next free number of its namespace, an
+  `Origin:` line naming the calling conversation and `--origin` (the
+  operator's words), and the status the approval policy allows (`FM-AREQ50`):
+  `--status approved` is refused under `manual` and is written
+  `[status:approved by policy:<value>] [origin:agent]
+[approved-by:policy:<value>]`. It commits and pushes the edit the way the
+  branch takes spec edits (the landing queue, or a pull request to `latest`),
+  appends a journal entry naming the policy, and prints the id. The AREQ is in
+  the ledger once the edit is pushed.
+- `track` appends a journal entry naming the AREQ and the milestones or
+  sessions that no file names yet (`FM-AREQ43`); `--remove` records that they
+  no longer work on it.
+- `withdraw` writes `[status:withdrawn]` and the reason on the caller's own
+  proposed card.
 - `list` and `show` print the ledger (`FM-AREQ40`, `FM-AREQ44`) and are also
   allowed outside a Manager session, read-only.
-- There is no `approve`: approval is the operator's, from the changes sidebar or
-  `POST /api/v1/areqs/{id}/approve`.
+- There is no `approve`: an agent approves only by writing a card under the
+  approval policy (`propose --status approved`); the operator approves from the
+  changes sidebar or `POST /api/v1/areqs/{key}/approve`.
 
 ---
 

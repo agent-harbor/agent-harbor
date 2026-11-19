@@ -330,7 +330,11 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   `{{GOVERNED_REPOS}}` and `{{SPEC_ROOT}}`; the workspace Manager behavior paths (`AGENTS.md`,
   `.ah/manager/*.md`, `.ah/autonomy.md`); the current host identifier `{{HOSTNAME}}` and
   `.ah/host-memory/{{HOSTNAME}}.md` path; the distillation governance policy
-  (`post-hoc-review` vs. `require-approval`).
+  (`post-hoc-review` vs. `require-approval`), and, for AREQs, the approval
+  policy (`[areq-ledger] approval`), the user's expertise profile
+  (`.ah/memory/expertise.md`) and the org roles, which together decide each
+  card's status, provenance and approver
+  ([Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)).
 - **Desired outcome.** Evaluate whether the operator's message contains durable statements not
   yet captured in:
   1. **Authoritative Requirements (`AREQs`)** of the involved projects
