@@ -21,6 +21,9 @@ use std::{
     time::Duration,
 };
 
+use ah_rest_api_contract::tray_traffic::{
+    TRAY_ACTIVITY_PATH, TRAY_CLIENT_HEADER, TRAY_CLIENT_VALUE,
+};
 use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 
@@ -40,7 +43,7 @@ const REFUSED_DELAY: Duration = Duration::from_secs(60);
 /// The daemon sends a keep-alive every 15s; silence well past that means the
 /// connection is gone.
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
-const TOKENS_PATH: &str = "/api/v1/metrics/tokens";
+const TOKENS_PATH: &str = TRAY_ACTIVITY_PATH;
 
 /// Wire shape of one frame (`crates/ah-rest-server/src/tray_metrics.rs`).
 #[derive(Debug, Deserialize)]
@@ -195,7 +198,8 @@ fn open_get(
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: {accept}\r\n\
-         Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+         Cache-Control: no-cache\r\n{TRAY_CLIENT_HEADER}: {TRAY_CLIENT_VALUE}\r\n\
+         Connection: close\r\n\r\n"
     )?;
 
     let mut reader = BufReader::new(stream);
