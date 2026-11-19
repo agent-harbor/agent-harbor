@@ -562,11 +562,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             onSubmit={text => {
               void managerFollowup.submitManagerInstruction(text);
             }}
-            onStop={() => console.log('[TaskDetails] Stop Manager')}
-            showModelSelector={true}
-            selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
-            onModelsChange={s => console.log('Manager models:', s)}
-            contextUsagePercent={28}
             placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
             registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
             submissionState={
