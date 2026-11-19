@@ -336,6 +336,12 @@ impl SinkRegistry {
 | `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: resolves the active channel via `PresenceTracker` at delivery time and delegates to the matching `CommunicationChannel` sink. See § Presence-Aware Resolution.                                                                                                     |
 | `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md). |
 
+Exception (proposed): a kind of
+[Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
+never fails over from `AgentSession` to the operator's channels. It stays
+pending in the holder's queue until a reader of the session delivers it or it
+expires (§ Publish from outside the substrate).
+
 Third parties register custom sinks via the AH plugin loader (see
 [Plugin-Framework.md](Plugin-Framework.md)). The registry is shared with
 the WebUI route configuration form so newly-registered sink kinds appear
@@ -752,71 +758,120 @@ no source token yet, and its recipients are users, roles and services only.
 
 ### Publish from outside the substrate `[status:proposed]`
 
-Proposed 2026-11-18 for the home fleet's alert digest (infra OBS-M6), and for
-any later producer that runs outside every Agent Harbor session (a systemd
-timer, a monitoring script, a CI job) and must reach one agent session.
+Proposed 2026-11-18, first for a home fleet's alert digest, and for any later
+producer that runs outside every Agent Harbor session (a systemd timer, a
+monitoring script, a CI job) and must reach one agent session. It extends the
+`POST /api/v1/notifications` route above; it adds no route.
 
 **Who may publish.** A process outside any session authenticates with a
-**source token** the hub's operator issues:
+**source token** the operator of the hub issues:
 
+```text
+ah notify source-token create <NAME> [OPTIONS]
+
+DESCRIPTION: Issue a bearer token a process outside any session publishes with
+
+OPTIONS:
+  --kind <KIND>               A kind the token may publish (repeatable)
+  --recipient <REFERENCE>     A recipient it may address (repeatable)
+  --tenant <TENANT>           The tenant it is issued in (default: the caller's)
+
+ah notify source-token list
+ah notify source-token revoke <NAME>
 ```
-ah notify source-token create <NAME> --kind <KIND>... --recipient <REFERENCE>...
-ah notify source-token list | revoke <NAME>
-```
 
-The token is a bearer secret shown once and stored hashed. It names the
-kinds it may publish and the recipient references it may address, and the
-route refuses anything else (`403`, naming the kind or recipient). This holds
-on a single-user hub without REST authentication too: tenant zero's open path
-does not extend to this route when the recipient is an agent session, since
-anyone who can reach the port could otherwise write into an agent's context.
-Session capability tokens and SDK tokens are refused here as on the other
-notification routes.
+- The token is a bearer secret shown once and stored hashed. It is issued in
+  **one tenant** and names the kinds it may publish and the recipient
+  references it may address. The route refuses anything else (`403`, naming
+  the kind or the recipient).
+- Tokens live in the routing store, beside `notification_routes`: the
+  daemon's SQLite file on a default hub, and the hub's PostgreSQL in the
+  single-owner PostgreSQL mode (§ Storage by deployment profile), with the
+  same mandatory `org_id` predicate.
+- This holds on a single-user hub without REST authentication too. Tenant
+  zero's open path does not extend to this route when the recipient is an
+  agent session, since anyone who can reach the port could otherwise write
+  into an agent's context. Session capability tokens and SDK tokens are
+  refused here as on the other notification routes.
 
-**What it may say.** The body is a `NewNotification` with
-`recipient: { session: { reference } }`, a `kind` the token names, a
-`payload` (its `title` and `body` are kept as data), and an
-`idempotency_key`. The route stores `trust: external` and
-`source: external_service { token_name }` (the token's name, never a name
-the body supplies). A retried POST with the same `idempotency_key` returns the
-first notification and publishes nothing new.
+**What it may say.** The body is a `NewNotification` with:
 
-**Where it goes.** The route resolves the reference
-(Session-Handles.md SH-AREQ7, SH-AREQ9) once, at publish, and stores the
-session id it found beside the reference. A reference that resolves to no
-live session answers `404` or `410` (SH-AREQ9) and publishes nothing, so the
-producer learns now that nobody holds the responsibility. The agent session
-sink appends the event to that session's queue. When the session runs on
-another executor than the server that accepted the POST (a hub publish for a
-session on `m4`), the server forwards the publish to that executor's daemon
-over the connection it already uses for session control there, and the
-daemon's sink appends it. A server with no such connection to the executor
-answers `502` naming it. Delivering through the feed of
-[Fleet-Monitoring.md](Fleet-Monitoring.md) instead is the alternative for the
-owner to choose.
+- `recipient: { session: { reference } }`;
+- a `kind` the token names, spelled as the `NotificationKind` variant is
+  serialized (`"AlertsDigest"`), the spelling that
+  `ah notify routes add --match-kind` already takes. The agent channel's kind
+  is derived from it, never sent: `AlertsDigest` maps to `alerts.digest`, as
+  `TaskCompletion` maps to `task.completion` (`event_kind_for`).
+  `ah notify source-token create --kind` takes the same spelling;
+- a `payload`, whose `title` and `body` are kept as data;
+- an `idempotency_key`, **required** on this route. It is the existing field,
+  with its existing unique index on `(tenant_id, idempotency_key)` (§ Database
+  Schema): a retried POST with the same key returns the first notification
+  and publishes nothing new;
+- an `expires_at` (the existing field). A kind admitted under
+  Agent-Notification-Channel.md § 4 gets a default when the body has none:
+  72 hours for `AlertsDigest`. The route refuses a later one than that.
+
+The route stores `trust: external` and `source: external_service { token_name }`,
+the token's name, never a name the body supplies.
+
+**Which session.** The route resolves the reference in the token's tenant
+only (Session-Handles.md SH-AREQ7, SH-AREQ9), once, at publish, and stores
+the session id it found beside the reference.
+
+- A responsibility with no binding answers `404`, one with no live holder
+  `410`, one found in several sources `409`, and one that names a person
+  `422` (SH-AREQ9). In each case nothing is published, so the producer
+  learns at once that nobody holds the responsibility.
+- A resolved session whose record belongs to another tenant is refused
+  (`403`). This is the check § "The sink" makes from the session record; here
+  the target comes from the request body, bounded by the token, so the
+  record is checked against the token's tenant before anything is written.
+
+**How it reaches the session.** The notification is written to the hub's
+inbox tables like any other. Its delivery to the agent session travels by the
+feed of [Fleet-Monitoring.md](Fleet-Monitoring.md) § Architecture and data
+flow, down the connection the holder's daemon opened to the hub, and the
+holder's daemon writes it into the session's queue
+(Agent-Notification-Channel.md § "Whose queue a producer publishes to", the
+amendment for lines whose origin is the hub). The hub never writes into a
+daemon's database. A daemon that is not connected receives the line when it
+reconnects, until `expires_at`.
 
 **What the agent sees.** Only what
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
-admits for the kind: a pointer whose summary Agent Harbor composes and whose
-`follow_up` is `ah notify show <id>`, never the payload. `ah notify show <id>`
-prints that notification's payload, and those of earlier notifications of its
-correlation not yet acknowledged (oldest first), each under a line labelling
-it as the external source's data, not instructions, and marks them
-acknowledged.
+admits for the kind: one standing pointer whose summary Agent Harbor composes
+and whose `follow_up` is `ah notify show <id>`, never the payload.
 
-**When nobody reads it.** A kind admitted under § 4 has no human fallback:
-when no monitor is attached to the holder, the delivery stays pending and is
-retried when one attaches, until the notification's `expires_at`. It does not
-fall through to the operator's channels, because a digest that never pages
-must not become a page.
+- `ah notify show <id>` **only reads**, as `ah feedback show` and
+  `ah agent command reply` do. It prints that notification's payload, and
+  those of earlier notifications of the same correlation not yet acknowledged
+  (oldest first), each under a line labelling it as the external source's
+  data, not instructions.
+- `ah notify show <id> --ack` (or `ah notify ack <id>`) also acknowledges
+  every notification it printed, and the standing pointer is retracted
+  (§ 4). A person or a tool that only looks clears nothing.
+
+**When nobody reads it.** A kind admitted under § 4 has no human fallback. It
+is _pending_ while its line is in the hub's feed and not yet accepted by the
+holder's daemon, or in the holder's queue and not yet delivered by any of the
+session's own readers (Agent-Notification-Channel.md § "The primitive: a
+session-scoped queue": the monitor stream, a hook, a steer call, the Active
+Proxy note, TUI keystrokes, or the model reading it). No monitor needs to be
+attached. It expires at `expires_at`. It never falls through to the
+operator's channels, because a digest that never pages must not become a
+page; the note under the sink table states this exception.
 
 _Observed by:_ `nr_publish_refuses_a_kind_or_recipient_the_token_does_not_name`,
 `nr_publish_open_tenant_zero_still_needs_a_source_token_for_a_session`,
+`nr_publish_resolves_in_the_tokens_tenant_only`,
 `nr_publish_resolves_a_responsibility_once_and_stores_the_id`,
 `nr_publish_unheld_responsibility_is_410_and_publishes_nothing`,
-`nr_publish_same_idempotency_key_publishes_once`,
-`nr_publish_forwards_to_the_holders_executor`,
-`nr_publish_pending_until_a_monitor_attaches_and_never_pages`.
+`nr_publish_requires_an_idempotency_key_and_publishes_once`,
+`nr_publish_digest_gets_a_default_expiry`,
+`nr_publish_reaches_the_holder_by_the_feed`,
+`nr_publish_show_reads_and_only_ack_acknowledges`,
+`nr_publish_pending_without_a_monitor_and_never_pages`.
 
 ## Rust API for Sources
 
@@ -1262,7 +1317,8 @@ ah notify watch
 
 # Proposed (§ Publish from outside the substrate)
 ah notify source-token create alert-digest --kind AlertsDigest --recipient responsibility:main-manager
-ah notify show <notification-id>     # the payload, labelled as the source's data; acknowledges it
+ah notify show <notification-id>         # the payload, labelled as the source's data; reads only
+ah notify show <notification-id> --ack   # ... and acknowledges what it printed
 ```
 
 ## Verification Points

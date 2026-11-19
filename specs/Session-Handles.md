@@ -164,10 +164,13 @@ Every `SESSION_ID` argument (CLI/session.md) and every `{id}` path parameter
 of the REST session routes accepts, in this order:
 
 1. an exact session id;
-2. a full handle `<qualifier>:<name>`;
-3. a short handle `@<name>`, or a bare name that contains `@`, matched
+2. a responsibility, `responsibility:<label>` (SH-AREQ9; proposed). The
+   prefix is reserved, so this step comes before full handles and is never
+   read as one;
+3. a full handle `<qualifier>:<name>`;
+4. a short handle `@<name>`, or a bare name that contains `@`, matched
    against the scopes the caller can see;
-4. an id prefix, as § Session id prefixes already specifies.
+5. an id prefix, as § Session id prefixes already specifies.
 
 The hub resolves the reference, through
 `GET /api/v1/sessions/resolve?ref=<reference>`, and the `{id}` routes resolve
@@ -181,7 +184,10 @@ failure (`500`). A reference that names more than one live session is
 **ambiguous**. The route answers `409` with every candidate's full handle and
 id, and the CLI prints that list and exits with an error. A handle with no
 live holder resolves to the session that held it last, flagged as
-superseded.
+superseded. A responsibility is the exception: it names whoever holds the
+duty now, so one whose bound handle has no live holder answers `410` with the
+last holder's id and handle, and never resolves to that ended session
+(SH-AREQ9).
 
 _Why:_ these are "the identifiers that are quoted by agents in the output
 text"; a link or a command given one must reach the same session.
@@ -212,21 +218,43 @@ nobody rebinds anything.
   operator (a tenant administrator on a multi-tenant server). It can also be
   declared in the hub's configuration, under
   `[session-directory.responsibilities]` (`main-manager = "m4:main-manager"`).
-  A label is bound to at most one handle in a tenant.
-- `responsibility:<LABEL>` is accepted wherever SH-AREQ7 accepts a session
-  reference, and `GET /api/v1/sessions/resolve?ref=responsibility:<LABEL>`
-  answers the session that holds the bound handle now. A label with no
-  binding answers `404`. A bound handle whose holder has ended answers `410`
-  with the last holder's id and handle, never that ended session as if it
-  were live.
-- `ah session show` prints `Responsible for: <LABEL>, ...` on the holder,
-  `ah session responsibility list` prints every binding with its handle and
-  the live holder or `none`, and the REST `Session` carries
-  `responsibilities: [<LABEL>]`.
-- This is the explicit directory entry that
+  Bindings are per tenant.
+- **One handle per label.** A label is bound to at most one handle in a
+  tenant, so it names at most one live session. A rota, or a pool of holders
+  among which one is chosen, is out of scope.
+- **Resolution.** `responsibility:<LABEL>` is accepted wherever SH-AREQ7
+  accepts a session reference (its step 2), and
+  `GET /api/v1/sessions/resolve?ref=responsibility:<LABEL>` answers the
+  session that holds the bound handle now. A label with no binding answers
+  `404`. A bound handle with no live holder answers `410` with the last
+  holder's id and handle (the exception SH-AREQ7 states).
+- **The prefix is reserved.** `responsibility` is never a qualifier: a
+  workspace, project or organization slug `responsibility` is refused when it
+  is created, and a device whose folded name is `responsibility` gets the
+  qualifier `host-responsibility`. So `responsibility:<LABEL>` is never read
+  as a full handle (SH-AREQ7 step 3).
+- **One label, several sources.**
   [Cross-Agent-Messaging.md](Cross-Agent-Messaging.md#the-recipient-directory-and-addressing)
-  names as a source of `by_responsibility { label }`, and that descriptor
-  resolves through it.
+  lists four sources for `by_responsibility { label }`: a Delegated Agent's
+  `purpose`, a Scheduled-Task's owner role, `org.toml` for people, and an
+  explicit directory entry. This binding is the explicit directory entry.
+  When the same label is found in more than one source, resolution answers
+  `409` with every candidate (its source, and the session's handle and id or
+  the person), as SH-AREQ7 does for an ambiguous handle, and resolves nothing.
+  `responsibility:<LABEL>` names a session or nothing: a label that resolves
+  only to a person answers `422` ("names a person, not a session"). A kind
+  that only a session may receive is refused for it (Agent-Notification-Channel.md
+  § 4).
+- **The bare label.** `ah agent command message <LABEL>` (Cross-Agent-Messaging)
+  keeps its descriptor rules: a bare label is `by_responsibility`, resolved
+  across all four sources, and may reach a person. `responsibility:<LABEL>`
+  there resolves the same way, then refuses a person as above. Elsewhere,
+  only the prefixed form is a session reference; a bare word is resolved by
+  the other steps of SH-AREQ7.
+- **Display.** `ah session show` prints `Responsible for: <LABEL>, ...` on
+  the holder, `ah session responsibility list` prints every binding with its
+  handle and its live holder (SH-AREQ10), and the REST `Session` carries
+  `responsibilities: [<LABEL>]`.
 
 _Why:_ the operator, 2026-11-17, on delivering alerts to the home fleet's main
 manager: "The notification system intended for reaching agents in the
@@ -237,25 +265,32 @@ the manager moves to another window or host. The binding says which session
 it is, in one place the operator controls.
 _Observed by:_ `sh_areq9_binding_follows_the_handle_to_its_replacement`,
 `sh_areq9_unbound_label_is_404_and_ended_holder_is_410`,
+`sh_areq9_prefix_is_never_a_qualifier`,
+`sh_areq9_label_in_two_sources_is_409_with_candidates`,
+`sh_areq9_label_naming_a_person_is_not_a_session`,
 `sh_areq9_show_and_list_print_responsibilities`.
 
-### SH-AREQ10: The holder of a responsibility is on the hub `[status:proposed]`
+### SH-AREQ10: A binding without a live holder says so `[status:proposed]`
 
-A session whose handle is bound to a responsibility is registered with the
-hub for as long as it is live, and its record says so. When the daemon of the
-holder's machine cannot register it, or loses the registration, it retries,
-and `ah session responsibility list` marks the binding `unregistered since
-<time>` with the daemon's last error, rather than showing an ended earlier
-holder as the holder.
+`ah session responsibility list` (and the REST binding listing) shows, for
+each binding, its live holder, or `no live holder` with what the hub knows:
+the last holder's handle and id, the time it ended, and that no newer session
+has registered with the handle since. It never shows an ended holder as the
+holder.
+
+Registering the holder is not this requirement's: AD-AREQ6 already requires a
+daemon to register every live session with the hub, and a holder that is
+missing is a defect in that rule
+(`issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org`).
+The hub cannot know why a daemon that never reached it did not register; it
+reports only what it has.
 
 _Why:_ on 2026-11-18 the hub's only record named `m4:main-manager` had ended
 on 2026-11-17 at 15:07Z (`agent exited with status 129 (SIGHUP)`), while the
 main manager kept running in that window on `m4` and was absent from all
-6047 sessions the hub listed. Without its registration no hub-side producer
-can reach it, and nothing said so. The same gap is recorded for other hosts
-in `issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org`.
-_Observed by:_ `sh_areq10_relaunched_holder_registers_and_takes_the_handle`,
-`sh_areq10_unregistered_holder_is_reported_not_hidden`.
+6047 sessions the hub listed. A producer addressing the responsibility would
+otherwise get no answer it could act on, and the operator nothing to look at.
+_Observed by:_ `sh_areq10_binding_without_a_live_holder_names_the_last_one`.
 
 ## Interfaces
 
@@ -275,7 +310,7 @@ ah session list --manager <MANAGER>    Sessions whose name ends in @<MANAGER>
 
 ah session responsibility bind <LABEL> <HANDLE>    Bind a responsibility to a handle (SH-AREQ9)
 ah session responsibility unbind <LABEL>
-ah session responsibility list                     Bindings, their live holders, unregistered holders (SH-AREQ10)
+ah session responsibility list                     Bindings and their live holders, or the last one (SH-AREQ10)
 ```
 
 For the home fleet the operator binds `main-manager` to the main manager's
