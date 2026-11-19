@@ -3,19 +3,23 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The bottom of a page is ONE row (the operator, 2026-11-19: "the status bar
- * should be a single row") of three groups, as before the merge: the New
- * conversation hint at the left, the shortcuts in the middle, the page's
- * status bar (its chips and the inbox) at the right. As the window narrows
- * the page's chips go first, then the shortcuts, then the hint; the inbox stays.
+ * should be a single row"). At the left the global group: the inbox's bell and
+ * Next in inbox, New conversation and All shortcuts (the operator, 2026-11-19:
+ * "important global shortcuts go to the left, changing contextual shortcuts go
+ * to the right"); right-aligned the page's chips and the hints of the focused
+ * element. Every shortcut shown is a button that runs its registry entry.
  */
 
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSignal } from 'solid-js';
 
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { StorybookProviders } from '../../../stories/MockProviders';
+import { DraftContext, useDrafts } from '../../../contexts/DraftContext';
+import { FocusContext, useFocus } from '../../../contexts/FocusContext';
+import type { FocusState } from '../../../state/types';
 import { FakeInboxProvider, storyInboxItems } from '../../../stories/fixtures/inbox';
 import { StatusBarInbox } from '../../common/InboxNavigation';
 import { inboxStepForKey } from '../../../contexts/InboxContext';
@@ -57,7 +61,7 @@ function renderFrame(active: () => boolean = () => true) {
 }
 
 describe('the app frame and a page status bar', () => {
-  it("draws the page bar as the footer's right group: hint, shortcuts, then chips and inbox", async () => {
+  it('puts the bell and the global shortcuts at the left, the hints right-aligned', async () => {
     renderFrame();
     const footer = await screen.findByTestId('app-footer');
     const bar = await screen.findByTestId('the-status-bar');
@@ -65,31 +69,60 @@ describe('the app frame and a page status bar', () => {
     expect(screen.getByTestId('page').contains(bar)).toBe(false);
     expect(footer.hasAttribute('data-page-bar')).toBe(true);
     expect(footer.className).toContain('h-8');
-    // Three groups: the middle one centred between two equal sides.
-    expect(footer.className).toContain('grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]');
+    // One row that never wraps.
+    expect(footer.className.split(/\s+/)).toEqual(
+      expect.arrayContaining(['flex', 'flex-nowrap', 'whitespace-nowrap', 'overflow-hidden']),
+    );
     const left = screen.getByTestId('app-footer-left');
-    const middle = screen.getByTestId('app-footer-middle');
     const right = screen.getByTestId('app-footer-right');
-    expect([...footer.children]).toEqual([left, middle, right]);
-    expect(left.textContent).toContain('New conversation');
-    // The session's chips are the left group's, after the hint.
+    expect([...footer.children].slice(0, 2)).toEqual([left, right]);
+    // Left, in order: the bell, Next in inbox, New conversation, All shortcuts.
+    const order = [
+      'input-required-trigger',
+      'inbox-next',
+      'shortcut-new-conversation',
+      'shortcut-all-shortcuts',
+    ].map(id => screen.getByTestId(id));
+    for (const el of order) expect(left.contains(el)).toBe(true);
+    for (let i = 1; i < order.length; i += 1) {
+      expect(
+        order[i - 1]!.compareDocumentPosition(order[i]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(screen.getByTestId('inbox-next').textContent).toBe('Alt+]Next in inbox');
+    expect(screen.getByTestId('shortcut-new-conversation').textContent).toBe(
+      'Ctrl+NNew conversation',
+    );
+    expect(screen.getByTestId('shortcut-all-shortcuts').textContent).toBe('Ctrl+?All shortcuts');
+    // The session's chips follow the global group.
     expect(left.contains(screen.getByTestId('chip-start'))).toBe(true);
-    expect(middle.textContent).toContain('Navigate');
-    expect(right.contains(bar)).toBe(true);
-    const trailing = screen.getByTestId('page-status-bar-trailing');
-    expect(trailing.contains(screen.getByTestId('inbox'))).toBe(true);
+    // Right-aligned: the page's other chips, then the hints of the focused element.
+    const context = screen.getByTestId('app-footer-context');
+    expect(right.contains(context)).toBe(true);
+    expect(right.className).toContain('justify-end');
+    expect(context.textContent).toContain('Navigate');
+    expect(context.textContent).not.toContain('All shortcuts');
+    expect(right.contains(screen.getByTestId('chip-end'))).toBe(true);
+    // No "Your input needed:" text and no Prev.
+    expect(footer.textContent).not.toContain('input needed');
+    expect(screen.queryByTestId('inbox-prev')).toBeNull();
   });
 
-  it('hides the chips first, then the shortcuts, then the hint, and never the inbox', async () => {
+  it('drops the hints first, then New conversation, then All shortcuts; the bell and Next stay', async () => {
     renderFrame();
     await screen.findByTestId('app-footer');
     expect(screen.getByTestId('page-status-bar-start').className).toContain('hidden 2xl:flex');
     expect(screen.getByTestId('chip-end').parentElement!.className).toContain('hidden xl:flex');
-    expect(screen.getByTestId('app-footer-middle').className).toContain('lg:flex');
-    expect(screen.getByTestId('app-footer-left').querySelector('button')!.className).toContain(
-      'hidden md:block',
+    expect(screen.getByTestId('app-footer-context').className).toContain('hidden');
+    expect(screen.getByTestId('app-footer-context').className).toContain('lg:flex');
+    expect(screen.getByTestId('shortcut-new-conversation').className).toContain(
+      'hidden md:inline-flex',
+    );
+    expect(screen.getByTestId('shortcut-all-shortcuts').className).toContain(
+      'hidden sm:inline-flex',
     );
     expect(screen.getByTestId('page-status-bar-trailing').className).not.toContain('hidden');
+    expect(screen.getByTestId('inbox-next').className).not.toContain('hidden');
   });
 
   it('takes only the bar of the page on screen (a warm page draws none)', async () => {
@@ -103,43 +136,21 @@ describe('the app frame and a page status bar', () => {
 });
 
 describe("the status bar's inbox", () => {
-  it('reads "Your input needed: [bell N] Alt+[ [Prev] [Next] Alt+]" (the operator, 2026-11-19)', async () => {
+  it('reads "[bell N] Alt+] Next in inbox" (the operator, 2026-11-19)', async () => {
     renderFrame();
     const group = await screen.findByTestId('inbox-navigation');
     const parts = [...group.querySelectorAll('[data-testid]')]
       .map(el => el.getAttribute('data-testid'))
-      .filter(id =>
-        [
-          'inbox-label',
-          'input-required-trigger',
-          'inbox-prev-key',
-          'inbox-prev',
-          'inbox-next',
-          'inbox-next-key',
-        ].includes(id!),
-      );
-    expect(parts).toEqual([
-      'inbox-label',
-      'input-required-trigger',
-      'inbox-prev-key',
-      'inbox-prev',
-      'inbox-next',
-      'inbox-next-key',
-    ]);
-    expect(screen.getByTestId('inbox-label').textContent).toBe('Your input needed:');
+      .filter(id => ['input-required-trigger', 'inbox-next'].includes(id!));
+    expect(parts).toEqual(['input-required-trigger', 'inbox-next']);
     expect(screen.getByTestId('input-required-count').textContent).toBe('2');
-    const prev = screen.getByTestId('inbox-prev');
     const next = screen.getByTestId('inbox-next');
-    expect(prev.textContent!.trim()).toBe('Prev');
-    expect(next.textContent!.trim()).toBe('Next');
-    // Visible buttons.
-    expect(prev.className.split(/\s+/)).toContain('border');
-    expect(next.className.split(/\s+/)).toContain('border');
-    expect(screen.getByTestId('inbox-prev-key').textContent).toBe('Alt+[');
-    expect(screen.getByTestId('inbox-next-key').textContent).toBe('Alt+]');
-    expect(screen.getByTestId('inbox-prev-key').className).toContain('font-bold');
-    expect(prev.getAttribute('aria-keyshortcuts')).toBe('Alt+[');
+    expect(next.tagName).toBe('BUTTON');
     expect(next.getAttribute('aria-keyshortcuts')).toBe('Alt+]');
+    expect(next.getAttribute('aria-label')).toBe('Next in inbox (Alt+])');
+    // The key before the label, bold, as every hint of the bar.
+    expect(next.firstElementChild!.textContent).toBe('Alt+]');
+    expect(next.firstElementChild!.className).toContain('font-bold');
   });
 
   it("the bell's number sits inside its button, never over a neighbour", async () => {
@@ -174,23 +185,22 @@ describe("the status bar's inbox", () => {
         </MemoryRouter>
       </StorybookProviders>
     ));
-    const prev = (await screen.findByTestId('inbox-prev')) as HTMLButtonElement;
-    const next = screen.getByTestId('inbox-next') as HTMLButtonElement;
+    const next = (await screen.findByTestId('inbox-next')) as HTMLButtonElement;
     const field = document.createElement('textarea');
     document.body.append(field);
     try {
       field.focus();
-      // Onto the first item, then the second: Prev opens, Next closes.
+      // Onto the first item, then the second (the last): Next is spent.
       fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
       const press = fireEvent.keyDown(field, { key: '‘', code: 'BracketRight', altKey: true });
       expect(press).toBe(false);
-      expect(prev.disabled).toBe(false);
       expect(next.disabled).toBe(true);
+      // Alt+[ steps back (no button, but the key stays): Next leads on again.
       fireEvent.keyDown(field, { key: '“', code: 'BracketLeft', altKey: true });
-      expect(prev.disabled).toBe(true);
+      expect(next.disabled).toBe(false);
       // A bare ] types: nothing steps and nothing is prevented.
       expect(fireEvent.keyDown(field, { key: ']', code: 'BracketRight' })).toBe(true);
-      expect(prev.disabled).toBe(true);
+      expect(next.disabled).toBe(false);
     } finally {
       field.remove();
     }
@@ -217,24 +227,146 @@ describe("the status bar's inbox by how many items wait", () => {
     ));
   };
 
-  it('none: "No input needed", the bell without a number, Prev and Next disabled', async () => {
+  it('none: the bell without a number, Next in inbox disabled', async () => {
     renderInbox(0);
-    expect((await screen.findByTestId('inbox-label')).textContent).toBe('No input needed');
+    await screen.findByTestId('inbox-navigation');
+    expect(screen.queryByTestId('inbox-label')).toBeNull();
     expect(screen.queryByTestId('input-required-count')).toBeNull();
-    expect((screen.getByTestId('inbox-prev') as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId('inbox-next') as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('one: "Your input needed:" and 1; Next walks to it', async () => {
+  it('one: the bell with 1; Next in inbox walks to it', async () => {
     renderInbox(1);
-    expect((await screen.findByTestId('inbox-label')).textContent).toBe('Your input needed:');
-    expect(screen.getByTestId('input-required-count').textContent).toBe('1');
-    expect((screen.getByTestId('inbox-next') as HTMLButtonElement).disabled).toBe(false);
+    expect((await screen.findByTestId('input-required-count')).textContent).toBe('1');
+    const next = screen.getByTestId('inbox-next') as HTMLButtonElement;
+    expect(next.disabled).toBe(false);
+    fireEvent.click(next);
+    expect(next.disabled).toBe(true);
   });
 
   it('twelve: the number is 12', async () => {
     renderInbox(12);
     expect((await screen.findByTestId('input-required-count')).textContent).toBe('12');
+  });
+});
+
+describe('every shortcut the status bar shows is a button that runs its registry entry', () => {
+  const renderWithFocus = (focusedElement: FocusState['focusedElement']) => {
+    const createDraft = vi.fn(async () => null);
+    const history = createMemoryHistory();
+    history.set({ value: '/tasks/t-1' });
+    const Inner = () => {
+      const drafts = useDrafts();
+      const focus = useFocus();
+      return (
+        <DraftContext.Provider value={{ ...drafts, createDraft }}>
+          <FocusContext.Provider
+            value={{
+              ...focus,
+              focusState: () => ({ focusedElement, focusedDraftAgentCount: 1 }) as FocusState,
+            }}
+          >
+            <FakeInboxProvider>
+              <AppFrame>
+                <PageStatusBar trailing={<StatusBarInbox />} />
+              </AppFrame>
+            </FakeInboxProvider>
+          </FocusContext.Provider>
+        </DraftContext.Provider>
+      );
+    };
+    render(() => (
+      <StorybookProviders>
+        <MemoryRouter history={history}>
+          <Route path="/tasks/:id" component={Inner} />
+        </MemoryRouter>
+      </StorybookProviders>
+    ));
+    return { createDraft };
+  };
+
+  const shownHints = (footer: HTMLElement) =>
+    [...footer.querySelectorAll<HTMLElement>('[data-shortcut]')].filter(
+      el => !el.closest('[data-testid="shortcut-help"]'),
+    );
+
+  it('each rendered hint is a <button> named by its action and its keys', async () => {
+    for (const context of ['none', 'session-card', 'draft-textarea'] as const) {
+      renderWithFocus(context);
+      const footer = await screen.findByTestId('app-footer');
+      const hints = shownHints(footer);
+      expect(hints.length).toBeGreaterThanOrEqual(4);
+      for (const hint of hints) {
+        expect(hint.tagName).toBe('BUTTON');
+        expect(hint.getAttribute('aria-label')).toMatch(/^.+ \(.+\)$/);
+        expect(hint.getAttribute('aria-keyshortcuts')).toBeTruthy();
+      }
+      // Nothing in the bar reads as a shortcut without being a button.
+      expect(footer.querySelectorAll('span[aria-label^="Keyboard shortcut"]').length).toBe(0);
+      cleanup();
+    }
+  });
+
+  it('New conversation and All shortcuts run what their keys run', async () => {
+    const { createDraft } = renderWithFocus('none');
+    fireEvent.click(await screen.findByTestId('shortcut-new-conversation'));
+    expect(createDraft).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(createDraft).toHaveBeenCalledTimes(2);
+
+    expect(screen.queryByTestId('shortcut-help')).toBeNull();
+    fireEvent.click(screen.getByTestId('shortcut-all-shortcuts'));
+    const help = screen.getByTestId('shortcut-help');
+    // The full list includes what the bar no longer shows: Alt+[ steps back.
+    expect(help.textContent).toContain('Previous in inbox');
+    expect(help.textContent).toContain('Alt+[');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('shortcut-help')).toBeNull();
+    fireEvent.keyDown(window, { key: '?', ctrlKey: true, shiftKey: true });
+    expect(screen.getByTestId('shortcut-help')).toBeTruthy();
+  });
+
+  it('a contextual hint presses its key on the focused element, and is disabled without one', async () => {
+    renderWithFocus('none');
+    const navigate = (await screen.findByTestId('shortcut-navigate')) as HTMLButtonElement;
+    expect(navigate.disabled).toBe(true);
+    const list = document.createElement('div');
+    list.tabIndex = 0;
+    document.body.append(list);
+    const keys: string[] = [];
+    list.addEventListener('keydown', event => keys.push(event.key));
+    try {
+      list.focus();
+      expect(navigate.disabled).toBe(false);
+      fireEvent.click(navigate);
+      fireEvent.click(screen.getByTestId('shortcut-enter'));
+      expect(keys).toEqual(['ArrowDown', 'Enter']);
+      expect(document.activeElement).toBe(list);
+    } finally {
+      list.remove();
+    }
+  });
+
+  it('Shift+Enter inserts a line break in the focused field and keeps its focus', async () => {
+    renderWithFocus('draft-textarea');
+    const newline = (await screen.findByTestId('shortcut-newline')) as HTMLButtonElement;
+    const field = document.createElement('textarea');
+    document.body.append(field);
+    try {
+      field.value = 'ab';
+      field.focus();
+      field.setSelectionRange(1, 1);
+      const inputs: string[] = [];
+      field.addEventListener('input', () => inputs.push(field.value));
+      // The mouse-down does not take the focus from the field.
+      expect(fireEvent.mouseDown(newline)).toBe(false);
+      fireEvent.click(newline);
+      expect(field.value).toBe('a\nb');
+      expect(inputs).toEqual(['a\nb']);
+      expect(document.activeElement).toBe(field);
+    } finally {
+      field.remove();
+    }
   });
 });
 

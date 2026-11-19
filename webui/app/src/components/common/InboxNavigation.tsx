@@ -24,11 +24,11 @@
  * took minutes); a failed read says why and offers a retry
  * (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
  *
- * The pages put it at the right end of their status bar (operator,
- * 2026-11-18: "Let's try placing the prev <inbox> next buttons in the bottom
- * status bar, right aligned"): `compact` fits the bar's one line, and
+ * The pages put it at the left edge of their status bar (the operator,
+ * 2026-11-19: "put the bell on the [left] edge of the status bar and show only
+ * few shortcuts that follow it"): `compact` fits the bar's one line, and
  * `placement="above"` opens the list upward, fixed to the viewport so the
- * bar (which scrolls sideways, and so clips) does not cut it, and no taller
+ * bar (which clips) does not cut it, from the bell's left edge, and no taller
  * than the room above the bar.
  */
 
@@ -39,6 +39,7 @@ import { inboxSessionLabel, liveExplanation } from '@agent-harbor/webui-shared/v
 import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
 import { InputRequiredIndicator } from './InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
+import { ShortcutButton } from '../layout/status-bar-shortcuts';
 
 /** Whether the browser runs on macOS (its keys read ⌥, not Alt). */
 const onMac = () =>
@@ -76,7 +77,7 @@ export function readStatusText(
     : { kind: 'loading', text };
 }
 
-/** The status bar's Prev and Next: visible buttons (the operator, 2026-11-19), the bar's 12 px text. */
+/** The status bar's own buttons (Retry): the bar's 12 px text. */
 const compactButtonClass = `h-5 rounded-md border border-bdr-interactive bg-surface-hover px-1.5 text-xs leading-none disabled:opacity-40 ${barIconToneClass()}`;
 
 /** The gap between the status bar and the list opened above it, and the list's margin from the viewport's edges. */
@@ -94,7 +95,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const inbox = useInbox();
   const [open, setOpen] = createSignal(false);
   // Above, the list is fixed to the viewport where the controls are when it opens.
-  const [anchor, setAnchor] = createSignal<{ bottom: number; right: number; maxHeight: number }>();
+  const [anchor, setAnchor] = createSignal<{ bottom: number; left: number; maxHeight: number }>();
   let root: HTMLDivElement | undefined;
   const above = () => props.placement === 'above';
   const button = () => (props.compact ? compactButtonClass : buttonClass);
@@ -103,7 +104,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
     const rect = root.getBoundingClientRect();
     setAnchor({
       bottom: Math.max(0, window.innerHeight - rect.top + LIST_GAP_PX),
-      right: Math.max(LIST_MARGIN_PX, window.innerWidth - rect.right),
+      left: Math.max(LIST_MARGIN_PX, rect.left),
       maxHeight: Math.max(120, rect.top - LIST_GAP_PX - LIST_MARGIN_PX),
     });
   };
@@ -114,7 +115,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
   const listStyle = (): JSX.CSSProperties | undefined => {
     const a = anchor();
     if (!above() || !a) return undefined;
-    return { bottom: `${a.bottom}px`, right: `${a.right}px`, 'max-height': `${a.maxHeight}px` };
+    return { bottom: `${a.bottom}px`, left: `${a.left}px`, 'max-height': `${a.maxHeight}px` };
   };
 
   onMount(() => {
@@ -184,7 +185,7 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
           </Show>
         );
         const waiting = () => inbox().items().length;
-        // In the status bar Prev and Next have nothing to walk while nothing waits.
+        // In the status bar Next has nothing to walk while nothing waits.
         const idle = () => props.compact === true && waiting() === 0;
         const prevButton = () => (
           <button
@@ -240,30 +241,24 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
                 </>
               }
             >
-              {/* The status bar's group (the operator, 2026-11-19): "Your input
-                  needed: [bell with number] [Prev] [Next]", the keys before Prev
-                  and after Next; "No input needed" when nothing waits. */}
-              <Show when={!status() || waiting() > 0}>
-                <span class="whitespace-nowrap text-secondary" data-testid="inbox-label">
-                  {waiting() > 0 ? 'Your input needed:' : 'No input needed'}
-                </span>
-              </Show>
+              {/* The status bar's group, at its left edge (the operator,
+                  2026-11-19): the bell with its count, then "⌥] Next in inbox"
+                  (Alt+] elsewhere), a button like every shortcut of the bar.
+                  Prev has no button; Alt+[ still steps back (All shortcuts
+                  lists it). */}
               {statusLine('bar')}
               {bell()}
-              <span
-                class="whitespace-nowrap font-mono font-bold text-secondary"
-                data-testid="inbox-prev-key"
-              >
-                {keyLabel('[')}
-              </span>
-              {prevButton()}
-              {nextButton()}
-              <span
-                class="whitespace-nowrap font-mono font-bold text-secondary"
-                data-testid="inbox-next-key"
-              >
-                {keyLabel(']')}
-              </span>
+              <ShortcutButton
+                shortcut={{
+                  id: 'next-in-inbox',
+                  keys: keyLabel(']'),
+                  ariaKeys: 'Alt+]',
+                  label: 'Next in inbox',
+                  run: () => inbox().next(),
+                  enabled: () => !idle() && inbox().canNext(),
+                }}
+                testId="inbox-next"
+              />
             </Show>
             <Show when={open()}>
               <div
