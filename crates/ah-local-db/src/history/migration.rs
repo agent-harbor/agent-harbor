@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use ah_domain_types::conversation::{ADAPTER_SOURCES, HISTORY_MODEL_SOURCES};
+use ah_domain_types::conversation::ADAPTER_SOURCES;
 use ah_vault_crypto::SymmetricKey;
 use sqlx::{ConnectOptions as _, Connection as _, Executor as _, Row as _};
 use zeroize::Zeroizing;
@@ -170,8 +170,10 @@ pub async fn copy_conversations(
     target: &Fts5HistoryStore,
 ) -> HistoryResult<MigrationReport> {
     target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
-    // Every source the conversation model serves (SDS8 + SDS9 adapters).
-    let filter = HistoryFilter::of_sources(HISTORY_MODEL_SOURCES);
+    // The adapter sources (SDS9). Agent Harbor's own sources are chat-session
+    // records, carried by `copy_session_records`, and derived from them on
+    // read, as the SDS8 store derives them.
+    let filter = HistoryFilter::of_sources(ADAPTER_SOURCES);
     let ids = legacy.conversation_ids(&filter).await?;
     let mut report = MigrationReport::default();
     for page in ids.chunks(COPY_PAGE) {

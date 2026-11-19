@@ -1,0 +1,37 @@
+#+TITLE: Packaging.md promises electron-builder auto-update that the GUI spec says Agent Harbor does not ship
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 45c09250b6a (origin/agents)
+  :area: =specs/Packaging.md= § "Windows Packaging" → "Distribution Formats" (the auto-update paragraph); =specs/Agent-Harbor-GUI.md= fact A9
+  :END:
+
+* Observed
+
+  =specs/Packaging.md=, Windows § "Distribution Formats": "Auto-updates use
+  electron-builder's GitHub provider (configured in the top-level =publish:=
+  block). The same release asset stream serves macOS, Linux AppImage, and
+  Windows NSIS/MSI. Auto-update completion must activate the new payload and
+  request daemon hot-upgrade; it must not call update flows that force-close
+  active runner processes."
+
+  =specs/Agent-Harbor-GUI.md= fact A9: "a downloaded update is a new file at a
+  new path. Agent Harbor ships no in-app updater." The release's
+  =collect-electron-artifacts.sh= copies no =latest-linux*.yml= update
+  metadata (issues/2026-11-18-collect-electron-artifacts-misses-the-x64-appimage-so-no-release-carries-it.org,
+  Resolution).
+
+* Expected
+
+  One statement of whether the desktop app updates itself. Not specified
+  beyond the two conflicting texts; it needs the operator's decision. If there
+  is no in-app updater, the Packaging.md paragraph goes (or says so); if there
+  is, A9 and the collector change.
+
+* Related
+
+  - BPP-M2n (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=)
+    retired the Linux AppImage hot-upgrade channel and left this paragraph
+    unchanged, as outside its decisions.

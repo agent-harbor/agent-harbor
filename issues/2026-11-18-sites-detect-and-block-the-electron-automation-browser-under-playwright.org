@@ -70,10 +70,12 @@
   is BRW-AREQ3 as amended.
 
   [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Login-Browser Engine & Anti-Detection" was
-  reviewed against the same policy on 2026-11-18, and a matching amendment is
-  drafted and awaits the operator's decision
-  (=~/.local/state/voice-mgr/credential-automation-anti-detection-review.md=);
-  it is not applied.
+  reviewed against the same policy on 2026-11-18, and the matching amendment
+  (=~/.local/state/voice-mgr/credential-automation-anti-detection-review.md=,
+  Changes 1-6) was approved as written by Zahary Karadjov on 2026-11-18 and
+  has landed: the login browser is held to the same policy, and its
+  user-agent/client-hint mismatch is recorded in
+  =issues/2026-11-19-the-login-browser-overrides-the-user-agent-without-matching-client-hints-and-only-on-its-first-page.org=.
 
 * Evidence
 
@@ -116,6 +118,9 @@
   - =issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org=
     and PKG-AREQ5 (the Electron upgrade).
   - [[file:../specs/Credential-Automation.md][Credential-Automation.md]] § "Login-Browser Engine & Anti-Detection".
+  - =issues/2026-11-19-the-login-browser-overrides-the-user-agent-without-matching-client-hints-and-only-on-its-first-page.org=
+    (the same policy for the =ah credentials login= browser; test first,
+    against a stock-Chrome control).
   - Not part of the Background Process Packaging milestones: the operator
     raised it while deciding how the release builds the Electron Linux app
     (BPP, 2026-11-18), and marked it as product work.

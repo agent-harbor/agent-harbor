@@ -330,12 +330,7 @@ pub(crate) async fn refuse_deleted(state: &AppState, session_id: &str) -> Result
 pub(crate) async fn forget_index_entry(state: &AppState, org_id: &str, session_id: &str) {
     let result: anyhow::Result<()> = async {
         let mut tx = state.db.begin_tenant_tx(org_id).await?;
-        ah_local_db::EncryptedChatHistoryStore::delete_session_index(
-            tx.as_mut(),
-            org_id,
-            session_id,
-        )
-        .await?;
+        crate::session_index::delete_entry(state, tx.as_mut(), org_id, session_id).await?;
         tx.commit().await.map_err(ah_local_db::Error::from)?;
         Ok(())
     }
