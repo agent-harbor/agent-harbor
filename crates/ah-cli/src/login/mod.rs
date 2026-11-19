@@ -33,6 +33,7 @@ pub mod enrollment;
 pub mod pkce;
 pub mod renewal;
 pub mod session;
+pub(crate) mod tls_pin;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
