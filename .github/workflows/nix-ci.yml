@@ -399,13 +399,24 @@ jobs:
       # `codegen-units = 1` is already the frugal setting, 8 and 16 cost ~20%
       # more). Six at once -- the eighth draw's kill -- is 48 GiB, all of it.
       #
-      # 10240 MiB is that measured peak plus about a quarter for headroom.
-      # The bound is available-memory / 10 GiB, capped by the CPU count and
-      # recomputed per run, so it follows the host it lands on rather than
-      # assuming one: four derivations x six cores on the host above, one at
-      # a time on a small ephemeral runner. Raise it when a crate grows; the
-      # script says what it decided and why, and refuses a value that is not
-      # a positive whole number rather than guessing.
+      # 3072 MiB, and that number has now been measured twice rather than
+      # reasoned about. 10240 -- the worst crate's 8.14 GiB plus headroom --
+      # throttled a 24-CPU bare host to **four** compilers (42 GiB available
+      # / 10 GiB), and the build ran five hours and was cut off by the
+      # timeout below (run 44393127564, job 135234112115: "Bounding the build
+      # to 2 derivation(s) x 2 core(s) = 4 concurrent compiler(s): 42009 MiB
+      # available / 10240 MiB each, on 24 CPU(s)").
+      #
+      # Sizing *every* compiler for the worst one is the error: 8.14 GiB is
+      # `ah-rest-server`, and most of this workspace's crates need a few
+      # hundred MiB. 3072 gives twelve compilers on that host (two
+      # derivations by six cores), which is half the box rather than a sixth
+      # of it, and leaves room for two or three peaks at once inside the same
+      # 42 GiB. The bare runners also carry 96 GiB of swap, so a transient
+      # overshoot degrades instead of killing -- and the ephemeral pool,
+      # which has **no swap at all**, is excluded by the runner pin above.
+      # That pin is what makes this number safe; do not raise the
+      # parallelism without it.
       - name: Build, push to Attic, and collect metadata
         env:
           AH_PLATFORM_DIR: ${{ github.workspace }}/platform
@@ -414,7 +425,7 @@ jobs:
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
           AH_NIX_BUILD_HOST_SHARE: ${{ matrix.system == 'x86_64-linux' && vars.AH_NIX_BUILD_HOST_SHARE || '' }}
-          AH_NIX_BUILD_MEM_PER_JOB_MIB: ${{ matrix.system == 'x86_64-linux' && '10240' || '' }}
+          AH_NIX_BUILD_MEM_PER_JOB_MIB: ${{ matrix.system == 'x86_64-linux' && '3072' || '' }}
         run: |
           mkdir -p /tmp/build-metadata
           # Build install-script payload package.
