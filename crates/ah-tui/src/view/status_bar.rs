@@ -184,7 +184,7 @@ impl WidgetKind {
 pub enum StatusView {
     /// The native live recorder.
     NativeLive,
-    /// The native post-record viewer.
+    /// The native post-record viewer, and the `.ahr` replay viewer.
     PostRecord,
     /// The Agent Activity view.
     Activity,
@@ -200,8 +200,12 @@ impl StatusView {
                 "{inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} \
                  {leader}"
             }
+            // The `.ahr` replay viewer is laid out from this template too: it
+            // supplies the leader caption where the post-record viewer
+            // supplies the switch, and neither shows the other's widget.
             Self::PostRecord => {
-                "{cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {switch}"
+                "{cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {switch} \
+                 {leader}"
             }
             Self::Activity => {
                 "{inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} \

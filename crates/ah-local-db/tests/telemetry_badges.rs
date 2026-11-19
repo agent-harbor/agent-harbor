@@ -722,6 +722,172 @@ async fn forge_merge_confirmation(log: &mut TestLog, db: &Database) {
     );
 }
 
+/// A merge observed in Git (§ "Merges observed in Git",
+/// `BadgePullRequestAction::MergeObserved`): update-only, on the observer's
+/// own row, at a head the observer's sessions produced or last saw. It never
+/// inserts (an unknown request, or one only updated), ignores another head,
+/// marks the row merged at the earliest time without forge verification,
+/// changes nothing on a repeat, never touches another user's row of the same
+/// request, and a later forge confirmation still verifies the row.
+async fn merge_observation(log: &mut TestLog, db: &Database) {
+    use BadgePullRequestAction::{MergeObserved, Opened, Updated};
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let repo = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let (alice, bob) = (user(), user());
+    let observe =
+        |session: &str, number, action, head: Option<char>, at| BadgePullRequestObservation {
+            repo_fingerprint: repo.clone(),
+            ..request(session, number, action, head, at)
+        };
+    let rows = |who: &str| {
+        let ledger = BadgeLedgerStore::new(db.pool());
+        let who = who.to_string();
+        async move { ledger.pull_requests(&who).await.unwrap() }
+    };
+
+    // An unknown request and one only updated: nothing is inserted.
+    ledger
+        .record_pull_request(&by(&alice), &observe("a0", 3, Updated, Some('3'), 50))
+        .await
+        .unwrap();
+    for number in [2, 3] {
+        assert_eq!(
+            ledger
+                .record_pull_request(
+                    &by(&alice),
+                    &observe("a9", number, MergeObserved, Some('3'), 60)
+                )
+                .await
+                .unwrap(),
+            PullRequestLedgerOutcome::Ignored,
+            "request {number}"
+        );
+    }
+    assert!(
+        rows(&alice).await.is_empty(),
+        "a merge observation inserts nothing"
+    );
+
+    // alice opened request 7 at head '1' and committed '2' in the
+    // repository; bob opened the same request at head '1' too.
+    ledger
+        .record_pull_request(&by(&alice), &observe("a1", 7, Opened, Some('1'), 100))
+        .await
+        .unwrap();
+    let alices_commit = BadgeCommitObservation {
+        repo_fingerprint: repo.clone(),
+        ..commit("a1", 'a', '2', None, (1, 0), 110)
+    };
+    ledger.record_commit(&by(&alice), &alices_commit).await.unwrap();
+    ledger
+        .record_pull_request(&by(&bob), &observe("b1", 7, Opened, Some('1'), 100))
+        .await
+        .unwrap();
+
+    // Another head (no session of alice's saw it on the request): ignored.
+    assert_eq!(
+        ledger
+            .record_pull_request(
+                &by(&alice),
+                &observe("a2", 7, MergeObserved, Some('9'), 500)
+            )
+            .await
+            .unwrap(),
+        PullRequestLedgerOutcome::Ignored
+    );
+    assert_eq!(rows(&alice).await[0].status, BadgePullRequestStatus::Opened);
+    // A head of alice's commit ledger marks it merged.
+    assert_eq!(
+        ledger
+            .record_pull_request(
+                &by(&alice),
+                &observe("a2", 7, MergeObserved, Some('2'), 500)
+            )
+            .await
+            .unwrap(),
+        PullRequestLedgerOutcome::MergeObserved
+    );
+    // The latest head, observed earlier, moves the merge time back; a
+    // repeat, or a later observation, changes nothing.
+    assert_eq!(
+        ledger
+            .record_pull_request(
+                &by(&alice),
+                &observe("a3", 7, MergeObserved, Some('1'), 400)
+            )
+            .await
+            .unwrap(),
+        PullRequestLedgerOutcome::MergeObserved
+    );
+    for at in [400, 600] {
+        assert_eq!(
+            ledger
+                .record_pull_request(&by(&alice), &observe("a3", 7, MergeObserved, Some('1'), at))
+                .await
+                .unwrap(),
+            PullRequestLedgerOutcome::Ignored,
+            "repeat at {at}"
+        );
+    }
+    let alices = rows(&alice).await;
+    let bobs = rows(&bob).await;
+    log.record(format!(
+        "merge observation: alice {alices:#?}\nbob {bobs:#?}"
+    ));
+    assert_eq!(alices.len(), 1);
+    assert_eq!(
+        (
+            alices[0].status,
+            alices[0].merged_at,
+            alices[0].forge_verified,
+            alices[0].latest_head_sha.clone(),
+            alices[0].opened_at
+        ),
+        (
+            BadgePullRequestStatus::Merged,
+            Some(400),
+            false,
+            Some(sha('1')),
+            Some(100)
+        ),
+        "merged at the earliest observation, not forge-verified, head and opening kept"
+    );
+    assert_eq!(
+        (bobs[0].status, bobs[0].merged_at, bobs[0].forge_verified),
+        (BadgePullRequestStatus::Opened, None, false),
+        "another user's row of the same request is untouched"
+    );
+
+    // A later forge confirmation verifies alice's row (and bob's, whose
+    // latest head it also is), keeping alice's earlier merge time.
+    let confirmed = ledger
+        .confirm_forge_merge(&BadgeForgeMerge {
+            repo_fingerprint: repo.clone(),
+            forge_kind: "github".into(),
+            pr_number: 7,
+            head_sha: sha('1'),
+            merged_at: 2_000,
+        })
+        .await
+        .unwrap();
+    let mut expected = vec![alice.clone(), bob.clone()];
+    expected.sort();
+    assert_eq!(confirmed, expected);
+    let alices = rows(&alice).await;
+    assert_eq!(
+        (
+            alices[0].status,
+            alices[0].merged_at,
+            alices[0].forge_verified
+        ),
+        (BadgePullRequestStatus::Merged, Some(400), true)
+    );
+}
+
 /// Insert a task (with its creator, or none) in `org` and two sessions of it.
 async fn task_with_sessions(db: &Database, task: &str, owner: Option<&str>, org: &str) {
     // `org_id` is a UUID column on PostgreSQL and text on SQLite.
@@ -1206,6 +1372,7 @@ async fn all(log: &mut TestLog, db: &Database) {
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
     forge_merge_confirmation(log, db).await;
+    merge_observation(log, db).await;
     owned_sessions(db).await;
     ledger_organizations(log, db).await;
     organization_settings(db).await;

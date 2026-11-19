@@ -624,9 +624,6 @@ test-nix-install-list:
 test-nix-install-pr-build-context:
     {{root-dir}}/tests/nix-install-test/test-pr-build-context.sh
 
-# Regression test: ensure native install backends include tmux installation
-test-nix-install-native-tmux:
-    {{root-dir}}/tests/nix-install-test/test-native-installer-tmux.sh
 
 # Build the reusable Docker image used by the Home Manager switch-flow test.
 prepare-nix-home-manager-switch-base:
@@ -4810,6 +4807,24 @@ test-appimage-activation-channel-retired:
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
 
+# The served install script runs under dash, busybox sh and bash (`curl | sh`),
+# and installs bash on Alpine when it is missing. Needs the dev shell (dash, busybox).
+test-install-script-posix-entry:
+    @"{{root-dir}}/tests/install-script-posix-entry-test"
+
+# The bundle's dispatcher, usage and options are install/install.sh's own.
+test-install-script-one-dispatcher:
+    @"{{root-dir}}/tests/install-script-one-dispatcher-test"
+
+# CI and the recipes run the served installer; scripts/install.sh is retired.
+test-install-script-ci-contract:
+    @"{{root-dir}}/tests/install-script-ci-contract-test"
+
+# The native route: derivative distributions, prerequisites, repository lines,
+# refusals, --dry-run and per-variant verification, on faked hosts.
+test-install-script-native-routes:
+    @"{{root-dir}}/tests/install-script-native-routes-test"
+
 # Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
 test-stage-homebrew-cask:
     @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
@@ -7875,37 +7890,15 @@ upload-repos-dry-run:
 # ============================================================================
 # Install Script (curl | sh installer)
 # ============================================================================
-# The install script provides a one-liner installation experience:
+# The install script (install/, bundled by scripts/bundle-install-script.sh)
+# provides a one-liner installation experience:
 #   curl -fsSL https://install.agent-harbor.com | sh
 #
 # It detects the OS/distro and configures the appropriate package repository.
 
-# Run install script in dry-run mode to test detection
-test-install-script-dry-run:
-    ./scripts/install.sh --dry-run
-
-# Verify the install script works correctly
-# Runs syntax checks and optional container tests
-verify-install-script *args="":
-    ./scripts/verify-install-script.sh {{args}}
-
-# Verify install script syntax only (no container tests)
-verify-install-script-syntax:
-    ./scripts/verify-install-script.sh --syntax-only
-
-# Verify install script in Ubuntu container only
-verify-install-script-ubuntu *args="":
-    ./scripts/verify-install-script.sh --ubuntu-only {{args}}
-
-# Verify install script in Fedora container only
-verify-install-script-fedora *args="":
-    ./scripts/verify-install-script.sh --fedora-only {{args}}
-
-# Verify install script with local repository
-# Usage: just verify-install-script-local dist/apt-repo  (for APT)
-# Usage: just verify-install-script-local dist/yum-repo  (for YUM)
-verify-install-script-local repo:
-    ./scripts/verify-install-script.sh --local-repo "{{repo}}"
+# Install-script tests: see test-install-script-posix-entry, -one-dispatcher,
+# -native-routes and -ci-contract (no packages needed), and the end-to-end
+# recipes below.
 
 # ============================================================================
 # Install Script E2E Testing (M19)
