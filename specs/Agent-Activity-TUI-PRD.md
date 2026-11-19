@@ -493,6 +493,29 @@ Agent Harbor's multiplexer abstraction (FM-AREQ18), in this order:
 3. With `inbox.navigation = "open"`, step 2 instead opens a new window or pane for
    the target per the launch split mode.
 
+☐ Amended (operator, 2026-11-19): "Under an external multiplexer, moving to the
+next input focuses the external multiplexer instead of switching the current
+window. Perhaps the external multiplexer configuration should be flexible
+enough to be able to express my current fleet setup with the bastion, the
+focus pane operation, etc. Agent Harbor should clearly not ship anything
+that's coupled with my personal setup, but it can feature configuration knobs
+such as multiplexer switching commands that can allow my custom setup to be
+properly integrated."
+
+- **An external multiplexer focuses, and the window stays.** When the session
+  TUI runs inside an external multiplexer, Next brings the target's own pane
+  to the front. This window keeps showing its session. Step 2 (following the
+  target in this window) applies only when no pane can be focused: no
+  external multiplexer, or step 1 and the focus command below both fail.
+- **A focus command for setups Agent Harbor cannot see.** A pane on another
+  host, or on another multiplexer server behind nested clients, is invisible
+  to step 1. Between steps 1 and 2 Agent Harbor runs the user's
+  `focus-command`
+  ([TUI-Multiplexers-Overview.md → External focus commands](Terminal-Multiplexers/TUI-Multiplexers-Overview.md#external-focus-commands)),
+  with the target's host, window and pane as recorded when the session was
+  launched. Agent Harbor ships no such command and nothing specific to one
+  person's layout. It ships only the setting and the placeholders it fills.
+
 The tree of live work and the inbox groups that navigation walks are provided per the
 multiplexer's tier
 ([TUI-Multiplexers-Overview.md → the three navigation tiers](Terminal-Multiplexers/TUI-Multiplexers-Overview.md#optional-capabilities-and-the-three-navigation-tiers)).

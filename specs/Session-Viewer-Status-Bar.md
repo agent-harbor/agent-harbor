@@ -299,6 +299,70 @@ _Observed_: with `terminal` and `editor` configured, the Agent Activity view's
 row reads `Ctrl+6: t Shell  e Editor` before `N% ctx`; a click on `e Editor`
 opens the editor pane, and a second click focuses it.
 
+### SVSB-AREQ14: Global shortcuts left, indicators centred, contextual shortcuts right
+
+☐ Proposed (operator, 2026-11-19): "In the session viewer TUI, we can
+similarly place the shortcuts (the same global ones on the left, context
+specific ones on the right). In the middle, we'll have the indicators that
+are currently on the left (model, spend, etc). When squeezed shortcuts drop
+before indicators, context-specific shortcuts drop first (or perhaps we need
+to define some tiers system, so some shortcuts can drop before others)." It
+mirrors the WebUI's status bar
+([WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
+
+- **Three groups.** The template has two spacers. The widgets before the
+  first are left-aligned, the ones between them are centred in the free
+  room, and the ones after the second are right-aligned.
+- **Left (global shortcuts)**, in order:
+  - `inbox`: the bell with its count, replacing the `‹ N ›` segment;
+  - `next`: `Alt+] Next in inbox`;
+  - `new`: `<key> New conversation`;
+  - `help`: `<key> All shortcuts`.
+- **Centre (indicators)**, in the WebUI's order:
+  - `model`: a new widget, the session's current model;
+  - `cost` and `cost-rate`;
+  - `context`;
+  - `halts`;
+  - `changes`.
+- **Right (contextual shortcuts):** `tools`, `switch` and `leader`, and any
+  shortcut widget an extension contributes as contextual.
+- **Every shortcut shown is a click target** doing what its key does, as in
+  the WebUI.
+- The default templates become:
+
+  | View                      | Default template                                                                                                                                |
+  | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+  | Native live recorder      | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {leader}`       |
+  | Native post-record viewer | `{help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}`                            |
+  | Agent Activity view       | `{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp}` |
+
+  A template with one spacer keeps today's two-group layout, so user
+  templates keep working.
+
+- **Dropping by tier.** Every shortcut widget has a tier:
+  - 1, essential: `inbox`, `next`;
+  - 2, primary: `help`, `switch`;
+  - 3, secondary: `new`, `tools`, `leader`, and contributed shortcuts.
+
+  When the row is too narrow, after the shortening steps of
+  [When the row is too narrow](#when-the-row-is-too-narrow), the row gives
+  up whole widgets in this order:
+  1. contextual shortcuts of tier 3, the rightmost first;
+  2. global shortcuts of tier 3;
+  3. contextual shortcuts of tier 2;
+  4. global shortcuts of tier 2;
+  5. the indicators, in the existing order (steps 9 to 14);
+  6. the tier-1 shortcuts, last of all.
+
+  `tui.status-bar.tiers` overrides a widget's tier, e.g.
+  `tiers = { tools = 2 }`. `drop-order`, when set, still wins over tiers
+  for the widgets it lists. The tier numbers are defaults; the operator may
+  revise them.
+
+- _Observed by:_ layout tests at 80, 120 and 200 columns, with the centre
+  group's midpoint at the free room's midpoint within one column; a drop-order
+  test for each tier; a click test on each shortcut widget.
+
 ## Segments
 
 | Segment           | Full label                               | Compact label                           | Shown when                                                                     | Click / key                                                          | Meaning                                                                                                       |
