@@ -195,7 +195,7 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
       <Show when={props.isOpen}>
         <div
           ref={popup}
-          class="absolute left-0 top-full z-50 mt-1 flex max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-lg border border-bdr bg-surface-card shadow-lg shadow-black/40"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 flex max-h-[70vh] w-[28rem] max-w-[calc(100vw-1rem)] flex-col overflow-hidden"
           role="dialog"
           aria-label="Milestones and sessions"
           data-testid="task-progress-viewer"
@@ -227,7 +227,7 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
         data-testid="task-progress-viewer"
       >
         <div
-          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-bdr rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
+          class="popup-surface w-full max-w-lg max-h-[80vh] rounded-xl flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
           {/* Header with toggle */}

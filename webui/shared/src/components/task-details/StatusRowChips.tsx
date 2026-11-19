@@ -619,7 +619,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                 aria-label={current.kind === 'cost' ? 'Session cost' : 'Context usage'}
                 tabindex="-1"
                 data-testid={`${current.kind}-popup`}
-                class="fixed z-50 max-h-[70vh] overflow-y-auto rounded-lg border border-bdr bg-surface-overlay p-3 text-xs shadow-2xl focus:outline-none"
+                class="popup-surface fixed z-50 max-h-[70vh] overflow-y-auto p-3 text-xs focus:outline-none"
                 style={{
                   top: position().top !== undefined ? `${position().top}px` : undefined,
                   bottom: position().bottom !== undefined ? `${position().bottom}px` : undefined,

@@ -325,8 +325,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
       <div
         class={`
           w-full max-w-2xl
-          bg-surface-overlay border border-bdr
-          rounded-lg shadow-2xl
+          popup-surface
           overflow-hidden
         `}
         onClick={e => e.stopPropagation()}

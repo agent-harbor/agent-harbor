@@ -143,7 +143,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
 
         <div
-          class="absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden rounded-lg border border-bdr-subtle bg-surface-page shadow-lg"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden"
           role="listbox"
           aria-label="Select workspace"
         >

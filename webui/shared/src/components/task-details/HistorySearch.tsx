@@ -318,7 +318,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </div>
         <Show when={popupOpen()}>
           <div
-            class="absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden rounded-lg border border-bdr bg-surface-elevated shadow-lg"
+            class="popup-surface absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden"
             data-testid="history-completion-popup"
           >
             <Present when={shownError()}>

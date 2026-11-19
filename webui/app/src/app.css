@@ -57,6 +57,12 @@
      search): close to the blue of the interface, not the page's black
      (the operator, 2026-11-19). */
   --surface-input: #0e1628;
+  /* Popups, popovers, menus and dropdowns (the operator, 2026-11-19: their
+     boundaries were hard to see): a surface above the page's blues, a
+     brighter border and a soft shadow (.popup-surface). */
+  --surface-popup: #16213a;
+  --border-popup: #34476d;
+  --shadow-popup: 0 18px 40px -12px rgb(0 0 0 / 0.75), 0 2px 6px rgb(0 0 0 / 0.35);
 
   /* Extended borders */
   --border-interactive: #1e2a3f;
@@ -113,6 +119,9 @@
   --surface-elevated: #f8fafc;
   --surface-inset: #f1f5f9;
   --surface-input: #f8fafc;
+  --surface-popup: #ffffff;
+  --border-popup: #b8c2d0;
+  --shadow-popup: 0 16px 36px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.12);
 
   /* Extended borders */
   --border-interactive: #d1d5db;
@@ -142,6 +151,8 @@
   --color-surface-elevated: var(--surface-elevated);
   --color-surface-inset: var(--surface-inset);
   --color-surface-input: var(--surface-input);
+  --color-surface-popup: var(--surface-popup);
+  --color-bdr-popup: var(--border-popup);
 
   --color-text-primary: var(--text-primary);
   --color-text-secondary: var(--text-secondary);
@@ -563,11 +574,17 @@ h3 {
 /* =============================================================================
  * Popup surface
  * =============================================================================
- * The look of every popup, popover, menu and dropdown (group L refines it).
+ * The one look of every popup, popover, menu, dropdown, completion list and
+ * dialog box (the operator, 2026-11-19: their boundaries were hard to see):
+ * the elevated popup surface, a distinct border and a soft shadow, in both
+ * themes. In the components layer, so a popup's own utilities (an accent
+ * border, a larger radius) still apply.
  */
-.popup-surface {
-  border-radius: 0.5rem;
-  border: 1px solid var(--border-interactive);
-  background: var(--surface-elevated);
-  box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.55);
+@layer components {
+  .popup-surface {
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-popup);
+    background-color: var(--surface-popup);
+    box-shadow: var(--shadow-popup);
+  }
 }

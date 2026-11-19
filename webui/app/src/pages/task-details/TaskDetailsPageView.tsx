@@ -1231,7 +1231,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     feed, so opening one does not move the centre's content. */}
                 <Show when={focusedFeedbackRequests().length > 0}>
                   <div
-                    class="relative z-30 flex-none border-b border-bdr-subtle px-3 py-1.5"
+                    class="relative z-20 flex-none border-b border-bdr-subtle px-3 py-1.5"
                     role="group"
                     data-testid="feedback-requests"
                     aria-label="Feedback requests"
@@ -1638,7 +1638,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-6"
             data-testid="snapshot-browser-overlay"
           >
-            <div class="max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-bdr-subtle bg-surface-page p-5 shadow-2xl">
+            <div class="popup-surface max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl p-5">
               <div class="mb-4 flex items-center justify-between">
                 <h3 class="text-sm font-semibold text-heading">Recorded changes</h3>
                 <button

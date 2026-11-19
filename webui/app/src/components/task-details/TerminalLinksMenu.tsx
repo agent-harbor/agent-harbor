@@ -101,8 +101,7 @@ export function TerminalLinksMenu(props: TerminalLinksMenuProps): JSX.Element {
       data-testid="terminal-links-menu"
       onKeyDown={onKeyDown}
       class={`
-        absolute z-30 max-h-80 min-w-[16rem] max-w-[32rem] overflow-y-auto rounded-md border
-        border-bdr bg-surface-overlay shadow-xl
+        absolute z-30 max-h-80 min-w-[16rem] max-w-[32rem] overflow-y-auto popup-surface
       `}
       style={
         props.anchor

@@ -237,8 +237,8 @@ export function InboxNavigation(props: InboxNavigationProps = {}) {
               <div
                 class={
                   above()
-                    ? 'fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
-                    : 'absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-xl'
+                    ? 'popup-surface fixed z-50 w-[28rem] max-w-[calc(100vw-1rem)] overflow-auto p-1'
+                    : 'popup-surface absolute right-0 top-full z-40 mt-1 max-h-[70vh] w-[28rem] max-w-[90vw] overflow-auto p-1'
                 }
                 style={listStyle()}
                 role="menu"

@@ -332,7 +332,7 @@ export function TopBarSearch(props: TopBarSearchProps): JSX.Element {
       <Show when={showList()}>
         <div
           id={listId}
-          class="absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-lg border border-bdr bg-surface-card p-1 shadow-lg shadow-black/40"
+          class="popup-surface absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto p-1"
           role="listbox"
           aria-label="Search results"
           data-testid={`${props.testId ?? 'top-bar-search'}-results`}
