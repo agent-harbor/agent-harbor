@@ -163,6 +163,13 @@ In order; the first that applies wins:
      receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
      load. Named, affinity and hint bindings (steps 1 to 3) skip admission but count as
      load, and step 5 keeps its reason.
+   - ✓ Implemented, inactive until a claim owner is configured (VAR-AREQ3, decisions Q120 and Q121
+     of [Vault-Account-Credentials.md](Vault-Account-Credentials.md#pooled-credentials-admission-and-central-assignment-var-areq3)):
+     the pool's admission hook (`ah_credentials::pool_admission`, `held_after_pool`) acts on the
+     accounts held back as limited, before this stage. An account held only for its tried
+     credential's own fault (account health, Q95) stays a candidate while its pool has an unused,
+     usable member; an account held for its usage limit stays held, since every member shares it
+     (Q86). It changes nothing else: no step is added and the order is unchanged.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then earliest weekly reset, then name; the decision reason says when the reset decided, not on the wire), reason `load_fallback`. Load never
