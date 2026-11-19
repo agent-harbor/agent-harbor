@@ -1,13 +1,12 @@
+---
 title: LLM Traffic Visualizer
-
-<!-- cspell:words Braintrust colouring Gantt konghq mitmweb neighbours screenful seeked Timi wireshark Wireshark zoomable llmt taskdetails -->
-
 status: Draft — details decided under delegation
-last_updated: 2026-11-06
-
+last_updated: 2026-11-19
 ---
 
 # LLM Traffic Visualizer
+
+<!-- cspell:words Braintrust colouring Gantt konghq mitmweb neighbours screenful seeked Timi wireshark Wireshark zoomable llmt taskdetails -->
 
 ## Status and authority
 

@@ -364,6 +364,58 @@ height and the hit area below are kept.
   Playwright test that hovers the strip on the live page, sees the popup and
   follows a link.
 
+- ☐ Amended (operator, 2026-11-19): **the timeline scrubs the TUI and scrolls
+  the GUI.** "I think we can use the timeline to scrub over the TUI output and
+  to scroll the GUI output. When my mouse is over the timeline, I see the
+  terminal output at the given time. This needs to be fast enough. Probably
+  some virtualization of the agent activity column would have to be
+  necessary. If I recall correctly, AHR had some means for efficient seeking
+  algorithmic-wise."; then "I guess we can also be a bit more conservative and
+  scroll/scrub only on click", "Or provide an option for this".
+  - **Two modes, one setting.** `ui.timeline.scrub` is `click` or `hover`
+    (user layer and environment; default `click`, the conservative reading;
+    operator may revise). The strip's tooltip also offers the switch.
+    - In **click** mode, a click or a drag on the strip seeks.
+    - In **hover** mode, moving the pointer over the strip previews the
+      moment, leaving the strip returns to where the view was, and a click
+      commits the seek.
+  - **What a seek does.**
+    - In the TUI view, the terminal shows the screen as it was at that
+      time.
+    - In the GUI view, the feed scrolls so that the first row at or after
+      that time is at the top, outlined briefly.
+    - In the RAW LLM view, the last exchange started at or before that time
+      is selected (LTV-AREQ7).
+    - A seek clears follow mode (TDP-AREQ25). A **Back to live** pill, or
+      the End key, returns to it.
+    - The seek is kept in the URL (`?at=`).
+  - **Fast enough.**
+    - A hover preview of the terminal renders within 50 ms (p95) on a one-hour
+      recording, and a GUI scroll within one frame (default budgets; operator
+      may revise).
+    - The terminal seeks from **keyframes**: screen snapshots taken every
+      few seconds of output (default every 2 s or 64 KB). The replay to the
+      exact time starts from the nearest keyframe before it, never from the
+      start. The recording's own random-access support provides the start
+      point: AHR is a sequence of independent Brotli blocks
+      ([ah-agent-record.md](ah-agent-record.md) § the AHR layout), and the
+      planned frame-index footer (§ Future Extensions) records each block's
+      first time and offset. Until that footer exists, the server builds the
+      keyframe index once per recording and caches it. The client then needs
+      only the keyframe and the bytes after it.
+    - The GUI feed is **virtualized**: only the rows near the viewport are
+      rendered, with a time-to-row index, so a seek is a lookup and not a
+      layout of the whole session. It is grouped and coalesced as in
+      [Activity-Feed-Presentation.md](Activity-Feed-Presentation.md), which
+      the index follows.
+  - _Observed by:_
+    - a performance test on a one-hour recording (hover previews within
+      budget, with the keyframe index built once);
+    - a component test of both modes, including that leaving the strip
+      restores the view in hover mode;
+    - a test that the virtualized feed renders a bounded number of rows and
+      that seeking lands on the right row.
+
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
 ✓ Implemented (see the adoption table below for how each is checked).
