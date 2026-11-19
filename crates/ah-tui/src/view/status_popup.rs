@@ -67,6 +67,10 @@ pub enum StatusPopupKind {
     /// leader-mode row's version item while that row draws it, and at the
     /// status row's right end otherwise.
     Version,
+    /// The account popup (§ Account popup, SVSB-AREQ7), anchored to the
+    /// runway segment while the row draws it, and at the status row's right
+    /// end otherwise.
+    Account,
     /// A contributed widget's panel popup (§ Contributed widgets), anchored
     /// to the widget the row draws at `widget` among its contributed widgets.
     Panel {
@@ -470,6 +474,7 @@ impl OpensStatusPopup for SessionViewerMouseAction {
             (Self::OpenContextBreakdown, StatusPopupKind::ContextBreakdown) => true,
             (Self::OpenCostPopup, StatusPopupKind::Cost) => true,
             (Self::OpenVersionPopup, StatusPopupKind::Version) => true,
+            (Self::OpenAccountPopup, StatusPopupKind::Account) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -485,6 +490,7 @@ impl OpensStatusPopup for AgentSessionMouseAction {
         match (self, kind) {
             (Self::OpenContextBreakdown, StatusPopupKind::ContextBreakdown) => true,
             (Self::OpenCostPopup, StatusPopupKind::Cost) => true,
+            (Self::OpenAccountPopup, StatusPopupKind::Account) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -524,8 +530,10 @@ pub fn anchor_index_of<A: OpensStatusPopup>(
 /// widgets' host `widgets`, the version popup from the view's version model
 /// `versions` (and `usage`, for the model). Every viewer that hosts the
 /// popups builds their content here, so each popup has the same content in
-/// every view. A view without a version model (the replay viewer, which
-/// cannot open the popup yet) gets the rows of a model with no sources.
+/// every view; the attach viewer, which draws no ratatui frame, builds the
+/// version popup's the same way and writes its cells
+/// (`crates/ah-cli/src/attach_chrome.rs`). A view without a version model
+/// gets the rows of a model with no sources.
 pub fn status_popup_content(
     kind: &StatusPopupKind,
     usage: &crate::view_model::context_breakdown::SessionUsage,
@@ -557,6 +565,9 @@ pub fn status_popup_content(
                 theme,
             ),
         },
+        StatusPopupKind::Account => {
+            crate::view::account_popup::account_popup_content(usage, screen_width, theme)
+        }
         StatusPopupKind::Panel {
             contribution_id, ..
         } => widgets.panel_content(contribution_id),

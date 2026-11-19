@@ -8,8 +8,9 @@
 # activity-timeline-vm.ts) that a single real agent turn can produce, so the
 # Storybook stand-ins of the task page can show them from real data. Recorded
 # by `just record-webui-fixtures webui_feed_coverage` (real Claude Code CLI
-# against this scenario on the mock LLM, under `ah agent record`); the output
-# lands in webui/app/src/stories/fixtures/recorded/webui_feed_coverage/.
+# against this scenario on the mock LLM, under `ah agent record`), which the
+# WebUI's `ah-recording:webui_feed_coverage` import runs once and caches under
+# target/webui-recordings/ (webui/app/vite/ah-recording-plugin.ts).
 #
 # It complements claude_code_all_events / codex_all_events (session_format/),
 # which cover sub-agent dispatch, glob/grep, and the per-agent event contract

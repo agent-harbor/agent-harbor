@@ -1,0 +1,59 @@
+#+TITLE: The served install script fails under curl | sh on Debian, Ubuntu and Alpine
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by c04e819ff2f (IS-M1); live with the next release, see Resolution
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ d46e96568b3 (the parent of c04e819ff2f); the script served at https://install.agent-harbor.com, read anonymously 2026-11-19
+  :area: =scripts/bundle-install-script.sh=, =install/posix-entry.sh=
+  :END:
+
+* Observed
+
+  The bundle that =scripts/bundle-install-script.sh= wrote was a bash
+  script from its first line. Every documented one-liner pipes it into
+  =sh= (=curl -fsSL https://install.agent-harbor.com | sh=, README.md
+  § Installation and the docs site's installation page). On Debian and
+  Ubuntu =sh= is dash, and on Alpine it is busybox =sh=. Both stop at parse
+  time, before the script does anything:
+
+  - dash 0.5.13.3: =973: Syntax error: "(" unexpected (expecting "}")=
+  - busybox 1.37.0 =sh=: =syntax error: unexpected "("=
+
+  Both were reproduced on 2026-11-19 against a bundle of the old tree (IS-M1
+  plan, test =install-script-posix-entry-test=, "written first").
+
+* Expected
+
+  - The plan's initiative goal, from the operator's decision of 2026-11-19
+    (Zahary Karadjov): =install/= "works through =curl -fsSL
+    https://install.agent-harbor.com | sh= on every Linux distribution and
+    macOS it lists".
+  - [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ1: a user who
+    installs through channel 9 (the install script) gets the release.
+
+* Resolution
+
+  c04e819ff2f ("feat(install): one installer with a POSIX sh entry and one
+  dispatcher") makes the bundle start with =install/posix-entry.sh=, a POSIX
+  sh prologue. It finds bash, offers =apk add bash= on Alpine through the
+  installer's confirmation, stops elsewhere before any change, and runs the
+  bash installer from a quoted here-document. The bundler fails the build if
+  the body contains the terminator line.
+
+  Test: =tests/install-script-posix-entry-test= (=just
+  test-install-script-posix-entry=, run by ci.yml). It feeds the bundle on
+  stdin to =dash -s=, =busybox sh -s= and =bash -s=, and covers the no-bash
+  cases. It failed 30 of 44 checks on the old tree, and passes 46 of 46 at
+  HEAD d9b57eca664 (run 2026-11-19).
+
+  Not live yet. https://install.agent-harbor.com still serves the v0.6.17
+  bundle (73,514 bytes, first line =#!/usr/bin/env bash=, read 2026-11-19).
+  The live script is deployed by =release.yml= =generate-install-script=, so
+  the fix reaches users with the next release.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M1.
+  - =2026-11-12-install-script-requests-an-intel-macos-dmg-that-does-not-exist.org=
+    (the same "live with the next release" condition).

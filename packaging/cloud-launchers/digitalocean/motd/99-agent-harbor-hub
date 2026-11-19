@@ -1,0 +1,44 @@
+#!/bin/sh
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# SSH message of the day of the Agent Harbor 1-Click Droplet
+# (/etc/update-motd.d/99-agent-harbor-hub; specs/One-Click-Cloud-Launchers.md,
+# section 5). It reads the launcher's two environment files as data (never
+# sourced, so a value cannot run) and tells the operator how to claim the hub.
+
+env_value() {
+  # env_value FILE KEY: the value of KEY=value in FILE, or nothing.
+  [ -r "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
+domain=$(env_value /etc/ah/hub-launcher.env AH_PUBLIC_DOMAIN)
+address=$(env_value /etc/ah/hub-tls.env AH_TLS_SANS | cut -d, -f1)
+host=${domain:-$address}
+host=${host:-<droplet-address>}
+
+printf '\n'
+printf '  Agent Harbor fleet hub\n'
+printf '  ----------------------\n'
+if ! mountpoint -q /var/lib/ah; then
+  printf '  WARNING: /var/lib/ah is not mounted. The data volume is missing, so the hub\n'
+  printf '  is not running. Check: systemctl status ah-hub-volume-mount.service\n\n'
+  exit 0
+fi
+if [ -e /var/lib/ah/bootstrap/redeemed.marker ]; then
+  printf '  This hub has been claimed. Sign in from a workstation with:\n'
+  printf '      ah login --server https://%s\n\n' "$host"
+  exit 0
+fi
+printf '  This hub has not been claimed yet. To claim it:\n'
+printf '    1. Print the one-time bootstrap token (valid until first use):\n'
+printf '         sudo ah server bootstrap-token\n'
+printf '    2. On your workstation, redeem it:\n'
+printf '         ah login --server https://%s --bootstrap-token <token>\n' "$host"
+if [ -z "$domain" ]; then
+  printf '  The hub uses its own certificate authority; the token carries its\n'
+  printf '  fingerprint (_fp_...), so ah login pins it without extra flags.\n'
+fi
+printf '  Your data lives on the attached volume at /var/lib/ah and is kept when this\n'
+printf '  Droplet is destroyed.\n\n'

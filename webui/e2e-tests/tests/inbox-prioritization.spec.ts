@@ -212,8 +212,9 @@ test.describe('Inbox Prioritization M5', () => {
     );
     await expect(strip.getByTestId('priority-chip')).toHaveCount(0);
 
-    // Prev walks the visited items back, not the order.
-    await step(page, () => page.locator('[data-testid="inbox-prev"]:visible').click(), WARM);
+    // Alt+[ walks the visited items back, not the order (the status bar has no
+    // Prev button since 2026-11-19).
+    await step(page, () => page.keyboard.press('Alt+BracketLeft'), WARM);
 
     // An item opened from the bell's list is on screen too: LOW, last.
     await step(

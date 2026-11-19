@@ -5884,6 +5884,15 @@
           "other"
         ]
       },
+      "BadgeMergeEvidence": {
+        "type": "string",
+        "description": "Which Git check showed that a pull/merge request was merged into its\nrepository's default branch (`specs/Public-Telemetry-Badges.md` §\n\"Merges observed in Git\").",
+        "enum": [
+          "ancestor",
+          "patch_ids",
+          "combined_patch_id"
+        ]
+      },
       "BadgePullRequestState": {
         "type": "string",
         "description": "What a session did to a pull/merge request.",
@@ -24571,6 +24580,29 @@
               }
             ],
             "description": "Spend circuit-breaker: a budget approval raised the tripped ceiling\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit\nTrail\"). Appended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestMergeObservedEvent",
+                "description": "Badge attribution: the session's checkout showed that a request its\nowner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in\nGit\"). Appended last so every earlier SSZ union index is unchanged; a\nreader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_pull_request_merge_observed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the session's checkout showed that a request its\nowner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in\nGit\"). Appended last so every earlier SSZ union index is unchanged; a\nreader that does not know it drops it."
           }
         ]
       },
@@ -27009,6 +27041,68 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp (seconds).",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionPullRequestMergeObservedEvent": {
+        "type": "object",
+        "description": "Badge attribution: a session's checkout showed that a pull/merge request\nits owner's sessions opened was merged into the repository's default\nbranch (`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\n\nEmitted at session finalization, after the session's commit attribution,\nfor each still-open request of the session owner in a workspace\nrepository whose default branch contains it. It only marks a request the\nowner's ledger already has as merged; it never makes the ledger admit\none. It carries no repository, branch or remote name and no patch id.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "evidence",
+          "timestamp"
+        ],
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/BadgeMergeEvidence",
+            "description": "Which check showed the merge."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The forge the request lives on."
+          },
+          "head_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The request head the check was made for: the latest head the owner's\nsessions observed on the request."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number on its forge.",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars: the request's repository fingerprint (see\n[`SessionGitCommitAttributedEvent`])."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session whose finalization observed the merge. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the merge was observed, Unix seconds.",
             "minimum": 0
           }
         }

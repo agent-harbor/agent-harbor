@@ -30,7 +30,12 @@ REPO_HEAD="$(key "$PC_RELEASE_REPO_LATEST_URL").head"
 APT_BODY="$(key "$PC_APT_URL/dists/stable/main/binary-amd64/Packages").body"
 YUM_REPOMD="$(key "$PC_YUM_URL/repodata/repomd.xml").body"
 YUM_PRIMARY="$(key "$PC_YUM_URL/repodata/25c4223ac8efcd5c2bf10fd692051a15bdb33b74d7a52b8f9db8ebbf8cdf1ca1-primary.xml.zst").body"
-ARCH_BODY="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").body"
+# The Arch database pacman fetches (and the probe reads), and repo-add's name
+# for the same bytes, which is all the repository served on 2026-11-13.
+ARCH_BODY="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db").body"
+ARCH_HEAD="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db").head"
+ARCH_TGZ_BODY="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").body"
+ARCH_TGZ_HEAD="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").head"
 APK_BODY="$(key "$PC_APK_URL/v3.19/main/x86_64/APKINDEX.tar.gz").body"
 TAP_HEAD="$(key "$PC_TAP_RELEASES_URL").head"
 FORMULA_BODY="$(key "$PC_TAP_RAW_URL/Formula/agent-harbor.rb").body"
@@ -52,7 +57,7 @@ scenario() {
 
 # Edit helpers operating on $W.
 sub() { # sub FILE SED-EXPRESSION
-  sed -i.bak -e "$2" "${W}/$1" && rm -f "${W}/$1.bak"
+  sed -i.bak -e "$2" "${W}/$1" && rm -f "${W:?}/${1:?}.bak"
 }
 redirect_head() { # redirect_head FILE TAG: a real-shaped 302 to a release tag
   printf 'HTTP/2 302 \ncontent-type: text/html; charset=utf-8\nlocation: https://github.com/agent-harbor/x/releases/tag/%s\ncontent-length: 0\n' "$2" >"${W}/$1"
@@ -82,6 +87,10 @@ repair_all() {
   # the cask exists and is Apple Silicon only
   printf 'HTTP/2 200 \ncontent-type: text/plain; charset=utf-8\n' >"${W}/${CASK_HEAD}"
   printf 'cask "agent-harbor" do\n  version "0.6.17"\n  sha256 "9bc9dd802e6223a114acff2df8c02afea7840645452ffa8e3836ea145c23cbd7"\n  url "https://github.com/agent-harbor/homebrew-tap/releases/download/v#{version}/AgentHarbor-#{version}-arm64.dmg"\n  depends_on arch: :arm64\nend\n' >"${W}/${CASK_BODY}"
+  # Arch: agent-harbor.db published as a regular file, a copy of the
+  # .db.tar.gz (scripts/build-arch-repo.sh)
+  cp "${W}/${ARCH_TGZ_BODY}" "${W}/${ARCH_BODY}"
+  cp "${W}/${ARCH_TGZ_HEAD}" "${W}/${ARCH_HEAD}"
   # install script: no Intel mapping
   sub "$INSTALL_BODY" 's/x86_64-darwin/unsupported-macos-arch/g'
   # nixpkgs package at the release

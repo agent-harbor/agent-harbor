@@ -645,8 +645,8 @@ fn the_figures_equal_the_rest_servers_literals() {
 // ---------------------------------------------------------------------------
 
 /// The live recorder's row at 202, 120 and 80 columns: the cost and the
-/// spending rate follow the halts segment, before the right-aligned
-/// `N% ctx` and the leader caption; the rate is the last 5 minutes' cost
+/// spending rate lead the row, then `N% ctx` and the halts segment (the
+/// WebUI instructions card's order), before the leader caption; the rate is the last 5 minutes' cost
 /// spread over the requests' spans (here: computed from the requests that
 /// overlap the window). Before any record the live row reads $0.00 and
 /// $0.00/h.
@@ -668,10 +668,11 @@ fn the_cost_and_rate_segments_render_at_80_120_and_202_columns() {
         let at = |needle: &str| words.iter().position(|word| word.contains(needle));
         let cost = at("$").expect("cost");
         assert_eq!(words[cost], format_usd(expected), "{width}: {row:?}");
-        assert!(at("\u{26E8}").expect("halts") < cost, "{row:?}");
         let rate = at("/h").expect("rate");
         assert_eq!(rate, cost + 2, "`$x • $y/h`: {row:?}");
-        assert!(at("ctx").expect("ctx") > rate, "{row:?}");
+        let ctx = at("ctx").expect("ctx");
+        assert!(ctx > rate, "{row:?}");
+        assert!(at("halts").expect("halts") > ctx, "{row:?}");
         assert!(row.starts_with("  "), "Claude Code's gutter: {row:?}");
     }
     // The rate at NOW_MS over 5 minutes: each request's cost spread over

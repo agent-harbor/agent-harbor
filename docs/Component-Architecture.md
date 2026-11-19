@@ -409,7 +409,7 @@ install:
   - `ah-imds-firewall.service` (SC13 IMDS leak guard).
 - The `apt.agent-harbor.com` repo metadata files.
 
-`packaging/appimage/` produces a portable AppImage; `packaging/portable/`
+The Linux AppImage is the Electron app's; `packaging/portable/`
 produces a tarball with no system-wide install.
 
 ### 1.4.3 Linux containers — GHCR images
@@ -3150,8 +3150,8 @@ Tokio `broadcast::Sender<SessionEvent>` instances feed:
 
 ## 14.1 Linux native packages
 
-`packaging/nfpm/` produces `.deb`, `.rpm`, `.apk`. `packaging/appimage/`
-produces a portable AppImage. `packaging/portable/` produces a
+`packaging/nfpm/` produces `.deb`, `.rpm`, `.apk`. The Linux AppImage
+is the Electron app's. `packaging/portable/` produces a
 no-install tarball. `packaging/systemd/` ships the systemd units
 described in Part 1.4.2.
 

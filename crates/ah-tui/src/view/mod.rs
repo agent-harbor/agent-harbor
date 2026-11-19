@@ -90,6 +90,7 @@ pub struct TuiDependencies {
     /// at the default strategy.
     pub account_picker: Option<crate::view_model::account_picker::AccountPickerSource>,
 }
+pub mod account_popup; // The account popup (SVSB-AREQ7)
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
 pub mod analytics_view; // Analytics screen rendering (Session-Analytics M5)

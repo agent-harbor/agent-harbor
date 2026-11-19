@@ -757,8 +757,7 @@ macro_rules! records_conn {
     };
 }
 
-/// Remove a merged-away session's search tokens and, in `history.sqlite`,
-/// its conversation.
+/// Remove a merged-away session's search tokens.
 async fn remove_record_extras(
     records: &mut RecordConn<'_>,
     state: &mut AnyConnection,
@@ -776,28 +775,14 @@ async fn remove_record_extras(
                 .bind(session_id)
                 .execute(&mut **conn)
                 .await?;
-            crate::history::fts_sessions::delete_conversation_in(conn, session_id).await?;
         }
     }
     Ok(())
 }
 
-/// After a record's routing columns changed in `history.sqlite`, keep its
-/// conversation in step (nothing to do in `daemon.sqlite`, whose
-/// conversations are derived on read).
-async fn refresh_record_conversation(
-    records: &mut RecordConn<'_>,
-    session_id: &str,
-) -> ChatHistoryResult<()> {
-    if let RecordConn::Paged(conn) = records {
-        crate::history::fts_sessions::refresh_conversation_in(conn, session_id).await?;
-    }
-    Ok(())
-}
-
 /// Rewrite the label (`account_email`) of every session of an account
-/// (spec §4.1.3), and in `history.sqlite` the conversations whose partition
-/// and participants name it.
+/// (spec §4.1.3). The conversations of Agent Harbor's own sources are derived
+/// from the records on read, in both stores, so they follow it.
 pub(crate) async fn rewrite_account_labels(
     records: &mut RecordConn<'_>,
     state: &mut AnyConnection,
@@ -814,22 +799,6 @@ pub(crate) async fn rewrite_account_labels(
     .bind(account_key)
     .execute(&mut *conn)
     .await?;
-    if let RecordConn::Paged(conn) = records {
-        let ids: Vec<String> = sqlx::query(
-            "SELECT session_id FROM chat_sessions WHERE provider = ? AND account_key = ? \
-             ORDER BY session_id",
-        )
-        .bind(provider)
-        .bind(account_key)
-        .fetch_all(&mut **conn)
-        .await?
-        .iter()
-        .map(|row| row.try_get::<String, _>("session_id"))
-        .collect::<Result<_, _>>()?;
-        for id in ids {
-            crate::history::fts_sessions::refresh_conversation_in(conn, &id).await?;
-        }
-    }
     Ok(())
 }
 
@@ -1061,7 +1030,6 @@ pub(super) async fn merge_set(
     .bind(&winner.session_id)
     .execute(records_conn!(records, conn))
     .await?;
-    refresh_record_conversation(records, &winner.session_id).await?;
     if winner_needs_refresh {
         sqlx::query(
             "UPDATE chat_sync_conversations SET body_state = 'stale' WHERE session_id = ? \
@@ -1202,23 +1170,45 @@ async fn seed_sync_rows(
         // files: the candidates are read from the records, and the ones a
         // sync row already links are left out by asking the sync state.
         RecordConn::Paged(records) => {
+            // The candidates' ids first; the source-capture column is read
+            // only for the ones no sync row links, as the SDS8 statement
+            // reads it only for those.
             let candidates = sqlx::query(&format!(
-                "SELECT s.session_id AS session_id, s.provider AS provider, \
-                 s.account_key AS account_key, \
-                 CASE WHEN s.{PAGED_SOURCE_COLUMN} IS NULL THEN 0 ELSE 1 END AS has_source, \
-                 {BARE_CONVERSATION_ID_SQL} AS bare_id \
-                 FROM chat_sessions s WHERE s.session_kind = 'chat' \
-                 AND s.provider IN {SYNC_PROVIDERS_SQL} \
+                "SELECT s.session_id AS session_id FROM chat_sessions s \
+                 WHERE s.session_kind = 'chat' AND s.provider IN {SYNC_PROVIDERS_SQL} \
                  AND s.provider_conversation_id IS NOT NULL ORDER BY s.session_id"
             ))
             .fetch_all(&mut **records)
             .await?;
+            // Every session a sync row links, in one statement of the sync
+            // state, rather than one per candidate.
+            let linked: std::collections::BTreeSet<String> = sqlx::query(
+                "SELECT session_id FROM chat_sync_conversations \
+                 WHERE session_id IS NOT NULL AND org_id = ? AND owner_user_id = ?",
+            )
+            .bind_scope(scope)
+            .fetch_all(&mut *conn)
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String, _>("session_id"))
+            .collect::<Result<_, _>>()?;
             let mut unlinked = Vec::new();
             for row in candidates {
                 let session_id: String = row.try_get("session_id")?;
-                if sync_key_of_session(conn, scope, &session_id).await?.is_none() {
-                    unlinked.push(row);
+                if linked.contains(&session_id) {
+                    continue;
                 }
+                let row = sqlx::query(&format!(
+                    "SELECT s.session_id AS session_id, s.provider AS provider, \
+                     s.account_key AS account_key, \
+                     CASE WHEN s.{PAGED_SOURCE_COLUMN} IS NULL THEN 0 ELSE 1 END AS has_source, \
+                     {BARE_CONVERSATION_ID_SQL} AS bare_id \
+                     FROM chat_sessions s WHERE s.session_id = ?"
+                ))
+                .bind(&session_id)
+                .fetch_one(&mut **records)
+                .await?;
+                unlinked.push(row);
             }
             unlinked
         }

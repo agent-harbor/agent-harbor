@@ -123,7 +123,7 @@ connector bundles:
                                                │  connector_broker)            │
                                                │ • HTTPS_PROXY + session CA    │
                                                │ • Bindings from ah-vault      │
-                                               │   (decision H; M7d)           │
+                                               │   (declared service; M7d)     │
                                                │ • Refreshes OAuth2 token      │
                                                │ • Enforces destination host   │
                                                │   allowlist (api.stripe.com)  │
@@ -162,6 +162,7 @@ args = ["stripe", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "stripe-restricted-key"
+service = "stripe"
 kind = "api_key"
 scopes = ["charges:read", "invoices:read", "subscriptions:read", "balance_transactions:read"]
 inject_as = { env = "STRIPE_API_KEY" }
@@ -222,6 +223,24 @@ mcp = true
 skills = true
 credentials = true
 ```
+
+A connector's `[[credentials]]` entries carry `service`, the vault service
+the credential is sealed under: the `--service` of the `ah credentials add
+--service <service> --credential <name>` that seals it, and the `<svc>` of the
+placeholder `ah_broker_ref:<service>:<name>` the session is given in its place
+(operator decision H, option (a), approved 2026-11-19; this wording is
+agent-proposed, pending approval). The broker binds a placeholder to exactly
+the vault entry `(name, service)`, the launch and the WebUI credential status
+look the credential up under it, and `ah workspace init --with` prints it in
+its setup hint. The Extension's own name (`stripe-finance`) is never a vault
+service. `service` is optional on other Extensions' credentials, which are
+then matched by name alone. The built-in connectors use the provider's name:
+`stripe`, `quickbooks`, `xero`, `mercury`, `brex`, `hubspot`, `salesforce`,
+`google-analytics`, `wordpress-com`, `webflow`, `x`, `linkedin`,
+`google-workspace`, `notion`, `docusign` and `pandadoc`, the services their
+READMEs seal under; the seven OAuth sign-in services of
+[Vault Sealing & OAuth2 Flows](#vault-sealing--oauth2-flows-ah-credentials)
+are among them, so a hinted `ah credentials add` starts the sign-in.
 
 ### The connector server (`ah-mcp-connector`)
 
@@ -708,6 +727,19 @@ suffix the manifest declares for that option (`.my.salesforce.com`), so a
 tenant name can never become an unrelated host; and the broker compares the
 resolved host exactly.
 
+**`[[credentials]]` of a connector** (operator decision H, approved
+2026-11-19; this wording is agent-proposed, pending approval).
+
+- Every entry of a `saas-connector` declares `service`. One without it is
+  refused, naming the credential: nothing else could say which vault entry its
+  placeholder names.
+- `service`, on any Extension that declares it, and a connector credential's
+  `name` are **placeholder components**: 1 to 64 ASCII letters, digits, `_`
+  and `-` (no `:`, `.` or whitespace), the rule the broker parses
+  `ah_broker_ref:<svc>:<cred>` with and `ah credentials add --service` seals
+  under (`ah_domain_types::egress_host::is_valid_broker_ref_component`, the
+  one function all three call).
+
 **`[[trigger_adapters]]`.**
 
 | Field              | Rule                                                                                                                                                                                |
@@ -728,12 +760,13 @@ field yet.
 > **Status (M2, M7c, M7f):** ✓ the sealed OAuth bundle and the PKCE and device
 > flows; ✓ the broker's destination lock, substitution and refresh (as a
 > library); ✓ the shield registry and tokenizer; ✓ (M7c) the per-session egress
-> broker that terminates TLS for a SaaS host and hosts the relay, as a component
-> its caller hands the bindings to; ☐ loading the broker's bindings from the
-> vault (waits on operator decision H); ☐ launching a session with the broker
-> running and the placeholder in the sandbox's environment (M7d, also waiting on
-> H); ✓ (M7f) activating a connector's `shield_patterns` in the live LLM proxy
-> path for a local `ah <agent>` launch. See
+> broker that terminates TLS for a SaaS host and hosts the relay; ✓ (M7c,
+> operator decision H) loading its bindings from the unlocked vault under each
+> connector credential's declared `service`, refreshing and re-sealing through
+> the vault; ☐ launching a session with the broker running and the placeholder
+> in the sandbox's environment (M7d); ✓ (M7f) activating a connector's
+> `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
+> launch. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
@@ -810,7 +843,9 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    decision G, 2026-11-15; there is no per-connector `broker_only` switch, and
    `[connector_policy]` refuses one as an unknown key): at session launch the
    agent sandbox receives a synthetic broker placeholder token
-   (`ah_broker_ref:<svc>:<cred>`), never the real secret. A
+   (`ah_broker_ref:<svc>:<cred>`, where `<svc>` is the credential's declared
+   `service` and `<cred>` its `name`, operator decision H), never the real
+   secret. A
    `third_party_no_store` session (a third-party grant is in force) that enables
    a connector declaring any credential, read-only or write-gated, is refused
    until the out-of-uid broker serves connector hosts (decision F3; M8), because
@@ -930,10 +965,12 @@ and M7f); what each has delivered so far is stated in the item:
 
 1. _Launch materialization._ Putting `ah_broker_ref:<svc>:<cred>` into the
    sandbox's environment for every connector credential (decision G) is the EX4
-   launch path (`extras_launch.rs`) and is unchanged (M7d, waiting on operator
-   decision H). Today EX4 resolves an
-   `ah-extra-credential:<name>` placeholder to the sealed payload's `secret`
-   field, which for an OAuth bundle is the **access token**: a launched session
+   launch path (`extras_launch.rs`) and is not built yet (M7d). Today EX4
+   resolves an `ah-extra-credential:<name>` placeholder to the sealed payload's
+   `secret` field, opening the vault entry `(name, service)` when the manifest
+   declares a `service` (every connector credential does, decision H) and the
+   one entry of that name otherwise, which for an OAuth bundle is the **access
+   token**: a launched session
    receives the real access token (it never receives the refresh token, which
    stays in the vault), and nothing refreshes it. Until the brokered path
    exists the destination lock protects no running session, which is why a
@@ -981,17 +1018,28 @@ and M7f); what each has delivered so far is stated in the item:
    - **One owner.** Every substitution of the session runs on one thread that
      owns the relay and its token service, so a rotated refresh token is used
      once.
-   - **Not built.** The bindings are supplied by the broker's caller as a
-     `ConnectorRelay`; loading them from the unlocked vault
-     (`broker_bridge::load_connector_relay`, which intersects sealed and
-     manifest hosts), refreshing and re-sealing through the vault, and which
-     vault service a placeholder's `<svc>` names all wait on operator decision
-     H. Starting the broker in `ah agent start` and handing the connector
-     `HTTPS_PROXY` and the CA bundle is M7d, which waits on H too, so no running
-     session is brokered yet: a broker started with no binding is refused, and a
-     launch must not run a credentialed connector behind one. The existing
-     out-of-uid broker (`llm-api-proxy`'s `credential_broker.rs`) still serves
-     the four LLM provider hosts only.
+   - **The bindings** (operator decision H, approved 2026-11-19; this wording
+     is agent-proposed, pending approval). `broker_bridge::load_connector_bindings`
+     (`crates/ah-cli/src/credentials/service_credentials.rs`) takes the unlocked
+     vault and the session's Extensions, and binds one placeholder per
+     `[[credentials]]` entry of each `saas-connector`:
+     `ah_broker_ref:<service>:<name>` to the vault entry `(name, service)`, the
+     `service` the manifest declares. It releases the credential only to the
+     hosts both its sealed list and the manifest's `allowed_egress_hosts` name
+     (`credential_release_hosts`); a missing vault entry, an empty
+     intersection, or one `(service, name)` declared by two connectors refuses
+     the whole load. The relay and its `VaultTokenService` move onto the
+     broker's relay-owner thread: an expired OAuth access token is refreshed
+     there once, the rotated grant is re-sealed into the vault before the
+     request is released, and later requests use the refreshed token from
+     memory. The loader stays in `ah-cli`: the broker runs inside the
+     `ah agent start` process (decision F3), which links both.
+   - **Not built.** Starting the broker in `ah agent start` with those
+     bindings and handing the connector `HTTPS_PROXY` and the CA bundle is
+     M7d, so no running session is brokered yet: a broker started with no
+     binding is refused, and a launch must not run a credentialed connector
+     behind one. The existing out-of-uid broker (`llm-api-proxy`'s
+     `credential_broker.rs`) still serves the four LLM provider hosts only.
 3. _Live shielding._ Delivered by M7f (operator decision E, 2026-11-15) for
    the local launch path: `llm-api-proxy` links the registry and the launch
    passes the union of its connectors' `shield_patterns` to it, as described in
@@ -2219,7 +2267,9 @@ wording agent-proposed, pending human approval):
   2. the vault is `locked` or `unreadable`, or the request fails: no badge,
      and the card says the credential status is unavailable and why;
   3. a declared credential is `missing` or `ambiguous` (several vault
-     entries share its name, which a launch refuses), or a connector's
+     entries share the name of a credential that declares no `service`,
+     which a launch refuses; a connector's credentials always declare one),
+     or a connector's
      sealed credential has no intersected host (the broker would release it
      nowhere): **Needs Setup**;
   4. a sealed OAuth credential's access token has `expired`: **Token
@@ -2303,7 +2353,7 @@ and M6, and the department presets; the triggers are later):
 - The exact-host rule shared by the manifest and the broker: [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs)
 - OAuth sign-in, the sealed bundle and the broker hand-off: [`crates/ah-cli/src/credentials/service_oauth.rs`](../crates/ah-cli/src/credentials/service_oauth.rs), [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
 - Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
-- The per-session egress broker (M7c, decision F; bindings supplied by its caller): [`crates/llm-api-proxy/src/connector_broker.rs`](../crates/llm-api-proxy/src/connector_broker.rs) (`ConnectorEgressBroker`), reusing the CA, leaf certificate and `CONNECT` decision of [`crates/llm-api-proxy/src/mitm.rs`](../crates/llm-api-proxy/src/mitm.rs) (`generate_ca`, `single_ca_server_config`, `decide_connect_with`)
+- The per-session egress broker (M7c, decision F): [`crates/llm-api-proxy/src/connector_broker.rs`](../crates/llm-api-proxy/src/connector_broker.rs) (`ConnectorEgressBroker`), reusing the CA, leaf certificate and `CONNECT` decision of [`crates/llm-api-proxy/src/mitm.rs`](../crates/llm-api-proxy/src/mitm.rs) (`generate_ca`, `single_ca_server_config`, `decide_connect_with`); its bindings loaded from the vault under each connector credential's declared `service` (decision H) by `broker_bridge::load_connector_bindings` in [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
 - Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the launch's union and refusals in [`crates/ah-cli/src/agent/extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) (`department_shield_for_launch`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
@@ -2325,6 +2375,7 @@ and M6, and the department presets; the triggers are later):
 - [`service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs) `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`: PKCE sign-in against a loopback mock issuer, sealing, out-of-process refresh of an expired token with rotation re-sealed, and no refresh token in anything the sandbox is given
 - [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls`, `a_placeholder_outside_header_values_is_refused_by_the_running_broker`, `the_broker_does_not_carry_the_credential_through_an_off_host_redirect`, `the_broker_verifies_the_upstream_certificate`, `a_connect_to_a_host_no_connector_allows_is_refused`, `a_tunnel_carries_requests_to_its_connect_host_only`: the real broker in front of loopback HTTPS servers, driven by a client given only the proxy, the per-session CA and the placeholder. The allowlisted host receives the sealed secret and nothing else does; placeholders outside header values, SNI/`Host` disagreement and a trailing-dot `Host` are refused locally with the lock's id; an off-host redirect (sibling, protocol-relative, unrelated, the same host on another port) is withheld while a same-host one passes; inside a tunnel every request, with or without a placeholder and on every request of a kept-alive connection, must name the `CONNECT` host in its SNI, its one `Host` and any absolute-form target, and the upstream receives the broker's own framing (`Content-Length`, never the client's `Transfer-Encoding`); an upstream certificate from an untrusted root or from the per-session CA is refused before any request; a `CONNECT` to an unlisted host, an IP literal or another port is refused without dialling
+- [`connector_broker_vault.rs`](../crates/ah-cli/tests/connector_broker_vault.rs) `the_broker_refreshes_an_expired_oauth_token_and_reseals_it` (M7c, decision H): the built-in `quickbooks-accounting` credential, sealed in a real temporary vault with an expired access token, is bound under its declared service (not a same-named entry sealed under the Extension's name) and served by the running broker; the first request makes one refresh to a loopback mock issuer, the API receives the new access token, the rotated grant is re-sealed before the request is released, a second request makes no second refresh, and no token reaches the client
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns

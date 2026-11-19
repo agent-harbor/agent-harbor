@@ -1039,6 +1039,21 @@ struct LiveView {
     release: PathBuf,
     /// How many requests the live view must count before the agent is let go.
     expect_counted: usize,
+    /// What the test types into the live view once it counted them, step by
+    /// step, while the agent still runs (empty: nothing).
+    script: Vec<LiveStep>,
+    /// The screen after each step of [`Self::script`]: its label and the
+    /// text of the screen as a terminal shows it.
+    screens: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+/// One step of a [`LiveView`] script: the bytes a terminal sends the live
+/// viewer, and the text its screen must then show (the step waits for it, up
+/// to [`LIVE_VIEW_PATIENCE`], and records the screen either way).
+struct LiveStep {
+    label: &'static str,
+    send: Vec<u8>,
+    wait_for: String,
 }
 
 /// How long the live view may take to count every record of the session.
@@ -1150,7 +1165,16 @@ async fn run_with_live_view(
     let mut child = pair.slave.spawn_command(builder).expect("spawn the recorded launch");
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().expect("terminal reader");
-    let mut replies = pair.master.take_writer().expect("terminal writer");
+    // What the terminal types: its answers to the viewer's queries and the
+    // keys a [`LiveStep`] sends, through the one writer.
+    let replies = Arc::new(std::sync::Mutex::new(
+        pair.master.take_writer().expect("terminal writer"),
+    ));
+    let reader_replies = Arc::clone(&replies);
+    // The screen the viewer draws: the bytes it writes, read as a terminal
+    // reads them (the steps of a [`LiveView`] script read it).
+    let screen = Arc::new(std::sync::Mutex::new(vt100::Parser::new(rows, cols, 0)));
+    let reader_screen = Arc::clone(&screen);
     let received = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let reader_received = Arc::clone(&received);
     // The terminal: drain what the viewer draws, and answer its cursor
@@ -1163,13 +1187,18 @@ async fn run_with_live_view(
             }
             let data = &buf[..n];
             let text = String::from_utf8_lossy(data);
-            for _ in 0..text.matches("\x1b[6n").count() {
-                let _ = replies.write_all(b"\x1b[1;1R");
+            if let Ok(mut replies) = reader_replies.lock() {
+                for _ in 0..text.matches("\x1b[6n").count() {
+                    let _ = replies.write_all(b"\x1b[1;1R");
+                }
+                for _ in 0..(text.matches("\x1b[c").count() + text.matches("\x1b[0c").count()) {
+                    let _ = replies.write_all(b"\x1b[?62;22c");
+                }
+                let _ = replies.flush();
             }
-            for _ in 0..(text.matches("\x1b[c").count() + text.matches("\x1b[0c").count()) {
-                let _ = replies.write_all(b"\x1b[?62;22c");
+            if let Ok(mut screen) = reader_screen.lock() {
+                screen.process(data);
             }
-            let _ = replies.flush();
             if let Ok(mut received) = reader_received.lock() {
                 received.extend_from_slice(data);
             }
@@ -1186,6 +1215,26 @@ async fn run_with_live_view(
             if counted.iter().map(|line| line.counted).max().unwrap_or(0) >= live.expect_counted
                 || started.elapsed() > LIVE_VIEW_PATIENCE
             {
+                // The script types into the live view while the agent is
+                // still running, and reads the screen after each step.
+                for step in &live.script {
+                    if !step.send.is_empty() {
+                        let mut typed = replies.lock().expect("terminal writer");
+                        typed.write_all(&step.send).expect("type into the live view");
+                        typed.flush().expect("flush");
+                    }
+                    let step_started = std::time::Instant::now();
+                    let text = loop {
+                        let text = screen.lock().expect("screen").screen().contents();
+                        if text.contains(&step.wait_for)
+                            || step_started.elapsed() > LIVE_VIEW_PATIENCE
+                        {
+                            break text;
+                        }
+                        sleep(Duration::from_millis(100)).await;
+                    };
+                    live.screens.lock().expect("screens").push((step.label.to_string(), text));
+                }
                 log.line(format!(
                     "letting the agent go after {:?}: the live view counted {counted:?}",
                     started.elapsed()
@@ -5396,6 +5445,9 @@ struct UsageSession {
     /// What the post-record viewer reads from the recording
     /// (`ah_tui::record::recorded_usage_event_feed`), read while it exists.
     post_record_feed: Vec<ah_core::SessionEvent>,
+    /// The live view's screen after each step of the launch's script
+    /// ([`LiveView::script`]): its label and the screen's text.
+    screens: Vec<(String, String)>,
 }
 
 /// `request_id role source` of each line the live view logged.
@@ -5437,9 +5489,47 @@ async fn usage_session_for(
     recorder: UsageRecorder,
     turns: &[(&str, &str, u64, u64)],
 ) -> UsageSession {
+    usage_session_with(test, scopes, recorder, turns, LiveExtras::default()).await
+}
+
+/// One account's seeded 5-hour observations: (`<agent>:<name>`, device,
+/// [(used percent, minutes before the launch)]).
+type FleetBurn = (&'static str, &'static str, Vec<(f64, i64)>);
+
+/// What a usage session's test adds to the launch of a live view.
+#[derive(Default)]
+struct LiveExtras {
+    /// The 5-hour observations the fleet made of an account before the
+    /// launch, which the hub's runway is computed from: (`<agent>:<name>`,
+    /// device, [(used percent, minutes before the launch)]).
+    fleet_burn: Vec<FleetBurn>,
+    /// The script typed into the live view ([`LiveView::script`]).
+    script: Vec<LiveStep>,
+}
+
+/// [`usage_session_for`] with `extras`: the fleet's observations seeded into
+/// the hub before the launch, and a script typed into the live view.
+async fn usage_session_with(
+    test: &str,
+    scopes: &[&str],
+    recorder: UsageRecorder,
+    turns: &[(&str, &str, u64, u64)],
+    extras: LiveExtras,
+) -> UsageSession {
     let mut log = TestLog::new(test);
     let work = tempfile::tempdir().expect("work");
     let server = Server::start_with_scopes(scopes).await;
+    for (account_id, device, points) in &extras.fleet_burn {
+        seed_fleet_burn(
+            &server,
+            device,
+            account_id,
+            chrono::Utc::now().timestamp_millis(),
+            points,
+        )
+        .await;
+    }
+    let screens: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
     let mut provider = Provider::start_with(work.path(), Some(replay_for(turns))).await;
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
@@ -5458,6 +5548,8 @@ async fn usage_session_for(
                 log_file: live_log.clone(),
                 release,
                 expect_counted,
+                script: extras.script,
+                screens: Arc::clone(&screens),
             }),
             ..LaunchOptions::default()
         },
@@ -5530,6 +5622,7 @@ async fn usage_session_for(
         ));
     }
     drop(proxy);
+    let screens_seen = screens.lock().expect("screens").clone();
     UsageSession {
         log,
         server,
@@ -5539,6 +5632,7 @@ async fn usage_session_for(
         session_id: ah_session_id,
         recording_events,
         post_record_feed,
+        screens: screens_seen,
     }
 }
 
@@ -7358,4 +7452,227 @@ async fn e2e_remote_proxy_account_switch_by_strategy_orders_by_headroom_and_rece
             && key_of_turn(&mut provider, "sw-6") == [HOST_CLAUDE_KEY],
         "the next request carries the default account's credential",
     );
+}
+
+/// The account the fleet's observations are recorded for: the proxy host's
+/// default account, which serves the session ([`HOST_CLAUDE_ACCOUNT`]).
+const FLEET_ACCOUNT_ID: &str = "claude:host-claude";
+/// An account the hub also knows, which the session could move to.
+const FLEET_ALTERNATE_ID: &str = "claude:host-claude-team";
+
+/// The words of `text` that follow `⟳ ` on its status row: `1h40m`,
+/// `resets 2h`.
+fn runway_words(screen: &str) -> Option<String> {
+    screen
+        .lines()
+        .find_map(|line| line.split_once('\u{27f3}'))
+        .map(|(_, rest)| rest.trim_start().split("  ").next().unwrap_or("").trim().to_string())
+}
+
+/// The minutes in a duration the account limits page words (`1h40m`, `2h`,
+/// `45m`).
+fn duration_minutes(text: &str) -> Option<i64> {
+    let mut minutes = 0;
+    let mut number = String::new();
+    for c in text.chars() {
+        match c {
+            '0'..='9' => number.push(c),
+            'h' => minutes += std::mem::take(&mut number).parse::<i64>().ok()? * 60,
+            'm' => minutes += std::mem::take(&mut number).parse::<i64>().ok()?,
+            _ => return None,
+        }
+    }
+    number.is_empty().then_some(minutes)
+}
+
+/// SVSB-AREQ7 and AL-AREQ13 end to end, in the session viewer's pseudo-
+/// terminal: a recorded launch through the real remote proxy, the real hub
+/// and a replayed provider, its live viewer (the real `ah` recorder) in a
+/// pseudo-terminal this test owns and reads as a terminal does (vt100).
+///
+/// The fleet's observations of the session's account are seeded into the hub
+/// (two 5-hour readings, 45 % twelve minutes and 50 % two minutes before the
+/// launch, from a device other than the session's): 5 points in 10 minutes
+/// are 30 percentage points an hour, so at 50 % used the hub serves a runway
+/// of (100 - 50) / 30 hours, 100 minutes. The test reads what the hub serves
+/// for the account over HTTP and checks the screen against that, and against
+/// the 100 minutes it worked out from the seeds: the status row ends in `⟳`
+/// and that runway (the viewer counts down against the hub's instant, so it
+/// reads 98 to 100 minutes); the leader's row lists `a Account` after
+/// `$ Cost`; the leader followed by `a` opens the popup with the account, its
+/// 5-hour window's utilization, burn rate and runway as served, and the
+/// alternates the hub's account picker serves.
+///
+/// The viewer asks the hub with the launch's own credential
+/// (`HubUsageSource::account_source`); a hub that refused it would leave the
+/// segment off the row and fail the first step.
+///
+/// Vacuity guards: the screen is read after the live view counted the
+/// session's four requests (the account is known from them), the runway the
+/// screen shows is compared with the hub's own served answer and with the
+/// seeds' arithmetic, and the alternate named on the screen must be the one
+/// the picker answered for the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_runway_and_account_popup_reach_the_live_view() {
+    let UsageSession {
+        mut log,
+        server,
+        live,
+        screens,
+        session_id,
+        served,
+        ..
+    } = usage_session_with(
+        "e2e_remote_proxy_runway_and_account_popup_reach_the_live_view",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::LiveView {
+            expect_counted: USAGE_TURNS.len(),
+        },
+        USAGE_TURNS,
+        LiveExtras {
+            fleet_burn: vec![
+                (
+                    FLEET_ACCOUNT_ID,
+                    "other-device",
+                    vec![(45.0, 12), (50.0, 2)],
+                ),
+                (FLEET_ALTERNATE_ID, "other-device", vec![(20.0, 2)]),
+            ],
+            script: vec![
+                LiveStep {
+                    label: "row",
+                    send: Vec::new(),
+                    wait_for: "\u{27f3}".to_string(),
+                },
+                LiveStep {
+                    label: "leader",
+                    // 0x1E, the leader (`Ctrl+6`).
+                    send: vec![0x1e],
+                    wait_for: "a Account".to_string(),
+                },
+                LiveStep {
+                    label: "popup",
+                    send: b"a".to_vec(),
+                    wait_for: "5-hour window".to_string(),
+                },
+                LiveStep {
+                    label: "alternates",
+                    send: Vec::new(),
+                    wait_for: HOST_TEAM_ACCOUNT.to_string(),
+                },
+            ],
+        },
+    )
+    .await;
+    log.check(
+        served == USAGE_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    log.check(
+        live.last().is_some_and(|line| line.counted == USAGE_TURNS.len()),
+        format!("the live view counted the session's requests: {live:?}"),
+    );
+    for (label, text) in &screens {
+        log.line(format!("--- screen after {label} ---\n{text}"));
+    }
+    log.check(
+        screens.len() == 4,
+        format!("the script ran its four steps: {}", screens.len()),
+    );
+    let screen = |label: &str| {
+        screens
+            .iter()
+            .find(|(step, _)| step == label)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_default()
+    };
+
+    // What the hub serves for the account, read over HTTP as the owner.
+    let (now_ms, served_runway) = runway_of(&server, FLEET_ACCOUNT_ID).await;
+    log.line(format!("the hub serves {served_runway} at {now_ms}"));
+    log.check(
+        served_runway["state"] == "exhausts_at"
+            && served_runway["rate_pct_per_hour"]
+                .as_f64()
+                .is_some_and(|rate| (rate - 30.0).abs() < 0.5),
+        format!("the hub serves a runway at 30 %/h: {served_runway}"),
+    );
+    let at_ms = served_runway["at_ms"].as_i64().unwrap_or_default();
+    let served_minutes = (at_ms - now_ms) / 60_000;
+    log.check(
+        (99..=101).contains(&served_minutes),
+        format!("(100 - 50) / 30 per hour is 100 minutes; the hub serves {served_minutes}"),
+    );
+
+    // The status row's segment (step "row").
+    let words = runway_words(screen("row")).unwrap_or_default();
+    log.line(format!("the segment reads {words:?}"));
+    log.check(
+        duration_minutes(&words).is_some_and(|minutes| (97..=100).contains(&minutes)),
+        format!("the segment counts down the hub's runway of about 100 minutes: {words:?}"),
+    );
+
+    // The leader-mode row (step "leader"): `a Account` follows `$ Cost`.
+    log.check(
+        screen("leader").contains("$ Cost   a Account   "),
+        "the leader-mode row lists a Account after $ Cost",
+    );
+
+    // The popup (steps "popup" and "alternates").
+    let popup = screen("alternates");
+    for expected in [
+        " Account ",
+        HOST_CLAUDE_ACCOUNT,
+        "5-hour window",
+        "Used",
+        "50%",
+        "Burn rate",
+        "30.0%/h",
+        "Runway",
+        "Alternates",
+    ] {
+        log.check(
+            popup.contains(expected),
+            format!("the popup shows {expected:?}"),
+        );
+    }
+    // The alternates are the ones the hub's account picker answers for the
+    // session, the choosable ones.
+    let picker: Value = server
+        .http
+        .get(format!(
+            "{}/api/v1/account-picker?agent=claude&sessionId={session_id}",
+            server.url()
+        ))
+        .header("authorization", format!("ApiKey {}", server.owner_key))
+        .send()
+        .await
+        .expect("the picker")
+        .json()
+        .await
+        .expect("JSON");
+    log.line(format!("the picker answers {picker}"));
+    let choosable: Vec<&str> = picker["accounts"]
+        .as_array()
+        .map(|accounts| {
+            accounts
+                .iter()
+                // The session has ended, so the picker marks no account
+                // current now: the session's own account is left out here.
+                .filter(|account| account["disabled"].is_null())
+                .filter_map(|account| account["account"].as_str())
+                .filter(|name| *name != HOST_CLAUDE_ACCOUNT)
+                .collect()
+        })
+        .unwrap_or_default();
+    log.check(
+        choosable == [HOST_TEAM_ACCOUNT],
+        format!("the picker offers the one other account: {choosable:?}"),
+    );
+    for name in &choosable {
+        log.check(
+            popup.contains(name),
+            format!("the popup lists the alternate {name}"),
+        );
+    }
 }

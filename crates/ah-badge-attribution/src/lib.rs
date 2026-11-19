@@ -21,6 +21,11 @@
 //!   created ([`git::commits_created_since`]) and the requests a traced
 //!   `gh pr …` / `glab mr …` acted on ([`forge`]).
 //!
+//! `session_git` also checks, at finalization, which of the session owner's
+//! open requests each workspace repository's default branch shows merged
+//! ([`merge`]), and records a `SessionPullRequestMergeObserved` event for
+//! each.
+//!
 //! A third producer, `ah ask --deep-research`, identifies the briefs it
 //! produced through [`research`] and hands them to the session's recorder.
 //!
@@ -35,6 +40,7 @@
 pub mod forge;
 pub mod git;
 pub mod identity;
+pub mod merge;
 pub mod paths;
 pub mod research;
 
@@ -50,6 +56,7 @@ pub use identity::{
     RepoIdentity, canonical_commit_message, canonicalize_remote, commit_message_digest,
     is_fingerprint, is_object_id, patch_id_digest,
 };
+pub use merge::{MergeCandidate, deciding_commit, merge_evidence, merge_observations};
 
 /// The blinded identities one repository's events carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
