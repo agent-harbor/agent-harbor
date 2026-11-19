@@ -2128,7 +2128,7 @@ mod tests {
     /// Only the two forge webhook shapes the operator decision of 2026-11-18
     /// admits are exempt: the GitHub App's one-segment route and GitLab's
     /// per-install `{install_id}/{secret}` route. Every other chat webhook
-    /// shape (another network, GitLab's legacy one-segment URL, a non-numeric
+    /// shape (another network, GitLab's former one-segment URL, a non-numeric
     /// install id, an extra or empty segment) still needs a tenant.
     #[test]
     fn forge_webhook_exemption_admits_only_the_decided_shapes() {

@@ -7,11 +7,12 @@
 //! Only").
 //!
 //! The Agent Harbor GitHub App and GitLab integration already deliver their
-//! webhooks to `POST /api/v1/chat/{github|gitlab}/webhook/{secret}`
-//! ([`crate::handlers::chat_webhook`]), whose handlers resolve the install and
-//! verify the delivery against the install's signing secret before reading
-//! anything else from it: GitHub's `X-Hub-Signature-256` HMAC-SHA256 over the
-//! raw body, GitLab's `webhook-signature` HMAC or `X-Gitlab-Token`, each
+//! webhooks to the chat webhook routes ([`crate::handlers::chat_webhook`]):
+//! GitHub to the App's single URL `POST /api/v1/chat/github/webhook/{segment}`,
+//! GitLab to `POST /api/v1/chat/gitlab/webhook/{install_id}/{secret}`. Their
+//! handlers resolve the install and verify the delivery before reading
+//! anything else from it: GitHub's App-level `X-Hub-Signature-256`
+//! HMAC-SHA256 over the raw body, GitLab's `webhook-signature` HMAC or `X-Gitlab-Token`, each
 //! compared in constant time. Only a verified delivery reaches this module.
 //!
 //! A verified GitHub `pull_request` event with `action = closed` and
