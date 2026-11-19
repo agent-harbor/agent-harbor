@@ -91,7 +91,7 @@ use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configura
 use crate::state::AppState;
 use crate::workspace_feed::{
     CommitProducer, RepositoryUrlPolicy, TrackedDeclarations, TrackedRepository,
-    TrackedRepositorySource, UnsweptWorkspace, spawn_commit_sweep,
+    TrackedRepositorySource, UnsweptWorkspace, spawn_commit_sweep_notifying,
 };
 use crate::workspace_materializers::{select_named, server_registry};
 
@@ -319,6 +319,17 @@ pub fn url_policy(mode: &DeploymentMode) -> RepositoryUrlPolicy {
 /// materializer directory (a multi-tenant server that is not configured with
 /// one): then there are no recorded resolutions it could plan from.
 pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
+    start_commit_sweep_notifying(state, None)
+}
+
+/// [`start_commit_sweep`], waking `swept` after every sweep
+/// ([`crate::workspace_feed::spawn_commit_sweep_notifying`]): the server
+/// passes the named starting-point maintenance worker's wake-up
+/// ([`crate::named_starting_point_maintenance`]).
+pub fn start_commit_sweep_notifying(
+    state: &AppState,
+    swept: Option<Arc<tokio::sync::Notify>>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let Some(base) = crate::handlers::execution_profiles::preparer_base(state) else {
         info!("workspace feed: no project materializer directory; the commit sweep is not started");
         return None;
@@ -336,9 +347,10 @@ pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()
     let producer = CommitProducer::new(db, cache)
         .with_url_policy(url_policy(&state.config.deployment_mode))
         .with_fetch_allow_list(state.config.workspace_feed_fetch_allow.clone());
-    Some(spawn_commit_sweep(
+    Some(spawn_commit_sweep_notifying(
         Arc::new(producer),
         Arc::new(source),
         state.config.workspace_feed_sweep_interval,
+        swept,
     ))
 }

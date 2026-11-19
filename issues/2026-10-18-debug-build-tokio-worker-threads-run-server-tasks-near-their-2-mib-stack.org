@@ -190,3 +190,20 @@
   daemon's catalog reads are read-only in it): the same abort both times, so it
   is not that change. The test's other case,
   =servers_status_without_a_daemon_prints_json_and_exits_zero=, passes.
+
+* Additional evidence, 2026-11-19 (=7e5bed28770=, NSP3 maintenance-trigger review)
+
+  Six of the thirteen =feedback_channel_symmetry= tests abort with "has
+  overflowed its stack" / "fatal runtime error: stack overflow" (SIGABRT)
+  after 80 to 113 s, with
+  =just test-rust-package-focused ah-rest-server -j 4 --test feedback_channel_symmetry=
+  on a clean =agents= checkout at =7e5bed28770= (13 run, 7 passed, 6
+  failed): =test_a_channel_store_blip_defers_delivery_instead_of_failing_it=,
+  =test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart=,
+  =test_a_handed_off_task_returns_its_requests_on_the_originating_channel=,
+  =test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read=,
+  =test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds= and
+  =test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice=. The same six
+  fail the same way on branch =nsp3b= (the NSP3 maintenance trigger, which
+  grows =ServerConfig= by one boxed field), so the overflow predates it. The
+  set has grown from the two recorded on 2026-11-13.

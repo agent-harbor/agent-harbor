@@ -1185,6 +1185,21 @@ pub struct ServerConfig {
     /// server does not vet its operator's repositories, so it ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
+    /// `[named-starting-points]`: keep the named starting points of enrolled
+    /// workspaces prepared and current on this server
+    /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
+    /// maintenance"; [`crate::named_starting_point_maintenance`]). `None` (the
+    /// default) starts no maintenance worker, as the tracked-branch
+    /// maintenance of `[starting-point] tracked-refs` starts none until refs
+    /// are configured.
+    ///
+    /// Boxed: `AppState` holds this configuration inline and request futures
+    /// carry copies of it, and a debug build's task-creation path runs within
+    /// a few KiB of a 2 MiB thread stack
+    /// (`issues/2026-11-19-a-debug-builds-task-creation-request-runs-within-8-kib-of-a-2-mib-stack.org`),
+    /// so a section only the maintenance worker reads costs a pointer here.
+    pub named_starting_points: Option<Box<NamedStartingPointsConfig>>,
+
     /// `[llm-proxy] allow-plain-http`: issue device and service proxy tokens
     /// to requests that reached the server over plain HTTP from another host
     /// (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication, decision Q29).
@@ -1611,6 +1626,7 @@ impl Default for ServerConfig {
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
+            named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
@@ -1638,6 +1654,42 @@ pub const DEFAULT_OPERATION_DISPATCH_LEASE: std::time::Duration =
 /// stopped long before a human would wonder why two sessions ran.
 pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(15);
+
+/// The named starting-point maintenance of a server
+/// ([`ServerConfig::named_starting_points`], `[named-starting-points]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStartingPointsConfig {
+    /// The preparation state root: one directory per organization below it
+    /// (`<state-dir>/<org id>/`, `ah_named_starting_points::PreparationState`).
+    /// It must be on the filesystem the snapshots daemon captures baselines
+    /// from (a ZFS dataset it serves).
+    pub state_dir: std::path::PathBuf,
+    /// The execution environment the starting points are prepared for (the
+    /// updater key's environment). [`DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT`]
+    /// unless configured.
+    pub environment: String,
+    /// How often a pass runs when no feed sweep wakes the worker (a pass also
+    /// runs after every workspace feed sweep). The tracked-branch
+    /// maintenance's default cadence unless configured.
+    pub refresh_cadence: std::time::Duration,
+}
+
+impl NamedStartingPointsConfig {
+    /// Maintenance over `state_dir` with the default environment and cadence.
+    pub fn new(state_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            environment: DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT.to_string(),
+            refresh_cadence:
+                ah_starting_point::branch_maintenance::BranchMaintenancePolicy::default()
+                    .refresh_cadence,
+        }
+    }
+}
+
+/// The environment of [`NamedStartingPointsConfig::environment`] when none is
+/// configured: the server's own executor.
+pub const DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT: &str = "local";
 
 /// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
 /// reaches the workspace log within a minute, and an idle repository costs
@@ -2272,6 +2324,10 @@ pub struct TomlConfig {
     #[serde(default, rename = "workspace-feed")]
     pub workspace_feed: TomlWorkspaceFeedConfig,
 
+    /// `[named-starting-points]`: named starting-point maintenance.
+    #[serde(default, rename = "named-starting-points")]
+    pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
+
     /// `[llm-proxy]`: the remote LLM proxy rules of this server.
     #[serde(default, rename = "llm-proxy")]
     pub llm_proxy: TomlLlmProxyConfig,
@@ -2320,6 +2376,21 @@ pub struct TomlUsageSummaryConfig {
     /// be positive.
     #[serde(rename = "keep-alive-millis")]
     pub keep_alive_millis: Option<u64>,
+}
+
+/// `[named-starting-points]` section of the TOML config
+/// ([`NamedStartingPointsConfig`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlNamedStartingPointsConfig {
+    /// `state-dir`: the preparation state root (required).
+    #[serde(rename = "state-dir")]
+    pub state_dir: Option<std::path::PathBuf>,
+    /// `environment`: the execution environment prepared for.
+    pub environment: Option<String>,
+    /// `refresh-cadence-secs`: seconds between passes no sweep woke.
+    #[serde(rename = "refresh-cadence-secs")]
+    pub refresh_cadence_secs: Option<u64>,
 }
 
 /// `[workspace-feed]` section of the TOML config.
@@ -2794,6 +2865,16 @@ impl ServerConfig {
                     message: "usage-summary.keep-alive-millis is too large".to_string(),
                 })?;
         }
+        if let Some(named) = &toml_config.named_starting_points {
+            config.named_starting_points =
+                Some(Box::new(named_starting_points_from_toml(named).map_err(
+                    |(key, message)| ConfigError::InvalidValue {
+                        path: path.to_string(),
+                        key: format!("named-starting-points.{key}"),
+                        message,
+                    },
+                )?));
+        }
         // Outbound exceptions widen what tenants' URLs can reach, so a
         // malformed entry stops the server rather than being skipped.
         if let Some(entries) = &toml_config.workspace_feed.fetch_allow {
@@ -3012,6 +3093,44 @@ impl ServerConfig {
 
         config
     }
+}
+
+/// [`NamedStartingPointsConfig`] from its TOML section: `state-dir` is
+/// required and absolute, `environment` an identifier, the cadence positive.
+/// An error names the key and why.
+fn named_starting_points_from_toml(
+    toml: &TomlNamedStartingPointsConfig,
+) -> Result<NamedStartingPointsConfig, (&'static str, String)> {
+    let state_dir = toml.state_dir.clone().ok_or_else(|| {
+        (
+            "state-dir",
+            "is required: the preparation state root on the snapshots daemon's filesystem"
+                .to_string(),
+        )
+    })?;
+    if !state_dir.is_absolute() {
+        return Err((
+            "state-dir",
+            format!("{} is not an absolute path", state_dir.display()),
+        ));
+    }
+    let mut config = NamedStartingPointsConfig::new(state_dir);
+    if let Some(environment) = &toml.environment {
+        if !ah_named_starting_points::definition::valid_id(environment) {
+            return Err((
+                "environment",
+                format!("{environment:?} is not an identifier"),
+            ));
+        }
+        config.environment = environment.clone();
+    }
+    if let Some(secs) = toml.refresh_cadence_secs {
+        if secs == 0 {
+            return Err(("refresh-cadence-secs", "must be positive".to_string()));
+        }
+        config.refresh_cadence = std::time::Duration::from_secs(secs);
+    }
+    Ok(config)
 }
 
 /// Configuration loading errors
@@ -3282,6 +3401,74 @@ mod toml_tests {
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert!(loaded.workspace_feed_fetch_allow.is_empty());
+    }
+
+    /// `[named-starting-points]` enables named starting-point maintenance
+    /// (absent: off, as the tracked-branch maintenance is until refs are
+    /// configured); a missing or relative `state-dir`, a bad environment or a
+    /// zero cadence fails the load naming the key.
+    #[test]
+    fn test_load_toml_named_starting_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.named_starting_points, None, "off by default");
+
+        std::fs::write(&path, "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            loaded.named_starting_points,
+            Some(Box::new(NamedStartingPointsConfig::new("/zfs/nsp")))
+        );
+        let defaults = NamedStartingPointsConfig::new("/zfs/nsp");
+        assert_eq!(
+            defaults.environment,
+            DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT
+        );
+        assert_eq!(
+            defaults.refresh_cadence,
+            std::time::Duration::from_secs(15 * 60)
+        );
+
+        std::fs::write(
+            &path,
+            "[named-starting-points]\nstate-dir = \"/zfs/nsp\"\nenvironment = \"linux-local\"\n\
+             refresh-cadence-secs = 30\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        let named = loaded.named_starting_points.unwrap();
+        assert_eq!(named.environment, "linux-local");
+        assert_eq!(named.refresh_cadence, std::time::Duration::from_secs(30));
+
+        for (text, key) in [
+            (
+                "[named-starting-points]\nenvironment = \"x\"\n",
+                "state-dir",
+            ),
+            (
+                "[named-starting-points]\nstate-dir = \"rel\"\n",
+                "state-dir",
+            ),
+            (
+                "[named-starting-points]\nstate-dir = \"/a\"\nenvironment = \"a b\"\n",
+                "environment",
+            ),
+            (
+                "[named-starting-points]\nstate-dir = \"/a\"\nrefresh-cadence-secs = 0\n",
+                "refresh-cadence-secs",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = ServerConfig::default()
+                .load_toml_file(path.to_str().unwrap())
+                .expect_err("an invalid section fails the load");
+            assert!(
+                error.to_string().contains(&format!("named-starting-points.{key}")),
+                "{text}: {error}"
+            );
+        }
     }
 
     /// `[usage-summary] keep-alive-millis` sets the usage-summary stream's
