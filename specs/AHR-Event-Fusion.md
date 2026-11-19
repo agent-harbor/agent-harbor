@@ -581,6 +581,112 @@ handoffs from watcher to recorder and recorder to REST use bounded queues with
 backpressure; semantic events are not dropped merely because a consumer is
 temporarily slower than its producer.
 
+#### Discovery wakeups
+
+**Authoritative requirement (operator, 2026-11-18): an idle recorder MUST NOT
+rescan native session directories on a timer.** The reason: a recorder whose
+agent waits for input spent about half of its CPU rescanning Claude Code's
+`projects` tree and re-reading the live-session registry several times a
+second (0.6.17, measured on a workstation), and the cost grew with recorders
+times session files until fleet hosts burned whole cores on it. Discovery
+semantics are unchanged by this: no native session event is lost or
+forwarded twice, and events keep their order.
+
+Design (serves the requirement above):
+
+- **A pass runs on a change.** Discovery watches each native root
+  recursively, the directory each root is in (or, for a root not created yet,
+  its deepest existing ancestor) non-recursively, and the directories beside
+  the roots whose files it reads, also non-recursively: Claude Code's
+  live-session registry (`<config dir>/sessions`), and AntiGravity's state
+  directory and its `cache` (the `history.jsonl`, `agy*.log` and
+  `conversation_metadata.json` its proof correlates a transcript with). It
+  uses the platform's change notification: inotify on Linux, FSEvents on
+  macOS, `ReadDirectoryChangesW` on Windows. A pass is the same full pass as
+  before; only what starts it changes. Watches are brought up to date at
+  the start of every pass, before the pass reads anything, until they hold
+  still, so a change after a watch is added is reported and one before it
+  is seen by the pass. A path a recursive watch covers is not watched again.
+  Watches never follow a symlink. Reads are not changes, and on Linux they
+  are not subscribed to at all (no `IN_OPEN`, `IN_ACCESS` or
+  `IN_CLOSE_NOWRITE`): discovery reads the files it checks itself, and every
+  other reader of a shared home (another recorder's scan, an agent reading
+  its transcript) would wake every recorder. Measured with a watcher that
+  subscribed to `IN_OPEN`, eight idle recorders on a host whose other
+  recorders still rescanned on a timer used 4.5 cores. A directory created
+  under a root is watched before its creation is reported, so the pass it
+  starts sees every file created in it before the watch, and the watch
+  reports every file after.
+- **Which changes matter.** A change of a root or a directory above it, and
+  any change of a native session file whose verdict can depend on its data,
+  starts a pass. These do not:
+  - a data change (a write or append; on Windows every
+    `FILE_ACTION_MODIFIED`) of a file whose verdict cannot depend on its
+    data: a pre-spawn baseline file (except a shared store, and the earlier
+    session a launch continues, which is found by being written to), a
+    source already followed (its own forwarder revalidates it before each
+    event), and a file whose complete first ownership record the launch
+    filter rejects (an append-only Claude Code or Codex transcript of
+    another workspace or time: appending cannot change that record). A
+    rejection is settled only on that record; one for any other reason (the
+    file could not be opened, was replaced while read, has no complete record
+    yet) is not. A settled rejection is held to the file's identity and
+    creation time, so a new file at the path is looked at again;
+  - any change of a file under a root that is no native session file (another
+    session's tool output), except a shared store's SQLite write-ahead log,
+    journal or shared memory file. A change of a directory under a root does
+    start a pass;
+  - a change in the session map, except an entry of the agent's own process
+    tree (`<pid>.json`, the pid descending from the recorded agent) while the
+    pinned session's registration is looked for, or any entry while a
+    candidate waits to be named; the map is still read on every pass, as
+    rule 3 requires. A change reported for an entry makes its next read
+    parse it again;
+  - a change of an AntiGravity proof input while no transcript is proven for
+    now only.
+- **Timers that remain** are deadlines of the discovery's own state, each
+  bounded: a candidate this recording would follow whose identity proof
+  needs a consecutive pass, and a new top-level transcript waiting for its
+  registration (at most 5 s), are passed at 150 ms; a deferred registry
+  lookup at its 1 s interval, and, when the registry cannot be watched (a
+  symlink, no watcher), its lookups for the first 60 s after the pin;
+  candidates whose verdict can change with nothing under a root changing (a
+  session the map does not name yet, an ambiguous set) after 1 s, 2 s, 4 s
+  and so on up to the safety rescan, again from 1 s after any change that
+  starts a pass; and passes at 150 ms for 5 s after a change of a file the
+  pass then proved for now only (its first record still being written), of
+  a directory (one created under a root may gain files before its own watch
+  is added), or after lost changes. A candidate this recording does not
+  follow (another's session, an unmapped one it may not take) keeps none of
+  these going. A **safety rescan** runs every 2 minutes as the backstop for
+  a change the platform did not report, and forgets every settled
+  rejection. A discovery that waits for changes checks every 150 ms whether
+  its recording stops, which reads a flag and scans nothing. No two passes
+  start less than 150 ms apart, so a burst of changes is one pass.
+- **Lost changes.** A queue overflow the platform reports (inotify
+  `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`), or more distinct changed
+  paths than the recorder keeps (4096), starts a full pass.
+- **Fallback.** When the roots cannot be watched (no watcher can be made,
+  the per-user inotify watch or instance limit is exhausted, or the watcher
+  reports a failure later), discovery warns once and runs on its 150 ms
+  timer for the rest of the recording, as before: a recorder that cannot
+  watch keeps its transcript.
+- **Resources.** Each recording holds one inotify instance and one watch per
+  directory of its roots (on a host whose `~/.claude/projects` has 1,200
+  directories, that many per recorder). The per-user limits are
+  `fs.inotify.max_user_instances` and `fs.inotify.max_user_watches`
+  (<https://man7.org/linux/man-pages/man7/inotify.7.html>); a fleet host
+  running many recorders sizes them for that, and a recorder that hits them
+  takes the fallback above.
+- **Session map reads.** A registry entry file is parsed once per version
+  (its filesystem object, size, modification and change times, or a change
+  reported for it); whether its process is still live is checked on every
+  read, since that is not content.
+- **Measured.** Each discovery counts its passes, the directories it lists
+  and the registry entries it parses (`DiscoveryStats`); the
+  `idle_discovery_does_not_rescan_its_roots_on_a_timer` test holds idle
+  recorders over a populated home to a budget of them and of CPU.
+
 The default local discovery root is the AH-managed agent home. A recorder may
 also inspect an explicit native home or child `HOME`/`XDG_DATA_HOME` supplied to
 the launch, but MUST NOT fall back to the recorder process's ambient Codex,

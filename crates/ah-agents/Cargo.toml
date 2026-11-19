@@ -222,7 +222,21 @@ path = "../ah-static-inject"
 [dependencies.exec-image-compat]
 workspace = true
 
+# Native-session discovery elsewhere (`session_watchers::discovery_wake`):
+# FSEvents on macOS (named explicitly, since another crate enables
+# `macos_kqueue`), ReadDirectoryChangesW on Windows. https://docs.rs/notify/8
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+notify = { version = "8", default-features = false, features = [
+  "macos_fsevent",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+# Native-session discovery waits for file-system changes under the agent's
+# roots instead of rescanning them on a timer (`session_watchers::
+# discovery_wake`). On Linux it drives inotify itself, with a mask that never
+# subscribes to reads (`notify`'s inotify backend always adds `IN_OPEN`).
+# https://docs.rs/inotify/0.11
+inotify = "0.11"
 # `os_keyring`'s Secret Service backend (agy's go-keyring login).
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
 
