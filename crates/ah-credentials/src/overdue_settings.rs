@@ -11,7 +11,12 @@
 //! launcher and the remote proxy host build their [`PolicyWeights`] and their
 //! candidates through [`OverdueBoostSettings::weights_for`] and
 //! [`OverdueBoostSettings::apply_to_candidates`], so the same configuration
-//! orders accounts the same way at both.
+//! orders accounts the same way at both. The configured cap on live sessions per
+//! account (`[credentials.selection] max-concurrent-per-account`) reaches both
+//! sites through the base weights of [`PolicyWeights::with_configured_cap`]:
+//! the launcher reads the table from the user's resolved configuration
+//! ([`crate::config::selection_config_from_resolved`]), the proxy host from its
+//! configuration file.
 //!
 //! Defaults stay what [`PolicyWeights::default`] says: 2 days, half a day and the
 //! dominant scale. A setting never weakens what `MAS-INV28` and `MAS-INV10`

@@ -28,6 +28,19 @@
   Sessions started in warm workspaces (=sup-side=, 3.5 days on nixos-ci-bare-002 in an Agent
   Harbor branch with a large existing target directory) did not show this.
 
+* Update (2026-11-19, 07:50): the second step and a suspect
+
+  After the resume the wrapper (pid 1781882) was observed to grow in single-minute steps, not
+  linearly: 0.4 to 1.3 GB at 04:49 and 1.1 to 10.5 GB at 05:02, then it held at about 9.5 to
+  10.7 GB. The 05:02 step coincided with the kernel killing =rustc= of a build that the session's
+  implementation agent ran in a scope capped at 24 GB (the build, not a test, was the victim).
+  The driver notes that every shell command of a session runs through the installed
+  =ah-command-relay=, and suspects the wrapper keeps relayed command output in memory; this is
+  not measured. A step of 9 GB in one minute is not explained by file-change tracking, so the
+  relayed output of a build (a failing or very verbose compile) is the more likely holder.
+  Measure it by running one build through the relay with a known output size and sampling the
+  wrapper's RSS before and after.
+
 * Expected
 
   The wrapper's memory is bounded by something that does not scale with the files a build

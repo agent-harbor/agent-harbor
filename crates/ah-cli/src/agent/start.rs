@@ -15471,7 +15471,8 @@ impl AgentStartArgs {
     /// [`Self::load_credentials_config`] for callers without launch arguments
     /// (the end-of-session re-import of a host-home projection). The
     /// configuration depends on the process environment only.
-    fn credentials_config_from_env() -> anyhow::Result<ah_credentials::CredentialsConfig> {
+    pub(crate) fn credentials_config_from_env() -> anyhow::Result<ah_credentials::CredentialsConfig>
+    {
         // `$AH_HOME`, else `<effective config dir>/agent-harbor`. One shared
         // definition — this rule used to be open-coded here, in `review.rs`, in
         // `health/credentials.rs` and in the Extras store, each ending in a
@@ -15483,6 +15484,13 @@ impl AgentStartArgs {
         // otherwise use default configuration
         let mut config =
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+
+        // `[credentials.selection]` (the cap per account and the overdue
+        // boost) comes from the user's resolved configuration: every launch
+        // path that selects an account reads it here (`MAS-INV7`). The
+        // end-of-session host-home re-import also passes through here and
+        // simply carries the unused table.
+        config.selection = super::credential_selection::configured_selection();
 
         if let Some(storage_path) = std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV) {
             if storage_path.is_empty() {
