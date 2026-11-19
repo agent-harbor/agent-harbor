@@ -13,11 +13,12 @@
  * The row never wraps: on a narrow screen it scrolls sideways. Chips placed
  * here should be compact (one line, details in their tooltip or popup), and a
  * popup opened from here opens upward. Inside the app frame the bar is the
- * right group of the frame's footer ({@link StatusBarSlotContext}), so the
- * page has ONE bottom row of three groups: the footer's New conversation hint
- * at the left, its keyboard shortcuts in the middle, and at the right the
- * page's chips and the inbox (the operator, 2026-11-19: the shortcuts in three
- * groups, as before).
+ * frame's footer ({@link StatusBarSlotContext}), so the page has ONE bottom
+ * row: at the left edge the inbox (`trailing`: the bell and Next in inbox),
+ * then the footer's global shortcuts and the session's chips; right-aligned
+ * the page's other chips and the hints of the focused element (the operator,
+ * 2026-11-19: "important global shortcuts go to the left, changing contextual
+ * shortcuts go to the right").
  */
 
 import {
@@ -48,6 +49,11 @@ export interface StatusBarSlot {
    * and the middle shortcuts stay centred); null until mounted or absent.
    */
   startElement?: Accessor<HTMLElement | null>;
+  /**
+   * The footer's left edge, which takes the page's `trailing` (the inbox's bell
+   * and Next in inbox, before the global shortcuts); null until mounted or absent.
+   */
+  inboxElement?: Accessor<HTMLElement | null>;
   /** A page's bar is there (the footer drops what the page shows itself). */
   register: () => () => void;
 }
@@ -60,10 +66,10 @@ export interface PageStatusBarProps {
   /** Right-aligned items: health, cost, context, preferences. */
   end?: JSX.Element;
   /**
-   * The last item at the right end, after `end`: the inbox's ‹ Prev, bell and
-   * Next › (operator, 2026-11-18: "Let's try placing the prev <inbox> next
-   * buttons in the bottom status bar, right aligned"), on every page with
-   * the bar. Its popups open upward and outside the bar (which clips).
+   * The inbox's bell and Next in inbox, on every page with the bar: on its
+   * own the bar's last item at the right end, in the frame's footer its left
+   * edge (the operator, 2026-11-19: "put the bell on the [left] edge of the
+   * status bar"). Its popups open upward and outside the bar (which clips).
    */
   trailing?: JSX.Element;
   /** The accessible name of the row. */
@@ -86,6 +92,7 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
   // In the frame's footer the row is the footer's (its height, border and
   // padding); on its own it is a bar of its own.
   const startInLeft = () => !!slot?.startElement?.();
+  const inboxAtLeft = () => !!slot?.inboxElement?.();
   const startGroup = (inFooter: boolean) => (
     <div
       class={`flex-none items-center gap-1.5 ${inFooter ? 'hidden 2xl:flex' : 'flex'}`}
@@ -96,9 +103,10 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
   );
   const bar = (inFooter: boolean) => {
     // `end` and the inbox are built once per bar (read by the group's `Show`
-    // and again by their own would build their JSX twice).
+    // and again by their own would build their JSX twice). In the footer the
+    // inbox is its left edge's, not the bar's.
     const end = children(() => props.end);
-    const trailing = children(() => props.trailing);
+    const trailing = children(() => (inFooter && inboxAtLeft() ? undefined : props.trailing));
     return (
       <div
         class={`flex min-w-0 items-center gap-3 overflow-x-auto overflow-y-hidden text-[11px] [scrollbar-width:none] ${
@@ -152,6 +160,21 @@ export function PageStatusBar(props: PageStatusBarProps): JSX.Element {
                 data-testid={`${props.testId ?? 'page-status-bar'}-start-group`}
               >
                 {startGroup(true)}
+              </div>
+            </Portal>
+          )}
+        </Show>
+        <Show when={slot.inboxElement?.()}>
+          {element => (
+            <Portal
+              mount={element()}
+              ref={(el: HTMLDivElement) => (el.className = 'flex h-full flex-none items-center')}
+            >
+              <div
+                class="flex h-full flex-none items-center text-[11px]"
+                data-testid="page-status-bar-trailing"
+              >
+                {props.trailing}
               </div>
             </Portal>
           )}

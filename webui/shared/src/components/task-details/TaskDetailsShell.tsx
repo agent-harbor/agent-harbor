@@ -14,6 +14,7 @@ import { Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import type { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm.js';
 import { trackScrollbarActivity } from '../../lib/scrollbar-activity.js';
+import { barIconButtonClass } from './bar-icon-button.js';
 
 export interface TaskDetailsShellProps {
   layout: TaskDetailsLayoutVM;
@@ -219,9 +220,7 @@ export function TaskDetailsSidebarToggleButton(
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
       class={`
-        rounded p-1.5 transition-colors duration-150 cursor-pointer touch-manipulation select-none
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-        ${props.active ? 'text-brand' : 'text-muted hover:text-primary'}
+        ${barIconButtonClass({ on: props.active })} cursor-pointer touch-manipulation select-none
         ${props.class ?? ''}
       `}
       title={label()}
