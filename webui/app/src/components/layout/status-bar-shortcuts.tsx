@@ -104,6 +104,12 @@ export function pressKey(target: HTMLElement, key: HintKey): void {
 /** The status bar's text: the keys before the label, as every hint of the bar. */
 export function ShortcutButton(props: {
   shortcut: StatusBarShortcut;
+  /**
+   * Its display classes (default `inline-flex`), e.g. `hidden md:inline-flex`
+   * to drop it as the window narrows: on their own, since a `hidden` next to
+   * the default `inline-flex` would not win in Tailwind 4's order.
+   */
+  display?: string;
   class?: string;
   testId?: string;
   ref?: (element: HTMLButtonElement) => void;
@@ -113,7 +119,7 @@ export function ShortcutButton(props: {
     <button
       type="button"
       ref={element => props.ref?.(element)}
-      class={`group inline-flex h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 font-mono text-xs leading-none ${barIconToneClass()} ${props.class ?? ''}`}
+      class={`group ${props.display ?? 'inline-flex'} h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 font-mono text-xs leading-none ${barIconToneClass()} ${props.class ?? ''}`}
       disabled={!enabled()}
       aria-label={`${props.shortcut.label} (${props.shortcut.keys})`}
       aria-keyshortcuts={props.shortcut.ariaKeys}

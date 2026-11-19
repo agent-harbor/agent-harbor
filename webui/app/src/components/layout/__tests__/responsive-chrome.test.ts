@@ -52,5 +52,15 @@ describe('responsive app chrome', () => {
     );
     expect(footer, `log: ${logPath}`).toContain('hidden flex-none flex-nowrap items-center');
     expect(footer, `log: ${logPath}`).toContain("props.pageBar ? 'lg:flex' : 'md:flex'");
+    // Then New conversation, then All shortcuts: their display classes stand
+    // alone (a `hidden` beside the button's default `inline-flex` would lose
+    // in Tailwind 4's order, and nothing would drop).
+    expect(footer, `log: ${logPath}`).toContain(
+      "display={props.pageBar ? 'hidden md:inline-flex' : 'hidden sm:inline-flex'}",
+    );
+    expect(footer, `log: ${logPath}`).toContain(
+      "display={props.pageBar ? 'hidden sm:inline-flex' : 'inline-flex'}",
+    );
+    expect(footer, `log: ${logPath}`).not.toMatch(/<ShortcutButton[^>]*class=\{[^}]*hidden/);
   });
 });

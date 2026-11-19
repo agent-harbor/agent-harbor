@@ -382,11 +382,11 @@ export const Footer = (props: FooterProps = {}) => {
         />
         <ShortcutButton
           shortcut={newConversation}
-          class={props.pageBar ? 'hidden md:inline-flex' : 'hidden sm:inline-flex'}
+          display={props.pageBar ? 'hidden md:inline-flex' : 'hidden sm:inline-flex'}
         />
         <ShortcutButton
           shortcut={allShortcuts}
-          class={props.pageBar ? 'hidden sm:inline-flex' : ''}
+          display={props.pageBar ? 'hidden sm:inline-flex' : 'inline-flex'}
           ref={element => (helpButton = element)}
         />
         <div
