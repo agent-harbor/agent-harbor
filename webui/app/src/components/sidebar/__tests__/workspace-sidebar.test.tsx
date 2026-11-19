@@ -251,15 +251,17 @@ describe('the left sidebar', () => {
     expect(row('sess-ah-claude')).toBeTruthy();
   });
 
-  it('shows a count only where there are sub-sessions, and no other figures or tags', async () => {
+  it('shows a count only where more than one session is under the row, and no other figures or tags', async () => {
     const { row, loaded } = setup();
     await loaded();
     const own = row('session-detail')!.querySelector('[data-testid="sidebar-subsession-count"]')!;
-    expect(own.getAttribute('aria-label')).toMatch(/^\d+ sub-sessions?$/);
+    expect(own.getAttribute('aria-label')).toMatch(/^\d+ sub-sessions$/);
+    expect(Number(own.textContent)).toBeGreaterThan(1);
+    // One session under it (WHOME-AREQ8): no count, and the session is always shown.
     expect(
-      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-subsession-count"]')!
-        .textContent,
-    ).toBe('1');
+      row(CAPACITY, 'campaign')!.querySelector('[data-testid="sidebar-subsession-count"]'),
+    ).toBeNull();
+    expect(row('sess-capacity')).toBeTruthy();
     const typeahead = row('sess-typeahead')!;
     expect(typeahead.querySelector('[data-testid="sidebar-subsession-count"]')).toBeNull();
     // No agent tag, no inbox badge, no handle line: the handle is in the tooltip.

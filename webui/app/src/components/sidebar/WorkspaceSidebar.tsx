@@ -196,8 +196,9 @@ function ProgressPie(props: {
 }
 
 /**
- * The number of sub-sessions under a row (every session of its sub-tree); a
- * click collapses or expands the whole sub-tree (the operator, 2026-11-19).
+ * The number of sub-sessions under a row (every session of its sub-tree),
+ * drawn when there is more than one; a click collapses or expands the whole
+ * sub-tree (the operator, 2026-11-19).
  */
 function SubSessionCount(props: { count: number; open: boolean; onToggle: () => void }) {
   return (
@@ -252,6 +253,16 @@ function GroupHeading(props: { title: string }) {
   );
 }
 
+/**
+ * Whether a row's sub-tree is shown: the count, which toggles it, is drawn
+ * only when more than one session is under the row (WHOME-AREQ8: "when the
+ * row has more than one active session under it"), so a lone sub-session is
+ * always shown, as before 2026-11-19's batch.
+ */
+function subtreeShown(vm: WorkspaceSidebarVM, key: string, count: number): boolean {
+  return count <= 1 || vm.isExpanded(key);
+}
+
 /** The sessions under a row, each with its own sub-tree, unless the row is collapsed. */
 function Nested(props: {
   expandKey: string;
@@ -260,7 +271,7 @@ function Nested(props: {
   vm: WorkspaceSidebarVM;
 }): JSX.Element {
   return (
-    <Show when={props.vm.isExpanded(props.expandKey)}>
+    <Show when={subtreeShown(props.vm, props.expandKey, countSessions(props.sessions))}>
       <For each={props.sessions}>
         {node => <SessionRow node={node} depth={props.depth} vm={props.vm} />}
       </For>
@@ -270,7 +281,9 @@ function Nested(props: {
 
 /** Whether a collapsed row's hidden sub-tree holds the selection. */
 function holdsHidden(vm: WorkspaceSidebarVM, key: string, sessions: SessionNode[]): boolean {
-  return !vm.isExpanded(key) && forestHas(sessions, vm.selectedSessionId());
+  return (
+    !subtreeShown(vm, key, countSessions(sessions)) && forestHas(sessions, vm.selectedSessionId())
+  );
 }
 
 /**
@@ -334,7 +347,7 @@ function SessionRow(props: {
           </Show>
         }
         trailing={
-          <Show when={count() > 0}>
+          <Show when={count() > 1}>
             <SubSessionCount
               count={count()}
               open={vm.isExpanded(props.node.id)}
@@ -387,7 +400,7 @@ function SessionCardBlock(props: { node: SessionNode; vm: WorkspaceSidebarVM }):
         onCancel={() => vm.cancelSession(props.node.id)}
         notify={(kind, text) => vm.notify(kind, text)}
       />
-      <Show when={count() > 0}>
+      <Show when={count() > 1}>
         <div class="mt-1 flex items-center gap-2 px-3 text-[10px] text-muted">
           <SubSessionCount
             count={count()}
@@ -475,7 +488,7 @@ function CampaignRow(props: {
           />
         }
         trailing={
-          <Show when={count() > 0}>
+          <Show when={count() > 1}>
             <SubSessionCount
               count={count()}
               open={vm.isExpanded(key())}
@@ -523,7 +536,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
   // Waiting while a session under it waits on the operator, else its own state.
   const state = () => (props.node.inbox > 0 ? 'waiting' : props.node.state);
   // In cards the sessions are cards of their own beside the block.
-  const open = () => vm.isExpanded(subtreeKey());
+  const open = () => subtreeShown(vm, subtreeKey(), count());
   const holds = () => !open() && forestHas(initiativeSessions(props.node), vm.selectedSessionId());
   const pie = (p: { completed: number; total: number }) => (
     <ProgressPie
@@ -577,7 +590,7 @@ function InitiativeBlock(props: { node: InitiativeNode; vm: WorkspaceSidebarVM }
             </Show>
           }
           trailing={
-            <Show when={count() > 0}>
+            <Show when={count() > 1}>
               <SubSessionCount
                 count={count()}
                 open={open()}
