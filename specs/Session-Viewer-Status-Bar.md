@@ -619,7 +619,12 @@ Every popup the status row and its leader-mode row open is the
 [shared status-row popup](#the-shared-status-row-popup) (SVSB-AREQ11): the
 cost popup, the context breakdown, the account popup, the version popup and a
 contributed widget's panel popup ([Contributed widgets](#contributed-widgets)).
-The sections after the first give each popup's content only. The Share popup
+The sections after the first give each popup's content only. The WebUI opens
+the cost popup and the context breakdown from the spend and context indicators
+of the task page's Instructions Card, and its spend popup also holds the choice
+of agents
+([WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons),
+operator 2026-11-18/19). The Share popup
 the shared badge opens ([Session-Sharing.md](Session-Sharing.md)), the
 recorded-changes modal and the command palette (LRK-AREQ4) are dialogs centred
 on the screen, not status-row popups, and the account picker the account

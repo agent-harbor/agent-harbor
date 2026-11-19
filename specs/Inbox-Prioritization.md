@@ -663,7 +663,11 @@ Instead, the header carries two buttons immediately beside the notifications ico
 The notifications icon keeps its counter and the two urgency levels. Answering an
 item on its page does not navigate on its own; the operator presses **Next** when
 ready, so a page is never replaced while being read (the [Stability](#stability)
-rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
+rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus
+(☐ amended for the WebUI, operator 2026-11-19: Alt+] for Next and Alt+[ for Prev,
+matched on `KeyboardEvent.code` and working from focused text fields, the bare
+brackets no longer navigating; the buttons are in the status bar, drawn
+`⌥[ ‹ Prev 🔔 Next › ⌥]`; [WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)). The TUI
 dashboard gets the same two actions.
 
 **Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
@@ -811,7 +815,8 @@ merges its fleet's inboxes into its own
   is the card's first line, with the countdown kept live from the response's
   `generatedAt`. Chips and countdowns use the WebUI's wording. A card has no
   chips while its session is not in the inbox.
-- **Keys**, when no text field has focus: `]` focuses the shown card of the top
+- **Keys** (☐ amended 2026-11-19: Alt+] and Alt+[ in the WebUI, also from text
+  fields, [WebUI-Task-Details-Page.md → TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)), when no text field has focus: `]` focuses the shown card of the top
   item excluding the focused card (Next), and `[` walks back through the cards
   Next left (Prev). Next uses the order last read: the dashboard reads it again
   whenever it can have changed (below), so that order is the recomputed one. On a focused card, `1`–`4` set its session's priority, `urgent`
@@ -1018,8 +1023,8 @@ test and its harness.
   responses on the server's OpenAPI schema; a TUI golden snapshot.
 - **Navigation.** Playwright against the mock server: Next opens the top item's
   task-details page focused on its question card, or the feedback request screen;
-  Prev walks visit history; answering does not navigate; `[` and `]` work outside
-  text fields; no modal exists.
+  Prev walks visit history; answering does not navigate; Alt+[ and Alt+] work
+  inside and outside text fields (amended 2026-11-19, TDP-AREQ21); no modal exists.
 - **Familiarity.** Unit tests of the interaction rules (message, attach, dwell
   threshold) with a test clock; a REST test that an item entering the inbox for an
   unfamiliar session with a stale summary schedules exactly one refresh and a

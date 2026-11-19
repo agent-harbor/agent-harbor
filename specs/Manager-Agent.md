@@ -1954,7 +1954,9 @@ follows them where the two differ.
 The operator acts on a proposed AREQ in the changes sidebar
 ([RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-reword-in-place-approve-with-one-click)):
 
-- **Reword** edits the text in place; the edit is saved to the proposal record
+- **Editing** (☐ amended, operator 2026-11-18: "AREQs don't need a "Reword"
+  button IMO. They can just be inline editable."; there is no Reword button)
+  edits the text in place; the edit is saved to the proposal record
   (or, for a committed heading, to the spec file) and the Manager's next fork
   sees it in the record.
 - **Approve** records the operator's approval at once (the AREQ's record and
@@ -1967,6 +1969,9 @@ The operator acts on a proposed AREQ in the changes sidebar
   operator: the server commits the edit directly on that branch as the
   operator, which is faster but bypasses the landing queue.
 - **Reject** marks it `rejected` with an optional reason the Manager reads.
+- **Comment** (operator, 2026-11-18) sends `Regarding "<selection>": <comment>`
+  to the conversation the AREQ came from
+  ([RS-AREQ18](Task-Details-Review-Sidebar.md#rs-areq18-a-comment-on-a-selection-goes-to-the-manager-as-regarding-quote)).
 
 Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
 knows. The Manager may not approve an AREQ: approval is the operator's.

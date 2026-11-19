@@ -2,7 +2,7 @@
 
 ## WebUI — Product Requirements and UI Specification
 
-<!-- cspell:words underutilization PLCS -->
+<!-- cspell:words underutilization PLCS cardless lightbox -->
 
 ### Product Summary
 
@@ -44,7 +44,8 @@ features) and on 2026-11-14 (the compact cost chip).** The session viewer
 status row's cost features, which the WebUI offers as the TUI does
 ([WPAR-AREQ1](#wpar-areq1), [SVSB-AREQ6 and SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6)):
 the session cost chip, the spending-rate chip and the cost popup (with its
-API-equivalent and real figures) in the task details page's info row; the
+API-equivalent and real figures) in the task details page's Instructions Card
+(its info row until 2026-11-18, TDP-AREQ24); the
 API-equivalent cost if cold that the account switch confirmation states
 ([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and, on each task card
 and session list row, the compact cost chip alone: one cost figure, with no
@@ -121,54 +122,143 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 Opening the WebUI (route `/`) or the Agent Harbor GUI shows the **new-conversation
 page**: the left tree sidebar, an empty chat column with the input box focused,
 and the changes sidebar on the right. Sending the first message turns the page
-into that conversation's page (its task-details page in the Activity view,
+into that conversation's page (its task-details page in the Activity view, labelled GUI,
 [WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)).
 The dashboard of [Dashboard Layout](#dashboard-layout) moves to `/dashboard`,
-which is the sidebar's full-screen mode (WHOME-AREQ3). That its old links and
+a page of its own that the hamburger menu reaches; maximizing the sidebar does
+not open it (WHOME-AREQ3, amended 2026-11-18). That its old links and
 bookmarks keep working, and a user's own setting that makes `/dashboard` the
 start page, are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
 
-### WHOME-AREQ2: The left sidebar is a tree: conversations, then initiatives
+<a id="whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives"></a>
+
+### WHOME-AREQ2: The left sidebar is a tree: conversations, then Active Branches
+
+☐ Amended (operator, 2026-11-18). The initiatives group is named for what it
+holds: "I guess we can also call it what it is - "Active Branches"?" (approved:
+"OK, sounds good."), and "In the active branches list, let the top level item be
+an actual branch name". There is no separate group of other sessions: "other
+sessions probably also have go into branches, so I'm not sure it should exist
+as a separate category". Feedback requests are not in the sidebar: "The
+feedback requests should not appear in the sidebar. They are typically rendered
+in the central column when I switch between the inbox items"
+([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+"There is only one sidebar, both pages should get the same."
 
 The left sidebar is the tree of live work (`FM-AREQ20`, the
 [Active tree](#task-details-page) of the task-details page made the default),
 in this order:
 
 1. **Manager conversations**: the active ones at the top, newest activity
-   first, an unread marker on those with turns the operator has not seen and a
-   badge on those with an AREQ or feedback request waiting; settled ones below
-   them, dimmed, until hidden
+   first; settled ones below them, dimmed, until hidden
    ([Manager-Agent.md → FM-AREQ46](Manager-Agent.md#fm-areq46-conversations-can-be-settled-and-settled-ones-sink-and-hide));
-   a **New conversation** entry at the head of the group.
-2. **Active initiatives**: one node per initiative, each showing one progress
-   indicator per milestones campaign in it (completed over total milestones,
-   and the campaign's state), as the [Managers Strip](#managers-strip) shows a
-   plan's progress.
-3. Expanding an initiative shows its campaigns; a campaign, its sessions; a
-   session, its sub-sessions, forks and observed sub-agents, down to the leaves
-   `FM-AREQ20` names.
+   a **New Conversation** entry, capitalized so (operator, 2026-11-18: "New
+   Conversation should be capitalized"), at the head of the group.
+2. **Active Branches**: one top-level row per active branch, labelled with the
+   branch name (for example `ux-home`). Every live session is listed under the
+   branch it works in, so no session is grouped under a category of its own. A
+   branch's progress over its milestones campaigns is its row's pie
+   (WHOME-AREQ8) and the progress popup the pie opens
+   ([TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name));
+   the row shows no numbers for it.
+3. Expanding a branch row shows its sessions; a session, its sub-sessions,
+   forks and observed sub-agents, down to the leaves `FM-AREQ20` names, as an
+   indented tree.
 
-Sessions that belong to no initiative are grouped under **Other sessions**, and
-past sessions and chats under a collapsed **History** group, searched by the
-sidebar's history search box (both groups are ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)). Every node shows its state and inbox
-badge; clicking one opens its page. The tree is computed from records with no
-LLM call (`FM-AREQ11`).
+Past sessions and chats sit under a collapsed **History** group, searched by
+the sidebar's filter box (WHOME-AREQ9) (☐ Proposed (agent-upgrades /
+manager-ux-spec, not the operator)). A row shows what WHOME-AREQ8 lists and
+nothing else (no badge, no feedback request, no unread marker); clicking a row
+opens its page. The tree is computed from records with no LLM call
+(`FM-AREQ11`).
 
-### WHOME-AREQ3: A full-screen button expands the sidebar into the current dashboard page
+**Branch order changes slowly.** The operator (2026-11-18): "I think the
+reordering of branch rows should be slow. I don't want constant fights between
+which branch has the latest activity. The ordering should roughly follow the
+inbox priorities if possible to get this right." The Active Branches rows are
+ordered by the inbox rank of the highest-ranked inbox item under each branch
+([Inbox-Prioritization.md → Next-item selector](Inbox-Prioritization.md#next-item-selector)),
+branches with no inbox item after them in their previous relative order. New
+activity alone never moves a row. The order shown is recomputed at most once a
+minute (default; operator may revise), and a row the pointer is over or that
+has keyboard focus does not move (the inbox's
+[Stability](Inbox-Prioritization.md#stability) rule).
 
-The sidebar's header has a **full-screen** button (the operator: "which expands
-it to become the current dashboard page - this is mostly useful as a way to put
-more initiative indicators and more advanced filter controls on screen"). Full
-screen, the sidebar **is the existing dashboard page**
-([Dashboard Layout](#dashboard-layout)), with its own initiative indicators (the
-task cards, the [Managers Strip](#managers-strip) and its plan progress) and its
-advanced filter controls ([Filter Bar](#filter-bar)); nothing is rebuilt for
-the mode. The dashboard also shows the undelivered inventory, as
-[Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
-specifies (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)).
-The button again, or `Escape`, returns to the page the operator came from. The
-URL follows the mode (`/dashboard`), so the browser's Back works. The
-`toggle-sidebar-fullscreen` shortcut is ☐ Proposed (agent-upgrades / manager-ux-spec, not the operator).
+**One sidebar.** The home page, the Manager conversation page and the
+task-details page render the same sidebar View and ViewModel, with the same
+rows, the same row height and spacing (those of the task-details page's sidebar
+as of 2026-11-18, which the operator likes: "I like the spacing and size of the
+rows in the task details page"), and no section of its own on either page (no
+milestones-progress section: "why have you invented a new section in the
+sidebar for the task details page (the one displaying the milestones
+progress)").
+
+- _Observed by:_ a ViewModel test of the tree (sessions grouped under their
+  branch rows, no other-sessions group, no feedback request rows, the order
+  following the inbox rank and stable within the minute and under the
+  pointer); a parity test that the home page and the task-details page render
+  the same sidebar DOM for the same services.
+
+<a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
+
+### WHOME-AREQ3: Widening a sidebar reflows it; a double click on its toggle maximizes it
+
+☐ Amended (operator, 2026-11-18), replacing the full-screen button that opened
+the dashboard. The operator: "I imagined that the sidebar should be reactive
+with breaks at certain widths and then the gesture to expand it to full screen
+is just about making it larger (potentially with a very fast animation) which
+then naturally reflows the content to use multiple columns with cards."; "the
+dashboard is the menu, but it's not working in the way I described: gradual
+resizing of the sessions sidebar turns it into a card grid similar to the
+current dashboard. A simple gesture resizes the sidebar to take the whole
+screen with a fast animation instead of the current transition which feels
+harder and changes the URL. We can still have the dashboard as another page
+that will keep evolving on its own"; "the full screen side bar buttons should
+be removed in favour of implementing maximizing through double click on the
+toggle buttons. You can remove the row inside the sidebar that say "Agent
+Harbor [maximize]"."; and, revising the single click: "it seems more natural
+to me that a single click while the sidebar is shown full screen should bring
+it back to its normal state, while a double click should hide it completely. If
+one of the sidebars is in full screen, toggling the other should also break the
+full screen and bring back the first one to a normal expanded state."
+
+- **Reflow by width.** The left sidebar lays its rows out by its own width,
+  with breakpoints: narrow, it is the list of WHOME-AREQ2; past a breakpoint
+  (default 480 px; operator may revise) the branches and conversations reflow
+  into a grid of cards like the dashboard's task cards (an auto-fill grid with a
+  320 px minimum column, as [Dashboard Layout](#dashboard-layout)), gaining
+  columns as it widens. Resizing it with its handle moves through the
+  breakpoints gradually; narrowing it reverses them.
+- **The toggles.** Each sidebar has one toggle button in the top bar, and both
+  behave alike. A sidebar is _hidden_, _normal_ (its last resized width) or
+  _maximized_ (the whole width of the page beside the other sidebar's toggle
+  bar). From hidden, a click shows it normal. From normal, a click hides it and
+  a double click maximizes it. From maximized, a click restores it to normal and
+  a double click hides it. Maximizing and restoring animate the width fast (at
+  most 150 ms; default, operator may revise), the content reflowing as above. A
+  double click acts once: the click that begins it does not also toggle.
+  Toggling one sidebar while the other is maximized restores the other to
+  normal. Maximizing never changes the URL and never navigates.
+- **No full-screen button.** Neither sidebar has a full-screen button, and the
+  sidebar has no "Agent Harbor [maximize]" row.
+- **Every toggle works on every page.** The left and right toggles show, hide
+  and maximize their sidebar on the home page, the Manager conversation page,
+  the task-details page and in their Storybook stories (the operator reported
+  on 2026-11-18: "The button for toggling the right sidebar also still doesn't
+  work").
+- **The dashboard is a page of its own.** The dashboard of
+  [Dashboard Layout](#dashboard-layout) stays at `/dashboard`, reached from the
+  hamburger menu, and evolves on its own ("most likely it's going to diverge
+  from being a simple session list viewer"). It also shows the undelivered
+  inventory, as
+  [Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
+  specifies (☐ Proposed (agent-upgrades / manager-ux-spec, not the operator)).
+- _Observed by:_ a unit test of the toggle state machine (every state, click
+  and double click, and the other sidebar's toggle while one is maximized); a
+  component test that the sidebar renders the list below the breakpoint and the
+  card grid above it; a Playwright test that a double click maximizes the
+  sidebar within the animation time, shows cards and leaves `location.href`
+  unchanged.
 
 ### WHOME-AREQ4: The input names no model or repository; settings open the Advanced Launch Task dialog
 
@@ -197,14 +287,129 @@ to that conversation; the router runs only for new conversations.
 
 The right column is the changes sidebar
 ([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-areqs-are-a-category-of-their-own-and-come-first)):
-in a Manager conversation it shows AREQs to approve, feedback requests to act on,
-and the changes of the branches the Manager created; in a branch session it shows
-that branch. It opens on what needs the operator and is collapsible.
+in a Manager conversation it shows AREQs to approve and the changes of the
+branches the Manager created; in a branch session it shows that branch. It opens
+on what needs the operator and is collapsible. ☐ Amended (operator,
+2026-11-18): feedback requests are not in it; they are rows at the top of the
+central column
+([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+
+### WHOME-AREQ7: The home page is the task-details page's shell, Views and ViewModels, with one definition
+
+☐ Proposed (operator, 2026-11-18). The operator: "It should have reused more of
+the existing view models and views from the task details page. I think we should
+be iterating on this fast through storybook if we are still building
+prototypes."; and "Why does the home page look different in the demo and in
+StoryBook? I expect that a single definition exists and it looks the same. I
+also expect that the sidebar or the entire 3-columns shell of the page in
+general is the same, so the resizing controls work in the same way, the buttons
+for collapsing the sidebars are there, etc."
+
+- The home page and the Manager conversation page are built from the
+  task-details page's Views and ViewModels wherever they fit: the three-column
+  shell, the sidebar tree (WHOME-AREQ2), the chat and terminal views, the
+  changes sidebar with its diff viewer
+  ([RS-AREQ20](Task-Details-Review-Sidebar.md#rs-areq20-code-is-the-task-details-pages-diff-viewer)),
+  the Instructions Card and the Advanced Launch Task dialog. No parallel
+  component exists for any of them.
+- The three pages share one shell: the same top bar
+  ([TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)),
+  status bar
+  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)),
+  left and right sidebars, resize handles and toggles (WHOME-AREQ3).
+- There is one definition of each page: the route and its Storybook story
+  render the same View and ViewModel and differ only in the injected services
+  ([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md#page-views-and-viewmodels)
+  WTA-AREQ3 to WTA-AREQ7, WTA-AREQ10), so the demo and the story look the
+  same for the same data.
+- The page is iterated on in Storybook: there is a story for the page and for
+  each of its parts in each of its states (the tree, the conversation view,
+  the changes sidebar, the empty and the loading states), and every
+  interaction works in them (WTA-AREQ11).
+- _Observed by:_ the WTA-AREQ6 enforcement check and a WTA-AREQ7 parity test
+  for the home page (the route and the story render the same ordered list of
+  shell `data-testid` slots).
+
+### WHOME-AREQ8: A sidebar row is a pie, a title and a sub-session count
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "Something
+else we can try is circular progress bar that also double as activity
+indicators (the green/yellow bullet-like circles in left sidebar). A subtle
+difference in the main color can be used to render a pie chart indicator."; "I
+like the pie indicators but they might look better if we make them colored
+outlines with an empty center."; "We can have some kind of indicator for the
+active number of sessions at the end of the row (if there are more than one).
+Then when I click this button, I would expand the list of nested sessions (the
+full tree with indentation)"; and on 2026-11-19: "it doesn't need to display
+numeric indicators for the milestones progress. The pie, the title and the
+number of sub-sessions is what is shown on each row. Clicking the number of
+sessions acts as a collapse/expand button for the entire sub-tree."
+
+- **Exactly three items.** Each row of the left sidebar shows, left to right:
+  the pie, the title, and, at the row's end when the row has more than one
+  active session under it, their number. Nothing else: no numeric milestone
+  progress, no progress bar behind or below the title, no badge.
+- **The count is the sub-tree's toggle.** Clicking the number expands or
+  collapses the entire sub-tree under the row (every level, indented);
+  clicking the title opens the row's page.
+- **The pie.** One component is the progress and activity indicator everywhere
+  (sidebar rows, the top bar,
+  [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page)):
+  a ring drawn as a colored outline with an empty center. Its color is the
+  activity state the old status dots showed (green running, yellow waiting,
+  and the other states' existing tones); the progress (completed over total
+  milestones of the branch's campaigns) is an arc in a subtly different shade
+  of the same color. A running ring animates, slower than on 2026-11-18
+  (operator, 2026-11-18: "Let's try slightly slower pie indicators
+  everywhere"; default: twice the period; operator may revise). The ring is
+  smaller than the 12 px default of 2026-11-18 (operator, 2026-11-19: "The pie
+  indicators still haven't been made a bit smaller as I requested"; default:
+  10 px in rows; operator may revise). Clicking a pie opens the progress popup
+  of
+  [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name)
+  for that row.
+- _Observed by:_ a component test of a row (three items only, the count hidden
+  at one session, a click on the count toggling every level of the sub-tree);
+  Storybook stories of the pie in each state and progress.
+
+### WHOME-AREQ9: The sidebar filter box speaks the filter language and says how to get help
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator approved the
+filter language with sigils and the `?` key menu ("OK, I approve your filter
+ideas. I think typing ? can be something special bringing a completion menu
+for the key terms ?key: would be a valid alias for key:, but the completion
+menu would collapse to key without a question mark for aesthetic purposes"),
+and asked: "The filter input boxes need placeholder text. It should end with
+"Type ? for help"." and "the background on these filter boxes stands out a bit
+too much. We can move it a bit closer to the blue background of the entire
+interface. I guess the search box should use the same background."
+
+- The filter box at the top of the left sidebar is the History search box,
+  speaking the shared filter language of
+  [Encrypted-Chat-History-Database.md → the 2026-11-19 amendment](Encrypted-Chat-History-Database.md#filter-language-shortcuts):
+  `key:value` terms, the sigils `#`, `@` and `!`, `-` for negation, `?` opening
+  the menu of keys, `?key:` as an alias of `key:`, and the menu inserting
+  `key:` without the `?`.
+- Its placeholder ends with "Type ? for help" (for example "Filter branches…
+  Type ? for help"). So does every filter box of the WebUI that speaks the
+  language (the right sidebar's,
+  [RS-AREQ19](Task-Details-Review-Sidebar.md#rs-areq19-the-tab-bar-fits-one-row-and-the-filter-box-sits-below-it)).
+- The filter boxes of both sidebars and the top bar's search box share one
+  background, a shade close to the interface's blue page background (one
+  shared token; default: the page background lightened slightly; operator may
+  revise) instead of a contrasting fill.
+- The filter boxes of the two sidebars are at the same vertical position
+  (RS-AREQ19).
+- _Observed by:_ the filter-language tests of the amendment above; a
+  component test of the placeholder; a Playwright test that the two filter
+  boxes' top edges are equal.
 
 ### Dashboard Layout
 
-☐ Amended (operator, 2026-11-18): this dashboard is the left sidebar's full-screen mode at
-`/dashboard`; the app opens on the conversation page
+☐ Amended (operator, 2026-11-18): this dashboard is a page of its own at
+`/dashboard`, reached from the hamburger menu; the app opens on the
+conversation page, and maximizing the left sidebar reflows it into a similar
+card grid without leaving the page
 ([Home: the Conversation Page](#home-the-conversation-page), WHOME-AREQ1, WHOME-AREQ3).
 
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
@@ -307,6 +512,7 @@ a simple, task-focused design with two main areas:
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
+    ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
     Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
     - **Specs and milestones**: Specification documents and milestone progress
     - **Task titles**: All task/session titles (current and historical)
@@ -879,6 +1085,16 @@ After using the page on the real fleet the operator called it "very user-unfrien
 8. **The brand label becomes a hamburger menu.** _"The 'Agent Harbor' label in the top bar can just be hamburger menu where everything is discoverable."_
    - The logo and label are replaced by a hamburger button opening a menu with **every navigation destination**: Dashboard, Portal (every portal page the deployment shows), Account limits, Analytics, Org & Heartbeat, Settings and any other destination the navbar carries. Only task-relevant controls remain in the top bar. The menu is built from the nav registry, so a new destination is added there, not in the bar. It is keyboard operable (Enter/Space opens, arrows move, Escape closes and returns focus) and every entry is a real link.
 
+**Operator decisions of 2026-11-18 and 2026-11-19.** The operator's later
+decisions about the shared page shell (one top-bar row, the status bar, the
+timeline at the top edge, the Instructions Card's bottom row, the cardless
+feed, the feedback rows) are TDP-AREQ18 to TDP-AREQ25 in
+[WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md); the left sidebar,
+the sidebar toggles and the home page are WHOME-AREQ2, WHOME-AREQ3 and
+WHOME-AREQ7 to WHOME-AREQ9 above; the right sidebar is RS-AREQ9 to RS-AREQ20 in
+[Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md). Where a bullet
+in this section differs from them, they win.
+
 ###### Departures from the reference design
 
 | Reference design (Storybook)                                        | Shipped page before 2026-11-05                                               | Resolution        |
@@ -903,6 +1119,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Compaction continuations**: When an agent's context is compacted, the continuation session is the same logical session in a new context window. Compaction is visually indicated (not hidden) so users can inspect the starting prompt after compaction and understand where context boundaries fell.
         - **Parallel roots**: Multiple agents starting independently on the same task create multiple root sessions
       - **Breadcrumb Bar**: Three-segment format: "workspace → task description → fork name [progress bar]"
+        - ☐ Amended (operator, 2026-11-18/19): the breadcrumb is the workspace selector, then the pie, the priority chevrons, the title (plain text, longer maximum width, not a dropdown) and the active-agent icons; there is no progress bar, no "N/M" count and no copy button. The pie opens the anchored Task Progress Viewer, whose top row holds the branch name with its copy button. Where the bullets below differ, [TDP-AREQ18](WebUI-Task-Details-Page.md#tdp-areq18-the-top-bar-is-one-decluttered-row-shared-by-every-page) and [TDP-AREQ19](WebUI-Task-Details-Page.md#tdp-areq19-the-pie-opens-an-anchored-progress-popup-headed-by-the-branch-name) win.
         - **Workspace**: Clickable, navigates to dashboard
         - **Task description**: Human-readable task title (generous width, truncates with ellipsis). Copy button next to it copies the VCS branch name.
         - **Fork name**: The currently viewed execution fork. Default name matches the selected agent name (e.g., "Claude Opus 4.6"). When the user explicitly forks the timeline, Agent Harbor assigns a descriptive fork name. No dropdown chevron — the fork name is plain text.
@@ -911,7 +1128,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - The activity timeline shows a **compaction boundary card** at the top: "Context compacted — continued from [session]" with a clickable link to the prior segment
         - An expandable section shows the **starting prompt after compaction** — the summary/context that was injected to bootstrap the continuation session
         - The breadcrumb shows the segment number: "Implementation (2/3)" indicating part 2 of 3 compaction segments
-      - **Session Navigator Dropdown**: Clicking the dropdown chevron opens a grouped navigator showing all sessions for the current task:
+      - **Session Navigator Dropdown** (☐ amended 2026-11-18: the title no longer opens it; the sessions are the progress popup's Sessions view, TDP-AREQ18, a default the operator may revise): Clicking the dropdown chevron opens a grouped navigator showing all sessions for the current task:
         - **Grouped by role**: Manager, Implementation, Reviews, Coordination, Research
         - **Status indicators**: Colored dots (green=completed, cyan-pulse=active, red=failed, gray=queued)
         - **Compaction display**: Continuations shown as a chain within the session entry. Each compaction segment is individually clickable. A compaction icon (⟳ or chain-link) visually distinguishes compaction transitions from true forks. Clicking a segment navigates to that session and shows the compaction boundary card with starting prompt. Segment count displayed, e.g., "Implementation (part 2 of 3)".
@@ -948,6 +1165,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
 
       Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** appended at the tail of the path:
       - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
+      - ☐ Amended (operator, 2026-11-18): the active-agent icons sit right of the title, before the separator, smaller and simpler than below (TDP-AREQ18).
       - **Leaf avatars**: one small circular chip per non-Manager active session. Each chip uses the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning) and shows a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`). A small pulsing status dot in the lower-right corner indicates `running`. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator dropdown, but one click away.
       - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
 
@@ -988,14 +1206,14 @@ After using the page on the real fleet the operator called it "very user-unfrien
       | `created_at`         | string   | ISO timestamp                                                                      |
 
   - **Left Column** (collapsible, ~280px): Unified Session & Task list sidebar
-    - **New Task Button**: At top of sidebar, clicking opens a fresh center column with InstructionsCard for creating a new task
+    - **New Conversation Button** (renamed from "New Task", operator 2026-11-18): At top of sidebar, clicking opens a fresh center column with InstructionsCard for a new conversation (WHOME-AREQ2)
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
     - ☐ **Active tree** (proposed 2026-10-23; amended 2026-11-18): the left sidebar is the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page. The tree is ordered as [WHOME-AREQ2](#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-initiatives) and is no longer a toggle over the list above, which survives as the tree's **History** group.
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
-    - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
+    - **View switch (Activity ⇄ Terminal, Coding Sessions)** (☐ amended 2026-11-18/19: a three-way switch labelled GUI, TUI and RAW LLM at the bottom of the Instructions Card, [TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons); Activity is GUI, Terminal is TUI): For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
       - **Default** (amended 2026-11-04, terminal bridge): the **Terminal** is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The Activity timeline is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to Activity when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
       - **The knob is remembered.** A click on either tab is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows Activity. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
     - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
@@ -1021,7 +1239,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
       - **Event Types**: Thinking events, tool usage, file edits, status updates
       - **Fidelity (authoritative requirements AFID-AREQ1–7, `[status:proposed]`, operator request R19, 2026-11-05)**: the timeline preserves every fact the third-party agent's native TUI shows for each state (header, user prompt, thinking, status line, tool calls with full arguments, full tool output behind an expand, edits with their diff hunks, sub-agents as attributed cards with their nested events and a working drill-down, questions with option descriptions/previews/recommended flag, permission prompts, errors, compaction, plan mode, todos, cost/context, idle) in at least the native detail, in native order, with true attribution, no silent truncation, and truthful indicators. Plan, todo, error and status events produce cards. Tests assert a per-state checklist derived from the native screen, not the last accepted output. Full text: [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
       - **Live Updates**: SSE-powered real-time streaming of agent activity
-      - **Auto-scroll**: Automatically scrolls to show latest activity (can be paused for time-travel)
+      - **Auto-scroll**: Automatically scrolls to show latest activity (can be paused for time-travel), only while the feed is scrolled to the bottom: a user scroll up stops it and reaching the bottom resumes it ([TDP-AREQ25](WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom), operator 2026-11-19)
       - **Event Details**: Expandable details for complex events (tool outputs, file changes)
       - **Hover Indicators**: Mouse hover between cards shows a horizontal line with "Branch here" label and branch icon
       - **Click-to-Branch**: Clicking the branch indicator moves the InstructionsCard inline into the timeline at that position (with fork mode styling — yellow accent border and "Fork Point" label). The bottom InstructionsCard is hidden. Entering a new prompt starts a sub-session from that moment.
@@ -1078,6 +1296,7 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
         - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
+          - ☐ Amended (operator, 2026-11-19): the indicator is a small pie in the card's centered indicator group, its figure only in a tooltip; a click opens the context breakdown popup ([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
           - **Visual Progress**: Circular progress indicator showing percentage used: the session's context occupancy as [LLM-Request-Capture.md § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it, the figure the session viewer's status bar shows
           - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
           - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
@@ -1189,9 +1408,11 @@ After using the page on the real fleet the operator called it "very user-unfrien
 ##### Review Sidebar
 
 The right column of the task-details page is the review sidebar, which the
-operator calls the changes sidebar. Its categories (AREQs, Spec Changes, Tests,
-Implementation Details, Code), their order, the scope per page, the
-AREQ approval, reword and undo actions, the "Needs you" strip and the
+operator calls the changes sidebar. Its categories (Requirements, Specs,
+Implementation Details, Tests, Code, as renamed on 2026-11-18/19), their order,
+the scope per page, the AREQ approval, inline editing, comment and undo actions,
+its filter box and default width (there is no "Needs you" strip: feedback
+requests are in the central column, TDP-AREQ22), and the
 `GET /api/v1/tasks/{id}/review-record` route are owned by
 [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
 (`RS-AREQ1`..`RS-AREQ17`; since 2026-11-18,
@@ -1249,6 +1470,11 @@ Enhanced task header showing session information:
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
+☐ Amended (operator, 2026-11-18/19): the halts-prevented count is in the
+Instructions Card's centered indicator group (TDP-AREQ24) and the
+recorded-changes chip is in the status bar, only while the session has recorded
+changes (TDP-AREQ21); neither is in the header.
+
 The status line carries two session-health chips:
 
 - **⛨ N halts prevented** — the running count of prevented halts for the session: every
@@ -1272,7 +1498,13 @@ in parts M12a to M12d).
 
 The WebUI offers the features of the TUI session viewer's status row
 ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
-similar interaction. They are chips in the task details page's info row
+similar interaction. ☐ Amended (operator, 2026-11-18/19): the cost, spending
+rate and context are now the Instructions Card's centered indicator group, the
+context drawn as a small pie, and the spend popup also holds the choice of
+agents
+([TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons));
+the info row is gone. Where the text below says "info row", read that group.
+They were chips in the task details page's info row
 ([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
 in the status row's order after the halts and changes chips (cost, spending
 rate, runway, then context); a chip opens a popup anchored to it, which closes
@@ -1438,6 +1670,16 @@ Clicking a session tab switches the activity timeline to that session's history.
 ##### Feedback Request UI
 
 When an agent requests feedback, a notification badge appears and a feedback panel slides in.
+
+☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and
+task-details pages, the open feedback requests of the shown session are
+collapsed rows at the very top of the central column; clicking a row opens its
+form as an overlay that does not move the content below, agent-written HTML is
+rendered as [Agent-Feedback.md](Agent-Feedback.md) specifies, mockups and
+screenshots open full screen in a lightbox, and no badge, sidebar entry or
+status-bar indicator shows them
+([TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+The panel and queue below are the dashboard's.
 
 **Feedback Types:**
 
@@ -2503,9 +2745,44 @@ The WebUI follows a clean, modern design with light/dark theming only:
 
 - **Cards**: Clean rounded borders, subtle shadows, proper padding
 - **Buttons**: Modern button styles with hover/focus states
-- **Popups**: Lightweight combo-box popups with backdrop and smooth animations
+- **Popups**: Lightweight combo-box popups with backdrop and smooth animations, with the visible boundary of WUI-AREQ2
 - **Status indicators**: Color-coded badges and icons matching task states
 - **Form controls**: Clean inputs with validation states and helper text
+
+<a id="wui-areq2-popups-stand-out-from-the-page"></a>
+
+#### WUI-AREQ2: Popups stand out from the page
+
+☐ Proposed (operator, 2026-11-19): "The popup menus everywhere needs a bit more
+distinctive borders or they should use a different background. Right now, it's
+difficult to see their boundaries." Every popup, popover, dropdown, menu and
+completion list of the WebUI (the top bar's popups, the spend and context
+popups, the filter and search completion, the priority menu) uses one shared
+elevated surface: a background token distinct from the page background, a
+border token with more contrast than the section borders, and a soft shadow,
+defined once in the shared tokens and classes and used by all of them, in the
+light and the dark theme. _Observed by:_ a unit test that every popup
+component carries the shared class; light and dark screenshots of each popup
+story.
+
+#### Visual design iteration campaign (planned)
+
+The operator (2026-11-19): "After the current set of requested changes is fully
+delivered, I think it would be the right time to start the visual design
+iteration campaign. Right now, I think the various popups and the contents of
+the right sidebar are not very well designed, but the scope of the campaign
+should really cover everything. As explained in the guides, the design briefs
+and the specs must be detailed enough to precisely define what our expectations
+for the available functionality and the quality of the design are." (Earlier,
+2026-11-18: "it may be worth doing some visual design iteration campaigns
+because we've lost a bit of the attractiveness of the design.") A visual design
+iteration campaign covering the whole WebUI is planned, after the operator's
+2026-11-19 batch lands, run as
+[Design-First-Product-Development.md](Design-First-Product-Development.md)
+describes, with design briefs (see
+[WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md)) and specs
+detailed enough to define the expected functionality and design quality. The
+campaign itself is not specified here.
 
 #### Task Card Design
 
@@ -2523,6 +2800,7 @@ Single-line footer (like Lazygit) showing keyboard shortcuts as hints:
   - **New task text area focused**: "Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field"
   - **Task details route (in addition to context-specific hints)**: "Ctrl+M Message manager" — opens the Manager popup anchored to the Manager avatar's chevron in the breadcrumb. Suppressed while focus is inside an `<input>`, `<textarea>`, or contentEditable region so it never hijacks ordinary typing. Rendered with the same kbd styling as every other shortcut.
   - **Modal/dialog open**: "Esc Cancel • Tab Next • Shift+Tab Previous"
+- ☐ Amended (operator, 2026-11-18/19): on the home, Manager conversation and task-details pages the footer is the status bar of [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox): left the **New Conversation** button (renamed from "New Task"), middle the context-sensitive shortcuts, right the inbox group `⌥[ ‹ Prev 🔔 Next › ⌥]`.
 - Right side: Clickable "New Task" button styled prominently with integrated keyboard shortcut display (Ctrl+N on Windows/Linux, Cmd+N on macOS)
   - Button has hover cursor (pointer) to indicate it's clickable
   - Keyboard shortcut Ctrl+N / Cmd+N works globally to create new drafts

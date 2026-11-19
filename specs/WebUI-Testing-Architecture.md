@@ -1,5 +1,7 @@
 # WebUI Testing Architecture
 
+<!-- cspell:words lightbox -->
+
 ## Overview
 
 The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architecture, Effect.ts for side effects, a programmable mock server for E2E tests, and Storybook for component-level visual snapshot testing. This document describes the testing architecture, best practices, and how to write effective tests.
@@ -366,6 +368,22 @@ reads return), so a click or an edit behaves as it would in the product.
   `stories/pages/task-details-mock-services.ts` raises for an unanswered call
   ("is not provided by this fixture") stays as the detector that makes such a
   defect loud.
+  ☐ Amended (operator, 2026-11-19): "More of the stand-in services should be
+  developed, so StoryBook can simulate every single interaction the user can
+  perform with the interface without ever injecting hard-coded content into the
+  production views or viewmodels." Production Views and ViewModels contain no
+  demo or sample content (no fixture text, no sample AREQs, no placeholder
+  branch names); everything a story shows comes from its stand-ins. The
+  interactions this covers on the home and task-details pages include, at
+  least: search completion, sub-tree collapse in the sidebar, the progress
+  popup's copy, answering a feedback request (success and failure), the media
+  lightbox, the halts count, the filters of each section, inbox Prev and Next,
+  a comment on a selection and an inline AREQ edit
+  ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page),
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) TDP-AREQ18 to
+  TDP-AREQ25, [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
+  RS-AREQ18 to RS-AREQ20).
+
 - _Observed:_ today only on load:
   `webui/app/src/pages/__tests__/task-details-mock-services.test.tsx`
   (`wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made`)
@@ -452,6 +470,33 @@ ViewModel and measured before the server side exists.
   `just webui-measure-readiness`.
 - _Observed:_ unit tests of the wrapper and of the marks. No page records
   marks yet, so the harness reports none.
+
+#### WTA-AREQ13: The stand-ins of the GUI, TUI and RAW LLM views replay real recordings
+
+☐ Proposed (operator, 2026-11-19).
+
+The stand-in services behind the task-details page's three center views (GUI,
+TUI and RAW LLM,
+[WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+serve real recorded data, not hand-written fixtures: an AHR recording of a
+session ([ah-agent-record.md](ah-agent-record.md)) for the GUI feed and the
+TUI terminal, and the LLM proxy's traffic capture of the same run
+([LLM-Request-Capture.md](LLM-Request-Capture.md)) for RAW LLM. The data is
+produced by running the repository's scenario files (`tests/scenarios/`)
+through the real recorder and proxy, and is checked in as fixtures. One just
+recipe regenerates all of them from the scenario files (default name
+`just webui-stand-in-recordings`; operator may revise), so a change to the
+recorder or the capture format is followed by regenerating, not by editing
+fixtures by hand. The stand-ins stay parametric (WTA-AREQ10): a story chooses
+which recording to replay, and the network profile of WTA-AREQ12 applies to
+the replay.
+
+- _Rationale:_ hand-written feed, terminal and traffic fixtures drift from
+  what the product receives; replaying recordings shows the views exactly as
+  real sessions make them.
+- _Observed:_ a test that every recording fixture names the scenario file
+  that produced it and that the stories of the three views load only such
+  fixtures.
 
 ## Storybook Testing Layer
 

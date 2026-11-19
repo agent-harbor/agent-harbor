@@ -4,12 +4,13 @@ status: Draft
 last_updated: 2026-11-18
 ---
 
-<!-- cspell:ignore assocaited milsetone -->
+<!-- cspell:ignore assocaited milsetone tabbar -->
 
 # Task Details Review Sidebar
 
 > **Status:** ☐ Proposed; partly implemented. The changes-sidebar extension of 2026-11-18
-> (RS-AREQ9..RS-AREQ14) is planned as `FM16`. The record derivation exists
+> (RS-AREQ9..RS-AREQ14) is planned as `FM16`; the operator's decisions of
+> 2026-11-18/19 amend RS-AREQ9..RS-AREQ13 and add RS-AREQ18..RS-AREQ20. The record derivation exists
 > (`crates/ah-rest-server/src/review_record.rs`). The REST endpoint, the WebUI
 > tabs and the TUI view do not exist yet. Milestone:
 > [`milestones/Task-Details-Review-Sidebar.milestones.org`](../milestones/Task-Details-Review-Sidebar.milestones.org).
@@ -152,7 +153,8 @@ AREQs it lists come from the AREQ ledger
 
 ### RS-AREQ9: AREQs are a category of their own and come first
 
-The sidebar has these categories, as tabs in this order: **AREQs**,
+The sidebar has these categories, as tabs (renamed and reordered on
+2026-11-18/19, see the amendment below) in this order: **AREQs**,
 **Spec Changes**, **Tests** (with the tests the changes add marked as added),
 **Implementation Details**, **Code** (the diffs). It replaces RS-AREQ1's four
 tabs and RS-AREQ2's pinned AREQ block: the AREQ cards move from the top of Spec
@@ -169,8 +171,30 @@ of RS-AREQ3 at its top. The AREQs tab has three blocks:
    [Manager-Agent.md → FM-AREQ44](Manager-Agent.md#fm-areq44-the-undelivered-inventory)
    specifies.
 
-Parent: `FM-AREQ29`, `FM-AREQ39`, `FM-AREQ44`. ☐ Open for the operator: whether
-Implementation Details stays a tab.
+Parent: `FM-AREQ29`, `FM-AREQ39`, `FM-AREQ44`.
+
+☐ Amended (operator, 2026-11-18 and 2026-11-19). Implementation Details stays a
+tab (the operator asked what the specs say about it and then listed it among
+the tabs). The tab titles are short: "The titles of the sections in the right
+sidebar can be shortened to "AReqs, Specs, Implementation Details, Tests,
+Code"", and on 2026-11-19 "The AReqs title in the right sidebar should be
+renamed to Requirements". The tabs are, in this order: **Requirements**,
+**Specs**, **Implementation Details**, **Tests**, **Code** (the order of the
+operator's list, which moves Implementation Details before Tests). They are the
+sidebar's top level: "I see a weird organization with "Files" and "Changes"
+displayed as initial choices and most of what the new specs are describing
+nested under changes. Instead, this should be replaced with the organization
+described in the specs at the top-level. The current diffs is one of the things
+that can be displayed. You need to flesh out the services that will provide the
+data for the other categories and build the stand-ins for them". There is no
+Files or Changes level above the tabs; the session's current diff is the
+**Code** tab. Each tab's data comes from an injected service, and each service
+has a parametric Storybook stand-in, so every tab shows realistic content and
+works in Storybook ([WebUI-Testing-Architecture.md](WebUI-Testing-Architecture.md#injected-services)
+WTA-AREQ10, WTA-AREQ11). The stand-ins' AREQs are as short as real ones,
+sampled from the spec repositories (operator, 2026-11-18: "Aren't AREQs
+typically shorter? You can sample some real AREQs from our spec repos for
+reference.").
 
 ### RS-AREQ10: The scope follows the page: branches for the Manager, milestones or commits for a branch
 
@@ -192,8 +216,12 @@ Implementation Details stays a tab.
 - **A session working in a branch** (a campaign driver, an implementation agent,
   a reviewer): the changes of **that branch**, grouped **per milestone** (the
   default, from the milestones files the branch changes, as RS-AREQ5 groups
-  tests) or **per commit**, with a grouping control at the top of the sidebar.
-  The AREQs, Spec Changes, Tests and Code tabs all follow the grouping.
+  tests) or **per commit**. The grouping is chosen in the filter box's advanced
+  panel below the tab bar (RS-AREQ19), not by a dropdown in the tab bar
+  (operator, 2026-11-18: "The "Per milestones/commit" dropdown should not
+  appear in the tabbar of the right sidebar as it prevents the tab bar for
+  spanning the full width."). The Requirements, Specs, Tests and Code tabs all
+  follow the grouping.
 - **Every page**: the AREQs tab's "Needs your approval" block is global
   (RS-AREQ9), so a proposal is approvable from any session; it is typically
   handled from the main Manager conversation.
@@ -201,11 +229,16 @@ Implementation Details stays a tab.
 The scope is computed from the session registry, the branches' commits and the
 milestones files, with no LLM call (`FM-AREQ11`).
 
-### RS-AREQ11: Reword in place, approve with one click
+<a id="rs-areq11-reword-in-place-approve-with-one-click"></a>
 
-Each proposed AREQ card has **Reword**, which turns its text into an editor in
-place and saves on confirm, **Approve**, one click, and **Reject**, with an
-optional reason. Approve records the approval at once, puts the AREQ in the
+### RS-AREQ11: Edit inline, approve with one click
+
+☐ Amended (operator, 2026-11-18): "AREQs don't need a "Reword" button IMO. They
+can just be inline editable." There is no Reword button. A proposed AREQ's text
+is inline editable: clicking into it edits it in place, and the edit is saved
+when the text loses focus or on `Ctrl+Enter` / `⌘Enter` (`Escape` reverts;
+default; operator may revise). Each proposed AREQ card has **Approve**, one
+click, and **Reject**, with an optional reason. Approve records the approval at once, puts the AREQ in the
 undelivered inventory and prepares its spec edit as worded; the effects, and how
 the edit lands, are specified in
 [Manager-Agent.md → Approving, rewording and rejecting](Manager-Agent.md#approving-rewording-and-rejecting).
@@ -213,32 +246,108 @@ A card already approved keeps RS-AREQ4's **Undo / Revert** and **Request
 Changes**. The card shows the conversation the AREQ came from and links to it.
 Parent: `FM-AREQ29`, `FM-AREQ43`.
 
-### RS-AREQ12: Feedback requests the operator must act on are in the sidebar
+<a id="rs-areq12-feedback-requests-the-operator-must-act-on-are-in-the-sidebar"></a>
 
-Above the categories, a **Needs you** strip lists the open feedback requests and
-approval requests of the page's scope (for the main Manager conversation, those
-of every session the Manager started, as RS-AREQ10 scopes its branches), each
-opening its question card. Its single source is the persisted per-session wait
-state that feeds the inbox
-([Inbox-Prioritization.md → Inbox Items](Inbox-Prioritization.md#inbox-items)),
-never a list of its own; that state is Inbox-Prioritization `M16`
-(`session_wait_state`, in flight on another branch, not yet on `agents`). Parent: `FM-AREQ9`, `FM-AREQ12`.
+### RS-AREQ12: Feedback requests are not in the sidebar
+
+☐ Amended (operator, 2026-11-18), replacing the "Needs you" strip this
+requirement placed above the categories: "The feedback requests should not
+appear in the sidebar. They are typically rendered in the central column when I
+switch between the inbox items." Neither sidebar lists feedback requests or
+approval requests. The open feedback requests of the shown session are rows at
+the top of the central column
+([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)),
+and the inbox's Prev and Next reach them. Proposed AREQs stay in the
+Requirements tab's "Needs your approval" block (RS-AREQ9). Parent: `FM-AREQ9`,
+`FM-AREQ12`.
 
 ### RS-AREQ13: The sidebar opens on what needs the operator
 
-The sidebar is managed by the system: it opens on the first of the "Needs you"
-strip, the AREQs tab's approval block, and the scope's changes that has content,
+The sidebar is managed by the system: it opens on the first of the
+Requirements tab's approval block and the scope's changes that has content
+(the "Needs you" strip is gone, RS-AREQ12 amended 2026-11-18),
 and moves to a new item that needs the operator only when the operator is not
 typing in it. Items stay until acted on (level-triggered, `FM-AREQ40`). Parent:
 `FM-AREQ10`.
 
 ### RS-AREQ14: The same record on every surface
 
-The AREQs tab, the scope groups and the "Needs you" strip are served by the
+The Requirements tab and the scope groups are served by the
 review record's REST route and the ledger's
 (`GET /api/v1/areqs`, and `GET /api/v1/manager/changes`, the Manager's active
 branches, with an optional `?conversation=<id>` filter), and the
 TUI's changes pane prints the same record (RS-AREQ7). Parent: `FM-AREQ11`.
+
+### RS-AREQ18: A comment on a selection goes to the Manager as `Regarding "quote"`
+
+☐ Proposed (operator, 2026-11-18). The operator: "Ideally, I should also be
+able to select a range and provide a comment which is then sent to the manager
+agent."; asked "What's the purpose of the "conversation" button in AREQ
+cards?", and then: "I think the conversation button can be renamed to
+"comment" and it can forward the active selection as I have suggested with
+something like Regarding "quote": <comment>."
+
+- The AREQ card's former **conversation** button is **Comment**. It opens an
+  input anchored to the card. On submit, the Manager conversation the AREQ came
+  from (the main Manager conversation when it has none) receives the message
+  `Regarding "<quote>": <comment>`, where `<quote>` is the text selected in the
+  card when Comment was pressed, or the AREQ's id when nothing is selected
+  (default; operator may revise).
+- Selecting a range of text anywhere in the sidebar's cards offers Comment for
+  that selection, with the same message.
+- The card still links to the conversation the AREQ came from (RS-AREQ11).
+- _Observed by:_ a component test that a selection plus a comment sends exactly
+  `Regarding "<selection>": <comment>` to the conversation service; a story
+  whose stand-in records it.
+
+### RS-AREQ19: The tab bar fits one row, and the filter box sits below it
+
+☐ Proposed (operator, 2026-11-18 and 2026-11-19). The operator: "I guess we
+can offer something like the advanced filter queries and expandable dialog that
+we have in the left sidebar. Placing the filter controls at the top will also
+make the two sidebars visually consistent."; and on 2026-11-19: "The default
+width of this sidebar should create an even split between the central column
+and the right sidebar. This would allow the tab bar to be displayed on a single
+row by default. The filter box should appear below the tab bar as filters might
+be section-specific. The height of the tab and its surrounding space should be
+set in a way such that the filter boxes in both sidebars end up aligned
+vertically."
+
+- **Default width.** Until the operator resizes it, the right sidebar takes
+  half of the width the central column and the right sidebar share.
+- **One-row tab bar.** At that width the five tabs fit on one row; the tab bar
+  holds the tabs only (no grouping dropdown or other control).
+- **The filter box** is directly below the tab bar. It is the changes filter of
+  [Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md#filter-language-shortcuts)
+  (the filter language with its sigils, `?` menu and advanced panel, which also
+  holds the per-milestone or per-commit grouping). Its terms may be specific to
+  the tab shown. Its placeholder names the tab and ends with "Type ? for help"
+  (for example "Filter requirements… Type ? for help").
+- **Aligned with the left sidebar.** The tab bar's height and spacing put the
+  top edge of this filter box at the same y as the left sidebar's filter box
+  ([WebUI-PRD.md → WHOME-AREQ9](WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help)).
+- _Observed by:_ a Playwright test at 1280 and 1920 px: the sidebar's default
+  width equals the central column's within 1 px, the tabs' bounding boxes share
+  one row, and the two filter boxes' top edges are equal.
+
+### RS-AREQ20: Code is the task-details page's diff viewer
+
+☐ Proposed (operator, 2026-11-18). The operator: "The home page currently seems
+to re-invent the diff viewer and other elements of the sidebar which are
+already defined in the task details page."; "last time I was working on the
+TaskDetails page, there was a story that was showing the sidebar with beautiful
+diff rendering. Now this story is gone [...]. These are regressions in my
+book."; "Why isn't there a story task details page with a proper diff rendering
+as we had in the past."
+
+- The **Code** tab is the task-details page's interactive diff viewer
+  ([WebUI-PRD.md → Task Details Page](WebUI-PRD.md#task-details-page), Right
+  Column) on every page that shows the sidebar; no second diff viewer exists.
+- Storybook has a story of the task-details page with the sidebar open on Code,
+  showing a multi-file diff with syntax highlighting, word diff and line
+  numbers, served by the stand-in.
+- _Observed by:_ the WTA-AREQ6 check (no component of its own in the home
+  page's sidebar) and that story's render test.
 
 ## Design
 
