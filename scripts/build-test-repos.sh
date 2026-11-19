@@ -25,7 +25,10 @@
 #     yum/                  YUM repository (unsigned)
 #     apk/                  Alpine APK repository (unsigned)
 #     arch/                 Arch Linux repository (unsigned)
-#     install.sh            Copy of scripts/install.sh for testing
+#
+# Each repository has production's layout (the Alpine one is
+# apk/v3.19/main/<arch>), so the install script under test uses the same
+# repository lines as against production; only the base URLs differ.
 #
 # Example:
 #   # Build test repos from packages in dist/
@@ -84,7 +87,6 @@ Output Structure:
     yum/                  YUM repository (unsigned)
     apk/                  Alpine APK repository (unsigned)
     arch/                 Arch Linux repository (unsigned)
-    install.sh            Copy of scripts/install.sh for testing
 
 Example:
   $0 -i dist/ -o dist/test-repos
@@ -171,12 +173,10 @@ APK_FILES=$(find "${INPUT_DIR}" -maxdepth 1 -name "*.apk" -type f 2>/dev/null | 
 if [[ -n "${APK_FILES}" ]]; then
   log_step "Building Alpine test repository..."
   if [[ -x "${SCRIPT_DIR}/build-alpine-repo.sh" ]]; then
-    # Use --repo-path packages/main for compatibility with install.sh
-    # (install.sh uses ${APK_REPO_URL}/packages/main as the repo line)
+    # Production's layout (v3.19/main), the one install/install-native.sh uses.
     "${SCRIPT_DIR}/build-alpine-repo.sh" \
       --input-dir "${INPUT_DIR}" \
       --output-dir "${OUTPUT_DIR}/apk" \
-      --repo-path packages/main \
       --unsigned
     REPOS_BUILT=$((REPOS_BUILT + 1))
   else
@@ -203,16 +203,6 @@ else
   log_info "No .pkg.tar.zst files found, skipping Arch repository"
 fi
 
-# Copy install.sh to the test repos directory
-log_step "Copying install.sh to test repos..."
-if [[ -f "${SCRIPT_DIR}/install.sh" ]]; then
-  cp "${SCRIPT_DIR}/install.sh" "${OUTPUT_DIR}/install.sh"
-  chmod +x "${OUTPUT_DIR}/install.sh"
-  log_info "Copied install.sh to ${OUTPUT_DIR}/install.sh"
-else
-  log_warn "install.sh not found at ${SCRIPT_DIR}/install.sh"
-fi
-
 # Summary
 echo ""
 log_step "Test Repository Build Complete"
@@ -232,11 +222,6 @@ fi
 echo "To serve these repositories:"
 echo "  ./scripts/serve-test-repos.sh -d ${OUTPUT_DIR} -p 8080"
 echo ""
-echo "Then test install.sh with:"
-echo "  APT_REPO_URL=http://localhost:8080/apt \\"
-echo "  YUM_REPO_URL=http://localhost:8080/yum \\"
-echo "  APK_REPO_URL=http://localhost:8080/apk \\"
-echo "  ARCH_REPO_URL=http://localhost:8080/arch \\"
-echo "  SKIP_GPG_CHECK=true \\"
-echo "  ./scripts/install.sh"
+echo "Then test the install script in a container with:"
+echo "  ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:8080 <distro>"
 echo ""

@@ -5149,9 +5149,11 @@ impl DefaultServerDependencies {
         // A hosted deployment never runs Git in a session's workspace on this
         // server: the path is the tenant's, on its executor. The background
         // store below shares this setting.
-        let session_store = session_store.with_server_workspace_inspection(
-            crate::hosted_placement::local_execution_allowed(&config),
-        );
+        let session_store = session_store
+            .with_server_workspace_inspection(crate::hosted_placement::local_execution_allowed(
+                &config,
+            ))
+            .with_badge_deployment_mode(config.deployment_mode);
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {

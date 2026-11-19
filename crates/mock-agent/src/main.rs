@@ -82,6 +82,11 @@ struct Args {
     #[arg(long, default_value = "10000")]
     grace_period_ms: u64,
 
+    /// How long a turn waits, in milliseconds, for its pending terminal
+    /// commands before it ends anyway. Default: 10000 (10 seconds).
+    #[arg(long)]
+    terminal_wait_ms: Option<u64>,
+
     /// Optional log file (defaults to standard component log path).
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -149,6 +154,10 @@ async fn main() -> anyhow::Result<()> {
         !args.disable_follower,
         role,
     );
+    let agent = match args.terminal_wait_ms {
+        Some(millis) => agent.with_terminal_wait(std::time::Duration::from_millis(millis)),
+        None => agent,
+    };
 
     let grace_period_ms = args.grace_period_ms;
 
