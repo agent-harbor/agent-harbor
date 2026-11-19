@@ -487,3 +487,103 @@ async fn github_m1_pr_review_comment_roundtrip() {
 
     serve.abort();
 }
+
+/// The App-level webhook secret configured the way a deployment does it
+/// (`specs/Configuration.md` § "`[github]` Section (server)"): the server's
+/// TOML file names a private file holding the secret
+/// (`github.webhook-secret-file`), and the loaded configuration verifies real
+/// deliveries with it. A delivery signed with that secret is dispatched; one
+/// signed with another secret is refused with `401` and dispatches nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn github_m1_webhook_secret_from_the_config_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secret_file = dir.path().join("github_webhook_secret");
+    // As `age -d` of `echo "<secret>"` leaves it: a trailing newline.
+    std::fs::write(&secret_file, format!("{SIGNING_SECRET}\n")).expect("write secret");
+    std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod secret");
+    let config_file = dir.path().join("server.toml");
+    std::fs::write(
+        &config_file,
+        format!(
+            "[github]\napp-id = 4242\nwebhook-secret-file = \"{}\"\n",
+            secret_file.display()
+        ),
+    )
+    .expect("write config");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    }
+    .load_toml_file(config_file.to_str().expect("utf-8 path"))
+    .expect("load the configuration file");
+    assert_eq!(config.github_app_id, Some(4242));
+    assert_eq!(
+        config.github_webhook_secret.as_deref(),
+        Some(SIGNING_SECRET)
+    );
+
+    let mut state =
+        DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    seed_github_install_and_binding(
+        state.channel_store.as_ref(),
+        state.chat_org_installs.as_ref(),
+        state.chat_project_bindings.as_ref(),
+    )
+    .await;
+    let mock_client = Arc::new(MockGitHubApiClient::new());
+    let dispatcher = ScriptedGitHubDispatcher::new("scripted reply");
+    state.github_dispatcher = Some(dispatcher.clone());
+    state.github_api_per_row = Some(Arc::new(SingleGitHubClientResolver {
+        client: mock_client.clone(),
+    }));
+    let server = Server::with_state(config, state.clone()).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let url = format!("http://{addr}/api/v1/chat/github/webhook/{WEBHOOK_SECRET}");
+    let body = serde_json::to_vec(&issue_comment_envelope()).expect("serialize");
+    let client = reqwest::Client::new();
+    let post = |signature: String, delivery: &'static str| {
+        client
+            .post(&url)
+            .header(GITHUB_SIGNATURE_HEADER, signature)
+            .header(GITHUB_DELIVERY_HEADER, delivery)
+            .header(GITHUB_EVENT_HEADER, "issue_comment")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+    };
+
+    let forged = compute_signature(b"another-secret", &body);
+    let refused = post(forged, "22222222-2222-4222-8222-222222222221").await.expect("post");
+    assert_eq!(refused.status().as_u16(), 401, "signed with another secret");
+
+    let accepted = post(sign_for_test(&body), "22222222-2222-4222-8222-222222222222")
+        .await
+        .expect("post");
+    assert_eq!(
+        accepted.status().as_u16(),
+        200,
+        "signed with the configured secret"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && dispatcher.seen().is_empty() {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        dispatcher.seen().len(),
+        1,
+        "only the verified delivery dispatches"
+    );
+
+    serve.abort();
+}

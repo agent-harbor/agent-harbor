@@ -960,6 +960,9 @@ pub struct ServerConfig {
     /// drives every per-tenant installation.  `None` disables the
     /// JWT-mint path; tests using `MockGitHubApiClient` don't need it
     /// (the mock skips the mint endpoint).
+    ///
+    /// Configured by `github.app-id` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_app_id: Option<u64>,
 
     /// GitHub-Channel M1: filesystem path to the registered App's
@@ -967,12 +970,18 @@ pub struct ServerConfig {
     /// production).  The same PEM signs JWTs for every install — the
     /// App is the credential, not the install.  `None` disables the
     /// JWT-mint path.
+    ///
+    /// Configured by `github.app-pem-file` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_app_pem_path: Option<std::path::PathBuf>,
 
     /// GitHub-Channel M2: redirect URI GitHub invokes after a
     /// successful "Sign in with GitHub" OAuth flow.  M1 doesn't wire
     /// the OAuth handler yet; this field reserves the config so M2's
     /// migration is purely additive.
+    ///
+    /// Configured by `github.oauth-redirect-uri` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_oauth_redirect_uri: String,
 
     /// GitHub-Channel M1: base URL for GitHub REST + GraphQL
@@ -985,16 +994,25 @@ pub struct ServerConfig {
     /// `https://github.com/apps/<app-slug>/installations/new`).  `None`
     /// disables the install-redirect endpoint with a 501 — production
     /// sets this from server config to the registered App's slug.
+    ///
+    /// Configured by `github.app-slug` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_app_slug: Option<String>,
 
     /// GitHub-Channel M2: OAuth client id of the registered "Sign in
     /// with GitHub" application.  `None` disables both the install and
     /// user-binding OAuth flows.
+    ///
+    /// Configured by `github.oauth-client-id` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_oauth_client_id: Option<String>,
 
     /// GitHub-Channel M2: OAuth client secret matching
     /// [`Self::github_oauth_client_id`].  `None` disables the OAuth
     /// callback's token exchange step.
+    ///
+    /// Configured by `github.oauth-client-secret` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_oauth_client_secret: Option<String>,
 
     /// GitHub-Channel M2: base URL for GitHub OAuth endpoints
@@ -1011,6 +1029,9 @@ pub struct ServerConfig {
     /// anything else, then resolves the install by the signed payload's
     /// `installation.id` (operator decision 2026-11-18). `None` (or empty)
     /// refuses every GitHub delivery with `401`.
+    ///
+    /// Configured by `github.webhook-secret` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_webhook_secret: Option<String>,
 
     /// GitHub-Channel M3: per-installation in-flight cap.  Defaults to
@@ -1019,6 +1040,9 @@ pub struct ServerConfig {
     /// budget; raised when the operator has confirmed a quota
     /// increase with GitHub.  The cap applies per `chat_org_installs`
     /// row, not per AH server process.
+    ///
+    /// Configured by `github.per-install-concurrency` ([`crate::github_app_config`];
+    /// `specs/Configuration.md` § "`[github]` Section (server)").
     pub github_per_install_concurrency: usize,
 
     /// GitLab-Channel M2: redirect URI GitLab invokes after a
@@ -2280,6 +2304,11 @@ pub struct TomlConfig {
     #[serde(default, rename = "usage-summary")]
     pub usage_summary: TomlUsageSummaryConfig,
 
+    /// `[github]`: the server's GitHub App settings
+    /// ([`crate::github_app_config`]).
+    #[serde(default)]
+    pub github: crate::github_app_config::TomlGitHubConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
@@ -2441,6 +2470,16 @@ impl ApiKeySources {
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
 /// server's start. A key anyone else can read is not a credential.
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
+    read_private_secret_file(path, "API key file")
+}
+
+/// [`read_private_key_file`] for any secret: `what` names the file in errors
+/// (for example `"github.webhook-secret file"`); the content never appears in
+/// one.
+pub(crate) fn read_private_secret_file(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<String, String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2451,15 +2490,12 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     let metadata = file
         .metadata()
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     if !metadata.is_file() {
-        return Err(format!(
-            "API key file {} is not a regular file",
-            path.display()
-        ));
+        return Err(format!("{what} {} is not a regular file", path.display()));
     }
     #[cfg(unix)]
     {
@@ -2467,12 +2503,12 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
         if let Some(problem) =
             key_file_access_problem(metadata.mode(), metadata.uid(), unsafe { libc::geteuid() })
         {
-            return Err(format!("API key file {} {problem}", path.display()));
+            return Err(format!("{what} {} {problem}", path.display()));
         }
     }
     let mut raw = String::new();
     file.read_to_string(&mut raw)
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     Ok(raw)
 }
 
@@ -2794,6 +2830,15 @@ impl ServerConfig {
                     message: "usage-summary.keep-alive-millis is too large".to_string(),
                 })?;
         }
+        // The GitHub App settings (`[github]`); an unreadable or shared secret
+        // file refuses the configuration rather than starting without it.
+        crate::github_app_config::GitHubAppSettings::from_toml(&toml_config.github)
+            .apply_to(&mut config)
+            .map_err(|message| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: "github".to_string(),
+                message,
+            })?;
         // Outbound exceptions widen what tenants' URLs can reach, so a
         // malformed entry stops the server rather than being skipped.
         if let Some(entries) = &toml_config.workspace_feed.fetch_allow {

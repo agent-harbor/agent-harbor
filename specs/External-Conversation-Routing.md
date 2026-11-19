@@ -467,7 +467,9 @@ at App registration and is not read. The handler:
 
 1. verifies the App-level `X-Hub-Signature-256` (`sha256=` HMAC-SHA256 of the
    raw body under the App's webhook secret, the server's
-   `github_webhook_secret` setting) in constant time **before it reads
+   `github.webhook-secret` setting, read from a secret file or the
+   environment, never the command line: [Configuration.md § `[github]`
+   Section (server)](Configuration.md#github-section-server)) in constant time **before it reads
    anything else** — the delivery id, the payload or any install. A missing
    or wrong signature, or a server with no App secret configured, is answered
    `401`;

@@ -3296,6 +3296,62 @@ the stream is part of its contract and is not a setting.
 keep-alive-millis = 15000
 ```
 
+### `[github]` Section (server)
+
+The REST server's GitHub App settings: the one App every tenant installs, whose webhook deliveries
+the server verifies and whose installations it acts through
+([External-Conversation-Routing.md § Webhook receivers](External-Conversation-Routing.md#webhook-receivers-network--us)).
+`ah-rest-server` reads them from three layers, each overriding the layers below it key by key:
+its command-line flags, then the `AH_GITHUB_*` environment, then the `[github]` section of its
+TOML file (`ah-rest-server --config`; `TomlGitHubConfig`,
+`crates/ah-rest-server/src/github_app_config.rs`, `deny_unknown_fields`), then the defaults. The
+spellings follow the [mapping rules](#mapping-rules-flags--config--envjson): flag
+`--github-<key>` ↔ TOML `github.<key>` ↔ environment `AH_GITHUB_<KEY>`. The settings are read
+once, at start; the server logs which of them are set, never their values. `ah server start` does
+not read this section.
+
+| Key                               | Type          | Purpose                                                                                                                                                    | Default                                                       |
+| --------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `github.app-id`                   | integer       | The registered App's numeric id; without it no App JWT is minted                                                                                           | unset                                                         |
+| `github.app-slug`                 | string        | The App's slug (`https://github.com/apps/<slug>`); without it the install redirect answers `501`                                                           | unset                                                         |
+| `github.app-pem-file`             | string (path) | File holding the App's PEM private key, read when an App JWT is minted                                                                                     | unset                                                         |
+| `github.oauth-client-id`          | string        | The App's OAuth client id; without it the install and "Sign in with GitHub" flows are off                                                                  | unset                                                         |
+| `github.oauth-client-secret-file` | string (path) | File holding the App's OAuth client secret                                                                                                                 | unset                                                         |
+| `github.webhook-secret-file`      | string (path) | File holding the App's webhook secret, which every delivery's `X-Hub-Signature-256` is verified against; without it every GitHub delivery is refused `401` | unset                                                         |
+| `github.oauth-redirect-uri`       | string (URL)  | The "Sign in with GitHub" callback, `${public base URL}/api/v1/chat/github/user-oauth-callback`                                                            | `https://example.test/api/v1/chat/github/user-oauth-callback` |
+| `github.per-install-concurrency`  | integer       | In-flight GitHub API calls per installation (positive)                                                                                                     | `10`                                                          |
+
+The two secrets, the webhook secret and the OAuth client secret, are never taken from the command
+line, where every local user can read a process's arguments, nor from the TOML file, which is not a
+secret store:
+
+- Each comes from a file named by its `-file` key, `AH_GITHUB_WEBHOOK_SECRET_FILE` /
+  `AH_GITHUB_OAUTH_CLIENT_SECRET_FILE`, or `--github-webhook-secret-file` /
+  `--github-oauth-client-secret-file`; or from the environment variable holding the value itself,
+  `AH_GITHUB_WEBHOOK_SECRET` / `AH_GITHUB_OAUTH_CLIENT_SECRET`, which a deployment fills from its
+  decrypted secret bundle. Setting both a secret's variable and its `_FILE` variable is an error.
+- A secret file is read only if it is a regular file (a symbolic link to one is followed) owned by
+  the server's user and inaccessible to its group and others, the rule `AH_API_KEY_FILE` follows;
+  surrounding whitespace is trimmed. There is no `--github-webhook-secret` or
+  `--github-oauth-client-secret` flag, and the TOML section has no `webhook-secret` or
+  `oauth-client-secret` key: the server refuses them as unknown.
+- The App's private key is always a file (`app-pem-file`), never a value.
+
+A configuration the server cannot use stops it at start, naming the setting and never the secret:
+an unreadable, shared or empty secret file, an app id or concurrency that is not a non-negative
+integer, a zero concurrency, both forms of one secret in the environment.
+
+```toml
+[github]
+app-id = 123456
+app-slug = "agent-harbor"
+app-pem-file = "/run/agent-harbor/github-app.pem"
+oauth-client-id = "Iv1.0123456789abcdef"
+oauth-client-secret-file = "/run/agent-harbor/github_oauth_client_secret"
+webhook-secret-file = "/run/agent-harbor/github_webhook_secret"
+oauth-redirect-uri = "https://agent-harbor.example/api/v1/chat/github/user-oauth-callback"
+```
+
 ### `[general]` / TUI keys and `[keymap]`
 
 The TUI root exposes many keys beyond those in [Keys](#keys) above

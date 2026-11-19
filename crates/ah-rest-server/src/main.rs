@@ -40,6 +40,11 @@ struct Args {
         default_value = "sqlite_indexed"
     )]
     event_storage_policy: EventStoragePolicy,
+
+    /// The GitHub App settings (`specs/Configuration.md` § "`[github]` Section
+    /// (server)"). The secrets are passed as files, never as arguments.
+    #[command(flatten)]
+    github: ah_rest_server::github_app_config::GitHubAppCliArgs,
 }
 
 #[tokio::main]
@@ -103,6 +108,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+
+    // The GitHub App settings: the command line over the `AH_GITHUB_*`
+    // environment over the TOML `[github]` section applied above.
+    let github = ah_rest_server::github_app_config::GitHubAppSettings::from_cli(&args.github).over(
+        ah_rest_server::github_app_config::GitHubAppSettings::from_process_env()
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?,
+    );
+    github
+        .apply_to(&mut config)
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+    // Which GitHub settings are configured (never their values), so an
+    // operator can confirm a deployment loaded its secret bundle.
+    tracing::info!(
+        app_id = config.github_app_id.is_some(),
+        app_pem = config.github_app_pem_path.is_some(),
+        app_slug = config.github_app_slug.is_some(),
+        oauth_client_id = config.github_oauth_client_id.is_some(),
+        oauth_client_secret = config.github_oauth_client_secret.is_some(),
+        webhook_secret = config.github_webhook_secret.is_some(),
+        "GitHub App settings"
+    );
 
     config = config.with_auth_env_fallbacks(
         std::env::var("AH_JWT_SECRET").ok(),

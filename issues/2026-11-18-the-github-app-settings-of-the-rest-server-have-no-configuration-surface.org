@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-18
+  :resolved: 2026-11-19 (badges-launchers, Public-Telemetry-Badges M3, operator decision 2026-11-18 "Follow-up 1", relayed by fm-mgr; a deployment is configured only once infra's secret plumbing sets the settings)
   :observed_in: agent-harbor @ f85b3ff0db
   :area: crates/ah-rest-server/src/config.rs, docs/operations/github-cutover.md
   :END:
@@ -36,3 +37,40 @@
   Found by the Public-Telemetry-Badges M3 implementation of the 2026-11-18
   webhook decision. Not fixed there: wiring the settings is outside that
   milestone and needs the deployment's secret plumbing (infra).
+
+* Resolution
+
+  The operator decided on 2026-11-18 (relayed by fm-mgr) to give the
+  settings a configuration surface within Public-Telemetry-Badges M3.
+  [[file:../specs/Configuration.md][Configuration.md]] § "=[github]= Section
+  (server)" now specifies it, and =crates/ah-rest-server/src/github_app_config.rs=
+  implements it for =ah-rest-server=:
+
+  - Each of =github_app_id=, =github_app_slug=, =github_app_pem_path=,
+    =github_oauth_client_id=, =github_oauth_client_secret=,
+    =github_webhook_secret=, =github_oauth_redirect_uri= and
+    =github_per_install_concurrency= has a =[github]= key in the server's TOML
+    file (=app-id=, =app-slug=, =app-pem-file=, =oauth-client-id=,
+    =oauth-client-secret-file=, =webhook-secret-file=, =oauth-redirect-uri=,
+    =per-install-concurrency=), an =AH_GITHUB_*= environment variable and an
+    =ah-rest-server --github-*= flag; the flag overrides the environment,
+    which overrides the file, key by key.
+  - The two secrets come only from a private file (the =AH_API_KEY_FILE=
+    rule: a regular file only the server's user can access) or from their
+    environment variable, never from the command line or the TOML file:
+    there is no flag and no TOML key for a secret's value, and both forms of
+    one secret in the environment are refused. The PEM is always a file.
+  - A configuration the server cannot use (an unreadable, shared or empty
+    secret file, a malformed number) stops the server at start, naming the
+    setting and never the secret. The server logs which settings are set.
+
+  Regression tests: =github_app_config::tests= (layering, secret files,
+  no secret flag, no inline TOML secret, malformed environment) and
+  =github_m1_webhook_secret_from_the_config_file= (a TOML-configured secret
+  file verifies real deliveries end to end; another secret is refused =401=).
+  =docs/operations/github-cutover.md= §1, §3 and §7 describe the surface.
+
+  Still external: the deployment's secret plumbing in =infra/= must set the
+  settings (the files and the =AH_GITHUB_*= variables) for any deployed
+  server to verify real GitHub deliveries; recorded as an external step in
+  the milestone. =ah server start= does not read them.

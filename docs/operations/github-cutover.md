@@ -19,19 +19,32 @@ the `infra/` repo's secrets layout.
 
 An AH server reachable from GitHub at a stable HTTPS URL. Verify:
 
-- The AH server is configured with the five GitHub settings:
-  - `github_app_id` — numeric id of the registered "Agent Harbor"
-    GitHub App (visible on the App's settings page).
-  - `github_app_pem_path` — filesystem path to the App's PEM-encoded
-    private key (e.g. `/run/agent-harbor/github-app.pem`, deployed by
-    the `secrets-loader` from age-encrypted source in `infra/`).
-  - `github_oauth_client_id` — OAuth client id (for "Sign in with
-    GitHub"; minted by the App's settings page).
-  - `github_oauth_client_secret` — paired secret.
-  - `github_webhook_secret` — App-level webhook signing secret
-    (configured on the App's "Webhook" section). The server verifies
-    every delivery's `X-Hub-Signature-256` against it before reading
-    anything else; without it every GitHub delivery is refused `401`.
+- The AH server (`ah-rest-server`) is configured with the GitHub
+  settings. Each has a `[github]` key in the server's TOML file
+  (`--config`), an `AH_GITHUB_*` environment variable and an
+  `ah-rest-server` flag; the flag wins over the environment, which
+  wins over the file (`specs/Configuration.md`, "`[github]` Section
+  (server)"):
+
+  | Setting                                                             | TOML key                   | Environment                                                             | Flag                                |
+  | ------------------------------------------------------------------- | -------------------------- | ----------------------------------------------------------------------- | ----------------------------------- |
+  | App id (the App's settings page)                                    | `app-id`                   | `AH_GITHUB_APP_ID`                                                      | `--github-app-id`                   |
+  | App slug                                                            | `app-slug`                 | `AH_GITHUB_APP_SLUG`                                                    | `--github-app-slug`                 |
+  | App private key (PEM file, e.g. `/run/agent-harbor/github-app.pem`) | `app-pem-file`             | `AH_GITHUB_APP_PEM_FILE`                                                | `--github-app-pem-file`             |
+  | OAuth client id ("Sign in with GitHub")                             | `oauth-client-id`          | `AH_GITHUB_OAUTH_CLIENT_ID`                                             | `--github-oauth-client-id`          |
+  | OAuth client secret                                                 | `oauth-client-secret-file` | `AH_GITHUB_OAUTH_CLIENT_SECRET` or `AH_GITHUB_OAUTH_CLIENT_SECRET_FILE` | `--github-oauth-client-secret-file` |
+  | Webhook secret                                                      | `webhook-secret-file`      | `AH_GITHUB_WEBHOOK_SECRET` or `AH_GITHUB_WEBHOOK_SECRET_FILE`           | `--github-webhook-secret-file`      |
+  | "Sign in with GitHub" redirect URI                                  | `oauth-redirect-uri`       | `AH_GITHUB_OAUTH_REDIRECT_URI`                                          | `--github-oauth-redirect-uri`       |
+
+  The two secrets are never passed on the command line or written
+  into the TOML file: give the server a file holding each (owned by
+  the server's user, mode `0600`), or the environment variable
+  holding the value. The server verifies every delivery's
+  `X-Hub-Signature-256` against the webhook secret before reading
+  anything else; without it every GitHub delivery is refused `401`.
+  At start the server logs a `GitHub App settings` line saying which
+  settings are set (never their values).
+
 - The OAuth redirect URI on the AH server matches the one configured
   in the GitHub app:
   - `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/install-callback` (App
@@ -78,7 +91,7 @@ at `https://<ghes-host>/settings/apps` for GHES).
      Appendix A).
    - Webhook secret: generate a strong random string (32+ bytes
      base64) and paste it here AND configure it in the AH server's
-     `github_webhook_secret` config.
+     webhook secret setting (§1, `github.webhook-secret-file`).
 6. **Permissions** (matching the M1 spec's permissions list):
    - **Repository permissions.**
      - Issues: Read & write.
@@ -101,11 +114,11 @@ at `https://<ghes-host>/settings/apps` for GHES).
    AH tenant can install the App into their own org).
 9. Click **Create GitHub App**.
 10. On the resulting App settings page:
-    - Copy the **App ID** (`github_app_id`).
+    - Copy the **App ID** (`github.app-id`).
     - Click **Generate a private key** and download the `.pem` file.
       Keep it safe — losing it means re-issuing the App.
-    - Copy `Client ID` (`github_oauth_client_id`) and click
-      **Generate a new client secret** for `github_oauth_client_secret`.
+    - Copy `Client ID` (`github.oauth-client-id`) and click
+      **Generate a new client secret** for the OAuth client secret (§1).
 
 ## 3. PEM persistence
 
@@ -123,14 +136,21 @@ echo "<oauth_client_secret>" | age -r $(<../recipients.txt) > github_oauth_clien
 echo "<webhook_secret>"      | age -r $(<../recipients.txt) > github_webhook_secret.age
 ```
 
-The AH server's `secrets-loader` decrypts the PEM at boot to
-`/run/agent-harbor/github-app.pem` with `0600` permissions and
-points `github_app_pem_path` at it. The other three secrets are
-loaded into the matching `ServerConfig` fields by the same loader.
-Verify by inspecting the server's `/api/v1/health` response once it's
-redeployed with the new secret bundle (the health endpoint includes
-a `github_enabled: bool` field — `true` iff all five values are
-loaded).
+The AH server's `secrets-loader` decrypts each of them at boot into
+`/run/agent-harbor/` with `0600` permissions, owned by the server's
+user, and the deployment points the server's settings at the files
+(§1): `AH_GITHUB_APP_PEM_FILE=/run/agent-harbor/github-app.pem`,
+`AH_GITHUB_OAUTH_CLIENT_SECRET_FILE` and
+`AH_GITHUB_WEBHOOK_SECRET_FILE` at the two secrets, and the
+non-secret `AH_GITHUB_APP_ID`, `AH_GITHUB_APP_SLUG` and
+`AH_GITHUB_OAUTH_CLIENT_ID` (or the `[github]` section of the
+server's TOML file). The deployment's secret plumbing in `infra/`
+sets these; a secret file that is missing, empty or readable by
+anyone but the server's user stops the server at start with the
+setting named. Verify after the redeploy by the server's start-up
+log line `GitHub App settings`, whose `app_id`, `app_pem`,
+`oauth_client_id`, `oauth_client_secret` and `webhook_secret`
+fields must all be `true`.
 
 ## 4. First install — canary (manual verification)
 
@@ -327,11 +347,13 @@ operator integrates a specific GHES instance.
 ## 7. Per-installation concurrency tuning
 
 The AH server enforces a per-installation in-flight cap on outbound
-GitHub API calls (default: 10). Tune via:
+GitHub API calls (default: 10). Tune via the server's TOML file (or
+`AH_GITHUB_PER_INSTALL_CONCURRENCY`, or
+`--github-per-install-concurrency`):
 
 ```toml
-[server]
-github_per_install_concurrency = 5
+[github]
+per-install-concurrency = 5
 ```
 
 Production starts at 10 (the spec's documented default) and reduces
@@ -386,7 +408,7 @@ made before 2026-11-18 still carry `webhook_secret` and
 delivery is handled as follows:
 
 1. `X-Hub-Signature-256` (HMAC-SHA256 over the raw body with the App's
-   webhook secret, the server's `github_webhook_secret`) is verified
+   webhook secret, the server's `github.webhook-secret` setting) is verified
    in constant time before anything else is read; a missing or wrong
    signature is answered `401`.
 2. The install is the one active `chat_org_installs` row whose
