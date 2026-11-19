@@ -53,6 +53,12 @@ let
   # Committed test data, never a production value.
   operatorApiKey = "sk-fleet-hub-vm-test-operator-key-0001";
   operatorKeyFile = "/etc/ah-fleet-hub-test/operator.key";
+  # The shared key (`apiKeyFile`, the server's AH_API_KEY_FILE), root-only
+  # like the named one. It reaches the unit as a root-owned LoadCredential=
+  # file, which the server refuses as a key file; the module must hand the
+  # server a copy the unit's user owns.
+  sharedApiKey = "sk-fleet-hub-vm-test-shared-key-0001";
+  sharedKeyFile = "/etc/ah-fleet-hub-test/shared.key";
   tokenFile = "/var/lib/ah-fleet-hub-test/bootstrap-token";
 
   hubState = "/var/lib/agent-harbor-hub";
@@ -105,6 +111,10 @@ pkgs.testers.runNixOSTest {
           text = operatorApiKey;
           mode = "0400";
         };
+        environment.etc."ah-fleet-hub-test/shared.key" = {
+          text = sharedApiKey;
+          mode = "0400";
+        };
         services.agent-harbor.fleet-hub = {
           enable = true;
           package = ahPkg;
@@ -112,6 +122,7 @@ pkgs.testers.runNixOSTest {
           rest.port = restPort;
           fleet.listen = "0.0.0.0:${toString fleetPort}";
           gatewayUrl = "https://${hubAddress}:${toString fleetPort}";
+          apiKeyFile = sharedKeyFile;
           apiKeyFiles.operator = operatorKeyFile;
           openFirewall = true;
         };
@@ -150,6 +161,7 @@ pkgs.testers.runNixOSTest {
 
     REST = "http://127.0.0.1:${toString restPort}"
     KEY_HEADER = "Authorization: ApiKey $(cat ${operatorKeyFile})"
+    SHARED_KEY_HEADER = "Authorization: ApiKey $(cat ${sharedKeyFile})"
     IDENTITY = ${builtins.toJSON identityFiles}
 
     def gateway_row():
@@ -203,6 +215,17 @@ pkgs.testers.runNixOSTest {
     with subtest("the REST API requires a key and accepts the named one"):
         hub.fail(f"curl -fsS {REST}/api/v1/executors")
         hub.succeed(f'curl -fsS -H "{KEY_HEADER}" {REST}/api/v1/executors')
+
+    with subtest("the shared key, a root-owned credential, is accepted"):
+        hub.succeed(f'curl -fsS -H "{SHARED_KEY_HEADER}" {REST}/api/v1/executors')
+        hub.fail(
+            f'curl -fsS -H "Authorization: ApiKey sk-not-a-configured-key" {REST}/api/v1/executors'
+        )
+        # What the server reads is the unit user's own private copy.
+        owner_mode = hub.succeed(
+            "stat -c '%U %a' /run/agent-harbor-hub/api-key"
+        ).strip()
+        assert owner_mode == "ah-hub 600", f"shared key copy is {owner_mode}"
 
     with subtest("a bootstrap token minted on the hub enrolls the executor declaratively"):
         # The token travels through the driver's shared directory, so it never

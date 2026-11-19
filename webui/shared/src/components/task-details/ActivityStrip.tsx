@@ -365,7 +365,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
             aria-label="Session activity details"
             data-testid="activity-strip-popup"
           >
-            <div class="rounded-lg border border-bdr bg-surface-overlay/95 px-3 py-2 text-xs shadow-xl shadow-black/30 backdrop-blur-sm">
+            <div class="popup-surface px-3 py-2 text-xs backdrop-blur-sm">
               <Present
                 when={event()}
                 fallback={
@@ -453,7 +453,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               aria-label={`Moment ${target().label}`}
               data-testid="activity-strip-context-menu"
             >
-              <div class="rounded-lg border border-bdr bg-surface-overlay/95 p-1 shadow-xl shadow-black/30 backdrop-blur-sm">
+              <div class="popup-surface p-1 backdrop-blur-sm">
                 <button
                   type="button"
                   role="menuitem"

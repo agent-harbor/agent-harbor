@@ -34,7 +34,7 @@ export function MilestonesViewer(props: MilestonesViewerProps): JSX.Element {
         data-testid="milestones-viewer"
       >
         <div
-          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-bdr rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
+          class="popup-surface w-full max-w-lg max-h-[80vh] rounded-xl flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}

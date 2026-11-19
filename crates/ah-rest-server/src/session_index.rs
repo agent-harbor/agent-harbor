@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use ah_local_db::chat_history::session_index::{
     SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
 };
+use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
     ChatHistoryError, DatabaseBackend, EncryptedChatHistoryStore, ImportedSessionRecord,
     ImportedSessions, IndexedTurnKind, RecordingGenerations, RecordingsIndexStore,
@@ -91,7 +92,7 @@ const TITLE_CHARS: usize = 120;
 /// tenants whose backlog is being indexed in the background, and the turn to
 /// rebuild an entry.
 pub struct SessionIndexService {
-    store: tokio::sync::Mutex<Option<Arc<EncryptedChatHistoryStore>>>,
+    store: tokio::sync::Mutex<Option<IndexStore>>,
     open_failed_at: Mutex<Option<Instant>>,
     background: Mutex<HashSet<String>>,
     /// The one rebuild that may run at a time ([`Self::rebuild_turn`]).
@@ -152,24 +153,34 @@ impl From<SessionIndexError> for crate::error::ServerError {
 
 type IndexResult<T> = Result<T, SessionIndexError>;
 
+/// The session index of a server, behind the seam both chat-session stores
+/// implement (`ah_local_db::history::SessionIndexStore`; SDS3 cutover).
+pub type IndexStore = Arc<dyn SessionIndexStore>;
+
 /// The index store of `state`, opened on first use.
 ///
 /// # Errors
 ///
 /// [`SessionIndexError::Unavailable`] without a master key.
-pub async fn index_store(state: &AppState) -> IndexResult<Arc<EncryptedChatHistoryStore>> {
+pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
     let mut slot = state.session_index.store.lock().await;
     if let Some(store) = slot.as_ref() {
         return Ok(Arc::clone(store));
     }
-    match EncryptedChatHistoryStore::open_for_session_index(
+    let opened = match EncryptedChatHistoryStore::open_for_session_index(
         state.db.pool().clone(),
         state.chat_history_keys.clone(),
     )
     .await
     {
-        Ok(store) => {
-            let store = Arc::new(store);
+        // On a SQLite file the entries live in `history.sqlite` (SDS3
+        // cutover step 3); on PostgreSQL in its `chat_sessions`, as before.
+        Ok(store) => ah_local_db::history::open_history_backend(store).await,
+        Err(error) => Err(error),
+    };
+    match opened {
+        Ok(backend) => {
+            let store: IndexStore = backend.into_index();
             *slot = Some(Arc::clone(&store));
             Ok(store)
         }
@@ -185,7 +196,7 @@ pub async fn index_store(state: &AppState) -> IndexResult<Arc<EncryptedChatHisto
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
 /// store failed to open moments ago.
-async fn eager_store(state: &AppState) -> Option<Arc<EncryptedChatHistoryStore>> {
+async fn eager_store(state: &AppState) -> Option<IndexStore> {
     if !state.config.index_recordings_on_upload {
         return None;
     }
@@ -594,7 +605,7 @@ pub enum EventsLock<'a> {
 /// entry stale, so the next search tries again.
 pub async fn index_session_full(
     state: &AppState,
-    store: &Arc<EncryptedChatHistoryStore>,
+    store: &IndexStore,
     org_id: &str,
     session_id: &str,
     has_session_row: bool,
@@ -766,6 +777,7 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     }
     let backlog = backlog(
         state,
+        &store,
         org_id,
         SessionIndexBacklogScope::MissingOrStale,
         budget + 1,
@@ -811,7 +823,14 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
     if !tenant_transactions_available(state) {
         return Ok(());
     }
-    let unlisted = backlog(state, org_id, SessionIndexBacklogScope::Missing, budget).await?;
+    let unlisted = backlog(
+        state,
+        &store,
+        org_id,
+        SessionIndexBacklogScope::Missing,
+        budget,
+    )
+    .await?;
     for item in unlisted {
         if let Err(error) = index_session_full(
             state,
@@ -839,6 +858,7 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
 /// take the place of a session that needs indexing.
 async fn backlog(
     state: &AppState,
+    store: &IndexStore,
     org_id: &str,
     scope: SessionIndexBacklogScope,
     limit: usize,
@@ -846,14 +866,15 @@ async fn backlog(
     let mut fetch = limit;
     loop {
         let mut tx = state.db.begin_tenant_tx(org_id).await?;
-        let items = EncryptedChatHistoryStore::session_index_backlog_scoped(
-            tx.as_mut(),
-            org_id,
-            indexes_rowless_recordings(state),
-            scope,
-            fetch,
-        )
-        .await?;
+        let items = store
+            .session_index_backlog_scoped(
+                tx.as_mut(),
+                org_id,
+                indexes_rowless_recordings(state),
+                scope,
+                fetch,
+            )
+            .await?;
         tx.commit().await.map_err(ah_local_db::Error::from)?;
         let exhausted = items.len() < fetch;
         let mut kept: Vec<_> = items
@@ -875,11 +896,7 @@ async fn backlog(
 /// session is tried at most once per task (a session still recording stays
 /// stale, and one that fails would fail again), and the task ends when a
 /// batch holds no session it has not tried.
-fn spawn_background_catch_up(
-    state: &AppState,
-    store: Arc<EncryptedChatHistoryStore>,
-    org_id: &str,
-) {
+fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) {
     {
         let Ok(mut running) = state.session_index.background.lock() else {
             return;
@@ -895,6 +912,7 @@ fn spawn_background_catch_up(
         loop {
             let batch = match backlog(
                 &state,
+                &store,
                 &org_id,
                 SessionIndexBacklogScope::MissingOrStale,
                 BACKGROUND_BATCH + tried.len(),
@@ -941,7 +959,7 @@ fn spawn_background_catch_up(
 /// As [`index_session_full`].
 pub async fn refresh_session(
     state: &AppState,
-    store: &Arc<EncryptedChatHistoryStore>,
+    store: &IndexStore,
     org_id: &str,
     session_id: &str,
     has_session_row: bool,
@@ -951,7 +969,7 @@ pub async fn refresh_session(
         .await?
         .map_or(0, |record| record.acknowledged_seq);
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
-    let stored = stored_source_seq(tx.as_mut(), org_id, session_id).await?;
+    let stored = store.session_index_source_seq(tx.as_mut(), org_id, session_id).await?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
     if stored.is_some_and(|seq| seq >= acknowledged) {
         return Ok(());
@@ -967,25 +985,24 @@ pub async fn refresh_session(
     .await
 }
 
-/// The `index_source_seq` of a session's entry; `None` without an entry or
-/// for an entry the session index did not build.
-async fn stored_source_seq(
+/// Remove `session_id`'s entry from the session index on `conn` (the
+/// caller's tenant transaction): through the server's index store, which on
+/// `history.sqlite` removes it there at once; without a key (no store), from
+/// `conn` as before, which is where the SDS8 store keeps it.
+///
+/// # Errors
+///
+/// The database error.
+pub(crate) async fn delete_entry(
+    state: &AppState,
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
     session_id: &str,
-) -> IndexResult<Option<i64>> {
-    use sqlx::Row as _;
-    let sql = ah_local_db::dialect::portable_conn(
-        conn,
-        "SELECT index_source_seq FROM chat_sessions WHERE session_id = ? AND org_id = ?",
-    );
-    let row = sqlx::query(&sql)
-        .bind(session_id)
-        .bind(org_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(ah_local_db::Error::from)?;
-    Ok(row.and_then(|row| row.try_get::<Option<i64>, _>("index_source_seq").ok().flatten()))
+) -> Result<(), ChatHistoryError> {
+    match index_store(state).await {
+        Ok(store) => store.delete_session_index(conn, org_id, session_id).await,
+        Err(_) => EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await,
+    }
 }
 
 /// Parse an entry's RFC 3339 time, else now.

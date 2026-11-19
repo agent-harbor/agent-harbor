@@ -785,6 +785,98 @@ python3 -B latency/check_brain_results.py latency/results/<date>-m1-mini-grok-br
 # ChatGPT: the same with --browser chatgpt and its own stamp and export
 ```
 
+**Grok: measured on 2026-11-19 on m1-mini, with repos n = 2 by decision.**
+Grok in the browser (grok.com in the installed Chrome, end-user posture, a
+copy of the managed profile), the brain pinned to account-B, `ah` 0.6.17
+built from agents `f54f288fe2`, under m1-mini's everyday load; early-facts,
+stamp `20261119-m1-grok-brain`, `--attempts 1` under the operator's cap of
+6 conversations. 5 runs were accepted. The 6th conversation, repos r3, was
+rejected correctly: Grok's first reply was short, and Grok spoke again
+while the note was being typed, so its answer to the note could not be told
+from it. The cap was reached and the raw run records needed to resume the
+bench were deleted, so the operator accepted repos with 2 runs (Q14 (a),
+decided 2026-11-19 by Zahary Karadjov: "accept repos with n=2 (31.20 s),
+recorded as a deviation, with an explicit, narrowly scoped checker
+allowance (this export, this question, decided by name). Do not rebuild
+records, and run no 7th conversation."). `check_brain_results.py` carries
+that decision as a named allowance (`ALLOWANCES`): for this export's file
+stem and the repos question only, and only with exactly runs 1 and 2, repos
+r3 may be missing and the alternating order is checked without it; the
+allowance and its decision are printed on every check of the export, and
+every other check applies in full. The export,
+[results/2026-11-19-m1-mini-grok-brain.md](results/2026-11-19-m1-mini-grok-brain.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-grok-brain.json --host-mode m1-mini \
+    --browser grok --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 4.24–13.86 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 6.68 (5.51–14.93)             | 14.86 (13.82–31.04)          | 1.16 (1.16–1.18)    |
+| repos    | 2    | 3.47 (3.30–3.65)              | 31.20 (30.64–31.76)          | 2.33 (1.88–2.78)    |
+
+The note waits for two things. First, Grok's own reply: in branch r1 and
+both repos runs Grok spoke a long first answer of 15–21 s, and the note is
+typed only once that reply has been quiet for 0.6 s. Second, the page:
+typing the note takes 7.5–12.2 s of the answer spoken (`note_sent −
+note_injected`: 7.5 s for the branch note, about 115 characters, and
+11.4–12.2 s for the repos note, about 250), which is finding the composer
+and typing at 15 ms a character. After Enter, Grok spoke within 0.65–0.91 s.
+The brain gets the question's own words at the true end of speech (no
+speech recognition of ours on this path). The access point's log names
+account-B for all 6 sessions, with no account refusal; the export's
+validity line says the ACP server "selected each session's account", as in
+the cloud export above.
+
+**ChatGPT: measured on 2026-11-19 on m1-mini, 6 of 6 accepted.** ChatGPT in
+the browser (chatgpt.com in the installed Chrome, end-user posture, a copy
+of the managed profile `default`), the brain pinned to account-B, `ah`
+0.6.17 built from agents `f54f288fe2`, under m1-mini's everyday load;
+early-facts, stamp `20261119-m1-chatgpt-brain-b`, `--attempts 1` under the
+operator's cap of 6 conversations. All 6 runs were accepted, with no
+rejected attempt. The stamp supersedes `20261119-m1-chatgpt-brain`, whose
+one conversation ended at the login check (`unknown`): the managed
+profile's ChatGPT session, imported on 2026-11-15, had expired on the
+server side, and the operator re-imported it before this run (Q15 (a),
+decided 2026-11-19 by Zahary Karadjov). The export,
+[results/2026-11-19-m1-mini-chatgpt-brain-b.md](results/2026-11-19-m1-mini-chatgpt-brain-b.md)
+(and `.json`), and its check:
+
+```bash
+python3 -B latency/check_brain_results.py latency/results/2026-11-19-m1-mini-chatgpt-brain-b.json --host-mode m1-mini \
+    --browser chatgpt --variants early-facts
+```
+
+Everyday-use figures (m1-mini's 1-minute load 3.93–8.52 before and after
+the runs). Medians, seconds from the true end of speech (range in
+brackets):
+
+| Question | Runs | Brain's answer (first useful) | Answer spoken (note audible) | First audible reply |
+| -------- | ---- | ----------------------------- | ---------------------------- | ------------------- |
+| branch   | 3    | 5.58 (2.44–6.44)              | 10.23 (6.97–14.76)           | 1.50 (1.49–2.34)    |
+| repos    | 3    | 3.62 (3.05–4.59)              | 27.90 (17.32–29.73)          | 1.48 (0.86–6.72)    |
+
+As on Grok, the note waits for the provider's own reply and then for the
+page. In 2 of the 3 repos runs ChatGPT's own first reply ran to 18–20 s
+before the note could be typed. Typing the note into voice mode's "Type"
+box takes 2.6–2.7 s for the branch note (116 characters as typed) and
+6.8–8.1 s for the repos note (325–395 characters as typed), which is
+finding the box and typing at 15 ms a character; after Enter, ChatGPT spoke
+within 1.1–2.6 s. ChatGPT's voice mode shows no transcript, so the spoken
+words cannot be read from the page (the export's `transcript` is null and
+the WAVs were not kept); what the bench verified, per run, is that the note
+was typed as given into the live voice conversation after the reply and its
+grace, with no audio while it was typed, and that the page then spoke a
+reply (3.96–4.90 s long for the branch note, 15.76–18.78 s for the repos
+note). The access point's log names account-B for all 6 sessions, with no
+account refusal.
+
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
 into model, tool, hook and other time from timestamps (`../brain/README.md`,

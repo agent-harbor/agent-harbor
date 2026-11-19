@@ -7,125 +7,34 @@
  * the Manager-conversation scope, its links opening the home page's own
  * conversations and the task pages.
  *
- * Its data comes from the server where the server has the routes: the AREQ
- * ledger (`GET /api/v1/areqs`, ux-ledger), the branch changes
- * (`GET /api/v1/manager/changes`, ux-changes) and the Manager's conversations
- * (`GET /api/v1/manager/conversations`, where a range comment is sent) are
- * probed once each; a group whose route answers uses ux-changes' REST client,
- * the other its in-memory client, and `mocked()` names what is mock for the
- * page's banner. Storybook injects its stand-in through the page's services
- * instead (WTA-AREQ10); nothing here reads the URL.
+ * In production its data comes from the server only: the AREQ ledger
+ * (`GET /api/v1/areqs`), the branch changes (`GET /api/v1/manager/changes`)
+ * and the Manager's conversations (where a range comment is sent), through
+ * ux-changes' REST client, as the task page's sidebar reads them. A route the
+ * server lacks shows as the sidebar's error, never as the in-memory stand-in's
+ * AREQs (that stand-in is Storybook's and the tests', injected through the
+ * page's services, WTA-AREQ10). Nothing here reads the URL.
  */
-
-import { createSignal } from 'solid-js';
 
 import type { ChangesApi } from '../../components/changes-sidebar/changes-api';
 import { createLiveChangesApi } from '../../components/changes-sidebar/changes-client';
-import { createMockChangesApi } from '../../components/changes-sidebar/changes-mock';
 import {
   readMilestoneReviews,
   type MilestoneFileReader,
 } from '../../components/changes-sidebar/milestone-review';
 
-// A filter that matches little: the probe asks whether the route exists, not for the ledger.
-const AREQ_PROBE_QUERY = '?stage=withdrawn';
-const AREQ_PROBE = '/api/v1/areqs';
-const CHANGES_PROBE = '/api/v1/manager/changes';
-const CONVERSATIONS_PROBE = '/api/v1/manager/conversations';
-const AREQS_LABEL = 'AREQs';
-const CHANGES_LABEL = 'changes (branches, needs you)';
-const COMMENTS_LABEL = 'comments to the Manager';
-
-export type ProbedChangesApi = ChangesApi & { mocked: () => string[] };
-
-/** The answers that mean the server does not have a route (as the home API reads them). */
-const MISSING_ROUTE = new Set([404, 405, 501]);
-
-/**
- * Whether the server has the route at `path`. Only a missing-route answer
- * says no: an error, a 401 or a network failure says yes, so the sidebar's
- * REST client shows that error and retries, instead of the mock's
- * real-looking AREQs taking its place for the rest of the tab.
- */
-export async function routeIsPresent(
-  path: string,
-  fetchImpl: (input: string) => Promise<Response>,
-): Promise<boolean> {
-  try {
-    const res = await fetchImpl(path);
-    void res.body?.cancel();
-    return !MISSING_ROUTE.has(res.status);
-  } catch {
-    return true;
-  }
-}
-
-/** A changes client that uses `http` for each group of routes the server has, `mock()` otherwise. */
-export function createProbedChangesApi(opts: {
-  http: ChangesApi;
-  /** Built only if a group needs it. */
-  mock: () => ChangesApi;
-  probe: (path: string) => Promise<boolean>;
-}): ProbedChangesApi {
-  const [mocked, setMocked] = createSignal<string[]>([]);
-  let mock: ChangesApi | undefined;
-  const choose = (path: string, label: string) =>
-    opts.probe(path).then(
-      present => {
-        if (present) return opts.http;
-        setMocked(m => [...m, label].sort());
-        return (mock ??= opts.mock());
-      },
-      // A probe that could not run says nothing about the route: stay on the server.
-      () => opts.http,
-    );
-  const areqs = choose(AREQ_PROBE, AREQS_LABEL);
-  const changes = choose(CHANGES_PROBE, CHANGES_LABEL);
-  const conversations = choose(CONVERSATIONS_PROBE, COMMENTS_LABEL);
-  return {
-    mocked,
-    listAreqs: () => areqs.then(a => a.listAreqs()),
-    approveAreq: (key, reworded) => areqs.then(a => a.approveAreq(key, reworded)),
-    rejectAreq: (key, reason) => areqs.then(a => a.rejectAreq(key, reason)),
-    rewordAreq: (key, patch) => areqs.then(a => a.rewordAreq(key, patch)),
-    managerChanges: conversationId => changes.then(a => a.managerChanges(conversationId)),
-    sessionChanges: sessionId => changes.then(a => a.sessionChanges(sessionId)),
-    needsYou: scope => changes.then(a => a.needsYou(scope)),
-    // A comment on a range (an AREQ's or a diff's) goes to the server's
-    // conversations whenever the server has them, whatever the ledger is.
-    sendToManager: input => conversations.then(a => a.sendToManager!(input)),
-  };
-}
-
 /** One changes client per browser tab, like the home API; the server builds one per render. */
-let sharedApi: ProbedChangesApi | undefined;
+let sharedApi: ChangesApi | undefined;
 
 /**
- * The home page's changes service: the REST client for each group of routes
- * the server has, ux-changes' in-memory client for a group it lacks (named in
- * `mocked()` for the page's banner), and the milestones the Manager's branches
- * change read through the session file route (the Tests and Implementation
- * Details tabs).
+ * The home page's production changes service: the REST client, and the
+ * milestones the Manager's branches change read through the session file
+ * route (the Tests and Implementation Details tabs).
  */
-export function createHomeChangesApi(
-  fetchImpl: (input: string) => Promise<Response>,
-  milestones: MilestoneFileReader,
-): ProbedChangesApi {
+export function createHomeChangesApi(milestones: MilestoneFileReader): ChangesApi {
   if (sharedApi) return sharedApi;
-  const probe = async (path: string) => {
-    // On the server nothing is probed and nothing is called mock: the sidebar
-    // reads only in the browser, and the banner then starts the same on both.
-    if (typeof window === 'undefined') return true;
-    return routeIsPresent(path === AREQ_PROBE ? `${path}${AREQ_PROBE_QUERY}` : path, fetchImpl);
-  };
-  const probed = createProbedChangesApi({
-    http: createLiveChangesApi(),
-    mock: () => createMockChangesApi({ latencyMs: 120 }),
-    probe,
-  });
-  const api: ProbedChangesApi = {
-    ...probed,
-    mocked: probed.mocked,
+  const api: ChangesApi = {
+    ...createLiveChangesApi(),
     milestoneReviews: branches => readMilestoneReviews(branches, milestones),
   };
   if (typeof window !== 'undefined') sharedApi = api;

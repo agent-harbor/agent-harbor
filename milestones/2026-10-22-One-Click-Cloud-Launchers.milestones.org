@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 automatic TLS provisioning (ACME and the internal CA with the _fp_ pin that ah login must verify)
-  :last_updated: 2026-11-18
+  :next_steps: M3 is partially_completed (templates, first-boot UserData and its validation test pass; tofu fmt -check was run but no terraform validate or cfn-lint, and its spec amendment is pending approval). M2 is partially_completed: every check passes, and the only remaining gate is the operator approval of the four pending spec amendments (nginx instead of Caddy; ACME HTTP-01 only with TLS-ALPN-01 dropped; a required ACME contact email; the internal CA specifics and SAN sources), which an agent cannot give. On approval, mark M2 completed, then M3 (AWS and GCP launchers)
+  :last_updated: 2026-11-19
   :current_milestone: M2
   :manager: @fm-mgr
   :executive_summary: Provide 1-click cloud marketplace launchers, pre-baked appliance images, and Terraform/IaC modules for deploying the self-hosted Agent Harbor OSS fleet hub across AWS, GCP, Azure, Hetzner Cloud, DigitalOcean, and Oracle Cloud, with automatic TLS provisioning, persistent /var/lib/ah block storage, and single-use bootstrap-token onboarding via ah login --server.
@@ -145,7 +145,7 @@
     - test_name: nix build .#checks.x86_64-linux.ah-fleet-hub-volume-test, pghub routing and inbox subtests (locally: just test-nixos-fleet-hub-volume)
       file: nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
       description: In the pghub VM a route created and patched over REST is a row of the hub's PostgreSQL (read over the peer-authenticated socket), the per-host /var/lib/ah/db/daemon.sqlite holds no route, the route survives a hub restart and a delete removes the row; and an item published over REST and acknowledged is a row of notifications and notification_deliveries there, the per-host SQLite file holds no inbox row, and the item survives a restart (subtest: the inbox is in PostgreSQL, not in the per-host SQLite file)
-      status: passing (2026-11-18, just test-nixos-fleet-hub-volume with KVM: nixos_test_fleet_hub_appliance_volume passed, including the pghub routing and inbox subtests; the flake check was not built)
+      status: passing (2026-11-18, just test-nixos-fleet-hub-volume with KVM: nixos_test_fleet_hub_appliance_volume passed, including the pghub routing and inbox subtests; the flake check was not built. Re-run 2026-11-18 for the M1 audit recheck: just test-nixos-fleet-hub-volume with KVM on the branch cloud-launchers at f948c49c50c, the tree merged into origin/agents as 4cb10eb6247, plus the uncommitted M2 work, against a debug ah built from that tree: nixos_test_fleet_hub_appliance_volume passed, 21 subtests, the pghub routing and inbox subtests among them; the unmodified first run of the day failed on the new M2 test script, so the passing run is the one after its fixes (see M2). The flake check was not built; final re-run 2026-11-19 on the committed tree cloud-launchers at 53d1ec562db (landed on origin/agents as 5fcbe5d89dd, M1 and M2 together, after the origin/agents merge), clean working copy, debug ah built from it: nixos_test_fleet_hub_appliance_volume passed, pghub routing and inbox subtests included)
 
 *** Implementation Details
     - Keep the plaintext bootstrap token only in tmpfs (=/run/ah-bootstrap/initial-token=, mode =0600=) for =sudo ah server bootstrap-token= inspection and unlink both the tmpfs file and =/var/lib/ah/bootstrap/bootstrap-token.hash= in the redemption transaction.
@@ -181,126 +181,259 @@
 
 ** M2: Automatic TLS provisioning (ACME and IP/tailnet internal CA with fingerprint pinning)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extend =nix/nixos-modules/ah-load-balancer.nix= and first-boot configuration to support =tls_mode = "acme"= (Let's Encrypt HTTP-01 / TLS-ALPN-01 when =AH_PUBLIC_DOMAIN= is set), =tls_mode = "internal-ca"= (auto-generated root CA + IP/hostname SAN leaf certificate when no domain is set), and =tls_mode = "custom"=.
-    - [ ] Embed the internal CA SPKI SHA-256 fingerprint suffix (=_fp_<sha256>=) into the generated bootstrap token when running in =internal-ca= mode, and teach =ah login --bootstrap-token= to verify and pin the server's CA certificate on first connection.
+    - [X] Extend =nix/nixos-modules/ah-load-balancer.nix= and first-boot configuration to support =tls_mode = "acme"= (Let's Encrypt HTTP-01 when a public domain is set; TLS-ALPN-01 is not offered, see Spec Changes), =tls_mode = "internal-ca"= (auto-generated root CA + IP/hostname SAN leaf certificate when no domain is set), and =tls_mode = "custom"=. Implemented as =tls.mode= of the load balancer module and =tls.*= of =ah-fleet-hub.nix=, which selects the mode from its first-boot parameters; the CA is =ah server tls-internal=. Verified by evaluation (below); the ACME path is never exercised against Let's Encrypt, and the internal-CA VM subtests were booted and passed (see Verification).
+    - [X] Embed the internal CA SPKI SHA-256 fingerprint suffix (=_fp_<sha256>=) into the generated bootstrap token when running in =internal-ca= mode (=ah server bootstrap-token --init --tls-ca-cert-file=), and teach =ah login --bootstrap-token= to verify and pin the server's CA certificate on first connection, store it, and reference it from the catalog entry.
 
 *** Verification
     - test_name: test_bootstrap_token_tls_fingerprint_pinning_on_ip_endpoint
       file: crates/ah-cli/tests/login_bootstrap_token_e2e.rs
-      description: ah login against an HTTPS server using an internal-ca certificate succeeds when the _fp_<sha256> suffix matches and fails closed on a mismatched certificate fingerprint
-      status: pending
+      description: ah login against an HTTPS server on an IP address using an internal-ca certificate (real =ah server tls-internal=, real pinned token, real hub behind a TLS front that presents the appliance's chain) succeeds when the _fp_<sha256> suffix matches, stores the CA under certs/<name>.crt and references it from the catalog entry, then verifies later logins and the daemon's self-enrollment over the same HTTPS address; and fails closed, before any HTTP request and with the hub's token unconsumed and the workstation untouched, for an endpoint with another root, a chain without the pinned root, a token with another fingerprint and a malformed pin
+      status: passing (2026-11-19, just test-rust-package-focused ah-cli -E (login_bootstrap_token_e2e, login_api_key_e2e, single_owner_postgres_hub and the lib tests matching tls_pin, tls_internal, server_catalog, bootstrap_token, login::api_key, login::renewal, trust): 152 run, 151 passed. The one failure, enroll::tests::bootstrap_token_file_is_read_trimmed_and_exclusive, aborts with "has overflowed its stack" and is in issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org, so it fails on the unmodified tree too. Run on the final tree)
+    - test_name: first_run_creates_root_and_a_server_certificate_with_ip_and_dns_sans
+      file: crates/ah-rest-server/src/tls_internal.rs
+      description: (with the other tests of that module: the chain ends with the root the fingerprint names, a re-run changes nothing, new SANs re-issue under the same root, a leaf close to expiry is renewed, a root without its key or with another key is refused, invalid SANs write nothing) the internal CA library creates a root and a server certificate with iPAddress and dNSName SANs, private keys 0600 in a 0700 directory
+      status: passing (2026-11-19, just test-rust-package-focused ah-rest-server -E kind(lib) & test(/tls_internal/): 8 passed. Review found the unit tests did not compile (a borrow of a temporary in the test helper leaf_of), and the VM found that the certificates were written 0600 under the unit's UMask=0077 because the file mode passed to open(2) is filtered by the umask; write_private now sets the mode with fchmod, and this test asserts 0644 for the root and the chain)
+    - test_name: the_pinned_root_in_the_chain_verifies_the_server_for_its_ip_and_is_kept
+      file: crates/ah-cli/src/login/tls_pin.rs
+      description: (with a_server_certificate_that_does_not_cover_the_address_is_refused and another_root_is_refused_and_the_system_roots_do_not_help) the pin verifier through real TLS handshakes against a local TLS server
+      status: passing (2026-11-19, in the focused ah-cli run above: all four tls_pin tests passed)
+    - test_name: a_root_ca_file_pins_its_fingerprint_into_the_token
+      file: crates/ah-cli/src/server/bootstrap_token.rs
+      description: --tls-ca-cert-file appends the root's SPKI fingerprint to the token, and an unreadable file stops --init before anything is written (an_unreadable_root_ca_file_stops_the_init_without_an_unpinned_token)
+      status: passing (2026-11-19, in the focused ah-cli run above)
+    - test_name: ca_cert_file_survives_the_catalog_round_trip
+      file: crates/ah-cli/src/server_catalog.rs
+      description: ca_cert_file is written to and read back from the catalog, and a_pinned_ca_is_stored_beside_the_keys_and_the_entry_references_it checks certs/<name>.crt (0600 in a 0700 directory, a name that is not a plain file name refused)
+      status: passing (2026-11-19, in the focused ah-cli run above, with a_pinned_ca_is_stored_beside_the_keys_and_the_entry_references_it)
+    - test_name: nix build .#checks.x86_64-linux.ah-load-balancer-tls-modes-eval-test
+      file: nix/nixos-modules/tests/ah-load-balancer-tls-modes-eval-test.nix
+      description: The load balancer in acme, internal-ca and custom mode (virtual host, ACME certificate or systemd credentials, 308 redirect, OCSP stapling, ordering after the CA unit, evaluation-time refusals) and the fleet hub's selection of the mode from its first-boot parameters, the internal CA unit and the pinned first-boot token, the claimed-hub condition, and the unchanged classic layout (evaluation only, no VM, no ACME server)
+      status: passing (2026-11-18, nix eval --raw .#checks.x86_64-linux.ah-load-balancer-tls-modes-eval-test.EVAL_PROBLEMS, findings empty; two mutations of its expectations were each reported, so it can fail. ah-fleet-hub-volume-eval-test, ah-fleet-hub-alone-eval-test, ah-access-point-inbound-email-eval-test and ah-breakage-ingest-eval-test still evaluate with no findings, and the drvs of ah-load-balancer-test and ah-fleet-hub-volume-test still instantiate; evaluated, not built as a derivation. Re-evaluated 2026-11-19 after the module and test fixes below: ah-load-balancer-tls-modes-eval-test, ah-fleet-hub-volume-eval-test and ah-fleet-hub-alone-eval-test, findings empty)
+    - test_name: nix build .#checks.x86_64-linux.ah-fleet-hub-volume-test, tlshub and tlsclient subtests (locally: just test-nixos-fleet-hub-volume)
+      file: nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
+      description: A NixOS VM boots the hub with tls.enable on a blank volume: the CA and certificate (IP SAN) are created before nginx and the token, the token's fingerprint equals an openssl computation of the root's SPKI, nginx serves the chain (leaf, then root) on 443 and redirects port 80 with 308, the REST listener is not reachable by IP, a second VM's real ah login pins the root, stores it and references it from the catalog, later logins verify through it, a wrong fingerprint is refused, and a reboot after the claim still brings the hub up
+      status: passing (2026-11-19, just test-nixos-fleet-hub-volume with KVM: nixos_test_fleet_hub_appliance_volume passed, 21 subtests including the four internal-ca TLS ones (first boot, nginx chain and 308, ah login pin, reboot after the claim), the earlier volume and pghub subtests, on a locally built debug ah from this tree. The flake check was not built. Booting it found two module and test faults, fixed: after a reboot following the claim ah-fleet-hub.service failed with 226/NAMESPACE because /run/ah-bootstrap no longer existed (ah-hub-first-boot is skipped once the token is redeemed) and ReadWritePaths named it without the - prefix; and the test script had an f-string without placeholders that the nixos-test lint refuses and a systemctl show -p LoadCredential check that prints nothing on this systemd)
 
 *** Implementation Details
-    - Persist the trusted CA certificate under =~/.config/agent-harbor/certs/<server-name>.crt= and reference it in the =[servers.<name>]= catalog entry so all subsequent =ah= CLI and daemon QUIC/REST connections verify TLS cleanly.
+    - Persist the trusted CA certificate under =~/.config/agent-harbor/certs/<server-name>.crt= and reference it in the =[servers.<name>]= catalog entry (=ca_cert_file=, =ServerEntry= in =crates/ah-config-types/src/server.rs=) so later =ah= CLI and daemon REST connections verify TLS cleanly.
+    - The CA library is =ah_rest_server::tls_internal= (rcgen: ECDSA P-256 root, ten years, path length 0; server certificate two years, =serverAuth=; atomic writes; the root is never replaced). =ah server tls-internal= is its command (=--tls-san=, =--discover-sans=, =AH_TLS_SANS=), run by =ah-hub-tls-internal.service= before nginx and the bootstrap token and by a weekly renewal timer that restarts nginx when the certificate changed. nginx reads the certificate as systemd credentials because the files belong to the hub's account.
+    - The pin verifier is =crates/ah-cli/src/login/tls_pin.rs=: a rustls =ServerCertVerifier= that requires a certificate with the pinned SPKI SHA-256 in the presented chain, makes it the only trust anchor for the connection (WebPKI rules for the host or IP the user typed, handshake signatures verified), and records the verified root for =ah login= to store. The hub's chain file ends with the root so no second request is needed.
+    - A catalog =ca_cert_file= is registered, per origin (=url= and every =fallback_urls= address), with =ah_rest_client::trust= when the CLI loads the catalog (=server_catalog::load_catalog=) and when the daemon parses it (=ah_server::server_pool::parse_valid_catalog=); =RestClient= trusts it besides the system roots and keeps it across rebuilds of its HTTP transport. The session exchange, the session refresh and the fleet self-enroll mint use =trust::client_builder=.
+    - Known limits. (1) Only those clients trust =ca_cert_file=: the many other =reqwest= clients in the CLI and daemon (vault sync transport, health probes, the MCP connector, the attach tunnels and others) do not read the catalog's CA, so a hub with an internal CA is fully usable for login, the REST commands built on =RestClient=, the daemon's upstream pool and self-enrollment, but those other paths need the system store or follow-up work. The fleet QUIC connection never needed it: it authenticates with the hub's SVID CA. (2) The ACME path is verified by evaluating its NixOS wiring only; nothing contacts Let's Encrypt, and no ACME test CA (pebble) was added. (3) The mode is an option of the NixOS module, so a launcher maps =AH_PUBLIC_DOMAIN=, =AH_ACME_EMAIL= and the certificate parameters onto =tls.publicDomain=, =tls.acmeEmail= and =tls.custom=; that mapping is M3's. (4) The public address a cloud NATs to an instance is on no interface; the launcher passes it as =tls.internalCa.extraSans= or =AH_TLS_SANS=.
+    - Found by checking the work, not by the first implementation: (1) the unit tests of =tls_internal.rs= did not compile; (2) =write_private= created certificates through =OpenOptionsExt::mode=, which the unit's =UMask=0077= filters, so the root CA certificate was 0600 on the appliance (now =fchmod=); (3) =ah-fleet-hub.service= named =/run/ah-bootstrap= in =ReadWritePaths= without =-=, so a reboot after the claim (when the first-boot unit is skipped and /run is empty) failed with 226/NAMESPACE.
+    - Found while wiring the first boot: =ah-hub-first-boot.service= re-ran =--init= on every boot and =--init= refuses a claimed hub, so a reboot after the claim failed the unit the hub requires. The unit now has =ConditionPathExists=!<state>/bootstrap/redeemed.marker= (checked by the evaluation test; the VM subtest boots a claimed hub again).
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Automatic TLS Provisioning (Mode selection, Mode 1, Mode 2, Mode 3); Initial Admin Bootstrap Token (CLI & WebUI Redemption steps 1 and 4)
+      summary: Adds the mode selection (custom files, else a public domain, else the internal CA, an option of the hub's NixOS module that a launcher fills); names nginx, not Caddy, as the proxy and port 3001 as the loopback listener; makes the ACME contact email required and drops TLS-ALPN-01 (the NixOS ACME module registers only with an email and validates by HTTP-01); specifies the internal CA (ah-hub-tls-internal.service, the files it keeps, the chain that ends with the root, two-year server certificates renewed weekly, the SAN sources) and the custom mode's credentials; specifies the pin verification (the pinned certificate in the presented chain is the sole trust anchor for the address given, fail closed before the token is sent, the CA stored under certs/<name>.crt and referenced as ca_cert_file) and removes the "until M2" refusal of pinned tokens.
+      commits: pending
+      approval: pending
+    - spec: specs/CLI/server.md
+      sections: ah server bootstrap-token (--tls-ca-cert-file); ah server tls-internal (new)
+      summary: Adds --tls-ca-cert-file to ah server bootstrap-token --init, and specifies ah server tls-internal (files, key and validity parameters, idempotence and renewal, SAN sources, never replacing a root).
+      commits: pending
+      approval: pending
+    - spec: specs/CLI/login.md
+      sections: Claiming a new hub
+      summary: Specifies the pin verification of a token with a _fp_ suffix (sole trust anchor, fail closed before any request, nothing written on refusal) and that the verified CA is stored and referenced in the catalog entry.
+      commits: pending
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: Connected REST Servers ([servers.<name>]) catalog keys
+      summary: Adds the optional ca_cert_file key of a [servers.<name>] entry: a PEM CA trusted for that server's HTTPS in addition to the system roots, registered when the CLI loads the catalog and the daemon reads it.
+      commits: pending
+      approval: pending
 
 *** Key Source Files
     - nix/nixos-modules/ah-load-balancer.nix
-    - crates/ah-rest-client/src/lib.rs
-    - crates/ah-cli/src/main.rs
+    - nix/nixos-modules/ah-fleet-hub.nix
+    - nix/nixos-modules/tests/ah-load-balancer-tls-modes-eval-test.nix
+    - nix/nixos-modules/tests/ah-fleet-hub-volume-test.nix
+    - crates/ah-rest-server/src/tls_internal.rs
+    - crates/ah-cli/src/server/tls_internal.rs
+    - crates/ah-cli/src/server/bootstrap_token.rs
+    - crates/ah-cli/src/login/tls_pin.rs
+    - crates/ah-cli/src/login/bootstrap_token.rs
+    - crates/ah-cli/src/server_catalog.rs
+    - crates/ah-rest-client/src/trust.rs
+    - crates/ah-rest-client/src/client.rs
+    - crates/ah-config-types/src/server.rs
+    - crates/ah-cli/tests/login_bootstrap_token_e2e.rs
 
 ** M3: AWS (AMI + CloudFormation Quick-Create + Terraform) and GCP (GCE Image + Deployment Manager + Terraform) launchers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author =packaging/cloud-launchers/aws/cloudformation.yaml= and =packaging/cloud-launchers/terraform/aws/= provisioning an EC2 instance (IMDSv2 required), retained KMS-encrypted GP3 EBS volume at =/var/lib/ah=, Security Group (TCP 22/80/443, UDP 9443), and first-boot =BootstrapPayload= UserData.
-    - [ ] Author =packaging/cloud-launchers/gcp/deployment.yaml= and =packaging/cloud-launchers/terraform/gcp/= provisioning a Shielded GCE VM, retained Persistent Disk at =/var/lib/ah=, and VPC firewall rules.
-    - [ ] Add image-mapping and first-boot UserData validation tests for the AWS and GCP OSS Hub launcher templates.
+    - [X] Author =packaging/cloud-launchers/aws/cloudformation.yaml= and =packaging/cloud-launchers/terraform/aws/= provisioning an EC2 instance (IMDSv2 required), retained KMS-encrypted GP3 EBS volume at =/var/lib/ah=, Security Group (TCP 22/80/443, UDP 9443), and first-boot =BootstrapPayload= UserData.
+    - [X] Author =packaging/cloud-launchers/gcp/deployment.yaml= and =packaging/cloud-launchers/terraform/gcp/= provisioning a Shielded GCE VM, retained Persistent Disk at =/var/lib/ah=, and VPC firewall rules.
+    - [X] Add image-mapping and first-boot UserData validation tests for the AWS and GCP OSS Hub launcher templates.
 
 *** Verification
     - test_name: test_aws_and_gcp_cloud_launcher_templates_validate
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: AWS CloudFormation, AWS Terraform, GCP Deployment Manager, and GCP Terraform templates parse cleanly, enforce IMDSv2/Shielded-VM, retain the /var/lib/ah volume, and render valid first-boot payloads
-      status: pending
+      status: passing (2026-11-19, just test-rust-package-focused ah-cloud-bootstrap: 35 tests run, 35 passed, including this test, the five launcher unit tests and two refusal tests in the same file; cargo clippy -p ah-cloud-bootstrap --all-targets -D warnings clean. Real YAML (serde_yaml) and HCL (hcl-rs) parsers, the templates compared with the crate-rendered UserData, UserData 1-2 KiB. Mutation check by review agent: HttpTokens optional (CloudFormation), http_tokens optional (Terraform), enable_secure_boot false (GCP Terraform), UDP 9443 changed to 9444 (AWS Terraform and Deployment Manager) and the KMS key's UpdateReplacePolicy changed to Delete each make it fail (the key's was undetected until an assertion was added), templates restored byte for byte. Also run: opentofu 1.11.14 from the nix store, tofu fmt -check on both modules, clean. NOT run: terraform validate and cfn-lint, see Known limits)
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Provider-Specific 1-Click Launchers (AWS and GCP provisioned resources and image mapping); First-boot UserData (AWS and GCP) (new)
+      summary: Adds the launcher image mapping (AWS AMI through the public SSM parameter /agent-harbor/oss-hub/ami/<arch>/latest, GCE image families agent-harbor-oss-hub and agent-harbor-oss-hub-arm64 because a family holds one architecture, image project agent-harbor-images provisional); makes the Elastic IP always allocated (AWS) and a static address reserved (GCP) because the internal-CA certificate must cover the public address; makes the GCP data disk zonal instead of regional and states that Deployment Manager cannot retain one resource (--delete-policy=ABANDON, Terraform prevent_destroy); and specifies the first-boot UserData (the hub's own BootstrapPayload over loopback with instance-identity enrollment, /etc/ah/hub-tls.env, /etc/ah/hub-launcher.env carrying the TLS stack parameters, fs_setup of the ah-data volume, value validation) with the document the crate renders as the reference.
+      commits: pending
+      approval: pending
 
 *** Implementation Details
     - Reuse =crates/ah-cloud-bootstrap= to validate that rendered UserData stays well below AWS's 16 KiB ceiling.
 
+    - The launchers map onto the M2 NixOS TLS options through ONE function, =LauncherParams::nixos_tls_options= (=crates/ah-cloud-bootstrap/src/launcher.rs=), plus =LauncherParams::validate=; the templates carry the stack parameters as =AH_TLS_MODE=, =AH_PUBLIC_DOMAIN=, =AH_ACME_EMAIL=, =AH_TLS_SANS= and the custom certificate paths in the first-boot files. Four M2 spec amendments (nginx, ACME HTTP-01 only, a required ACME email, the internal-CA specifics and SAN sources) are still =approval: pending=, so this mapping is provisional: if they change, that function and =validate= are what change (the templates carry the names of the parameters, not of NixOS options).
+    - Known limits. (1) Nothing here was run against a cloud, and no =terraform validate= or =cfn-lint= result is claimed by the test: =terraform= and =cfn-lint= are not in the dev shell, and =terraform validate= needs provider plugins. The templates are verified by real YAML and HCL parsers plus structural assertions and the UserData comparison. (2) Applying =/etc/ah/hub-launcher.env= to the NixOS options on first boot is image work that does not exist yet (the module's options are fixed at build time); only the launcher's half of the contract is delivered. (3) Operator certificates are paths only; fetching them from a cloud secret (an ARN) is not implemented. (4) Whether Deployment Manager resolves =$(ref...)= inside the multi-line =user-data= string, and whether the NixOS AMI exposes the =/dev/sdf= attachment as a symlink on Nitro instances (cloud-init =fs_setup= needs it), is unverified offline. (5) The image names (SSM parameter paths, the =agent-harbor-images= project) are provisional until the image pipeline publishes them.
+
 *** Key Source Files
     - crates/ah-cloud-bootstrap/src/lib.rs
+    - crates/ah-cloud-bootstrap/src/launcher.rs
+    - packaging/cloud-launchers/aws/cloudformation.yaml
+    - packaging/cloud-launchers/gcp/deployment.yaml
+    - packaging/cloud-launchers/terraform/aws/
+    - packaging/cloud-launchers/terraform/gcp/
     - crates/ah-cloud-vm/src/aws.rs
     - crates/ah-cloud-vm/src/gcp.rs
 
 ** M4: Microsoft Azure (ARM/Bicep Deploy-to-Azure + Terraform) and Oracle Cloud (OCI Resource Manager Stack) launchers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author =packaging/cloud-launchers/azure/main.bicep=, compiled =packaging/cloud-launchers/azure/azuredeploy.json=, and =packaging/cloud-launchers/terraform/azure/= provisioning a Trusted Launch Linux VM, Premium LRS Managed Disk at =/var/lib/ah=, NSG, and Public IP.
-    - [ ] Author =packaging/cloud-launchers/oci/main.tf=, =packaging/cloud-launchers/oci/schema.yaml=, and =packaging/cloud-launchers/terraform/oci/= supporting both =VM.Standard.A1.Flex= (=arm64= Always Free compatible) and =VM.Standard.E4.Flex= (=x86_64=) with an attached Block Volume at =/var/lib/ah=.
+    - [X] Author =packaging/cloud-launchers/azure/main.bicep=, compiled =packaging/cloud-launchers/azure/azuredeploy.json=, and =packaging/cloud-launchers/terraform/azure/= provisioning a Trusted Launch Linux VM, Premium LRS Managed Disk at =/var/lib/ah=, NSG, and Public IP.
+    - [X] Author =packaging/cloud-launchers/oci/main.tf=, =packaging/cloud-launchers/oci/schema.yaml=, and =packaging/cloud-launchers/terraform/oci/= supporting both =VM.Standard.A1.Flex= (=arm64= Always Free compatible) and =VM.Standard.E4.Flex= (=x86_64=) with an attached Block Volume at =/var/lib/ah=.
 
 *** Verification
     - test_name: test_azure_and_oci_cloud_launcher_templates_validate
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: Azure ARM/Bicep and OCI Resource Manager stack templates validate schema invariants, persistent disk attachment at /var/lib/ah, and security rules for TCP 80/443 and UDP 9443
-      status: pending
+      status: passing (2026-11-19, just test-rust-package-focused ah-cloud-bootstrap, as a capped systemd-run --user unit: 37 tests run, 37 passed, including this test, test_aws_and_gcp_cloud_launcher_templates_validate and the launcher unit test azure_and_oci_launchers_are_mapped. The test uses real JSON (serde_json), YAML (serde_yaml) and HCL (hcl-rs) parsers and structural assertions; Azure customData and the Azure and OCI user-data templates are compared with the crate-rendered document in two scenarios; UserData under 4 KiB. Review found and fixed one defect the test had not covered: the Bicep denylist rejected '=' in the SSH key, which refused ECDSA keys (base64 padding); the key now has its own denylist, asserted by the test. Mutation check by the reviewer: the OCI security list's UDP 9443 changed to 9444 failed this test, restored. opentofu tofu fmt -check -recursive on packaging/cloud-launchers was reported clean by the implementer. NOT run: bicep build (CLI unavailable; azuredeploy.json hand-generated), terraform validate, ARM what-if, Resource Manager validation, any deployment to Azure or OCI; see Implementation Notes)
 
 *** Implementation Details
     - Provide =schema.yaml= in =packaging/cloud-launchers/oci/= so the OCI Console renders human-friendly dropdowns for shape, compartment, SSH public key, and optional public domain.
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Provider-Specific 1-Click Launchers (3. Microsoft Azure, 6. Oracle Cloud Infrastructure); First-boot UserData (heading and instance-identity methods)
+      summary: Azure: the compiled template is azuredeploy.json (was main.json); the gallery has two image definitions (AgentHarborOssHub, AgentHarborOssHub-arm64) because one holds one architecture; the admin account is azureuser because Azure reserves admin; the data disk is its own Premium_LRS disk attached at LUN 0 with deleteOption Detach (retained when the VM is deleted, lost with the resource group; Terraform prevent_destroy) and appears as /dev/disk/azure/scsi1/lun0; the first-boot document is customData; the Bicep template rejects unsafe characters with a denylist because Bicep has no pattern constraint. OCI: stack.zip is main.tf and schema.yaml plus a copy of terraform/oci as module/ (the resources live once, in the module); E4.Flex is the default; the image is looked up by display name or given as an OCID; the volume attaches paravirtualized at /dev/oracleoci/oraclevdb with prevent_destroy; OCI assigns the public address after launch, so it cannot lead AH_TLS_SANS and the certificate covers it only when listed in tls_extra_sans. First-boot UserData now names Azure and OCI and iid_azure / iid_oci.
+      commits: pending
+      approval: pending (the Azure and OCI amendments await human approval; M4 stays partially_completed until they are approved and the templates are validated with the real tools or on the real clouds)
+
+*** Implementation Notes
+    - =LauncherParams= gained Azure and OCI: =bootstrap_payload= (=iid_azure=, =iid_oci=), =default_data_volume_device= (=/dev/disk/azure/scsi1/lun0=, =/dev/oracleoci/oraclevdb=) and four =LAUNCHER_IMAGES= rows; =launcher.rs= has a unit test for them. The Azure and OCI Terraform user-data templates are the GCP one with the method and device changed; Azure =customData= and OCI =user_data= are =base64encode(templatefile(...))=.
+    - The Bicep CLI is not available offline (the nixpkgs =bicep= needs a from-source dotnet build, which was cancelled), so =azuredeploy.json= was generated by hand from =main.bicep= (a throwaway script embedding the Bicep document verbatim), NOT compiled. The test checks the two agree: the same parameters, the byte-identical embedded document, the same substitution chain and the same security rules; recompiling with =bicep build main.bicep --outfile azuredeploy.json= is the first thing to do where the CLI exists.
+    - Known limits. (1) Nothing was run against Azure or OCI; no =terraform validate=, =bicep build=, ARM what-if or Resource Manager validation result is claimed (the test uses real JSON, YAML and HCL parsers and structural assertions only; =tofu fmt -check= on the three Terraform trees is the only tool run). (2) The Bicep restricted-charset guard relies on =if= evaluating only the taken branch and on =int()= of a non-number failing the deployment; this is unverified against Azure. (3) =oci/main.tf= is the stack root and references =./module=; no script builds =stack.zip= (the release pipeline, M6, does), so =oci/= alone does not =terraform validate=. (4) The data disk and volume attach after the VM or instance exists in the Terraform modules (and OCI's attachment is a separate resource in any case), so cloud-init's =fs_setup= may run before the device appears; as on AWS, that ordering is image work. (5) Image names (gallery =agent-harbor-images=, the OCI custom image names) are provisional. (6) Azure =customData= needs the image's provisioning agent or cloud-init to read it; the NixOS image does not exist yet.
 
 *** Key Source Files
     - crates/ah-cloud-vm/src/azure.rs
     - crates/ah-cloud-vm/src/oci.rs
     - crates/ah-cloud-bootstrap/src/platforms.rs
+    - crates/ah-cloud-bootstrap/src/launcher.rs
+    - crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+    - packaging/cloud-launchers/azure/
+    - packaging/cloud-launchers/oci/
+    - packaging/cloud-launchers/terraform/azure/
+    - packaging/cloud-launchers/terraform/oci/
 
 ** M5: Hetzner Cloud (cloud-init + Terraform) and DigitalOcean (1-Click Droplet image + Terraform) launchers
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Author =packaging/cloud-launchers/hetzner/cloud-init.yaml=, =packaging/cloud-launchers/hetzner/launch-hcloud.sh=, and =packaging/cloud-launchers/terraform/hetzner/= for =cpx21= (=x86_64=) and =cax21= (=arm64=) servers with an attached Hetzner Volume at =/var/lib/ah=.
-    - [ ] Author =packaging/cloud-launchers/digitalocean/packer.pkr.hcl= and =packaging/cloud-launchers/terraform/digitalocean/= for DigitalOcean 1-Click Droplets with an attached Block Storage Volume at =/var/lib/ah= and interactive SSH MOTD onboarding instructions.
+    - [X] Author =packaging/cloud-launchers/hetzner/cloud-init.yaml=, =packaging/cloud-launchers/hetzner/launch-hcloud.sh=, and =packaging/cloud-launchers/terraform/hetzner/= for =cpx21= (=x86_64=) and =cax21= (=arm64=) servers with an attached Hetzner Volume at =/var/lib/ah=.
+    - [X] Author =packaging/cloud-launchers/digitalocean/packer.pkr.hcl= and =packaging/cloud-launchers/terraform/digitalocean/= for DigitalOcean 1-Click Droplets with an attached Block Storage Volume at =/var/lib/ah= and interactive SSH MOTD onboarding instructions.
 
 *** Verification
     - test_name: test_hetzner_and_digitalocean_cloud_launcher_templates_validate
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: Hetzner cloud-init/Terraform and DigitalOcean Packer/Terraform definitions validate cleanly and mount the attached block volume at /var/lib/ah before starting ah-fleet-hub
-      status: pending
+      status: passed locally (2026-11-19), partially verified. Ran: CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cloud-bootstrap in a capped systemd-run unit, exit 0, all tests of the crate passing, including test_hetzner_and_digitalocean_cloud_launcher_templates_validate and the launcher unit test hetzner_and_digitalocean_launchers_are_mapped. The first run failed twice on real defects, both fixed: assertions looked for the substrings fs_setup and --automount, which the embedded script and launch-hcloud.sh mention in comments (now the key "\nfs_setup:" and comment-stripped lines); rustfmt reflowed the never-formatted test file; the commit hooks (shfmt, addlicense) reflowed the shell scripts and inserted an SPDX header ahead of =#cloud-config= (which cloud-init would not accept), so the header now follows that first line and the embedded script copies were regenerated and the test re-run green. Mutation check: setting prevent_destroy = false on the Hetzner Volume made the test fail ("data volume survives terraform destroy"); the file was restored byte for byte (same SHA-256). Also run: tofu fmt -check -recursive on packaging/cloud-launchers (opentofu 1.10.9, clean) and shellcheck 0.11.0 on the three shell scripts (clean, the MOTD scripts with -s sh). NOT run: terraform validate, packer validate, cloud-init schema validation, hcloud, any cloud resource, the mount script against a real block device; hcloud flag spellings and provider attributes are from memory (see Known limits)
 
 *** Implementation Details
     - Include a systemd mount generator (=ah-hub-volume-mount.service=) that discovers the attached volume by filesystem label =ah-data= (or provider device symlink under =/dev/disk/by-id/=) and formats it only when no filesystem signature exists.
+
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Provider-Specific 1-Click Launchers (4. Hetzner Cloud, 5. DigitalOcean); First-boot UserData (heading, enrollment method, data-volume file system, size)
+      summary: Hetzner and DigitalOcean have no signed instance identity, so their first-boot BootstrapPayload names jwt_token (the only method their platforms allow) with no token and the hub enrolls itself over loopback. They also name no volume device in advance, so the document has no fs_setup: it writes the shared ah-hub-volume-mount.sh and ah-hub-volume-mount.service (the provider's by-id glob, scsi-0HC_Volume_* or scsi-0DO_Volume_*, found by label ah-data first) and enables the unit with runcmd; the document is under 12 KiB there, not 4 KiB. Hetzner: the image is the newest snapshot by label (agent-harbor-image=oss-hub-<arch>) because snapshots have no names; a primary IPv4 is created first so the public address leads AH_TLS_SANS and outlives the server; the Volume is neither automounted nor formatted by Hetzner. DigitalOcean: x86_64 only; the image builds from an Ubuntu LTS plus the release .deb (SHA-256 pinned) rather than a Nix image builder; a Reserved IP leads AH_TLS_SANS; explicit outbound firewall rules; the MOTD and a login prompt carry the onboarding instructions.
+      commits: see the two M5 commits (packaging templates; crate code, test, milestone, spec)
+      approval: pending (the Hetzner and DigitalOcean amendments await human approval; M5 stays partially_completed until they are approved, the verification test has been run, and the templates are validated with the real tools or on the real clouds)
+
+*** Implementation Notes
+    - =launcher.rs= maps Hetzner (=cpx21=, =cax21=) and DigitalOcean (=s-2vcpu-4gb=, x86_64 only) in =LAUNCHER_IMAGES=; =data_volume_discovery_glob=, =volume_mount_unit=, =VOLUME_MOUNT_SCRIPT= (an =include_str!= of =packaging/cloud-launchers/common/ah-hub-volume-mount.sh=, the one source) and =VOLUME_MOUNT_UNIT_TEMPLATE= replace =fs_setup= for those two platforms; =default_data_volume_device= returns none for them. A unit test covers the mapping. The cloud-init, both =.tftpl= files and the Packer image carry copies that the test compares byte for byte with the crate's.
+    - The script contains no dollar-brace sequence (Terraform would read it as an interpolation) and moves a cloud-init-written =/var/lib/ah/bootstrap.json= onto the volume before mounting (a mount would hide it), unless the volume already holds one.
+    - Known limits. (1) Nothing was run against Hetzner or DigitalOcean and no =terraform validate=, =packer validate=, =cloud-init schema= or =hcloud= result is claimed; the test uses real YAML and HCL parsers, structural assertions, the =.tftpl= comparison, and runs =launch-hcloud.sh --dry-run= (no =hcloud= command). (2) The mount script has never run against a block device; only static assertions (one =mkfs.ext4=, guarded by the blkid "nothing found" status) cover the "format only when blank" rule. (3) =hcloud= flag spellings (=primary-ip create --location=, =--auto-delete=false=, =describe -o format={{.IP}}=, =image list --architecture=) and the provider attributes (=hcloud_primary_ip.location=, =hcloud_server.public_net.ipv4=) are written from memory and unverified; the hcloud provider is pinned only as ">= 1.54". (4) Writing the unit to =/etc/systemd/system= with cloud-init is unverified on NixOS, where that directory is generated. (5) The Terraform modules attach the Hetzner Volume after the server exists (and cloud-init finishes) so the script waits up to three minutes for it; the hcloud script attaches it at creation. (6) Image names and labels, the DigitalOcean Marketplace slug and the release package URL are provisional until the image pipeline publishes them; the DO image installs a =.deb= whose existence and unit names are unconfirmed. (7) The hub's first-boot unit that mints the loopback credential for the =jwt_token= payload is image work not done here.
 
 *** Key Source Files
     - crates/ah-cloud-vm/src/hetzner.rs
     - crates/ah-cloud-vm/src/digitalocean.rs
     - packaging/systemd/ah-bootstrap.service
+    - crates/ah-cloud-bootstrap/src/launcher.rs
+    - crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+    - packaging/cloud-launchers/common/
+    - packaging/cloud-launchers/hetzner/
+    - packaging/cloud-launchers/digitalocean/
+    - packaging/cloud-launchers/terraform/hetzner/
+    - packaging/cloud-launchers/terraform/digitalocean/
 
 ** M6: Release pipeline image publishing and documentation 1-click launch buttons
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3, M4, M5
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Add Nix and CI release jobs that build and publish the OSS Hub appliance images (`x86_64` and `arm64`) and package the OCI stack archive (`stack.zip`) and CloudFormation template on tagged releases.
-    - [ ] Add 1-Click Cloud Launcher buttons and Terraform quickstart snippets for AWS, GCP, Azure, Hetzner, DigitalOcean, and OCI to the self-hosted deployment documentation and =README.md=.
+    - [ ] Add Nix and CI release jobs that build and publish the OSS Hub appliance images (`x86_64` and `arm64`) and package the OCI stack archive (`stack.zip`) and CloudFormation template on tagged releases. PARTIAL: the packaging half exists (=.github/workflows/cloud-launcher-release.yml= and =packaging/cloud-launchers/release/build_release_artifacts.py= assemble =stack.zip=, the templates, =image-manifest.json= and =SHA256SUMS= on a tag, and print a per-provider image publication plan); building and publishing the images does not (see Implementation Notes), so this stays unticked.
+    - [X] Add 1-Click Cloud Launcher buttons and Terraform quickstart snippets for AWS, GCP, Azure, Hetzner, DigitalOcean, and OCI to the self-hosted deployment documentation and =README.md=.
 
 *** Verification
     - test_name: test_cloud_launcher_release_manifest_and_doc_links
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: All six provider launcher entrypoints referenced by documentation exist under packaging/cloud-launchers/ and match the published release artifact manifest schema
-      status: pending
+      status: passed locally (2026-11-19), partially verified. Ran: CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cloud-bootstrap in a capped systemd-run --user unit: 40 tests run, 40 passed, including this test. The test runs the release scripts for real into temp dirs (python3 -I build_release_artifacts.py: committed image-manifest.json equals the generated =unreleased= manifest; manifest rows equal LAUNCHER_IMAGES and each provider's templates mention the image; a full assembly for a tag gives the artifacts, a byte-reproducible stack.zip listed and extracted with Python zipfile and equal to oci/ plus terraform/oci as module/, matching SHA256SUMS, five bad tags refused with nothing written; publish-images.sh --dry-run prints a plan for each of the 11 images and refuses without --dry-run, a bad tag or arch, an unknown provider and DigitalOcean arm64), parses the workflow (tags v*, no pull_request, read-only token, no secrets, default runner class, the plan loop covers exactly the image table), resolves every relative link of README.md and the guide, checks the buttons load only release artifacts and are marked provisional, and checks each guide quickstart names its module's required variables. Mutation checks: the manifest's t3.medium changed to t3.large failed it (stale manifest); the README's CloudFormation link changed to a missing file failed it (link target does not exist); both restored (manifest sha256 verified). Also run: actionlint 1.7.12 on the workflow, clean. The first run failed to compile (a bool index on serde_yaml) and then on two real defects (an Azure template that names the arm64 image only in a description; publish-images.sh printing a plan header before refusing an unknown provider), all fixed. Independent review rerun (2026-11-19, reviewer): the same command again, 40/40 passed; actionlint 1.7.12 clean; shellcheck 0.11.0 clean on publish-images.sh; =tofu fmt -check -recursive packaging/cloud-launchers= clean; the committed image-manifest.json equals a fresh =--tag unreleased --manifest-only= run byte for byte and two full assemblies for v1.2.3 are identical (stack.zip included). Review defect fixed: the workflow ran eleven matrix jobs (eleven runner slots) to print eleven short plans; it is now one job with a loop, and the test checks the loop lists each LAUNCHER_IMAGES row once (mutation: dropping hetzner:arm64 from the loop failed it, restored byte for byte). The duplicated Key Source Files heading is removed. NOT run: rustfmt or clippy (not on PATH here; the commit hooks reflow), any workflow on a runner, any cloud, nothing published; see Implementation Notes
 
 *** Implementation Details
     - Pin AMI/image IDs per release tag in a generated =packaging/cloud-launchers/image-manifest.json= consumed by the CloudFormation, ARM, and Terraform module defaults.
 
+*** Spec Changes
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Release Pipeline & Documentation (new)
+      summary: Adds the release pipeline section: the artifacts a release tag assembles (reproducible stack.zip, verbatim template copies, SHA256SUMS), the image-manifest.json schema (=agent-harbor.cloud-launchers.image-manifest.v1=, one row per provider and architecture mirroring LAUNCHER_IMAGES, image ids null until published, the committed copy is the generated =unreleased= manifest), that image building and publishing is an external step (=publish-images.sh --dry-run= only prints the plan), that the templates are NOT yet consuming the manifest's ids (they keep resolving images by name, which departs from this milestone's Implementation Details), and the documentation links (provisional until a release exists; Launch Stack needs the template on S3).
+      commits: pending
+      approval: pending (the amendment awaits human approval; M6 stays partially_completed until it is approved and the external steps below are done)
+
+*** Implementation Notes
+    - Files: =packaging/cloud-launchers/release/build_release_artifacts.py= (stdlib Python, offline; assembles into --out; =--manifest-only=), =packaging/cloud-launchers/release/publish-images.sh= (prints a plan, only =--dry-run=), =packaging/cloud-launchers/image-manifest.json= (generated), =.github/workflows/cloud-launcher-release.yml= (tags =v*= and manual dispatch with a tag; two light jobs (assemble; print the eleven image plans in one loop) on =[self-hosted, linux, x64]=, read-only token, no secrets, no pull-request trigger; uploads a workflow artifact, attaches nothing to a release), =docs/guides/self-hosted-cloud-launchers.md= and the README "Way 3" section (launch links and Terraform quickstarts).
+    - EXTERNAL steps (not done, each needs a decision, a credential or a real cloud; print as BLOCKED): (1) a Nix derivation that builds the OSS Hub appliance image for =x86_64= and =arm64= (the NixOS module exists, no image output does; =nix/sc27-base-images.nix= builds the unrelated base image), and the release job that runs it; (2) credentials and a protected environment for each cloud's image publication (AWS import-image and the SSM parameter =/agent-harbor/oss-hub/ami/<arch>/latest=, GCP image project =agent-harbor-images=, Azure Community Gallery =agent-harbor-images=, OCI custom images, Hetzner snapshots, the DigitalOcean Packer build); (3) the DigitalOcean Marketplace vendor submission and review; (4) the AWS Marketplace/Community AMI sharing and the GCP image IAM binding; (5) mirroring =cloudformation.yaml= to a public S3 bucket (Launch Stack requires S3) and attaching the artifacts to the GitHub release (=publish-release.yml= owns release uploads); (6) a human running the workflow on a real tag; (7) feeding the published image ids back into =image-manifest.json= and into the template defaults (CloudFormation, ARM, Terraform), which this milestone's Implementation Details ask for and which is not implemented; (8) the human approval of the Spec Changes above.
+    - The commands in =publish-images.sh= are written from memory of each provider CLI and have not been run (=hcloud-upload-image= is a separate tool; the Azure VHD and the AWS =AMI_ID= variables are placeholders of the real steps in between).
+    - Known limits. (1) Nothing ran on a GitHub runner: the workflow is checked by =actionlint= 1.7.12 from the nix store (clean) and by the test's YAML parse. (2) =stack.zip= is checked by listing and extracting it with Python's =zipfile=, not by Resource Manager. (3) The launch URLs (=releases/latest/download/...=, Cloud Shell, Azure =templateUri=, OCI =zipUrl=) are the documented console formats written from memory and none was followed. (4) The manifest's =ref= rows are duplicated in the Python generator and =LAUNCHER_IMAGES=; the test compares them, it does not remove the duplication.
+
 *** Key Source Files
     - nix/sc27-base-images.nix
     - README.md
+    - docs/guides/self-hosted-cloud-launchers.md
     - specs/One-Click-Cloud-Launchers.md
+    - .github/workflows/cloud-launcher-release.yml
+    - packaging/cloud-launchers/release/
+    - packaging/cloud-launchers/image-manifest.json
+    - crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs

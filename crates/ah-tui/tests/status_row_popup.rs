@@ -6,13 +6,12 @@
 //! status-row popup in every view that opens it.
 //!
 //! One table of cases runs over every (view, popup) pair: the context
-//! breakdown, the cost popup and a contributed widget's panel popup, each in
-//! the live recorder's native view, its Agent Activity view and the `.ahr`
-//! replay viewer (`ViewerContextBreakdown`), and the version popup (M15) in
-//! the live recorder's two views. The replay viewer has no leader-mode row,
-//! so how it opens the version popup is still open
-//! (`specs/Session-Viewer-Status-Bar.md` § Open questions, question 3) and
-//! that pair is not in the table. The account popup does not exist yet (M7).
+//! breakdown, the cost popup, a contributed widget's panel popup and the
+//! version popup, each in the live recorder's native view, its Agent
+//! Activity view and the `.ahr` replay viewer (`ReplayViewer`, whose leader
+//! and leader-mode row open the version popup:
+//! `specs/ah-agent-record.md` §6.0.5 LRK-AREQ9). The account popup does not
+//! exist yet (M7).
 //! Each case builds its own view,
 //! opens the popup through its real routes (a click on its segment, its
 //! leader follower, the command palette), draws it on ratatui's
@@ -24,8 +23,8 @@
 //!
 //! The production chain runs end to end: the views are the real
 //! `SwitchableSession` the live recorder builds
-//! (`SwitchableSession::for_live_recording`) and the real replay viewer's
-//! status row, fed usage records as the recorder feeds them (the replay
+//! (`SwitchableSession::for_live_recording`) and the real replay viewer
+//! with its key and mouse routing, fed usage records as the recorder feeds them (the replay
 //! viewer reads them from a real `.ahr` recording), and the panel popup's
 //! widget comes from the real plugin host (`PluginHostSupervisor` running
 //! `js-libs/plugin-host` with the `ci-status` fixture plugin) through the
@@ -61,7 +60,6 @@ use ah_recorder::TerminalState;
 use ah_rest_api_contract::{SessionEvent, SessionLlmUsageEvent, TokenUsage};
 use ah_rest_server::plugin_frames::routes;
 use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
-use ah_tui::ViewerContextBreakdown;
 use ah_tui::live_mouse::{AgentMouseEncoding, AgentMouseMode, AgentMouseTracking};
 use ah_tui::settings::Settings;
 use ah_tui::status_widgets::StatusWidgetHost;
@@ -79,6 +77,7 @@ use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ah_tui::view_model::version_popup::{LocalVersion, VersionSources};
+use ah_tui::{ReplayKeyOutcome, ReplayViewer};
 use axum::Router;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -146,7 +145,7 @@ enum View {
     LiveNative,
     /// The live recorder's Agent Activity view.
     LiveActivity,
-    /// The `.ahr` replay viewer's status row (`ViewerContextBreakdown`).
+    /// The `.ahr` replay viewer (`ReplayViewer`).
     Replay,
 }
 
@@ -161,12 +160,6 @@ enum Popup {
 }
 
 const POPUPS: [Popup; 4] = [Popup::Context, Popup::Cost, Popup::Panel, Popup::Version];
-
-/// Whether `view` opens `popup`: the replay viewer has no leader-mode row,
-/// so it does not open the version popup yet (§ Open questions, question 3).
-fn opens(view: View, popup: Popup) -> bool {
-    !(view == View::Replay && popup == Popup::Version)
-}
 
 impl Popup {
     /// The title the spec gives it (the panel's from its manifest).
@@ -568,7 +561,7 @@ const TRACKING: AgentMouseTracking = AgentMouseTracking {
 /// One view under test.
 struct Fixture {
     live: Option<SwitchableSession>,
-    replay: Option<(ViewerContextBreakdown, SessionViewerViewModel)>,
+    replay: Option<ReplayViewer>,
     /// Every byte the live recorder would have written to the agent's PTY.
     agent: Vec<u8>,
     /// The size of the last frame.
@@ -625,6 +618,7 @@ impl Fixture {
                     daemon_pid_file: Some(daemon.pid_file.clone()),
                     agent_software: Some(ah_domain_types::AgentSoftware::Claude),
                     agent_version: Some("9.8.7-fixture".to_string()),
+                    ..VersionSources::default()
                 });
                 if view == View::LiveActivity {
                     session.set_active(ActiveUi::Activity, &mut NoSwitch).expect("switch");
@@ -647,16 +641,40 @@ impl Fixture {
                     .expect("read the recording");
                 let mut usage = ah_tui::replay::recording_usage(&recorded);
                 usage.pin_now_ms(Some(NOW_MS));
-                let mut context = ViewerContextBreakdown::with_settings(usage, &settings);
-                context.set_status_widgets(feed);
                 let vm = make_native(&settings, SessionViewerMode::SessionReview);
+                let mut viewer = ReplayViewer::new(vm, Theme::default());
+                // The viewer opens with its instruction overlay focused, which
+                // takes the leader; `Esc` closes it, and a key the viewer does
+                // not use disarms the exit confirmation the `Esc` armed.
+                viewer.handle_key(key(KeyCode::Esc));
+                viewer.handle_key(key(KeyCode::Char('x')));
+                assert!(!viewer.view_model().task_entry_visible);
+                viewer.set_session_usage_with_settings(usage, &settings);
+                viewer.context_mut().set_status_widgets(feed);
+                // The version popup in a replay: the version handed to the
+                // viewer, the same daemon with two stopped hubs, and the
+                // recording's agent.
+                let daemon = version_daemon::TestDaemon::start(&[
+                    ("hub-a", &stopped_hub_url()),
+                    ("hub-b", &stopped_hub_url()),
+                ]);
+                viewer.set_version_sources(VersionSources {
+                    local: Some(LocalVersion::from_version_line(
+                        "0.6.17-dev+a1b2c3d.status-bar (debug, 2026-11-15, channel dev)",
+                    )),
+                    daemon_pid_file: Some(daemon.pid_file.clone()),
+                    agent_software: Some(ah_domain_types::AgentSoftware::Claude),
+                    agent_version: Some("9.8.7-fixture".to_string()),
+                    agent_pending: false,
+                    replay: true,
+                });
                 Self {
                     live: None,
-                    replay: Some((context, vm)),
+                    replay: Some(viewer),
                     agent: Vec::new(),
                     size: (WIDTH, HEIGHT),
                     _recording: Some(dir),
-                    _daemon: None,
+                    _daemon: Some(daemon),
                 }
             }
         };
@@ -683,8 +701,8 @@ impl Fixture {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         if let Some(session) = self.live.as_mut() {
             session.render(&mut terminal).expect("render");
-        } else if let Some((context, vm)) = self.replay.as_mut() {
-            terminal.draw(|f| context.render(f, vm, &Theme::default())).expect("draw");
+        } else if let Some(viewer) = self.replay.as_mut() {
+            terminal.draw(|f| viewer.render(f)).expect("draw");
         }
         terminal.backend().buffer().clone()
     }
@@ -697,7 +715,7 @@ impl Fixture {
     fn popup(&self) -> Option<&StatusPopup> {
         match (&self.live, &self.replay) {
             (Some(session), _) => session.status_popup(),
-            (None, Some((context, _))) => context.status_popup(),
+            (None, Some(viewer)) => viewer.status_popup(),
             (None, None) => None,
         }
     }
@@ -707,7 +725,8 @@ impl Fixture {
     }
 
     /// A key press through the view's real key router; returns whether it
-    /// reached the agent.
+    /// reached the agent (in the replay viewer, which has none: whether it
+    /// reached the view's own keys).
     fn key(&mut self, key: KeyEvent) -> bool {
         if let Some(session) = self.live.as_mut() {
             match session.handle_live_key(key, false, &mut NoSwitch).expect("key") {
@@ -717,10 +736,8 @@ impl Fixture {
                 }
                 _ => false,
             }
-        } else if let Some((context, _)) = self.replay.as_mut() {
-            // The replay viewer's loop gives a key the popup did not take to
-            // the view (`ViewerEventLoop::handle_key`).
-            !context.handle_key(&key)
+        } else if let Some(viewer) = self.replay.as_mut() {
+            viewer.handle_key(key) != ReplayKeyOutcome::Taken
         } else {
             false
         }
@@ -734,10 +751,8 @@ impl Fixture {
             {
                 self.agent.extend_from_slice(&bytes);
             }
-        } else if let Some((context, _)) = self.replay.as_mut() {
-            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-                context.handle_click(event.column, event.row);
-            }
+        } else if let Some(viewer) = self.replay.as_mut() {
+            viewer.handle_mouse(event);
         }
     }
 
@@ -747,6 +762,7 @@ impl Fixture {
 
     fn leader_pending(&self) -> bool {
         self.live.as_ref().is_some_and(SwitchableSession::leader_pending)
+            || self.replay.as_ref().is_some_and(ReplayViewer::leader_pending)
     }
 
     /// Open `popup` by a click on its segment in a `width` x `height` frame.
@@ -1008,14 +1024,18 @@ async fn run_case(case: Case, view: View, popup: Popup, addr: std::net::SocketAd
             drawn(&fx, &buffer, popup)?;
             fx.key(key(KeyCode::Esc));
             ensure!(fx.popup().is_none(), "Esc did not close it");
-            if fx.is_live() && popup.follower().is_some() {
+            // The replay viewer's leader reaches its popups too
+            // (LRK-AREQ9); it has no command palette.
+            if popup.follower().is_some() {
                 fx.open_by_follower(popup)?;
                 let buffer = fx.draw(WIDTH, HEIGHT);
                 drawn(&fx, &buffer, popup)?;
                 fx.key(key(KeyCode::Esc));
-                fx.open_by_palette(popup)?;
-                let buffer = fx.draw(WIDTH, HEIGHT);
-                drawn(&fx, &buffer, popup)?;
+                if fx.is_live() {
+                    fx.open_by_palette(popup)?;
+                    let buffer = fx.draw(WIDTH, HEIGHT);
+                    drawn(&fx, &buffer, popup)?;
+                }
             }
             Ok(())
         }
@@ -1452,7 +1472,7 @@ async fn the_shared_popup_behaves_the_same_for_every_popup_in_every_view() {
     let mut ran = BTreeSet::new();
     let mut failures = Vec::new();
     for view in VIEWS {
-        for popup in POPUPS.into_iter().filter(|&popup| opens(view, popup)) {
+        for popup in POPUPS {
             for case in CASES {
                 let outcome = run_case(case, view, popup, addr).await;
                 log.line(format!("{view:?} {popup:?} {case:?}: {outcome:?}"));
@@ -1470,13 +1490,17 @@ async fn the_shared_popup_behaves_the_same_for_every_popup_in_every_view() {
         .flat_map(|&view| {
             POPUPS
                 .iter()
-                .filter(move |&&popup| opens(view, popup))
                 .flat_map(move |&popup| CASES.iter().map(move |&case| (view, popup, case)))
         })
         .collect();
     assert_eq!(ran, expected, "the suite ran every case for every popup");
-    // Four popups in each live view, three in the replay viewer.
-    assert_eq!(ran.len(), (4 + 4 + 3) * CASES.len());
+    // Four popups in each view, the replay viewer's version popup among
+    // them.
+    assert_eq!(ran.len(), (4 + 4 + 4) * CASES.len());
+    assert!(
+        CASES.iter().all(|&case| ran.contains(&(View::Replay, Popup::Version, case))),
+        "the replay viewer's version popup ran every case"
+    );
     assert!(
         failures.is_empty(),
         "{} of {} cases failed:\n{}",

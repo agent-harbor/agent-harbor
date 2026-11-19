@@ -1079,6 +1079,73 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
+/// SDS3 step 4 (`specs/Encrypted-Chat-History-Database.md` § "Encrypting
+/// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
+/// it, and install it for every later open of the file in this process
+/// (`ah_local_db::daemon_db_key`). Nothing happens unless
+/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
+/// release build until the openers outside the daemon are migrated.
+///
+/// A still-plaintext file is converted only when no other process has it
+/// open (decision 3b); otherwise the daemon runs on it as before, logs why,
+/// and tries again at its next start. A key that cannot be loaded is fatal
+/// only when the file is already encrypted, since the daemon cannot run
+/// without its database; a plaintext or missing file stays as it is.
+async fn key_daemon_database() -> Result<()> {
+    if !ah_local_db::daemon_db_key::keying_enabled() {
+        return Ok(());
+    }
+    let path = opened_daemon_database();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating the directory of {}", path.display()))?;
+    }
+    let storage = crate::chat_history_cmd::configured_history_key_storage();
+    let loader = ah_local_db::history::migration::daemon_database_key_loader(storage, &path);
+    let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
+        .await
+        .context("the daemon key loader stopped unexpectedly")?;
+    let key = match loaded {
+        Ok(key) => key,
+        Err(error) => {
+            let encrypted = path.is_file()
+                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
+                && !ah_local_db::sqlite_file_is_plaintext(&path).unwrap_or(false);
+            if encrypted {
+                return Err(anyhow::anyhow!(
+                    "{} is encrypted and the daemon key cannot be loaded: {error}",
+                    path.display()
+                ));
+            }
+            warn!(path = %path.display(), %error, "the daemon key cannot be loaded; daemon.sqlite stays plaintext (SDS3)");
+            return Ok(());
+        }
+    };
+    let (database, keying) = ah_local_db::Database::open_daemon_database(
+        &path,
+        &ah_local_db::PoolConfig::default(),
+        key.clone(),
+    )
+    .await
+    .with_context(|| format!("opening {} under the daemon key", path.display()))?;
+    database.close().await;
+    match keying {
+        ah_local_db::DaemonDatabaseKeying::Keyed => {
+            ah_local_db::daemon_db_key::install_daemon_database_key(&path, key);
+            info!(path = %path.display(), "daemon.sqlite is encrypted under the daemon key (SDS3)");
+        }
+        // Logged here as well as by `open_daemon_database`: the daemon's log
+        // filter need not include `ah_local_db`'s target.
+        ah_local_db::DaemonDatabaseKeying::LeftPlaintext(reason) => warn!(
+            path = %path.display(),
+            %reason,
+            "daemon.sqlite is open in another process and stays plaintext until a later daemon \
+             start finds it unused (SDS3)"
+        ),
+    }
+    Ok(())
+}
+
 /// Make this process one that never parses a foreign database itself, and
 /// install the helpers that do it instead: the session writer helper
 /// (`ah_agents::session_writer_helper`) and the generic foreign-database
@@ -1089,7 +1156,7 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// executable cannot be located fails every foreign-database operation
 /// instead of running it next to the history key (SDS3, "Foreign opens leave
 /// the daemon").
-fn install_foreign_database_helpers() {
+pub(crate) fn install_foreign_database_helpers() {
     ah_foreign_helper::require_isolation();
     let program = match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
         Some(launcher) => Ok(std::path::PathBuf::from(launcher)),
@@ -1129,6 +1196,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // so every writer set built in this process runs that work in a helper
     // process of this build's `ah` (`ah session-file writer-helper`).
     install_foreign_database_helpers();
+    // SDS3 step 4: key `daemon.sqlite` before anything in this process opens
+    // it, so the conversion's exclusivity check sees only other processes.
+    key_daemon_database().await?;
     // OpenTelemetry M4: the daemon's own exporter, from its effective
     // `[telemetry.otel]` table (exported into this process's environment by
     // `ah`'s startup, so the sessions it launches inherit the same table);

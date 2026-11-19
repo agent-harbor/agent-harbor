@@ -353,10 +353,13 @@ const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
 /// on, for its remote proxy's usage records (LRC-AREQ1): the event stream, the
 /// context breakdown, and the usage summary and its stream, which are computed
 /// from those same records (`specs/REST-Service/API.md` § Session Usage
-/// Summary).
-const PROXY_USAGE_ROUTES: [&str; 4] = [
+/// Summary). The operator's account switch is admitted the same way: the
+/// remote proxy that holds the session's capture session performs it, and the
+/// handler authorizes it itself ([`super::account_switch`]).
+const PROXY_USAGE_ROUTES: [&str; 5] = [
     "/sessions/:id/events",
     CONTEXT_BREAKDOWN_ROUTE,
+    "/sessions/:id/account-switch",
     "/sessions/:id/usage-summary",
     "/sessions/:id/usage-summary/stream",
 ];
@@ -1524,6 +1527,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
+        SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "session_pull_request_base_branch",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1774,6 +1779,19 @@ fn event_label(event: &SessionEvent) -> String {
             event.forge_kind.as_str(),
             event.pr_number,
             event.state.as_str()
+        ),
+        SessionEvent::SessionPullRequestMergeObserved(event) => format!(
+            "Pull request merge observed: {} #{} ({})",
+            event.forge_kind.as_str(),
+            event.pr_number,
+            event.evidence.as_str()
+        ),
+        // The branch name is private badge data (like the fingerprints the
+        // other badge labels leave out), so the label does not show it.
+        SessionEvent::SessionPullRequestBaseBranch(event) => format!(
+            "Pull request base branch recorded: {} #{}",
+            event.forge_kind.as_str(),
+            event.pr_number
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
             "Repository inventory: {} code lines, {} doc lines, {}",

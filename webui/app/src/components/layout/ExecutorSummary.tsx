@@ -70,10 +70,7 @@ export const ExecutorSummary = () => {
       </button>
 
       <Show when={open()}>
-        <div
-          class="absolute right-0 top-full z-50 mt-2 min-w-[200px] rounded-lg
-                 border border-white/10 bg-gray-900 p-3 shadow-xl"
-        >
+        <div class="absolute right-0 top-full z-50 mt-2 min-w-[200px] popup-surface p-3">
           <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-gray-400">
             Executor Fleet
           </h3>

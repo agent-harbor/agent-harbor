@@ -1340,6 +1340,14 @@ point    = 100 %   (the proxy switches accounts on the limit's 429,
 runway   = (point - u) / rate
 ```
 
+**The estimator `[status:proposed]`.** The EWMA is the decayed time-weighted slope: each pair `a`, `b` of consecutive observations (oldest
+first, `dt = b.t - a.t > 0`) weighs `w = 0.5 ^ ((now - b.t) / 10 min)`, and `rate = Σ w·Δu / Σ w·dt`
+(one constant slope is that slope whatever the weights are). A window reset restarts the series:
+the last pair whose used share dropped, or whose later observation was made at or after the earlier
+one's reset time, cuts everything before it. An observation in the future of the server's clock is
+left out. `u` is the used share of the window as served (a presumed 0 once rolled over), and a
+window that is limited or at least 100 % used is `limited`, whatever its rate.
+
 Its states mirror the ETA's: `exhausts_at` (`now + runway` before the reset), `not_before_reset`,
 `limited`, `idle` (no movement in 30 minutes) and `unknown` (fewer than two observations in 30
 minutes). The binding window is the one with the earliest `exhausts_at`. REST serves it as

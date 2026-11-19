@@ -121,9 +121,21 @@ pub async fn local_remotes(
     let closure = contract.closure.as_ref().ok_or(ContractPreparationError::NoClosure)?;
     let recorded = recorded_snapshot(preparer, closure)?;
     let plan = preparer.plan(&recorded, &closure.projects, None).await?.plan;
+    Ok(local_remote_paths(
+        plan.repositories.iter().map(|repository| repository.url.as_str()),
+    ))
+}
+
+/// The local remotes among `urls` (a local path or `file://` URL), with the
+/// object directories their alternates name, sorted and without repeats.
+/// What a confined fetch of those remotes must be able to read; a URL that
+/// names no local path contributes nothing. Shared by contract preparation
+/// ([`local_remotes`]) and the REST server's named starting-point
+/// maintenance, which re-resolves a workspace source confined.
+pub fn local_remote_paths<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
     let mut paths = BTreeSet::new();
-    for repository in &plan.repositories {
-        let Some(path) = local_path(&repository.url) else {
+    for url in urls {
+        let Some(path) = local_path(url) else {
             continue;
         };
         for alternate in alternates_of(&path) {
@@ -131,7 +143,7 @@ pub async fn local_remotes(
         }
         paths.insert(path);
     }
-    Ok(paths.into_iter().collect())
+    paths.into_iter().collect()
 }
 
 /// The absolute path a local remote URL names: `file://<path>` or a bare
@@ -342,6 +354,7 @@ mod tests {
             },
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: String::new(),
         }
     }

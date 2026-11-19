@@ -36,11 +36,12 @@ export interface SidebarTab {
 
 /**
  * RS-AREQ9's categories, with the operator's short labels and order
- * (2026-11-19: "AReqs, Specs, Implementation Details, Tests, Code").
+ * (2026-11-19: "AReqs, Specs, Implementation Details, Tests, Code"; the
+ * first renamed "Requirements" the same day).
  */
 export function sidebarTabs(options: { keepImplementationDetails: boolean }): SidebarTab[] {
   const tabs: SidebarTab[] = [
-    { id: 'areqs', label: 'AReqs' },
+    { id: 'areqs', label: 'Requirements' },
     { id: 'spec', label: 'Specs' },
     { id: 'implementation', label: 'Implementation Details' },
     { id: 'tests', label: 'Tests' },

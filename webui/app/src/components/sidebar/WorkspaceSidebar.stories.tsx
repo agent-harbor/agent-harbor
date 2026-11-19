@@ -56,6 +56,8 @@ function sidebar(
     expanded?: boolean;
     /** The inbox's effective priority of waiting sessions (orders Active branches). */
     inboxPriorities?: Record<string, SessionPriority>;
+    /** Rows whose sub-tree starts collapsed. */
+    collapsed?: string[];
   } = {},
 ) {
   const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(
@@ -69,6 +71,7 @@ function sidebar(
     {
       selection: () => selection,
       fullWidth: () => expanded() === 'left',
+      ...(options.collapsed ? { initialCollapsed: options.collapsed } : {}),
     },
   );
   const [visible, setVisible] = createSignal(true);
@@ -125,8 +128,9 @@ export const Default: Story = {
 };
 
 /**
- * As the task page shows it, on a session nested in a campaign: the campaign
- * and its branch show they hold it until its count pill opens the tree.
+ * As the task page shows it, on a session nested in a campaign: every row is
+ * its pie, its title and the number of its sub-sessions; a click on the
+ * number collapses (or expands) the row's whole sub-tree.
  */
 export const NestedSessionSelected: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-ux-ledger-explore' }),
@@ -135,8 +139,7 @@ export const NestedSessionSelected: Story = {
 /**
  * Active branches follow the inbox (the operator, 2026-11-19): `hub-https`
  * waits at urgent and `oauth2-refresh` at high, so they lead; then the
- * branches whose sessions wait at normal; then the rest by name. Each row is
- * titled by its branch, a plan's title its muted second line. The order is
+ * branches whose sessions wait at normal; then the rest by name. The order is
  * calm: it re-sorts at most once a minute, or when a priority class changes.
  */
 export const InboxOrder: Story = {
@@ -144,6 +147,23 @@ export const InboxOrder: Story = {
     sidebar(
       { kind: 'session', id: 'sess-hub-https' },
       { inboxPriorities: { 'sess-hub-https': 'urgent', 'session-detail': 'high' } },
+    ),
+};
+
+/**
+ * The Fleet and Campaign Manager campaign collapsed with its sub-tree, while
+ * a session inside it is selected: the collapsed row is outlined as the
+ * holder of the selection. Its count expands it again.
+ */
+export const CollapsedSubTree: Story = {
+  render: () =>
+    sidebar(
+      { kind: 'session', id: 'sess-ux-ledger-explore' },
+      {
+        collapsed: [
+          'initiative:Manager UX/agent-harbor:milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org',
+        ],
+      },
     ),
 };
 

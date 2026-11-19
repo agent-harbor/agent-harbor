@@ -67,7 +67,7 @@ describe('sidebarTabs', () => {
     const tabs = sidebarTabs({ keepImplementationDetails: true });
     expect(tabs.map(t => t.id)).toEqual(['areqs', 'spec', 'implementation', 'tests', 'code']);
     expect(tabs.map(t => t.label)).toEqual([
-      'AReqs',
+      'Requirements',
       'Specs',
       'Implementation Details',
       'Tests',

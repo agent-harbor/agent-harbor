@@ -530,13 +530,29 @@ pin from `Cargo.lock` and installs the `oq` binary of `org-query-cli`. `ah`
 names the bundled file in `AH_OQ_BIN` for the processes it starts, so `ah`
 itself never depends on an `oq` on `PATH`.
 
+The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) are
+ordinary workspace Rust packages under the shared Cargo registry policy, with
+no exemption (operator decision 2026-11-19): each runs
+`cargo build --package org-query-cli --bin oq` on the workspace source (less
+the WebUI bundle, which `oq` does not embed) with the workspace `Cargo.lock`, through the same lock policy and crates.io routing
+as every other Rust package, and `tests/cargo_registry_contract.py`
+inventories both. Cargo builds a package's binary only when the package is in
+the workspace's dependency graph, so the workspace member `ah-bundled-oq`
+exists to depend on `org-query-cli` and keep it in `Cargo.lock`, at the
+revision of `org-query`; `nix/packages.nix` refuses a lock whose two entries
+come from different sources.
+
 The Nix packages and the native Linux packages also put `oq` on `PATH`
 (operator decision 2026-11-17). In the Nix packages it is the package's
 `bin/oq`. The `agent-harbor` and `agent-harbor-cli` nFPM packages (`.deb`,
 `.rpm`, `.pkg.tar.zst`, `.apk`) install `/usr/bin/oq` as the same stable
 launcher as `/usr/bin/ah` (`packaging/nfpm/launchers/agent-harbor-launcher`),
 which runs `bin/oq` of the activated payload, else of the newest versioned
-package source under `/usr/lib/agent-harbor/pkg/`.
+package source under `/usr/lib/agent-harbor/pkg/`. The native packages ship
+`oq` on PATH through the lightweight `agent-harbor-cli` package
+(`/usr/bin/oq`; operator decision 2026-11-17). The Nix-bundler `agent-harbor`
+`.deb` and `.rpm` that also linked it are no longer produced (BPP-M2n, operator
+decision 2026-11-18).
 
 `/usr/bin/oq` is also the path of an unrelated tool named `oq` (a `jq` wrapper
 for YAML and XML, `github.com/Blacksmoke16/oq`). On 2026-11-17 Alpine shipped
@@ -544,14 +560,18 @@ it as the `community` package `oq` (v3.21, v3.22, v3.23 and edge), the AUR as
 `oq` and `oq-bin`, and Homebrew and nixpkgs as `oq`. Debian (bookworm to sid)
 and Ubuntu (jammy, noble, questing) had no package with a file named `oq`, and
 Fedora (43 and rawhide) and Arch's official repositories no package named `oq`
-(a name lookup, not a file search). Where such a package
-is installed, the package manager refuses to install `agent-harbor` or
-`agent-harbor-cli` (and refuses that package once ours is installed), because
-both own `/usr/bin/oq`; a Nix profile or environment holding both reports a
-`bin/oq` collision. The nFPM packages declare no `conflicts:` for it, as they
-declare none for any package; the package manager's file-ownership check is
-what reports the conflict. `ah` is unaffected either way, because it runs the
-`oq` beside it through `AH_OQ_BIN`.
+(a name lookup, not a file search). Agent Harbor keeps `/usr/bin/oq`
+(operator decision 2026-11-19). The `.apk` and Arch packages of `agent-harbor`
+and `agent-harbor-cli` declare a conflict with the package `oq`, so the
+package manager names the clash: Arch through nFPM's `conflicts:`, and the
+`.apk` as the negated dependency `!oq`, apk's own form of a conflict, because
+nFPM writes no `conflicts:` into an `.apk`. The `.deb` and `.rpm` declare
+none; where a package owning `/usr/bin/oq` is installed, their package
+manager's file-ownership check refuses the second package.
+`tests/nfpm_oq_conflict_test.py` builds the four formats from the real nFPM
+configs and reads the conflict back from each. A Nix profile or environment
+holding both reports a `bin/oq` collision. `ah` is unaffected either way,
+because it runs the `oq` beside it through `AH_OQ_BIN`.
 
 `ah-mcp-connector` is the stdio MCP server that hosts every built-in Department
 SaaS connector ([Department-SaaS-Connectors.md § The connector
@@ -581,9 +601,9 @@ connector, and the release runs that check on the portable binary
 
 Every channel that ships the `ah`/`ah.exe` binary — Nix flake, nixpkgs fork
 (via downloaded release artifacts), lightweight nfpm `.deb/.rpm/.apk`/Arch, the
-Nix-bundler `.deb/.rpm/AppImage`, portable + musl-static tarballs, the Homebrew
-tarball, the macOS app bundle/CLI tarball, the Windows installer, and the Docker
-image — MUST ship the WebUI. It is embedded into `ah` at **compile time** by
+Electron Linux AppImage/`.deb`/`.rpm`, portable + musl-static tarballs, the
+Homebrew tarball, the macOS app bundle/CLI tarball, the Windows installer, and
+the Docker image — MUST ship the WebUI. It is embedded into `ah` at **compile time** by
 `rust-embed` (`crates/ah-rest-server/src/webui_assets.rs`, hardcoded folder
 `webui/app/dist/client/`). There is **no env-var override** for the embed; the
 former `AH_WEBUI_DIST`/`WEBUI_EMBED_DIR` variables were no-ops and were removed.
@@ -624,11 +644,14 @@ Build contract:
   the same derivations; with only the pull credential of the binary cache
   (below), an artifact is the way to share it.
 - The amd64 Docker image is built in the Linux packages job, after that job's
-  embed and after its Nix-bundler `agent-harbor` packages, and reaches the
-  Docker amd64 job as the `docker-image-amd64` artifact. That job loads, tags,
-  pushes and verifies the image, and builds nothing with Nix. The image's
-  `ah` (`ah-binary` in `nix/packages.nix`) is then the same derivation as the
-  bundler packages' `ah`, so assembling the image compiles no second CLI. An
+  embed, and reaches the Docker amd64 job as the `docker-image-amd64` artifact.
+  That job loads, tags, pushes and verifies the image, and builds nothing with
+  Nix. The image's `ah` (`ah-binary` in `nix/packages.nix`) is compiled once in
+  the release run, by the Linux packages job's image step, from that job's
+  tree after its embed. No other release output carries `ah-binary`: the
+  Nix-bundler `agent-harbor` packages, which compiled it first until
+  2026-11-18, are no longer built ([1. Nix Bundler
+  Packages](#1-nix-bundler-packages-agent-harbor-fs-only-about-23-mb)). An
   embed run in another job builds a bundle that is not byte-identical, and so
   a different `ah` derivation: in v0.6.17 the Docker job's own embed led to an
   `ah` that its ephemeral runner never finished compiling within the job's
@@ -784,7 +807,6 @@ responsibility of the package integration.
 | ------------------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | Nix profile/home-manager | `/nix/store/<hash>-...` via profile symlinks         | Nix store path plus explicit runner GC root                                                                                                                                                  | Profile `bin/ah`                                          |
 | Linux native packages    | `/usr/lib/agent-harbor/pkg/<version>/`               | `/var/lib/agent-harbor/versions/<version>/`                                                                                                                                                  | `/usr/bin/ah` launcher                                    |
-| Linux AppImage           | Immutable AppImage artifact                          | Side-by-side AppImage root under `~/.local/share/agent-harbor/versions/<version>/` exposing `bin/ah`; Agent Harbor records live references but does not delete it                            | Stable `ah` launcher resolving activation-store `current` |
 | Portable tarball         | User-owned side-by-side extracted tarball directory  | Same external immutable directory; Agent Harbor records live references but does not delete it                                                                                               | Stable `ah` launcher resolving activation-store `current` |
 | macOS DMG/cask           | `/Applications/Agent Harbor.app/Contents/Resources/` | `~/Library/Application Support/Agent Harbor/versions/<version>/` for user daemons/runners; `/Library/Application Support/Agent Harbor/privileged/versions/<version>/` for privileged helpers | `/usr/local/bin/ah` launcher                              |
 | Homebrew formula         | `$(brew --cellar)/agent-harbor/<version>/`           | `$(brew --prefix)/var/agent-harbor/versions/<version>/` unless running directly from a pinned keg                                                                                            | Homebrew `bin/ah` wrapper                                 |
@@ -796,6 +818,15 @@ package source changes: `ah`, `llm-api-proxy`, bundled agent helpers, `ah-lib`,
 sandbox/interpose helpers, and platform-specific DLLs or dylibs. If a platform
 uses direct immutable execution instead of copying into the activation store,
 the runner must record that immutable root and prevent cleanup while active.
+
+Linux has no AppImage row. Until 2026-11-18 the table listed a "Linux AppImage"
+channel: side-by-side roots that expose `bin/ah` and start a CLI AppImage. No
+release ever shipped a CLI AppImage, and the operator retired the channel on
+2026-11-18 (Zahary Karadjov). The Electron desktop app's AppImage is not an
+installed-version activation channel either: it creates no side-by-side root,
+and its processes run from the image's own mount
+([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) facts A1, A2 and A9). A Linux
+install without a package manager uses the portable tarball row.
 
 ### Activation Procedure
 
@@ -852,7 +883,7 @@ Managed cleanup also passes `--version-id <ID>` and removes only non-current
 activation-store versions with no live references. External immutable cleanup
 probes pass `--installed-version-dir <PATH>`; Agent Harbor checks its live
 references and then reports that the root is package-manager-owned rather than
-deleting it. This lets Nix, Homebrew, AppImage, tarball, macOS, and Windows
+deleting it. This lets Nix, Homebrew, tarball, macOS, and Windows
 integrations ask whether Agent Harbor still references an old package root
 while leaving actual package garbage collection to the owning package manager
 or installer.
@@ -881,7 +912,6 @@ portable roots outside the paths explicitly named by the operator.
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Nix profile/home-manager | Probe external immutable `/nix/store` roots with `cleanup-installed-version --storage-mode external-immutable`; remove Agent Harbor-created daemon or runner GC roots only after no live references use them.                    | Remove Home Manager/profile activation wiring, shell integration, user service metadata, and Agent Harbor activation metadata that has no live references; leave referenced store paths pinned until the references drain.                      | Stop the user service, terminate Agent Harbor daemons/runners after explicit confirmation, remove Agent Harbor activation metadata and indirect GC roots, then allow normal Nix garbage collection to collect unreferenced store paths.                                                 |
 | Linux native packages    | Delete old managed `/var/lib/agent-harbor/versions/<version>/` directories only when they are non-current, older than retention, and unreferenced; probe package source directories before package purge removes them.           | Remove `/usr/bin/ah` launcher, package source under `/usr/lib/agent-harbor/pkg/<version>/`, service metadata, completions, and desktop files; preserve activation-store versions with live references and report blockers.                      | Stop systemd/user services and privileged helpers, terminate Agent Harbor daemons/runners/mount hosts if requested, unmount AgentHarborFS mounts, remove `/var/lib/agent-harbor` activation versions and live-reference metadata, and purge Agent Harbor package/service files.         |
-| Linux AppImage           | Probe side-by-side AppImage roots with external immutable cleanup; remove only Agent Harbor-owned stale metadata, current pointers, and unreferenced managed extraction roots.                                                   | Remove stable launchers, desktop files, AppImage integration metadata, and current pointers; leave user-owned AppImage artifacts or roots unless the uninstall command names those paths.                                                       | Terminate Agent Harbor processes, remove Agent Harbor state under the activation store, remove AH-created AppImage roots under Agent Harbor app data, and remove named AppImage artifacts only when the operator explicitly includes them.                                              |
 | Portable tarball         | Probe side-by-side extracted tarball roots; never delete user-owned extraction directories from normal cleanup.                                                                                                                  | Remove stable launchers, shell integration, current pointers, and activation metadata that is not live; leave extracted tarball directories for the user to delete.                                                                             | Stop Agent Harbor processes, remove activation-store state and stable launchers, and delete extracted tarball roots only when the operator explicitly supplies those paths.                                                                                                             |
 | macOS DMG/cask           | Delete old user activation-store versions and privileged helper versions only when unreferenced; probe moved-aside app bundles before deferred cleanup.                                                                          | Remove the app bundle, stable CLI launcher, LaunchAgent, LaunchDaemon plist, desktop/LaunchServices integration, and unreferenced user or privileged activation payloads; app drag-to-trash alone is not final uninstall of privileged helpers. | Boot out LaunchAgent/LaunchDaemon jobs, terminate Agent Harbor daemons/runners, unmount AgentHarborFS/FSKit mounts, remove user and privileged activation stores, remove moved-aside bundles, and remove Agent Harbor plists/log directories after explicit administrator confirmation. |
 | Homebrew formula         | Probe old Cellar kegs as external immutable roots or delete Homebrew-managed activation-store copies only when unreferenced; Homebrew cleanup must not remove a keg still pinned by a live runner.                               | Remove formula/cask wrappers, completions, service files, and unreferenced activation-store versions; leave pinned kegs or activation payloads until live references drain.                                                                     | Stop Homebrew services, terminate Agent Harbor processes after confirmation, remove Agent Harbor activation state, remove AH-created pins, and allow `brew cleanup` or explicit keg deletion to remove unreferenced package roots.                                                      |
@@ -963,7 +993,8 @@ daemon handoff claim.
 | Shell completions, desktop entries, URL handlers                                                  | Native Linux, Homebrew, Electron installers                                          | Stateless shell/desktop integration                                     | Safe to replace during upgrade. These files do not carry session state and are not part of runner adoption.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Stable launchers and current pointers                                                             | All non-Nix side-by-side installs                                                    | Short wrapper process                                                   | Must be tiny, backward-compatible, and replaceable. They select the current version for new invocations only and never rewrite live payloads.                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Docker image payload                                                                              | Docker image                                                                         | Container process tree                                                  | Not an in-place hot upgrade. Use rolling replacement, or run host-side runners outside the container before claiming uninterrupted upgrades.                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Portable tarball and AppImage                                                                     | Portable release artifacts                                                           | User-managed extracted path or side-by-side AppImage root               | Hot upgrade requires user-managed side-by-side extraction/current pointer roots. Overwriting an extracted live directory voids the guarantee; overwriting a live AppImage path does too.                                                                                                                                                                                                                                                                                                                                                                            |
+| Portable tarball                                                                                  | Portable release artifacts                                                           | User-managed extracted path                                             | Hot upgrade requires user-managed side-by-side extraction/current pointer roots. Overwriting an extracted live directory voids the guarantee.                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Electron Linux AppImage                                                                           | Electron Linux release artifact                                                      | The desktop app's processes, run from the image's mount                 | Not an installed-version activation channel (see [Canonical Locations](#canonical-locations)); no hot upgrade is claimed. A new version is a new file ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) A9).                                                                                                                                                                                                                                                                                                                                                              |
 | Package hooks and installer scripts                                                               | nFPM scripts, Homebrew formula/cask, Electron NSIS/MSI, install scripts              | Package managers, service managers, app installers                      | Upgrade hooks may activate payloads and reload metadata, but must not stop live user daemons, session runners, mount hosts, or snapshot services. Final removal is the only stop path.                                                                                                                                                                                                                                                                                                                                                                              |
 | `ah-followerd` and fleet follower payloads                                                        | Nix, VM recipes                                                                      | Fleet follower daemon and VM harnesses                                  | Outside the per-user daemon handoff. Fleet followers use service-manager or VM rolling replacement; upgrades must not kill local session runners or delete payloads used by active followers.                                                                                                                                                                                                                                                                                                                                                                       |
 | Linux VM session tools (`qemu-system-*`, `qemu-img`, `cloud-localds`, `ssh`, `scp`, `ssh-keygen`) | Nix closure and native Linux dependencies                                            | Per-session VM launchers                                                | External helper programs for local QEMU/KVM sessions. Existing VM processes and SSH/control channels are not restarted for package upgrade; new VM sessions use the current helper payload or OS package manager version.                                                                                                                                                                                                                                                                                                                                           |
@@ -1126,22 +1157,40 @@ all binaries without restriction, so interpose shims function with the standard 
 Linux binaries are distributed through two parallel approaches, each optimized for
 different trade-offs:
 
-#### 1. Nix Bundler Packages (~77 MB, self-contained)
+#### 1. Nix Bundler Packages (`agent-harbor-fs` only, about 23 MB)
 
-Generated via [NixOS/bundlers](https://github.com/NixOS/bundlers) and
-[nix-appimage](https://github.com/ralismark/nix-appimage). Each package includes
-the entire Nix closure — all dependencies are bundled from `/nix/store`.
+Generated via [NixOS/bundlers](https://github.com/NixOS/bundlers). Each package
+includes the entire Nix closure — all dependencies are bundled from `/nix/store`.
 
-- Formats: `.deb`, `.rpm`, AppImage
+- Package: `agent-harbor-fs` only, as a `.deb` and an `.rpm` (23,192,588 and
+  23,322,916 bytes in v0.6.17). The release bundles no other package and no
+  AppImage. Up to v0.6.17 it also bundled the whole `agent-harbor` package, as a
+  `.deb` (2,201,490,992 bytes in v0.6.17), an `.rpm` (3,261,151,475 bytes) and,
+  with [nix-appimage](https://github.com/ralismark/nix-appimage), an AppImage
+  (3,191,782,216 bytes). All three were over GitHub's 2 GiB per-asset limit, so
+  the publish job removed them from every release, and the repositories take no
+  Nix-bundler package (next bullet), so no channel ever carried them. The
+  operator decided on 2026-11-18 (Zahary Karadjov) to stop building them. On
+  Linux the full suite is the lightweight `agent-harbor` package (2 below), the
+  AppImage is the Electron one ([The AppImage runtime and the electron-builder
+  toolset](#the-appimage-runtime-and-the-electron-builder-toolset)), and the CLI
+  without a package manager or root is the portable or musl-static tarball (3 and
+  4 below).
+- The bundler links only the package's `mainProgram`, `/bin/agentharborfs-fuse`.
+  `scripts/bundle-linux-package.sh` repacks the `.deb` (dpkg-deb) and the `.rpm`
+  (rpm2cpio, cpio and fpm) to link `/bin/agentharborfs-daemon` beside it, into
+  the same bundled store path, so both formats put on PATH the two executables
+  the lightweight `agent-harbor-fs` installs in `/usr/bin`
+  (`tests/bundle_linux_package_test.py`).
 - Named `<package>-nix_<ver>_<arch>.deb` and `<package>-nix-<ver>-<rel>.<arch>.rpm`
   (`scripts/collect-linux-artifacts.sh` renames the bundler's output, which uses a
   placeholder version `1.0`). They are release assets only and are never input to
   the APT, YUM, Arch or Alpine repositories: a placeholder `1.0` outranks every
-  `0.x` release, so one stray file there makes `apt install agent-harbor` install the
-  bundle ([Observed state](#observed-state-2026-11-13), APT and YUM).
+  `0.x` release, so one stray file there makes `apt install agent-harbor-fs` install
+  the bundle ([Observed state](#observed-state-2026-11-13), APT and YUM).
 - Pro: zero external dependencies — works on any Linux regardless of system packages
-- Con: large (~77 MB) because the full Nix closure is embedded
-- AppImage variant uses squashfs for faster startup vs extraction
+- Con: about five times the lightweight `agent-harbor-fs` (4,937,450 bytes as a
+  `.deb` in v0.6.17), because the full Nix closure is embedded
 
 #### 2. Lightweight Packages via nfpm (~15–20 MB)
 
@@ -1167,10 +1216,24 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
     bin/agentharborfs-fuse
     bin/agentharborfs-daemon
     bin/ah-fs-snapshots-daemon
-    bin/llm-api-proxy
+    bin/llm-api-proxy            # capture proxy (static musl), beside ah
     lib/libagentharborfs_interpose_shim.so
     lib/libseccomp.so.2
+    share/ah-lib/
+    share/polkit-1/actions/org.agentharbor.approval.policy  # approval polkit action (APR-AREQ6)
 ```
+
+The release checks this layout for both architectures with
+`scripts/verify-portable-linux-tarball-contents.sh` (run by
+`just verify-portable-linux-tarballs`, and in the aarch64 job by
+`just verify-portable-linux-tarball-contents`): every entry listed above except
+`lib/libseccomp.so.2`, which the tarball does not ship, must be present, and the
+polkit action must be byte-identical to
+`packaging/linux/polkit/org.agentharbor.approval.policy` (the file the native
+packages install), readable by all, in directories all can list, because the polkit
+daemon reads it as its own unprivileged user. The `agent-harbor/nixpkgs` package
+repackages the x86_64 tarball and installs `oq`, `ah-mcp-connector`,
+`llm-api-proxy` and the polkit action from it.
 
 #### 4. Musl Static Binaries
 
@@ -3142,7 +3205,8 @@ architecture slice. The check must cover:
 | Website install script (`curl \| sh`) | Linux       | Developers discovering via website       | REQ-IM1  |
 | APT/YUM repositories                  | Linux       | Users wanting automatic updates          | REQ-IM2  |
 | Direct .deb/.rpm/.pkg.tar.zst/.apk    | Linux       | Offline installation, air-gapped systems | REQ-IM3  |
-| AppImage                              | Linux       | Users without root, portable installs    | REQ-IM4  |
+| AppImage (Electron desktop app)       | Linux       | Users without root, portable installs    | REQ-IM4  |
+| Portable or musl-static CLI tarball   | Linux       | CLI without root or a package manager    | REQ-IM12 |
 | Docker image                          | Linux/macOS | Server deployments, CI/CD pipelines      | REQ-IM5  |
 | macOS .dmg                            | macOS       | Typical macOS users (drag-and-drop)      | REQ-IM6  |
 | Homebrew formula                      | macOS       | CLI-only users, developers               | REQ-IM7  |

@@ -15,6 +15,10 @@ pub mod cold_cache_loss;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
+// Department SaaS Connectors M7c: the per-session SaaS connector egress
+// broker. Unix-only because `ah-credential-broker` is.
+#[cfg(unix)]
+pub mod connector_broker;
 pub mod content_coding;
 pub mod context_breakdown;
 pub mod converters;

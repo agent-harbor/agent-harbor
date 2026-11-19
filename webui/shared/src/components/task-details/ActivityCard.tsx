@@ -78,6 +78,8 @@ export interface ActivityCardProps {
   onExpand?: ((expanded: boolean) => void) | undefined;
   /** Classes applied to the body while the card is collapsed */
   collapsedBodyClass?: string | undefined;
+  /** More of the header after the action label, e.g. a link to the fork that served a turn. */
+  meta?: JSX.Element;
 }
 
 // =============================================================================
@@ -244,6 +246,9 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
             <Show when={props.actionLabel}>
               <span class="text-muted/50 text-[10px]">·</span>
               <span class="min-w-0 text-[10px] text-muted/50 break-words">{props.actionLabel}</span>
+            </Show>
+            <Show when={props.meta}>
+              <span class="min-w-0 text-[10px] text-muted">{props.meta}</span>
             </Show>
           </Show>
         </div>

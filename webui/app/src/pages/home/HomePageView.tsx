@@ -10,7 +10,8 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { For, Show, createEffect, on, type JSX } from 'solid-js';
+import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
+import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
 
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
@@ -20,7 +21,10 @@ import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sideba
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
-import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  PageTopBar,
+  TopBarSearch,
+} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
@@ -37,7 +41,7 @@ const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
 };
 
 /** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
-function Turn(props: { turn: TurnRecord }) {
+function Turn(props: { turn: TurnRecord; index: number }) {
   return (
     <div
       data-turn={props.turn.seq}
@@ -45,6 +49,7 @@ function Turn(props: { turn: TurnRecord }) {
       data-pending={props.turn.seq < 0 ? '' : undefined}
     >
       <ConversationTurnCard
+        index={props.index}
         speaker={AUTHOR_LABEL[props.turn.author]}
         role={props.turn.author}
         mine={props.turn.author === 'operator'}
@@ -123,26 +128,23 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
 
 export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   const vm = props.vm;
-  let scroller: HTMLDivElement | undefined;
   let input: HTMLTextAreaElement | undefined;
 
-  // Follow new turns only while the reader is at the bottom: a refresh that
-  // brings nothing new, or a reader scrolled up to an older turn, is left alone.
-  let atBottom = true;
-  const onScroll = () => {
-    if (scroller)
-      atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-  };
+  // Follow new turns only while the reader is stuck to the bottom (the shared
+  // createStickToBottom, the operator 2026-11-19): a scroll up by the reader
+  // stops it at once, the very bottom resumes it, and new turns alone never
+  // stop it.
+  const stick = createStickToBottom();
   createEffect(
     on(
       () => vm.turns().length,
       (count, previous) => {
-        if (scroller && (previous === undefined || count > previous) && atBottom)
-          scroller.scrollTop = scroller.scrollHeight;
+        if (previous === undefined || count > previous) stick.contentChanged();
       },
     ),
   );
-  createEffect(on(vm.conversationId, () => (atBottom = true)));
+  // A conversation opens at its latest turn.
+  createEffect(on(vm.conversationId, () => stick.resume()));
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
   });
@@ -227,6 +229,14 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 </button>
               </Show>
             </Show>
+            {/* The task page's search box with its completions (WHOME-AREQ7):
+                the conversations and sessions, opened on Enter. */}
+            <TopBarSearch
+              complete={vm.searchCompletions}
+              onSelect={vm.openSearchCompletion}
+              bindShortcut
+              testId="home-search"
+            />
           </>
         }
         right={
@@ -286,9 +296,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
 
             <div
-              ref={scroller}
-              onScroll={onScroll}
-              class="flex flex-1 flex-col overflow-y-auto px-4 py-4"
+              ref={element => onCleanup(stick.attach(element))}
+              class="flex flex-1 flex-col overflow-y-auto py-2"
+              data-testid="home-chat-scroll"
             >
               <Show when={vm.conversationId()} fallback={<NewConversationIntro />}>
                 <Show when={vm.missing()}>
@@ -300,10 +310,17 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                     tree.
                   </div>
                 </Show>
-                <div class="mx-auto flex w-full max-w-3xl flex-col gap-3">
-                  <For each={vm.turns()}>{turn => <Turn turn={turn} />}</For>
+                {/* The turns as the task page's feed rows: one background, no
+                    cards (WHOME-AREQ7, the operator 2026-11-19). */}
+                <div class="flex w-full flex-col">
+                  <For each={vm.turns()}>
+                    {(turn, index) => <Turn turn={turn} index={index()} />}
+                  </For>
                   <Show when={vm.awaitingReply()}>
-                    <div class="text-xs text-muted italic" data-testid="home-awaiting-reply">
+                    <div
+                      class="px-3 py-2 text-xs text-muted italic"
+                      data-testid="home-awaiting-reply"
+                    >
                       The Manager is working on it…
                     </div>
                   </Show>
@@ -311,16 +328,18 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               </Show>
             </div>
 
-            <div class="mx-auto w-full max-w-3xl px-4 pb-4">
+            {/* The instructions card as the task page draws it: flush, full
+                width, along the column's bottom edge. */}
+            <div class="border-t border-bdr-subtle" data-testid="home-instructions-host">
               <Show when={vm.notice()}>
-                <p class="mb-2 text-xs text-amber-300" role="status">
+                <p class="px-3 pt-2 text-xs text-amber-300" role="status">
                   {vm.notice()}
                 </p>
               </Show>
               <Show when={vm.sendTo()}>
                 {target => (
                   <div
-                    class="mb-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
+                    class="mx-3 mt-2 inline-flex items-center gap-2 rounded-full border border-bdr bg-surface-overlay px-2.5 py-0.5 text-[11px] text-secondary"
                     data-testid="home-send-to-chip"
                   >
                     <span>
@@ -344,6 +363,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
               <Show keyed when={vm.draft()}>
                 {draft => (
                   <InstructionsCard
+                    flush
                     initialText={draft.text}
                     onSubmit={text => vm.send(text)}
                     showModelSelector={false}

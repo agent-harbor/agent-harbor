@@ -15,7 +15,7 @@ import { ConversationTurnCard } from '../ConversationTurnCard';
 afterEach(() => cleanup());
 
 describe('ConversationTurnCard', () => {
-  it('renders a user turn as the task page did', () => {
+  it("renders a user turn as the feed's user row", () => {
     render(() => (
       <ConversationTurnCard
         speaker="user"
@@ -29,8 +29,11 @@ describe('ConversationTurnCard', () => {
     ));
     const card = screen.getByTestId('chat-conversation-turn');
     expect(card.getAttribute('data-turn-role')).toBe('user');
-    expect(card.className).toContain('border-brand/25');
-    expect(card.className).toContain('bg-brand/5');
+    // A feed row (WHOME-AREQ7): the shared activity card, no border of its own.
+    expect(
+      card.querySelector('[data-testid="activity-card"]')!.getAttribute('data-card-type'),
+    ).toBe('user');
+    expect(card.querySelector('[data-testid="activity-card"]')!.className).not.toContain('border');
     expect(card.textContent).toContain('user');
     expect(card.textContent).toContain('gpt-5');
     expect(card.textContent).toContain('08:00');
@@ -38,12 +41,12 @@ describe('ConversationTurnCard', () => {
     expect(screen.getAllByTestId('citation-chip')).toHaveLength(1);
   });
 
-  it("renders another speaker's turn in the card colours, with no chips when there are no citations", () => {
+  it("renders another speaker's turn as an agent row, with no chips when there are no citations", () => {
     render(() => (
       <ConversationTurnCard speaker="assistant" role="assistant" mine={false} content="Hi" />
     ));
     const card = screen.getByTestId('chat-conversation-turn');
-    expect(card.className).toContain('bg-surface-card');
+    expect(card.querySelector('[data-testid="card-sender"]')!.textContent).toBe('assistant');
     expect(screen.queryByTestId('citation-chips')).toBeNull();
   });
 });

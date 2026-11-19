@@ -733,6 +733,57 @@ pub struct ContractLlmPolicy {
     pub associated_account: Option<String>,
 }
 
+/// The contraction of a session started from a named starting point
+/// (`specs/Named-Starting-Points.md` § "A contracted session (NSP4)"): which
+/// repositories of the starting point's closure the session keeps, which it
+/// removes, what happens to the cache artifacts derived from them, and why.
+///
+/// A session over the full selection records an empty contraction: nothing
+/// removed, no artifact removed or rebuilt, no reason. The session's
+/// preparation reads the record from the admitted contract and prepares
+/// exactly what it says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContractContraction {
+    /// The named starting point the session starts from.
+    pub starting_point: String,
+    /// The identity of the cache artifact the starting point's publication
+    /// serves (what the session would get uncontracted).
+    pub artifact: String,
+    /// The publication's cache backend mode: `composable` or
+    /// `whole-workspace`.
+    pub cache_mode: String,
+    /// The repositories the session keeps, sorted.
+    pub remaining_repositories: Vec<String>,
+    /// The closure repositories the session removes, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_repositories: Vec<String>,
+    /// Composable backend: the removed repositories' own artifacts, which
+    /// are not in the session (sorted identities).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_artifacts: Vec<String>,
+    /// Whole-workspace backend: the publication's artifact, which the
+    /// session does not get and which is rebuilt over the remaining
+    /// selection (sorted identities).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuilt_artifacts: Vec<String>,
+    /// Why the repositories were removed; present exactly when something
+    /// is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ContractContraction {
+    /// Whether the session keeps the full selection (nothing removed).
+    pub fn is_empty(&self) -> bool {
+        self.removed_repositories.is_empty()
+            && self.removed_artifacts.is_empty()
+            && self.rebuilt_artifacts.is_empty()
+            && self.reason.is_none()
+    }
+}
+
 /// An admitted execution contract: what the run executes under. Caller-owned
 /// facts (who launched, the idempotency key, the parent) are outside it, so
 /// equivalent settings from any caller admit the same contract, with the same
@@ -773,6 +824,12 @@ pub struct ExecutionContract {
     /// decision, as the server does not see the requester's checkout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_policy: Option<ContractLlmPolicy>,
+    /// The contraction of a session started from a named starting point
+    /// (absent: the session does not start from one). Boxed: the contract
+    /// travels on task-creation paths that run close to the test stack size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<ContractContraction>))]
+    pub contraction: Option<Box<ContractContraction>>,
     /// `sha256:` of the admission rules and the configuration pins applied.
     pub policy_revision: String,
 }

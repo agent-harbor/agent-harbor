@@ -10,6 +10,7 @@ import solidSvg from 'vite-plugin-solid-svg';
 import { resolve } from 'path';
 import { existsSync } from 'node:fs';
 import { createPlatformContractAliases } from './platform-contract-aliases';
+import { ahRecordingPlugin } from './vite/ah-recording-plugin';
 
 const sharedSourceRoot = resolve(__dirname, '../shared/src');
 
@@ -29,6 +30,9 @@ export default defineConfig({
     }),
     solid(),
     solidSvg({ defaultAsComponent: false }),
+    // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
+    // recorded once and cached (WTA-AREQ13), the same plugin as Storybook's.
+    ahRecordingPlugin(),
   ],
   test: {
     environment: 'jsdom',

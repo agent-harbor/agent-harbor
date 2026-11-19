@@ -3025,7 +3025,7 @@ mod tests {
         std::fs::write(
             connector.join("extension.toml"),
             "name = \"stripe-finance\"\nversion = \"1.0.0\"\ndescription = \"stripe\"\n\n\
-             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         )
         .unwrap();
@@ -3071,7 +3071,7 @@ mod tests {
             .collect();
         assert_eq!(recorded, ["acme-clm-legal", "stripe-finance"]);
         assert!(
-            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            output.contains("ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
         assert!(
@@ -3114,7 +3114,7 @@ mod tests {
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.stripe.com\"]\n\
              read_only_tools = [\"stripe.balance.get\"]\n\n\
-             [[credentials]]\nname = \"stripe-restricted-key\"\nkind = \"api_key\"\n\
+             [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
         // `netsuite-accounting` is a connector no store holds (the packaged
@@ -3164,7 +3164,7 @@ mod tests {
             );
         }
         assert!(
-            output.contains("ah credentials add --service stripe-finance --credential stripe-restricted-key --kind api_key"),
+            output.contains("ah credentials add --service stripe --credential stripe-restricted-key --kind api_key"),
             "{output}"
         );
     }

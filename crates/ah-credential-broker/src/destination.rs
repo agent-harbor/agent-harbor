@@ -758,18 +758,17 @@ pub fn validate_destination(
 pub const MAX_CONNECTOR_HOSTS: usize = 32;
 
 /// The longest service or credential name in a placeholder.
-pub const MAX_REF_COMPONENT_LEN: usize = 64;
+pub const MAX_REF_COMPONENT_LEN: usize = ah_domain_types::egress_host::MAX_BROKER_REF_COMPONENT_LEN;
 
 /// Whether `name` is a valid placeholder component: 1 to
 /// [`MAX_REF_COMPONENT_LEN`] of ASCII letters, digits, `_` and `-`.
 ///
-/// The alphabet has no `:` (the placeholder's own separator), no `.` (a
-/// trailing sentence period must not become part of a credential name) and no
-/// whitespace, so a placeholder's extent in a header value is unambiguous.
+/// The rule is [`ah_domain_types::egress_host::is_valid_broker_ref_component`],
+/// which the manifest validator applies to a connector's declared credential
+/// `service` and `name` too, so a manifest cannot declare a placeholder this
+/// parser would not read.
 pub fn is_valid_ref_component(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_REF_COMPONENT_LEN
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    ah_domain_types::egress_host::is_valid_broker_ref_component(name)
 }
 
 /// Why a connector's egress policy could not be built.

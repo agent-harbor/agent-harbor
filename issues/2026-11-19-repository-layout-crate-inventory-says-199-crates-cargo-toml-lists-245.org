@@ -1,0 +1,37 @@
+#+TITLE: Repository-Layout.md's crate inventory says 199 workspace crates under crates/; Cargo.toml lists 245
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: =agents= at =7663610eb51= plus the FM1-h commits (=crates/ah-bundled-oq= added)
+  :area: =specs/Repository-Layout.md= § Crate inventory (every workspace crate)
+  :END:
+
+* Observed
+
+  =specs/Repository-Layout.md= § "Crate inventory (every workspace crate)"
+  opens with "The workspace contains *199 crates* under =crates/= (its
+  members there, as =cargo metadata --no-deps= lists them)". The
+  =[workspace] members= list of =Cargo.toml= names 244 =crates/*= members
+  at =7663610eb51= (=awk '/^members = \[/,/^\]/' Cargo.toml | grep -c
+  '^  "crates/'=), and 245 once =crates/ah-bundled-oq= is added. The
+  inventory below the sentence is therefore missing entries as well as the
+  count.
+
+* Expected
+
+  The section's own title and first sentence promise every workspace crate,
+  with the count =cargo metadata --no-deps= gives. Either the count and the
+  list follow the members, or the section stops claiming completeness.
+
+* Found during
+
+  FM1-h (2026-11-19): adding =ah-bundled-oq= to the inventory. Its entry was
+  added; the count was left alone, because correcting it means auditing the
+  45 missing entries, which is unrelated to that change.
+
+* Related
+
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM1,
+    Implementation Details, FM1-h)

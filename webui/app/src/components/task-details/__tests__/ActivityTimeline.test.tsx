@@ -577,11 +577,11 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       const container = screen.getByTestId('activity-timeline');
 
-      // Should have dark theme styling
-      expect(container.classList.contains('bg-surface-page')).toBe(true);
-      expect(container.classList.contains('border')).toBe(true);
-      expect(container.classList.contains('border-bdr')).toBe(true);
-      expect(container.classList.contains('rounded-lg')).toBe(true);
+      // Flush with the column it sits in (the operator, 2026-11-19: one
+      // background, subtle borders between sections): no card of its own.
+      expect(container.classList.contains('bg-transparent')).toBe(true);
+      expect(container.classList.contains('border')).toBe(false);
+      expect(container.classList.contains('rounded-lg')).toBe(false);
     });
   });
 

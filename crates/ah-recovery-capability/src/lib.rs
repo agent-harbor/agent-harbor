@@ -36,8 +36,14 @@
 //! GUI or a cloud entry) recovers through [`recover_remote`]: it queries the
 //! authoritative remote state of the recorded identity and attaches to it,
 //! continues it, or refuses; it can never create a new job (SS-9).
+//!
+//! Whether an observed end of an execution completes the session is decided
+//! by the obligation's recorded revision through [`judge_execution_end`]
+//! (§8): no process exit, closed PTY, lost recorder or daemon restart ever
+//! does.
 
 pub mod capability;
+pub mod completion;
 pub mod key;
 pub mod migration;
 pub mod recipe;
@@ -50,6 +56,10 @@ pub use capability::{
     IncompatibilityPolicy, InterruptedSubAgentResumeBehaviorData, LiveUpgradeDeclaration,
     Materialization, Operation, Operations, Platform, ProbeSpec, PromptTransport,
     RecoveryCapability, RequestHistory, StateAuthority, TestDisposition,
+};
+pub use completion::{
+    CompletionRefusal, CompletionVerdict, SupervisedExecutionEnd, completion_proof_kind,
+    judge_execution_end,
 };
 pub use key::{Backend, CapabilityKey, VersionRange};
 pub use migration::{COMPATIBLE_MIGRATIONS, CompatibleMigration, RecoverySelection};

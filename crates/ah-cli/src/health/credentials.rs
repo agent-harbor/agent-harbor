@@ -370,6 +370,8 @@ fn load_credentials_config() -> anyhow::Result<CredentialsConfig> {
         anyhow::anyhow!("could not determine the Agent Harbor configuration directory")
     })?;
 
+    // Storage only: the health report lists accounts and never selects one, so
+    // it does not read `[credentials.selection]`.
     let config = CredentialsConfig::default().with_base_config_dir(base_config_dir);
     Ok(config)
 }

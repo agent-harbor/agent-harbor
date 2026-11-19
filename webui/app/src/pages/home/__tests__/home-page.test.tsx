@@ -120,12 +120,12 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     const first = tree.querySelector(
       '[data-node="initiative"][data-id="agent-harbor:milestones/p0.milestones.org"]',
     )!;
-    expect(first.textContent!.split('Plan 0').length - 1).toBe(1);
+    expect(first.textContent!.split('plan-0').length - 1).toBe(1);
     expect(first.querySelectorAll('[data-testid="initiative-progress-dot"]')).toHaveLength(1);
-    // Its branch is the row's name, the plan's title the second, muted line.
+    // The branch is the row's name (WHOME-AREQ2), the plan's title in the tooltip.
     expect(first.querySelector('[data-row-title]')!.textContent).toBe('plan-0');
-    expect(first.querySelector('[data-testid="initiative-plan-title"]')!.textContent).toBe(
-      'Plan 0',
+    expect(first.querySelector('[data-row-title]')!.getAttribute('title')).toBe(
+      'plan-0\nPlan: Plan 0',
     );
     expect(screen.getByTestId('home-tree-initiatives-all').textContent).toBe(
       'Show all 24 active branches',
@@ -522,5 +522,31 @@ describe('robustness (review of increment 1)', () => {
       setConversationId('conv-areq-ledger');
       await waitFor(() => expect(managerChanges).toHaveBeenCalledWith('conv-areq-ledger'));
     });
+  });
+});
+
+describe('the shared shell (WHOME-AREQ7)', () => {
+  it("has the task page's search box, whose completions open a conversation or a session", async () => {
+    const { vm, navigate } = setup({ conversationId: 'conv-areq-ledger' });
+    expect(await screen.findByTestId('home-search')).toBeTruthy();
+    const found = await vm.searchCompletions('ledger');
+    expect(found[0]).toMatchObject({ id: '/c/conv-areq-ledger', kind: 'conversation' });
+    expect(found.some(completion => completion.kind === 'session')).toBe(true);
+    vm.openSearchCompletion(found[0]!);
+    expect(navigate).toHaveBeenCalledWith('/c/conv-areq-ledger');
+    expect(await vm.searchCompletions('   ')).toEqual([]);
+  });
+
+  it("draws the turns as the feed's rows and the input flush along the bottom", async () => {
+    setup({ conversationId: 'conv-areq-ledger' });
+    await waitFor(() =>
+      expect(screen.getAllByTestId('chat-conversation-turn').length).toBeGreaterThan(0),
+    );
+    for (const turn of screen.getAllByTestId('chat-conversation-turn')) {
+      expect(turn.querySelector('[data-testid="activity-card"]')).toBeTruthy();
+    }
+    expect(screen.getByTestId('home-instructions-host').className).toContain('border-t');
+    // The top bar keeps the task page's top edge (the activity strip's room).
+    expect(screen.getByTestId('home-top-bar-edge').getAttribute('data-placement')).toBe('top');
   });
 });

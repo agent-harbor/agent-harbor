@@ -3696,6 +3696,7 @@ async fn persist_task_contract(
             grants: Default::default(),
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: ah_execution_profiles::admission::policy_revision([]),
         })
         .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
@@ -16546,6 +16547,7 @@ fn closure_contract() -> anyhow::Result<ah_execution_profiles::admission::Sealed
         grants: Default::default(),
         launch_slot: None,
         llm_policy: None,
+        contraction: None,
         policy_revision: ah_execution_profiles::admission::policy_revision([]),
     })
     .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))

@@ -35,8 +35,8 @@ describe('responsive app chrome', () => {
         `navbar_wraps=${navbar.includes('flex flex-wrap items-center gap-2')}`,
         `nav_uses_hamburger=${navbar.includes('<HamburgerMenu')}`,
         `executor_label_hides=${executor.includes('hidden text-gray-300 sm:inline')}`,
-        `footer_one_row=${footer.includes('flex h-8 min-w-0 flex-none flex-nowrap items-center justify-between')}`,
-        `footer_mobile_shortcuts_hidden=${footer.includes("props.pageBar ? '2xl:flex' : 'sm:flex'")}`,
+        `footer_one_row=${footer.includes('flex h-8 min-w-0 flex-none flex-nowrap items-center')}`,
+        `footer_mobile_shortcuts_hidden=${footer.includes("props.pageBar ? 'lg:flex' : 'md:flex'")}`,
       ].join('\n'),
     );
 
@@ -45,12 +45,22 @@ describe('responsive app chrome', () => {
     // Destinations live in the hamburger menu, so the bar has no labels to hide (TDP-AREQ8).
     expect(navbar, `log: ${logPath}`).toContain('<HamburgerMenu');
     expect(executor, `log: ${logPath}`).toContain('hidden text-gray-300 sm:inline');
-    // One row (the operator, 2026-11-19): it never wraps; the shortcuts hide on
-    // phones, and beside a page's bar until the widest windows.
+    // One row (the operator, 2026-11-19): it never wraps; the contextual
+    // hints hide on phones, and beside a page's bar below lg.
     expect(footer, `log: ${logPath}`).toContain(
-      'flex h-8 min-w-0 flex-none flex-nowrap items-center justify-between',
+      'flex h-8 min-w-0 flex-none flex-nowrap items-center gap-x-4 overflow-hidden whitespace-nowrap',
     );
-    expect(footer, `log: ${logPath}`).toContain('hidden flex-none flex-nowrap justify-center');
-    expect(footer, `log: ${logPath}`).toContain("props.pageBar ? '2xl:flex' : 'sm:flex'");
+    expect(footer, `log: ${logPath}`).toContain('hidden flex-none flex-nowrap items-center');
+    expect(footer, `log: ${logPath}`).toContain("props.pageBar ? 'lg:flex' : 'md:flex'");
+    // Then New conversation, then All shortcuts: their display classes stand
+    // alone (a `hidden` beside the button's default `inline-flex` would lose
+    // in Tailwind 4's order, and nothing would drop).
+    expect(footer, `log: ${logPath}`).toContain(
+      "display={props.pageBar ? 'hidden md:inline-flex' : 'hidden sm:inline-flex'}",
+    );
+    expect(footer, `log: ${logPath}`).toContain(
+      "display={props.pageBar ? 'hidden sm:inline-flex' : 'inline-flex'}",
+    );
+    expect(footer, `log: ${logPath}`).not.toMatch(/<ShortcutButton[^>]*class=\{[^}]*hidden/);
   });
 });

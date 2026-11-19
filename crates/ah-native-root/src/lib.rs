@@ -101,7 +101,8 @@
 //! * **Auto-updaters and package managers are constrained to this path**: there
 //!   is **no `ah` self-updater to constrain** — `ah update`, `ah upgrade` and
 //!   `ah self-update` do not exist, and updating the binary is a package-manager
-//!   or `install/install-nix.sh` operation. The constraint is therefore
+//!   operation (`install/install.sh` installs the native packages, or the
+//!   NixOS module on NixOS). The constraint is therefore
 //!   expressed as the *only* route to a pin write
 //!   ([`verifier::PinWriteAuthorization`], which
 //!   [`policy::PinPolicyStore::commit`] and

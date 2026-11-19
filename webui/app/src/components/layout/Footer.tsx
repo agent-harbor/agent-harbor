@@ -4,8 +4,18 @@
  *
  * Footer — Keyboard shortcuts bar matching agent-harbor.com style.
  *
+ * Two groups (the operator, 2026-11-19: "important global shortcuts go to the
+ * left, changing contextual shortcuts go to the right"): at the left the
+ * inbox's bell and `⌥] Next in inbox` (the page's bar puts them there), then
+ * `⌘N New conversation` and `⌘? All shortcuts`; right-aligned, the hints of
+ * the focused element. Every shortcut shown is a button that runs the same
+ * registry entry as its key (status-bar-shortcuts.tsx). As the window narrows
+ * the hints go first, then New conversation, then All shortcuts; the bell and
+ * Next stay. The row never wraps.
+ *
  * Design matches the footer from the TaskManager demo:
- * - Compact text-[9px] monospace font
+ * - Monospace text at the status bar's base size, 12 px (the operator, 2026-11-19: the
+ *   9 px shortcuts were too small), as the inbox group
  * - Simple inline layout with bold key names
  * - Terminal-style dark background
  *
@@ -16,23 +26,43 @@
  * - Red (text-red-400): 95-100% (near/at limit)
  * Token details (input/output breakdown) are shown in a title tooltip on hover.
  */
-import { Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { useLocation } from '@solidjs/router';
 
 import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
+import { keyLabel } from '../common/InboxNavigation';
+import {
+  ShortcutButton,
+  isTextField,
+  pressKey,
+  type HintKey,
+  type StatusBarShortcut,
+} from './status-bar-shortcuts';
 
 export interface FooterProps {
   /**
    * Receives the element that takes a page's status bar (PageStatusBar's
    * StatusBarSlotContext): the footer and the page's bar are then ONE row,
-   * the hints at the left, the page's chips and the inbox at the right.
+   * the page's chips at the right, before the hints.
    */
   slotRef?: (element: HTMLElement) => void;
+  /** Receives the element at the left edge that takes the page's inbox (its bell and Next). */
+  inboxSlotRef?: (element: HTMLElement) => void;
+  /** Receives the element of the left group that takes a page's `start` chips. */
+  startSlotRef?: (element: HTMLElement) => void;
   /** Whether a page's bar is in the slot: the hints give way to it as the window narrows. */
   pageBar?: boolean;
 }
+
+/** The contexts the hints follow (the focused element's kind). */
+type FooterContext = 'draft-task' | 'task-feed' | 'default';
+
+/** Whether the `keydown` asks for the full shortcut list: ⌘? / Ctrl+? (Shift+/ on most layouts). */
+const isAllShortcutsKey = (event: KeyboardEvent) =>
+  (event.metaKey || event.ctrlKey) &&
+  (event.key === '?' || (event.code === 'Slash' && event.shiftKey));
 
 export const Footer = (props: FooterProps = {}) => {
   const { createDraft } = useDrafts();
@@ -40,44 +70,20 @@ export const Footer = (props: FooterProps = {}) => {
   const { tokenUsage } = useTokenUsageContext();
   const location = useLocation();
   const [isMac, setIsMac] = createSignal(false);
+  const [helpOpen, setHelpOpen] = createSignal(false);
+  // The element the contextual hints act on: the last one focused outside the
+  // bar (a hint activated from the keyboard has the focus itself).
+  const [focusTarget, setFocusTarget] = createSignal<HTMLElement | null>(null);
+  let footer: HTMLElement | undefined;
+  let helpButton: HTMLButtonElement | undefined;
+  let helpPanel: HTMLDivElement | undefined;
 
   // Ctrl+M ("Message manager") is only meaningful on the task-details
   // route where the SessionBreadcrumbs renders the manager-chevron popup.
   const isTaskDetailsRoute = createMemo(() => /^\/tasks\/[^/]+/.test(location.pathname));
 
-  onMount(() => {
-    if (typeof window === 'undefined') {
-      return;
-    }
-
-    setIsMac(navigator.platform.toUpperCase().indexOf('MAC') >= 0);
-
-    const handleShortcut = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey)) {
-        return;
-      }
-
-      if (event.key.toLowerCase() !== 'n') {
-        return;
-      }
-
-      const target = event.target;
-      if (target && target instanceof window.HTMLElement) {
-        const tagName = target.tagName?.toLowerCase();
-        const isEditable =
-          tagName === 'input' || tagName === 'textarea' || target.isContentEditable;
-        if (isEditable) {
-          return;
-        }
-      }
-
-      event.preventDefault();
-      void handleNewDraft();
-    };
-
-    window.addEventListener('keydown', handleShortcut);
-    onCleanup(() => window.removeEventListener('keydown', handleShortcut));
-  });
+  const modKey = () => (isMac() ? '⌘' : 'Ctrl+');
+  const modAria = () => (isMac() ? 'Meta' : 'Control');
 
   const handleNewDraft = async () => {
     if (!import.meta.env.PROD) {
@@ -97,9 +103,109 @@ export const Footer = (props: FooterProps = {}) => {
     }
   };
 
+  const closeHelp = (restoreFocus: boolean) => {
+    setHelpOpen(false);
+    if (restoreFocus) helpButton?.focus();
+  };
+
+  // The global group: the registry entries the keys and the buttons share.
+  const newConversation: StatusBarShortcut = {
+    id: 'new-conversation',
+    get keys() {
+      return `${modKey()}N`;
+    },
+    get ariaKeys() {
+      return `${modAria()}+N`;
+    },
+    // "New conversation", for consistency (the operator, 2026-11-19); it still drafts a task.
+    label: 'New conversation',
+    run: () => void handleNewDraft(),
+  };
+  const allShortcuts: StatusBarShortcut = {
+    id: 'all-shortcuts',
+    get keys() {
+      return `${modKey()}?`;
+    },
+    get ariaKeys() {
+      return `${modAria()}+?`;
+    },
+    label: 'All shortcuts',
+    run: () => (helpOpen() ? closeHelp(true) : setHelpOpen(true)),
+  };
+
+  onMount(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    setIsMac(navigator.platform.toUpperCase().indexOf('MAC') >= 0);
+
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && helpOpen()) {
+        event.preventDefault();
+        closeHelp(true);
+        return;
+      }
+      if (isAllShortcutsKey(event)) {
+        event.preventDefault();
+        allShortcuts.run();
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey)) {
+        return;
+      }
+
+      if (event.key.toLowerCase() !== 'n') {
+        return;
+      }
+
+      const target = event.target;
+      if (target && target instanceof window.HTMLElement) {
+        const tagName = target.tagName?.toLowerCase();
+        const isEditable =
+          tagName === 'input' || tagName === 'textarea' || target.isContentEditable;
+        if (isEditable) {
+          return;
+        }
+      }
+
+      event.preventDefault();
+      newConversation.run();
+    };
+
+    // The hints' target follows the focus outside the bar; it is dropped when
+    // the focus leaves for nowhere (a click on the page's background).
+    const inBar = (node: EventTarget | null) => node instanceof Node && !!footer?.contains(node);
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement && !inBar(event.target)) {
+        setFocusTarget(event.target);
+      }
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      if (!event.relatedTarget && !inBar(event.target)) setFocusTarget(null);
+    };
+    const onPointer = (event: PointerEvent) => {
+      if (!helpOpen()) return;
+      const node = event.target as Node;
+      if (helpPanel?.contains(node) || helpButton?.contains(node)) return;
+      setHelpOpen(false);
+    };
+
+    window.addEventListener('keydown', handleShortcut);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    document.addEventListener('pointerdown', onPointer);
+    onCleanup(() => {
+      window.removeEventListener('keydown', handleShortcut);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      document.removeEventListener('pointerdown', onPointer);
+    });
+  });
+
   const resolvedAgentCount = createMemo(() => focusState().focusedDraftAgentCount);
 
-  const footerContext = createMemo(() => {
+  const footerContext = createMemo((): FooterContext => {
     const state = focusState();
 
     switch (state.focusedElement) {
@@ -112,9 +218,7 @@ export const Footer = (props: FooterProps = {}) => {
     }
   });
 
-  const enterShortcutLabel = createMemo(() => {
-    const context = footerContext();
-
+  const enterLabel = (context: FooterContext) => {
     switch (context) {
       case 'draft-task': {
         const agentCount = resolvedAgentCount() ?? 0;
@@ -125,9 +229,108 @@ export const Footer = (props: FooterProps = {}) => {
       default:
         return 'Go';
     }
-  });
+  };
 
-  const modKey = () => (isMac() ? '⌘' : 'Ctrl');
+  // The contextual hints: each presses its key on the focused element, and
+  // applies only while there is one (Shift+Enter and Tab: a text field).
+  const hasTarget = () => {
+    const target = focusTarget();
+    return !!target && target.isConnected;
+  };
+  const targetEdits = () => {
+    const target = focusTarget();
+    return !!target && target.isConnected && (isTextField(target) || target.isContentEditable);
+  };
+  const press = (key: HintKey) => () => {
+    const target = focusTarget();
+    if (target?.isConnected) pressKey(target, key);
+  };
+  const navigate: StatusBarShortcut = {
+    id: 'navigate',
+    keys: '↑↓',
+    ariaKeys: 'ArrowUp ArrowDown',
+    label: 'Navigate',
+    run: press({ key: 'ArrowDown', code: 'ArrowDown' }),
+    enabled: hasTarget,
+    keepsFocus: true,
+  };
+  const enter = (context: FooterContext): StatusBarShortcut => ({
+    id: 'enter',
+    keys: 'Enter',
+    ariaKeys: 'Enter',
+    label: enterLabel(context),
+    run: press({ key: 'Enter', code: 'Enter' }),
+    enabled: hasTarget,
+    keepsFocus: true,
+  });
+  const newline: StatusBarShortcut = {
+    id: 'newline',
+    keys: 'Shift+Enter',
+    ariaKeys: 'Shift+Enter',
+    label: 'Insert newline',
+    run: press({ key: 'Enter', code: 'Enter', shiftKey: true }),
+    enabled: targetEdits,
+    keepsFocus: true,
+  };
+  const nextField: StatusBarShortcut = {
+    id: 'next-field',
+    keys: 'Tab',
+    ariaKeys: 'Tab',
+    label: 'Next field',
+    run: press({ key: 'Tab', code: 'Tab' }),
+    enabled: hasTarget,
+    keepsFocus: true,
+  };
+  const messageManager: StatusBarShortcut = {
+    id: 'message-manager',
+    get keys() {
+      return `${modKey()}M`;
+    },
+    get ariaKeys() {
+      return `${modAria()}+M`;
+    },
+    label: 'Message manager',
+    // The page's own Ctrl+M listener, which ignores presses in text fields.
+    run: () =>
+      pressKey(document.body, { key: 'm', code: 'KeyM', ctrlKey: !isMac(), metaKey: isMac() }),
+  };
+
+  const contextHints = (context: FooterContext): StatusBarShortcut[] => {
+    switch (context) {
+      case 'task-feed':
+        return [navigate, enter(context)];
+      case 'draft-task':
+        return [enter(context), newline, nextField];
+      default:
+        return [navigate, enter(context), ...(isTaskDetailsRoute() ? [messageManager] : [])];
+    }
+  };
+  const hints = createMemo(() => contextHints(footerContext()));
+
+  // The full list (⌘?): the global keys, then each context's.
+  const helpGroups = createMemo(() => [
+    {
+      title: 'Everywhere',
+      rows: [
+        { keys: keyLabel(']'), label: 'Next in inbox' },
+        { keys: keyLabel('['), label: 'Previous in inbox' },
+        { keys: newConversation.keys, label: newConversation.label },
+        { keys: allShortcuts.keys, label: allShortcuts.label },
+      ],
+    },
+    {
+      title: 'Task list',
+      rows: contextHints('task-feed').map(({ keys, label }) => ({ keys, label })),
+    },
+    {
+      title: 'Draft',
+      rows: contextHints('draft-task').map(({ keys, label }) => ({ keys, label })),
+    },
+    {
+      title: 'Task page',
+      rows: [{ keys: messageManager.keys, label: messageManager.label }],
+    },
+  ]);
 
   /**
    * Maps the semantic usage level from TokenUsageVM to a Tailwind CSS color class.
@@ -154,93 +357,66 @@ export const Footer = (props: FooterProps = {}) => {
 
   return (
     <footer
+      ref={footer}
       class={`
-        flex h-8 min-w-0 flex-none flex-nowrap items-center justify-between gap-x-4 border-t border-bdr/60
-        bg-surface-card px-3 font-mono text-[9px] text-muted sm:px-4
+        flex h-8 min-w-0 flex-none flex-nowrap items-center gap-x-4 overflow-hidden whitespace-nowrap
+        border-t border-bdr-subtle bg-surface-section px-3 font-mono text-xs text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
       data-testid="app-footer"
       data-page-bar={props.pageBar ? '' : undefined}
     >
-      {/* Left side - New task button. With a page's bar beside it, it goes as
-          the window narrows, before the page's chips; the inbox stays last. */}
+      {/* Left: the global group. The inbox (the bell and Next in inbox) is the
+          page's bar's; it stays to the last as the window narrows. */}
       <div
         role="toolbar"
-        aria-label="Actions"
-        class={`flex-none ${props.pageBar ? 'hidden xl:block' : ''}`}
+        aria-label="Global shortcuts"
+        class="flex h-full min-w-0 flex-none items-center gap-3"
+        data-testid="app-footer-left"
       >
-        <button
-          onClick={() => void handleNewDraft()}
-          class={`
-            cursor-pointer font-mono text-[9px] text-muted transition-colors
-            hover:text-brand
-            focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-          `}
-          aria-label={`New draft task (${modKey()}+N)`}
+        <div
+          ref={element => props.inboxSlotRef?.(element)}
+          class="flex h-full flex-none items-center font-sans empty:hidden"
+          data-testid="app-footer-inbox"
+        />
+        <ShortcutButton
+          shortcut={newConversation}
+          display={props.pageBar ? 'hidden md:inline-flex' : 'hidden sm:inline-flex'}
+        />
+        <ShortcutButton
+          shortcut={allShortcuts}
+          display={props.pageBar ? 'hidden sm:inline-flex' : 'inline-flex'}
+          ref={element => (helpButton = element)}
+        />
+        <div
+          ref={element => props.startSlotRef?.(element)}
+          class="flex h-full min-w-0 items-center font-sans"
+          data-testid="app-footer-page-start"
+        />
+      </div>
+
+      {/* Right-aligned: the page's chips, then the hints of the focused
+          element, which go first as the window narrows. */}
+      <div
+        class="flex h-full min-w-0 flex-1 items-center justify-end gap-x-4"
+        data-testid="app-footer-right"
+      >
+        <div
+          ref={element => props.slotRef?.(element)}
+          class="flex h-full min-w-0 flex-1 items-center justify-end font-sans"
+          data-testid="app-footer-page-bar"
+        />
+        <div
+          class={`hidden flex-none flex-nowrap items-center gap-x-3 whitespace-nowrap ${
+            props.pageBar ? 'lg:flex' : 'md:flex'
+          }`}
+          role="toolbar"
+          aria-label="Keyboard shortcuts"
+          data-testid="app-footer-context"
         >
-          <span class="hidden text-secondary font-bold sm:inline">{modKey()}+N </span>
-          {/* "New conversation", for consistency (the operator, 2026-11-19); it still drafts a task. */}
-          <span>New conversation</span>
-        </button>
-      </div>
-
-      {/* Center - Context-sensitive shortcuts */}
-      <div
-        class={`hidden flex-none flex-nowrap justify-center gap-x-4 whitespace-nowrap ${
-          props.pageBar ? '2xl:flex' : 'sm:flex'
-        }`}
-        role="toolbar"
-        aria-label="Keyboard shortcuts"
-      >
-        <Show when={footerContext() === 'task-feed'}>
-          <span aria-label="Keyboard shortcut: Navigate between tasks">
-            <span class="text-secondary font-bold">↑↓</span> Navigate
-          </span>
-          <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
-            <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
-          </span>
-        </Show>
-
-        <Show when={footerContext() === 'draft-task'}>
-          <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
-            <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
-          </span>
-          <span aria-label="Keyboard shortcut: Shift+Enter inserts a new line">
-            <span class="text-secondary font-bold">Shift+Enter</span> Insert newline
-          </span>
-          <span aria-label="Keyboard shortcut: Tab moves to the next field">
-            <span class="text-secondary font-bold">Tab</span> Next field
-          </span>
-        </Show>
-
-        <Show when={footerContext() === 'default'}>
-          <span aria-label="Keyboard shortcut: Navigate between tasks">
-            <span class="text-secondary font-bold">↑↓</span> Navigate
-          </span>
-          <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
-            <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
-          </span>
-          <Show when={isTaskDetailsRoute()}>
-            <span aria-label={`Keyboard shortcut: ${modKey()}+M message the Manager agent`}>
-              <span class="text-secondary font-bold">{modKey()}+M</span> Message manager
-            </span>
-          </Show>
-          <span aria-label="Keyboard shortcut: Ctrl+? for help">
-            <span class="text-secondary font-bold">{modKey()}+?</span> Shortcut help
-          </span>
-        </Show>
-      </div>
-
-      {/* The page's status bar, when the page has one (one row, operator 2026-11-19). */}
-      <div
-        ref={element => props.slotRef?.(element)}
-        class="flex h-full min-w-0 flex-1 items-center font-sans"
-        data-testid="app-footer-page-bar"
-      />
-
-      {/* Right side - Token usage (M5); a page's bar shows its own context. */}
-      <div class="flex flex-none items-center gap-3">
+          <For each={hints()}>{hint => <ShortcutButton shortcut={hint} />}</For>
+        </div>
         <Show when={!props.pageBar && tokenUsage()}>
           {usage => (
             <span
@@ -254,6 +430,36 @@ export const Footer = (props: FooterProps = {}) => {
           )}
         </Show>
       </div>
+
+      <Show when={helpOpen()}>
+        <div
+          ref={helpPanel}
+          class="popup-surface fixed bottom-9 left-2 z-50 max-h-[calc(100vh-3rem)] w-[22rem] max-w-[calc(100vw-1rem)] overflow-auto p-2 font-sans"
+          role="dialog"
+          aria-label="All shortcuts"
+          data-testid="shortcut-help"
+        >
+          <For each={helpGroups()}>
+            {group => (
+              <section class="py-1">
+                <h3 class="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  {group.title}
+                </h3>
+                <dl class="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 px-2 text-xs">
+                  <For each={group.rows}>
+                    {row => (
+                      <>
+                        <dt class="font-mono font-bold text-secondary">{row.keys}</dt>
+                        <dd class="text-primary">{row.label}</dd>
+                      </>
+                    )}
+                  </For>
+                </dl>
+              </section>
+            )}
+          </For>
+        </div>
+      </Show>
     </footer>
   );
 };

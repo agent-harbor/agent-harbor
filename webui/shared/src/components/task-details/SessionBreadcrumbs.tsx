@@ -6,7 +6,7 @@
  * live-agents row with a Manager-popup trigger.
  *
  * The breadcrumb bar shows the canonical path to the current session.
- * Clicking the dropdown chevron opens the SessionGraph component
+ * Clicking the current crumb (the title; it has no chevron) opens the SessionGraph component
  * as a panel below the breadcrumbs, showing the full execution DAG.
  */
 
@@ -228,26 +228,14 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       </span>
                     </Show>
 
-                    <svg
-                      class={`w-3 h-3 transition-transform ${isDropdownOpen() ? 'rotate-180' : ''}`}
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d="M19 9l-7 7-7-7"
-                      />
-                    </svg>
+                    {/* No chevron after the title (the operator, 2026-11-19; TDP-AREQ18). */}
                   </button>
 
                   {/* SessionGraph dropdown panel */}
                   <Show when={isDropdownOpen() && hasSessions()}>
                     <div class="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)} />
                     <div
-                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[700px] shadow-lg shadow-black/50"
+                      class="absolute top-full right-0 mt-1 z-50 min-w-[360px] max-w-[700px] popup-surface overflow-hidden"
                       data-testid="session-navigator"
                     >
                       <SessionGraph
@@ -472,7 +460,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                 ref={el => {
                   managerPopupRef = el;
                 }}
-                class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-purple-400/30 bg-surface-page shadow-lg shadow-black/40"
+                class="popup-surface absolute right-0 top-full z-40 mt-2 w-[640px] border-purple-400/30"
                 role="dialog"
                 aria-label="Message Manager"
                 data-testid="manager-popover"
