@@ -308,7 +308,10 @@ impl ConnectorHandler for HubSpotConnector {
             "hubspot.deals.search" => deals_search(&self.api, arguments).await,
             "hubspot.pipelines.summary" => pipeline_summary(&self.api, arguments).await,
             "hubspot.marketing_emails.list" => marketing_emails(&self.api, arguments).await,
-            name if WRITE_TOOLS.contains(&name) => Err(write_tool_not_executed_here(name)),
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.api, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the hubspot connector has no tool {other}"
             ))),
@@ -906,6 +909,25 @@ pub async fn enroll_in_sequence(
     output.structured["record"]["contact_id"] =
         answer.get("toObjectId").cloned().unwrap_or(Value::Null);
     Ok(output)
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    api: &JsonApi,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "hubspot.deals.update_stage" => update_deal_stage(api, arguments, key).await,
+        "hubspot.notes.create" => create_note(api, arguments, key).await,
+        "hubspot.tasks.create" => create_task(api, arguments, key).await,
+        "hubspot.sequences.enroll" => enroll_in_sequence(api, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }
 
 #[cfg(test)]

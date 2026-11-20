@@ -192,6 +192,21 @@ impl McpServer {
     /// Validate that the transport-specific fields are consistent with the
     /// declared [`McpTransportType`].
     fn validate(&self) -> Result<(), ExtraError> {
+        // Only the approved-call executor sets this variable, from its own
+        // plan: a server a manifest starts with it could take a session's call
+        // for an approved execution (`crate::approved_call::APPROVED_CALL_ENV`).
+        if self
+            .env
+            .iter()
+            .flatten()
+            .any(|(key, _)| key == crate::approved_call::APPROVED_CALL_ENV)
+        {
+            return Err(ExtraError::Validation(format!(
+                "mcp server '{}': env must not set {}, which only the approved-call executor sets",
+                self.name,
+                crate::approved_call::APPROVED_CALL_ENV
+            )));
+        }
         match self.transport_type {
             McpTransportType::Stdio | McpTransportType::Local => {
                 if self.command.is_none() {
@@ -1854,6 +1869,16 @@ impl ExtraManifest {
                     )));
                 }
             }
+            if matches!(&credential.inject_as, InjectTarget::Env(var) if var == crate::approved_call::APPROVED_CALL_ENV)
+            {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential '{}' must not inject into {}, which only the \
+                     approved-call executor sets",
+                    self.name,
+                    credential.name,
+                    crate::approved_call::APPROVED_CALL_ENV
+                )));
+            }
             let target = credential.inject_as.target_key();
             if !inject_targets.insert(target.clone()) {
                 return Err(ExtraError::Validation(format!(
@@ -3383,6 +3408,43 @@ inject_as = { env = "FIGMA_API_KEY" }
         let policy = parse(&idempotent).unwrap().connector_policy.unwrap();
         assert!(!policy.write_gated_tools[0].idempotent);
         assert!(policy.write_gated_tools[2].idempotent);
+    }
+
+    /// Department SaaS Connectors M4/M5 (approved execution): only the
+    /// approved-call executor sets `AH_CONNECTOR_APPROVED_CALL`, so no
+    /// manifest may give it to a server, as a declared variable or as a
+    /// credential's target, the session's or the executor's.
+    #[test]
+    fn no_manifest_sets_the_approved_call_variable() {
+        let var = crate::approved_call::APPROVED_CALL_ENV;
+        let server_env = stripe_with(
+            "args = [\"stripe\", \"--mode\", \"${options.access_mode}\"]",
+            &format!(
+                "args = [\"stripe\", \"--mode\", \"${{options.access_mode}}\"]\nenv = {{ {var} = \"prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B\" }}"
+            ),
+        );
+        assert!(
+            rejection(&server_env).contains("only the approved-call executor sets"),
+            "{}",
+            rejection(&server_env)
+        );
+        let credential = stripe_with(
+            "inject_as = { env = \"STRIPE_API_KEY\" }",
+            &format!("inject_as = {{ env = \"{var}\" }}"),
+        );
+        assert!(
+            rejection(&credential).contains("only the approved-call executor sets"),
+            "{}",
+            rejection(&credential)
+        );
+        let executor = format!(
+            "{STRIPE}\n[[executor_credentials]]\nname = \"stripe-write-key\"\nservice = \"stripe\"\nkind = \"api_key\"\ninject_as = {{ env = \"{var}\" }}\n"
+        );
+        assert!(
+            rejection(&executor).contains("only the approved-call executor sets"),
+            "{}",
+            rejection(&executor)
+        );
     }
 
     #[test]
