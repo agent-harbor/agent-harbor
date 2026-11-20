@@ -1513,6 +1513,130 @@
 *** Verification
     - crates/ah-rest-server/src/manager_acp_host_tests.rs (the host against doubles); crates/ah-cli/tests/acp_stdio_bridge.rs (the stdio hand-over, captured); ☐ a live e2e: the Manager session and a fork recorded from claude-code-acp through the capture proxy.
 
+** M16: The persisted session_wait_state
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M4
+   :complexity: large
+   :END:
+
+   Operator decision NI-OD8, 2026-11-17 (specs/Session-Activity-States.md
+   § NI-OD8, "One persisted state"). The hub's inbox read as empty for
+   minutes after a restart, because its first read replayed the whole
+   history of about 4.6k sessions
+   (issues/2026-11-17-the-hub-inbox-is-empty-until-its-first-read-hydrates-every-session.org).
+   The list, the detail and the inbox also kept three copies of the wait
+   state, which could disagree. This milestone is M1 of the approved design
+   (DESIGN-persisted-wait-state.md, kept with the inbox-empty work; its
+   decisions D1-D4 are recorded under NI-OD8), targeted at pin 25. M2-M5 of
+   that design (the liveness lease and route, the proxy state publish, the
+   versioned screen classes, O4 in full) follow as later milestones.
+
+*** Deliverables
+    - [X] The table and the ingest. A session_wait_state row per session (migration for SQLite and PostgreSQL; SessionWaitStateStore in crates/ah-local-db/src/session_wait_state.rs):
+      - it is updated at every ingest path from the stored row plus one event (WaitFold::apply), from one ordered stream per server (amended 2026-11-18, specs/Session-Activity-States.md § The wait state is kept per session): on a server that keeps recordings, the session's events.ahr, which mirrors store events and deliveries and holds local recordings and uploads, folded by the recording-summary maintainer in the summary's transaction; otherwise session_events, in the append's transaction. Import, status changes, creation and deletion write it too;
+      - a high-water mark per stream (store_seq, recording_seq = the record's ordinal in the file) ignores a replayed event;
+      - origin is live, backfill or partial (a row a live event made for a session with no row yet); version is raised by every write, and the backfill and the maintainer write back only over the version they read.
+    - [X] The reads. The inbox, the session list and the session detail copy the row's projection (awaiting_input, state, kind, item id, question) and never fold or re-apply a status. The inbox reads no history, and does not wait for a cache-warmth hydration. On a server that reads the rows, InboxTracker keeps only its settings, its change signal and the budget trips (a multi-tenant server, or one over a store that keeps no rows, keeps today's path and its folds: specs/Session-Activity-States.md § The wait state is kept per session, amendment 10). recording_summaries.fold_state no longer carries the wait (FOLD_VERSION 3).
+    - [X] The backfill. A background task builds the rows of sessions with no row, a partial row or an older fold version from a replay, newest first, a bounded number at a time, without overwriting a live event that landed during the replay. Progress is shown as GET /api/v1/inbox's backfill {done, total} and unknown count (REST contract and specs/REST-Service/API.md#inbox), in ah health, and in the WebUI's inbox loading line.
+    - [X] The spec amendments: specs/Session-Activity-States.md (the two stream marks, origin, the inbox not waiting for cache warmth, readers copying the row) and specs/REST-Service/API.md#inbox.
+
+*** Verification
+    - test_name: test_list_detail_and_inbox_agree_on_every_wait_fixture
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: The list, the detail and the inbox give the same awaiting_input, state, kind and item id on every fixture: a store-only park and release, a recording-only park, a row status that differs from the recording's, and a fold-version bump while the backfill refolds.
+      status: passing 2026-11-18
+      falsifying_mutation: Letting the list re-apply its recording-reconciled status to the row makes the status-mismatch fixture disagree with the inbox.
+    - test_name: test_restart_reads_rows_with_zero_replay_for_5k_sessions
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: A server restarted over 5k sessions with rows loads no session history (the history loader is counted), and GET /api/v1/inbox answers in under 100 ms.
+      status: passing 2026-11-18
+      falsifying_mutation: Hydrating the inbox from the history again (the old InboxTracker path) loads every waiting session's history and fails the count.
+    - test_name: test_wait_state_seq_guard_ignores_replayed_and_out_of_order_events
+      file: crates/ah-rest-server/src/wait_state.rs
+      description: A replayed recording upload, an out-of-order one and a re-delivered store event never move the row backwards.
+      status: passing 2026-11-18
+    - test_name: test_wait_state_backfill_progress_and_no_lost_live_event
+      file: crates/ah-rest-server/src/inbox_tests.rs
+      description: The backfill's done count rises from 0 to total, partial rows are rebuilt, and a live event stored during a replay is kept.
+      status: passing 2026-11-18
+    - test_name: test_failed_wait_state_write_rolls_back_the_event
+      file: crates/ah-local-db/src/session_wait_state.rs
+      description: An append whose row write fails stores neither the event nor the row.
+      status: passing 2026-11-18
+
+*** Modules to Study & Entry Points
+    - crates/ah-rest-server/src/inbox.rs (WaitFold, ranked_inbox), crates/ah-rest-server/src/handlers/sessions.rs (the list and detail projections), crates/ah-rest-server/src/recording_summaries.rs.
+    - crates/ah-local-db/src/session_events.rs and session_delivery_operations.rs: the appends the row write joins.
+    - crates/ah-rest-server/src/handlers/recording.rs: recording uploads and their event_idx high-water mark.
+
+** M17: Inbox client navigation: the focus cascade, the status-line inbox and the CLI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M16
+   :external_prereqs: 2026-11-03-Front-End-Surfaces.milestones.org#FES-M13
+   :complexity: large
+   :END:
+
+   Moved here by the operator on 2026-11-17 from Fleet-and-Campaign-Manager
+   FM9: its unbuilt client parts. fm-mgr removes them from FM9 on its side;
+   FM9's familiarity, draft-answer and unified-navigation parts stay there.
+   The server half of the same move, GET /api/v1/inbox/events and the named
+   cursors, stays with Front-End-Surfaces FES-M13, which planned it first
+   (agent-upgrades, 2026-11-18). Behaviour: specs/Inbox-Prioritization.md
+   § CLI and Streaming and § Navigation: Prev and Next beside the Bell,
+   specs/CLI/inbox.md, and specs/Agent-Activity-TUI-PRD.md § Inbox and
+   Progress in the Status Line.
+
+   It runs after M16, the persisted session_wait_state, and after FES-M13.
+   Every part reads the inbox through FES-M13's stream and cursors and GET
+   /api/v1/inbox, which all read the session_wait_state row. No client folds
+   a timeline or keeps its own copy of what a session waits on.
+
+   Existing consumer: m4's tmux needs-input line (dotfiles
+   bin/tmux-needs-input) polls ah session list for awaiting_input today,
+   because the inbox was too slow. It switches to ah inbox watch here.
+
+*** Deliverables
+    - [ ] The CLI, in crates/ah-cli/src/inbox_cmd.rs (ah inbox list exists), over FES-M13's stream and cursors (FM-AREQ16):
+      - ah inbox watch [--since <seq>] [--until-event] [--launched-by <id>];
+      - ah inbox next [--cursor <name>] [--focus] and ah inbox prev [--cursor <name>] [--focus].
+    - [ ] The multiplexer focus cascade and ah session attach <ID> --running (FM-AREQ18), in crates/ah-cli/src/inbox_cmd.rs, crates/ah-cli/src/session_cmd.rs and crates/ah-mux/src/lib.rs:
+      - Add inbox.navigation = "follow" | "open" (default "follow") to the [inbox] config.
+      - When ah inbox next --focus or the TUI's Next (Alt+]) runs inside a multiplexer:
+        1. if a window or pane carries @ah_attach_session=<target> (or the pane marker), focus it;
+        2. else, with inbox.navigation = "follow" and the caller inside an attached session TUI, switch the current TUI stream to <target>;
+        3. else (inbox.navigation = "open"), open a new multiplexer window or pane attached to <target>.
+      - ah session attach <ID> --running attaches to a running session's live TUI stream.
+    - [ ] The status-line inbox, in crates/ah-tui/src/ui.rs (FM-AREQ17):
+      - the ‹ N › indicator at the left of the session TUI's status line, N being the inbox's item count, kept current by the stream;
+      - Alt+] and Alt+[ step to the next and previous item in place, through the default cursor;
+      - the M<done>/<total> milestone progress indicator on the right; Enter or a click opens the popup with Milestones, Sessions and the FM5 Review Record.
+    - [ ] m4's tmux needs-input line (dotfiles bin/tmux-needs-input) reads ah inbox watch instead of polling ah session list.
+
+*** Verification
+    - test_name: test_mux_focus_cascade_existing_pane_follow_and_open
+      file: crates/ah-cli/src/inbox_cmd.rs
+      description: With a fake tmux script, the three steps of the focus cascade (FM-AREQ18): (1) focus an existing pane carrying @ah_attach_session=<id>; (2) switch the active session TUI stream in place when inbox.navigation = "follow"; (3) open a new window when inbox.navigation = "open".
+      status: pending
+      negative_control: When @ah_attach_session=<id> already exists in window 2, inbox.navigation = "open" focuses window 2 instead of opening a duplicate window.
+    - test_name: snapshot_tui_session_status_line_inbox_and_milestone_popup
+      file: crates/ah-tui/tests/snapshot_session_status_line.rs
+      description: Ratatui TestBackend and insta golden snapshot, with #[tokio::test(start_paused = true)], of the ‹ 3 › inbox indicator and the M4/9 milestone indicator and popup in the session TUI; the count follows an item.resolved on the stream (FM-AREQ17).
+      status: pending
+      vacuity_guard: Asserts zero LLM API proxy calls while the status line and the popup render (FM-AREQ11).
+    - test_name: e2e_inbox_watch_and_next_walk_a_real_server
+      file: crates/ah-cli/tests/inbox_watch_next.rs
+      description: ah inbox watch --until-event against a real server prints item.added when a session parks, and ah inbox next / prev walk the server's default cursor in the selector's order.
+      status: pending
+      falsifying_mutation: Keeping the cursor position in the CLI process instead of the server makes a second ah inbox next start over from the first item.
+
+*** Modules to Study & Entry Points
+    - FES-M13 as landed: the stream and the cursors.
+    - crates/ah-cli/src/inbox_cmd.rs and crates/ah-cli/src/session_cmd.rs: the inbox CLI and ah session attach.
+    - crates/ah-mux/src/lib.rs and crates/ah-mux/src/tmux.rs: pane markers and window focus.
+    - crates/ah-tui/src/ui.rs: the session TUI's status line and overlays.
+
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
   - docs/contributors/Designing-Automated-Tests.md - test layering and mocking rules
