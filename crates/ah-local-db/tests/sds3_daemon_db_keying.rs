@@ -417,6 +417,9 @@ fn keying_is_off_in_release_builds_and_on_only_by_the_test_hook() {
 /// `ah-local-db`, and a new normal dependency would change its lock); the
 /// payload, the protocol under test, is this crate's
 /// (`daemon_database_key_handoff_payload`).
+// Unix only: it passes a descriptor across `exec`, as its one caller
+// (a `cfg(unix)` test) needs.
+#[cfg(unix)]
 fn hand_daemon_database_key_to_child(
     command: &mut Command,
     database: &Path,

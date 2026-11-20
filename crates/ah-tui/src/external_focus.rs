@@ -422,6 +422,7 @@ fn notice(key: &str, outcome: &CommandOutcome, timeout: Duration) -> Option<Stri
 }
 
 /// The name of the machine the viewer runs on (`{local_host}`).
+#[cfg(unix)]
 fn local_host_name() -> Option<String> {
     let mut buffer = [0u8; 256];
     // SAFETY: the buffer is valid for its whole length; gethostname writes at
@@ -432,6 +433,13 @@ fn local_host_name() -> Option<String> {
     }
     let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
     String::from_utf8(buffer[..end].to_vec()).ok().filter(|name| !name.is_empty())
+}
+
+/// The name of the machine the viewer runs on (`{local_host}`): Windows
+/// names it in `COMPUTERNAME`.
+#[cfg(not(unix))]
+fn local_host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
 }
 
 /// `[multiplexer.navigation]` from the host's own layers (system, user,
