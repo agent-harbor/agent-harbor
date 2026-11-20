@@ -88,8 +88,15 @@ HOSTED_SUITES = (
 SANDBOX_FILTER = "binary(sub_session_reporting) & test(/sandbox/)"
 # The suites the sandboxed recipe runs: the sandboxed sub_session_reporting
 # tests, every connector_broker_launch test (each launches `ah claude` in the
-# real sandbox; Department SaaS Connectors M7d) and the boundary suite.
-SANDBOXED_SUITES = ("sub_session_reporting", "connector_broker_launch", "sandbox_repository_boundary")
+# real sandbox; Department SaaS Connectors M7d), every connector_approved_call
+# test (each runs an approved call's connector in a fresh sandbox; M7e) and the
+# boundary suite.
+SANDBOXED_SUITES = (
+    "sub_session_reporting",
+    "connector_broker_launch",
+    "connector_approved_call",
+    "sandbox_repository_boundary",
+)
 SANDBOXED_SUB_SESSION_TESTS = {
     "a_sandboxed_sub_session_can_send_its_blocker_command",
     "a_sandboxed_background_job_still_running_at_settle_is_annotated",
@@ -145,7 +152,7 @@ HOSTED_BODY = (
 SANDBOXED_BODY = (
     WRAPPERS + CGROUP_WRAPPER + NEXTEST
     + "".join(f"--test {suite} " for suite in SANDBOXED_SUITES)
-    + f'-E "({SANDBOX_FILTER}) | binary(connector_broker_launch) | (binary(sandbox_repository_boundary) & not test(/^({{{{{ZFS_VARIABLE}}}}})$/))"' + ARGS
+    + f'-E "({SANDBOX_FILTER}) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{{{{ZFS_VARIABLE}}}}})$/))"' + ARGS
 )
 # The ZFS-host recipe runs the same suite, so it needs the same delegated cgroup.
 ZFS_BODY = (

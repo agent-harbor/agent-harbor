@@ -3813,6 +3813,33 @@ pub struct InboxResponse {
     /// through the local daemon"). Empty on a server with no fleet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<InboxDegradedServer>,
+    /// How far the server has come building the persisted wait state of the
+    /// sessions it had before it kept one (`specs/REST-Service/API.md`
+    /// § Inbox, `specs/Session-Activity-States.md` § The wait state is kept
+    /// per session): absent once every session has a complete row, and on a
+    /// server that keeps none. While present, the items list only the
+    /// sessions whose wait is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<InboxBackfill>,
+    /// How many sessions' wait is not known yet (no row, or a row started by
+    /// a live event that the backfill has not completed): they may wait
+    /// without being listed. Absent when zero.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub unknown: u64,
+}
+
+/// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
+/// complete (`done`) of all the server knows (`total`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBackfill {
+    pub done: u64,
+    pub total: u64,
+}
+
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
 }
 
 /// How often a surface showing a session sends its viewing heartbeat
