@@ -56,8 +56,8 @@ use std::path::{Path, PathBuf};
 use ah_cache_algebra::CacheBackend;
 use ah_cache_algebra::digest::{canonical_hex, copy_tree};
 use ah_cache_algebra::protocol::{
-    Artifact, ArtifactPart, BackendDescription, CacheMode, CombineParams, CompatibleParams, Member,
-    ProduceParams, ProtocolError,
+    Artifact, ArtifactPart, BackendDescription, CacheMode, CombineParams, CompatibleParams,
+    ContractPaths, Member, ProduceParams, ProtocolError,
 };
 use ah_cache_algebra::records::{ArtifactRecord, RecordStore, RecordedBackend};
 use ah_cache_algebra::reference::{BuildOutcome, BuildRequest, Builder, StoreBackend};
@@ -65,7 +65,7 @@ use ah_domain_types::workspace_starting_point::WorkspaceStartingPointDescriptor;
 use ah_process_output::ReliableOutput;
 use ah_project_materializer::ProjectMaterializerPreparer;
 use ah_project_materializer::invocation::InvocationKey;
-use ah_project_materializer::protocol::{Plan, ResolutionSnapshot, SourceSpec};
+use ah_project_materializer::protocol::{PathSelection, Plan, ResolutionSnapshot, SourceSpec};
 use ah_session_view::abort_points::{
     STAGE_BEFORE_PUBLICATION, STAGE_BEFORE_RECORD, STAGE_PRODUCED, STAGE_RECORDED, abort_point,
 };
@@ -74,7 +74,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::definition::{Selection, StartingPointDefinition, valid_id};
-use crate::resolve::{PlanRequest, ResolveError, plan_request, resolve_definition};
+use crate::resolve::{PathFocus, PlanRequest, ResolveError, plan_request, resolve_definition};
 use crate::stale::{PreparationStamp, StampStore, TrackedRefHeads, tracked_heads};
 
 /// The reference a maintenance loop keeps current: every tracked ref of the
@@ -84,6 +84,12 @@ pub const TRACKED_REFERENCE: &str = "tracked";
 /// The toolchain entry preparation adds for the host platform, so an
 /// artifact built on another OS or architecture has another identity.
 pub const PLATFORM_TOOLCHAIN_KEY: &str = "ah.platform";
+
+/// The configuration key under which `produce` receives a path subset the
+/// layout holds of one repository (`{repository, keep}`): a session's
+/// rebuild over a monorepo path subset (`specs/Named-Starting-Points.md`
+/// § "Monorepo path subsets (NSP6)").
+pub const PATHS_CONFIGURATION_KEY: &str = "ah.paths";
 
 /// Whose update a preparation is: one updater at a time per key
 /// ([Session Starting Points](../../specs/Session-Starting-Points.md)
@@ -174,6 +180,12 @@ pub struct Publication {
     /// publication written before NSP4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub descriptor: Option<Box<WorkspaceStartingPointDescriptor>>,
+    /// The focus of a definition that selects path prefixes of a monorepo
+    /// (NSP-AREQ11: focus-only): its sessions are focused on them by default
+    /// ([`crate::contraction::plan_contraction`]). The baseline holds the
+    /// whole repository. Absent for every other selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<PathFocus>,
 }
 
 /// What a preparation did.
@@ -820,7 +832,8 @@ impl Preparer {
 
         // Produce from the materialized sources, before the recipe writes
         // into the root: `produce` is deterministic only over its inputs.
-        let (artifact, member_artifacts) = self.produce(descriptor, &described, &root).await?;
+        let (artifact, member_artifacts) =
+            self.produce(descriptor, &described, &root, None).await?;
         abort_point(STAGE_PRODUCED);
         let artifact = self.complete(artifact, &described, descriptor)?;
         abort_point(STAGE_BEFORE_RECORD);
@@ -845,6 +858,7 @@ impl Preparer {
             stamp,
             snapshot_id: Some(snapshot.id.clone()),
             descriptor: Some(Box::new(descriptor.clone())),
+            focus: resolution.focus.clone(),
         };
         self.state.publish(&publication)?;
         self.state
@@ -889,8 +903,23 @@ impl Preparer {
         selection: &Selection,
         snapshot: &ResolutionSnapshot,
     ) -> Result<PlannedSelection, PrepareError> {
+        self.plan_selection_with_paths(selection, snapshot, None).await
+    }
+
+    /// [`plan_selection`](Self::plan_selection), with the path selection
+    /// `paths` (of one repository of the selection) in place of the one the
+    /// selection maps to: the plan then answers it with its build inputs.
+    pub(crate) async fn plan_selection_with_paths(
+        &self,
+        selection: &Selection,
+        snapshot: &ResolutionSnapshot,
+        paths: Option<PathSelection>,
+    ) -> Result<PlannedSelection, PrepareError> {
         let catalog = self.materializer.plan(snapshot, &[], None).await?.plan;
-        let request = plan_request(selection, &catalog)?;
+        let mut request = plan_request(selection, &catalog)?;
+        if paths.is_some() {
+            request.paths = paths;
+        }
         let planned = self
             .materializer
             .plan_with_paths(
@@ -942,11 +971,16 @@ impl Preparer {
     }
 
     /// The selection's artifact, and for a composable backend each member's.
+    /// `paths`, when given, is a path subset the layout at `root` holds of
+    /// one repository (a sparse working tree): it is passed to the backend
+    /// as the configuration key [`PATHS_CONFIGURATION_KEY`], so the
+    /// artifact's identity differs from the whole repository's.
     pub(crate) async fn produce(
         &self,
         descriptor: &WorkspaceStartingPointDescriptor,
         described: &BackendDescription,
         root: &Path,
+        paths: Option<&ContractPaths>,
     ) -> Result<(Artifact, BTreeMap<String, String>), PrepareError> {
         let members: BTreeMap<String, Member> = descriptor
             .inputs
@@ -965,7 +999,12 @@ impl Preparer {
                 ))
             })
             .collect::<Result<_, PrepareError>>()?;
-        let configuration = configuration_of(descriptor)?;
+        let mut configuration = configuration_of(descriptor)?;
+        if let Some(paths) = paths {
+            let value = serde_json::to_value(paths)
+                .map_err(|error| PrepareError::Invalid(format!("paths: {error}")))?;
+            configuration.insert(PATHS_CONFIGURATION_KEY.to_string(), value);
+        }
         let toolchain = toolchain_of(descriptor);
         let workspace_root = root.to_string_lossy().into_owned();
         match described.mode {
