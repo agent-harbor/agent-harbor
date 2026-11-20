@@ -7,7 +7,7 @@
 //!
 //! [`PgContentStore`] is the PostgreSQL counterpart of SDS3's
 //! [`super::Fts5HistoryStore`]. It keeps the history of every tenant and
-//! member in two relations (migration `20261119000200_history_content_store`):
+//! member in two relations (migration `20261120000100_history_content_store`):
 //!
 //! - `conversations`: one row per conversation, led by `org_id` and
 //!   `owner_user_id`. A member's row (a chat, an adapter source's

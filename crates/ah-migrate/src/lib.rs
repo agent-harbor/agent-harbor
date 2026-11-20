@@ -464,7 +464,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// * `conversations`, `history_sync_cursors`: the history's content store on
 ///   PostgreSQL ([`ah_local_db::HISTORY_CONTENT_TABLES`];
 ///   Encrypted-Chat-History-Database.md "The PostgreSQL content store";
-///   migration `20261119000200_history_content_store`). The content store
+///   migration `20261120000100_history_content_store`). The content store
 ///   (`ah_local_db::history::PgContentStore`) writes, rereads, replaces and
 ///   deletes a member's conversations and cursors, and the session index
 ///   writes and deletes a coding session's conversation, so the request role

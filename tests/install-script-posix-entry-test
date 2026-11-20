@@ -79,7 +79,7 @@ for shell in dash "busybox sh"; do
   expect_rc "${shell} alpine no-bash --yes" 0
   first="$(printf '%s\n' "$calls" | grep -m1 '^MUT ')"
   if [ "$first" = "MUT sudo apk add bash" ]; then pass; else fail "[${shell} alpine no-bash --yes] first change is '${first}', want 'MUT sudo apk add bash'"; fi
-  expect_contains "${shell} alpine no-bash --yes" "$calls" "MUT apk add agent-harbor tmux"
+  expect_contains "${shell} alpine no-bash --yes" "$calls" "MUT apk add --upgrade agent-harbor tmux"
   expect_contains "${shell} alpine no-bash --yes" "$calls" "RUN ah --version"
 done
 

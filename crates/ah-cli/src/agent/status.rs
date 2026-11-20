@@ -695,6 +695,16 @@ impl AgentStatusArgs {
                     e.evidence.as_str()
                 );
             }
+            SessionEvent::SessionPullRequestBaseBranch(e) => {
+                // The branch name is private badge data; it is not printed.
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PULL REQUEST BASE BRANCH RECORDED: {} #{}",
+                    timestamp,
+                    e.forge_kind.as_str(),
+                    e.pr_number
+                );
+            }
             SessionEvent::SessionRepoInventorySample(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

@@ -2645,7 +2645,7 @@ search).** SDS3 settles the store for SQLite: a SQLCipher `history.sqlite`
 searched with FTS5. Its PostgreSQL counterpart, built after SDS3:
 
 - **The `conversations` relation** (migration
-  `20261119000200_history_content_store`; `PgContentStore`,
+  `20261120000100_history_content_store`; `PgContentStore`,
   `crates/ah-local-db/src/history/pg_store.rs`). It has the columns of
   SDS3's `conversations` plus `org_id` and `owner_user_id`. (Amended
   2026-11-19, code phase:)

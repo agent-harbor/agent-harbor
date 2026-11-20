@@ -1,0 +1,241 @@
+#+TITLE: Repository State Fetcher Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: RSF-M0: the review agent commits the spec, this plan, the cross-spec edits, the badges M6 milestone and the SSH-agent follow-up issue; the operator reviews the wording marked "wording: pending operator review" and says whether the design approval confirms RSF-AREQ3..8. Then RSF-M1 (fetcher, model, both mirror locations, daemon wiring), after Reprobuild's pool lock is stated as an interface in its spec (Repository-State-Fetcher.md § Open Questions); then RSF-M2 (workspace feed) and badges M6 (periodic merge detector), which depend only on RSF-M1.
+  :last_updated: 2026-11-19
+  :current_milestone: RSF-M0
+  :executive_summary: One shared periodic fetcher in the daemon and server keeps a local model of every workspace repository's remote state (branches, tips, default branch, freshness), fetched into daemon-owned bare mirrors or, optionally, the user's existing Reprobuild clone caches (never pruned or garbage-collected, only the fetcher's own refs moved), with the user's existing git credentials and no prompts. On by default: active remotes every 5 minutes, dormant ones hourly. Badge merge detection and the workspace feed consume it instead of fetching on their own.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Keep Agent Harbor's understanding of the repositories of the workspace up to date by periodic fetching (operator direction 2026-11-19); make every feature that models repository state a consumer of that one fetcher; never touch the user's checkouts, never maintain a cache another tool owns, and never prompt for credentials.
+  :related_specs: [[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]], [[file:../specs/Workspace-Feed.md][Workspace-Feed.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]], [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Local-Mode.md][Local-Mode.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+  :END:
+
+  The workspace feed's commit producer (EP17) already fetches enrolled
+  workspaces' tracked branches into caches of its own. This plan generalizes
+  that fetch into a workspace-level component with a published model, then
+  moves the feed onto it. Badge merge detection's periodic half is the first
+  new consumer and is planned in the Public-Telemetry-Badges plan (M6), which
+  names RSF-M1 as its external prerequisite.
+
+  Operator decisions of 2026-11-19 (relayed by fm-mgr), each approved
+  2026-11-19 by operator (relayed by fm-mgr):
+  - The RSF design is approved, plus a pluggable mirror location: by default
+    daemon-owned bare mirrors; optionally Reprobuild's local clone caches
+    (=~/.cache/reprobuild/clones/<host>/<owner>/<repo>.git=). In that mode the
+    fetcher never prunes or garbage-collects the caches and fetches only refs
+    it owns, never moving refs other tools own; its test needs no Reprobuild
+    install.
+  - Badge merge target: the request's target (base) branch recorded from
+    =gh pr create --base=, the default branch as the fallback, through the
+    single =deciding_commit= function M3's finalization detection already uses.
+  - A merge observation with no session: applied by the daemon to its own
+    ledger through the update-only rule; sent to a remote (hosted) ledger with
+    a new authenticated route =POST /api/v1/user/badge-observations=, scoped to
+    the caller's own rows, carrying only blinded fields.
+  - Background fetching is on by default, every 5 minutes for active remotes
+    and hourly for dormant ones. A daemon with no usable SSH agent reports
+    =auth_required= for SSH remotes; platform agent-socket discovery is a
+    filed follow-up issue.
+
+* Milestones
+
+** RSF-M0: Spec and plan committed
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+   Written in the working tree of =badges-launchers= (2026-11-19); a review
+   agent commits it.
+
+   Review (2026-11-19, review agent, against git 2.54.0 and Reprobuild's
+   =shared_clones.nim=): the pool fetch's =--refmap== and explicit refspec
+   were checked with real repositories: Reprobuild's =refs/heads/*= and
+   =refs/cache/*= stay unmoved and =--prune= deletes only fetcher refs. Two
+   defects in the Reprobuild clone-cache rules were fixed: the pool fetch
+   passed =--filter=blob:none=, and a lazy blob read let Git fetch with no
+   filter configured; on a pool with no =remote.origin.partialclonefilter=
+   (Reprobuild creates none) each writes that key into the pool's
+   configuration, breaking rule 1 and making Reprobuild's later refreshes
+   blob-less. Rule 2 now passes no =--filter=, rule 7 declares the filter
+   per invocation, rule 6 no longer cites the =--filter= restriction, and the
+   RSF-M1 deliverable and fixture follow. The lock path
+   (=<pool>.repro-lock=, exclusive =flock=, =cacheEntryLockPath=) and the
+   cache-root order match =shared_clones.nim=. Also: the Tool-Owned-Caches
+   citation reworded to what that section says, and the SSH-agent issue given
+   the Evidence and Related sections of recording-issues.md. Citing
+   =reprobuild-pm= here is allowed: this repository is internal and its
+   =specs/= are private specifications (public-docs-referencing-specs.md §4);
+   nothing under =public-repo/= changed.
+
+*** Deliverables
+    - [X] =specs/Repository-State-Fetcher.md= with RSF-AREQ1..8, the design, the pluggable mirror location and the Reprobuild clone-cache mode rules, the defaults, =auth_required= for a daemon without an SSH agent, and the non-goals.
+    - [X] Cross-spec edits: Workspaces.md Non-Goals and =ah workspace repos=; Workspace-Feed.md "What the feed carries" (the fetch half moves to the fetcher); Configuration.md =[repository-fetcher]= section, its security-critical entry and the =[workspace-feed]= note; Local-Mode.md §3.6; Public-Telemetry-Badges.md (recorded in the badges plan, M6).
+    - [X] This plan file, and the badges plan's M6 (periodic merge detector).
+    - [X] Follow-up issue =issues/2026-11-19-the-daemon-does-not-discover-the-platforms-ssh-agent-so-ssh-remotes-stay-auth-required-when-it-was-started-without-one.org= (open).
+    - [ ] Committed by the review agent.
+
+*** Spec Changes
+    - spec: specs/Repository-State-Fetcher.md (new)
+      sections: whole document
+      summary: The shared periodic repository fetcher: which repositories (enrolled workspaces' closures with all branches, known checkouts and task roots expanded to member repositories, per checkout the identity remote and branch upstream/push remotes, consumer interests; exclude globs; active and dormant tiers); where it fetches (a bare mirror per organization and remote at a pluggable location: daemon-owned mirrors by default, blob-less on the daemon, or the user's existing Reprobuild clone caches); credentials (the user's own environment on a single-tenant host, checkout transport keys copied into daemon-owned mirrors, a no-prompt environment for every git process, auth_required straight to max backoff; the feed's NetworkOnly policy on a multi-tenant server); a round (ls-remote --symref probe, fetch only on difference, tips read back, one transaction, notify); scheduling (per-remote due times with jitter, global and per-host limits, timeouts, exponential backoff, offline detection, nudges, no daemon activity, low priority); configuration and defaults; the published model (store tables, RepositoryState, RemoteChanged, MirrorReader with a transient checkout alternate, interests and keeps); consumers (badges' periodic detector, the workspace feed, later ones); privacy; open questions.
+      commits: uncommitted (working tree)
+      approval: the design approved 2026-11-19 by operator (relayed by fm-mgr), plus the pluggable mirror location (default daemon-owned bare mirrors; optional Reprobuild clone caches, never pruned or garbage-collected, only refs the fetcher owns fetched, a test needing no Reprobuild install), the merge target (Q1: target branch, default branch fallback, one deciding_commit), the session-less observation (Q2 option (a)), the daemon's SSH agent (Q3 option (a), option (c) a follow-up issue) and background fetching on by default at 5 minutes active and hourly dormant (Q4), each approved 2026-11-19 by operator (relayed by fm-mgr). RSF-AREQ3..8 left [status:proposed]: the operator approved the design, and whether that confirms these areqs is asked in § Open Questions. Wording: pending operator review, for everything the decisions did not state: (a) the setting names =repository-fetcher.mirror-location= (=daemon= | =reprobuild-clones=) and =repository-fetcher.reprobuild-clones-root=; (b) Reprobuild clone-cache rules 3 to 9 (only an existing pool whose origin has the remote's canonical form is used, else a daemon-owned mirror; root resolved in Reprobuild's order without its Windows per-drive rule; every write holds Reprobuild's per-entry pool lock, waited for at most probe-timeout, a round deferred on it not a failure; probe and fetch go to the pool's origin; reads use GIT_NO_LAZY_FETCH=1 and a blob fetch takes the lock; the fetcher's own refs deleted after mirror-retention; daemon and single-tenant server only); (c) the pool namespace =refs/agent-harbor/rsf/<fetcher-id>= with a per-daemon random id, and the exact pool fetch command (=--refmap==, an explicit refspec, no =--filter=) and the per-invocation filter of a lazy read (review fix, rule 7); (d) the =mirror_kind= column; (e) the auth_required reason for a missing SSH agent; (f) the open question on Reprobuild's pool lock as an interface. Corrected from the drafts to match the decisions and current code: the periodic detector decides by the recorded target branch with the default branch as fallback (the draft judged the default branch only); its observation carries =evidence= and =timestamp= as =SessionPullRequestMergeObserved= does (the draft had =method= and a commit-derived =merged_at=); its candidates come only from the stored session events fold M3 uses (the draft also read a server's ledger rows, which the M3 implementation notes rule out as a candidate source, and a hosted ledger holds no URL to fetch from); the idle-shutdown link points at Auto-Daemonization.md.
+    - spec: specs/Workspaces.md
+      sections: Non-Goals (the "Managing repository cloning or synchronization" bullet); CLI Commands "ah workspace repos" (new planned paragraph); front matter last_updated
+      summary: Agent Harbor never clones, fetches into or updates the user's checkouts; to model their remotes the daemon fetches them into bare mirrors of its own, or the user's Reprobuild clone caches when configured, and never writes a checkout. ah workspace repos will show each repository's remote state (default branch and tip, confirmed time, fetch state and error), in --format json too.
+      commits: uncommitted (working tree)
+      approval: the change follows from the design approved 2026-11-19 by operator (relayed by fm-mgr); wording: pending operator review
+    - spec: specs/Workspace-Feed.md
+      sections: "What the feed carries" (new planned paragraph after "A subscriber is thus a consumer…"); Cross-references (new link); front matter last_updated
+      summary: RSF-M2 moves the commit producer's fetching to the repository state fetcher: the producer runs no git fetch or ls-remote, subscribes to change notifications for enrolled workspaces' remotes, diffs tracked branches against workspace_feed_refs and reads commits and paths from the fetcher's mirror; what the feed records and its guarantees are unchanged; the multi-tenant rules become the fetcher's multi-tenant mode, the sweep interval becomes repository-fetcher.interval, the workspace-feed/ cache is retired. The existing text keeps describing the implemented producer until then.
+      commits: uncommitted (working tree)
+      approval: the move approved 2026-11-19 by operator (relayed by fm-mgr) with the design; wording: pending operator review
+    - spec: specs/Configuration.md
+      sections: "Security-critical keys and the monotonic policy floor" (new bullet: every [repository-fetcher] key, TrustedScopesOnly); new section "[repository-fetcher] Section" before "Repository LLM Provider/Account Policy and Credential Switching"; "[workspace-feed] Section (server)" (new last bullet)
+      summary: The fourteen keys with types and defaults (enabled true; interval 5m daemon / 1m server; dormant-interval 1h; active-window 7d; max-concurrent 4; max-per-host 2; probe-timeout 60s, also the longest wait for a pool's lock; fetch-timeout 10m; max-backoff 1h; filter blob:none daemon / none server; exclude []; mirror-retention 30d; mirror-location daemon; reprobuild-clones-root resolved as Reprobuild does), honoured only from user and system scopes; the server reads the section from its TOML file; reprobuild-clones never prunes or collects a pool and is refused on a multi-tenant server; workspace-feed.fetch-allow keeps its name and governs the fetcher's multi-tenant mode.
+      commits: uncommitted (working tree)
+      approval: defaults (on by default, 5 minutes active, hourly dormant) and the mirror-location setting's two values approved 2026-11-19 by operator (relayed by fm-mgr); key names, the other defaults (from the approved design) and the TrustedScopesOnly classification: wording: pending operator review
+    - spec: specs/Local-Mode.md
+      sections: §3 (new §3.6 "Repository State Fetcher (☐ Planned)"); §6 Related Specifications (new row); front matter last_updated
+      summary: The daemon subsystem in three bullets: on by default (5 minutes active, hourly dormant, the user's credentials, no prompt, auth_required); mirrors not checkouts (daemon-owned, or Reprobuild clone caches when configured); local data, no daemon activity for idle shutdown.
+      commits: uncommitted (working tree)
+      approval: content approved 2026-11-19 by operator (relayed by fm-mgr) with the design and Q4; wording: pending operator review
+
+*** Verification
+    - test_name: milestone-lint and markdown hooks on the changed files
+      description: =prek run --files= on the new spec, the five amended specs, this plan, the badges plan and the issue file passes (cspell, markdownlint, prettier, the milestone linter).
+      status: passing 2026-11-19 (working tree on badges-launchers 05bb3035a7, under =nix develop=; prettier's first-run reflow kept)
+
+** RSF-M1: Fetcher, model and daemon wiring
+   :PROPERTIES:
+   :status: planned
+   :depends_on: RSF-M0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Crate =crates/ah-repository-fetcher=: the git runner, =RepositoryUrlPolicy= (=AnyUrl= / =NetworkOnly=), egress vetting and pinning moved out of =ah-rest-server/src/workspace_feed.rs= unchanged in behaviour; the no-prompt environment (stdin null, no controlling terminal, =GIT_TERMINAL_PROMPT=0=, askpass and display variables removed, =SSH_ASKPASS_REQUIRE=never=, =GCM_INTERACTIVE=never=, SSH =BatchMode= appended to the effective =core.sshCommand=).
+    - [ ] Remote canonicalization moved from =ah-badge-attribution/src/identity.rs= to a neutral crate, re-exported by =ah-badge-attribution= (fingerprints unchanged).
+    - [ ] Mirror-location abstraction with two implementations. Daemon-owned bare mirrors keyed by (org, remote): blob-less partial on the daemon, full on a multi-tenant server; transport keys copied from the checkout (=core.sshCommand=, =http.*=, =credential.*=, =url.*.insteadOf=) and nothing else; =refs/rsf/heads/*= and =refs/rsf/keep/*=; own daily maintenance; retention of unused mirrors. Reprobuild clone-cache mode: only an existing pool whose =remote.origin.url= has the remote's canonical form, else a daemon-owned mirror; root from =reprobuild-clones-root= or Reprobuild's resolution order; namespace =refs/agent-harbor/rsf/<fetcher-id>=; fetch with =--refmap==, the explicit refspec and no =--filter=; every write under Reprobuild's per-entry pool lock (deferred, not failed, when it is held); reads with =GIT_NO_LAZY_FETCH=1=, blob fetches under the lock with =-c remote.origin.partialclonefilter=blob:none= on the command line; no gc, repack, prune, maintenance, config or =repro/= write ever; own refs deleted after =mirror-retention=; refused on a multi-tenant server.
+    - [ ] Repository set: enrolled workspaces' closures (=CatalogTrackedRepositories=, all branches), =repository_catalog= checkouts and task workspace roots expanded to member repositories, per checkout the identity remote and branch upstream/push remotes, consumer interests; exclude globs; active/dormant tiers.
+    - [ ] Round: =ls-remote --symref= probe; fetch only on difference; tips read back from the mirror; one transaction per remote; =RemoteChanged= / =RemoteStatusChanged= broadcast after commit.
+    - [ ] Scheduler: per-remote due times with jitter, =max-concurrent= and =max-per-host= limits, probe/fetch timeouts killing the process group, exponential backoff (=auth_required= / =not_found= straight to =max-backoff=), offline detection and resume, coalesced nudges (session finalization nudges its repositories' remotes), reduced process priority; registered as a server dependency task; does not count as daemon activity.
+    - [ ] =auth_required= for SSH remotes on a daemon without a usable SSH agent, with a reason naming the missing or vanished agent.
+    - [ ] Store: =repository_remotes= (with =mirror_kind=), =repository_remote_branches=, =repository_checkout_remotes=, =repository_fetcher_interests=, =repository_fetcher_keeps= (SQLite and PostgreSQL migrations, checksums pinned; hosted class and background-login privileges like the feed tables).
+    - [ ] API: =RepositoryState= reads, =subscribe=, =MirrorReader= (with a transient checkout alternate), =request_refresh=, =register_interest=, =keep= (copying from a checkout) / =release=.
+    - [ ] Configuration: =[repository-fetcher]= keys in =ah-config-types=, =TrustedScopesOnly= in the security-critical set; server TOML section; =config.schema.expected.json= and =configuration-keys-inventory.md= updated.
+    - [ ] =ah workspace repos= shows each repository's remote state (default branch and tip, =confirmed_at=, state, error); =--format json= carries the same.
+
+*** Verification
+    - test_name: fetcher_models_push_new_branch_deletion_and_default_change
+      file: crates/ah-repository-fetcher/tests/rounds.rs
+      description: A checkout cloned from a local bare remote; pushes to the remote (advance, force-push, new branch, deleted branch, =git symbolic-ref HEAD= moved to another branch) each appear in the model after one round with the right tips, default branch and default tip; generation increments once per changed round; an unchanged round updates confirmed_at only and sends no RemoteChanged.
+      status: pending
+    - test_name: fetcher_probe_skips_fetch_when_nothing_changed
+      file: crates/ah-repository-fetcher/tests/rounds.rs
+      description: With a git wrapper recording argv (the one stand-in, justified in the header), an unchanged remote costs one ls-remote and no fetch; a changed one costs one ls-remote and one fetch.
+      status: pending
+    - test_name: fetcher_never_writes_the_users_checkout
+      file: crates/ah-repository-fetcher/tests/checkouts.rs
+      description: The checkout's .git (refs, packed-refs, FETCH_HEAD, config, objects, index, logs) is byte-identical after rounds that observed remote changes; a reference-transaction hook and a post-index-change hook installed in the checkout never run.
+      status: pending
+    - test_name: one_mirror_per_remote_across_workspaces_and_url_forms
+      file: crates/ah-repository-fetcher/tests/checkouts.rs
+      description: Three checkouts in two workspace roots naming the same remote (one by path, one by file:// URL with an insteadOf rewrite) yield one mirror and one fetch per round; two organizations naming the same remote get two mirrors.
+      status: pending
+    - test_name: fetcher_never_prompts_and_reports_auth_required
+      file: crates/ah-repository-fetcher/tests/credentials.rs
+      description: Against a loopback HTTP smart server answering 401, with GIT_ASKPASS, SSH_ASKPASS and a credential helper set to scripts that record their invocation and a pty attached to the daemon, the round ends within the probe timeout in state auth_required with Git's reason; no askpass script ran, nothing read the pty, and the remote's next_due_at is max-backoff away.
+      status: pending
+    - test_name: ssh_remote_without_agent_reports_auth_required_naming_the_missing_agent
+      file: crates/ah-repository-fetcher/tests/credentials.rs
+      description: An ssh:// remote whose ssh is a recording script first on PATH answering =Permission denied (publickey).= (the stand-in for an SSH server, justified in the header). With SSH_AUTH_SOCK unset, and again with it naming a socket that no longer accepts connections, the round is auth_required and the reason says the daemon has no SSH agent, or that its agent is gone; the script's argv carries =-o BatchMode=yes=; nothing prompts.
+      status: pending
+    - test_name: checkout_transport_settings_reach_the_mirror
+      file: crates/ah-repository-fetcher/tests/credentials.rs
+      description: A checkout whose own config sets core.sshCommand and credential.helper (recording scripts) has them applied when its remote's daemon-owned mirror fetches; an unrelated checkout key (core.hooksPath, alias.*) is not copied.
+      status: pending
+    - test_name: one_failing_remote_does_not_delay_the_others
+      file: crates/ah-repository-fetcher/tests/scheduling.rs
+      description: With a remote whose git wrapper hangs, others are fetched on schedule; the hung round is killed at the timeout and backs off exponentially; max-concurrent and max-per-host are never exceeded (wrapper counts concurrent invocations).
+      status: pending
+    - test_name: offline_pauses_and_resumes_without_losing_state
+      file: crates/ah-repository-fetcher/tests/scheduling.rs
+      description: Remotes pointing at a closed loopback port make the fetcher offline; the model keeps the last tips with their confirmed_at; offline failures do not grow backoff; when the port serves again every overdue remote is fetched in the next pass.
+      status: pending
+    - test_name: keep_retains_a_head_deleted_on_the_remote_and_copies_from_a_checkout
+      file: crates/ah-repository-fetcher/tests/retention.rs
+      description: A kept commit survives deletion of its branch on the remote, a prune and the mirror's maintenance; a commit only in a checkout is copied into the mirror by keep and is then readable through MirrorReader; release lets maintenance drop it.
+      status: pending
+    - test_name: reprobuild_clone_cache_mode_fetches_only_its_own_refs_and_never_maintains_the_pool
+      file: crates/ah-repository-fetcher/tests/reprobuild_clones.rs
+      description: No Reprobuild install (the test asserts neither repro nor reprobuild is on its PATH). A local bare upstream reached as https://forge.test/acme/widget.git through an insteadOf in a private GIT_CONFIG_GLOBAL; a fixture pool cloned blob-less to <tmp>/clones/forge.test/acme/widget.git and then given exactly the configuration Shared-Clone-Pool-Integrity.md §3.1 lists, so with no remote.origin.partialclonefilter, as Reprobuild's pools have none (remote.origin.fetch +refs/heads/*:refs/heads/*, remote.origin.prune, gc.auto 0, maintenance.auto false, extensions.partialClone origin, a gc.recentObjectsHook script that records any invocation, a repro/borrowers file), with a refs/cache/ws-a/feature ref and a leaf checkout borrowing it through objects/info/alternates; mirror-location reprobuild-clones with reprobuild-clones-root <tmp>/clones. Upstream advances main, deletes branch old and creates new. After rounds the model has the new tips and default branch; the pool's refs outside refs/agent-harbor/rsf/<fetcher-id>/ (for-each-ref), its config, repro/ directory and hooks are byte-identical, still including refs/heads/old and the old main; no pre-existing pack is gone, no gc.log exists and the hook never ran; no daemon-owned mirror was created for the remote; the leaf passes fsck --connectivity-only. A keep and a patch-id read that fetches blobs add objects and change no ref outside the namespace. With the remote dropped past mirror-retention the fetcher's refs are gone and the pool otherwise unchanged.
+      status: pending
+    - test_name: reprobuild_clone_cache_mode_uses_only_a_matching_pool_and_waits_for_its_lock
+      file: crates/ah-repository-fetcher/tests/reprobuild_clones.rs
+      description: Same fixture, no Reprobuild install. While another process holds the exclusive lock on <pool>.repro-lock, a due round writes nothing in the pool, is deferred (state and backoff unchanged) and completes on the pass after the lock is released. A pool at the remote's slug whose remote.origin.url names another repository, a non-bare directory there, and a remote with no pool each get a daemon-owned mirror and leave the directory untouched; a pool created later is adopted at the next round.
+      status: pending
+    - test_name: repository_fetcher_keys_are_refused_from_repository_scope
+      file: crates/ah-config-types/tests/repository_fetcher.rs
+      description: [repository-fetcher] in a repository's .agents/config.toml or a workspace layer is ignored and reported by --explain-security; user and system scopes apply; durations, globs and mirror-location values validate; a multi-tenant server's TOML with mirror-location reprobuild-clones refuses to start.
+      status: pending
+    - test_name: ah_workspace_repos_shows_remote_state
+      file: crates/ah-cli/tests/workspace_repos_remote_state.rs
+      description: Against a running local server with a local bare remote, ah workspace repos --format json reports default branch, default tip, confirmed_at and state; an unreachable remote reports its error.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Repository-State-Fetcher.md, specs/Configuration.md, specs/Workspaces.md
+      sections: Repository-State-Fetcher.md §§ "Which repositories", "Where it fetches" (both locations), "Credentials", "A round", "Scheduling, limits, failure and offline", "Configuration", "The published model"; Configuration.md "[repository-fetcher] Section"; Workspaces.md "ah workspace repos"
+      summary: No amendment yet. This milestone implements the sections named as written in RSF-M0; any amendment its implementation needs is recorded here, with the section and the reason, before the code it governs.
+      commits: none yet
+      approval: design, pluggable mirror location, Q3 option (a) and Q4 defaults approved 2026-11-19 by operator (relayed by fm-mgr); the RSF-M0 wording: pending operator review
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Before relying on Reprobuild's pool lock: have its path and primitive stated as an interface in reprobuild-pm's spec (Repository-State-Fetcher.md § Open Questions).
+
+** RSF-M2: Workspace feed consumes the fetcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: RSF-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =CommitProducer= stops fetching: it subscribes to =RemoteChanged= for enrolled workspaces' remotes, diffs tracked branches against =workspace_feed_refs=, and runs =rev-list= and blob reads through =MirrorReader=; it keeps every tip it records.
+    - [ ] The multi-tenant server runs the fetcher in =NetworkOnly= mode with the feed's existing guarantees (anonymous environment, transport allow-list, host vetting and address pinning, =workspace-feed.fetch-allow=).
+    - [ ] =workspace_feed_sweep_interval= replaced by =repository-fetcher.interval=; the =workspace-feed/= cache directory removed at first start.
+    - [ ] Workspace-Feed.md: the planned paragraph folded into the description of the implemented producer.
+
+*** Verification
+    - test_name: the existing workspace feed suites unchanged
+      file: crates/ah-rest-server/tests/workspace_feed_commits.rs
+      description: workspace_feed_commits, workspace_feed_credentials, workspace_feed_egress, wa2b_feed_sweep_e2e and workspace_feed_sessions pass unmodified except for construction (exactly-once across restarts and force-pushes, anonymous multi-tenant fetch, SSRF refusals).
+      status: pending
+    - test_name: feed_runs_no_git_network_command_of_its_own
+      file: crates/ah-rest-server/tests/workspace_feed_on_fetcher.rs
+      description: With a git wrapper recording argv, every ls-remote and fetch comes from the fetcher; a push to a tracked branch reaches the feed log once, and a force-push's abandoned tip is still a --not boundary after mirror maintenance.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Workspace-Feed.md, specs/Configuration.md
+      sections: Workspace-Feed.md "What the feed carries" (the planned paragraph, then the producer and multi-tenant paragraphs); Configuration.md "[workspace-feed] Section (server)" (planned bullet) and "[repository-fetcher] Section" (the server interval bullet)
+      summary: No amendment yet beyond RSF-M0's planned text. When the producer moves, the planned paragraph is folded into the description of the implemented producer (it reads the fetcher's model and mirror; the multi-tenant rules are the fetcher's multi-tenant mode) and the planned markers are removed.
+      commits: none yet
+      approval: the move approved 2026-11-19 by operator (relayed by fm-mgr) with the design; the RSF-M0 wording: pending operator review
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks

@@ -267,6 +267,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "plugin-host")]
     pub plugin_host: Option<ah_config_types::plugin_host::PluginHostPolicyConfig>,
 
+    /// `[multiplexer.navigation]`, read into this key when its layer loads
+    /// (`ah_config_types::multiplexer_navigation::normalize_layer`): the
+    /// user's commands that focus a session's pane the multiplexer backend
+    /// cannot reach. See
+    /// `specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md` § External
+    /// focus commands.
+    #[serde(default, rename = "multiplexer-navigation")]
+    pub multiplexer_navigation:
+        Option<ah_config_types::multiplexer_navigation::MultiplexerNavigation>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

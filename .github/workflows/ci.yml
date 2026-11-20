@@ -173,6 +173,9 @@ jobs:
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
 
+      - name: Verify the portable Linux tarball carries the polkit policy, oq, ah-mcp-connector and llm-api-proxy
+        run: just test-portable-linux-tarball-contents
+
       - name: Verify the Windows WebUI release check
         run: just test-assert-webui-ps1
 

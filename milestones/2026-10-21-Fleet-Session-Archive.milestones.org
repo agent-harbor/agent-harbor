@@ -7040,7 +7040,7 @@ phase's questions:
   server, scoped to the caller's tenant, team and own chats; the =501= of
   =open_store_for_tenant= (formerly =open_store_for_state=) removed. —
   Done 2026-11-19 (Implementation Details,
-  "Code phase, after SDS3"): migration =20261119000200_history_content_store=,
+  "Code phase, after SDS3"): migration =20261120000100_history_content_store=,
   =PgContentStore= and =PgSessionIndex=, the =tsquery= target, the hosted
   posture, the routes, and the FSA5 session index on the relation (round
   2, 2026-11-19: the sealed =chat_sessions=, =chat_blind_index= and
@@ -7238,7 +7238,7 @@ below; the database-per-tenant items wait):
 *Code phase, after SDS3, 2026-11-19 (worktree =agent-harbor-fsa12cs=,
 branch =fsa12-content-store=; written without a build, which the
 integrating session runs; not committed).*
-- Migration =20261119000200_history_content_store=: PostgreSQL creates
+- Migration =20261120000100_history_content_store=: PostgreSQL creates
   =pg_trgm= and =unaccent= (=IF NOT EXISTS=), the =IMMUTABLE= wrappers
   =ah_history_unaccent= and =ah_history_fold= (naming the extension's
   schema), =conversations= (SDS3's columns without =seq=, plus =org_id=,

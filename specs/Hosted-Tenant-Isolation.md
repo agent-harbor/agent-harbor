@@ -406,7 +406,7 @@ forced relation.
 Two more groups join the registry later:
 
 - **After SDS3.** The content relations: `conversations` and
-  `history_sync_cursors` (migration `20261119000200_history_content_store`,
+  `history_sync_cursors` (migration `20261120000100_history_content_store`,
   2026-11-19). They are searched with PostgreSQL full-text search, as the
   operator decided on 2026-11-17. They are class R in the same way, with
   the same four items (`REQUEST_SIGNED_TENANT_TABLES` with S/I/U/D, the

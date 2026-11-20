@@ -1075,9 +1075,10 @@ impl EncryptedChatHistoryStore {
     /// no-ops on a migrated database and still serve an unmigrated one.
     ///
     /// Over PostgreSQL the session index is the history content store's
-    /// (`crate::history::PgSessionIndex`, FSA12): migration
-    /// `20261119000200_history_content_store` dropped this store's sealed
-    /// tables there, so it is refused.
+    /// (`crate::history::PgSessionIndex`, FSA12): since migration
+    /// `20261120000100_history_content_store` this build no longer uses this
+    /// store's sealed tables there (they stay only for earlier releases), so
+    /// it is refused.
     ///
     /// # Errors
     ///

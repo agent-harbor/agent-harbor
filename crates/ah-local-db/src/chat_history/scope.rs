@@ -60,7 +60,7 @@ pub fn hosted_history_owner_predicate(security_schema: &str) -> String {
 }
 
 /// The history's content relations on PostgreSQL (migration
-/// `20261119000200_history_content_store`; Encrypted-Chat-History-Database.md
+/// `20261120000100_history_content_store`; Encrypted-Chat-History-Database.md
 /// "The PostgreSQL content store"): the conversations and the per-source sync
 /// cursors. Like [`SYNC_STATE_TABLES`] they carry `org_id` and
 /// `owner_user_id`, the forced tenant floor and

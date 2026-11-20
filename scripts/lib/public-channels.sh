@@ -699,7 +699,10 @@ probe_yum() {
 # Channel 6: Arch. The database is a tar of `<pkg>-<ver>/desc` entries.
 probe_arch() {
   local scratch="$1" expected="$2" db reason descs
-  local url="$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz"
+  # agent-harbor.db is the file pacman fetches (<Server>/<repo>.db); the
+  # .db.tar.gz beside it is repo-add's name for the same bytes, and serving it
+  # alone does not let pacman sync.
+  local url="$PC_ARCH_URL/x86_64/agent-harbor.db"
   db="$(mktemp "${scratch}/arch-db.XXXXXX")"
   if ! reason="$(channel_get "$url" "$db")"; then
     pc_result arch - "$url" UNREADABLE "$reason"

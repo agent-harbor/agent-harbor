@@ -801,9 +801,9 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      const pausedIndicator = screen.getByTestId('auto-follow-paused-indicator');
-      expect(pausedIndicator).toBeTruthy();
-      expect(pausedIndicator.textContent).toContain('Auto-follow paused');
+      // The Jump to latest button alone says that auto-follow is off.
+      expect(screen.getByTestId('jump-to-latest-button')).toBeTruthy();
+      expect(screen.queryByText('Auto-follow paused')).toBeFalsy();
     });
 
     it('test_auto_follow_resumes_at_bottom: hides paused indicator when auto-follow active', () => {
@@ -817,8 +817,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      const pausedIndicator = screen.queryByTestId('auto-follow-paused-indicator');
-      expect(pausedIndicator).toBeFalsy();
+      expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
 
     it('test_new_events_indicator_when_paused: shows unseen event count on jump button', () => {
@@ -893,9 +892,11 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      const indicator = screen.getByTestId('auto-follow-paused-indicator');
-      expect(indicator.getAttribute('role')).toBe('status');
-      expect(indicator.getAttribute('aria-label')).toBe('Auto-follow paused');
+      const jump = screen.getByTestId('jump-to-latest-button');
+      expect(jump.tagName).toBe('BUTTON');
+      expect(jump.getAttribute('aria-label')).toBe('Jump to latest activity');
+      // Opaque: the popup surface, never a translucent tint.
+      expect(jump.classList.contains('popup-surface')).toBe(true);
     });
 
     it('jump button positioned at bottom-center', () => {
@@ -925,7 +926,6 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      expect(screen.queryByTestId('auto-follow-paused-indicator')).toBeFalsy();
       expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
 

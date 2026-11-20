@@ -168,40 +168,37 @@ confirm_danger() {
     fi
   fi
 
-  # Interactive prompt
-  local prompt_text
-  if [[ "$default_answer" == "y" ]]; then
-    prompt_text="[Y/n]"
-  else
-    prompt_text="[y/N]"
-  fi
-
-  printf "%b[CONFIRM]%b Do you want to proceed? %s " "${YELLOW}" "${NC}" "$prompt_text" >&2
-
-  local response
-  if ! read -r response </dev/tty 2>/dev/null; then
-    # Failed to read from terminal (race condition or terminal detached)
-    warn "Could not read from terminal, using default: $default_answer"
-    if [[ "$default_answer" == "y" ]]; then
-      return 0
-    else
-      return 1
-    fi
-  fi
-
-  # Normalize response
-  response=$(echo "$response" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-
-  if [[ -z "$response" ]]; then
-    response="$default_answer"
-  fi
-
-  if [[ "$response" == "y" || "$response" == "yes" ]]; then
+  if ask_yes_no "Do you want to proceed?" "$default_answer"; then
     return 0
   fi
-
   warn "User declined: $intent"
   return 1
+}
+
+# ask_yes_no QUESTION DEFAULT: ask QUESTION, with DEFAULT ("y" or "n") the
+# answer to an empty reply, on the terminal; return 0 for yes. --yes
+# (NO_CONFIRM) answers yes without asking. With no terminal to ask on, the
+# answer is DEFAULT. The reply is read from /dev/tty, not stdin: under
+# `curl | sh` stdin is the script itself.
+ask_yes_no() {
+  local question="$1" default="$2" prompt response
+  if [[ "${NO_CONFIRM:-false}" == "true" ]]; then
+    return 0
+  fi
+  if is_non_interactive; then
+    [[ "$default" == "y" ]]
+    return
+  fi
+  if [[ "$default" == "y" ]]; then prompt="[Y/n]"; else prompt="[y/N]"; fi
+  printf "%b[CONFIRM]%b %s %s " "${YELLOW}" "${NC}" "$question" "$prompt" >&2
+  if ! read -r response </dev/tty 2>/dev/null; then
+    # The terminal went away between the check and the read.
+    warn "Could not read from terminal, using default: $default"
+    response="$default"
+  fi
+  response="$(printf '%s' "$response" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [[ -n "$response" ]] || response="$default"
+  [[ "$response" == "y" || "$response" == "yes" ]]
 }
 
 # ============================================================================
@@ -320,6 +317,42 @@ detect_platform() {
   esac
 }
 
+# Agent Harbor's Linux packages are built for x86_64 only: the APT, YUM, Arch
+# and Alpine repositories carry no other architecture (specs/Packaging.md,
+# Public Release Channels, rows 4 to 7). Stop, before any change, on any other
+# Linux machine, naming the routes that exist (draft §0 A14).
+require_supported_linux_arch() {
+  [[ "$(uname -s)" == "Linux" ]] || return 0
+  local machine
+  machine="$(uname -m)"
+  case "$machine" in
+  x86_64 | amd64) return 0 ;;
+  esac
+  print_unsupported_routes "Agent Harbor's Linux packages are built for x86_64 only, and this machine is ${machine}."
+}
+
+# require_valid_version: VERSION is `latest` or a release version (an optional
+# v, then digits, dots, and an optional pre-release or build suffix of letters,
+# digits, dots, + and -). It is put into the DMG URL on macOS and into messages,
+# so anything else (a path, a URL, control characters) stops here with exit
+# status 2, before any command runs, and is not echoed back.
+require_valid_version() {
+  [[ "$VERSION" == "latest" ]] && return 0
+  [[ "$VERSION" =~ ^v?[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.+-]+)?$ ]] && return 0
+  error "--version must be 'latest' or a release version such as 0.6.17. Nothing was installed."
+  exit 2
+}
+
+# The Linux repositories carry only the current release, so on Linux only
+# --version latest can be installed: any other value stops with exit status 2
+# before any command runs (draft §0 A13). macOS installs the requested DMG.
+require_latest_version_on_linux() {
+  [[ "$(uname -s)" == "Linux" ]] || return 0
+  [[ "$VERSION" == "latest" ]] && return 0
+  error "--version ${VERSION} cannot be installed on Linux: Agent Harbor's package repositories carry only the current release, so the only version is 'latest'. Nothing was installed."
+  exit 2
+}
+
 # os_release_field NAME: print field NAME of $OS_RELEASE_FILE (empty if absent).
 # The file is shell-compatible by definition (os-release(5)); it is sourced in
 # a subshell so its VERSION, NAME, ... never clobber the installer's variables.
@@ -328,7 +361,9 @@ os_release_field() {
   (
     # shellcheck source=/dev/null
     . "$OS_RELEASE_FILE" >/dev/null 2>&1
-    eval "printf '%s' \"\${$1:-}\""
+    # Indirect expansion, not eval: NAME is only ever a variable name.
+    [[ "$1" =~ ^[A-Z_][A-Z0-9_]*$ ]] || exit 0
+    printf '%s' "${!1:-}"
   )
 }
 
@@ -563,6 +598,27 @@ package_installed() {
   esac
 }
 
+# installed_package_version PM PACKAGE: print the installed version of
+# PACKAGE, or nothing when the package manager does not say. A read-only
+# query, used only in messages.
+# shellcheck disable=SC2016 # ${Version} is dpkg-query's field, not a shell variable
+installed_package_version() {
+  local v=""
+  case "$1" in
+  apt) v="$(dpkg-query -W -f='${Version}' "$2" 2>/dev/null || true)" ;;
+  dnf | yum) v="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$2" 2>/dev/null || true)" ;;
+  # `pacman -Q PKG` prints "PKG VERSION".
+  pacman) v="$(pacman -Q "$2" 2>/dev/null || true)" && v="${v#"$2" }" ;;
+  # `apk info -e -v PKG` prints "PKG-VERSION".
+  apk) v="$(apk info -e -v "$2" 2>/dev/null | head -n 1 || true)" && v="${v#"$2"-}" ;;
+  esac
+  # A version is one word; anything else (an error text) is not shown.
+  if [[ "$v" =~ ^[A-Za-z0-9.:+~_-]+$ ]]; then
+    printf '%s' "$v"
+  fi
+  return 0
+}
+
 # missing_prerequisites PM: the packages the installation needs that the host
 # lacks, space-separated: curl when neither curl nor wget is present, gnupg for
 # APT's key (unless SKIP_GPG_CHECK), and ca-certificates for HTTPS. Minimal
@@ -674,14 +730,45 @@ $cmd"
 # Existing installation
 # ============================================================================
 
-# check_existing_installation: return 1, after saying so, when Agent Harbor's
-# `ah` is already on PATH (the caller then leaves it as it is), else 0.
+# check_existing_installation: when the selected variant is installed (on
+# Linux its package, per variant; on macOS the app's `ah` on PATH), say so and
+# offer the upgrade: "Agent Harbor <version> is installed. Upgrade? [y/N]"
+# (draft §0 A11). --yes upgrades; with no terminal and no --yes, the
+# installation is left as it is. Returns 0 to go on (nothing installed, the
+# upgrade wanted, or --dry-run, which shows the upgrade plan), 1 to leave the
+# installation as it is (the caller then exits 0).
 # Usage: check_existing_installation || return 0
 check_existing_installation() {
-  has_cmd ah || return 0
-  info "Agent Harbor CLI is already installed"
-  ah --version
-  info "Run 'ah --help' to get started, or reinstall to update"
+  local family pm version="" what
+  family="$(detect_os)"
+  if [[ "$family" == "darwin" ]]; then
+    has_cmd ah || return 0
+    version="$(ah --version </dev/null 2>/dev/null | head -n 1 || true)"
+    version="${version#ah }"
+    [[ "$version" =~ ^[A-Za-z0-9.:+~_-]+$ ]] || version=""
+  else
+    pm="$(detect_package_manager "$family")"
+    package_installed "$pm" "$PACKAGE_VARIANT" || return 0
+    version="$(installed_package_version "$pm" "$PACKAGE_VARIANT")"
+  fi
+  what="Agent Harbor${version:+ ${version}} is installed"
+  info "Installed: ${PACKAGE_VARIANT}${version:+ ${version}}"
+  if [[ "$DRY_RUN" == "true" ]]; then
+    info "${what}; the commands below would upgrade it."
+    return 0
+  fi
+  if [[ "$NO_CONFIRM" == "true" ]]; then
+    info "${what}; upgrading it (--yes)."
+    return 0
+  fi
+  if is_non_interactive; then
+    info "${what}. Nothing was changed: there is no terminal to ask on. Run the installer with --yes to upgrade it."
+    return 1
+  fi
+  if ask_yes_no "${what}. Upgrade?" n; then
+    return 0
+  fi
+  info "${what}. Nothing was changed."
   return 1
 }
 

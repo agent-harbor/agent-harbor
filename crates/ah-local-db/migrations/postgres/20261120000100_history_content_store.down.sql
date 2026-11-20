@@ -1,7 +1,7 @@
 -- Copyright 2026 Schelling Point Labs Inc
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
--- Reverts 20261119000200_history_content_store. The extensions stay: other
+-- Reverts 20261120000100_history_content_store. The extensions stay: other
 -- objects may use them, and an extension installed by a trusted-extension
 -- login cannot always be dropped by it. The sealed FSA5 index of
 -- 20261028000100_chat_history_session_index was never dropped by the up

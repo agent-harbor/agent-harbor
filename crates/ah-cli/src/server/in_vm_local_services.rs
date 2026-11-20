@@ -4876,6 +4876,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionGitCommitPatchId(_)
         | RestSessionEvent::SessionGitCommitMessageDigest(_)
         | RestSessionEvent::SessionPullRequestMergeObserved(_)
+        | RestSessionEvent::SessionPullRequestBaseBranch(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)

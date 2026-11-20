@@ -268,6 +268,10 @@ pub struct SessionViewStore {
     state_dir: PathBuf,
     provider: Option<Arc<dyn CowProvider>>,
     tenant_cache: Option<TenantClonesCache>,
+    /// Executor directories that may hold excluded repositories or what
+    /// derives from them (a preparer's state, a materializer's cache):
+    /// hidden from every `enforced` session.
+    private_paths: Vec<PathBuf>,
 }
 
 impl SessionViewStore {
@@ -287,7 +291,27 @@ impl SessionViewStore {
             state_dir,
             provider,
             tenant_cache: None,
+            private_paths: Vec::new(),
         })
+    }
+
+    /// Hide `paths` from every `enforced` (hosted) session as well: executor
+    /// directories beside the baselines that may hold an excluded
+    /// repository or content derived from it, such as a named starting
+    /// point preparer's state and its materializer's cache
+    /// (`specs/Workspace-Repositories.md` § "What a narrowed selection
+    /// guarantees"). A relative path is taken against the current
+    /// directory. Each is resolved when a session is prepared (a directory
+    /// created later is covered; one that does not exist then holds nothing
+    /// to hide). A session's own root below one of them stays reachable.
+    pub fn with_private_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for path in paths {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if !self.private_paths.contains(&path) {
+                self.private_paths.push(path);
+            }
+        }
+        self
     }
 
     /// Restrict alternates to the tenant's directory of `cache` (hosted
@@ -645,8 +669,10 @@ impl SessionViewStore {
 
     /// The hidden paths of a session: the parking directory always; on a
     /// hosted executor (`enforced`) also the baseline, the provider's private
-    /// copies, this store's fallback instances and the shared Git stores of
-    /// every excluded repository that no selected repository also reads.
+    /// copies (the rest of the instance's own clone included), this store's
+    /// fallback instances, the executor's registered private paths
+    /// ([`Self::with_private_paths`]) and the shared Git stores of every
+    /// excluded repository that no selected repository also reads.
     fn hidden_paths(
         &self,
         baseline: &BaselineRecord,
@@ -662,8 +688,14 @@ impl SessionViewStore {
             hidden.insert(baseline.root.clone());
             if let (Some(provider), Some(image)) = (&self.provider, &baseline.image) {
                 hidden.extend(provider.private_copy_paths(image));
+                if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
+                    hidden.extend(provider.instance_private_paths(image, &record.root));
+                }
             }
             hidden.insert(self.state_dir.join("fallback"));
+            // Resolved now: a private directory may have been created (or
+            // reached through a symbolic link) after the store was.
+            hidden.extend(self.private_paths.iter().filter_map(|path| canonical(path).ok()));
             let stores = |repos: &[&ViewRepository]| -> BTreeSet<PathBuf> {
                 repos
                     .iter()
@@ -911,6 +943,105 @@ fn remove_file_if_present(path: &Path) -> Result<(), SessionViewError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider whose instances live inside a larger clone, as a ZFS
+    /// clone of a whole dataset does. `allowed_mocks`: it answers only the
+    /// path queries `hidden_paths` makes; no clone is created. The real ZFS
+    /// provider cannot place its clones outside the session sandbox's
+    /// private `/tmp` (the daemon mounts them below `/tmp/ah-zfs-clones`),
+    /// so the end-to-end tests cannot observe this hiding (NSP4 mutation
+    /// m4); this test pins it independently of where clones are mounted.
+    struct NestedCloneProvider(PathBuf);
+
+    impl CowProvider for NestedCloneProvider {
+        fn name(&self) -> &str {
+            "nested"
+        }
+        fn capture_baseline(&self, _: &str, _: &Path) -> Result<Value, SessionViewError> {
+            unreachable!()
+        }
+        fn planned_instance_handle(&self, _: &Value, _: &str) -> Result<Value, SessionViewError> {
+            unreachable!()
+        }
+        fn clone_instance(
+            &self,
+            _: &Value,
+            _: &str,
+        ) -> Result<crate::ClonedInstance, SessionViewError> {
+            unreachable!()
+        }
+        fn destroy_instance(&self, _: &Value) -> Result<(), SessionViewError> {
+            unreachable!()
+        }
+        fn release_baseline(&self, _: &Value) -> Result<(), SessionViewError> {
+            unreachable!()
+        }
+        fn private_copy_paths(&self, _: &Value) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn instance_private_paths(&self, _: &Value, _: &Path) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+    }
+
+    /// NSP4: an enforced view hides the rest of its instance's clone and the
+    /// store's registered private paths; a focus view hides neither; the
+    /// session root below them stays reachable (it is not hidden itself).
+    #[test]
+    fn enforced_views_hide_the_rest_of_the_clone_and_private_paths() {
+        let base = tempfile::TempDir::new().unwrap();
+        let clone_root = base.path().join("clone");
+        let root = clone_root.join("state/roots/b1");
+        std::fs::create_dir_all(&root).unwrap();
+        let private = base.path().join("preparer-state");
+        std::fs::create_dir_all(&private).unwrap();
+        let provider = Arc::new(NestedCloneProvider(clone_root.clone()));
+        let store = SessionViewStore::new(base.path().join("views"), Some(provider))
+            .unwrap()
+            .with_private_paths([private.clone()]);
+        let baseline = BaselineRecord {
+            id: "b1".into(),
+            cache_key: "k".into(),
+            tenant: "t".into(),
+            root: base.path().join("baseline"),
+            repositories: Vec::new(),
+            layouts: BTreeMap::new(),
+            provider: Some("nested".into()),
+            image: Some(Value::Null),
+        };
+        let record = |isolation| InstanceRecord {
+            id: "i".into(),
+            session_id: "s".into(),
+            baseline_id: "b1".into(),
+            phase: InstancePhase::Preparing,
+            root: root.clone(),
+            handle: None,
+            selected: Vec::new(),
+            parked: Vec::new(),
+            selection_isolation: isolation,
+            preparation_path: PreparationPath::Clone {
+                provider: "nested".into(),
+            },
+            hidden_paths: Vec::new(),
+        };
+        let enforced = store
+            .hidden_paths(&baseline, &record(SelectionIsolation::Enforced), &[], &[])
+            .unwrap();
+        assert!(enforced.contains(&clone_root), "{enforced:?}");
+        assert!(
+            enforced.contains(&private.canonicalize().unwrap()),
+            "{enforced:?}"
+        );
+        assert!(!enforced.contains(&root), "{enforced:?}");
+        let focus = store
+            .hidden_paths(&baseline, &record(SelectionIsolation::Focus), &[], &[])
+            .unwrap();
+        assert!(!focus.contains(&clone_root), "{focus:?}");
+        assert!(
+            !focus.contains(&private.canonicalize().unwrap()),
+            "{focus:?}"
+        );
+    }
 
     #[test]
     fn ids_are_single_safe_components() {

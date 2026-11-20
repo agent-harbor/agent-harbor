@@ -1528,6 +1528,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
         SessionEvent::SessionPullRequestMergeObserved(_) => "session_pull_request_merge_observed",
+        SessionEvent::SessionPullRequestBaseBranch(_) => "session_pull_request_base_branch",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1784,6 +1785,13 @@ fn event_label(event: &SessionEvent) -> String {
             event.forge_kind.as_str(),
             event.pr_number,
             event.evidence.as_str()
+        ),
+        // The branch name is private badge data (like the fingerprints the
+        // other badge labels leave out), so the label does not show it.
+        SessionEvent::SessionPullRequestBaseBranch(event) => format!(
+            "Pull request base branch recorded: {} #{}",
+            event.forge_kind.as_str(),
+            event.pr_number
         ),
         SessionEvent::SessionRepoInventorySample(event) => format!(
             "Repository inventory: {} code lines, {} doc lines, {}",

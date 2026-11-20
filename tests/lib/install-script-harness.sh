@@ -17,7 +17,11 @@
 # - PATH is closed: a directory holding the host's harmless tools (coreutils,
 #   grep, sed, ...) and FAKES for every tool that would change the system or
 #   reach the network: the package managers (apt-get, dpkg-query, dnf, yum, rpm,
-#   pacman, apk), sudo, doas, gpg, curl and wget;
+#   pacman, apk), sudo, doas, gpg, curl and wget, and macOS's brew, hdiutil
+#   and sysctl;
+# - `uname` is a fake that says Linux x86_64 unless the test asks for another
+#   machine (FAKE_UNAME_S, FAKE_UNAME_M): the route depends on the machine, and
+#   the tests must not depend on the one they run on;
 # - `id` is a fake that reports an unprivileged user (uid 1000), so the
 #   installer always routes its changes through the fake sudo. A test run as
 #   root (a CI container) would otherwise run the plan's `mkdir` and `tee` for
@@ -45,6 +49,16 @@
 # Behaviour knobs, read by the fakes from the environment:
 #   FAKE_MISSING    space-separated packages the package-manager queries
 #                   report as not installed (default: none);
+#   FAKE_INSTALLED  space-separated Agent Harbor packages (agent-harbor,
+#                   agent-harbor-cli, agent-harbor-fs) the queries report as
+#                   installed. These three are not installed unless listed: the
+#                   faked host has no Agent Harbor until a test says so;
+#   FAKE_INSTALLED_VERSION  the version the queries report for them
+#                   (default: 0.6.16-1);
+#   FAKE_BROKEN     space-separated installed commands (ah, oq, ...) that record
+#                   their run, then fail with exit status 1;
+#   FAKE_UNAME_S, FAKE_UNAME_M  what `uname -s` and `uname -m` say (default:
+#                   Linux and x86_64, whatever the machine running the tests is);
 #   FAKE_INSTALLS   space-separated commands a package install creates
 #                   (default: "ah oq agentharborfs-fuse");
 #   FAKE_REAL_BASH  the bash `apk add bash` links into the fake PATH;
@@ -74,7 +88,18 @@ ish_make_bin() {
 name="$(basename "$0")"
 bin="$(dirname "$0")"
 log="${FAKE_LOG:?}"
-is_missing() { case " ${FAKE_MISSING:-} " in *" $1 "*) return 0 ;; esac; return 1; }
+is_missing() {
+  case " ${FAKE_MISSING:-} " in *" $1 "*) return 0 ;; esac
+  case "$1" in
+  agent-harbor | agent-harbor-cli | agent-harbor-fs)
+    case " ${FAKE_INSTALLED:-} " in *" $1 "*) return 1 ;; esac
+    return 0
+    ;;
+  esac
+  return 1
+}
+version="${FAKE_INSTALLED_VERSION:-0.6.16-1}"
+last_arg() { for a in "$@"; do :; done; printf '%s' "${a:-}"; }
 fails() { case " ${FAKE_FAILS:-} " in *" $name "*) return 0 ;; esac; return 1; }
 not_found() {
   for pattern in ${FAKE_NET_404:-}; do
@@ -84,7 +109,7 @@ not_found() {
 }
 create_installed() {
   for c in ${FAKE_INSTALLS-ah oq agentharborfs-fuse}; do
-    printf '#!/bin/sh\nprintf "RUN %%s %%s\\n" "%s" "$*" >>"${FAKE_LOG:?}"\n[ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null\nprintf "%s 0.0.0-fake\\n"\n' "$c" "$c" >"${bin}/${c}"
+    printf '#!/bin/sh\nprintf "RUN %%s %%s\\n" "%s" "$*" >>"${FAKE_LOG:?}"\n[ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null\ncase " ${FAKE_BROKEN:-} " in *" %s "*) exit 1 ;; esac\nprintf "%s 0.0.0-fake\\n"\n' "$c" "$c" "$c" >"${bin}/${c}"
     chmod +x "${bin}/${c}"
   done
 }
@@ -101,17 +126,20 @@ sudo | doas)
   exit 0
   ;;
 dpkg-query)
-  pkg=""
-  for a in "$@"; do pkg="$a"; done
+  pkg="$(last_arg "$@")"
   printf 'Q %s %s\n' "$name" "$*" >>"$log"
   is_missing "$pkg" && exit 1
-  printf 'install ok installed'
+  case "$*" in
+  *'${Version}'*) printf '%s' "$version" ;;
+  *) printf 'install ok installed' ;;
+  esac
   exit 0
   ;;
 rpm)
   if [ "$1" = "-q" ]; then
     printf 'Q %s %s\n' "$name" "$*" >>"$log"
-    is_missing "$2" && exit 1
+    is_missing "$(last_arg "$@")" && exit 1
+    case "$*" in *--qf*) printf '%s' "$version" ;; esac
     exit 0
   fi
   printf 'MUT %s %s\n' "$name" "$*" >>"$log"
@@ -121,17 +149,20 @@ pacman)
   if [ "$1" = "-Q" ]; then
     printf 'Q %s %s\n' "$name" "$*" >>"$log"
     is_missing "$2" && exit 1
+    printf '%s %s\n' "$2" "$version"
     exit 0
   fi
   printf 'MUT %s %s\n' "$name" "$*" >>"$log"
-  case "$*" in *" -S "* | "-S "*) create_installed ;; esac
+  case "$1" in -S*) case " $* " in *" tmux "*) create_installed ;; esac ;; esac
   exit 0
   ;;
 apk)
   if [ "$1" = "info" ]; then
     printf 'Q %s %s\n' "$name" "$*" >>"$log"
-    for a in "$@"; do pkg="$a"; done
+    pkg="$(last_arg "$@")"
     is_missing "$pkg" && exit 1
+    # `apk info -e -v PKG` prints PKG-VERSION, as apk's verbose_print_pkg does.
+    case " $* " in *" -v "*) printf '%s-%s\n' "$pkg" "$version" ;; esac
     exit 0
   fi
   printf 'MUT %s %s\n' "$name" "$*" >>"$log"
@@ -161,6 +192,13 @@ curl | wget)
   printf 'fake key material\n'
   exit 0
   ;;
+uname)
+  case "${1:-}" in
+  -m) echo "${FAKE_UNAME_M:-x86_64}" ;;
+  *) echo "${FAKE_UNAME_S:-Linux}" ;;
+  esac
+  exit 0
+  ;;
 id)
   case "$*" in
   -u) echo 1000 ;;
@@ -176,15 +214,14 @@ id)
 esac
 FAKE
   chmod +x "${dir}/.fake-tool"
-  for tool in id sudo doas apt-get dpkg-query dnf yum rpm pacman apk gpg curl wget; do
+  for tool in id uname sudo doas apt-get dpkg-query dnf yum rpm pacman apk gpg curl wget brew hdiutil sysctl; do
     case "$omit" in *" ${tool} "*) continue ;; esac
     ln -sf .fake-tool "${dir}/${tool}"
   done
   # The host's harmless tools. `env -i` runs leave nothing else on PATH: a real
   # `ah`, `nix` or package manager on the host would change the route taken.
   for tool in bash env sed awk grep find mktemp head tail tr cat dirname basename ls rm mkdir \
-    date cut sort wc xargs tee readlink cp mv chmod ln stat touch uniq cmp diff expr sleep \
-    uname; do
+    date cut sort wc xargs tee readlink cp mv chmod ln stat touch uniq cmp diff expr sleep; do
     case "$omit" in *" ${tool} "*) continue ;; esac
     [ -e "${dir}/${tool}" ] && continue
     found="$(command -v "$tool" 2>/dev/null || true)"
@@ -243,7 +280,31 @@ ish_run() {
   calls="$(cat "${work}/fake.log")"
   {
     printf '$ [%s] %s %s (os-release %s, env %s) -> exit %s\n' "$how" "${script#"$root"/}" "$*" \
-      "$(tr '\n' ' ' <"$osr" 2>/dev/null)" "${ISH_ENV[*]}" "$rc"
+      "$(tr '\n' ' ' 2>/dev/null <"$osr")" "${ISH_ENV[*]}" "$rc"
+    printf '%s\n--- calls:\n%s\n---\n' "$out" "$calls"
+  } >>"${log:?}"
+}
+
+# ish_run_tty BIN OS_RELEASE ANSWERS SHELL SCRIPT [ARGS...]: run `SHELL SCRIPT
+# ARGS` in the faked host on a pseudo-terminal of its own (its controlling
+# terminal, so /dev/tty opens), answering its [y/N] prompts with the
+# comma-separated ANSWERS (tests/lib/install-script-tty.py). Sets out, rc and
+# calls as ish_run does.
+ish_run_tty() {
+  local bin="$1" osr="$2" answers="$3" shell="$4" script="$5"
+  shift 5
+  : >"${work}/fake.log"
+  python3 -I "${root}/tests/lib/install-script-tty.py" "$answers" 120 -- \
+    "$(command -v env)" -i PATH="$bin" HOME="${work}/home" NO_COLOR=true OS_RELEASE_FILE="$osr" \
+    FAKE_LOG="${work}/fake.log" FAKE_REAL_BASH="$(command -v bash)" "${ISH_ENV[@]}" \
+    "$(command -v "$shell")" "$script" "$@" >"${work}/tty.out" 2>&1 </dev/null
+  rc=$?
+  # The terminal ends its lines with CR LF.
+  out="$(tr -d '\r' <"${work}/tty.out")"
+  calls="$(cat "${work}/fake.log")"
+  {
+    printf '$ [tty:%s answers %s] %s %s (os-release %s, env %s) -> exit %s\n' "$shell" "$answers" \
+      "${script#"$root"/}" "$*" "$(tr '\n' ' ' 2>/dev/null <"$osr")" "${ISH_ENV[*]}" "$rc"
     printf '%s\n--- calls:\n%s\n---\n' "$out" "$calls"
   } >>"${log:?}"
 }

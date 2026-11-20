@@ -164,6 +164,7 @@ fn candidate(url: &str, number: u64, head: &str) -> MergeCandidate {
         forge_kind: BadgeForgeKind::Github,
         number,
         head_sha: head.to_string(),
+        base_branch: None,
     }
 }
 
@@ -220,13 +221,24 @@ impl Request {
     }
 
     fn observe(&self) -> Vec<SessionEvent> {
-        merge_observations(
-            "ses-merge",
-            &self.session,
-            &[candidate(FORGE_URL, 42, &self.head)],
-            1_800_000_000,
-        )
-        .unwrap_or_else(|error| panic!("merge observations: {error}; {}", self.sandbox.hint()))
+        self.observe_with_base(None)
+    }
+
+    /// The observations for request 42 whose recorded base branch is
+    /// `base` (`None`: no command named one).
+    fn observe_with_base(&self, base: Option<&str>) -> Vec<SessionEvent> {
+        let request = MergeCandidate {
+            base_branch: base.map(str::to_string),
+            ..candidate(FORGE_URL, 42, &self.head)
+        };
+        merge_observations("ses-merge", &self.session, &[request], 1_800_000_000)
+            .unwrap_or_else(|error| panic!("merge observations: {error}; {}", self.sandbox.hint()))
+    }
+
+    /// Create the forge's `release` branch at the merger's current `main`.
+    fn branch_release(&self) {
+        self.sandbox.git(&self.merger, &["branch", "release"]);
+        self.sandbox.git(&self.merger, &["push", "-q", "origin", "release"]);
     }
 }
 
@@ -473,7 +485,7 @@ fn default_branch_is_that_of_the_remote_the_request_names() {
     let fork_request = candidate(FORK_URL, 7, &head);
     let upstream_main = sandbox.git(&session, &["rev-parse", "refs/remotes/upstream/HEAD"]);
     assert_eq!(
-        deciding_commit(&session, &upstream_request.repo_fingerprint).expect("upstream"),
+        deciding_commit(&session, &upstream_request.repo_fingerprint, None).expect("upstream"),
         Some(upstream_main),
         "the upstream's default branch decides the upstream's request"
     );
@@ -536,5 +548,103 @@ fn default_branch_is_that_of_the_remote_the_request_names() {
             "expected one upstream observation: {other:?}; {}",
             sandbox.hint()
         ),
+    }
+}
+
+/// The request's recorded base (target) branch decides (operator decision
+/// 2026-11-19): merged into `release` while the default branch `main` moved
+/// on without it, the request is observed when its base is `release` and
+/// not when its base is unknown (then the default branch decides). A base the
+/// checkout has no remote-tracking ref for counts as unknown, and so does a
+/// base that is not a plain ref name: neither reaches `git`.
+#[test]
+fn target_branch_decides_a_request_merged_into_it() {
+    let request = open_request("target_branch");
+    request.branch_release();
+    request.advance_main();
+    let git = |args: &[&str]| request.sandbox.git(&request.merger, args);
+    git(&["checkout", "-q", "release"]);
+    git(&[
+        "merge",
+        "-q",
+        "--no-ff",
+        "-m",
+        "Merge request 42 into release",
+        "origin/feature-branch",
+    ]);
+    git(&["push", "-q", "origin", "release"]);
+    git(&["checkout", "-q", "main"]);
+    request.publish_and_fetch();
+
+    let session = &request.session;
+    let repo = fingerprint(FORGE_URL);
+    let release = request.sandbox.git(session, &["rev-parse", "refs/remotes/origin/release"]);
+    let main = request.sandbox.git(session, &["rev-parse", "refs/remotes/origin/HEAD"]);
+    assert_ne!(release, main);
+    assert_eq!(
+        deciding_commit(session, &repo, Some("release")).expect("release"),
+        Some(release),
+        "the recorded base decides"
+    );
+    for unknown in [
+        None,
+        Some("no-such-branch"),
+        Some("release^"),
+        Some("-x"),
+        Some("release/../main"),
+    ] {
+        assert_eq!(
+            deciding_commit(session, &repo, unknown).expect("default"),
+            Some(main.clone()),
+            "{unknown:?} counts as an unknown base: the default branch decides"
+        );
+    }
+
+    let events = request.observe_with_base(Some("release"));
+    assert_eq!(observed(&request, &events), BadgeMergeEvidence::Ancestor);
+    let json = serde_json::to_string(&events[0]).expect("json");
+    assert!(
+        !json.contains("release"),
+        "the event names no branch: {json}"
+    );
+    for unknown in [None, Some("no-such-branch"), Some("release^")] {
+        assert!(
+            request.observe_with_base(unknown).is_empty(),
+            "{unknown:?}: the default branch does not contain the request; {}",
+            request.sandbox.hint()
+        );
+    }
+}
+
+/// A request whose base is `release` is not merged when only the default
+/// branch contains it; with no recorded base, or a base the checkout never
+/// fetched, the default branch decides and it is.
+#[test]
+fn target_branch_without_the_request_is_not_a_merge() {
+    let request = open_request("target_branch_not_merged");
+    request.branch_release();
+    request.sandbox.git(
+        &request.merger,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge request 42",
+            "origin/feature-branch",
+        ],
+    );
+    request.publish_and_fetch();
+    assert!(
+        request.observe_with_base(Some("release")).is_empty(),
+        "release does not contain the request; {}",
+        request.sandbox.hint()
+    );
+    for unknown in [None, Some("never-fetched")] {
+        assert_eq!(
+            observed(&request, &request.observe_with_base(unknown)),
+            BadgeMergeEvidence::Ancestor,
+            "{unknown:?}"
+        );
     }
 }

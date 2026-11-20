@@ -1027,7 +1027,7 @@ async fn owned_sessions(db: &Database) {
 
 /// The stored request events of a badge owner's sessions, which a session's
 /// finalization folds into the owner's open requests (§1 item 5, "Merges
-/// observed in Git"): only the two request kinds, only of the owner's
+/// observed in Git"): only the three request kinds, only of the owner's
 /// sessions (the unattributed ones too for a single-user installation's
 /// local owner), in session and sequence order, rows without a payload
 /// skipped; and the read is answered by the partial index that holds the
@@ -1041,7 +1041,7 @@ async fn owned_request_events(log: &mut TestLog, db: &Database) {
     task_with_sessions(db, &format!("t1-{suffix}"), Some(&alice), DEFAULT_TENANT_ID).await;
     task_with_sessions(db, &format!("t2-{suffix}"), None, DEFAULT_TENANT_ID).await;
     task_with_sessions(db, &format!("t3-{suffix}"), Some(&bob), DEFAULT_TENANT_ID).await;
-    let [opened, observed] = BADGE_REQUEST_EVENT_KINDS;
+    let [opened, observed, base] = BADGE_REQUEST_EVENT_KINDS;
     let session = |task: &str, n: u8| format!("{task}-{suffix}-s{n}");
     // Each session's log, request events among others, in append order: a
     // stored event's kind and its payload, if any.
@@ -1054,6 +1054,7 @@ async fn owned_request_events(log: &mut TestLog, db: &Database) {
                 (opened, Some("alice-s1-opened")),
                 ("session_git_commit_attributed", Some("alice-s1-commit")),
                 (observed, Some("alice-s1-observed")),
+                (base, Some("alice-s1-base")),
                 // A row without a payload carries nothing to fold.
                 (opened, None),
             ],
@@ -1088,6 +1089,7 @@ async fn owned_request_events(log: &mut TestLog, db: &Database) {
         row(session("t1", 0), "alice-s0-opened"),
         row(session("t1", 1), "alice-s1-opened"),
         row(session("t1", 1), "alice-s1-observed"),
+        row(session("t1", 1), "alice-s1-base"),
     ];
     assert_eq!(
         read(ledger.owned_request_event_payloads(&alice, false).await.unwrap()),
@@ -1149,9 +1151,22 @@ async fn owned_request_events(log: &mut TestLog, db: &Database) {
         .collect();
     tx.rollback().await.unwrap();
     log.record(format!("{backend} owner request events plan: {plan:#?}"));
+    // The three-kind index of 20261119000200, not the two-kind one of
+    // 20261119000100 that stays for older builds (its predicate is not
+    // implied by this build's three-kind list, so it must never be chosen).
+    let uses = |index: &str| {
+        plan.iter().any(|line| {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word == index)
+        })
+    };
     assert!(
-        plan.iter().any(|line| line.contains("idx_session_events_badge_requests")),
-        "{backend}: the read searches idx_session_events_badge_requests: {plan:#?}"
+        uses("idx_session_events_badge_requests_v2"),
+        "{backend}: the read searches idx_session_events_badge_requests_v2: {plan:#?}"
+    );
+    assert!(
+        !uses("idx_session_events_badge_requests"),
+        "{backend}: the read does not use the two-kind index: {plan:#?}"
     );
 }
 

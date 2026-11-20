@@ -361,6 +361,7 @@ impl Environment {
             },
             launch_slot: None,
             llm_policy: None,
+            contraction: None,
             policy_revision: String::new(),
         }
     }

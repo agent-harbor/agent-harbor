@@ -71,7 +71,7 @@
 //! }
 //! ```
 //! The native footer of a `for_live_recording` session renders the leader
-//! caption (`Ctrl+6 to execute AH commands`) itself; the recorder no longer
+//! caption (`Ctrl+6 then key`) itself; the recorder no longer
 //! sets `close_session_hint`. A click on the footer's `‹` / `›` (through the
 //! existing `handle_mouse_click`) steps the inbox source.
 
@@ -444,9 +444,11 @@ fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
 // LRK-AREQ5: the status row names the leader
 // ---------------------------------------------------------------------------
 
-/// The native row ends with `Ctrl+6 to execute AH commands` and shows no
-/// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4); leader
-/// mode lists the followers in order, the switch among them.
+/// The native row ends with `Ctrl+6 then key`, after the switch affordance
+/// named by its post-leader key (`t Switch to AH TUI`: both views of the live
+/// recorder show the same row, `specs/Session-Viewer-Status-Bar.md`
+/// SVSB-AREQ1); leader mode lists the followers in order, the switch among
+/// them.
 #[test]
 fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let mut log =
@@ -457,10 +459,13 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
     assert!(
-        idle.ends_with("Ctrl+6 to execute AH commands"),
+        idle.ends_with("Ctrl+6 then key"),
         "the native row ends with the leader caption: {idle:?}"
     );
-    assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
+    assert!(
+        idle.ends_with("t Switch to AH TUI  Ctrl+6 then key"),
+        "{idle:?}"
+    );
     assert!(!idle.contains("F10 Close session"), "{idle:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
@@ -486,7 +491,7 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
 
     press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
     let back = footer(&mut session);
-    assert!(back.ends_with("Ctrl+6 to execute AH commands"), "{back:?}");
+    assert!(back.ends_with("Ctrl+6 then key"), "{back:?}");
     assert!(!back.contains("h All commands"), "{back:?}");
 }
 
@@ -510,7 +515,7 @@ fn lrk_status_row_follows_a_leader_override() {
 
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
-    assert!(idle.ends_with("F12 to execute AH commands"), "{idle:?}");
+    assert!(idle.ends_with("F12 then key"), "{idle:?}");
     assert!(!idle.contains("Ctrl+6"), "{idle:?}");
 
     let outcome = press(&mut log, &mut session, &mut sw, leader());
@@ -580,13 +585,13 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
     );
 
     // Typing narrows the list, case-insensitively, to names holding every word.
-    type_text(&mut log, &mut session, &mut sw, "ACTIVITY");
+    type_text(&mut log, &mut session, &mut sw, "TUI");
     let palette = session.palette().unwrap();
-    assert_eq!(palette.query(), "ACTIVITY");
+    assert_eq!(palette.query(), "TUI");
     let narrowed: Vec<_> = palette.entries().into_iter().cloned().collect();
     log.line(format!("narrowed: {narrowed:#?}"));
     assert!(!narrowed.is_empty() && narrowed.len() < all.len());
-    assert!(narrowed.iter().all(|e| e.name.to_lowercase().contains("activity")));
+    assert!(narrowed.iter().all(|e| e.name.to_lowercase().contains("tui")));
     assert_eq!(
         palette.selected().map(|e| e.operation),
         Some(KeyboardOperation::ToggleAgentActivityUi),
@@ -594,10 +599,7 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
     );
     let screen = render(&mut session);
     log.line(format!("palette narrowed:\n{screen}"));
-    assert!(
-        screen.contains("ACTIVITY"),
-        "the search field shows the query"
-    );
+    assert!(screen.contains("TUI"), "the search field shows the query");
     assert!(
         !screen.contains(&close.name),
         "close session is filtered out"
@@ -605,7 +607,7 @@ fn lrk_palette_filters_by_name_and_enter_runs_the_toggle() {
 
     // Backspace edits the search.
     press(&mut log, &mut session, &mut sw, key(KeyCode::Backspace));
-    assert_eq!(session.palette().unwrap().query(), "ACTIVIT");
+    assert_eq!(session.palette().unwrap().query(), "TU");
 
     // Enter runs the toggle and closes the palette.
     let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
@@ -683,9 +685,12 @@ fn lrk_inbox_keys_are_the_agents_without_an_inbox_source() {
     }
     let row = footer(&mut session);
     log.line(format!("row: {row:?}"));
-    assert!(!row.contains('‹') && !row.contains('›'), "{row:?}");
+    assert!(
+        !row.contains('\u{1f514}') && !row.contains("Next in inbox"),
+        "{row:?}"
+    );
     // The leader caption is there even so.
-    assert!(row.ends_with("Ctrl+6 to execute AH commands"), "{row:?}");
+    assert!(row.ends_with("Ctrl+6 then key"), "{row:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
     press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
@@ -694,8 +699,9 @@ fn lrk_inbox_keys_are_the_agents_without_an_inbox_source() {
 }
 
 /// With an inbox source attached, Alt+] / Alt+[ step it without the leader,
-/// the row shows `‹ N ›`, a click on `›` steps it too, and the palette lists
-/// the inbox commands with their bare keys.
+/// the row shows the bell `🔔 N` and `Alt+] Next in inbox`, a click on
+/// `Next in inbox` steps it too (SVSB-AREQ14), and the palette lists the
+/// inbox commands with their bare keys.
 #[test]
 fn lrk_inbox_keys_and_buttons_need_no_leader_with_a_source() {
     let mut log = TestLog::new("lrk_inbox_keys_and_buttons_need_no_leader_with_a_source");
@@ -726,13 +732,19 @@ fn lrk_inbox_keys_and_buttons_need_no_leader_with_a_source() {
     let screen = render(&mut session);
     let row = screen.lines().last().unwrap_or_default().to_string();
     log.line(format!("row: {row:?}"));
-    assert!(row.contains("‹ 3 ›"), "the inbox segment: {row:?}");
-    let next_col = row.chars().position(|c| c == '›').expect("the › button is drawn") as u16;
+    // The bell is two columns wide: the row's text has one symbol per cell,
+    // the bell's second cell blank.
+    assert!(
+        row.contains("\u{1f514}  3 \u{2022} Alt+] Next in inbox"),
+        "the bell and Next in inbox: {row:?}"
+    );
+    let at = row.find("Next in inbox").expect("Next in inbox is drawn");
+    let next_col = row[..at].chars().count() as u16;
     session.handle_mouse_click(next_col, HEIGHT - 1, &mut sw).unwrap();
     assert_eq!(
         *steps.lock().unwrap(),
         vec![InboxStep::Next, InboxStep::Prev, InboxStep::Next],
-        "a click on › steps to the next inbox item"
+        "a click on Next in inbox steps to the next inbox item"
     );
 
     press(&mut log, &mut session, &mut sw, leader());
@@ -885,45 +897,35 @@ fn busy_live_session() -> SwitchableSession {
     session
 }
 
-/// At 120 columns, without the inbox segment, the status row shows every
-/// indicator, `N% ctx` and the leader caption, and never a switch
-/// affordance or a scroll position (SVSB-AREQ2, SVSB-AREQ4). Narrowing column
-/// by column follows `specs/Session-Viewer-Status-Bar.md` § "When the row is
-/// too narrow": the caption shortens to `<leader> AH commands` before any
-/// indicator takes a compact form, and to `<leader>` only after the changes
-/// segment gave up its disk size. The exact rows are pinned by
-/// `status_row_layout.rs`.
+/// At 160 columns, without the inbox segment, the status row shows every
+/// indicator, `N% ctx` and the leader caption, and never a scroll position
+/// (SVSB-AREQ2). Narrowing column by column follows
+/// `specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow"
+/// (SVSB-AREQ14): the caption shortens to `<leader> …` before any indicator
+/// takes a compact form, and is shown exactly while a leader command (New
+/// conversation, All shortcuts, the switch by its post-leader key) is: it drops with the last of them and does
+/// not come back. The exact rows are pinned by `status_row_layout.rs`.
 #[test]
-fn lrk_status_row_keeps_every_indicator_at_120_columns() {
-    let mut log = TestLog::new("lrk_status_row_keeps_every_indicator_at_120_columns");
+fn lrk_status_row_keeps_every_indicator_at_160_columns() {
+    let mut log = TestLog::new("lrk_status_row_keeps_every_indicator_at_160_columns");
     let mut session = busy_live_session();
     let indicators = ["halts prevented", "changes recorded", " MB", "% ctx"];
     let shows_indicators = |row: &str| indicators.iter().all(|i| row.contains(i));
-    for width in [160, 120] {
-        let row = footer_at(&mut session, width);
-        log.line(format!("{width}: {row:?}"));
-        assert!(shows_indicators(&row), "{width}: {row:?}");
-        assert!(
-            row.ends_with("Ctrl+6 to execute AH commands"),
-            "{width}: {row:?}"
-        );
-    }
+    let row = footer_at(&mut session, 160);
+    log.line(format!("160: {row:?}"));
+    assert!(shows_indicators(&row), "160: {row:?}");
+    assert!(row.ends_with("Ctrl+6 then key"), "160: {row:?}");
 
     let mut saw_short_caption = false;
-    let mut saw_key_caption = false;
-    for width in (30..=120).rev() {
+    let mut caption_gone = false;
+    for width in (30..=160).rev() {
         let row = footer_at(&mut session, width);
         log.line(format!("{width}: {row:?}"));
-        for gone in ["Switch to AH TUI", "AH TUI", "\u{2195}", "/300"] {
+        for gone in ["\u{2195}", "/300"] {
             assert!(!row.contains(gone), "{width}: `{gone}` in {row:?}");
         }
-        let full_caption = row.ends_with("Ctrl+6 to execute AH commands");
-        let short_caption = row.ends_with("Ctrl+6 AH commands");
-        let key_caption = !full_caption && !short_caption && row.ends_with("Ctrl+6");
-        assert!(
-            full_caption || short_caption || key_caption,
-            "{width}: {row:?}"
-        );
+        let full_caption = row.ends_with("Ctrl+6 then key");
+        let short_caption = row.ends_with("Ctrl+6 \u{2026}");
         if full_caption {
             assert!(
                 shows_indicators(&row) && !saw_short_caption,
@@ -931,20 +933,23 @@ fn lrk_status_row_keeps_every_indicator_at_120_columns() {
             );
         }
         saw_short_caption |= short_caption;
-        if key_caption {
+        let leader_command = row.contains("New conversation")
+            || row.contains("All shortcuts")
+            || row.contains("AH TUI");
+        assert_eq!(
+            full_caption || short_caption,
+            leader_command,
+            "{width}: the caption is shown exactly while a leader command is: {row:?}"
+        );
+        if caption_gone {
             assert!(
-                !row.contains(" MB"),
-                "{width}: the caption loses its words only after the disk size: {row:?}"
-            );
-            saw_key_caption = true;
-        } else {
-            assert!(
-                !saw_key_caption,
-                "{width}: the caption does not grow back as the row narrows: {row:?}"
+                !leader_command,
+                "{width}: the caption does not come back as the row narrows: {row:?}"
             );
         }
+        caption_gone |= !leader_command;
     }
-    assert!(saw_short_caption && saw_key_caption);
+    assert!(saw_short_caption && caption_gone);
 }
 
 /// A session run with `--fs-snapshots disable` is not offered the
@@ -1321,22 +1326,17 @@ fn lrk_caption_names_the_hosts_leader_form() {
     use ah_tui::live_keys::LeaderForm;
     let mut log = TestLog::new("lrk_caption_names_the_hosts_leader_form");
     for (term_program, os, caption, palette_keys) in [
-        (
-            Some("tmux"),
-            "linux",
-            "Ctrl+6 to execute AH commands",
-            "Ctrl+6 t",
-        ),
+        (Some("tmux"), "linux", "Ctrl+6 then key", "Ctrl+6 t"),
         (
             Some("Apple_Terminal"),
             "macos",
-            "Ctrl+Shift+6 to execute AH commands",
+            "Ctrl+Shift+6 then key",
             "Ctrl+Shift+6 t",
         ),
         (
             Some("vscode"),
             "linux",
-            "Ctrl+Shift+6 to execute AH commands",
+            "Ctrl+Shift+6 then key",
             "Ctrl+Shift+6 t",
         ),
     ] {
