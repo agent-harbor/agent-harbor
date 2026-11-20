@@ -3941,13 +3941,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-reprobuild-cache"
+version = "0.6.17"
+dependencies = [
+ "ah-cache-algebra",
+ "ah-domain-types",
+ "ah-named-starting-points",
+ "ah-process-output",
+ "ah-reprobuild-materializer",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-reprobuild-materializer"
 version = "0.6.17"
 dependencies = [
+ "ah-cache-algebra",
  "ah-git-materializer",
+ "ah-named-starting-points",
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
+ "ah-session-view",
  "ah-test-paths",
  "serde",
  "serde_json",

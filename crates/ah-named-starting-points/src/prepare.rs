@@ -357,6 +357,13 @@ impl PreparationState {
         })
     }
 
+    /// The store directory of the registered backend `id` of `mode`
+    /// (`backends/registered/<id>/<mode>`, apart from the shipped backends'
+    /// `backends/<mode>`).
+    pub fn registered_backend_store(&self, id: &str, mode: CacheMode) -> PathBuf {
+        self.root.join("backends").join("registered").join(id).join(mode.as_str())
+    }
+
     /// The directory holding materialized baselines.
     pub fn roots_dir(&self) -> PathBuf {
         self.root.join("roots")
@@ -457,6 +464,27 @@ pub fn shipped_backend(
     mode: CacheMode,
 ) -> Result<StoreBackend, PrepareError> {
     shipped_backend_at(&state.backend_store(mode), mode)
+}
+
+/// The backend a definition declares (`cache.backend`), over its store in
+/// `state`: the backend registered under that id in `registry`, or, when the
+/// definition declares none, the shipped backend of its mode
+/// ([`shipped_backend`]). An id the registry does not hold is refused with
+/// the registered ids. Nothing here names a backend of another project: a
+/// program that registers none runs every definition on the shipped ones.
+pub fn select_backend(
+    registry: &ah_cache_algebra::registry::BackendRegistry,
+    definition: &StartingPointDefinition,
+    state: &PreparationState,
+) -> Result<Box<dyn CacheBackend>, PrepareError> {
+    let mode = definition.cache_mode;
+    let Some(id) = definition.cache_backend.as_deref() else {
+        return Ok(Box::new(shipped_backend(state, mode)?));
+    };
+    let factory = registry.factory(id).map_err(|error| {
+        PrepareError::Invalid(format!("starting point {}: {error}", definition.name))
+    })?;
+    Ok(factory.open(&state.registered_backend_store(id, mode), mode)?)
 }
 
 /// The shipped backend of `mode` over the store directory `store`.
@@ -737,6 +765,16 @@ impl Preparer {
     ) -> Result<PreparationOutcome, PrepareError> {
         let definition = request.definition;
         let described = self.backend.describe()?;
+        if let Some(declared) = definition
+            .cache_backend
+            .as_ref()
+            .filter(|declared| **declared != described.name)
+        {
+            return Err(PrepareError::Invalid(format!(
+                "starting point {} declares the cache backend {declared}, but the preparer runs {}",
+                definition.name, described.name
+            )));
+        }
         if described.mode != definition.cache_mode {
             return Err(PrepareError::Invalid(format!(
                 "starting point {} declares {} caches, but the backend {} is {}",

@@ -639,6 +639,21 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-command-trace-shim) & binary(=fork_exec_window)'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+# ── the Reprobuild cache backend's conformance runs (NSP8) ───────────────
+# `crates/ah-reprobuild-cache/tests/nsp8_reprobuild_backend.rs` runs the
+# cache algebra conformance suite against the backend over a real `repro`:
+# about 60 real `repro build` runs, each compiling its project's provider on
+# the place's first build. Measured on Apple Silicon (macOS, 2026-11-20):
+# 2304s for the composable suite, 1671s for the path-dependent project, 294s
+# for the cargo declaration. The tests exist on macOS only (`#![cfg(target_os
+# = "macos")]`), so no Linux runner meets this entry. 900s x 8 keeps the kill
+# (7200s) well beyond the slowest measured run while still bounding a hang.
+# `--profile single` resolves this default override too, which replaces its
+# 600s.
+[[profile.default.overrides]]
+filter = 'package(=ah-reprobuild-cache) & binary(=nsp8_reprobuild_backend)'
+slow-timeout = { period = "900s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
