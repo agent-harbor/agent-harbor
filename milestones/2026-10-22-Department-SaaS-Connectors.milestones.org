@@ -451,8 +451,8 @@
 
     - test_name: a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists
       file: crates/ah-extensions/src/gateway_launch.rs
-      description: Operator decision C. A connector with write-gated tools that declares a credential is refused, naming the connector, the credential, cleartext and M7; without a credential, or without write-gated tools, it passes
-      status: passed 2026-11-08
+      description: Operator decision C, as M7d leaves it. A connector with write-gated tools that declares a credential is refused where it would be cleartext (ConnectorCredentialDelivery::Cleartext), naming the connector, the credential, cleartext and M7d; brokered (Brokered) it passes and its placeholder names the declared service; without a credential, or without write-gated tools, it passes either way
+      status: passed 2026-11-08; updated for M7d and passing 2026-11-19
 
     - test_name: a_write_gated_connector_without_a_session_is_refused
       file: crates/ah-extensions/src/gateway_launch.rs
@@ -461,8 +461,8 @@
 
     - test_name: test_write_gated_connector_with_cleartext_credential_is_refused_at_launch
       file: crates/ah-cli/src/agent/extras_launch.rs
-      description: Decision C on the CLI launch path: the launch is refused before anything is materialized or injected, and the credential never reaches the launch configuration
-      status: passed 2026-11-08
+      description: Decision C on the CLI launch path where the credential would be cleartext: a launch given no egress broker is refused before anything is materialized or injected, and the credential never reaches the launch configuration (M7d: with a broker the same connector launches, test_write_gated_connector_with_brokered_credential_is_launched)
+      status: passed 2026-11-08; passing 2026-11-19 after M7d
 
     - test_name: test_write_gated_connector_without_a_session_is_refused_at_launch
       file: crates/ah-cli/src/agent/extras_launch.rs
@@ -471,8 +471,8 @@
 
     - test_name: a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch
       file: crates/ah-rest-server/tests/task_create_extras_consume.rs
-      description: Decisions C and B on the server's task launch path: a write-gated connector with a declared credential is refused naming the connector and M7, and the same connector without a credential but without a session is refused for want of a session, both before anything is materialized
-      status: passed 2026-11-08
+      description: Decisions C and B on the server's task launch path, as M7d leaves them: a write-gated connector with a declared credential in a role's set (which no broker serves) is refused naming the connector, cleartext and M7d; in the task's own set (brokered) decision C lets it through and the missing session refuses it, as it does the connector without a credential; nothing is materialized
+      status: passed 2026-11-08; updated for M7d and passing 2026-11-19
 
     - test_name: without_a_session_a_write_gated_call_is_refused_not_held
       file: crates/ah-cli/src/extras/gateway.rs
@@ -1313,7 +1313,7 @@
 
 ** M7d: Brokered Launch Materialization (lifts operator decision C)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M7c
    :complexity: large
    :END:
@@ -1324,38 +1324,57 @@
    (the launcher broker) and G (every connector credential is brokered;
    `broker_only` is deleted) were approved 2026-11-15 by operator (relayed by fm-mgr). Decision H (service identity) was
    approved 2026-11-19 by operator (relayed by fm-mgr) and is built with M7c,
-   so nothing blocks M7d.
+   so nothing blocks M7d. Every deliverable and Verification entry is done
+   (2026-11-19); the status stays `partially_completed` until the Spec Changes
+   text is approved (Outstanding Tasks).
 
 *** Deliverables
-    - [ ] (Decision G: every saas-connector credential is brokered; decision H, approved 2026-11-19: the placeholder is `ah_broker_ref:<declared service>:<name>`.) On both launch paths (`crates/ah-cli/src/agent/extras_launch.rs` `materialize_and_apply_for_session` / `inject_credentials`, and the server's `crates/ah-rest-server/src/extras_consume.rs` handing off to `ah agent start`), materialize each brokered connector credential as `ah_broker_ref:<svc>:<cred>` in its declared `inject_as` target (env, file or session keychain) instead of the sealed secret; neither the access token nor the refresh token enters the agent's environment, the connector server's environment, an injected file or the keychain (§ Vault Sealing & OAuth2 Flows item 3).
-    - [ ] (Decision F: the launcher broker; decision H decided 2026-11-19, and M7c's `broker_bridge::load_connector_bindings` loads the bindings.) Start the M7c broker for the session before the sandbox is built, bind exactly the session's brokered credentials, and give the connector's MCP server (the gateway's child) `HTTPS_PROXY` and the per-session CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`); a launch whose broker cannot start, or whose credential cannot be bound (no vault entry, empty intersection of sealed and manifest hosts), is refused before anything is materialized. Stop the broker when the session ends.
+    - [x] (Decision G: every saas-connector credential is brokered; decision H, approved 2026-11-19: the placeholder is `ah_broker_ref:<declared service>:<name>`.) On both launch paths (`crates/ah-cli/src/agent/extras_launch.rs` `materialize_and_apply_for_session` / `inject_credentials`, and the server's `crates/ah-rest-server/src/extras_consume.rs` handing off to `ah agent start`), materialize each brokered connector credential as `ah_broker_ref:<svc>:<cred>` in its declared `inject_as` target (env, file or session keychain) instead of the sealed secret; neither the access token nor the refresh token enters the agent's environment, the connector server's environment, an injected file or the keychain (§ Vault Sealing & OAuth2 Flows item 3).
+    - [x] (Decision F: the launcher broker; decision H decided 2026-11-19, and M7c's `broker_bridge::load_connector_bindings` loads the bindings.) Start the M7c broker for the session before the sandbox is built, bind exactly the session's brokered credentials, and give the connector's MCP server (the gateway's child) `HTTPS_PROXY` and the per-session CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`); a launch whose broker cannot start, or whose credential cannot be bound (no vault entry, empty intersection of sealed and manifest hosts), is refused before anything is materialized. Stop the broker when the session ends.
     - [x] (Decision G: every connector credential is always brokered.) Delete `broker_only` from the manifest schema, its parser and the built-in manifests that declare it (`xero-accounting`, `quickbooks-accounting`, `mercury-brex-treasury`, `cms-social-publisher`, `docusign-pandadoc-legal`). A `third_party_no_store` session with a credentialed connector stays refused (decision F3) until the out-of-uid broker serves connector hosts (M8).
-    - [ ] Lift operator decision C: `gateway_launch::refuse_cleartext_write_gated_credentials` refuses only a write-gated connector credential that would still reach the sandbox in cleartext (under decision G none can, so decision C lifts once the broker ships); update M3's decision C tests accordingly (`a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`) and their Verification entries.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("What the gateway binds today", "Write-gated connectors with credentials are refused until M7"), § `--with` Selection item 4, "Delivered by M2, and what is not" item 1, `specs/CLI/proposals.md` (the decision C sentence) and `specs/Extensions.md` § Credential Integration (connector credentials are always brokered, never materialized in cleartext, and `broker_only` is removed); pending Spec Changes entries.
+    - [x] Lift operator decision C: `gateway_launch::refuse_cleartext_write_gated_credentials` refuses only a write-gated connector credential that would still reach the sandbox in cleartext (under decision G none can, so decision C lifts once the broker ships); update M3's decision C tests accordingly (`a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`) and their Verification entries.
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("What the gateway binds today", "Write-gated connectors with credentials are refused until M7"), § `--with` Selection item 4, "Delivered by M2, and what is not" item 1, `specs/CLI/proposals.md` (the decision C sentence) and `specs/Extensions.md` § Credential Integration (connector credentials are always brokered, never materialized in cleartext, and `broker_only` is removed); pending Spec Changes entries.
+    - [x] (M7c's open items, left for M7d.) Only the session reaches the broker's listener: the broker's port is the sandbox's per-session host-loopback exception, and every connection must present a per-session proxy secret (`Proxy-Authorization: Basic`, compared in constant time, `407` otherwise) that only the session's credentialed connector servers are given in their `HTTPS_PROXY` URL. Pipelined HTTP/1.1 stays unsupported, recorded as a known limitation in the spec.
 
 *** Verification
     - test_name: e2e_brokered_connector_session_holds_only_placeholders
       file: crates/ah-cli/tests/connector_broker_launch.rs
-      description: ah agent start with a write-gated connector whose static key and OAuth bundle are sealed in a real temporary vault, a stand-in stdio connector inside the real sandbox and a loopback mock SaaS API: the launch succeeds (decision C lifted); the agent's environment, the connector's /proc/self/environ, every injected file and the session keychain contain the placeholders and none of the access token, refresh token or static key in any of the leak oracle's encodings (raw, base64, hex, URL); a read-only call reaches the mock with the real secret through the broker
-      status: pending
+      description: ah claude (foreground, without the recorder, so the launch itself unlocks the vault with AH_VAULT_PASSPHRASE; the stand-in agent starts the gateway's child when the gateway cannot run in the sandbox, see Implementation Details) with a write-gated connector whose static key and OAuth bundle are sealed in a real temporary vault, a stand-in stdio connector inside the real sandbox and a loopback mock SaaS API: the launch succeeds (decision C lifted); the agent's environment, the connector's /proc/self/environ, every injected file and the session keychain contain the placeholders and none of the access token, refresh token or static key in any of the leak oracle's encodings (raw, base64, hex, URL); a read-only call reaches the mock with the real secret through the broker; when the launch exits the broker's CA directory is gone
+      status: passing 2026-11-19 (falsifying mutations applied: fail; the sealed-secret mutation repeated in review, fails)
       vacuity_guard: The mock asserts it received the real secret, so a launch with brokering disabled cannot pass by sending nothing
-      falsifying_mutation: Resolving the credential through resolve_credential_placeholders (today's cleartext path) puts the secret in the environment scan and fails
+      falsifying_mutation: Materializing the sealed secret instead of the placeholder (the vault path for connector credentials) puts the secret in the environment scan and fails; giving the connector's server no HTTPS_PROXY (give_connector_servers_broker_access a no-op) leaves its environment without the broker and its call never reaches the mock with the secret, and fails
     - test_name: the_sandbox_calling_the_saas_host_directly_gets_only_the_placeholder
       file: crates/ah-cli/tests/connector_broker_launch.rs
       description: A process in the sandbox that ignores HTTPS_PROXY and calls the mock SaaS host directly sends the placeholder, which the mock records; the secret is never sent on that route
-      status: pending
+      status: passing 2026-11-19
     - test_name: test_write_gated_connector_with_brokered_credential_is_launched
       file: crates/ah-cli/src/agent/extras_launch.rs
       description: The CLI launch path materializes a write-gated connector with a declared credential: the launch configuration carries ah_broker_ref:<svc>:<cred> in the declared env, file and keychain targets and never the sealed value
-      status: pending
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Re-enabling decision C for brokered credentials (refusing on Brokered as on Cleartext) refuses the launch and fails
     - test_name: a_brokered_credential_that_cannot_be_bound_is_refused_at_launch
       file: crates/ah-cli/src/agent/extras_launch.rs
       description: A credential missing from the vault, one whose sealed hosts do not intersect the manifest's, and a launch whose broker fails to start are each refused before anything is materialized, naming the connector and credential
-      status: pending
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Skipping the binding refusal (a credential the vault does not hold is left unbound and the broker starts with the rest) lets the missing-credential launch proceed and fails
     - test_name: a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch
       file: crates/ah-rest-server/tests/task_create_extras_consume.rs
       description: The server's task launch path accepts the same connector (decision C lifted), hands it to the executor with placeholders only, and still refuses it without a session (decision B)
-      status: pending
+      status: passing 2026-11-19
+    - test_name: the_broker_admits_only_a_client_holding_the_session_proxy_secret
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
+      description: M7c's open listener item. Without the session's proxy secret (no header, a wrong secret, the secret as username, another scheme, unencoded Basic, the header twice, a trailing byte, an unlisted host) every CONNECT is answered 407 with the refusal id and a Basic challenge and nothing is dialled or lent; with it the CONNECT is answered 200; a real client given the proxy without its userinfo cannot open the tunnel
+      status: passing 2026-11-19 (falsifying mutation applied: fails; repeated in review, fails)
+      falsifying_mutation: A listener without the access check (step 0 removed) answers the unauthenticated CONNECTs 200 or 403 and fails
+    - test_name: test_sandbox_reaches_only_the_host_loopback_ports_it_names
+      file: crates/sandbox-core/src/tests.rs
+      description: The sandbox defect M7d found. A named host loopback port is reachable and another is not, also behind the deny-by-default egress allowlist (the static-IP and the dynamic chain), which before admitted no host address and dropped the named port
+      status: passing 2026-11-19 (falsifying mutation applied: fails)
+      falsifying_mutation: Dropping SLIRP_HOST_ADDR from egress_admitted_ips makes the named port unreachable in the restricted cases
+    - test_name: handed_off_connectors_are_brokered_by_the_launch
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: The REST hand-over at the launcher: connectors named in AH_BROKERED_CONNECTOR_EXTENSIONS load from their directories, are refused without a broker, and with one get placeholders in their env and file targets (no vault) and the broker's proxy and CA on their servers from the server's --mcp-config
+      status: passing 2026-11-19
     - test_name: a_third_party_no_store_session_follows_the_decided_broker_rule
       file: crates/ah-cli/src/agent/extras_launch.rs
       description: Under AH_THIRD_PARTY_GRANT a launch with a credentialed connector is refused until the out-of-uid broker serves connector hosts (decision F3; M8), and never materializes a cleartext secret. The connector is read-only (decision C does not apply); the refusal names it and M8, nothing is materialized and the injection step never runs; under the same grant a connector without a credential launches, and without the grant the credentialed one launches and reaches injection
@@ -1390,6 +1409,27 @@
       commits: cf84b5216c
       approval: pending
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Credential Vault Acquisition and Egress Brokering (status); Vault Sealing & OAuth2 Flows (item 3); Delivered by M2, and what is not (item 1; item 2's "Listener access" and "Not built"); The interceptor ("What the gateway binds, and what closes the other route", "Write-gated connectors with credentials are refused where they would be cleartext"); `--with` Selection (item 4); Department Preset Bundles; What M5 and M6 implement once this is approved (the decision C sentence); WebUI Surface (badge rule 4); Implementation; Key Integration Tests (new M7d entries; the M4/M5 decision C entries now say "a launch path that cannot broker")
+      summary: M7d, decisions F, G and H (approved); this wording is agent-proposed. The brokered launch is built: every connector credential's declared target receives ah_broker_ref:<service>:<name>, never the secret. The local launch, after the refusals and before anything is materialized, binds exactly the session's connector credentials from the vault and starts the broker (a missing entry, an empty host intersection, a bad declaration or a broker that cannot start refuses the launch naming connector and credential), writes the CA to <isolated home>/.ah/connector-broker/ca.pem, gives each credentialed connector's server HTTPS_PROXY/https_proxy and SSL_CERT_FILE/NODE_EXTRA_CA_CERTS/CURL_CA_BUNDLE (not the agent, not a credential-less connector), and stops the broker with the session; a launch with no broker refuses a credentialed connector. The REST server hands its task set's credentialed connectors to the ah agent start it spawns in AH_BROKERED_CONNECTOR_EXTENSIONS (first launch and relaunch), which does the same. Decision C is lifted for brokered launches and still refuses where the credential would be cleartext (no broker; a REST role set); the refusal takes ConnectorCredentialDelivery. Listener access (new design): the broker's port is the sandbox's per-session host-loopback exception, and every connection must carry the per-session proxy secret as Basic Proxy-Authorization (constant-time compare, 407 otherwise), given only to the connector servers as their HTTPS_PROXY password. Pipelined HTTP/1.1 is a known limitation. A remote executor runs no broker and has never applied decision C; its delivery carries no connector credential, so the connector runs there without one and without the gateway (open item, issues folder), and a remote-executor launcher refuses connectors handed over for brokering.
+      commits: dd03a2d711, 6bffa71c1f
+      approval: pending
+    - spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md
+      sections: Network ("Egress is not the host's loopback")
+      summary: M7d; agent-proposed. When the sandbox's egress is restricted (EX8/EX8b deny-by-default chain), that chain admits 10.0.2.2 whole whenever a launch names host loopback ports, since every output base chain judges a packet and the narrowing rule alone cannot pass the allowlist's policy drop; the narrowing rule still drops the address's other ports. Lists the ports a launch names (LLM endpoint, daemon session listener, SDS10 endpoint brokers, limit-ingest listener, connector egress broker); before, a named port was unreachable from every restricted sandbox.
+      commits: dd03a2d711, b1f8dcef81
+      approval: pending
+    - spec: specs/CLI/proposals.md
+      sections: ah extensions connector-gateway (the decision C sentence)
+      summary: M7d; agent-proposed. A connector's credentials reach the session only as placeholders the session's egress broker substitutes outside the sandbox, so a write-gated connector with a credential launches on the local and REST launch paths; a path that would put it into the sandbox in cleartext refuses it.
+      commits: dd03a2d711, 6bffa71c1f
+      approval: pending
+    - spec: specs/Extensions.md
+      sections: Credential Integration ("SaaS connector credentials are always brokered")
+      summary: M7d; agent-proposed. The brokered launch is built: the broker starts with the connectors' credentials bound before anything is materialized (an unbindable one refuses the launch), the placeholder goes into each declared target without a vault read, the connector's server gets the broker's proxy and CA, and a REST task hands its connectors to the launcher it spawns; no connector credential is materialized in cleartext, so a launch that cannot run the broker refuses a credentialed connector (a write-gated one under decision C in any case).
+      commits: dd03a2d711, 6bffa71c1f
+      approval: pending
+
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding (after "Connector shield patterns are not a key here")
       summary: A third_party_no_store session whose connectors declare credentials is refused on every launch path, whatever the [secret-shielding] settings, until the out-of-uid broker serves connector hosts (decision F3).
@@ -1397,6 +1437,137 @@
       approval: pending
 
 *** Implementation Details
+    Brokered launch (deliverables 1, 2 and 4), 2026-11-19. The broker's
+    launch half is `crates/ah-cli/src/agent/connector_broker_launch.rs`
+    (Unix-only, as the broker is): `start_session_connector_broker(resolved,
+    open_vault, config, ca_dir, reach)` filters the credentialed connectors
+    (`extras_launch::is_credentialed_connector`), returns `None` without
+    opening the vault when there are none, else computes
+    `connector_binding_specs`, opens the vault through the caller's closure,
+    `load_connector_relay` (now wrapping each spec's failure with the
+    connector, credential and service, and refusing an entry the vault does
+    not hold with the `ah credentials add` hint; `ConnectorBindingSpec` gained
+    `connector`), binds the M7c broker, writes `ca.pem` and spawns `run()`.
+    `SessionConnectorBroker` aborts the accept loop and removes the CA
+    directory on drop; `ExtrasTeardownGuard::hold` keeps it until the
+    session's teardown, which every exit path already runs.
+
+    `AgentStartArgs::apply_launch_extras` is now `async`: after resolution and
+    the shield step it calls `start_connector_broker` (the refusals of
+    `extras_launch::refuse_connectors_before_launch`, then the broker with
+    `ConnectorBrokerConfig::for_session()`), and passes the broker's
+    `ConnectorBrokerAccess` to `materialize_apply_and_inject_with_options`
+    (new `broker` parameter), which runs the same refusals with
+    `brokered = broker.is_some()` and, after wrapping the servers in the
+    gateway, gives the credentialed connectors' servers the proxy and CA
+    (`give_connector_servers_broker_access`). Injection
+    (`inject_credentials_with(resolved, config, Option<&mut Vault>)`) writes
+    `connector_credential_placeholder` (`ah-domain-types`'
+    `broker_placeholder`, which a relay test pins to `BrokerRef::placeholder`)
+    into the env, file and keychain targets of connector credentials and
+    opens the vault only when another Extension declares a credential
+    (`launch_needs_vault`), reusing the broker's unlock passphrase. A name a
+    connector brokers and another Extension also declares is refused. On
+    Linux a sandboxed launch hands the connector the broker at
+    `sandbox_core::SLIRP_HOST_ADDR` and the sandbox arm names the broker's
+    port as a host-loopback exception (only with an uplink; without one it
+    warns); macOS adds it to the Seatbelt loopback ports. Windows has no
+    broker, so `refuse_connectors_before_launch(.., false)` refuses a
+    credentialed connector there.
+
+    REST path: `ConsumedExtras::brokered_connectors` (the task set's
+    credentialed connectors' directories); the executor puts them in
+    `AH_BROKERED_CONNECTOR_EXTENSIONS` (`gateway_launch::HANDED_OFF_CONNECTORS_ENV`,
+    `push_brokered_connectors_env`) on the first launch and on a relaunch.
+    The launcher reads and removes the variable
+    (`extras_launch::handed_off_connectors`), starts one broker over its own
+    and the handed-over connectors, and `apply_handed_off_connectors` writes
+    their placeholders and gives their servers (already in `config.mcp_servers`
+    from the server's `--mcp-config`) the broker's access.
+    `translate_and_materialize` applies decision C as `Brokered` for the
+    task's own set on Unix and `Cleartext` for a role set, which nothing hands
+    to a broker.
+
+    Listener access (M7c open item 1): the chosen design is both a socket only
+    the session reaches and a secret. The sandbox reaches the host's loopback
+    only on the ports its launch names, and the broker's port is named for
+    its session alone, as the SDS10 endpoint brokers' are; that keeps other
+    sandboxed sessions out but not other local processes, so step 0 of the
+    broker (`ProxySecret`, `PROXY_USERNAME`) requires `Proxy-Authorization:
+    Basic` whose password is the per-session secret (two v4 UUIDs, 244 bits
+    from `getrandom`), compared in constant time, exactly one such header,
+    before the tunnel gate (an unlisted host gets the same `407`). The secret
+    reaches only the credentialed connectors' servers, as the password of
+    `proxy_url_via(host, port)`; clients send it themselves. A socket inside
+    the sandbox's network namespace was not chosen: the broker runs in the
+    launcher's namespace and the sandbox's slirp uplink is the existing route
+    to it. Pipelined HTTP/1.1 (item 2) stays unsupported: fixing it means
+    carrying leftover bytes through the shared `mitm` readers, which the LLM
+    capture listener also uses; documented in the spec as a known limitation.
+
+    The e2e tests (`crates/ah-cli/tests/connector_broker_launch.rs`) need the
+    broker to reach loopback mock SaaS hosts trusting a test root, so
+    `BrokerUpstream::for_launch` honours `AH_CONNECTOR_BROKER_TEST_UPSTREAM_ROOTS_PEM_FILE`
+    and `..._ROUTES` only under llm-api-proxy's `connector-broker-test-upstream`
+    feature, which only ah-cli's dev-dependencies enable (the pattern of
+    `account-limits-test-support`). They give the sandbox a route to the mock
+    through the production SDS10 endpoint carry (`AH_ENDPOINT_SAASMOCK_URL`).
+
+    Sandbox defect fixed on the way (`crates/sandbox-core/src/process/mod.rs`,
+    `egress_admitted_ips`): the host loopback exception never worked in a
+    sandbox with restricted egress, the default posture. The EX8/EX8b
+    deny-by-default `output` chain (priority 0, `policy drop`) admitted no
+    `10.0.2.2`, and the separate narrowing chain's `accept` cannot override
+    another base chain's drop, so every named host loopback port (the daemon
+    session listener, SDS10 endpoint brokers, the limit-ingest listener and
+    now the connector broker) timed out; found when the e2e connector could
+    reach neither the broker nor the mock. Both deny-by-default rulesets now
+    admit `SLIRP_HOST_ADDR` when ports are named; the narrowing chain still
+    drops its other ports. `test_sandbox_reaches_only_the_host_loopback_ports_it_names`
+    (`crates/sandbox-core/src/tests.rs`) gained the restricted (static-IP) and
+    restricted-dynamic cases.
+
+    Open items found on the way (not fixed, out of M7d's scope): the
+    Connector Tool Gateway cannot run inside the sandbox it is launched in:
+    started by the agent there, `ah extensions connector-gateway` fails with
+    "Extension '<name>' is not installed", because it resolves the Extension
+    store from the agent's isolated home (and it would also need the daemon,
+    which the sandbox hides). The e2e's stand-in agent therefore falls back to
+    the gateway's child command with the same environment, and logs the
+    route (an M3 defect, recorded as
+    `issues/2026-11-19-the-connector-tool-gateway-cannot-start-inside-the-sandbox-it-is-launched-into.org`);
+    the remote executor route (`--sandbox-type devcontainer|vm`) has never
+    applied decision C and runs no broker; read in review, it delivers no
+    Extension credential at all (no placeholder, no file or keychain target,
+    no vault read; the bundle and the executor's scoped credentials carry
+    none), so no connector credential reaches that sandbox in cleartext, but
+    the connector's server runs there unauthenticated and without the
+    gateway (recorded as
+    `issues/2026-11-19-a-remote-executor-launch-delivers-a-connector-without-its-credential-and-without-the-connector-tool-gateway.org`);
+    a REST task's role sets materialize connectors for role sessions that no
+    broker serves (decision C still refuses a write-gated credentialed one
+    there).
+
+    Review, 2026-11-19. The REST hand-over variable is now taken only from
+    the server's own resolution: `push_brokered_connectors_env` drops any
+    value an operator's `agent_env_overrides` carries (also when the task has
+    no connectors, and on a relaunch without an Extensions request), and both
+    spawns put `AH_BROKERED_CONNECTOR_EXTENSIONS` in `env_remove`, so the
+    launcher never inherits it from the server's environment. The launcher
+    reads and removes it before the remote-executor return, so a remote
+    launch neither passes it to its children nor ignores it: connectors
+    handed over for brokering refuse a remote-executor launch. The e2e
+    asserts the broker's CA directory is gone when the launch exits, and its
+    report redacts the proxy secret (`redact_proxy_secret`); no production
+    log line renders a connector server's environment (`McpServerConfig`'s
+    `Debug` keeps it, because the leak tests scan that rendering). The e2e
+    suite runs in CI's sandbox-isolation job:
+    `test-sandboxed-session-suites-linux` adds `--test connector_broker_launch`,
+    pinned by `tests/agents_branch_ci_contract.py` (`SANDBOXED_SUITES`) and
+    listed in `docs/Sandbox-Isolation-Testing.md`. `cargo tree -e
+    features,normal` shows no `connector-broker-test-upstream` for ah-cli or
+    the workspace; only the dev-dependency edge enables it.
+
     Deliverable 3 (decision G), 2026-11-19: `broker_only` was never added to
     the schema, the parser or a built-in manifest; the eleven built-in
     connector manifests only named it in comments as "not declared yet", and
@@ -1434,6 +1605,9 @@
     off the broker, direct egress from the sandbox to a SaaS host leaks
     nothing; the sandbox's network allowlist is not widened with
     `allowed_egress_hosts` (decision X, approved 2026-11-15 by operator (relayed by fm-mgr): the broker only).
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the Spec Changes entries above (all `approval: pending`; decisions F, G and H approved the design, not this text, and the listener-access design is agent-chosen). `:status:` stays `partially_completed` until they are approved.
 
 ** M7e: Approved-Call Execution Against Stdio Connectors
    :PROPERTIES:
