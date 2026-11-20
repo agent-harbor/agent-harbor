@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade soname -->
+<!-- cspell:words accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin -->
 
 ## Overview
 
@@ -1053,6 +1053,37 @@ final fallback, not a substitute for a distribution's shipped runtime assets.
 An explicitly supplied `AH_LIB_DIR` is authoritative: if it is missing or
 incomplete, asset loading fails with that base path in the diagnostic rather
 than silently using executable-relative or embedded assets.
+
+#### Compiled workflows and the Node.js packages they load
+
+`ah exec <workflow>` and the review loops run ah-lib's compiled scripts,
+`ah-lib/dist/workflows/*.js` and `ah-lib/dist/loops/*.js`, with Node.js. Those
+scripts `require()` `@agent-harbor/workflow-sdk`, `@agent-harbor/sdk` and
+`@agent-harbor/milestones-file`, which in turn load registry packages
+(`commander`, `zod`). In a checkout, Node.js finds them in the workspace's
+`node_modules`; an installed copy of ah-lib has no such tree above it.
+
+The Electron bundles (the macOS DMG and pkg, the Windows installers and the
+Linux Electron packages) therefore ship `ah-lib/dist` compiled, and beside it
+`ah-lib/node_modules` holding exactly that closure. That is the first
+`node_modules` Node.js reaches from `ah-lib/dist/...`
+([Loading from node_modules folders](https://nodejs.org/api/modules.html#loading-from-node_modules-folders)).
+`just stage-ah-lib-runtime` compiles ah-lib (`build-loop-driver`) and stages
+the closure into `target/ah-lib-runtime/node_modules`
+(`scripts/stage-ah-lib-runtime.py`):
+
+- the packages ah-lib's compiled scripts name, and their `dependencies`;
+- the workspace packages as their `package.json` and built `dist/` only;
+- a flat tree, in which two versions of one package name are refused.
+
+Every `build-electron-*` recipe runs it. electron-builder's `beforePack` hook
+refuses to package without the compiled workflows and the staged packages
+(`electron-app/scripts/check-ah-lib-runtime.mjs`), because electron-builder
+skips a missing `extraResources` source silently.
+
+The other formats in the table above ship ah-lib's assets (`ah-lib/` as
+tracked), but not yet `ah-lib/dist` or these packages. On them, `ah exec`
+workflows need a checkout's ah-lib, given with `--ah-lib`.
 
 ### Customization
 

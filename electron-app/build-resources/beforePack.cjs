@@ -6,6 +6,9 @@
 // ones that reuse an earlier build, so a recipe that skipped a build step cannot ship a
 // window with no renderer.
 //
+// It also refuses a build without ah-lib's compiled workflows and the Node.js packages
+// they load (check-ah-lib-runtime.mjs).
+//
 // On Linux it also refuses a build without our AppImage toolset (appimage-toolset.cjs):
 // without APPIMAGE_TOOLS_PATH electron-builder would put the stock runtime into the
 // AppImage without a word.
@@ -20,6 +23,16 @@ exports.default = async function beforePack(context) {
   execFileSync(process.execPath, [path.resolve(__dirname, '../scripts/check-build-outputs.mjs')], {
     stdio: 'inherit',
   });
+  // ah-lib's compiled workflows and the Node.js packages they load, which
+  // electron-builder would otherwise skip without a word when missing.
+  execFileSync(
+    process.execPath,
+    [
+      path.resolve(__dirname, '../scripts/check-ah-lib-runtime.mjs'),
+      path.resolve(__dirname, '../..'),
+    ],
+    { stdio: 'inherit' },
+  );
   if (context.electronPlatformName === 'linux') {
     const toolsets = context.packager.config.toolsets || {};
     const { runtime, sha256 } = checkAppImageToolset({
