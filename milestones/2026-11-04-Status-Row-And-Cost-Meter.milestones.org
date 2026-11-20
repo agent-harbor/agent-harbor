@@ -1091,29 +1091,32 @@
 
 ** M7b: Switch Account in the account popup (SVSB-AREQ7, ACCP-AREQ3)
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :implemented_by: ee37071ee8d (status-bar-webui, feat(tui): Switch Account in the account popup, with the picker's confirm step and the switch's cost), cfbc4dcf083 (test(tui): status_row_account follows the current default status-row template)
    :depends_on: M7 M13
    :END:
 
    The part of M7 that uses M13's account picker. Governing text: Session-Viewer-Status-Bar.md SVSB-AREQ7 and § Account popup ("The confirmation"), Credentials-Management.md ACCP-AREQ1 and ACCP-AREQ3, TUI-PRD.md TPK-AREQ5.
 
 *** Deliverables
-    - [ ] The account popup's Switch Account button opens M13's account picker with the confirm step, in the native live recorder, the post-record viewer where the session is still live, and the Agent Activity view; a pinned session shows the button disabled with the reason =pinned=.
-    - [ ] The confirmation names the target (an account, or "the account <strategy title> picks" for an Auto entry) and the cost of the switch from the context breakdown's cost if cold (LRC-AREQ4): the API-equivalent figure with =~=, =counting...= while the breakdown loads (the operator may confirm), =cost not known= when it is unavailable, and =the cache has expired: no extra cost= when the cache has expired; Confirm and Back.
-    - [ ] Confirming sends =POST /api/v1/sessions/{id}/account-switch= with =target_account= or =strategy=; a 409 or 400 is shown in words in the popup and the session stays on its account.
+    - [X] The account popup's Switch Account button opens M13's account picker with the confirm step, in the native live recorder, the post-record viewer where the session is still live, and the Agent Activity view; a pinned session shows the button disabled with the reason =pinned=. =SwitchableSession= (=switchable.rs=) hosts the popup and the picker in the live recorder's two views and in the post-record viewer of a live session; the =.ahr= replay viewer (=viewer.rs=) has no hub and no account popup.
+    - [X] The confirmation names the target (an account, or "the account <strategy title> picks" for an Auto entry) and the cost of the switch from the context breakdown's cost if cold (LRC-AREQ4): the API-equivalent figure with =~=, =counting…= while the breakdown loads (the operator may confirm), =cost not known= when it is unavailable, and =the cache has expired: no extra cost= when the cache has expired; Confirm and Back. =view_model/account_switch.rs= (=AccountSwitchFlow=, =SwitchCost=) words what =ContextEndpoint= serves and holds no price or cache rule.
+    - [X] Confirming sends =POST /api/v1/sessions/{id}/account-switch= (=RestClient::post_account_switch=, the contract types of M7 part 1) with =target_account= or =strategy= (the Auto entry's name, =balanced= for the default); a 409, 400, 429, 502, 503 or 504 is shown in words in the popup and the session stays on its account; after a success the limits and the alternates are asked again.
 
 *** Verification
     - test_name: just test-rust-package ah-tui
       file: crates/ah-tui/tests/account_switch_picker.rs
       description: Through the real status row and popup, driven by injected keys and mouse events and drawn on a TestBackend: a click on the runway opens the popup, its Switch Account opens the picker, choosing an account shows the confirmation with its target and cost, Back returns to the list with the filter and highlight kept, Confirm sends the request with =target_account=, an Auto entry sends =strategy=, a 409 =pinned= is shown in words, and a pinned session's button is drawn disabled with its reason. Exact rows at 80 and 120 columns for the popup, the picker and each confirmation form (warm cost, counting, not known, expired).
-      status: pending
+      status: passing
       vacuity_guard: The endpoint is a stub that records each request it receives (justified in the test header: the endpoint itself is covered by M7's integration test); the test asserts that no request was recorded before Confirm, and the expected rows are literals, the cost literal computed from the fixture's breakdown answer in the test.
-      negative_control: Pressing Esc on the confirmation (Back) and again (close) records no request; an Auto entry never records a =target_account=; with the cache fixture expired the confirmation shows no dollar figure.
+      negative_control: Pressing Esc on the confirmation (Back) and again (close) records no request; an Auto entry never records a =target_account=; with the cache fixture expired the confirmation shows no dollar figure. Verified one at a time by breaking the code and restoring it (sha256 and diff after): Esc on the confirmation confirming (=picker.rs=) fails the Back test; an Auto entry also naming =target_account= (=account_switch.rs=) fails the Confirm test; ignoring the expiry fails the confirmation-forms test (the expired form shows the figure).
+      evidence: 8 tests of =account_switch_picker.rs= pass (2026-11-20), with =picker_dialog= and =account_picker= (40 of 40).
     - test_name: just test-rust-package ah-tui; just lint-rust; prek run --files on the changed files
       description: The ah-tui package suite, failures checked by name against the base commit.
-      status: pending
+      status: passing
       vacuity_guard: Every failure is named and compared with the base commit, not counted only.
-      negative_control: Removing the confirm step (choosing sends at once) fails the Back and no-request-before-Confirm assertions of the test above.
+      negative_control: Removing the confirm step (choosing sends at once) fails the Back and no-request-before-Confirm assertions of the test above. Verified: with =options.confirm = false= five of the seven tests of that file then failed (the Back test among them).
+      evidence: =just test-rust-package-focused ah-tui= ran 2722 tests: 2704 passed, 18 failed (2026-11-20). Seventeen are base failures: the Claude Opus catalog entries (=arena_opponent_defaults_tests=, =dashboard_defaults_tests=, =event_loop_harness_tests ds030=), two =model_viewmodel_tests=, four =native_question_answer_followups=, six =snapshot_indicator_integration= and =prd_input_tests mouse::deselect_agent_enter_preserves_remaining_selection=; the two =model_viewmodel_tests= (with =account_limits_page_hub e2e_al43=, which passed in this run) were run again at dda8cce1e4d in a worktree and fail there too. The eighteenth, =record::recorded_child_termination_tests::forced_recorded_stop_signals_only_supervisor= (a PTY and fork fixture that timed out under the load of the package run, in code this milestone does not touch), passes when run alone. The ten =status_row_account= tests that asserted the old default row order were repaired in cfbc4dcf083 and pass (18 of 18). =ah-rest-client= (50 of 50), =just lint-rust= and =prek run --files= on the changed files pass.
 
 ** M12a: WebUI parity, cost, spending rate and N% ctx (WPAR-AREQ1, WPAR-AREQ2)
    :PROPERTIES:
