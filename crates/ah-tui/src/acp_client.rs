@@ -2131,9 +2131,11 @@ const CALLER_SOCKET_CONNECT_BUDGET: Duration = Duration::from_secs(5);
 
 /// Longest a daemon-owned direct socket is waited for while the daemon is
 /// running or being started: the budget the recorder itself grants the same
-/// daemon to come up ([`ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`]),
+/// daemon to come up ([`ah_server::client::daemon_discovery_timeout`]),
 /// since a cold start under load runs the full migration set before it binds.
-const DAEMON_SOCKET_CONNECT_BUDGET: Duration = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+fn daemon_socket_connect_budget() -> Duration {
+    ah_server::client::daemon_discovery_timeout()
+}
 
 /// How long no daemon may be running *or* being started before the wait for
 /// its socket gives up.
@@ -2211,7 +2213,7 @@ impl DirectSocketWait {
     fn new(owner: DirectSocketOwner, started: tokio::time::Instant) -> Self {
         let budget = match owner {
             DirectSocketOwner::Caller => CALLER_SOCKET_CONNECT_BUDGET,
-            DirectSocketOwner::Daemon { .. } => DAEMON_SOCKET_CONNECT_BUDGET,
+            DirectSocketOwner::Daemon { .. } => daemon_socket_connect_budget(),
         };
         Self {
             owner,
@@ -4785,7 +4787,10 @@ mod tests {
                 },
                 tokio::time::Instant::now(),
             )
-            .with_limits(super::DAEMON_SOCKET_CONNECT_BUDGET, Duration::from_secs(1)),
+            .with_limits(
+                super::daemon_socket_connect_budget(),
+                Duration::from_secs(1),
+            ),
         )
         .await;
         let took = started.elapsed();
@@ -4800,7 +4805,7 @@ mod tests {
         assert!(
             took < Duration::from_secs(20),
             "gave up promptly, not after the {:?} budget: took {took:?}; log: {}",
-            super::DAEMON_SOCKET_CONNECT_BUDGET,
+            super::daemon_socket_connect_budget(),
             log.path.display()
         );
         assert!(

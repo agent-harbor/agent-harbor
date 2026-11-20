@@ -527,6 +527,12 @@ Then, per lease:
   before the inventory, so an unavailable provider `list` defers the delete
   but never the end of the session's identity; the resource is then reaped by
   the `desired=terminated` rule.
+- **hosted session past its hard deadline** (placed plus the maximum session
+  lifetime, the deadline the server sends in `ExecuteAgent`; Batch K2c-2) →
+  its executor is told the session ended (`EndSession`, one per session,
+  [Executor-Enrollment.md §6.3](Executor-Enrollment.md#63-service-definition-pattern)),
+  whether or not it has a `session_instance` lease: a session placed on a
+  managed host has none, and its guest must not outlive the deadline.
 
 **Unknown resources are quarantined, never deleted on first sight.** A
 tagged resource with no matching lease can be the legitimate result of a

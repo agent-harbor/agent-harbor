@@ -185,6 +185,16 @@ pub struct UnifiedServerConfig {
     /// when there is none). Cloud launches derive their guests' server TLS
     /// pin from it (`crate::agent::cloud_callbacks`).
     pub fleet_server_leaf: crate::agent::cloud_callbacks::ServerLeafCertificate,
+    /// Set to `true` once this server has written its PID file (and the
+    /// legacy `daemon.pid` shim, when it writes one), so a subsystem of the
+    /// same process that adds to the PID file can wait for that event instead
+    /// of polling the file under a wall-clock deadline. `ah server start`'s
+    /// fleet QUIC listener publishes its endpoint this way
+    /// (`specs/Auto-Daemonization.md` § "Startup: what the PID file waits
+    /// for"): the unified server's startup can take arbitrarily long (a
+    /// recorder slows it by an order of magnitude) and the listener must not
+    /// give up on its own process. `None` when nothing in the process waits.
+    pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
@@ -1282,6 +1292,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         account_limits_scheduler,
         llm_proxy,
         fleet_server_leaf,
+        pid_file_written,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1424,7 +1435,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 instance_lock = Some(
                     acquire_daemon_instance_lock(
                         &pid_file_path,
-                        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                        ah_server::client::daemon_discovery_timeout(),
                     )
                     .await?,
                 );
@@ -1448,6 +1459,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // blocks the upgrade — the reconciler still honours its
                 // configured salvage window, only the extra extension is lost.
                 {
+                    // Not the discovery timeout: this durably widens the
+                    // reconciler's salvage window, during which leases and
+                    // executors that really died are not reaped. A harness
+                    // that raises `AH_DAEMON_DISCOVERY_TIMEOUT` to hours must
+                    // not stretch that window with it, so it stays at the
+                    // 120 s the drain has always been granted.
                     let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
                     // An invalid selection stops the start (it would stop it
                     // moments later at the hub database resolution anyway): the
@@ -1528,7 +1545,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         instance_lock = Some(
             acquire_daemon_instance_lock(
                 &pid_file_path,
-                ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                ah_server::client::daemon_discovery_timeout(),
             )
             .await?,
         );
@@ -3777,6 +3794,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     } else {
         None
     };
+    // Tell the subsystems of this process that add to the PID file (the hub's
+    // fleet listener) that both files exist now. Only after the legacy shim:
+    // a writer that read the shim before this point would have its addition
+    // overwritten by the shim write above.
+    if let Some(pid_file_written) = pid_file_written.as_ref() {
+        pid_file_written.send_replace(true);
+    }
 
     // Legacy `webui.pid` shim — only when REST is enabled, per the spec
     // (no shim should exist if no REST endpoint is being advertised).
@@ -4987,6 +5011,7 @@ mod tests {
             account_limits_scheduler: false,
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
+            pid_file_written: None,
         };
 
         assert_send(run_unified_server(config));

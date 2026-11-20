@@ -658,7 +658,6 @@ pub(crate) mod tests {
     //! else is real: the layered configuration loader over real files, the
     //! exporter, the shield and the status files.
     use super::*;
-    #[cfg(unix)]
     use ah_otel::TelemetryShield;
     use ah_otel::test_support::OtlpHttpReceiver;
     #[cfg(unix)]

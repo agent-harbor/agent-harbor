@@ -52,13 +52,41 @@ use crate::view::status_popup::{
     PopupAction, PopupClickOutcome, PopupKeyOutcome, StatusPopup, StatusPopupKind, anchor_index_of,
     find_anchor, render_status_popup,
 };
+use crate::view_model::account_switch::{AccountSwitchFlow, FlowOutcome};
 use crate::view_model::agent_session_model::{
     ACTIVITY_NAV_MODE, AgentSessionMouseAction, AgentSessionMsg, AgentSessionViewModel,
 };
+use crate::view_model::picker::PickerInput;
 use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
 use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
+
+/// Draw the account picker of **Switch Account** (SVSB-AREQ7) over the
+/// account popup, when one is open, and keep the zones it reports for the
+/// clicks. The flow first takes what the hub and the breakdown endpoint served
+/// since the last frame, so the confirmation's cost is the current one.
+fn render_account_switch(
+    frame: &mut ratatui::Frame<'_>,
+    flow: &mut Option<AccountSwitchFlow>,
+    layout: &mut Option<crate::view::picker::PickerLayout>,
+    usage: &crate::view_model::context_breakdown::SessionUsage,
+    theme: &Theme,
+) {
+    let Some(flow) = flow.as_mut() else {
+        *layout = None;
+        return;
+    };
+    flow.sync(usage);
+    let area = frame.area();
+    *layout = Some(crate::view::picker::render_picker(
+        frame,
+        flow.picker(),
+        area,
+        crate::view::picker::PickerPlacement::Modal,
+        theme,
+    ));
+}
 
 /// Build the footer affordance label shown by the **native** SessionViewer —
 /// clicking it (or pressing the bound key) flips to the Agent Activity UI. The
@@ -549,6 +577,12 @@ pub struct SwitchableSession {
     /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
     /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The account picker the account popup's **Switch Account** button
+    /// opened (SVSB-AREQ7), a dialog over the popup: while it is open it
+    /// takes every key and click, and the popup stays open under it.
+    account_switch: Option<AccountSwitchFlow>,
+    /// Where the last render drew [`Self::account_switch`]'s dialog.
+    account_switch_layout: Option<crate::view::picker::PickerLayout>,
     /// The version popup's sources and its requests
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12): the local version
     /// the leader-mode row's version item shows, and the hubs asked when the
@@ -739,6 +773,8 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            account_switch: None,
+            account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             inbox: None,
@@ -974,6 +1010,8 @@ impl SwitchableSession {
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
         self.status_popup = None;
+        self.account_switch = None;
+        self.account_switch_layout = None;
         self.versions.close();
     }
 
@@ -982,6 +1020,72 @@ impl SwitchableSession {
         match action {
             PopupAction::RefreshContextBreakdown => self.activity.refresh_context_breakdown(),
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
+            PopupAction::SwitchAccount => self.open_account_switch(),
+        }
+    }
+
+    /// Whether the account picker of **Switch Account** is open over the
+    /// account popup.
+    pub fn account_switch_open(&self) -> bool {
+        self.account_switch.is_some()
+    }
+
+    /// The open account picker's state (its picker, with the confirm step
+    /// when it shows).
+    pub fn account_switch(&self) -> Option<&AccountSwitchFlow> {
+        self.account_switch.as_ref()
+    }
+
+    /// The account popup's **Switch Account** button (SVSB-AREQ7,
+    /// ACCP-AREQ3): open M13's account picker with the confirm step over the
+    /// popup, and ask for the context breakdown whose cost the confirmation
+    /// states. Nothing opens for a session launched with a named account
+    /// (`pinned`: the button is drawn disabled), while the hub has not listed
+    /// the session's account, or with the popup closed. Nothing is sent to
+    /// the hub until the operator confirms.
+    pub fn open_account_switch(&mut self) {
+        if !self.account_popup_open() {
+            return;
+        }
+        self.account_switch = AccountSwitchFlow::open(self.activity.session_usage());
+    }
+
+    /// A key while the account picker is open: it takes every key
+    /// (`Esc` on the list closes it, on the confirmation goes Back).
+    fn handle_account_switch_key(&mut self, key: KeyEvent) {
+        if let Some(input) = PickerInput::from_key_event(&key) {
+            self.run_account_switch_input(input);
+        }
+    }
+
+    /// A left click while the account picker is open: on one of its zones the
+    /// picker acts, anywhere else nothing happens (it is a dialog).
+    fn handle_account_switch_click(&mut self, col: u16, row: u16) {
+        let hit = self.account_switch_layout.as_ref().and_then(|layout| layout.hit_at(col, row));
+        if let Some(hit) = hit {
+            self.run_account_switch_input(PickerInput::Click(hit));
+        }
+    }
+
+    /// Apply a picker input to the open flow: closing drops it, and Confirm
+    /// sends the switch to the hub through the session's account source and
+    /// drops it; the popup under it shows the answer.
+    fn run_account_switch_input(&mut self, input: PickerInput) {
+        let Some(flow) = self.account_switch.as_mut() else {
+            return;
+        };
+        match flow.handle(input) {
+            FlowOutcome::Updated | FlowOutcome::Ignored => {}
+            FlowOutcome::Closed => {
+                self.account_switch = None;
+                self.account_switch_layout = None;
+            }
+            FlowOutcome::Send(request) => {
+                let agent = flow.agent().to_string();
+                self.account_switch = None;
+                self.account_switch_layout = None;
+                self.activity.session_usage().account().switch(request, Some(&agent));
+            }
         }
     }
 
@@ -1833,6 +1937,10 @@ impl SwitchableSession {
         // the Activity model's usage source in either view: the one view
         // model the `F2` sidebar reads too.
         let status_popup = &mut self.status_popup;
+        // The account picker over the account popup (SVSB-AREQ7), a dialog
+        // drawn above it with the zones it reports.
+        let account_switch = &mut self.account_switch;
+        let account_switch_layout = &mut self.account_switch_layout;
         let usage = self.activity.session_usage();
         let versions = Some(&self.versions);
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
@@ -1881,6 +1989,13 @@ impl SwitchableSession {
                             versions,
                             theme,
                         );
+                        render_account_switch(
+                            f,
+                            account_switch,
+                            account_switch_layout,
+                            usage,
+                            theme,
+                        );
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                         apply_frame_cursor(f, cursor);
                     }
@@ -1919,6 +2034,13 @@ impl SwitchableSession {
                             usage,
                             status_widgets,
                             versions,
+                            theme,
+                        );
+                        render_account_switch(
+                            f,
+                            account_switch,
+                            account_switch_layout,
+                            usage,
                             theme,
                         );
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
@@ -2175,6 +2297,11 @@ impl SwitchableSession {
         key: KeyEvent,
         switch: &mut S,
     ) -> io::Result<SwitchKeyOutcome> {
+        // The account picker over the account popup takes every key.
+        if self.account_switch.is_some() {
+            self.handle_account_switch_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         // An open status-row popup takes every key (SVSB-AREQ11).
         if self.status_popup.is_some() {
             self.handle_status_popup_key(key);
@@ -2364,6 +2491,12 @@ impl SwitchableSession {
                 }
                 return Ok(SwitchMouseOutcome::Composited);
             }
+        }
+        // The account picker over the account popup: a click on one of its
+        // zones acts on it, a click elsewhere does nothing.
+        if self.account_switch.is_some() {
+            self.handle_account_switch_click(col, row);
+            return Ok(SwitchMouseOutcome::Composited);
         }
         // An open status-row popup (SVSB-AREQ11): a click inside goes to its
         // content's target, a click outside closes it and does nothing else.
@@ -2802,6 +2935,10 @@ impl SwitchableSession {
         // Only presses (and auto-repeats) act; a terminal reporting releases
         // must not run a command twice, and a release never reaches the agent.
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return Ok(LiveKeyOutcome::Consumed);
+        }
+        if self.account_switch.is_some() {
+            self.handle_account_switch_key(key);
             return Ok(LiveKeyOutcome::Consumed);
         }
         if self.status_popup.is_some() {

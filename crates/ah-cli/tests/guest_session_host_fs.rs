@@ -186,6 +186,7 @@ async fn guest_session_host_filesystem_is_untouched() {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
         // The task diff the server reads after a run (`GET
         // /api/v1/tasks/{id}/diff`), served in the guest.

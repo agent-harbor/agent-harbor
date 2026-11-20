@@ -2775,7 +2775,7 @@ controlling TTY is available for tmux.",
                 // Generous: a cold daemon start under load runs migrations +
                 // binds sockets and can take tens of seconds while making
                 // progress; giving up early fails to reach a healthy daemon.
-                overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                overall_timeout: ah_server::client::daemon_discovery_timeout(),
             };
             let stream = ah_server::ensure_daemon_running(opts)
                 .await

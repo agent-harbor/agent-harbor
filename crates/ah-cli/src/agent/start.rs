@@ -2634,6 +2634,28 @@ fn sandbox_reachable_llm_api(api: &str) -> String {
     api.to_string()
 }
 
+/// The session's connector egress broker, when one runs (Department SaaS
+/// Connectors M7d). The broker is Unix-only.
+#[cfg(unix)]
+type ConnectorBrokerSlot = Option<crate::agent::connector_broker_launch::SessionConnectorBroker>;
+#[cfg(not(unix))]
+type ConnectorBrokerSlot = Option<NoConnectorBroker>;
+
+/// No platform without the broker ever has one ([`ConnectorBrokerSlot`]).
+#[cfg(not(unix))]
+enum NoConnectorBroker {}
+
+#[cfg(not(unix))]
+impl NoConnectorBroker {
+    fn access(&self) -> &crate::agent::extras_launch::ConnectorBrokerAccess {
+        match *self {}
+    }
+
+    fn port(&self) -> u16 {
+        match *self {}
+    }
+}
+
 /// How a sandboxed session reaches the daemon with its capability token
 /// (SDS5, `specs/Sensitive-Data-Sources.md` § "Daemon authentication as
 /// implemented").
@@ -9855,8 +9877,12 @@ impl AgentStartArgs {
         // exits and before `process::exit` (see the desktop path below and
         // `run_prepared_command_and_exit`), so a foreground launch also leaves a
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
-        let (mut extras_teardown_guard, extras_sandbox_posture) =
-            self.apply_launch_extras(agent_software, &mut config)?;
+        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port) =
+            self.apply_launch_extras(agent_software, &mut config).await?;
+        // The broker's port is admitted by the Linux and macOS sandboxes; no
+        // other platform runs a broker.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = connector_broker_port;
 
         // EX7/EX8: the effective `allow_network` after the trust-tier posture.
         // A third-party Extra set narrows network egress; this can only ever
@@ -10481,6 +10507,9 @@ impl AgentStartArgs {
                 let model_endpoints =
                     super::model_egress::classify_model_endpoints(&model_endpoint_urls);
                 let mut loopback_tcp_ports = model_endpoints.loopback_ports.clone();
+                // M7d: the session's connector egress broker (its proxy
+                // secret keeps every other local process out).
+                loopback_tcp_ports.extend(connector_broker_port);
                 // The capture wrapper's MITM listener, bound here, outside
                 // the profile (which admits no bind: Seatbelt cannot confine
                 // one to loopback), and handed to the wrapper on the
@@ -11312,6 +11341,28 @@ impl AgentStartArgs {
                 for port in endpoint_access.host_loopback_ports {
                     if !host_loopback_ports.contains(&port) {
                         host_loopback_ports.push(port);
+                    }
+                }
+                // Department SaaS Connectors M7d: the session's connector
+                // egress broker listens on the host's loopback, and the
+                // connectors' servers were given its address through the
+                // uplink (`start_connector_broker`). Its port is this
+                // session's exception alone, so another session's sandbox
+                // cannot reach it; its proxy secret keeps every other local
+                // process out. The SaaS hosts themselves are not added to
+                // any allowlist (decision X): a direct call carries only the
+                // placeholder.
+                if let Some(port) = connector_broker_port {
+                    if egress_plan.allow_internet {
+                        if !host_loopback_ports.contains(&port) {
+                            host_loopback_ports.push(port);
+                        }
+                    } else {
+                        tracing::warn!(
+                            port,
+                            "the sandbox has no network uplink, so its connectors cannot reach \
+                             the session's egress broker"
+                        );
                     }
                 }
                 // Account Limits AL2c: the capture wrapper's limit-ingest
@@ -13258,23 +13309,40 @@ impl AgentStartArgs {
     /// requested Extra that is missing/unresolvable, so a launch never partially
     /// injects. See `specs/Extras.md` §"Per-Agent Translation" /
     /// §"Credential Integration".
-    fn apply_launch_extras(
+    ///
+    /// Department SaaS Connectors M7d: when the set (or the connectors a REST
+    /// server's task launch handed over) holds credentialed connectors, the
+    /// session's egress broker is started first, after the connector refusals
+    /// and before anything is materialized, and held by the returned guard
+    /// until the session ends; its host loopback port is returned for the
+    /// sandbox to admit.
+    async fn apply_launch_extras(
         &self,
         agent_software: AgentSoftware,
         config: &mut AgentLaunchConfig,
     ) -> anyhow::Result<(
         Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
         crate::agent::extras_launch::ExtrasSandboxPosture,
+        Option<u16>,
     )> {
         use crate::agent::extras_launch::{
             self, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted(), None);
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
         extras_launch::export_department_shield_patterns(&[]);
+
+        // M7d: the credentialed connectors a REST server's task launch handed
+        // to this launch (the server materialized them; their credentials and
+        // their broker are this process's). Read and consumed first, on every
+        // path: the agent, and any launch it makes, is not handed this
+        // session's connectors.
+        let handed_off = extras_launch::handed_off_connectors();
+        std::env::remove_var(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV);
+        let handed_off = handed_off?;
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
         // effective Extra set INSIDE the executor where the agent runs (see
@@ -13285,6 +13353,18 @@ impl AgentStartArgs {
         // local vault; the effective-set credentials ride the cross-executor
         // vault sync, and the delivery fail-closes in `run_vm_task`.
         if self.is_remote_executor_launch() {
+            // A remote executor runs no egress broker, so connectors handed
+            // over for brokering cannot be served (decision G: never in
+            // cleartext).
+            if !handed_off.is_empty() {
+                anyhow::bail!(
+                    "refusing to launch: connector(s) {:?} were handed over for brokering, and \
+                     a remote executor (--sandbox-type {}) runs no connector egress broker \
+                     (Department SaaS Connectors M7d)",
+                    handed_off.iter().map(|item| item.extra.name()).collect::<Vec<_>>(),
+                    self.sandbox_type
+                );
+            }
             return Ok(unrestricted());
         }
 
@@ -13295,7 +13375,22 @@ impl AgentStartArgs {
         // per-extra `options` values threaded into materialization.
         let (per_scope, resolution, resolved, merged) = match self.resolve_effective_extras()? {
             Some(resolution) => resolution,
-            None => return Ok(unrestricted()),
+            None if handed_off.is_empty() => return Ok(unrestricted()),
+            None => {
+                let (broker, _) = self.start_connector_broker(&handed_off, config).await?;
+                let injection = extras_launch::apply_handed_off_connectors(
+                    &handed_off,
+                    config,
+                    self.session_id.as_deref(),
+                    broker.as_ref().map(|broker| broker.access()),
+                )?;
+                let mut guard = ExtrasTeardownGuard::for_injected(injection.secrets);
+                let port = broker.as_ref().map(|broker| broker.port());
+                if let Some(broker) = broker {
+                    guard.hold(Box::new(broker));
+                }
+                return Ok((Some(guard), ExtrasSandboxPosture::unrestricted(), port));
+            }
         };
 
         // EX7/EX8: derive the sandbox egress posture from the effective set's
@@ -13336,6 +13431,18 @@ impl AgentStartArgs {
         let option_overrides =
             extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
 
+        // M7d (decisions F and G): the session's egress broker, bound to
+        // exactly the credentialed connectors of this launch (and of a REST
+        // server's hand-over), started before anything is materialized. A
+        // credential that cannot be bound, or a broker that cannot start,
+        // refuses the launch here.
+        let broker_set: Vec<extras_launch::ResolvedExtra> =
+            resolved.iter().chain(handed_off.iter()).cloned().collect();
+        let (connector_broker, vault_passphrase) =
+            self.start_connector_broker(&broker_set, config).await?;
+        let broker_access = connector_broker.as_ref().map(|broker| broker.access().clone());
+        let connector_broker_port = connector_broker.as_ref().map(|broker| broker.port());
+
         // Materialize the native artifacts, then inject credentials from the
         // vault. If injection fails closed (missing/ambiguous secret, locked
         // vault, …) the just-materialized artifacts are torn down before the
@@ -13350,7 +13457,8 @@ impl AgentStartArgs {
             &option_overrides,
             // Recorded on every approval proposal a connector's gateway holds.
             self.session_id.as_deref(),
-            |config| self.inject_launch_credentials(config, &resolved),
+            broker_access.as_ref(),
+            |config| self.inject_launch_credentials(config, &resolved, vault_passphrase),
         )?;
 
         for diagnostic in &materialized.unsupported {
@@ -13398,6 +13506,19 @@ impl AgentStartArgs {
         );
 
         let mut guard = ExtrasTeardownGuard::new(&materialized);
+        if !handed_off.is_empty() {
+            let injection = extras_launch::apply_handed_off_connectors(
+                &handed_off,
+                config,
+                self.session_id.as_deref(),
+                broker_access.as_ref(),
+            )?;
+            guard.push_injected_secrets(injection.secrets);
+        }
+        // The broker ends with the session.
+        if let Some(broker) = connector_broker {
+            guard.hold(Box::new(broker));
+        }
 
         // EX14: resolve AND materialize the per-role effective sets (session-loop
         // roles + `[[review_agents]]` + the launch `--role-with`/`--role-without`
@@ -13415,7 +13536,7 @@ impl AgentStartArgs {
             &mut guard,
         );
 
-        Ok((Some(guard), posture))
+        Ok((Some(guard), posture, connector_broker_port))
     }
 
     /// EX14: resolve, record, AND materialize the per-role effective Extra sets for
@@ -13604,10 +13725,16 @@ impl AgentStartArgs {
     /// missing/ambiguous secret; the caller ([`materialize_apply_and_inject`])
     /// tears down the materialized artifacts on any such failure, and the
     /// injector removes any secret it partially materialized.
+    ///
+    /// A connector's credentials are brokered (M7d): their targets receive
+    /// `ah_broker_ref:<svc>:<cred>`, and the vault is opened only when some
+    /// other Extension declares a credential, with `passphrase` (the one the
+    /// broker's unlock used, if any) so the user is not asked twice.
     fn inject_launch_credentials(
         &self,
         config: &mut AgentLaunchConfig,
         resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        passphrase: Option<zeroize::Zeroizing<String>>,
     ) -> anyhow::Result<crate::agent::extras_launch::CredentialInjection> {
         // A credential of ANY target kind (env/file/keychain) requires the vault;
         // a skills-only / MCP-only effective set declares none and stays a no-op.
@@ -13616,7 +13743,98 @@ impl AgentStartArgs {
         if !has_credentials {
             return Ok(crate::agent::extras_launch::CredentialInjection::default());
         }
+        if !crate::agent::extras_launch::launch_needs_vault(resolved) {
+            // Only connectors' credentials: placeholders, no vault.
+            let injection =
+                crate::agent::extras_launch::inject_credentials_with(resolved, config, None)?;
+            tracing::info!(
+                target: "ah::agent::extras",
+                env_injected = injection.env_injected,
+                secrets = injection.secrets.len(),
+                "Materialized brokered connector credentials as broker placeholders"
+            );
+            return Ok(injection);
+        }
+        let (mut vault, _) = self.open_launch_vault(passphrase.map(|p| p.to_string()))?;
+        let injection =
+            crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
+        tracing::info!(
+            target: "ah::agent::extras",
+            env_injected = injection.env_injected,
+            secrets = injection.secrets.len(),
+            "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
+        );
+        Ok(injection)
+    }
 
+    /// Start the session's connector egress broker for the credentialed
+    /// connectors among `set` (Department SaaS Connectors M7d, decision F),
+    /// after the connector refusals; `None` (no vault opened) when there are
+    /// none. Returns the broker and the passphrase its vault unlock used, so
+    /// the credential injection that follows need not ask again.
+    ///
+    /// The broker listens on the host's loopback; a Linux sandbox reaches it
+    /// at its uplink's host address (`sandbox_core::SLIRP_HOST_ADDR`, the
+    /// listener's port named as the launch's host-loopback exception). The
+    /// broker is Unix-only: elsewhere a credentialed connector is refused.
+    async fn start_connector_broker(
+        &self,
+        set: &[crate::agent::extras_launch::ResolvedExtra],
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(ConnectorBrokerSlot, Option<zeroize::Zeroizing<String>>)> {
+        crate::agent::extras_launch::refuse_connectors_before_launch(
+            set,
+            self.session_id.as_deref(),
+            cfg!(unix),
+        )?;
+        #[cfg(unix)]
+        {
+            use crate::agent::connector_broker_launch::{
+                broker_ca_dir, start_session_connector_broker,
+            };
+            if !set.iter().any(|item| {
+                crate::agent::extras_launch::is_credentialed_connector(&item.extra.manifest)
+            }) {
+                return Ok((None, None));
+            }
+            #[cfg(target_os = "linux")]
+            let reach = self.sandbox.then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
+            #[cfg(not(target_os = "linux"))]
+            let reach: Option<std::net::IpAddr> = None;
+            let mut passphrase = None;
+            let broker = start_session_connector_broker(
+                set,
+                || {
+                    let (vault, how) = self.open_launch_vault(None)?;
+                    passphrase = how.passphrase().map(|p| zeroize::Zeroizing::new(p.to_string()));
+                    Ok(vault)
+                },
+                llm_api_proxy::connector_broker::ConnectorBrokerConfig::for_session()
+                    .context("refusing to launch: the connector egress broker's CA")?,
+                &broker_ca_dir(&config.home_dir),
+                reach,
+            )
+            .await?;
+            Ok((broker, passphrase))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = config;
+            Ok((None, None))
+        }
+    }
+
+    /// Open and unlock the device vault for a launch that hands credential
+    /// material to a locally launched agent (or to the session's connector
+    /// egress broker), gated on the native root of trust. `explicit` is a
+    /// passphrase already in hand.
+    fn open_launch_vault(
+        &self,
+        explicit: Option<String>,
+    ) -> anyhow::Result<(
+        ah_vault::Vault,
+        crate::credentials::vault_unlock::UnlockedHow,
+    )> {
         let credentials_config = self.load_credentials_config()?;
         let vault_dir = credentials_config
             .storage_dir()
@@ -13672,18 +13890,11 @@ impl AgentStartArgs {
         // A server's launch has no passphrase in its environment: it comes on the
         // launch's descriptor when the effective set declares credentials
         // (`ah_proc_contain::launch_secrets`). A person's run unlocks as ever.
-        let handed_over =
-            ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone());
-        crate::credentials::vault_unlock::unlock_vault(&mut vault, handed_over)?;
-        let injection =
-            crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
-        tracing::info!(
-            target: "ah::agent::extras",
-            env_injected = injection.env_injected,
-            secrets = injection.secrets.len(),
-            "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
-        );
-        Ok(injection)
+        let handed_over = explicit.or_else(|| {
+            ah_proc_contain::launch_secrets::held().and_then(|held| held.vault_passphrase.clone())
+        });
+        let how = crate::credentials::vault_unlock::unlock_vault(&mut vault, handed_over)?;
+        Ok((vault, how))
     }
 
     /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
@@ -19756,7 +19967,7 @@ fn vm_session_daemon_options_for(
         spawn_env,
         expected_version: Some(payload_version),
         version_match: ah_server::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        overall_timeout: ah_server::client::daemon_discovery_timeout(),
     }
 }
 

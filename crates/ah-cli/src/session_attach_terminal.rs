@@ -877,7 +877,7 @@ pub fn popup_inputs(chunk: &[u8]) -> Vec<PopupInput> {
                 let fields: Vec<u16> = std::str::from_utf8(&rest[3..end])
                     .unwrap_or_default()
                     .split(';')
-                    .filter_map(|field| field.parse().ok())
+                    .filter_map(|field| field.parse::<u16>().ok())
                     .collect();
                 if let [button, column, row] = fields[..] {
                     // Bits 0-1 the button (0 left), 32 motion, 64 the wheel.
