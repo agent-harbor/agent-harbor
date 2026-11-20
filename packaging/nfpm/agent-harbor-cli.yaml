@@ -59,15 +59,30 @@ depends:
 # tests/nfpm_oq_conflict_test.py checks that the two lists agree.
 # deb and rpm are unchanged: on 2026-11-17 no Debian or Ubuntu package
 # shipped a file named `oq`, and Fedora had no package named `oq`.
+#
+# This package and the unified agent-harbor own the same files, so each
+# declares the other a conflict in every format; the .deb also Replaces
+# it, so apt switches variant in one step. See agent-harbor.yaml's
+# `overrides:` (IS-M9; tests/nfpm_package_relations_test.py).
 overrides:
+  deb:
+    conflicts:
+      - agent-harbor
+    replaces:
+      - agent-harbor
+  rpm:
+    conflicts:
+      - agent-harbor
   archlinux:
     conflicts:
       - oq
+      - agent-harbor
   apk:
     depends:
       - agent-harbor-fs
       - tmux
       - '!oq'
+      - '!agent-harbor'
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # zellij is an alternative terminal multiplexer to tmux
