@@ -715,6 +715,35 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       );
     });
 
+    it('names an LLM request by its model, not its id, to a screen reader', async () => {
+      const timeline = new ActivityTimelineVM({});
+      const [updateTrigger, setUpdateTrigger] = createSignal(0);
+      const props = createViewProps({ timeline });
+
+      render(() => <ActivityTimelineView {...props} updateTrigger={updateTrigger()} />);
+
+      timeline.addCard(
+        createTestCard({
+          id: 'card-llm',
+          type: 'llm-request',
+          content: { model: 'claude-sonnet-4-5-20250929', inputTokens: 1200, outputTokens: 34 },
+        }),
+      );
+      setUpdateTrigger(1);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('activity-timeline-announcer').textContent).toContain(
+          'Sonnet 4.5 (1,234 tokens)',
+        );
+      });
+      const label = document.querySelector('[data-card-id="card-llm"]')?.getAttribute('aria-label');
+      expect(label).toContain('Sonnet 4.5 (1,234 tokens)');
+      expect(label).not.toContain('claude-');
+      expect(screen.getByTestId('activity-timeline-announcer').textContent).not.toContain(
+        'claude-',
+      );
+    });
+
     it('test_error_display_has_alert_role', () => {
       // Verifies error messages use role="alert"
       const timeline = new ActivityTimelineVM({});
@@ -801,9 +830,9 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      const pausedIndicator = screen.getByTestId('auto-follow-paused-indicator');
-      expect(pausedIndicator).toBeTruthy();
-      expect(pausedIndicator.textContent).toContain('Auto-follow paused');
+      // The Jump to latest button alone says that auto-follow is off.
+      expect(screen.getByTestId('jump-to-latest-button')).toBeTruthy();
+      expect(screen.queryByText('Auto-follow paused')).toBeFalsy();
     });
 
     it('test_auto_follow_resumes_at_bottom: hides paused indicator when auto-follow active', () => {
@@ -817,8 +846,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      const pausedIndicator = screen.queryByTestId('auto-follow-paused-indicator');
-      expect(pausedIndicator).toBeFalsy();
+      expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
 
     it('test_new_events_indicator_when_paused: shows unseen event count on jump button', () => {
@@ -893,9 +921,11 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      const indicator = screen.getByTestId('auto-follow-paused-indicator');
-      expect(indicator.getAttribute('role')).toBe('status');
-      expect(indicator.getAttribute('aria-label')).toBe('Auto-follow paused');
+      const jump = screen.getByTestId('jump-to-latest-button');
+      expect(jump.tagName).toBe('BUTTON');
+      expect(jump.getAttribute('aria-label')).toBe('Jump to latest activity');
+      // Opaque: the popup surface, never a translucent tint.
+      expect(jump.classList.contains('popup-surface')).toBe(true);
     });
 
     it('jump button positioned at bottom-center', () => {
@@ -925,11 +955,10 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
       render(() => <ActivityTimelineView {...props} />);
 
-      expect(screen.queryByTestId('auto-follow-paused-indicator')).toBeFalsy();
       expect(screen.queryByTestId('jump-to-latest-button')).toBeFalsy();
     });
 
-    it('refreshes the virtual range after auto-follow scrolls a hydrated long timeline', async () => {
+    it('renders only the rows near the viewport of a hydrated long timeline', async () => {
       const originalRequestAnimationFrame = globalThis.requestAnimationFrame;
       const originalCancelAnimationFrame = globalThis.cancelAnimationFrame;
       globalThis.requestAnimationFrame = (callback: FrameRequestCallback): number => {
@@ -955,8 +984,12 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
 
         render(() => <ActivityTimelineView {...props} />);
 
+        // The virtual list (createRowVirtualizer): a bounded window of the 60
+        // rows, between two spacers.
         await waitFor(() => {
-          expect(virtualScrollTestHooks.updateVisibleRange).toHaveBeenCalled();
+          const rendered = document.querySelectorAll('[role="article"]').length;
+          expect(rendered).toBeGreaterThan(0);
+          expect(rendered).toBeLessThan(60);
         });
       } finally {
         globalThis.requestAnimationFrame = originalRequestAnimationFrame;

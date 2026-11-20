@@ -26,7 +26,6 @@ PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
 NO_CONFIRM="${NO_CONFIRM:-false}"
 # --dry-run: print every command that would change the system, change nothing.
 DRY_RUN="${DRY_RUN:-false}"
-SKIP_VERIFY="${SKIP_VERIFY:-false}"
 
 # The package variants the repositories publish (packaging/nfpm/*.yaml).
 # shellcheck disable=SC2034 # read by install/install.sh
@@ -655,13 +654,10 @@ verify_commands() {
 }
 
 # verify_variant FAMILY: run the variant's verify_commands; a failure fails the
-# installation. --dry-run prints them, --skip-verify skips them.
+# installation. --dry-run prints them. Verification is never skipped: the
+# former --skip-verify was dropped (operator decision 2026-11-20).
 verify_variant() {
   local family="$1" cmd
-  if [[ "$SKIP_VERIFY" == "true" ]]; then
-    info "Skipping verification (--skip-verify)"
-    return 0
-  fi
   if [[ "$DRY_RUN" == "true" ]]; then
     step "Dry run: verification would run"
     verify_commands "$family" "$PACKAGE_VARIANT"

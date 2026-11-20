@@ -19,7 +19,7 @@
  * (`crates/ah-tui/src/view_model/cost_popup.rs`).
  *
  * **Data flow.** One `SessionUsageSummary` per session arrives on the
- * usage-summary stream: the first frame at once on every connect, then a frame on
+ * level=detail watch stream: the snapshot at once on every connect, then a change on
  * each change. Each frame replaces the whole state (nothing is a delta, so a
  * reconnect needs no reconciliation) and the ViewModel never asks for the summary
  * again: there is no timer here, and so no polling.
@@ -33,41 +33,20 @@ import type {
   SessionUsageContext,
   SessionUsageCostRow,
   SessionUsageSummary,
-  UsageSummaryEnd,
-  UsageSummaryStreamHandlers,
 } from '@agent-harbor/rest-client';
+import { modelLabel, modelTooltip } from '../lib/model-display-name.js';
 
-// =============================================================================
-// Formatting of figures the server computed
-// =============================================================================
+import {
+  APPROXIMATE_MARK,
+  formatMicroUsd,
+  formatTokenCount,
+  formatWindow,
+  selectedFigure,
+  type CostFigure,
+} from './cost-figures';
+import type { UsageSummaryHandlers } from './watch-stream-vm';
 
-/** `count` with thousands separators (`68,000`). */
-export function formatTokenCount(count: number): string {
-  return Math.max(0, Math.round(count))
-    .toString()
-    .replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-}
-
-/**
- * Millionths of a dollar as the status row writes dollars: `$12.34`, with
- * thousands separators from `$1,000.00`, rounded to the cent (halves up, as
- * the TUI's `format_usd`).
- */
-export function formatMicroUsd(microUsd: number): string {
-  const cents = Math.floor((Math.max(0, microUsd) + 5_000) / 10_000);
-  const dollars = formatTokenCount(Math.floor(cents / 100));
-  return `$${dollars}.${(cents % 100).toString().padStart(2, '0')}`;
-}
-
-/** The mark of a figure that is the API-equivalent although the real one was chosen. */
-export const APPROXIMATE_MARK = '~';
-
-/** A window size as people say it: `200K`, `1M`. */
-export function formatWindow(tokens: number): string {
-  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
-  if (tokens >= 1_000 && tokens % 1_000 === 0) return `${tokens / 1_000}K`;
-  return formatTokenCount(tokens);
-}
+export type { UsageSummaryHandlers };
 
 // =============================================================================
 // Chips
@@ -87,13 +66,8 @@ export interface StatusChip {
   fraction?: number;
 }
 
-/** The two figures a summary carries. */
-export type CostFigure = 'real' | 'api-equivalent';
-
-/** The figure the Show real cost choice selects. */
-export function selectedFigure(showRealCost: boolean): CostFigure {
-  return showRealCost ? 'real' : 'api-equivalent';
-}
+export { APPROXIMATE_MARK, formatMicroUsd, formatTokenCount, formatWindow, selectedFigure };
+export type { CostFigure };
 
 /**
  * Whether the figure carries the `~` mark: the real figure when the summary says
@@ -182,6 +156,8 @@ export interface CostPopupFigure {
 export interface PopupRow {
   label: string;
   value: string;
+  /** The label's tooltip (the full model id behind a model's name). */
+  title?: string;
 }
 
 /** A group of rows under a heading. */
@@ -279,13 +255,18 @@ function groupRows(
   figure: CostFigure,
   summary: SessionUsageSummary,
   label: (key: string) => string = key => key,
+  title?: (key: string) => string | undefined,
 ): PopupSection {
   return {
     heading,
-    rows: rows.map(row => ({
-      label: label(row.key),
-      value: `${mark(summary, figure)}${formatMicroUsd(rowMicroUsd(row, figure))}`,
-    })),
+    rows: rows.map(row => {
+      const tooltip = title?.(row.key);
+      return {
+        label: label(row.key),
+        value: `${mark(summary, figure)}${formatMicroUsd(rowMicroUsd(row, figure))}`,
+        ...(tooltip ? { title: tooltip } : {}),
+      };
+    }),
     emptyNote: 'No requests yet',
   };
 }
@@ -360,7 +341,8 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
       history: [...history],
     },
     breakdowns: [
-      groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary),
+      // A model by its name, the full id in the tooltip (assets/model-names.json).
+      groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary, modelLabel, modelTooltip),
       groupRows('By role', summary.cost.byRole, shown, summary, roleLabel),
       {
         heading: 'By token kind (API-equivalent)',
@@ -384,7 +366,9 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
 export interface ContextUsagePopup {
   /** `3% of 1M (33,400 tokens)`, or `null` before a main request completed. */
   occupancy: string | null;
+  /** The model's name (`modelLabel`); its full id is `modelId`, the tooltip. */
   model: string | null;
+  modelId: string | null;
   /** Cached, written, uncached and output tokens of the last main request. */
   tokens: PopupRow[];
   /** `#1  1% → 3%`: the compactions in the order they completed. */
@@ -414,13 +398,14 @@ export function contextUsagePopup(summary: SessionUsageSummary): ContextUsagePop
     value: `${percentOrUnknown(compaction.beforePercent)} → ${percentOrUnknown(compaction.afterPercent)}`,
   }));
   if (!context) {
-    return { occupancy: null, model: null, tokens: [], compactions, notes };
+    return { occupancy: null, model: null, modelId: null, tokens: [], compactions, notes };
   }
   const written =
     context.cacheWrite5mTokens + context.cacheWrite1hTokens + context.cacheWriteDefaultTokens;
   return {
     occupancy: `${context.percent}% of ${windowText(context)} (${formatTokenCount(context.tokens)} tokens)`,
-    model: context.model,
+    model: context.model ? modelLabel(context.model) : context.model,
+    modelId: context.model,
     tokens: [
       { label: 'Cached', value: formatTokenCount(context.cacheReadTokens) },
       { label: 'Written', value: formatTokenCount(written) },
@@ -446,8 +431,6 @@ export type UsageStreamStatus =
   | 'live'
   /** The connection broke and the browser is reconnecting; the last summary stays. */
   | 'reconnecting'
-  /** The server sent `end`: the session is finished and the summary is final. */
-  | 'ended'
   /** The browser gave up (`401`, `404`); the last summary, if any, stays. */
   | 'closed';
 
@@ -457,8 +440,8 @@ export interface StatusChipsServices {
   readShowRealCost(): Promise<boolean | undefined>;
   /** Writes `show_real_cost` through `PUT /api/v1/user/preferences`. */
   writeShowRealCost(value: boolean): Promise<void>;
-  /** Opens the session's usage-summary stream; the returned function closes it. */
-  openStream(sessionId: string, handlers: UsageSummaryStreamHandlers): () => void;
+  /** Opens the session's `level=detail` watch stream; the returned function closes it. */
+  openStream(sessionId: string, handlers: UsageSummaryHandlers): () => void;
 }
 
 /** What a view renders. */
@@ -535,14 +518,16 @@ export class StatusChipsVM {
     void this.readPreference(generation);
     try {
       this.closeStream = this.services.openStream(sessionId, {
-        onSummary: summary => {
+        onSnapshot: summary => {
           if (generation !== this.generation) return;
           this.update({ summary, status: 'live' });
         },
-        onEnd: (_end: UsageSummaryEnd) => {
+        onChange: fields => {
           if (generation !== this.generation) return;
-          this.closeStream = null;
-          this.update({ status: 'ended' });
+          // A change before any snapshot has no summary to change; the snapshot comes first.
+          const base = this.current.summary;
+          if (base === null) return;
+          this.update({ summary: { ...base, ...fields }, status: 'live' });
         },
         onError: closed => {
           if (generation !== this.generation) return;

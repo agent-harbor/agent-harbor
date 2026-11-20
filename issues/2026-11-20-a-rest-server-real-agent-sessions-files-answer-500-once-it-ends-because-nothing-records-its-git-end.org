@@ -1,0 +1,54 @@
+#+TITLE: A REST-server real-agent session's files answer 500 once it ends, because nothing records its Git end
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 9cbef1ad0 (origin/agents, 2026-11-18); read again at 8a092b0570
+  :area: =crates/ah-rest-server/src/mock_dependencies.rs= (=RealAgentDependencies=, the session's
+         terminal status update); =crates/ah-rest-server/src/session_git.rs= (=record_end=,
+         =Inspection::terminal_content=)
+  :END:
+
+* Observed
+
+  In the M7 real-agent worktree e2e
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/codetracer_contract_m0.rs=,
+  =e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree=), once the
+  session reaches =completed=, =GET /api/v1/sessions/{id}/files= answers
+  =500= with
+
+  #+begin_example
+  terminal session has no captured ending snapshot (manifest not finalized)
+  #+end_example
+
+  The same request made while the session is still running lists the
+  agent's edit (=src/feature.nim=). This was measured with and without the
+  baseline fix that records the launch baseline before the agent starts, so it
+  is independent of that fix. The e2e checks the files while the session runs
+  for this reason. CodeTracer's Agent Workspace hits the same 500 for any
+  finished session served by this server.
+
+* Analysis
+
+  A terminal session's files come from its frozen end tree, and
+  =Inspection::terminal_content= (and the files/diff paths, through
+  =IncompleteInspection::Unfinalized=) refuses until the inspection is
+  finalized. Only =session_git::record_end= finalizes it. In this tree its
+  only production caller is =ah-cli='s =run_sessions.rs=
+  (=freeze_git_inspection=, the =ah agent start= path). The REST server's
+  =RealAgentDependencies= marks the session =Completed= / =Failed= through
+  =update_status=, and =record_session= runs on that update, but nothing calls
+  =record_end=. So the inspection of a session that ends through this path is
+  never finalized.
+
+* Expected
+
+  When a REST-server real-agent session reaches a terminal status, its Git end
+  is recorded (=record_end= against the session's =mount_path=) before or with
+  that status, so =files=, =file= and =diff= answer from the frozen end tree.
+
+* Test to add
+
+  Extend the M7 real-agent worktree e2e to also list the session's files
+  after it completes and to require =src/feature.nim= there.

@@ -24,7 +24,7 @@ import { byUrgency, classify } from './phases.mjs';
 import { createGithubReader } from './github-graphql.mjs';
 import { panelState, reduceEvent } from './panel-state.mjs';
 import { PANEL_ID, renderWeb } from './render-web.mjs';
-import { DEFAULT_TUI_BOX, renderTui } from './render-tui.mjs';
+import { renderTui } from './render-tui.mjs';
 import { Poller, monitorSettings, sameRepos } from './settings.mjs';
 
 /**
@@ -44,19 +44,49 @@ export async function collectRows(reader, repos, nowMs) {
 }
 
 /**
- * Push the panel's web and TUI frames for a state.
+ * The panel's declared `minSize` (as in `ah-plugin.json`), in cells.
+ */
+export const PANEL_MIN_SIZE = Object.freeze({ w: 40, h: 3 });
+
+/**
+ * The box the TUI frame is laid out for until the host reports one: the
+ * panel's `minSize` (`specs/Plugin-Framework.md` § Box size, "A plugin that has
+ * received no box renders for its `minSize`").
  *
- * The worker is not told its TUI box size (the host does not forward
- * `contribution/resize` to plugins yet; an open question in PMON-P1), so the
- * TUI frame is laid out for {@link DEFAULT_TUI_BOX}.
+ * @type {import('./render-tui.mjs').TuiBox}
+ */
+export const MIN_SIZE_TUI_BOX = Object.freeze({ cols: PANEL_MIN_SIZE.w, rows: PANEL_MIN_SIZE.h });
+
+/**
+ * Push the panel's web and TUI frames for a state, the TUI frame laid out for
+ * `box`: the box the host last reported (PF-AREQ3), else the panel's `minSize`
+ * ({@link MIN_SIZE_TUI_BOX}).
  *
  * @param {any} ctx the plugin context
  * @param {string} contributionId
  * @param {import('./panel-state.mjs').PanelState} state
+ * @param {import('./render-tui.mjs').TuiBox} [box]
  */
-export function render(ctx, contributionId, state) {
+export function render(ctx, contributionId, state, box = MIN_SIZE_TUI_BOX) {
   ctx.pushWebFrame(contributionId, renderWeb(state), 'outer');
-  ctx.pushTuiFrame(contributionId, renderTui(state, DEFAULT_TUI_BOX));
+  ctx.pushTuiFrame(contributionId, renderTui(state, box));
+}
+
+/**
+ * The TUI box a `resize` contribution event reports (`value: { w, h }`, the
+ * host's `contribution/resize`; `specs/Plugin-Framework.md` § Box size), or
+ * `null` when the event is not one or its size is not a positive whole number
+ * of columns and rows.
+ *
+ * @param {unknown} event
+ * @returns {import('./render-tui.mjs').TuiBox | null}
+ */
+export function boxOfResize(event) {
+  const e = /** @type {{ type?: unknown, value?: { w?: unknown, h?: unknown } }} */ (event ?? {});
+  if (e.type !== 'resize' || !e.value || typeof e.value !== 'object') return null;
+  const { w, h } = e.value;
+  const side = (/** @type {unknown} */ n) => typeof n === 'number' && Number.isInteger(n) && n > 0;
+  return side(w) && side(h) ? { cols: /** @type {number} */ (w), rows: /** @type {number} */ (h) } : null;
 }
 
 /**
@@ -84,17 +114,28 @@ export async function activate(ctx, deps = {}) {
   const contributionId = ctx.registerPanel({
     id: PANEL_ID,
     title: 'Promotions',
-    minSize: { w: 40, h: 3 },
+    minSize: { w: PANEL_MIN_SIZE.w, h: PANEL_MIN_SIZE.h },
   });
   const now = deps.now ?? (() => Date.now());
 
   let state = panelState();
+  // The TUI box the host last reported; until then the panel's minSize.
+  let tuiBox = MIN_SIZE_TUI_BOX;
   const show = (/** @type {typeof state} */ next) => {
     state = next;
-    render(ctx, contributionId, state);
+    render(ctx, contributionId, state, tuiBox);
   };
 
   ctx.onEvent((/** @type {unknown} */ event) => {
+    // A new box: only the TUI frame depends on it (the web panel lays itself
+    // out with CSS), so only that frame is pushed again, for the new box. Below
+    // `WIDE_MIN_COLS` columns `renderTui` draws the counts per phase only.
+    const box = boxOfResize(event);
+    if (box) {
+      tuiBox = box;
+      ctx.pushTuiFrame(contributionId, renderTui(state, tuiBox));
+      return;
+    }
     const next = reduceEvent(state, event);
     if (next) show(next);
   });

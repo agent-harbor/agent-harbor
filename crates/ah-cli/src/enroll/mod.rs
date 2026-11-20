@@ -1012,14 +1012,31 @@ pub(crate) async fn run_share(
         format!("no platform session for {server}; run `ah login --server {server}` first")
     })?;
 
+    post_share(&server, &session.access_token, &executor_id, team).await?;
+
+    println_line(&format!(
+        "enrollment '{name}' ({executor_id}) shared with team {team}"
+    ));
+    Ok(())
+}
+
+/// `POST /api/v1/executors/{executor_id}/share` on `server` with the platform
+/// session's bearer token. The client trusts the server's catalog
+/// `ca_cert_file` ([`ah_rest_client::trust`]).
+pub(crate) async fn post_share(
+    server: &str,
+    access_token: &str,
+    executor_id: &str,
+    team: &str,
+) -> Result<()> {
     let url = format!("{server}/api/v1/executors/{executor_id}/share");
-    let client = reqwest::Client::builder()
+    let client = ah_rest_client::trust::client_builder(server)
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build HTTP client")?;
     let response = client
         .post(&url)
-        .bearer_auth(&session.access_token)
+        .bearer_auth(access_token)
         .json(&serde_json::json!({ "team_id": team }))
         .send()
         .await
@@ -1032,10 +1049,6 @@ pub(crate) async fn run_share(
         // discard the only actionable part.
         bail!("POST {url} -> HTTP {status}: {body}");
     }
-
-    println_line(&format!(
-        "enrollment '{name}' ({executor_id}) shared with team {team}"
-    ));
     Ok(())
 }
 

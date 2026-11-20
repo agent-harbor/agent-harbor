@@ -115,6 +115,15 @@ Supervisor decides CONTINUE_DEVELOPMENT or COMPLETE. The cycle repeats until app
 Create feedback requests for: destructive operations, ambiguous tasks,
 repeated failures, scope surprises. NOT for: routine decisions, test failures.
 
+A request that needs a **custom form** (`custom_form`, or rich attachments on a
+structured request) is not authored here. Fork a sub-agent for it
+(`ah agent command fork`): give it the feedback kit's reference
+(`feedback-kit.md`, `/api/v1/feedback-kit.md`) and templates
+(`assets/feedback-kit/templates/`); it writes the content directory, renders it
+in a headless browser and reviews the screenshots
+(`ah-lib/guides/Visual-Design-Iteration.md`), creates the request and returns
+its id. A plain-text question, choice, confirmation or notice needs no fork.
+
 ## Harness Internals
 
 Below are the actual workflow templates and guides used by the CLI commands.

@@ -36,6 +36,12 @@
 //!   from a fresh iframe realm), whose STUN and TURN servers are on a host
 //!   the pack does not declare, sends that host no datagram and opens no
 //!   connection.
+//! - `pack_run_has_the_profiles_session_to_itself`: no other instance shares
+//!   the profile's browser session with a pack's run, so no request the
+//!   pack does not govern opens a tunnel its page's WebRTC could use: a run
+//!   is refused while another instance is open on the profile, and no
+//!   instance opens on it while a run goes on. Driven through the host's
+//!   JSON-RPC, the only way to open two instances on one profile.
 //!
 //! # What is not real, and why
 //!
@@ -74,6 +80,10 @@ use tempfile::TempDir;
 
 #[path = "common/webrtc_probe.rs"]
 mod webrtc_probe;
+
+#[path = "common/automation_host.rs"]
+mod automation_host;
+use automation_host::{AutomationHost, HostWorld};
 
 const PROFILE: &str = "site-pack";
 const EXTENSION: &str = "shop-tools";
@@ -131,14 +141,19 @@ impl World {
     /// A profile that restricts no site: every Agent Browser Profile is
     /// treated as credentialed, whatever its modes.
     fn write_profile(&self) {
-        let dir = self.profiles_dir.join(PROFILE);
+        self.write_named_profile(PROFILE);
+    }
+
+    /// [`Self::write_profile`] under another name; its root.
+    fn write_named_profile(&self, name: &str) -> PathBuf {
+        let dir = self.profiles_dir.join(name);
         fs::create_dir_all(dir.join("browsers/chromium")).expect("chromium dir");
         let now = Utc::now().to_rfc3339();
         fs::write(
             dir.join("metadata.json"),
             serde_json::to_string_pretty(&json!({
                 "schemaVersion": 2,
-                "profileName": PROFILE,
+                "profileName": name,
                 "createdAt": now,
                 "updatedAt": now,
                 "createdBy": ["ah-cli-test"],
@@ -147,6 +162,16 @@ impl World {
             .unwrap(),
         )
         .expect("metadata.json");
+        dir
+    }
+
+    /// The paths an [`AutomationHost`] of this test runs with.
+    fn host_world(&self) -> HostWorld<'_> {
+        HostWorld {
+            log_path: &self.log_path,
+            profiles_dir: &self.profiles_dir,
+            tmp_dir: self.tmp.path(),
+        }
     }
 
     fn database_path(&self) -> PathBuf {
@@ -1126,4 +1151,212 @@ return out;
             ice.connections()
         ),
     );
+}
+
+/// The instance id a host's `sessionOpen` answered (a string, or an object
+/// carrying `instance_id` when the host confirms more).
+fn opened_instance(world: &World, response: &Value) -> String {
+    let result = &response["result"];
+    result
+        .as_str()
+        .or_else(|| result["instance_id"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| world.fail(format!("sessionOpen did not open an instance: {response}")))
+}
+
+/// `sessionOpen` for the profile at `root`, as the CLI sends it.
+fn session_open_params(root: &Path) -> Value {
+    json!({
+        "profile": root.to_string_lossy(),
+        "options": { "startUrl": "about:blank", "headless": true, "timeout": 300_000 },
+    })
+}
+
+/// `sessionEvalScript` of `script` on `instance`, a pack's run when `pack`:
+/// the scope `ah browser run-script --pack` sends once the approval gate
+/// passed (the pack of [`write_pack`]).
+fn session_eval_params(
+    instance: &str,
+    profile: &str,
+    root: &Path,
+    script: &str,
+    pack: bool,
+) -> Value {
+    let mut options = json!({ "timeoutMs": 90_000 });
+    if pack {
+        options["sitePack"] = json!({
+            "name": format!("{EXTENSION}/shop"),
+            "domains": ["shop.localhost"],
+            "defaultMode": "agent",
+        });
+    }
+    json!({
+        "instance_id": instance,
+        "profile": { "name": profile, "root": root.to_string_lossy() },
+        "script": script,
+        "options": options,
+    })
+}
+
+/// Whether a host's error response says `PROFILE_BUSY`, as a JSON-RPC error
+/// (`sessionOpen`) or as a run's error (`sessionEvalScript`).
+fn is_profile_busy(response: &Value) -> bool {
+    response["error"]["data"]["code"] == "PROFILE_BUSY"
+        || response["result"]["error"]["code"] == "PROFILE_BUSY"
+}
+
+/// A site pack's run has the profile's browser session to itself
+/// (`refuseWhileSitePackRuns` and the run's own check in
+/// `electron-app/src/main/automation-rpc.ts`, with the run's tunnel
+/// confinement in `browser-automation/side-channels.ts`). Tunnel tickets
+/// belong to the session: another instance's admitted request to a host
+/// would otherwise let the pack's page open a tunnel there for two minutes.
+///
+/// Driven through the Electron host's JSON-RPC, the only way to open two
+/// instances on one profile (`ah browser` keeps one per profile), with the
+/// pack's scope as `ah browser run-script --pack` sends it after its
+/// approval gate (tested by the other tests here).
+///
+/// 1. Instances A and B are open on one profile. A pack's run on A, whose
+///    script waits and then runs the WebRTC probe naming the ICE fixture, is
+///    refused `PROFILE_BUSY`. B then navigates to the fixture's TCP port (an
+///    admitted request of the session, which issues a ticket for it). The
+///    fixture sees no connection after B's own: without the exclusion the
+///    pack's run would go on, and its peer connection's TURN over TCP would
+///    get a tunnel there.
+/// 2. While a pack's run goes on in instance C of another profile, opening
+///    a second instance on that profile is refused `PROFILE_BUSY`; the run
+///    ends normally, and then the instance opens.
+#[test]
+fn pack_run_has_the_profiles_session_to_itself() {
+    let world = World::new("pack_run_has_the_profiles_session_to_itself");
+    require_automation_host(&world);
+    let sites = Sites::start();
+    let ice = webrtc_probe::IceServerFixture::start();
+    let shop = sites.shop_url();
+    let root = world.profiles_dir.join(PROFILE);
+    let solo = "site-pack-solo";
+    let solo_root = world.write_named_profile(solo);
+    let mut host = AutomationHost::spawn(&world.host_world(), &repo_root(), &root, &[]);
+    let started =
+        |marker: &str| sites.shop.targets.lock().unwrap().iter().any(|target| target == marker);
+
+    // 1. A run is refused while another instance shares the session.
+    let a = opened_instance(
+        &world,
+        &host.call("sessionOpen", session_open_params(&root)),
+    );
+    let b = opened_instance(
+        &world,
+        &host.call("sessionOpen", session_open_params(&root)),
+    );
+    let pack_script = format!(
+        "await browser.goto({started:?});\n\
+         await new Promise(resolve => setTimeout(resolve, 12000));\n\
+         return await browser.evaluate({probe:?});\n",
+        started = format!("{shop}/pack-started"),
+        probe = webrtc_probe::probe_js(&ice, "127.0.0.1"),
+    );
+    let run = host.send(
+        "sessionEvalScript",
+        session_eval_params(&a, PROFILE, &root, &pack_script, true),
+    );
+    // B's request goes while the run would be going: once its script has
+    // started, or at once when the run was refused.
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut run_response = None;
+    while run_response.is_none() && !started("/pack-started") {
+        if std::time::Instant::now() > deadline {
+            world.fail("the pack's run neither started nor answered");
+        }
+        run_response = host.take_response(run);
+        thread::sleep(Duration::from_millis(100));
+    }
+    let b_script = format!(
+        "try {{ await browser.goto({url:?}, {{ timeout: 10000 }}); }} catch (_) {{}}\nreturn 'sent';\n",
+        url = format!("http://127.0.0.1:{}/", ice.tcp_port),
+    );
+    let b_run = host.call(
+        "sessionEvalScript",
+        session_eval_params(&b, PROFILE, &root, &b_script, false),
+    );
+    world.check(
+        b_run["result"]["result"] == "sent",
+        format!("the other instance's script ran: {b_run}"),
+    );
+    // Chromium may retry a dropped connection once; let it settle.
+    thread::sleep(Duration::from_secs(2));
+    let after_b = ice.connections();
+    world.check(
+        after_b >= 1,
+        "the other instance's request reached the fixture (the session admitted it)",
+    );
+    let run_response = run_response.unwrap_or_else(|| host.response(run, Duration::from_secs(120)));
+    // Late packets of a run that went on have time to arrive.
+    thread::sleep(Duration::from_secs(2));
+    world.log(format!(
+        "pack run={run_response}\nice fixture: datagrams={} connections={} (after B: {after_b})",
+        ice.datagrams(),
+        ice.connections()
+    ));
+    world.check(
+        is_profile_busy(&run_response),
+        format!(
+            "a pack's run must be refused while another instance shares the profile: {run_response}"
+        ),
+    );
+    world.check(
+        !started("/pack-started"),
+        "the refused run's script must not have started",
+    );
+    world.check(
+        ice.datagrams() == 0 && ice.connections() == after_b,
+        format!(
+            "the pack's page reached the ICE fixture: {} datagram(s), {} connection(s) after \
+             the other instance's {after_b}",
+            ice.datagrams(),
+            ice.connections()
+        ),
+    );
+
+    // 2. No instance opens on a profile while a run holds its session.
+    let c = opened_instance(
+        &world,
+        &host.call("sessionOpen", session_open_params(&solo_root)),
+    );
+    let solo_script = format!(
+        "await browser.goto({started:?});\n\
+         await new Promise(resolve => setTimeout(resolve, 8000));\n\
+         return await browser.evaluate('document.title');\n",
+        started = format!("{shop}/solo-started"),
+    );
+    let solo_run = host.send(
+        "sessionEvalScript",
+        session_eval_params(&c, solo, &solo_root, &solo_script, true),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while !started("/solo-started") {
+        if std::time::Instant::now() > deadline {
+            world.fail("the solo pack's run did not start");
+        }
+        if let Some(response) = host.take_response(solo_run) {
+            world.fail(format!(
+                "the solo pack's run ended before it started: {response}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let during = host.call("sessionOpen", session_open_params(&solo_root));
+    world.check(
+        is_profile_busy(&during),
+        format!("no instance may open on a profile while a pack's run holds it: {during}"),
+    );
+    let solo_response = host.response(solo_run, Duration::from_secs(120));
+    world.check(
+        solo_response["result"]["result"] == "Example Shop"
+            && solo_response["result"]["error"].is_null(),
+        format!("the pack's run ends normally: {solo_response}"),
+    );
+    let after = host.call("sessionOpen", session_open_params(&solo_root));
+    opened_instance(&world, &after);
 }

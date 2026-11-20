@@ -1,0 +1,71 @@
+#+TITLE: The release macOS job packages the Electron app without staging ah-lib's runtime
+
+* Issue
+  :PROPERTIES:
+  :status: fixed; the fix landed on agents in c567aed1728. The issue closes once a macOS release job gets past beforePack
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 30f52b91565; release dry run 44756029326 (workflow_dispatch, 2026-11-20), job 136357125108 ("Build macOS app", runner m3-agent-harbor-002)
+  :area: =Justfile= =build-macos-electron-app= (=scripts/build-macos-electron-app.sh=), =release.yml= job =build-macos= ("Build Electron App")
+  :END:
+
+* Observed
+
+  The macOS release job stopped in electron-builder's =beforePack= hook,
+  two hours into the job, after its CLI builds:
+
+  #+begin_example
+  Electron build is missing ah-lib's run-time files under /private/var/lib/github-runner-work/agent-harbor-002/agent-harbor/agent-harbor:
+    ah-lib/dist/workflows/implement.js (ah-lib is not compiled)
+    target/ah-lib-runtime/manifest.json (the runtime packages are not staged)
+  Run `just stage-ah-lib-runtime` (it compiles ah-lib first).
+      at beforePack (.../electron-app/build-resources/beforePack.cjs:28:3)
+  error: Recipe `build-macos-electron-app` failed on line 7661 with exit code 1
+  #+end_example
+
+  (job 136357125108, 2026-11-20T16:41:44Z).
+
+  =b97991c9bda= ("fix(packaging): ship ah-lib's workflow runtime in the
+  Electron bundles") added that check and made every =build-electron-*=
+  recipe depend on =stage-ah-lib-runtime=
+  ([[file:2026-11-20-the-dmg-ships-ah-lib-workflows-without-their-node-dependencies.org][the DMG issue]]). The release's macOS job does not call a
+  =build-electron-*= recipe. It calls =just build-macos-electron-app
+  <version>=, a thin call into =scripts/build-macos-electron-app.sh=, and
+  neither the recipe nor the script stages the runtime.
+
+  The other Electron entry points =release.yml= calls already depend on
+  =stage-ah-lib-runtime=: =build-electron-linux-x64= (AppImage, deb and rpm;
+  the unified Linux packages reuse its =linux-unpacked= tree through the
+  =electron-linux-x64-app= artifact and run no electron-builder),
+  =build-electron-linux-arm64= (AppImage, deb and rpm),
+  =build-electron-windows-x64= and =build-electron-windows-arm64= (NSIS and
+  MSI). =tests/stage_ah_lib_runtime_test.py= checked only recipes named
+  =build-electron-*=, and =just test-stage-ah-lib-runtime= runs in no CI
+  job, so nothing caught the release-only name.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Compiled workflows and the Node.js packages they load":
+  every Electron bundle, the macOS DMG and pkg included, ships =ah-lib/dist=
+  compiled and =ah-lib/node_modules= beside it, staged by =just
+  stage-ah-lib-runtime=, and =beforePack= refuses a build without them. So
+  every recipe the release uses to run electron-builder has to stage first.
+
+* Fix (landed on agents in c567aed1728)
+
+  - =build-macos-electron-app= depends on =stage-ah-lib-runtime=, as the
+    =build-electron-*= recipes do.
+  - =tests/electron_build_outputs_test.py=
+    (=release_recipes_stage_the_ah_lib_runtime=) reads every Electron recipe
+    =release.yml= calls and requires each to depend on
+    =stage-ah-lib-runtime= or to run =just stage-ah-lib-runtime= before
+    =yarn electron-builder= in its body or script. It failed on
+    =build-macos-electron-app= before the fix and passes after. CI runs it
+    in =ci.yml='s lint job ("Verify Electron release builds carry every
+    preload and renderer", =just test-electron-build-outputs
+    --contract-only=).
+  - =specs/Packaging.md= names =build-macos-electron-app= beside the
+    =build-electron-*= recipes and the contract test.
+
+  Confirm on the next release run's "Build macOS app" job: "Build Electron
+  App" passes =beforePack=, and the DMG carries
+  =Contents/Resources/ah-lib/node_modules/@agent-harbor/workflow-sdk=.

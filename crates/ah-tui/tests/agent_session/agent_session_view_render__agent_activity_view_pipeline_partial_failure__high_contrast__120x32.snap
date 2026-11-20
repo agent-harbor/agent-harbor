@@ -3,7 +3,7 @@ source: crates/ah-tui/tests/agent_session_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  pipeline-partial-session                                                                               ║
+║ Agent Activity  pipeline-partial-session  · Default                                                                    ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
@@ -34,5 +34,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                                     ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                                     ╰──────┴───────────╯    ║
-║ 0 halts prevented • 0 changes recorded · 0 MB                                                                          ║
+║ ? All shortcuts                             0 halts prevented • 0 changes recorded · 0 MB                              ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝

@@ -9,7 +9,8 @@
 //!
 //! 1. A **baseline** is a prepared (materialized and built) workspace,
 //!    captured immutably by a copy-on-write provider
-//!    ([`provider::CowProvider`]) and recorded with its descriptor's cache key
+//!    ([`provider::CowProvider`]; so far only ZFS through the snapshots
+//!    daemon) and recorded with its descriptor's cache key
 //!    ([`ah_domain_types::workspace_starting_point`]).
 //! 2. A **session instance** is a copy-on-write clone of the baseline, so the
 //!    warm build outputs of every repository are present at their original
@@ -28,16 +29,23 @@
 //!
 //! Without a copy-on-write provider, preparation materializes only the
 //! selected closure into a fresh directory and reports the slower path.
+//!
+//! A view may also hold only a path subset of one selected repository
+//! ([`focus`]): a coherent sparse working tree, focus-only (NSP6).
 
 pub mod abort_points;
+pub mod focus;
 pub mod isolation;
 pub mod layout;
 pub mod provider;
 pub mod view;
 
+pub use focus::{FOCUS_PARKING_DIR, ViewPathFocus};
 pub use isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
 pub use layout::{RepositoryLayout, TenantClonesCache, classify_repository};
-pub use provider::{ClonedInstance, CowProvider, ZfsDaemonProvider};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use provider::ZfsDaemonProvider;
+pub use provider::{ClonedInstance, CowProvider};
 pub use view::{
     BaselineRecord, BuiltBaseline, CleanupReport, ClosureMaterializer, InstancePhase,
     InstanceRecord, PreparationPath, PublishedSessionView, SessionViewRequest, SessionViewStore,
@@ -71,6 +79,18 @@ pub enum SessionViewError {
         backend: String,
         /// The host OS.
         host_os: String,
+    },
+    /// A session that needs `enforced` isolation asked for part of a
+    /// repository (a monorepo path subset), which version 1 cannot enforce.
+    #[error(
+        "a session that needs selection_isolation = \"enforced\" cannot be given part of \
+         repository {repository}: a monorepo path subset is focus-only in version 1 \
+         (NSP-AREQ11), because the repository's object store holds every path and the \
+         excluded paths stay readable; enforced isolation applies to whole repositories only"
+    )]
+    EnforcedPathIsolation {
+        /// The repository the path subset is of.
+        repository: String,
     },
     /// No baseline has this id.
     #[error("no baseline {0}")]

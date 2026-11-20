@@ -1,0 +1,51 @@
+#+TITLE: A dispatch-failed stdio approved call loses the executor's reason
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor @ 51a1a0a4c8 (`saas-connectors`), reviewing Department SaaS Connectors M4/M5 approved execution (a failing e2e test)
+  :area: crates/ah-rest-server/src/handlers/proposals.rs (=stdio_attempt=); crates/ah-rest-server/src/operation_effects.rs (=call_stdio_connector=)
+  :owner: Department SaaS Connectors (M7e)
+  :END:
+
+* Observed
+
+  While adding the QuickBooks and Xero end-to-end approvals
+  (=crates/ah-cli/tests/connector_builtin_approved_call.rs=), both proposals
+  came back =dispatch_failed= with the receipt response "the connector's
+  server did not answer initialize: its output ended", and nothing else.
+  The real cause was printed by =ah extensions connector-call= on its
+  stderr: the call's egress broker could not start because the sealed
+  sign-in's token endpoint was not the provider's
+  (=broker_binding_token_endpoint_not_allowed=). That stderr is written to
+  =calls/<id>/stderr.log= in the run directory, and the run directory is
+  removed when the attempt ends, so the reason is gone before anyone can
+  read it. It took a wrapper around the executor's =ah= to see it.
+
+  An operator hits the same wall for every executor-side refusal that
+  happens before =initialize=: a missing or unbindable executor credential
+  (which the credential status does not report either,
+  =issues/2026-11-20-the-connector-credential-status-omits-the-executor-write-credentials.org=),
+  a sandbox that cannot start, a connector binary missing beside =ah=.
+
+* Expected
+
+  specs/Department-SaaS-Connectors.md § Approval Proposals, "The stdio
+  executor", says the stderr lives in the run directory and that the run
+  directory is removed when the attempt ends; it says nothing about the
+  receipt carrying the reason. The receipt of a =dispatch_failed= attempt
+  is the operator's only record of it, and a retryable failure whose cause
+  is invisible cannot be fixed before retrying.
+
+  Proposed: when the attempt ends without an =initialize= answer, append
+  the tail of =stderr.log= (bounded, for example the last 4 KiB, and
+  scrubbed of anything secret-shaped) to
+  the receipt's =response=, or log it on the server, before the run
+  directory is removed. Which of the two, and the bound, is a spec change
+  of § "The stdio executor" and needs approval.
+
+* Related
+
+  - Milestone M4, Implementation Details (2026-11-20, executing approved
+    writes).

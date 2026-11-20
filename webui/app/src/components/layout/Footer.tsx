@@ -33,6 +33,7 @@ import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
 import { useTokenUsageContext } from '../../contexts/TokenUsageContext';
 import { keyLabel } from '../common/InboxNavigation';
+import { verbosityKeyLabel } from '../task-details/VerbosityControl';
 import {
   ShortcutButton,
   isTextField,
@@ -328,7 +329,10 @@ export const Footer = (props: FooterProps = {}) => {
     },
     {
       title: 'Task page',
-      rows: [{ keys: messageManager.keys, label: messageManager.label }],
+      rows: [
+        { keys: messageManager.keys, label: messageManager.label },
+        { keys: verbosityKeyLabel(), label: 'Activity verbosity (cycle)' },
+      ],
     },
   ]);
 

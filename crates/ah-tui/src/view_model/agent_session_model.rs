@@ -279,6 +279,17 @@ pub struct AgentSessionViewModel {
     /// modal listing every session-viewer control, with key labels sourced from
     /// the live keymap so user overrides show correctly.
     show_shortcut_help: bool,
+    /// The shortcut widgets the status row offers and the keys they show
+    /// (SVSB-AREQ14): `? All shortcuts` alone outside the live recorder,
+    /// whose switchable session sets the same widgets as its native view's.
+    status_shortcuts: crate::view::status_bar::StatusShortcuts,
+    /// What the status row says about the last inbox step whose focus
+    /// command failed (§ External focus commands).
+    navigation_notice: Option<String>,
+    /// The presentation level (AFP-AREQ4): 0 Summary … 3 Everything.
+    verbosity: u8,
+    /// The groups the reader expanded, by their first member's index.
+    expanded_groups: std::collections::HashSet<usize>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -312,6 +323,14 @@ pub enum AgentSessionMouseAction {
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
     /// switchable session runs the action the widget's plugin declared.
     ContributedWidget(usize),
+    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14).
+    InboxNext,
+    /// Click on `<key> New conversation` (SVSB-AREQ14).
+    NewConversation,
+    /// Click on `<key> All shortcuts` (SVSB-AREQ14): the `?` help modal.
+    ShowAllShortcuts,
+    /// Click on the leader caption (SVSB-AREQ14): leader mode.
+    EnterLeader,
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -337,6 +356,7 @@ pub static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         // the agent detail view. The footer already advertises "F1 Dashboard".
         KeyboardOperation::FocusDashboard,
         KeyboardOperation::ToggleContextSidebar,
+        KeyboardOperation::CycleVerbosity,
         // Runtime switch to the native SessionViewer TUI (M2).
         KeyboardOperation::ToggleAgentActivityUi,
         // Status-bar view switcher sub-menu + tool-execution follower pane
@@ -406,6 +426,10 @@ impl AgentSessionViewModel {
             status_template: Default::default(),
             contributed_widgets: Default::default(),
             show_shortcut_help: false,
+            status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(None),
+            navigation_notice: None,
+            verbosity: initial_verbosity(),
+            expanded_groups: Default::default(),
         }
     }
 
@@ -481,6 +505,26 @@ impl AgentSessionViewModel {
     /// The status row's template state.
     pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
         &self.status_template
+    }
+
+    /// The shortcut widgets the status row offers (SVSB-AREQ14).
+    pub fn status_shortcuts(&self) -> &crate::view::status_bar::StatusShortcuts {
+        &self.status_shortcuts
+    }
+
+    /// The notice of the last inbox step whose focus command failed.
+    pub fn navigation_notice(&self) -> Option<&str> {
+        self.navigation_notice.as_deref()
+    }
+
+    /// Set (or clear) the notice of the last inbox step.
+    pub fn set_navigation_notice(&mut self, notice: Option<String>) {
+        self.navigation_notice = notice;
+    }
+
+    /// Set the shortcut widgets the status row offers (SVSB-AREQ14).
+    pub fn set_status_shortcuts(&mut self, shortcuts: crate::view::status_bar::StatusShortcuts) {
+        self.status_shortcuts = shortcuts;
     }
 
     /// Set the contributed widgets the status row may show (SVSB-AREQ9).
@@ -744,7 +788,7 @@ impl AgentSessionViewModel {
 
     pub fn scroll_down(&mut self, delta: usize) {
         self.clamp_scroll();
-        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
         self.scroll = (self.scroll + delta).min(max_scroll);
         if self.scroll == max_scroll {
             self.auto_follow = true;
@@ -754,7 +798,9 @@ impl AgentSessionViewModel {
     }
 
     pub fn scroll_to_end(&mut self) {
-        self.scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        // The scroll counts the rows the presentation shows (a collapsed
+        // group is one), as `visible_indices` does.
+        self.scroll = self.display_len().saturating_sub(self.viewport_rows);
         self.auto_follow = true;
         // Undock hero when at end of document
         self.is_hero_docked = false;
@@ -772,7 +818,8 @@ impl AgentSessionViewModel {
             return;
         }
 
-        let hero_idx = self.activity.len().saturating_sub(1);
+        // The hero's place among the shown rows (a collapsed group is one).
+        let hero_idx = self.display_len().saturating_sub(1);
         let viewport_end = self.scroll + self.viewport_rows;
 
         // Hero is out of view if its index is beyond the viewport
@@ -790,7 +837,7 @@ impl AgentSessionViewModel {
     /// returns an empty range, and the viewport goes blank (the "overscroll"
     /// bug observed in Codex sessions).
     fn clamp_scroll(&mut self) {
-        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
         if self.scroll > max_scroll {
             self.scroll = max_scroll;
         }
@@ -830,11 +877,100 @@ impl AgentSessionViewModel {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
+        // The rows the presentation shows (AFP): a collapsed group is its first
+        // member's index, which the view draws as the group's card.
+        let display = self.display_indices();
         // Defensively clamp scroll to avoid empty ranges when activity shrank.
-        let max_scroll = self.activity.len().saturating_sub(self.viewport_rows);
+        let max_scroll = display.len().saturating_sub(self.viewport_rows);
         let scroll = self.scroll.min(max_scroll);
-        let end = (scroll + self.viewport_rows).min(self.activity.len());
-        (scroll..end).collect()
+        let end = (scroll + self.viewport_rows).min(display.len());
+        display[scroll..end].to_vec()
+    }
+
+    /// How many rows the presentation shows: what the scroll counts.
+    fn display_len(&self) -> usize {
+        self.display_indices().len()
+    }
+
+    /// The place among the shown rows of activity row `index`: its own, or
+    /// that of the collapsed group's card that holds it, else of the last
+    /// shown row before it.
+    fn display_position(display: &[usize], index: usize) -> usize {
+        match display.binary_search(&index) {
+            Ok(position) => position,
+            Err(insert) => insert.saturating_sub(1),
+        }
+    }
+
+    /// The activity rows in display order: a collapsed group by its first
+    /// member, an expanded one by its members.
+    fn display_indices(&self) -> Vec<usize> {
+        use crate::view_model::activity_presentation::PresentedRow;
+        let mut out = Vec::new();
+        for row in self.presented_rows() {
+            match row {
+                PresentedRow::Row(index) => out.push(index),
+                PresentedRow::Group(group) if !group.expanded => out.push(group.first),
+                PresentedRow::Group(_) => {}
+            }
+        }
+        out
+    }
+
+    /// The presented rows (specs/Activity-Feed-Presentation.md).
+    pub fn presented_rows(&self) -> Vec<crate::view_model::activity_presentation::PresentedRow> {
+        crate::view_model::activity_presentation::present(
+            &self.activity,
+            self.verbosity,
+            &self.expanded_groups,
+        )
+    }
+
+    /// The group (collapsed or expanded) that holds the row `index`.
+    pub fn group_of(
+        &self,
+        index: usize,
+    ) -> Option<crate::view_model::activity_presentation::GroupRow> {
+        use crate::view_model::activity_presentation::PresentedRow;
+        self.presented_rows().into_iter().find_map(|row| match row {
+            PresentedRow::Group(group) if group.members.contains(&index) => Some(group),
+            _ => None,
+        })
+    }
+
+    /// The collapsed group whose card stands at row `index`, if any.
+    pub fn collapsed_group_at(
+        &self,
+        index: usize,
+    ) -> Option<crate::view_model::activity_presentation::GroupRow> {
+        self.group_of(index).filter(|group| !group.expanded && group.first == index)
+    }
+
+    /// The presentation level (AFP-AREQ4).
+    pub fn verbosity(&self) -> u8 {
+        self.verbosity
+    }
+
+    /// `keys:cycle-verbosity`: Summary, Default, Detailed, Everything, again.
+    pub fn cycle_verbosity(&mut self) {
+        let count = crate::view_model::activity_presentation::level_count().max(1);
+        self.verbosity = (self.verbosity + 1) % count;
+        self.expanded_groups.clear();
+        if self.auto_follow {
+            self.scroll_to_end();
+        }
+    }
+
+    /// Expands a collapsed group in place, or collapses an expanded one
+    /// (AFP-AREQ1). `index` is any of its rows. Returns whether one did.
+    pub fn toggle_group_of(&mut self, index: usize) -> bool {
+        let Some(group) = self.group_of(index) else {
+            return false;
+        };
+        if !self.expanded_groups.remove(&group.first) {
+            self.expanded_groups.insert(group.first);
+        }
+        true
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &AgentActivityRow> {
@@ -1568,10 +1704,16 @@ impl AgentSessionViewModel {
                 self.usage.open_context();
                 None
             }
-            // The cost popup and the contributed widgets' actions belong to
-            // the switchable session, which takes the click before the model
-            // sees it.
-            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) => None,
+            // `? All shortcuts` opens the help modal, as `?` does.
+            ShowAllShortcuts => {
+                self.show_shortcut_help = true;
+                Some(AgentSessionMsg::RedrawRequested)
+            }
+            // The cost and account popups, the contributed widgets' actions, the inbox,
+            // New conversation and the leader belong to the switchable
+            // session, which takes the click before the model sees it.
+            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext
+            | NewConversation | EnterLeader => None,
         }
     }
 
@@ -1588,8 +1730,17 @@ impl AgentSessionViewModel {
             return;
         }
 
-        let current = self.selected.unwrap_or_else(|| self.activity.len().saturating_sub(1));
-        let viewport_bottom = (self.scroll + self.viewport_rows).min(self.activity.len());
+        // In the rows the presentation shows (AFP): a collapsed group is one
+        // stop, at its card; the scroll counts the same rows.
+        let display = self.display_indices();
+        if display.is_empty() {
+            return;
+        }
+        let current = match self.selected {
+            Some(selected) => Self::display_position(&display, selected),
+            None => display.len() - 1,
+        };
+        let viewport_bottom = (self.scroll + self.viewport_rows).min(display.len());
 
         // Off-screen re-entry: if selection is below viewport, jump to bottommost visible
         let new = if current >= viewport_bottom {
@@ -1600,7 +1751,7 @@ impl AgentSessionViewModel {
             current.saturating_sub(delta)
         };
 
-        self.selected = Some(new);
+        self.selected = Some(display[new]);
 
         // Adjust scroll if needed to keep selection visible
         if new < self.scroll {
@@ -1625,19 +1776,24 @@ impl AgentSessionViewModel {
             return;
         }
 
-        let max_idx = self.activity.len().saturating_sub(1);
-        let current = self.selected.unwrap_or(0);
+        let display = self.display_indices();
+        if display.is_empty() {
+            return;
+        }
+        let max_idx = display.len() - 1;
+        let current =
+            self.selected.map_or(0, |selected| Self::display_position(&display, selected));
 
         // Off-screen re-entry: if selection is above viewport, jump to topmost visible
         let new = if current < self.scroll {
             // Selection is above viewport - re-enter at top edge
-            self.scroll
+            self.scroll.min(max_idx)
         } else {
             // Normal navigation: move down by delta
             (current + delta).min(max_idx)
         };
 
-        self.selected = Some(new);
+        self.selected = Some(display[new]);
 
         // Adjust scroll if needed to keep selection visible
         let bottom = self.scroll + self.viewport_rows;
@@ -1927,6 +2083,12 @@ impl AgentSessionViewModel {
                     self.confirm_search_mode();
                     return Some(AgentSessionMsg::RedrawRequested);
                 }
+                // A group's row expands or collapses the group (AFP-AREQ1).
+                if let Some(idx) = self.selected {
+                    if self.toggle_group_of(idx) {
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
+                }
                 // Activating a selected, unanswered AGENT QUESTION card starts
                 // answering it in place (Agent-Question-Automation M7).
                 if let Some(idx) = self.selected {
@@ -1996,6 +2158,10 @@ impl AgentSessionViewModel {
             }
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar();
+                Some(AgentSessionMsg::RedrawRequested)
+            }
+            KeyboardOperation::CycleVerbosity => {
+                self.cycle_verbosity();
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ShareSession => {
@@ -2132,6 +2298,17 @@ fn build_task_entry(
     use crate::view_model::session_viewer_model::SessionViewerViewModel;
     let deps = autocomplete.unwrap_or_else(crate::viewer::default_autocomplete_dependencies);
     SessionViewerViewModel::build_task_entry_view_model(&deps, "agent-activity", None, theme)
+}
+
+/// The user's `ui.activity.verbosity` from the environment layer
+/// (`AH_UI_ACTIVITY_VERBOSITY`, 0–3), else the table's default (AFP-AREQ4).
+fn initial_verbosity() -> u8 {
+    let count = crate::view_model::activity_presentation::level_count();
+    std::env::var("AH_UI_ACTIVITY_VERBOSITY")
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .filter(|level| *level < count)
+        .unwrap_or_else(crate::view_model::activity_presentation::default_verbosity)
 }
 
 #[cfg(test)]
@@ -2340,5 +2517,81 @@ mod agent_question_tests {
             .filter(|r| matches!(r, AgentActivityRow::AgentQuestion(_)))
             .count();
         assert_eq!(count, 1, "duplicate park does not stack question cards");
+    }
+}
+
+#[cfg(test)]
+mod presentation_navigation_tests {
+    //! The scroll and the card selection count the rows the presentation shows
+    //! (specs/Activity-Feed-Presentation.md): a collapsed group is one row and
+    //! one stop, as `visible_indices` draws it.
+
+    use super::*;
+    use crate::view_model::task_execution::AgentActivityRow;
+
+    fn read(path: &str) -> AgentActivityRow {
+        AgentActivityRow::AgentRead {
+            file_path: path.into(),
+            range: None,
+        }
+    }
+
+    fn thought(text: &str) -> AgentActivityRow {
+        AgentActivityRow::AgentThought {
+            thought: text.into(),
+        }
+    }
+
+    /// A message, 20 reads, a message, 20 reads, a message: at the default
+    /// level five rows (the reads are two groups).
+    fn vm() -> AgentSessionViewModel {
+        let mut rows = vec![thought("start")];
+        rows.extend((0..20).map(|i| read(&format!("a{i}.rs"))));
+        rows.push(thought("middle"));
+        rows.extend((0..20).map(|i| read(&format!("b{i}.rs"))));
+        rows.push(thought("end"));
+        let mut model = AgentSessionViewModel::new(
+            "s".to_string(),
+            rows,
+            3,
+            Settings::default(),
+            None,
+            crate::theme::Theme::default(),
+        );
+        model.verbosity = 1;
+        model
+    }
+
+    #[test]
+    fn afp_the_scroll_counts_the_shown_rows() {
+        let mut model = vm();
+        assert_eq!(model.display_indices(), vec![0, 1, 21, 22, 42]);
+        model.scroll_to_end();
+        assert_eq!(model.visible_indices(), vec![21, 22, 42]);
+        // One step up moves the view at once: no dead keys for the folded rows.
+        model.scroll_up(1);
+        assert_eq!(model.visible_indices(), vec![1, 21, 22]);
+        model.scroll_down(1);
+        assert_eq!(model.visible_indices(), vec![21, 22, 42]);
+        assert!(model.auto_follow);
+    }
+
+    #[test]
+    fn afp_card_selection_steps_over_a_collapsed_group_as_one_card() {
+        let mut model = vm();
+        model.scroll_to_end();
+        model.select_card(42);
+        // The group of the second 20 reads is one stop, at its card.
+        model.move_selection_up(1);
+        assert_eq!(model.selected, Some(22));
+        model.move_selection_up(1);
+        assert_eq!(model.selected, Some(21));
+        // The first group's card, scrolled into view by one shown row.
+        model.move_selection_up(1);
+        assert_eq!(model.selected, Some(1));
+        assert_eq!(model.visible_indices(), vec![1, 21, 22]);
+        model.move_selection_down(3);
+        assert_eq!(model.selected, Some(42));
+        assert_eq!(model.visible_indices(), vec![21, 22, 42]);
     }
 }

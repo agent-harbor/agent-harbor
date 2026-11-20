@@ -72,6 +72,10 @@ use tempfile::TempDir;
 #[path = "common/webrtc_probe.rs"]
 mod webrtc_probe;
 
+#[path = "common/automation_host.rs"]
+mod automation_host;
+use automation_host::{AutomationHost, HostWorld};
+
 const PROFILE: &str = "site-modes";
 
 fn repo_root() -> PathBuf {
@@ -172,6 +176,15 @@ impl World {
         log.write_all(&output.stderr).unwrap();
         writeln!(log).unwrap();
         output
+    }
+
+    /// The paths an [`AutomationHost`] of this test runs with.
+    fn host_world(&self) -> HostWorld<'_> {
+        HostWorld {
+            log_path: &self.log_path,
+            profiles_dir: &self.profiles_dir,
+            tmp_dir: self.tmp.path(),
+        }
     }
 
     fn fail(&self, message: impl std::fmt::Display) -> ! {
@@ -1406,144 +1419,6 @@ fn expect_no_ice_escape(world: &World, attempt: &Value) {
     }
 }
 
-/// The real Electron automation host, spoken to over its stdio JSON-RPC as
-/// the CLI's `ElectronRpcClient` does (`crates/ah-cli/src/cloud_coding.rs`).
-/// The agent-driven paths other than `ah browser` (`ah ask`, the
-/// chat-history backfill, the login checks, the forwarding-setup window)
-/// are host methods; driving them here exercises the host's own choke point
-/// without the provider sign-in their CLI commands need first.
-struct AutomationHost {
-    child: std::process::Child,
-    lines: std::sync::mpsc::Receiver<String>,
-    next_id: u64,
-    world_log: PathBuf,
-}
-
-impl AutomationHost {
-    fn spawn(world: &World, profile_dir: &Path, env: &[(&str, String)]) -> Self {
-        use std::os::unix::process::CommandExt;
-        let previous = std::env::current_dir().ok();
-        let _ = std::env::set_current_dir(repo_root());
-        let config = ah_core::nodejs_interpreter::find_electron_for_automation();
-        if let Some(previous) = previous {
-            let _ = std::env::set_current_dir(previous);
-        }
-        let config = config.unwrap_or_else(|err| world.fail(format!("no automation host: {err}")));
-        let mut cmd = Command::new(&config.binary_path);
-        cmd.args(&config.pre_args)
-            .env("ELECTRON_EXECUTABLE", &config.binary_path)
-            .env("AGENT_BROWSER_PROFILES_DIR", &world.profiles_dir)
-            .env("TMPDIR", world.tmp.path());
-        if let Some(app_dir) = config.pre_args.first() {
-            cmd.env("ELECTRON_APP_ROOT", app_dir).env(
-                "ELECTRON_APP_ENTRY",
-                Path::new(app_dir).join("dist-electron/index.js"),
-            );
-        }
-        for (name, value) in env {
-            cmd.env(name, value);
-        }
-        let stderr_log = OpenOptions::new().append(true).open(&world.log_path).expect("log");
-        // SAFETY: setpgid is async-signal-safe; the group lets Drop end every
-        // Chromium helper the host started.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd
-            .arg("--remote-debugging-port=0")
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg("--automation-mode")
-            .arg(format!("--profile-path={}", profile_dir.display()))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr_log))
-            .spawn()
-            .unwrap_or_else(|err| world.fail(format!("spawn the automation host: {err}")));
-        let stdout = child.stdout.take().expect("stdout");
-        let (tx, lines) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut host = Self {
-            child,
-            lines,
-            next_id: 1,
-            world_log: world.log_path.clone(),
-        };
-        host.wait_for(world, Duration::from_secs(120), |message| {
-            message["method"] == "ready"
-        });
-        host
-    }
-
-    fn wait_for(
-        &mut self,
-        world: &World,
-        timeout: Duration,
-        matches: impl Fn(&Value) -> bool,
-    ) -> Value {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let line = self
-                .lines
-                .recv_timeout(left)
-                .unwrap_or_else(|err| world.fail(format!("the automation host went quiet: {err}")));
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if matches(&message) {
-                return message;
-            }
-        }
-    }
-
-    /// Send one request and return its whole response (`result` or `error`).
-    fn call(&mut self, world: &World, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let stdin = self.child.stdin.as_mut().expect("stdin");
-        writeln!(stdin, "{request}").expect("write request");
-        stdin.flush().expect("flush request");
-        let response = self.wait_for(world, Duration::from_secs(120), |message| {
-            message["id"] == id
-        });
-        let mut log = OpenOptions::new().append(true).open(&self.world_log).expect("log");
-        writeln!(log, "== {method} ==\n{request}\n-> {response}").unwrap();
-        response
-    }
-}
-
-impl Drop for AutomationHost {
-    fn drop(&mut self) {
-        if let Some(stdin) = self.child.stdin.as_mut() {
-            let _ = writeln!(
-                stdin,
-                r#"{{"jsonrpc":"2.0","id":0,"method":"shutdown","params":{{}}}}"#
-            );
-        }
-        thread::sleep(Duration::from_millis(500));
-        // The host leads its own process group (spawn), so this ends only
-        // processes this test started.
-        let pgid = self.child.id() as libc::pid_t;
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-        let _ = self.child.wait();
-    }
-}
-
 /// Every agent-driven host path that opens an Agent Browser Profile's pages
 /// is bound by the profile's site modes (BRW-AREQ3), not only `ah browser`:
 /// `startSession` (provider automations), `submitResearchBrief` (`ah ask`)
@@ -1585,7 +1460,8 @@ fn agent_driven_host_paths_refuse_operator_only_site() {
     let chromium_dir = profile_dir.join("browsers/chromium");
     let profile = profile_dir.to_string_lossy().into_owned();
     let mut host = AutomationHost::spawn(
-        &world,
+        &world.host_world(),
+        &repo_root(),
         &profile_dir,
         &[(
             "AH_AUTOMATION_PROVIDER_URL_OVERRIDES",
@@ -1661,7 +1537,7 @@ fn agent_driven_host_paths_refuse_operator_only_site() {
         ),
     ];
     for (method, path, params) in &calls {
-        let response = host.call(&world, method, params.clone());
+        let response = host.call(method, params.clone());
         let error = &response["error"];
         if error["code"] != -32008 || error["data"]["code"] != "SITE_MODE_REFUSED" {
             world.fail(format!(
@@ -1693,7 +1569,6 @@ fn agent_driven_host_paths_refuse_operator_only_site() {
 
     // The control: the same host opens an agent site for the same profile.
     let opened = host.call(
-        &world,
         "startSession",
         json!({ "provider": "chatgpt", "profilePath": profile,
                 "options": { "headless": true, "timeout": 30000,
@@ -1713,7 +1588,7 @@ fn agent_driven_host_paths_refuse_operator_only_site() {
                 "sites": [{ "site": "127.0.0.1", "mode": "operator_only" }] }),
     );
     for (method, _, params) in calls.iter().filter(|(method, _, _)| *method != "setupBrowserOpen") {
-        let response = host.call(&world, method, params.clone());
+        let response = host.call(method, params.clone());
         let message = response["error"]["message"].as_str().unwrap_or_default();
         if response["error"].is_null() || !message.contains("siteModes.sites[0].mode") {
             world.fail(format!(
@@ -1721,7 +1596,7 @@ fn agent_driven_host_paths_refuse_operator_only_site() {
             ));
         }
     }
-    let setup = host.call(&world, "setupBrowserOpen", calls.last().unwrap().2.clone());
+    let setup = host.call("setupBrowserOpen", calls.last().unwrap().2.clone());
     if setup["error"]["code"] != -32602
         || !setup["error"]["message"]
             .as_str()

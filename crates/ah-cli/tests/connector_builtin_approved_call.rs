@@ -1,0 +1,688 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Department SaaS Connectors **M4/M5**: "Execute an approved write-gated
+//! call through the write functions", end to end. An approval of a call held
+//! for a **built-in** connector (`stripe-finance`, `quickbooks-accounting`,
+//! `xero-accounting`, `hubspot-crm`, `cms-social-publisher`, exactly as
+//! `ah-lib` packages them) runs through the
+//! real stdio executor (`ah extensions connector-call`, a new sandbox, the
+//! call's broker binding the connector's `[[executor_credentials]]`) into the
+//! real `ah-mcp-connector`, which runs the tool's write function because the
+//! executor started it for this approved call
+//! (`AH_CONNECTOR_APPROVED_CALL`, from the plan) and the call carries the
+//! same key in `params._meta`; the provider receives the write once, with the
+//! executor's write credential and, where the provider takes one, the
+//! proposal id as its idempotency key (`specs/Department-SaaS-Connectors.md`
+//! § Finance connector handlers, "Approved execution"; § Approval Proposals,
+//! "The stdio executor").
+//!
+//! What is real: the REST handlers over a real (in-memory) database, the
+//! server's Extension store with its built-in catalog, the proposal store and
+//! approver credential, the `ah` this crate builds (`AH_BIN`) running the
+//! executor with the real Linux sandbox, a real vault under the test's
+//! `AH_HOME` holding the executor credentials, the real egress broker, and the
+//! production `ah-mcp-connector` (built by the nextest setup script
+//! `build-workspace-bin-ah-mcp-connector`, which puts it beside that `ah`, as
+//! every distribution ships it: operator decision S).
+//!
+//! What is a stand-in, and why: **the SaaS APIs are one loopback TLS server**
+//! (`common/connector_saas.rs`) answering for `api.stripe.com`,
+//! `quickbooks.api.intuit.com`, `api.xero.com`, `api.hubapi.com` and the
+//! CMS/social hosts and recording every request,
+//! because which credential and idempotency key reach the provider can only be
+//! read off a receiver. Its answers are minimal provider-shaped JSON (a USD
+//! charge for Stripe's currency check). The broker trusts its test root only
+//! through `AH_CONNECTOR_BROKER_TEST_UPSTREAM_*`, which only the `ah` that
+//! `cargo test` builds honours.
+//!
+//! Requires what every sandboxed test requires: unprivileged user namespaces,
+//! slirp4netns, nftables in the sandbox and a delegated cgroup.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::disallowed_methods)]
+
+#[path = "common/connector_saas.rs"]
+mod connector_saas;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ah_cli::credentials::service_credentials::{ServiceCredentialInput, add_service_credential};
+use ah_cli::credentials::service_oauth::profile_for;
+use ah_credentials::CredentialsConfig;
+use ah_rest_api_contract::{CreateProposalRequest, DecideProposalRequest, Proposal};
+use ah_rest_server::ServerConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::handlers::proposals::{
+    APPROVER_HEADER, approve_proposal, create_proposal, read_approver_token,
+};
+use ah_rest_server::middleware::tenant::RequestPrincipal;
+use ah_rest_server::state::AppState;
+use ah_vault::{ServiceCredentialKind, Vault};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::HeaderMap;
+use axum::{Extension, Json};
+use connector_saas::{MockSaas, Recorded, Responder, leaks, now_unix};
+use llm_api_proxy::mitm::generate_ca;
+use serde_json::{Value, json};
+
+const PASSPHRASE: &str = "m45-e2e-vault-passphrase";
+const SESSION: &str = "m45-session";
+
+/// One executor credential to seal: its name, vault service, kind, secret
+/// (a static key or an OAuth access token) and the host it is released to.
+struct Sealed {
+    name: &'static str,
+    service: &'static str,
+    kind: ServiceCredentialKind,
+    secret: &'static str,
+    host: &'static str,
+}
+
+const STRIPE_WRITE_KEY: &str = "rk_live_M45+WRITE/stripe-executor=1";
+const QUICKBOOKS_WRITE_TOKEN: &str = "qbo-M45+WRITE/quickbooks-executor=4";
+const XERO_WRITE_TOKEN: &str = "xero-M45+WRITE/xero-executor=5";
+const HUBSPOT_WRITE_TOKEN: &str = "pat-na1-M45+WRITE/hubspot-executor=2";
+const WEBFLOW_WRITE_TOKEN: &str = "wf_M45+WRITE/webflow-executor=3";
+
+/// Sets the process environment the in-process server (and the `ah` it
+/// starts) runs with, and restores it when dropped. The tests of this file
+/// are `serial(env)`.
+struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
+
+impl EnvGuard {
+    fn set(vars: Vec<(&'static str, Option<OsString>)>) -> Self {
+        let mut previous = Vec::new();
+        for (name, value) in vars {
+            previous.push((name, std::env::var_os(name)));
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..) {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    mock: MockSaas,
+    log: PathBuf,
+    state: AppState,
+    _env: EnvGuard,
+}
+
+impl Fixture {
+    fn note(&self, text: &str) {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.log)
+        {
+            let _ = writeln!(file, "{text}");
+        }
+    }
+
+    /// The requests the mock received for `method target`.
+    fn requests(&self, method: &str, target: &str) -> Vec<Recorded> {
+        self.mock
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == method && request.target == target)
+            .collect()
+    }
+}
+
+/// The `ah` under test, with the production `ah-mcp-connector` beside it: the
+/// setup script builds it into the same target directory, and a built-in
+/// connector's server is found only beside `ah` (decision S).
+fn ah_with_the_connector_beside_it() -> PathBuf {
+    let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    let connector = ah_test_paths::require_workspace_binary("ah-mcp-connector");
+    let beside = ah.with_file_name("ah-mcp-connector");
+    assert_eq!(
+        std::fs::canonicalize(&connector).ok(),
+        std::fs::canonicalize(&beside).ok(),
+        "the setup script's ah-mcp-connector ({}) must be the one beside the ah under test ({})",
+        connector.display(),
+        beside.display()
+    );
+    ah
+}
+
+/// The fixture: a home under the home filesystem (which the sandbox shows;
+/// its `/tmp` is private) whose vault holds `sealed`, the mock SaaS API
+/// answering for `hosts` as `responder` says, and a server that knows the
+/// session. The connector is the built-in one: nothing is installed.
+async fn fixture(name: &str, sealed: &[Sealed], hosts: &[&str], responder: Responder) -> Fixture {
+    let ah = ah_with_the_connector_beside_it();
+    let base = std::env::var_os("AH_TEST_TMPDIR_BASE")
+        .or_else(|| std::env::var_os("HOME"))
+        .expect("a home filesystem for sandbox fixtures");
+    let tmp = tempfile::Builder::new().prefix(".m45-").tempdir_in(base).expect("fixture dir");
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/ah-report/connector-builtin-approved-call");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+    let log = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+
+    let home = tmp.path().join("h");
+    let workspace = tmp.path().join("workspace");
+    for dir in [&home, &workspace] {
+        std::fs::create_dir_all(dir).expect("fixture dirs");
+    }
+    std::fs::write(home.join("config.toml"), "").expect("an empty config");
+
+    let root = generate_ca("M4/M5 approved-execution test root").expect("test root");
+    let mock = MockSaas::start_with(&root, hosts, responder).await;
+    let roots = tmp.path().join("upstream-roots.pem");
+    std::fs::write(&roots, &root.cert_pem).expect("write the test root");
+    let routes = hosts
+        .iter()
+        .map(|host| format!("{host}={}", mock.addr))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let proposals_dir = home.join("connector-proposals");
+    let env = EnvGuard::set(vec![
+        ("AH_HOME", Some(home.clone().into())),
+        ("AH_BIN", Some(ah.into())),
+        ("AH_VAULT_PASSPHRASE", Some(PASSPHRASE.into())),
+        (
+            "AH_CONNECTOR_BROKER_TEST_UPSTREAM_ROOTS_PEM_FILE",
+            Some(roots.clone().into()),
+        ),
+        (
+            "AH_CONNECTOR_BROKER_TEST_UPSTREAM_ROUTES",
+            Some(routes.into()),
+        ),
+        ("AH_DAEMON_DB_PATH", Some(home.join("daemon.sqlite").into())),
+        ("AH_LAUNCH_SECRETS_FD", None),
+        ("AH_LAUNCH_SECRETS_SOCKET", None),
+        ("AH_DAEMON_SOCKET", None),
+        ("AH_DAEMON_URL", None),
+        ("AH_SESSION_ID", None),
+        ("AH_THIRD_PARTY_GRANT", None),
+        // The executor alone sets it, from its plan; the test process must
+        // not hand one down.
+        (ah_extensions::approved_call::APPROVED_CALL_ENV, None),
+    ]);
+
+    // The executor credentials, sealed in the vault the server's `ah` opens.
+    let credentials = home.join("credentials");
+    Vault::open(&credentials).create(PASSPHRASE).expect("create the vault");
+    let config = CredentialsConfig {
+        storage_path: Some(credentials),
+        ..CredentialsConfig::default()
+    };
+    for credential in sealed {
+        let input = match credential.kind {
+            ServiceCredentialKind::OauthSubscription => ServiceCredentialInput::new(
+                credential.name.into(),
+                credential.service.into(),
+                ServiceCredentialKind::OauthSubscription,
+                json!({
+                    "schema": "ah.service_credential.oauth.v1",
+                    "access_token": credential.secret,
+                    "refresh_token": format!("refresh-{}", credential.name),
+                    "expires_at": now_unix() + 3600,
+                    "allowed_egress_hosts": [credential.host],
+                    // The broker binds a sign-in only with its provider's
+                    // token endpoint, where the connector service has one.
+                    "token_url": profile_for(credential.service)
+                        .map(|profile| profile.token_url.to_string())
+                        .unwrap_or_else(|| format!("https://{}/oauth/token", credential.host)),
+                    "client_id": "m45-client-id",
+                    "client_secret": null,
+                    "client_auth": "body",
+                    "scopes": [],
+                })
+                .to_string(),
+            ),
+            kind => {
+                let mut input = ServiceCredentialInput::new(
+                    credential.name.into(),
+                    credential.service.into(),
+                    kind,
+                    credential.secret.into(),
+                );
+                input.allowed_egress_hosts = vec![credential.host.into()];
+                input
+            }
+        };
+        add_service_credential(&config, input, Some(PASSPHRASE.into()), true, "added")
+            .unwrap_or_else(|error| panic!("seal {}: {error:#}", credential.name));
+    }
+
+    let config = ServerConfig {
+        database_path: ":memory:".to_string(),
+        connector_proposals_dir: Some(proposals_dir),
+        ..Default::default()
+    };
+    let state = DefaultServerDependencies::new_read_only(config)
+        .await
+        .expect("server")
+        .into_state();
+    let mut record = ah_local_db::SessionRecord::new(SESSION, "running", "2026-11-20T00:00:00Z");
+    record.workspace_path = Some(workspace.to_string_lossy().into_owned());
+    record.runtime_config = Some(json!({ "sandbox": { "mode": "dynamic" } }).to_string());
+    ah_local_db::SessionStore::for_database(&state.db, &ah_local_db::TenantContext::default())
+        .insert(&record)
+        .await
+        .expect("session row");
+
+    let fx = Fixture {
+        _tmp: tmp,
+        mock,
+        log,
+        state,
+        _env: env,
+    };
+    fx.note(&format!("{name}: fixture ready"));
+    fx
+}
+
+/// Hold `tool` of the built-in `extension` with `arguments`, as the gateway
+/// does, and approve it as the owner.
+async fn hold_and_approve(fx: &Fixture, extension: &str, tool: &str, arguments: Value) -> Proposal {
+    let (_, Json(response)) = create_proposal(
+        Extension(ah_local_db::TenantContext::default()),
+        State(fx.state.clone()),
+        Json(CreateProposalRequest {
+            extension: extension.to_string(),
+            tool: tool.to_string(),
+            arguments,
+            session_id: SESSION.to_string(),
+            supporting_documents: vec![],
+        }),
+    )
+    .await
+    .expect("held");
+    let held = response.proposal;
+    let dir = fx.state.config.connector_proposals_dir.clone().expect("a proposal dir");
+    let token = read_approver_token(&dir).expect("readable").expect("the approver token");
+    let mut headers = HeaderMap::new();
+    headers.insert(APPROVER_HEADER, token.parse().unwrap());
+    let Json(done) = approve_proposal(
+        Extension(ah_local_db::TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(fx.state.clone()),
+        headers,
+        AxumPath(held.id.clone()),
+        Some(Json(DecideProposalRequest { note: None })),
+    )
+    .await
+    .expect("approved");
+    fx.note(&format!(
+        "approved: {done:#?}\nmock requests: {:#?}",
+        fx.mock.requests()
+    ));
+    done
+}
+
+/// The write reached the provider once, with the executor's credential in
+/// bearer form, and no other secret.
+fn assert_one_write_with(fx: &Fixture, write: &[Recorded], secret: &str) {
+    let log = fx.log.display();
+    assert_eq!(write.len(), 1, "one write: {write:#?}; log: {log}");
+    assert_eq!(
+        write[0].authorization.as_deref(),
+        Some(format!("Bearer {secret}").as_str()),
+        "the executor's write credential, through the broker; log: {log}"
+    );
+}
+
+/// M4: approving a held `stripe.refunds.create` of the built-in
+/// `stripe-finance` executes it once through `create_refund`: the charge's
+/// currency is read, then the refund is posted with the proposal id as
+/// Stripe's `Idempotency-Key`, both with the executor's write key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_stripe_refund_runs_the_write_function_once() {
+    let responder: Responder = Arc::new(|method: &str, target: &str| match (method, target) {
+        ("GET", "/v1/charges/ch_m45") => (
+            200,
+            json!({"id": "ch_m45", "object": "charge", "currency": "usd", "amount": 10000})
+                .to_string(),
+        ),
+        ("POST", "/v1/refunds") => (
+            200,
+            json!({"id": "re_m45", "object": "refund", "status": "succeeded", "currency": "usd",
+                   "amount": 4200, "charge": "ch_m45"})
+            .to_string(),
+        ),
+        _ => (
+            404,
+            json!({"error": {"type": "invalid_request_error"}}).to_string(),
+        ),
+    });
+    let fx = fixture(
+        "approving_a_held_stripe_refund_runs_the_write_function_once",
+        &[Sealed {
+            name: "stripe-write-key",
+            service: "stripe",
+            kind: ServiceCredentialKind::ApiKey,
+            secret: STRIPE_WRITE_KEY,
+            host: "api.stripe.com",
+        }],
+        &["api.stripe.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "stripe-finance",
+        "stripe.refunds.create",
+        json!({"charge": "ch_m45", "amount_usd": 42, "reason": "requested_by_customer"}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+
+    let check = fx.requests("GET", "/v1/charges/ch_m45");
+    assert_one_write_with(&fx, &check, STRIPE_WRITE_KEY);
+    let refund = fx.requests("POST", "/v1/refunds");
+    assert_one_write_with(&fx, &refund, STRIPE_WRITE_KEY);
+    assert_eq!(
+        refund[0].header("idempotency-key").as_deref(),
+        Some(done.id.as_str()),
+        "the proposal id is Stripe's idempotency key; log: {log}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&refund[0].body),
+        "charge=ch_m45&amount=4200&reason=requested_by_customer",
+        "exactly the approved refund; log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        2,
+        "nothing else was sent; log: {log}"
+    );
+}
+
+/// The QuickBooks company of the tests.
+const REALM: &str = "9130357766900456";
+
+/// M4: approving a held `quickbooks.journal_entries.create` of the built-in
+/// `quickbooks-accounting` executes it once through `create_journal_entry`
+/// with the executor's `qbo-write-oauth` sign-in, the proposal id as
+/// Intuit's `requestid`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_quickbooks_journal_entry_runs_the_write_function_once() {
+    let entry_path = format!("/v3/company/{REALM}/journalentry");
+    let responder: Responder = {
+        let entry_path = entry_path.clone();
+        Arc::new(move |method: &str, target: &str| {
+            let path = target.split('?').next().unwrap_or_default();
+            if method == "POST" && path == entry_path {
+                (
+                    200,
+                    json!({"JournalEntry": {"Id": "227", "SyncToken": "0", "TxnDate": "2026-10-31",
+                           "TotalAmt": 150.25, "CurrencyRef": {"value": "USD"}, "Line": []},
+                           "time": "2026-11-01T09:00:00.000-07:00"})
+                    .to_string(),
+                )
+            } else {
+                (
+                    404,
+                    json!({"Fault": {"type": "ValidationFault"}}).to_string(),
+                )
+            }
+        })
+    };
+    let fx = fixture(
+        "approving_a_held_quickbooks_journal_entry_runs_the_write_function_once",
+        &[Sealed {
+            name: "qbo-write-oauth",
+            service: "quickbooks",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: QUICKBOOKS_WRITE_TOKEN,
+            host: "quickbooks.api.intuit.com",
+        }],
+        &["quickbooks.api.intuit.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "quickbooks-accounting",
+        "quickbooks.journal_entries.create",
+        json!({
+            "realm_id": REALM, "txn_date": "2026-10-31", "private_note": "Accrue October consulting",
+            "total_usd": 150.25,
+            "lines": [
+                {"posting_type": "Debit", "account_id": "39", "amount_usd": "150.25"},
+                {"posting_type": "Credit", "account_id": "44", "amount_usd": 150.25}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    let target = format!("{entry_path}?minorversion=75&requestid={}", done.id);
+    let post = fx.requests("POST", &target);
+    assert_one_write_with(&fx, &post, QUICKBOOKS_WRITE_TOKEN);
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "nothing else was sent, and the proposal id is the requestid: {:#?}; log: {log}",
+        fx.mock.requests()
+    );
+}
+
+/// M4: approving a held `xero.bills.create_draft` of the built-in
+/// `xero-accounting` executes it once through `create_draft_bill` with the
+/// executor's `xero-write-oauth` sign-in, the proposal id as Xero's
+/// `Idempotency-Key`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_xero_draft_bill_runs_the_write_function_once() {
+    let tenant = "70784a63-d24b-46a9-a4db-0e70a274b056";
+    let responder: Responder = Arc::new(|method: &str, target: &str| {
+        match (method, target) {
+        ("PUT", "/api.xro/2.0/Invoices") => (
+            200,
+            json!({"Id": "2c9d4a3e-0000-4000-8000-000000000010", "Status": "OK",
+                   "Invoices": [{"Type": "ACCPAY", "InvoiceID": "0032f627-6b8a-4e8a-8b5c-2ab4e6f0a7c2",
+                                 "Status": "DRAFT", "CurrencyCode": "USD", "LineAmountTypes": "Inclusive",
+                                 "Total": 1250.0,
+                                 "Contact": {"ContactID": "c6c7b870-bb4d-489a-921e-2f0ee4192ff9"}}]})
+            .to_string(),
+        ),
+        _ => (404, json!({"Message": "not found"}).to_string()),
+    }
+    });
+    let fx = fixture(
+        "approving_a_held_xero_draft_bill_runs_the_write_function_once",
+        &[Sealed {
+            name: "xero-write-oauth",
+            service: "xero",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: XERO_WRITE_TOKEN,
+            host: "api.xero.com",
+        }],
+        &["api.xero.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "xero-accounting",
+        "xero.bills.create_draft",
+        json!({
+            "tenant_id": tenant, "contact_id": "c6c7b870-bb4d-489a-921e-2f0ee4192ff9",
+            "date": "2026-10-15", "due_date": "2026-10-29", "reference": "RPT445-1", "total_usd": 1250,
+            "line_items": [
+                {"description": "October retainer", "amount_usd": 1000, "account_code": "400"},
+                {"description": "Media buy", "amount_usd": "250.00", "account_code": "400"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    let put = fx.requests("PUT", "/api.xro/2.0/Invoices");
+    assert_one_write_with(&fx, &put, XERO_WRITE_TOKEN);
+    assert_eq!(
+        put[0].header("idempotency-key").as_deref(),
+        Some(done.id.as_str()),
+        "the proposal id is Xero's idempotency key; log: {log}"
+    );
+    assert_eq!(
+        put[0].header("xero-tenant-id").as_deref(),
+        Some(tenant),
+        "log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "nothing else was sent; log: {log}"
+    );
+}
+
+/// M5: approving a held `hubspot.deals.update_stage` of the built-in
+/// `hubspot-crm` executes it once through `update_deal_stage` with the
+/// executor's write token. HubSpot takes no idempotency key, so none is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_hubspot_stage_change_runs_the_write_function_once() {
+    let responder: Responder = Arc::new(|method: &str, target: &str| match (method, target) {
+        ("PATCH", "/crm/v3/objects/deals/4451") => (
+            200,
+            json!({"id": "4451", "properties": {"dealstage": "closedwon", "dealname": "Renewal"}})
+                .to_string(),
+        ),
+        _ => (404, json!({"status": "error"}).to_string()),
+    });
+    let fx = fixture(
+        "approving_a_held_hubspot_stage_change_runs_the_write_function_once",
+        &[Sealed {
+            name: "hubspot-write-oauth",
+            service: "hubspot",
+            kind: ServiceCredentialKind::OauthSubscription,
+            secret: HUBSPOT_WRITE_TOKEN,
+            host: "api.hubapi.com",
+        }],
+        &["api.hubapi.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "hubspot-crm",
+        "hubspot.deals.update_stage",
+        json!({"deal_id": "4451", "stage_id": "closedwon"}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    let patch = fx.requests("PATCH", "/crm/v3/objects/deals/4451");
+    assert_one_write_with(&fx, &patch, HUBSPOT_WRITE_TOKEN);
+    let body: Value = serde_json::from_slice(&patch[0].body).unwrap_or(Value::Null);
+    assert_eq!(
+        body,
+        json!({"properties": {"dealstage": "closedwon"}}),
+        "log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "nothing else was sent; log: {log}"
+    );
+}
+
+/// M5: approving a held `webflow.items.publish` of the built-in
+/// `cms-social-publisher` executes it once through `webflow_publish` with the
+/// executor's Webflow token; the connector's other executor credentials are
+/// bound too (a call needs every one it declares) and reach no provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_webflow_publication_runs_the_write_function_once() {
+    let responder: Responder = Arc::new(|method: &str, target: &str| match (method, target) {
+        ("POST", "/v2/collections/6501f2b8a8d6c1e5d0a1b2c3/items/publish") => (
+            202,
+            json!({"publishedItemIds": ["6501f3c0b9e7d2f6e1b2c3d6"]}).to_string(),
+        ),
+        _ => (404, json!({"message": "not found"}).to_string()),
+    });
+    let fx = fixture(
+        "approving_a_held_webflow_publication_runs_the_write_function_once",
+        &[
+            Sealed {
+                name: "wordpress-com-write-oauth",
+                service: "wordpress-com",
+                kind: ServiceCredentialKind::OauthSubscription,
+                secret: "wpcom-M45-unused",
+                host: "public-api.wordpress.com",
+            },
+            Sealed {
+                name: "webflow-write-token",
+                service: "webflow",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: WEBFLOW_WRITE_TOKEN,
+                host: "api.webflow.com",
+            },
+            Sealed {
+                name: "x-write-oauth",
+                service: "x",
+                kind: ServiceCredentialKind::OauthSubscription,
+                secret: "x-M45-unused",
+                host: "api.x.com",
+            },
+            Sealed {
+                name: "linkedin-write-oauth",
+                service: "linkedin",
+                kind: ServiceCredentialKind::OauthSubscription,
+                secret: "linkedin-M45-unused",
+                host: "api.linkedin.com",
+            },
+        ],
+        &["api.webflow.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let done = hold_and_approve(
+        &fx,
+        "cms-social-publisher",
+        "webflow.items.publish",
+        json!({"collection_id": "6501f2b8a8d6c1e5d0a1b2c3", "item_ids": ["6501f3c0b9e7d2f6e1b2c3d6"]}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    let publish = fx.requests(
+        "POST",
+        "/v2/collections/6501f2b8a8d6c1e5d0a1b2c3/items/publish",
+    );
+    assert_one_write_with(&fx, &publish, WEBFLOW_WRITE_TOKEN);
+    let body: Value = serde_json::from_slice(&publish[0].body).unwrap_or(Value::Null);
+    assert_eq!(
+        body,
+        json!({"itemIds": ["6501f3c0b9e7d2f6e1b2c3d6"]}),
+        "log: {log}"
+    );
+    for request in fx.mock.requests() {
+        for unused in ["wpcom-M45-unused", "x-M45-unused", "linkedin-M45-unused"] {
+            assert!(
+                !leaks(&request.raw, unused),
+                "{unused} reached Webflow; log: {log}"
+            );
+        }
+    }
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "nothing else was sent; log: {log}"
+    );
+}

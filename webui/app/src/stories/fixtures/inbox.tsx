@@ -104,6 +104,8 @@ export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): Inbox
       return at === null ? null : (items()[at] ?? null);
     },
     degraded: () => [],
+    // Every session's wait is known: no indexing line.
+    completeness: () => ({ backfill: null, unknown: 0 }),
     itemFor,
     position: () => {
       const at = current();

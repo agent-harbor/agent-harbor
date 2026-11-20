@@ -1143,6 +1143,29 @@ fn plan_connectors(
                         presence,
                     });
                 }
+                // The write-scoped credentials only the server's executor of
+                // an approved call uses (`specs/Department-SaaS-Connectors.md`,
+                // "The executor's write credential"): hinted so the operator
+                // seals them too, never part of what a session needs.
+                for credential in &manifest.executor_credentials {
+                    let command = credential_add_command(credential);
+                    match context
+                        .credentials
+                        .presence(&credential.name, credential.service.as_deref())
+                    {
+                        CredentialPresence::Present => {}
+                        CredentialPresence::Missing => hints.push(format!(
+                            "connector '{name}' runs approved calls with executor credential \
+                             '{}': {command}",
+                            credential.name
+                        )),
+                        CredentialPresence::Unknown(reason) => hints.push(format!(
+                            "connector '{name}' runs approved calls with executor credential \
+                             '{}' ({reason}); once a vault exists: {command}",
+                            credential.name
+                        )),
+                    }
+                }
                 plans.push(ConnectorPlan {
                     name: name.to_string(),
                     enabled: true,

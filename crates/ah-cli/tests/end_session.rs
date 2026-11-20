@@ -358,6 +358,7 @@ async fn host_mode_end_session_keeps_the_workspace() {
             credential_projection: None,
             output_files: Vec::new(),
             prompt_snapshot: None,
+            session_deadline_unix: None,
         },
     )
     .await;

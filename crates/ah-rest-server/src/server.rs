@@ -1481,6 +1481,16 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // GET /feedback-kit.css, /feedback-kit.md - the feedback kit's
+            // stylesheet and its reference (Agent-Feedback.md § The feedback kit)
+            .route(
+                "/feedback-kit.css",
+                get(handlers::feedback::serve_feedback_kit_css),
+            )
+            .route(
+                "/feedback-kit.md",
+                get(handlers::feedback::serve_feedback_kit_md),
+            )
             // GET /feedback-deliveries?channel= - the feedback feed of one of
             // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
             .route(
@@ -2352,6 +2362,11 @@ impl Server {
             .route(
                 "/sessions/:id/recording/history",
                 get(handlers::recording_rpc::recording_history),
+            )
+            // TDP-AREQ7: the terminal at a moment, from the nearest keyframe.
+            .route(
+                "/sessions/:id/recording/keyframes",
+                get(handlers::recording_rpc::recording_keyframes),
             )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
@@ -4830,10 +4845,7 @@ fn usage_summary_routes() -> Router<AppState> {
             "/sessions/:id/usage-summary",
             get(handlers::usage_summary::get_usage_summary),
         )
-        .route(
-            "/sessions/:id/usage-summary/stream",
-            get(handlers::usage_summary::stream_usage_summary),
-        )
+        .route("/sessions/:id/watch", get(handlers::watch::watch_session))
 }
 
 /// The operator-initiated account switch, relative to `/api/v1`

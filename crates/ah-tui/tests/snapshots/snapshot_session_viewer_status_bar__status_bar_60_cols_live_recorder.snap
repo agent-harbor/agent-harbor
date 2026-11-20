@@ -2,4 +2,4 @@
 source: crates/ah-tui/tests/snapshot_session_viewer_status_bar.rs
 expression: status_row(&narrow_live_recording())
 ---
- 3 halts • 5 changes · 412 MB            Ctrl+6 AH commands
+ ? All shortcuts    3 halts • 5 changes    AH TUI  Ctrl+6 …

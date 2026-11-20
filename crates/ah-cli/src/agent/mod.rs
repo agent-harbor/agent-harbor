@@ -14,6 +14,10 @@ pub mod cloud_image_task_backend;
 pub mod cloud_vm_session_launcher;
 pub mod command;
 pub mod command_dispatch_worker;
+// Department SaaS Connectors M7d: the session's connector egress broker.
+// Unix-only because the broker is (`llm_api_proxy::connector_broker`).
+#[cfg(unix)]
+pub mod connector_broker_launch;
 pub mod crash_recovery;
 pub mod credential_selection;
 pub mod data_source_grant;

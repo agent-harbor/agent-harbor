@@ -12,12 +12,15 @@
 //! `specs/Department-SaaS-Connectors.md` § Extension Manifest Schema). Any
 //! other argument is refused, so no flag can redirect a connector or change
 //! its network path; that comes only from the environment
-//! ([`crate::HttpClientConfig::from_env`]).
+//! ([`crate::HttpClientConfig::from_env`]). Whether the process may execute an
+//! approved write also comes from the environment, which the approved-call
+//! executor sets and a manifest cannot ([`crate::approved`]).
 
 use std::ffi::OsString;
 
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
+use crate::approved::ApprovedCall;
 use crate::handler::AccessMode;
 use crate::http::{HttpClientConfig, HttpConfigError};
 use crate::registry::{self, ConnectorContext};
@@ -52,6 +55,13 @@ pub enum CliError {
     /// The environment's network configuration is unusable.
     #[error(transparent)]
     Config(#[from] HttpConfigError),
+    /// The approved call the environment names is malformed
+    /// ([`crate::APPROVED_CALL_ENV`]).
+    #[error("{}: {reason}", crate::APPROVED_CALL_ENV)]
+    ApprovedCall {
+        /// What is wrong with it.
+        reason: String,
+    },
     /// Serving failed.
     #[error(transparent)]
     Serve(#[from] ServeError),
@@ -63,7 +73,7 @@ impl CliError {
     pub fn exit_code(&self) -> u8 {
         match self {
             CliError::Usage(_) | CliError::UnknownConnector { .. } => 2,
-            CliError::Config(_) | CliError::Serve(_) => 1,
+            CliError::Config(_) | CliError::ApprovedCall { .. } | CliError::Serve(_) => 1,
         }
     }
 }
@@ -120,14 +130,25 @@ where
     Ok(Invocation { connector, mode })
 }
 
+/// The approved call [`crate::APPROVED_CALL_ENV`] names in the process
+/// environment, for [`run`].
+pub fn approved_call_from_env() -> Result<Option<ApprovedCall>, CliError> {
+    ApprovedCall::from_env().map_err(|error| CliError::ApprovedCall {
+        reason: error.to_string(),
+    })
+}
+
 /// Parse `args`, build the connector with the network configuration
-/// `http`, and serve MCP on `input`/`output` until end of input.
+/// `http`, and serve MCP on `input`/`output` until end of input. `approved`
+/// is the approved call the process may execute, when the approved-call
+/// executor started it ([`approved_call_from_env`]).
 ///
 /// Nothing is written to `output` unless the server starts, so an MCP client
 /// never reads a non-protocol line.
 pub async fn run<I, R, W>(
     args: I,
     http: HttpClientConfig,
+    approved: Option<ApprovedCall>,
     input: R,
     output: W,
 ) -> Result<(), CliError>
@@ -147,7 +168,10 @@ where
             known: registry::connector_names(),
         }
     })?;
-    McpServer::new(handler)?.serve(input, output).await?;
+    McpServer::new(handler)?
+        .with_approved_call(approved)
+        .serve(input, output)
+        .await?;
     Ok(())
 }
 

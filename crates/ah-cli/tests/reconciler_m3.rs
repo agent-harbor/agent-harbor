@@ -1668,6 +1668,91 @@ async fn a_session_past_its_deadline_is_ended_on_its_executor() {
     assert_eq!(ends[0].verb, "end_session");
 }
 
+/// Batch K2c-2 (Executor-Enrollment §3.1.1, D5 and D8): a hosted session past
+/// its hard deadline (placed plus the maximum session lifetime) is ended on
+/// its executor whether or not it has a `session_instance` lease. A session
+/// placed on a managed host has none, and before K2c-2 the reaper ended only
+/// sessions that had one, so a guest-mode host's guest outlived the session
+/// until the host's own deadline sweep. One `EndSession` however many passes
+/// see it; a session within its deadline is not ended.
+#[tokio::test]
+async fn a_hosted_session_past_its_deadline_is_ended_without_a_lease() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let cloud = MockCloud::new("aws-ec2");
+    let tenant = ah_local_db::TenantContext::default();
+    let mut config = config();
+    config.max_session_lifetime = Duration::from_secs(3_600);
+    // Placed two hours ago (past its one-hour lifetime), and placed just now.
+    let placements = [
+        (
+            "session-old",
+            chrono::Utc::now() - chrono::Duration::hours(2),
+        ),
+        ("session-new", chrono::Utc::now()),
+    ];
+    for (session_id, placed_at) in placements {
+        let mut record: ah_local_db::SessionRecord = placed_session_record(session_id);
+        record.status = "completed".to_string();
+        ah_local_db::SessionStore::new(&pool, &tenant)
+            .insert(&record)
+            .await
+            .expect("session");
+        ah_local_db::HostedExecutorAssignmentStore::new(&pool)
+            .assign(ah_local_db::NewHostedExecutorAssignment {
+                session_id,
+                org_id: tenant.org_id().as_ref(),
+                team_id: None,
+                executor_id: "managed-host",
+                executor_session_id: session_id,
+                command_id: &format!("launch-{session_id}"),
+                request_payload: r#"{"method":"heartbeat","executor_id":"x"}"#,
+            })
+            .await
+            .expect("assign");
+        sqlx::query("UPDATE hosted_executor_assignments SET assigned_at = ? WHERE session_id = ?")
+            .bind(placed_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .bind(session_id)
+            .execute(&pool)
+            .await
+            .expect("backdate the placement");
+    }
+    let mut ended = Vec::new();
+    for _ in 0..2 {
+        let r = reconciler(
+            pool.clone(),
+            cloud.clone(),
+            StubLiveness::new(&[]),
+            config.clone(),
+        );
+        ended.extend(r.reconcile_once().await.sessions_ended_at_deadline);
+    }
+    assert_eq!(
+        ended,
+        vec!["session-old".to_string()],
+        "ended once, by the first pass"
+    );
+    let commands = ah_local_db::CommandStore::new(&pool);
+    let mut ends = Vec::new();
+    while let Some(command) = commands
+        .claim_next_for(
+            "gw",
+            &[ah_local_db::OwnedExecutor::untenanted("managed-host")],
+            60,
+        )
+        .await
+        .expect("claim")
+    {
+        ends.push(command);
+    }
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(
+        ends[0].command_id,
+        ah_local_db::end_session_command_id("session-old")
+    );
+    assert_eq!(ends[0].verb, "end_session");
+}
+
 fn placed_session_record(id: &str) -> ah_local_db::SessionRecord {
     ah_local_db::SessionRecord {
         id: id.to_string(),

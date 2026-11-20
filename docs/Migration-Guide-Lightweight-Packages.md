@@ -66,19 +66,15 @@ download the lightweight packages, or `agent-harbor-fs-nix_*` from the release.
 
 ### If You Used the Install Script
 
-The install script (`install.agent-harbor.com`) now installs lightweight packages by default.
-
-**Standard installation (lightweight):**
+The install script (`install.agent-harbor.com`) installs the lightweight packages from the APT, YUM,
+Arch and Alpine repositories:
 
 ```bash
 curl -fsSL https://install.agent-harbor.com | sh
 ```
 
-**For Nix bundler packages:**
-
-```bash
-curl -fsSL https://install.agent-harbor.com | sh -s -- --nix
-```
+It has no Nix option. On NixOS it prints how to enable the Agent Harbor NixOS module from the
+`agent-harbor/nixpkgs` fork, and installs nothing.
 
 ### If You Downloaded Packages Directly
 

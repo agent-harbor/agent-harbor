@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.agent-harbor.com/cache-backend.v1.schema.json",
   "title": "Cache Backend Protocol, version 1",
-  "description": "The cache algebra backend contract (specs/Named-Starting-Points.md, Cache algebra, The backend contract). One JSON request on a backend process's stdin, one JSON response on its stdout. Each operation's request and response is a definition below; a document is validated against the definition of its operation and direction. The root accepts any of them. describe reports schema_version, the revision of this version-1 schema (1).",
+  "description": "The cache algebra backend contract (specs/Named-Starting-Points.md, Cache algebra, The backend contract). One JSON request on a backend process's stdin, one JSON response on its stdout. Each operation's request and response is a definition below; a document is validated against the definition of its operation and direction. The root accepts any of them. describe reports schema_version, the revision of this version-1 schema (2: revision 2 adds contract's paths).",
   "anyOf": [
     {
       "$ref": "#/$defs/describe_request"
@@ -512,6 +512,33 @@
               "items": {
                 "$ref": "#/$defs/repository_id"
               }
+            },
+            "paths": {
+              "description": "Schema revision 2: keep, of one remaining repository, only what derives from these directories (a monorepo path subset) and, by Git's cone rule, the files directly in its root and in each directory leading to one. Sent only to a backend whose describe reports schema_version 2 or later.",
+              "type": "object",
+              "properties": {
+                "repository": {
+                  "$ref": "#/$defs/repository_id"
+                },
+                "keep": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^/\\\\\\u0000]+(/[^/\\\\\\u0000]+)*$",
+                    "not": {
+                      "pattern": "(^|/)(\\.|\\.\\.)(/|$)"
+                    }
+                  }
+                }
+              },
+              "required": [
+                "repository",
+                "keep"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [

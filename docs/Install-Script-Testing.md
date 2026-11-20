@@ -1,6 +1,6 @@
-# Install Script Testing Guide (M19)
+# Install Script Testing Guide
 
-This document describes how to test the `install.sh` script end-to-end using
+This document describes how to test the install script (`install/`, bundled by `scripts/bundle-install-script.sh`) end-to-end using
 temporary test repositories. This approach allows verifying that the install
 script works correctly with package repositories before deploying to production.
 
@@ -8,10 +8,10 @@ script works correctly with package repositories before deploying to production.
 
 The install script testing infrastructure consists of:
 
-1. **`scripts/install.sh`** - The main installation script that users run via `curl | sh`
+1. **`install/`**, bundled by **`scripts/bundle-install-script.sh`** - the installation script users run via `curl | sh`; the e2e test bundles it itself
 2. **`scripts/build-test-repos.sh`** - Builds unsigned test repositories from packages
 3. **`scripts/serve-test-repos.sh`** - Serves test repositories via HTTP
-4. **`scripts/verify-install-script-e2e.sh`** - Runs install.sh in containers and verifies it works
+4. **`scripts/verify-install-script-e2e.sh`** - Pipes the bundled script into `sh` in containers and verifies the install
 
 ## Quick Start
 
@@ -47,7 +47,7 @@ just build-test-repos
 # 2. Start the HTTP server in background
 just serve-test-repos-background
 
-# 3. Test install.sh on specific distros
+# 3. Test the install script on specific distros
 just verify-install-script-e2e ubuntu:24.04
 just verify-install-script-e2e fedora:41
 just verify-install-script-e2e archlinux:latest
@@ -62,7 +62,7 @@ just stop-test-repos-server
 
 ## Environment Variables for Testing
 
-The `install.sh` script supports several environment variables that allow
+The install script supports several environment variables that allow
 overriding the default repository URLs. This is used by the E2E tests to
 point to the local test repositories:
 
@@ -80,11 +80,10 @@ point to the local test repositories:
 # Start the test server
 ./scripts/serve-test-repos.sh -d dist/test-repos -p 8080 --background
 
-# Run install.sh with overridden URLs (add --yes to skip confirmations)
+# Run the installer with overridden URLs
 APT_REPO_URL=http://localhost:8080/apt \
 SKIP_GPG_CHECK=true \
-NO_CONFIRM=true \
-./scripts/install.sh
+bash install/install.sh --yes
 ```
 
 ## Repository Structure
@@ -113,7 +112,6 @@ dist/test-repos/
   arch/             # Arch Linux repository (unsigned)
     x86_64/
       agent-harbor.db.tar.gz
-  install.sh        # Copy of the install script
 ```
 
 ## Supported Distros
@@ -150,11 +148,10 @@ job that:
 1. Downloads built packages from the `build-linux-packages` job
 2. Builds unsigned test repositories
 3. Starts an HTTP server to serve the repos
-4. Tests `install.sh` on multiple distros
+4. Pipes the bundled install script into `sh` on each listed distro
 5. Reports success/failure
 
-**Note:** This job is currently disabled (`if: false`) and can be enabled
-once the infrastructure is stable.
+It runs only when `build-linux-packages` completes.
 
 ## Troubleshooting
 
@@ -192,7 +189,7 @@ ls -la dist/*.deb dist/*.rpm dist/*.apk dist/*.pkg.tar.zst
 The test repositories are unsigned. Make sure `SKIP_GPG_CHECK=true` is set:
 
 ```bash
-SKIP_GPG_CHECK=true ./scripts/install.sh
+SKIP_GPG_CHECK=true bash install/install.sh --yes
 ```
 
 ## Scripts Reference
@@ -230,7 +227,7 @@ Options:
 
 Options:
   --repo-url URL          Base URL for test repos (default: http://host.docker.internal:8080)
-  --install-script PATH   Path to install.sh
+  --install-script PATH   A bundled install script (default: bundle install/)
   --skip-webui            Skip webui smoke test
   --test-all              Test all supported distros
   -h, --help              Show help
@@ -238,13 +235,13 @@ Options:
 
 ## Just Targets Reference
 
-| Target                             | Description                      |
-| ---------------------------------- | -------------------------------- |
-| `build-test-repos`                 | Build unsigned test repositories |
-| `serve-test-repos`                 | Start HTTP server (foreground)   |
-| `serve-test-repos-background`      | Start HTTP server (background)   |
-| `stop-test-repos-server`           | Stop background server           |
-| `test-repos-server-status`         | Check server status              |
-| `verify-install-script-e2e DISTRO` | Test install.sh on a distro      |
-| `verify-install-script-e2e-all`    | Test install.sh on all distros   |
-| `test-install-script-e2e DISTRO`   | All-in-one E2E test              |
+| Target                             | Description                            |
+| ---------------------------------- | -------------------------------------- |
+| `build-test-repos`                 | Build unsigned test repositories       |
+| `serve-test-repos`                 | Start HTTP server (foreground)         |
+| `serve-test-repos-background`      | Start HTTP server (background)         |
+| `stop-test-repos-server`           | Stop background server                 |
+| `test-repos-server-status`         | Check server status                    |
+| `verify-install-script-e2e DISTRO` | Test the install script on a distro    |
+| `verify-install-script-e2e-all`    | Test the install script on all distros |
+| `test-install-script-e2e DISTRO`   | All-in-one E2E test                    |

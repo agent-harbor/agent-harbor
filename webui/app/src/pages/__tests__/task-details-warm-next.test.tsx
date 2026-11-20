@@ -73,6 +73,7 @@ function stubInbox(
     items: () => [],
     current: () => null,
     degraded: () => [],
+    completeness: () => ({ backfill: null, unknown: 0 }),
     itemFor: () => null,
     position: () => null,
     arrivedByNavigation: () => false,

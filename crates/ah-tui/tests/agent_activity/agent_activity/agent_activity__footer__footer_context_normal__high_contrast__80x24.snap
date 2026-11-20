@@ -26,5 +26,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║ 45% ctx • 0 halts prevented • 0 changes recorded · 0 MB                        ║
+║ ? All shortcuts    45% ctx • 0 halts prevented • 0 changes recorded · 0 MB     ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

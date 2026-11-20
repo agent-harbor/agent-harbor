@@ -201,6 +201,11 @@ pub enum KeyboardOperation {
     /// [`Self::ShowContextBreakdown`].
     ToggleContextSidebar,
 
+    /// Cycle the Agent Activity view's verbosity: Summary, Default, Detailed,
+    /// Everything (`specs/Activity-Feed-Presentation.md` AFP-AREQ4,
+    /// `keys:cycle-verbosity`). Default `Alt+V`, a key of that view only.
+    CycleVerbosity,
+
     /// Open the context breakdown popup (`specs/Session-Viewer-Status-Bar.md`
     /// SVSB-AREQ3) over either view of the live recorder. A follower of the
     /// leader only (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ3): default `c`.
@@ -413,6 +418,7 @@ impl KeyboardOperation {
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
+            KeyboardOperation::CycleVerbosity => "shortcut-cycle-verbosity",
             KeyboardOperation::ShowContextBreakdown => "shortcut-show-context-breakdown",
             KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
             KeyboardOperation::ShowVersionPopup => "shortcut-show-version-popup",
@@ -546,21 +552,22 @@ impl KeyboardOperation {
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
             KeyboardOperation::ToggleContextSidebar => "Toggle the context sidebar",
+            KeyboardOperation::CycleVerbosity => "Cycle the activity verbosity",
             KeyboardOperation::ShowContextBreakdown => "Show the context breakdown",
             KeyboardOperation::ShowCostBreakdown => "Show the session cost",
             KeyboardOperation::ShowVersionPopup => "Show the Agent Harbor versions",
             KeyboardOperation::ShowAccountPopup => "Show the session's account",
             KeyboardOperation::ToggleRealCost => "Show real cost",
             KeyboardOperation::ToggleAgentActivityUi => {
-                "Switch between native and Agent Activity UI"
+                "Switch between the agent's TUI and the AH TUI"
             }
             KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
             KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
             KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
             KeyboardOperation::OpenCommandPalette => "Show all commands",
             KeyboardOperation::SwitchToAhTui => "Switch to the AH TUI",
-            KeyboardOperation::InboxNext => "Show the next inbox item's session",
-            KeyboardOperation::InboxPrev => "Show the previous inbox item's session",
+            KeyboardOperation::InboxNext => "Next in inbox",
+            KeyboardOperation::InboxPrev => "Previous in inbox",
             KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
             KeyboardOperation::ScrollUpThreeLines => "Scroll the session view up three lines",
             KeyboardOperation::ScrollDownThreeLines => "Scroll the session view down three lines",
@@ -1070,6 +1077,8 @@ pub struct KeymapConfig {
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
     // Context Sidebar
     pub toggle_context_sidebar: Option<Vec<KeyMatcher>>,
+    // The Agent Activity view's verbosity (AFP-AREQ4)
+    pub cycle_verbosity: Option<Vec<KeyMatcher>>,
     // The context breakdown popup's follower (SVSB-AREQ3)
     pub show_context_breakdown: Option<Vec<KeyMatcher>>,
     // The cost popup and its checkbox (SVSB-AREQ6)
@@ -1530,6 +1539,10 @@ impl KeymapConfig {
                 KeyboardOperation::ToggleContextSidebar,
                 vec!["F2".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::CycleVerbosity,
+                vec!["Alt+V".to_string()],
+            ),
             // The live recorder leader's mnemonic followers
             // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ3): `c` the context
             // breakdown, `$` the session cost, `h` the command palette and `t`
@@ -1803,6 +1816,7 @@ impl KeymapConfig {
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
             KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
+            KeyboardOperation::CycleVerbosity => &self.cycle_verbosity,
             KeyboardOperation::ShowContextBreakdown => &self.show_context_breakdown,
             KeyboardOperation::ShowCostBreakdown => &self.show_cost_breakdown,
             KeyboardOperation::ShowVersionPopup => &self.show_version_popup,
@@ -2044,6 +2058,7 @@ impl KeymapConfig {
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar.clone().unwrap_or_default()
             }
+            KeyboardOperation::CycleVerbosity => self.cycle_verbosity.clone().unwrap_or_default(),
             KeyboardOperation::ShowContextBreakdown => {
                 self.show_context_breakdown.clone().unwrap_or_default()
             }
@@ -2241,6 +2256,7 @@ impl Default for KeymapConfig {
             open_repository_switcher: None,
             open_branch_switcher: None,
             toggle_context_sidebar: None,
+            cycle_verbosity: None,
             show_context_breakdown: None,
             show_cost_breakdown: None,
             show_version_popup: None,
@@ -2481,6 +2497,7 @@ impl Default for KeymapConfig {
                     KeyboardOperation::ToggleContextSidebar => {
                         config.toggle_context_sidebar = Some(matchers)
                     }
+                    KeyboardOperation::CycleVerbosity => config.cycle_verbosity = Some(matchers),
                     KeyboardOperation::ShowContextBreakdown => {
                         config.show_context_breakdown = Some(matchers)
                     }
@@ -2767,7 +2784,7 @@ pub fn status_bar_gutter_setting(
         .and_then(parse_status_bar_gutter)
 }
 
-/// The status row's templates and drop order, read from the **user**
+/// The status row's templates, drop order and tiers, read from the **user**
 /// configuration file alone like the other `tui.status-bar` keys
 /// ([`status_bar_cost_settings`]). A value of the wrong type is left out
 /// (the schema reports it); a template that does not parse is kept, so the
@@ -2791,6 +2808,20 @@ pub fn status_bar_layout(user_config: &toml::Value) -> crate::view::status_bar::
             .and_then(toml::Value::as_array)
             .map(|names| {
                 names.iter().filter_map(toml::Value::as_str).map(str::to_string).collect()
+            }),
+        tiers: section
+            .and_then(|section| section.get("tiers"))
+            .and_then(toml::Value::as_table)
+            .map(|table| {
+                table
+                    .iter()
+                    .filter_map(|(name, tier)| {
+                        let tier = tier.as_integer()?;
+                        ah_config_types::status_bar_template::parse_tier_entry(name, tier)
+                            .ok()
+                            .map(|tier| (name.clone(), tier))
+                    })
+                    .collect()
             }),
     }
 }
