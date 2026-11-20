@@ -40,11 +40,11 @@
     "deepseek-reasoner": "DeepSeek R1"
   },
   "rules": [
-    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku)-(\\d+)[-.](\\d{1,2})$", "name": "$1 $2.$3" },
-    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku)-(\\d+)$", "name": "$1 $2" },
-    { "family": "Claude", "match": "^claude-(\\d+)[-.](\\d{1,2})-(opus|sonnet|haiku)$", "name": "$3 $1.$2" },
-    { "family": "Claude", "match": "^claude-(\\d+)-(opus|sonnet|haiku)$", "name": "$2 $1" },
-    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku)$", "name": "$1" },
+    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku|fable)-(\\d+)[-.](\\d{1,2})$", "name": "$1 $2.$3" },
+    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku|fable)-(\\d+)$", "name": "$1 $2" },
+    { "family": "Claude", "match": "^claude-(\\d+)[-.](\\d{1,2})-(opus|sonnet|haiku|fable)$", "name": "$3 $1.$2" },
+    { "family": "Claude", "match": "^claude-(\\d+)-(opus|sonnet|haiku|fable)$", "name": "$2 $1" },
+    { "family": "Claude", "match": "^claude-(opus|sonnet|haiku|fable)$", "name": "$1" },
     { "family": "GPT", "match": "^gpt-(\\d+(?:\\.\\d+)?)(?:-(.+))?$", "name": "gpt $1 $2" },
     { "family": "OpenAI o-series", "match": "^(o\\d+(?:-[a-z]+)*)$", "name": "$1", "casing": "none" },
     { "family": "Gemini", "match": "^gemini-(.+)$", "name": "gemini $1" },

@@ -58,6 +58,11 @@ export interface ThoughtCardProps {
   linkSpans?: LinkSpan[];
   /** Invoked when a file link in the thought is opened. */
   onOpenFileLink?: OpenFileLinkHandler;
+  /**
+   * The text is the agent's message, not its reasoning: an agent row headed
+   * by the sender (the model's name), without the "thinking" label.
+   */
+  message?: boolean;
 }
 
 /**
@@ -288,10 +293,10 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
     <ActivityCard
       index={props.index}
       type="thought"
-      title="Thinking..."
+      title={props.message ? 'Message' : 'Thinking...'}
       senderName={props.senderName}
       senderTitle={props.senderTitle}
-      actionLabel="thinking"
+      actionLabel={props.message ? undefined : 'thinking'}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}

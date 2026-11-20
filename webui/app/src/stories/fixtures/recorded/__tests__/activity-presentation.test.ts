@@ -21,6 +21,7 @@ import {
   type ActivityRow,
   type Verbosity,
 } from '@agent-harbor/webui-shared/lib/activity-presentation';
+import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 import { RECORDED_FIXTURES, recordedEventsWithFileEdits } from '../index';
 
@@ -118,6 +119,30 @@ describe('afp_areq6 the presentation of the recorded sessions', () => {
       const rows = presentActivity(events, 1, { live: false });
       expect(rows.some(row => row.kind === 'technical')).toBe(false);
       expect(rows.length).toBeLessThan(presentActivity(events, 3, { live: false }).length);
+    });
+  }
+});
+
+/** Every row at any depth of `rows`. */
+function allRows(rows: readonly ActivityRow[]): ActivityRow[] {
+  return rows.flatMap(row => [row, ...allRows(row.members)]);
+}
+
+describe('afp_areq5 the agent messages and thoughts of the recordings', () => {
+  for (const recording of RECORDED_FIXTURES) {
+    const events = recordedEventsWithFileEdits(recording) as unknown as Array<
+      Record<string, unknown>
+    >;
+    it(`${recording.meta.name}: a message names its model, and only reasoning is a thought`, () => {
+      for (const level of LEVELS) {
+        const rows = allRows(presentActivity(events, level, { live: false }));
+        const messages = rows.filter(row => row.kind === 'event' && row.category === 'message');
+        expect(messages.length).toBeGreaterThan(0);
+        for (const row of messages) expect(modelDisplayName(row.model)).not.toBe('');
+        for (const row of rows.filter(r => r.kind === 'event' && r.category === 'thought')) {
+          expect(events[row.primary]?.['reasoning']).toBeTruthy();
+        }
+      }
     });
   }
 });

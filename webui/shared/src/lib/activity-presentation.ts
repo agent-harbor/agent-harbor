@@ -151,6 +151,12 @@ export interface ActivityRow {
   marker?: boolean;
   /** Level 3: the types of the source events (AREQ3b). */
   sources?: string[];
+  /**
+   * For the agent's messages and thoughts: the model that was serving the
+   * session then (the latest the events named), so the row's sender is the
+   * model by its name (AFP-AREQ5), as in the agent rows of the transcript.
+   */
+  model?: string;
 }
 
 export interface PresentOptions {
@@ -270,6 +276,39 @@ function eventFailed(event: AnyEvent): boolean {
   if (typeof code === 'number' && code !== 0 && code !== table.failure.noExitCode) return true;
   const output = str(event['tool_output']) || str(event['output']);
   return output !== '' && failurePatterns.some(re => re.test(output));
+}
+
+/** A model id an event names, when it names a real one (not `unknown`/`default`). */
+function namedModel(event: AnyEvent): string {
+  const real = (value: unknown) => {
+    const text = str(value).trim();
+    return text && !/^(?:unknown|default)$/i.test(text) ? text : '';
+  };
+  const own = real(event['model']);
+  if (own) return own;
+  if (str(event.type) === 'orchestration' && str(event['kind']) === 'model_selected') {
+    const payload = event['payload'];
+    if (payload && typeof payload === 'object') {
+      return real((payload as Record<string, unknown>)['model']);
+    }
+  }
+  return '';
+}
+
+/**
+ * The model serving the session at each event: the latest one an event named
+ * (an LLM request, a usage record, the agent's own report), else the first
+ * one the session names at all.
+ */
+function modelsAt(events: readonly AnyEvent[]): string[] {
+  const out: string[] = [];
+  let current = '';
+  for (const event of events) {
+    current = namedModel(event) || current;
+    out.push(current);
+  }
+  const first = out.find(Boolean) ?? '';
+  return out.map(model => model || first);
 }
 
 // =============================================================================
@@ -544,6 +583,7 @@ function factRow(
   level: LevelRule,
   runningCall: boolean,
   kind: ActivityRowKind,
+  models: readonly string[] = [],
 ): ActivityRow {
   const first = events[fact.events[0]!]!;
   const failed =
@@ -589,6 +629,7 @@ function factRow(
       row.title = fact.category === 'thought' ? 'Thinking' : firstLine(row.text);
       row.detail = fact.category === 'thought' ? firstLine(row.text) : '';
       row.clampLines = fact.category === 'thought' ? level.thoughtLines : null;
+      if (models[row.primary]) row.model = models[row.primary]!;
       break;
     case 'question':
       row.text = str(first['prompt']);
@@ -777,6 +818,7 @@ function factRows(
   level: LevelRule,
   live: boolean,
 ): ActivityRow[] {
+  const models = modelsAt(events);
   // A call is running when it has no result yet: its events include no tool_result
   // and no completed tool_execution. Only the session's last calls can be (live).
   const running = (fact: Fact) =>
@@ -805,7 +847,7 @@ function factRows(
       continue;
     }
     flush();
-    rows.push(factRow(fact, events, level, running(fact), 'event'));
+    rows.push(factRow(fact, events, level, running(fact), 'event', models));
   }
   flush();
   return rows;

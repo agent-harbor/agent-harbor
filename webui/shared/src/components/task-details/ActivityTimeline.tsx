@@ -425,7 +425,15 @@ function renderCardContent(
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>,
   onOpenFileLink?: OpenFileLinkHandler,
   questionsResolved?: boolean,
-  row: { index?: number; agentName?: string | undefined; agentModel?: string | undefined } = {},
+  row: {
+    index?: number;
+    agentName?: string | undefined;
+    agentModel?: string | undefined;
+    /** The presentation's row is the agent's message (AFP-AREQ5): an agent row, not a thought. */
+    message?: boolean;
+    /** The model serving the session at the row (the presentation's), the sender's name. */
+    model?: string | undefined;
+  } = {},
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   // The chat-style row: the agent's name heads its rows, and every other row
@@ -433,9 +441,11 @@ function renderCardContent(
   // sender is the model that produced the event when the event names one (a
   // sub-agent on another model), else the session's; its tooltip, the full id.
   const index = row.index;
-  const ownModel = modelDisplayName(card.model);
-  const sender = ownModel || row.agentName;
-  const senderTitle = ownModel ? card.model : row.agentModel;
+  const ownModel = modelDisplayName(card.model) || modelDisplayName(row.model);
+  const ownModelId = modelDisplayName(card.model) ? card.model : row.model;
+  // An agent message always names its sender: the model, else the agent.
+  const sender = ownModel || row.agentName || (row.message ? 'Agent' : undefined);
+  const senderTitle = ownModel ? ownModelId : row.agentModel;
   const content = card.content as Record<string, unknown>;
   const linkSpans = content['linkSpans'] as LinkSpan[] | undefined;
 
@@ -448,6 +458,7 @@ function renderCardContent(
         isDimmed,
         index,
       };
+      if (row.message) thoughtProps.message = true;
       if (sender !== undefined) thoughtProps.senderName = sender;
       if (senderTitle !== undefined) thoughtProps.senderTitle = senderTitle;
       if (linkSpans !== undefined) thoughtProps.linkSpans = linkSpans;
@@ -1170,7 +1181,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     const ariaLabel = () =>
       card
         ? generateCardAriaLabel(
-            card.type,
+            card.type === 'thought' && row?.category === 'message' ? 'message' : card.type,
             getCardSummary(card, props.questionsResolved),
             formatTimestamp(card.timestamp),
             index() + 1,
@@ -1184,6 +1195,15 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       if (row && (row.kind === 'group' || row.kind === 'summary')) return 'group';
       if (row?.kind === 'hidden') return 'hidden';
       if (row?.kind === 'technical') return 'technical';
+      // A thought is a one-line stub wherever its level clamps thoughts
+      // (AFP-AREQ5, adopted: "thinking as a one-line stub").
+      if (
+        row?.kind === 'event' &&
+        row.category === 'thought' &&
+        row.clampLines !== null &&
+        !showAll().has(item.key)
+      )
+        return 'compact';
       if (row && card?.type !== 'agent-question' && isClamped(row) && !showAll().has(item.key))
         return 'compact';
       if (card) return 'card';
@@ -1227,7 +1247,13 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               props.onAnswerQuestion ? handleAnswerQuestion : undefined,
               props.onOpenFileLink,
               props.questionsResolved,
-              { index: item.cardIndex, agentName: props.agentName, agentModel: props.agentModel },
+              {
+                index: item.cardIndex,
+                agentName: props.agentName,
+                agentModel: props.agentModel,
+                message: row?.category === 'message',
+                model: row?.model,
+              },
             ),
           );
         case 'plain':
