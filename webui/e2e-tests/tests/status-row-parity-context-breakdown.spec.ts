@@ -12,7 +12,7 @@
  * "Programmable Mock Server"):
  *
  * - Real: the SSR WebUI in a real browser, the page's REST client, the mock
- *   REST server's real usage-summary routes and its stream (the usage records
+ *   REST server's real usage-summary route and its watch stream (level=detail) (the usage records
  *   are the ones the Rust tests replay, as in `status-row-parity-cost-context`;
  *   the latest main request is `req_08`, and a later one pushed through
  *   `push-events` makes the server send a new frame), and the mock's captured

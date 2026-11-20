@@ -3826,11 +3826,11 @@
 
 ** AL55-hub: hub-side dead-account support
    :PROPERTIES:
-   :status: blocked
+   :status: planned
    :depends_on: AL39 AL40 AL55
-   :external_prereqs: the operator's assignment of ownership (escalated 2026-11-05); Open Question 31
+   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md); Open Question 30 (holder-gone-after value) to confirm
    :complexity: large
-   :owner: unassigned
+   :owner: hub-auth
    :END:
 
 *** Goal
@@ -3863,10 +3863,32 @@
 
 *** Spec Changes
     - =specs/Account-Limits-Dashboard.md= § "AL55-hub: hub-side dead-account
-      support (blocked)", Implementation Status (a ☐ row), Open Question 31
+      support", Implementation Status (a ☐ row), Open Question 31
       and Planned Changes 17 (2026-11-05). With the work: the REST API table
       (the forget routes, =accounts_forgotten=) and § "Which accounts the hub
       lists" (the tombstone rule); =specs/CLI/account-limits.md= (=forget=).
+
+*** Proposed code slices (for review; none starts before the spec is approved)
+    - =S1 registry status=: the daemon's roster sends an optional =status=;
+      =roster_union= keeps it; the hub stores it per device. Old daemons send
+      none. Tests: the union keeps status, and an old roster reads without it.
+    - =S2 holders and dead on reads=: keep each account's devices with their
+      =received_at_ms=; serve =holders= and =dead= on the list, the one-account
+      read and the SSE snapshot, via =dead_reasons= extended with
+      =no_live_holder=. Depends on S1. Tests: the shared vectors (extended for
+      =no_live_holder=) and a gone-device fixture.
+    - =S3 tombstone, forget and undo, audit=: migration =account_limit_forgotten=
+      on SQLite and PostgreSQL; =POST= and =DELETE= on =/forget=; the Option B
+      credential check (=403= for a device key, proxy token, executor and agent
+      token); =409 has_live_holder=; the =accounts_forgotten= event. Tests: every
+      refusal, the undo, a returning device relisting the account, and an audit
+      row per action. Depends on S2.
+    - =S4 surfaces=: =ah account-limits forget <ACCOUNT> [--undo]=, the WebUI
+      "Forget" with its named confirmation, and the daemon relay forwarding both
+      routes (AL40). Depends on S3.
+    - =S5 settings=: =credentials.account-limits.holder-gone-after= and
+      =dead-after= on the server. Their values are confirmed with OQ 30. Can
+      land with S2.
 
 *** Status
     Pending: the operator's assignment of ownership (escalated 2026-11-05;

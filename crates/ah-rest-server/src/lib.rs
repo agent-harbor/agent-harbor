@@ -245,6 +245,7 @@ pub mod usage_summary;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod wait_state;
+pub mod watch;
 pub mod webui_assets;
 /// The WebUI passkey of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2b):
 /// the sign-in mode, the relying party, the passkey store and the ceremony checks.
