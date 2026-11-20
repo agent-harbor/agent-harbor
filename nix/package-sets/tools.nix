@@ -1239,6 +1239,10 @@
           claude-code-acp-package
           claude-code-acp-alias
           codex-versions
+          # The prebuilt upstream codex at `codex-default`; nix/packages.nix
+          # bundles it in `ai-coding-agents` (operator decision C1 (a),
+          # 2026-11-20).
+          codex-default-package
           goose-versions
           goose-default-package
           opencode-versions

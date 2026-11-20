@@ -133,6 +133,38 @@
   - Do not disable Nix's automatic GC to get past the lock wait: these are
     shared hosts (shared agent instructions § Shared Build Hosts).
 
+* Resolution
+
+  Operator decision C1 (a), Zahary Karadjov, 2026-11-20: the release's macOS
+  build bundles upstream's prebuilt codex at 0.154.0 through
+  =mkCodexVersionEntry=, and =build-macos= sets an explicit
+  =timeout-minutes=. Landed on =agents=:
+
+  - =ai-coding-agents= (=nix/packages.nix=) takes
+    =config.legacyPackages.codex-default-package=, the prebuilt entry at
+    =codex-default= (0.154.0), instead of =pkgs.codex=. =nix/package-sets/tools.nix=
+    now exports =codex-default-package= from =legacyPackages=. The
+    =aarch64-darwin= derivation closure no longer contains =codex-0.128.0=;
+    its codex is =codex-0.154.0= from
+    =codex-aarch64-apple-darwin.tar.gz=, and its only Rust build input is
+    =codex-acp-0.13.0=, whose output =cache.nixos.org= serves.
+  - The same derivation serves every system, so the Nix-built Linux
+    =agent-harbor-ai-tools= and the =ai-tools= component also move to the
+    prebuilt 0.154.0. =codex-portable= (the lightweight Linux packages) still
+    repackages =pkgs.codex=; it is outside this decision.
+  - =build-macos= sets =timeout-minutes: 480=: the slowest passing run, 3 h
+    35 min (43882771512), plus headroom for a dev-shell rebuild.
+  - =tests/macos_release_codex_contract.py= (=just
+    test-macos-release-codex-contract=, run in =ci.yml=) pins both, by parsing
+    the workflow and =nix/packages.nix= and by evaluating the
+    =aarch64-darwin= bundle. Following =codex-default= keeps the bundle and
+    the dev shell on one codex; the test also requires =codex-default= to be
+    the decided 0.154.0, so a bump of the default (which moves with the
+    Windows pin) fails it until the released version is decided again.
+
+  Close this once a macOS release job has passed with the change; until then
+  nothing has run the prebuilt codex on the =m3= runners.
+
 * The dry run in progress (44756029326)
 
   Dry run 44756029326 (=agents= @ =30f52b915654=, created 2026-11-20
@@ -152,3 +184,6 @@
     the same pattern on the Docker amd64 job, a release job that passes only
     when a large derivation is substitutable; it records that release jobs
     cannot push to the binary cache.
+  - =2026-11-20-the-macos-app-bundles-a-codex-wrapper-that-execs-a-nix-store-path.org=:
+    found while making this change; the bundled =codex= is a Nix wrapper and
+    the bundle lacks =codex-code-mode-host=, with either codex.
