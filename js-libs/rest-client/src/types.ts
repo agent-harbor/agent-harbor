@@ -3699,6 +3699,20 @@ export interface ContractContraction {
   rebuiltArtifacts?: string[];
   /** Why repositories were removed; present exactly when one is */
   reason?: string;
+  /** A monorepo path subset the session is focused on (NSP6); focus-only */
+  focus?: ContractPathFocus;
+}
+
+/**
+ * The path subset of one remaining repository a contracted session is
+ * focused on. Focus-only in version 1 (NSP-AREQ11): the whole repository is
+ * still present, so nothing is isolated.
+ */
+export interface ContractPathFocus {
+  repository: string;
+  /** Path prefixes relative to the repository root, sorted and unique */
+  prefixes: string[];
+  isolation: 'focus-only';
 }
 
 /** An admitted execution contract (`sha256:` content-addressed). */
