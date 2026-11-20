@@ -390,6 +390,7 @@ expect:
     - `name` (string, optional; defaults to `modelId`)
     - `description` (string, optional)
     - Note: This exercises the unstable ACP model-selection fields; runners SHOULD require `acp.unstable: true` when present.
+  - `realTime` (boolean, default `false`): Replay the turn in real time. Off, the mock ACP agent streams a `session/prompt` turn's updates at once and answers, ignoring `relativeTime` / `baseTimeDelta`, which keeps scenario tests fast. On, it sends each update when the timeline schedules it and holds the turn until the last one, so a client sees a turn that runs for its declared time; a `session/cancel` during the turn ends it promptly with `stopReason: cancelled`.
 - **timeline[]** (unified event sequence):
 
 #### LLM Response Events (`llmResponse`)
