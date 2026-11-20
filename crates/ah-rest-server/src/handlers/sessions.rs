@@ -197,7 +197,7 @@ async fn org_level_session_authorized(
     };
 
     let session = require_tenant_session(state, tenant_ctx, session_id).await?;
-    let workspace_root = FsPath::new(session.session.workspace.mount_path.as_str());
+    let workspace_root = FsPath::new(crate::local_workspace::local_mount_path(&session.session));
     let project = claims.project_id.as_deref();
     let (role, authority) = state
         .grantee_resolver
@@ -1051,7 +1051,7 @@ fn seek_workspace_path(
         return Ok(recordings_dir.join(&session.id).join("seek").join(safe_snapshot_id));
     }
 
-    let workspace = PathBuf::from(&session.workspace.mount_path);
+    let workspace = PathBuf::from(crate::local_workspace::local_mount_path(session));
     if !workspace.is_absolute() {
         return Err(ServerError::BadRequest(format!(
             "session workspace '{}' is not absolute",
@@ -3504,6 +3504,7 @@ fn legacy_internal_session_from_summary_and_recorders(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -4741,6 +4742,7 @@ pub async fn create_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -5713,13 +5715,13 @@ pub async fn get_session(
     // addressable; clients deserializing a bare `Session` ignore the extra
     // `liveness` field (it is `#[serde(flatten)]`ed).
     // A session another machine's daemon registered names that daemon
-    // (`specs/Fleet-Observability.md` D6). Only such a session withholds
-    // anything (only `direct_sessions::runtime_config` sets `withheld`; the
-    // record's round trip keeps it), so no other session pays for the extra
-    // read. The origin
+    // (`specs/Fleet-Observability.md` D6). Only such a session is marked
+    // `registered_by_origin` (by its record, which only
+    // `direct_sessions::runtime_config` writes so; the record's round trip
+    // keeps it), so no other session pays for the extra read. The origin
     // is supplementary: a failed read leaves it out rather than failing the
     // whole answer.
-    let origin = if internal_session.session.withheld.is_empty() {
+    let origin = if !internal_session.session.registered_by_origin {
         None
     } else {
         use ah_local_db::models::SessionStore as DbSessionStore;
@@ -6235,6 +6237,7 @@ async fn create_hosted_session_branch(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        registered_by_origin: false,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -6618,8 +6621,10 @@ async fn create_session_branch_from_request(
     }
     let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
-    let workspace_path =
-        child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
+    let workspace_path = child_workspace_path(
+        crate::local_workspace::local_mount_path(&parent.session),
+        &child_session_id,
+    )?;
     let workspace_mount = workspace_path.to_string_lossy().to_string();
 
     // Until the child's session row exists, a failure leaves nothing behind:
@@ -6778,6 +6783,7 @@ async fn create_session_branch_from_request(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        registered_by_origin: false,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -9804,7 +9810,7 @@ fn git_worktree_workspace(session: &Session) -> ServerResult<PathBuf> {
         ));
     }
 
-    let workspace = PathBuf::from(&session.workspace.mount_path);
+    let workspace = PathBuf::from(crate::local_workspace::local_mount_path(session));
     if !workspace.is_absolute() {
         return Err(ServerError::BadRequest(format!(
             "session '{}' workspace '{}' is not absolute",
@@ -11795,7 +11801,7 @@ fn load_live_native_session_log_entries(session_id: &str, session: &Session) -> 
         return Vec::new();
     }
 
-    let workspace_path = FsPath::new(&session.workspace.mount_path);
+    let workspace_path = FsPath::new(crate::local_workspace::local_mount_path(session));
     live_codex_session_file_for_session(session_id, workspace_path)
         .and_then(|path| codex_native_session_log_entries(&path).ok())
         .unwrap_or_default()
@@ -14028,6 +14034,8 @@ async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
 /// (`?mode=observer`) is **output-only**: its input frames are dropped and
 /// never reach the agent, supporting multiple concurrent viewers where only the
 /// owner drives the terminal.
+// One argument per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_session_terminal(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
@@ -14035,11 +14043,15 @@ pub async fn stream_session_terminal(
     Path(session_id): Path<String>,
     Query(mut query): Query<TerminalWsQuery>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
+    login: Option<Extension<crate::hub_login::LoginRevoked>>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
     // The upgraded terminal socket is activity of the daemon hosting this
     // server for as long as it is open (`crate::request_activity`).
     let held = crate::request_activity::hold_upgraded(upgrade_activity);
+    // Opened with a hub user login's access token: the socket closes when the
+    // login is revoked (Hub-User-Login.md HUL-AREQ4).
+    let revoked = login.map(|Extension(revoked)| revoked);
     let auto = query.is_auto();
     let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
         Ok(session) => session,
@@ -14061,6 +14073,7 @@ pub async fn stream_session_terminal(
                         auto,
                         ws,
                         held,
+                        revoked,
                     )
                     .await
                 }
@@ -14129,18 +14142,20 @@ pub async fn stream_session_terminal(
             }
         };
         let relay_session = session_id.clone();
-        return Ok(ws.on_upgrade(move |mut socket| async move {
-            let _held = held;
-            if greet(&mut socket, &hello).await {
-                relay_terminal_ws_direct(
-                    socket,
-                    attached,
-                    &relay_session,
-                    can_inject,
-                    binary_framing,
-                )
-                .await;
-            }
+        return Ok(ws.on_upgrade(move |mut socket| {
+            crate::hub_login::until_login_revoked(revoked, async move {
+                let _held = held;
+                if greet(&mut socket, &hello).await {
+                    relay_terminal_ws_direct(
+                        socket,
+                        attached,
+                        &relay_session,
+                        can_inject,
+                        binary_framing,
+                    )
+                    .await;
+                }
+            })
         }));
     }
 
@@ -14159,18 +14174,20 @@ pub async fn stream_session_terminal(
         Ok(None) => {}
         Ok(Some(attached)) => {
             let relay_session = session_id.clone();
-            return Ok(ws.on_upgrade(move |mut socket| async move {
-                let _held = held;
-                if greet(&mut socket, &hello).await {
-                    relay_terminal_ws_remote(
-                        socket,
-                        attached,
-                        &relay_session,
-                        can_inject,
-                        binary_framing,
-                    )
-                    .await;
-                }
+            return Ok(ws.on_upgrade(move |mut socket| {
+                crate::hub_login::until_login_revoked(revoked, async move {
+                    let _held = held;
+                    if greet(&mut socket, &hello).await {
+                        relay_terminal_ws_remote(
+                            socket,
+                            attached,
+                            &relay_session,
+                            can_inject,
+                            binary_framing,
+                        )
+                        .await;
+                    }
+                })
             }));
         }
     }
@@ -14231,18 +14248,20 @@ pub async fn stream_session_terminal(
         false,
     );
 
-    Ok(ws.on_upgrade(move |mut socket| async move {
-        let _presence = presence;
-        let _held = held;
-        if !greet(&mut socket, &hello).await {
-            return;
-        }
-        if binary_framing {
-            relay_terminal_ws_binary(socket, controller, session_id, start, can_inject, resync)
-                .await;
-        } else {
-            relay_terminal_ws(socket, controller, session_id, start, can_inject, resync).await;
-        }
+    Ok(ws.on_upgrade(move |mut socket| {
+        crate::hub_login::until_login_revoked(revoked, async move {
+            let _presence = presence;
+            let _held = held;
+            if !greet(&mut socket, &hello).await {
+                return;
+            }
+            if binary_framing {
+                relay_terminal_ws_binary(socket, controller, session_id, start, can_inject, resync)
+                    .await;
+            } else {
+                relay_terminal_ws(socket, controller, session_id, start, can_inject, resync).await;
+            }
+        })
     }))
 }
 
@@ -17246,6 +17265,7 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
                 events: format!("/api/v1/sessions/{id}/events"),

@@ -29,6 +29,36 @@ pub trait CredentialRenewal: Send + Sync {
     async fn renew(&self, rejected: &AuthMethod) -> Result<AuthMethod, String>;
 }
 
+/// The words a renewal error (and a refusal to resolve a server) starts with
+/// when the user login the credential belonged to has **ended**: the hub
+/// revoked it, or it outlived the hub's lifetime (`specs/Hub-User-Login.md`
+/// HUL-AREQ4). The whole sentence is [`user_login_ended_message`].
+///
+/// Retrying cannot end that state, only a new `ah login` can, so a caller
+/// that sees it stops instead of retrying: the CLI exits with code 3, and the
+/// daemon's connection pool parks the server as `login_required`
+/// ([`is_user_login_ended`]).
+pub const USER_LOGIN_ENDED_PREFIX: &str = "user login for ";
+
+/// What follows the server's name in [`user_login_ended_message`].
+const USER_LOGIN_ENDED_INFIX: &str = " ended: run ah login --server ";
+
+/// The message for an ended user login of `server` (the name the user knows
+/// it by): `user login for <server> ended: run ah login --server <server>`
+/// (`specs/Hub-User-Login.md` HUL-AREQ4).
+pub fn user_login_ended_message(server: &str) -> String {
+    format!("{USER_LOGIN_ENDED_PREFIX}{server}{USER_LOGIN_ENDED_INFIX}{server}")
+}
+
+/// Whether `message` (a renewal error, or a line of an error chain) says the
+/// user login ended ([`user_login_ended_message`]). Matches the sentence
+/// anywhere in `message`, so a context prefix does not hide it.
+pub fn is_user_login_ended(message: &str) -> bool {
+    message
+        .find(USER_LOGIN_ENDED_PREFIX)
+        .is_some_and(|at| message[at..].contains(USER_LOGIN_ENDED_INFIX))
+}
+
 /// Authentication methods supported by the API
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum AuthMethod {
@@ -231,6 +261,25 @@ impl AuthConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hub-User-Login.md HUL-AREQ4: the ended-login sentence, recognised
+    /// behind a context prefix and not in a mere mention of a login.
+    #[test]
+    fn an_ended_user_login_is_recognised_by_its_sentence() {
+        let message = user_login_ended_message("hub");
+        assert_eq!(
+            message,
+            "user login for hub ended: run ah login --server hub"
+        );
+        assert!(is_user_login_ended(&message));
+        assert!(is_user_login_ended(&format!(
+            "Authentication error: {message}"
+        )));
+        assert!(!is_user_login_ended(
+            "the stored session for hub could not be renewed; run `ah login --server hub`"
+        ));
+        assert!(!is_user_login_ended("user login for hub is active"));
+    }
 
     /// Verifies that API key authentication correctly formats the Authorization header
     /// as "ApiKey <token>".

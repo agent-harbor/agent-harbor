@@ -678,8 +678,11 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
 
     let (session_id, _) = host.launch_detached(&mut log)?;
 
-    // Registered with the hub by the host's daemon, attributed to nothing but
-    // its agent and status: no working directory.
+    // Registered with the hub by the host's daemon, with its working
+    // directory: the registration reports it (`specs/Auto-Daemonization.md`
+    // AD-AREQ6, operator decision of 2026-11-18, which superseded the rule
+    // that a hub never learns it). The recording still does not carry it
+    // (`assert_hub_recording_equals_local`).
     let path = format!("/api/v1/sessions/{session_id}");
     let shown = wait_for_hub(
         &hub,
@@ -691,9 +694,11 @@ async fn direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hu
     )
     .await?;
     let work = host.work.to_string_lossy().to_string();
+    let canonical_work = std::fs::canonicalize(&host.work)?.to_string_lossy().to_string();
     ensure!(
-        !shown.to_string().contains(&work),
-        "the hub must not learn the session's working directory: {shown}"
+        [work.as_str(), canonical_work.as_str()]
+            .contains(&shown["workspace"]["mountPath"].as_str().unwrap_or_default()),
+        "the hub must show the working directory the registration reports: {shown}"
     );
 
     // From the other machine: list and show through --server.
@@ -1731,8 +1736,19 @@ const MODEL: &str = "claude-m20-test-model";
 const AGENT_VERSION: &str = "1.2.3";
 
 /// What a hub must never present as a direct session's own: the placeholders
-/// it used to fill the withheld fields with.
+/// it used to fill the fields it was not told with.
 const PLACEHOLDERS: [&str; 3] = ["/tmp/workspace", "Unknown task", "in_place"];
+
+/// The identified launch's prompt.
+const PROMPT: &str = "Find why checkout_test flakes and fix it";
+
+/// The host checkout's `origin`, with a credential in it that must never reach
+/// the hub, and what the hub is told instead.
+const ORIGIN_WITH_CREDENTIAL: &str =
+    "https://dev:ghp_m20fixturenotatoken@git.example.invalid/acme/storefront.git";
+const ORIGIN_STRIPPED: &str = "https://git.example.invalid/acme/storefront.git";
+/// The part of [`ORIGIN_WITH_CREDENTIAL`] no answer may carry.
+const CREDENTIAL: &str = "ghp_m20fixturenotatoken";
 
 /// The session `id` of a `session list --json` answer.
 fn listed_item(listed: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
@@ -1744,9 +1760,8 @@ fn listed_item(listed: &serde_json::Value, id: &str) -> Option<serde_json::Value
         .cloned()
 }
 
-/// `text` carries none of [`PLACEHOLDERS`] and not the session's working
-/// directory.
-fn ensure_no_placeholders(text: &str, work: &str, what: &str, log: &TestLog) -> Result<()> {
+/// `text` carries none of [`PLACEHOLDERS`] and not the `origin` credential.
+fn ensure_no_placeholders(text: &str, what: &str, log: &TestLog) -> Result<()> {
     for placeholder in PLACEHOLDERS {
         ensure!(
             !text.contains(placeholder),
@@ -1756,21 +1771,49 @@ fn ensure_no_placeholders(text: &str, work: &str, what: &str, log: &TestLog) -> 
         );
     }
     ensure!(
-        !text.contains(work),
-        "{what} must not carry the session's working directory: {text}; {}",
+        !text.contains(CREDENTIAL),
+        "{what} must not carry the origin's credential: {text}; {}",
         log.context()
     );
     Ok(())
 }
 
-/// The hub's record of a direct launch identifies it, read from another
-/// machine through `--server`: the host it runs on (as the host's daemon names
-/// it), the agent's version and model, and the operator's `--description`, with
-/// the withheld working directory, prompt and repository shown as withheld
-/// rather than as placeholders (`specs/Auto-Daemonization.md` § Daemon as local
-/// proxy item 6; `specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`).
-/// A launch with neither `--model` nor `--description` sends neither, and
-/// `show` says the model was not reported instead of printing an empty one.
+/// `session` (a `Session` as JSON) carries the launch's prompt, its working
+/// directory (one of `work`) and its repository, with nothing withheld.
+fn ensure_reported(
+    session: &serde_json::Value,
+    work: &[String],
+    head: &str,
+    what: &str,
+    log: &TestLog,
+) -> Result<()> {
+    let parsed: ah_rest_api_contract::Session = serde_json::from_value(session.clone())
+        .with_context(|| format!("{what} is a Session: {session}; {}", log.context()))?;
+    ensure!(
+        parsed.task.prompt == PROMPT
+            && work.contains(&parsed.workspace.mount_path)
+            && parsed.vcs.repo_url.as_deref() == Some(ORIGIN_STRIPPED)
+            && parsed.vcs.branch.as_deref() == Some("main")
+            && parsed.vcs.commit.as_deref() == Some(head)
+            && parsed.withheld.is_empty(),
+        "{what} must carry the prompt, the working directory {work:?} and the repository \
+         ({ORIGIN_STRIPPED}, main, {head}) with nothing withheld: {session}; {}",
+        log.context()
+    );
+    Ok(())
+}
+
+/// The hub's record of a direct launch identifies it and says what it is
+/// doing and where, read from another machine through `--server`: the host it
+/// runs on (as the host's daemon names it), the agent's version and model, the
+/// operator's `--description`, and — since the operator decision of
+/// 2026-11-18 (`specs/Auto-Daemonization.md` AD-AREQ6, "The fields should be
+/// uploaded to all hubs") — its prompt, working directory and repository,
+/// the checkout's `origin` URL without the credential it embeds
+/// (`specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`). A launch
+/// with neither `--model`, `--description` nor a prompt sends none of them:
+/// `show` says the model was not reported and the prompt was not disclosed,
+/// instead of printing an empty or invented one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() -> Result<()> {
     let mut log = TestLog::create(SUITE, "identified_on_the_hub")?;
@@ -1783,18 +1826,36 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
     let other = Machine::new(tmp.path(), "other", &mut log)?;
     other.add_server("hub", &hub, &mut log)?;
     let host_name = host.device_name();
-    let work = host.work.to_string_lossy().to_string();
+    git(
+        &host.work,
+        &["remote", "add", "origin", ORIGIN_WITH_CREDENTIAL],
+    )?;
+    let head = {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&host.work)
+            .reliable_output()?;
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    // The working directory as the launch names it, or as the host resolves it.
+    let work: Vec<String> = [host.work.clone(), std::fs::canonicalize(&host.work)?]
+        .iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
 
-    let (session_id, _) =
-        host.launch_detached_with(&["--description", DESCRIPTION, "--model", MODEL], &mut log)?;
+    let (session_id, _) = host.launch_detached_with(
+        &["--description", DESCRIPTION, "--model", MODEL, PROMPT],
+        &mut log,
+    )?;
     let path = format!("/api/v1/sessions/{session_id}");
     // The registration carries the identity as soon as the host's daemon knows
-    // it; the version arrives with the recorder's metadata, which may be a
-    // re-registration after the first.
+    // it; the version and the prompt arrive with the recorder's metadata,
+    // which may be a re-registration after the first.
     let identified = wait_for_hub(
         &hub,
         &path,
-        "the hub names the session's host, agent version, model and description",
+        "the hub names the session's host, agent version, model, description, prompt, working \
+         directory and repository",
         DEADLINE,
         &mut log,
         |body| {
@@ -1802,6 +1863,8 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
                 && body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION)
                 && body["agent"]["model"].as_str() == Some(MODEL)
                 && body["description"].as_str() == Some(DESCRIPTION)
+                && body["task"]["prompt"].as_str() == Some(PROMPT)
+                && body.get("withheld").is_none()
         },
     )
     .await;
@@ -1811,7 +1874,9 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
             hub_get(&hub, &path).await
         ));
     }
-    identified?;
+    let identified = identified?;
+    ensure_reported(&identified, &work, &head, "the hub's record", &log)?;
+    ensure_no_placeholders(&identified.to_string(), "the hub's record", &log)?;
 
     // `show --json` from the other machine.
     let shown = other.run(
@@ -1831,13 +1896,13 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
         shown_session["workspace"]["host"].as_str() == Some(host_name.as_str())
             && shown_session["description"].as_str() == Some(DESCRIPTION)
             && shown_session["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION)
-            && shown_session["agent"]["model"].as_str() == Some(MODEL)
-            && shown_session["task"]["prompt"].as_str() == Some(""),
-        "show --json --server must name the host, the description, the agent's version and \
-         model, and carry no prompt: {shown_text}; {}",
+            && shown_session["agent"]["model"].as_str() == Some(MODEL),
+        "show --json --server must name the host, the description and the agent's version and \
+         model: {shown_text}; {}",
         log.context()
     );
-    ensure_no_placeholders(&shown_text, &work, "show --json --server", &log)?;
+    ensure_reported(shown_session, &work, &head, "show --json --server", &log)?;
+    ensure_no_placeholders(&shown_text, "show --json --server", &log)?;
 
     // `show` (human) from the other machine.
     let shown = other.run(
@@ -1850,8 +1915,10 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
         format!("Host:      {host_name}\n"),
         format!("Description: {DESCRIPTION}\n"),
         format!("Agent:     claude {AGENT_VERSION} (model: {MODEL}, count: 1)\n"),
-        format!("Workspace: not disclosed by its host (runs on {host_name})\n"),
-        "Prompt:    not disclosed by its host\n".to_string(),
+        format!("Prompt:    {PROMPT}\n"),
+        format!("Repo:      {ORIGIN_STRIPPED}\n"),
+        "Branch:    main\n".to_string(),
+        format!("Commit:    {head}\n"),
     ] {
         ensure!(
             shown_text.contains(&line),
@@ -1859,7 +1926,19 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
             log.context()
         );
     }
-    ensure_no_placeholders(&shown_text, &work, "show --server", &log)?;
+    ensure!(
+        shown_text
+            .lines()
+            .any(|line| work.iter().any(|work| line.starts_with(&format!("Workspace: {work}")))),
+        "show --server must print the working directory {work:?}: {shown_text}; {}",
+        log.context()
+    );
+    ensure!(
+        !shown_text.contains("not disclosed"),
+        "show --server must not say a reported field was not disclosed: {shown_text}; {}",
+        log.context()
+    );
+    ensure_no_placeholders(&shown_text, "show --server", &log)?;
 
     // `list --json` and `list` from the other machine.
     let listed = other.run(&["--json", "session", "list", "--server", "hub"], &mut log)?;
@@ -1871,13 +1950,13 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
     ensure!(
         item["workspace"]["host"].as_str() == Some(host_name.as_str())
             && item["description"].as_str() == Some(DESCRIPTION)
-            && item["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION)
-            && item["task"]["prompt"].as_str() == Some(""),
-        "list --json --server must name the host, the description and the agent's version, and \
-         carry no prompt: {item}; {}",
+            && item["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
+        "list --json --server must name the host, the description and the agent's version: \
+         {item}; {}",
         log.context()
     );
-    ensure_no_placeholders(&item.to_string(), &work, "list --json --server", &log)?;
+    ensure_reported(&item, &work, &head, "list --json --server", &log)?;
+    ensure_no_placeholders(&item.to_string(), "list --json --server", &log)?;
     let listed = other.run(&["session", "list", "--server", "hub"], &mut log)?;
     let row = stdout(&listed)
         .lines()
@@ -1898,8 +1977,9 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
         log.context()
     );
 
-    // A launch that names neither a model nor a description: the hub learns
-    // neither, and says the model was not reported.
+    // A launch that names neither a model, a description nor a prompt: the
+    // hub learns none of them, says the model was not reported and the prompt
+    // not disclosed, and still learns where it runs.
     let (bare_id, _) = host.launch_detached(&mut log)?;
     let bare_path = format!("/api/v1/sessions/{bare_id}");
     let bare = wait_for_hub(
@@ -1912,8 +1992,15 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
     )
     .await?;
     ensure!(
-        bare.get("description").is_none() && bare["agent"]["model"].as_str() == Some(""),
-        "a launch without --description or --model must send neither: {bare}; {}",
+        bare.get("description").is_none()
+            && bare["agent"]["model"].as_str() == Some("")
+            && bare["task"]["prompt"].as_str() == Some("")
+            && bare["withheld"] == serde_json::json!(["prompt"])
+            && bare["workspace"]["mountPath"]
+                .as_str()
+                .is_some_and(|path| work.iter().any(|w| w == path)),
+        "a launch without --description, --model or a prompt must send none of them, and its \
+         working directory: {bare}; {}",
         log.context()
     );
     let shown = other.run(&["session", "show", &bare_id, "--server", "hub"], &mut log)?;
@@ -1921,12 +2008,13 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
     ensure!(
         shown_text.contains(&format!(
             "Agent:     claude {AGENT_VERSION} (model: not reported, count: 1)\n"
-        )) && !shown_text.contains("Description:"),
-        "show --server must say the model was not reported and print no description: \
-         {shown_text}; {}",
+        )) && shown_text.contains("Prompt:    not disclosed by its host\n")
+            && !shown_text.contains("Description:"),
+        "show --server must say the model was not reported and the prompt not disclosed, and \
+         print no description: {shown_text}; {}",
         log.context()
     );
-    ensure_no_placeholders(&shown_text, &work, "show --server of the bare launch", &log)?;
+    ensure_no_placeholders(&shown_text, "show --server of the bare launch", &log)?;
 
     end_sessions(
         &host,

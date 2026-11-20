@@ -186,12 +186,16 @@ fn person_credential_admits(
 /// Unix socket (APR-AREQ6): an entry naming a TCP upstream for it is refused,
 /// so its remote view is never served from a loopback port another local user
 /// could open directly.
+// Each argument is a separate concern of one proxied request (who, which
+// surface, the upgrade and what bounds its lifetime, where to forward).
+#[allow(clippy::too_many_arguments)]
 async fn proxy_scoped(
     tenant_ctx: &TenantContext,
     request_id: &str,
     approval: bool,
     ws: Option<WebSocketUpgrade>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
+    revoked: Option<crate::hub_login::LoginRevoked>,
     path: String,
     query: Option<String>,
 ) -> Response {
@@ -219,6 +223,7 @@ async fn proxy_scoped(
             Some(upgrade) => proxy_websocket(
                 upgrade,
                 crate::request_activity::hold_upgraded(upgrade_activity),
+                revoked,
                 authority,
                 path,
                 query,
@@ -335,6 +340,8 @@ async fn no_global_surface() -> Response {
 ///
 /// `load_entry` refuses traversal ids, so a `..`/`/`-bearing head can never
 /// match and simply resolves to `503`.
+// One argument per axum extractor.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_path(
     State(state): State<AppState>,
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -343,6 +350,7 @@ async fn proxy_path(
     headers: HeaderMap,
     ws: Option<WebSocketUpgrade>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
+    login: Option<Extension<crate::hub_login::LoginRevoked>>,
 ) -> Response {
     let (head, rest) = split_leading_segment(&path);
     // APR-AREQ6: an approval request's surface is the person's, whatever the
@@ -368,6 +376,7 @@ async fn proxy_path(
             approval,
             ws,
             upgrade_activity,
+            login.map(|Extension(revoked)| revoked),
             rest.to_string(),
             query,
         )
@@ -656,6 +665,7 @@ import UI from './app/ui.js';
 fn proxy_websocket(
     upgrade: WebSocketUpgrade,
     held: Option<crate::request_activity::ActivityToken>,
+    revoked: Option<crate::hub_login::LoginRevoked>,
     authority: String,
     path: String,
     query: Option<String>,
@@ -674,16 +684,20 @@ fn proxy_websocket(
     // noVNC speaks the bare RFB-over-WebSocket subprotocol historically
     // advertised as `binary`; websockify accepts a missing/!binary subprotocol
     // too, so we don't force one here and let the client negotiate.
-    upgrade.on_upgrade(move |socket| async move {
-        // Activity for as long as the relay runs (`crate::request_activity`).
-        let _held = held;
-        let relayed = match socket_path {
-            Some(path) => relay_websocket_over_unix(socket, &path, &upstream_url).await,
-            None => relay_websocket(socket, &upstream_url).await,
-        };
-        if let Err(err) = relayed {
-            debug!(%upstream_url, %err, "novnc proxy: websocket relay ended");
-        }
+    upgrade.on_upgrade(move |socket| {
+        // Closed when the hub user login it was opened with is revoked
+        // (Hub-User-Login.md HUL-AREQ4).
+        crate::hub_login::until_login_revoked(revoked, async move {
+            // Activity for as long as the relay runs (`crate::request_activity`).
+            let _held = held;
+            let relayed = match socket_path {
+                Some(path) => relay_websocket_over_unix(socket, &path, &upstream_url).await,
+                None => relay_websocket(socket, &upstream_url).await,
+            };
+            if let Err(err) = relayed {
+                debug!(%upstream_url, %err, "novnc proxy: websocket relay ended");
+            }
+        })
     })
 }
 

@@ -51,6 +51,7 @@ fn state_name(state: ConnectionState) -> &'static str {
         ConnectionState::Connecting => "connecting",
         ConnectionState::Online => "online",
         ConnectionState::Offline => "offline",
+        ConnectionState::LoginRequired => "login_required",
     }
 }
 

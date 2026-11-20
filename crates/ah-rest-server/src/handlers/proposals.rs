@@ -648,7 +648,8 @@ async fn session_workspace(
     // mount path `/tmp/workspace` (`models.rs`, as the executor also treats it):
     // that is no workspace, not a directory to write into.
     const PLACEHOLDER_MOUNT_PATH: &str = "/tmp/workspace";
-    let mount_path = session.session.workspace.mount_path.trim();
+    // A session another machine registered has no working directory here.
+    let mount_path = crate::local_workspace::local_mount_path(&session.session).trim();
     let workspace = PathBuf::from(mount_path);
     if mount_path == PLACEHOLDER_MOUNT_PATH || !workspace.is_absolute() || !workspace.is_dir() {
         return Err(ServerError::UnprocessableEntity(format!(

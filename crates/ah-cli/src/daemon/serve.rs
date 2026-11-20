@@ -185,6 +185,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let target_tokens_per_sec = resolve_target_tokens_per_sec(args.target_tokens_per_sec);
 
     let config = UnifiedServerConfig {
+        // `ah daemon serve` has no flag; `AH_DEVICE_CREDENTIALS` and the
+        // configuration still apply (`hub_login_settings`).
+        device_credentials: None,
         pid_file_path,
         control_sock_path,
         acp_sock_path,

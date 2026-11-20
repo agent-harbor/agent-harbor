@@ -38,6 +38,10 @@ ah-logging = { workspace = true }
 ah-notification-routing = { workspace = true }
 # `spawn::DetachedChild` is the shared reap-on-drop child handle.
 ah-proc-contain = { workspace = true }
+# `spawn::spawn_in_user_unit` reads `systemd-run`'s and `systemctl`'s output,
+# and `direct_upstream::repository_at` reads `git`'s, without
+# `Command::output` (#681).
+ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
@@ -131,9 +135,6 @@ tracing-subscriber = { workspace = true }
 ah-proc-inspect = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# `spawn::spawn_in_user_unit` reads `systemd-run`'s and `systemctl`'s output
-# without `Command::output` (#681).
-ah-process-output = { workspace = true }
 libc = { workspace = true }
 
 # `tests/detached_child_reaping.rs` asks which spawned pids are still children

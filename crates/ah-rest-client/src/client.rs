@@ -498,6 +498,15 @@ impl RestClient {
         self.get(path).await
     }
 
+    /// DELETE `path` with this client's credential and deserialize the JSON
+    /// answer (an empty `204` body reads as `null`, so `()` and
+    /// `Option<_>` accept it). The generic counterpart of
+    /// [`Self::get_json`], for callers that carry their own contract types
+    /// (`ah login sessions revoke`).
+    pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> RestClientResult<T> {
+        self.delete(path).await
+    }
+
     /// Open a Server-Sent Events stream at `path` on this client's own
     /// connection pool, authenticated (and renewed after a `401`) like every
     /// other request ([`crate::event_stream`]).

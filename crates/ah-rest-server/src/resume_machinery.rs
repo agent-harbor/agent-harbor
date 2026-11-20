@@ -124,7 +124,8 @@ impl ResumeContext {
         let software = internal.session.agent.agent.software;
         let agent_name = software.cli_arg().to_string();
         let agent_type = AgentType::for_software(software);
-        let workspace_path = PathBuf::from(&internal.session.workspace.mount_path);
+        let workspace_path =
+            PathBuf::from(crate::local_workspace::local_mount_path(&internal.session));
         let workspace_provider =
             workspace_provider_for_mode(&internal.session.workspace.snapshot_provider);
         Self {

@@ -209,12 +209,15 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// agent conducts with its replies (`20261114000100_email_correspondence`),
 /// and the write-gated connector proposals and their effect log
 /// (`20261113000900_connector_proposals`), which only a single-operator
-/// server keeps (a multi-tenant one answers `404` on every proposal route). The
-/// feed log itself has hosted
+/// server keeps (a multi-tenant one answers `404` on every proposal route), and
+/// the OSS hub's device-authorization grants and user logins
+/// (`20261118000100_hub_user_logins`) and the executors its device keys
+/// enrolled (`20261120000100_hub_user_login_links`), which only a single-user
+/// hub serves. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 39] = [
     "agents",
     "runtimes",
     "operations",
@@ -251,6 +254,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 36] = [
     "connector_proposal_effects",
     "email_threads",
     "email_thread_replies",
+    "hub_device_grants",
+    "hub_user_logins",
+    "hub_executor_devices",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5620,6 +5626,7 @@ impl DefaultServerDependencies {
             handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
+            login_revocations: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
             ui_auth,

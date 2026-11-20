@@ -10,11 +10,18 @@
 //! URL and the API key its `[servers.<name>]` catalog entry carries. The
 //! credential is then, in order:
 //!
-//! 1. the session `ah login` stored for that URL, renewed when it is known to
+//! 1. the **user login** `ah login` stored for that URL
+//!    (`specs/Hub-User-Login.md` HUL-AREQ2), renewed like a session; when the
+//!    hub ended it, resolving fails with
+//!    [`ah_rest_client::user_login_ended_message`] instead of falling back to
+//!    a device credential (HUL-AREQ4);
+//! 2. the session `ah login` stored for that URL, renewed when it is known to
 //!    be expired or the server refuses it
-//!    ([`crate::login::renewal::StoredSessionRenewal`]);
-//! 2. the catalog entry's API key (`Authorization: ApiKey`);
-//! 3. none.
+//!    ([`crate::login::renewal::StoredSessionRenewal`]): a hosted platform
+//!    session, or an OSS hub's device session, which that hub accepts outside
+//!    enrolment only while its `auth.device-credentials` allows (HUL-AREQ5);
+//! 3. the catalog entry's API key (`Authorization: ApiKey`);
+//! 4. none.
 //!
 //! An explicit credential (`--api-key`, `--bearer-token`, or their
 //! environment variables) is the caller's and wins over both; that precedence
@@ -201,6 +208,8 @@ pub fn resolve_server_access(value: &str, ctx: &ServerAccessContext) -> Result<S
                     api_key: None,
                     catalog_name: None,
                     fallback_urls: Vec::new(),
+                    user_login_mode: false,
+                    device_key_file: None,
                 }
             })
     } else {
@@ -208,14 +217,42 @@ pub fn resolve_server_access(value: &str, ctx: &ServerAccessContext) -> Result<S
     };
     let login_hint = target.catalog_name.clone().unwrap_or_else(|| target.url.clone());
 
-    let stored = ctx.credentials_dir.as_ref().and_then(|dir| {
+    let store = ctx.credentials_dir.as_ref().and_then(|dir| {
         match SessionStore::load(&SessionStore::path_in(dir)) {
-            Ok(store) => store.find_for_url(&target.url).cloned().map(|entry| (dir.clone(), entry)),
+            Ok(store) => Some((dir.clone(), store)),
             Err(error) => {
                 tracing::warn!("ignoring the unreadable session store: {error:#}");
                 None
             }
         }
+    });
+    if let Some((dir, login)) = store
+        .as_ref()
+        .and_then(|(dir, store)| Some((dir, store.user_login_for_url(&target.url)?)))
+    {
+        // HUL-AREQ4: an ended login is the answer. Falling back to the
+        // device session would run the call as the device, which is what
+        // the user's login replaced.
+        if !login.is_active() {
+            anyhow::bail!(ah_rest_client::user_login_ended_message(&login_hint));
+        }
+        let expired = login.session.is_effectively_expired(chrono::Utc::now().timestamp());
+        let renewal = Arc::new(StoredSessionRenewal::for_user_login(
+            login.session.server.clone(),
+            dir.clone(),
+            login_hint,
+        ));
+        return Ok(ServerAccess {
+            url: target.url,
+            fallback_urls: target.fallback_urls,
+            catalog_name: target.catalog_name,
+            method: AuthMethod::bearer(login.session.access_token.clone()),
+            renewal: Some(renewal),
+            renew_first: expired,
+        });
+    }
+    let stored = store.and_then(|(dir, store)| {
+        store.find_for_url(&target.url).cloned().map(|entry| (dir, entry))
     });
 
     let (method, renewal, renew_first) = match (stored, target.api_key.clone()) {
@@ -372,6 +409,49 @@ mod tests {
             assert!(error.contains("server 'hub'"), "{error}");
             assert!(!error.contains("127.0.0"), "{error}");
         }
+    }
+
+    /// Hub-User-Login.md HUL-AREQ2, HUL-AREQ4: a user login wins over the
+    /// device session of the same server; once it ended, resolving fails with
+    /// the ended-login sentence rather than falling back to the device.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_user_login_is_preferred_and_an_ended_one_is_refused() {
+        let fx = fixture(CATALOG);
+        let future = chrono::Utc::now().timestamp() + 3600;
+        store(&fx.ctx, "http://127.0.0.1:39999", future);
+        let path = SessionStore::path_in(fx.ctx.credentials_dir.as_ref().unwrap());
+        let login = |ended| crate::login::session::UserLogin {
+            session: SessionEntry {
+                server: "http://127.0.0.1:39999".to_string(),
+                access_token: "at-user".to_string(),
+                refresh_token: "ahul_x".to_string(),
+                access_token_expires_at: Some(future),
+                device_name: None,
+                kind: Some(SessionKind::User),
+            },
+            login_id: "login-1".to_string(),
+            user_id: None,
+            granted_at: 0,
+            ended,
+        };
+        SessionStore::update(&path, |store| store.upsert_user_login(login(None))).unwrap();
+        let access = resolve_server_access("hub", &fx.ctx).expect("resolved");
+        assert_eq!(access.method, AuthMethod::bearer("at-user"));
+        assert!(access.renewal.is_some() && !access.renew_first);
+
+        SessionStore::update(&path, |store| {
+            store.upsert_user_login(login(Some(crate::login::session::EndedLogin {
+                at: 1,
+                reason: "login_revoked".to_string(),
+            })))
+        })
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            resolve_server_access("hub", &fx.ctx).expect_err("ended")
+        );
+        assert_eq!(error, "user login for hub ended: run ah login --server hub");
     }
 
     #[test]

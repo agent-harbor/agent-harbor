@@ -166,6 +166,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         description: None,
         handle: None,
         withheld: Vec::new(),
+        registered_by_origin: false,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),
             events: format!("/api/v1/sessions/{}/events", session_id),

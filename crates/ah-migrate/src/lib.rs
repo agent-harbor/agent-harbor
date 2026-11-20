@@ -761,6 +761,17 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   follow-up, the outcome.
 /// * `email_thread_replies`: each reply, new until its summary is recorded.
 ///
+/// The user logins of an OSS single-user hub (Hub-User-Login.md HUL-AREQ3,
+/// HUL-AREQ4; migration `20261118000100_hub_user_logins`), which only a
+/// single-user hub serves (the device-authorization routes are not mounted on
+/// a multi-tenant server):
+///
+/// * `hub_device_grants`: each pending device-authorization grant;
+/// * `hub_user_logins`: each user login granted to a host;
+/// * `hub_executor_devices`: which device key enrolled which executor
+///   (migration `20261120000100_hub_user_login_links`), so revoking the
+///   executor revokes the logins granted to that device.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -768,7 +779,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 36] = [
+const UNSERVED_TENANT_TABLES: [&str; 39] = [
     "agents",
     "runtimes",
     "operations",
@@ -805,6 +816,9 @@ const UNSERVED_TENANT_TABLES: [&str; 36] = [
     "connector_proposal_effects",
     "email_threads",
     "email_thread_replies",
+    "hub_device_grants",
+    "hub_user_logins",
+    "hub_executor_devices",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

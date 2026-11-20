@@ -104,7 +104,7 @@ pub fn resume_launch_for(session: &Session) -> Result<Option<AgentLaunchConfig>,
             session.id
         ));
     }
-    let workspace = PathBuf::from(&session.workspace.mount_path);
+    let workspace = PathBuf::from(crate::local_workspace::local_mount_path(session));
     if !workspace.is_absolute() || !is_inside(&record.session_file_path, &workspace) {
         return Err(format!(
             "session {}'s seeded session file {} is not inside its workspace {}",
@@ -238,6 +238,7 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/child".to_string(),
                 events: "/api/v1/sessions/child/events".to_string(),

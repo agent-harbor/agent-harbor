@@ -403,8 +403,8 @@ async fn authorize(
     unit: SpendApprovalUnit,
 ) -> ServerResult<Approver> {
     let org_id = crate::spend_dispatch::session_tenant(session)?.org_id().as_str().to_string();
-    let workspace = (!session.workspace.mount_path.is_empty())
-        .then(|| std::path::Path::new(&session.workspace.mount_path));
+    let mount_path = crate::local_workspace::local_mount_path(session);
+    let workspace = (!mount_path.is_empty()).then(|| std::path::Path::new(mount_path));
     let org = crate::config::resolve_session_org_context(&state.db, &org_id, workspace)
         .await
         .map_err(|error| {

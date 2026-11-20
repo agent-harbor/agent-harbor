@@ -106,7 +106,7 @@ pub(crate) async fn complete_sign_in(
 /// the [`SessionStore`] and return the store's path and whether a session was
 /// replaced. No daemon poke: the daemon's own declared enrollment calls this
 /// path ([`exchange_and_store_session`]) and must not poke itself.
-fn store_session(
+pub(crate) fn store_session(
     server: &str,
     session: SessionResponse,
     device_name: String,
@@ -135,7 +135,7 @@ fn store_session(
 ///
 /// The key travels only in the `Authorization: ApiKey <key>` header of this one
 /// request. Errors never include the key or the response body verbatim.
-async fn exchange_api_key_for_session(
+pub(crate) async fn exchange_api_key_for_session(
     server: &str,
     api_key: &str,
     device_name: &str,

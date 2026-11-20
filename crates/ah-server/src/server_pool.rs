@@ -90,6 +90,11 @@ pub const DEFAULT_STREAM_PATH: &str = "/api/v1/metrics/tokens?scope=fleet";
 /// The health probe: the unauthenticated liveness endpoint of every server.
 pub const DEFAULT_PROBE_PATH: &str = "/api/v1/healthz";
 
+/// The `code` a hub answers a device credential with outside enrolment
+/// (`403 {"code": "user_login_required"}`, `specs/Hub-User-Login.md`
+/// HUL-AREQ1).
+const USER_LOGIN_REQUIRED_CODE: &str = "\"user_login_required\"";
+
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 // ---------------------------------------------------------------------------
@@ -385,6 +390,13 @@ pub enum ConnectionState {
     Online,
     /// The last attempt failed or the connection dropped; a retry is pending.
     Offline,
+    /// The user login this host holds for the server ended (revoked or
+    /// expired), or the server accepts only a user login and the host holds
+    /// none (`specs/Hub-User-Login.md` HUL-AREQ4). Nothing is sent to the
+    /// server and nothing is retried until the session store changes
+    /// ([`ServerConnectionPool::watch_credentials_file`]) or the daemon is
+    /// asked to reconcile ([`ServerConnectionPool::credentials_changed`]).
+    LoginRequired,
 }
 
 /// Why the last connection attempt failed or the last connection ended.
@@ -412,6 +424,11 @@ pub enum FailureKind {
     DeadlineExhausted,
     /// Every address refused the connection before the deadline ran out.
     AllAddressesRefused,
+    /// The server needs a user login this host does not hold any more
+    /// ([`ConnectionState::LoginRequired`]): its login was revoked or expired
+    /// (the renewal said so, [`ah_rest_client::is_user_login_ended`]), or the
+    /// server refused the device credential with `403 user_login_required`.
+    LoginRequired,
 }
 
 impl FailureKind {
@@ -539,6 +556,11 @@ struct PoolInner {
     events: broadcast::Sender<PoolEvent>,
     next_generation: AtomicU64,
     background: Mutex<Vec<JoinHandle<()>>>,
+    /// Bumped whenever the credentials a server resolves to may have changed
+    /// ([`ServerConnectionPool::credentials_changed`]): what a server parked
+    /// as [`ConnectionState::LoginRequired`] waits for instead of a retry
+    /// timer.
+    credentials_epoch: tokio::sync::watch::Sender<u64>,
 }
 
 struct Slot {
@@ -581,6 +603,7 @@ impl ServerConnectionPool {
                 events,
                 next_generation: AtomicU64::new(1),
                 background: Mutex::new(Vec::new()),
+                credentials_epoch: tokio::sync::watch::channel(0).0,
             }),
         }
     }
@@ -735,6 +758,45 @@ impl ServerConnectionPool {
         }
     }
 
+    /// The credentials servers resolve to may have changed (a new `ah login`,
+    /// an `ah logout`, a `ReconcileFleet` poke): every server parked as
+    /// [`ConnectionState::LoginRequired`] resolves its credential again and
+    /// reconnects (`specs/Hub-User-Login.md` HUL-AREQ4). Servers that are
+    /// online or retrying are not disturbed.
+    pub fn credentials_changed(&self) {
+        self.inner.credentials_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    /// Watch the session store at `path` (the file `ah login` writes) and
+    /// call [`Self::credentials_changed`] whenever it changes: its size or
+    /// modification time, read every
+    /// [`ServerPoolConfig::catalog_poll_interval`]. Only file metadata is
+    /// read; a server parked as `login_required` is asked nothing until the
+    /// file changes (HUL-AREQ4: "it watches the file").
+    ///
+    /// Must be called within a Tokio runtime.
+    pub fn watch_credentials_file(&self, path: PathBuf) {
+        let weak = Arc::downgrade(&self.inner);
+        let interval = self.inner.config.catalog_poll_interval;
+        let task = tokio::spawn(async move {
+            let stamp = |path: &PathBuf| {
+                std::fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok()))
+            };
+            let mut last = stamp(&path);
+            loop {
+                tokio::time::sleep(interval).await;
+                let now = stamp(&path);
+                if now != last {
+                    last = now;
+                    let Some(inner) = weak.upgrade() else { return };
+                    debug!(path = %path.display(), "the session store changed; servers waiting for a login resolve again");
+                    ServerConnectionPool { inner }.credentials_changed();
+                }
+            }
+        });
+        self.inner.background.lock().expect("background lock").push(task);
+    }
+
     /// Stop every connection and the catalog watch. The pool stays usable: a
     /// later [`Self::reconcile`] connects again.
     pub fn shutdown(&self) {
@@ -874,6 +936,46 @@ struct ClientCache {
     /// One client per address index and transport version. Every one shares
     /// the first client's renewal hook (see [`Self::client`]).
     clients: Vec<(usize, HttpVersionPreference, RestClient)>,
+    /// Raised by these clients' renewal hook when it reports that the user
+    /// login ended ([`LoginEndWatch`]); the connection then stops at once
+    /// ([`supervise`]). Replaced with the clients, so a raise of a discarded
+    /// client never stops the next connection.
+    login_ended: Arc<LoginEndedSignal>,
+}
+
+/// Raised when a request made through the pool's client learned that the
+/// user login ended (`specs/Hub-User-Login.md` HUL-AREQ4), so the connection
+/// stops handing the client out after the first such request instead of
+/// letting every caller find out on its own.
+#[derive(Default)]
+struct LoginEndedSignal {
+    /// `notify_one` keeps a permit, so a raise that comes before
+    /// [`supervise`] waits is not lost.
+    notify: tokio::sync::Notify,
+}
+
+/// The renewal hook the pool installs around the resolved one: the same
+/// renewal, which raises [`LoginEndedSignal`] when it fails because the user
+/// login ended ([`ah_rest_client::is_user_login_ended`]).
+struct LoginEndWatch {
+    renewal: Arc<dyn CredentialRenewal>,
+    signal: Arc<LoginEndedSignal>,
+}
+
+#[async_trait::async_trait]
+impl CredentialRenewal for LoginEndWatch {
+    async fn renew(
+        &self,
+        rejected: &ah_rest_client::AuthMethod,
+    ) -> Result<ah_rest_client::AuthMethod, String> {
+        let renewed = self.renewal.renew(rejected).await;
+        if let Err(message) = &renewed {
+            if ah_rest_client::is_user_login_ended(message) {
+                self.signal.notify.notify_one();
+            }
+        }
+        renewed
+    }
 }
 
 impl ClientCache {
@@ -882,6 +984,7 @@ impl ClientCache {
     fn reset(&mut self) {
         self.target = None;
         self.clients.clear();
+        self.login_ended = Arc::default();
     }
 
     /// The resolved target, resolving it when needed.
@@ -894,9 +997,16 @@ impl ClientCache {
         if let Some(target) = &self.target {
             return Ok(target.clone());
         }
-        let target = resolver
-            .resolve(name, entry)
-            .map_err(|message| Ending::new(FailureKind::Unresolved, message))?;
+        let target = resolver.resolve(name, entry).map_err(|message| {
+            // HUL-AREQ4: a login the store already knows has ended is not a
+            // resolution failure to retry; the server waits for a new login.
+            let kind = if ah_rest_client::is_user_login_ended(&message) {
+                FailureKind::LoginRequired
+            } else {
+                FailureKind::Unresolved
+            };
+            Ending::new(kind, message)
+        })?;
         self.target = Some(target.clone());
         Ok(target)
     }
@@ -934,9 +1044,13 @@ impl ClientCache {
                 let client =
                     RestClient::from_url(address, target.auth.clone()).map_err(unresolved)?;
                 match target.renewal.clone() {
-                    Some(renewal) => {
-                        client.with_credential_renewal_due(renewal, target.renew_first)
-                    }
+                    Some(renewal) => client.with_credential_renewal_due(
+                        Arc::new(LoginEndWatch {
+                            renewal,
+                            signal: Arc::clone(&self.login_ended),
+                        }),
+                        target.renew_first,
+                    ),
                     None => client,
                 }
             }
@@ -1025,6 +1139,12 @@ async fn run_connection(
     let mut state = AttemptState::new(&entry, &config);
     loop {
         let attempt = failures.saturating_add(1);
+        // Taken before the attempt, so a credential change made while it runs
+        // is not missed by a login wait after it.
+        let Some(mut credentials) = weak.upgrade().map(|inner| inner.credentials_epoch.subscribe())
+        else {
+            return;
+        };
         let alive = with_slot(&weak, &name, generation, |_, inner| {
             let _ = inner.events.send(PoolEvent::Attempt {
                 server: name.clone(),
@@ -1056,8 +1176,20 @@ async fn run_connection(
             // accepts and closes at once keeps backing off up to the cap.
             failures = 0;
         }
-        if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
+        if matches!(
+            ending.kind,
+            FailureKind::Rejected | FailureKind::Unresolved | FailureKind::LoginRequired
+        ) {
             state.clients.reset();
+        }
+        if ending.kind == FailureKind::LoginRequired {
+            // HUL-AREQ4: no retry loop and no backoff schedule. The server is
+            // parked, logged once, and asked nothing until the credentials
+            // change.
+            if !park_for_login(&weak, &name, generation, &ending, &mut credentials).await {
+                return;
+            }
+            continue;
         }
         if ending.kind.ends_the_connection() {
             // The address that was serving failed: the next connect tries `url` first.
@@ -1150,6 +1282,53 @@ async fn run_connection(
         }
         tokio::time::sleep(delay).await;
     }
+}
+
+/// Park server `name` as [`ConnectionState::LoginRequired`] after `ending`,
+/// then wait until the credentials change ([`PoolInner::credentials_epoch`]).
+/// The state change is logged once: a server that resolves again and is still
+/// without a login stays parked silently. Returns `false` when the pool or
+/// the slot is gone.
+async fn park_for_login(
+    weak: &Weak<PoolInner>,
+    name: &str,
+    generation: u64,
+    ending: &Ending,
+    credentials: &mut tokio::sync::watch::Receiver<u64>,
+) -> bool {
+    let error = ah_rest_api_contract::redaction::redact_secrets(&ending.message);
+    let alive = with_slot(weak, name, generation, |slot, inner| {
+        let was = slot.status.state;
+        slot.status.state = ConnectionState::LoginRequired;
+        slot.status.next_retry_ms = None;
+        slot.status.online_since = None;
+        slot.status.last_failure = Some(FailureKind::LoginRequired);
+        slot.status.last_error = Some(error.clone());
+        // Nothing may be sent with the dead credential, by any caller.
+        slot.client = None;
+        if was == ConnectionState::LoginRequired {
+            return;
+        }
+        warn!(
+            event = "upstream_server_login_required",
+            server = %name,
+            error = %error,
+            "upstream server needs a user login; nothing is sent to it until `ah login` stores one"
+        );
+        if was == ConnectionState::Online {
+            let _ = inner.events.send(PoolEvent::Presence {
+                server: name.to_string(),
+                online: false,
+            });
+            notify(inner, |observer| observer.presence_changed(name, false));
+        }
+    });
+    if !alive {
+        return false;
+    }
+    // Holds no strong handle to the pool: dropping the pool drops the
+    // sender, which ends the wait.
+    credentials.changed().await.is_ok()
 }
 
 /// A connection the walk opened: the address that answered, the client that
@@ -1413,11 +1592,24 @@ async fn connect_and_serve(
     // The streak, if any, ended with this connection.
     state.outage = Outage::default();
 
+    let login_ended = Arc::clone(&state.clients.login_ended);
     let reprobe = primary.map(|primary| FallbackReprobe {
         primary,
         selector: &mut state.selector,
     });
-    Some(supervise(weak, name, generation, config, &client, stream, reprobe).await)
+    Some(
+        supervise(
+            weak,
+            name,
+            generation,
+            config,
+            &client,
+            stream,
+            reprobe,
+            &login_ended,
+        )
+        .await,
+    )
 }
 
 /// Keep a connected server online until its stream fails, goes silent, or a
@@ -1430,6 +1622,7 @@ async fn connect_and_serve(
 /// selector's re-probe clock falls due. A healthy `url` ends the connection with
 /// [`Ended::Reprobe`]; a failed probe leaves the fallback serving and restarts
 /// the clock.
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     weak: &Weak<PoolInner>,
     name: &str,
@@ -1438,6 +1631,7 @@ async fn supervise(
     client: &RestClient,
     mut stream: Option<EventStream>,
     mut reprobe: Option<FallbackReprobe<'_>>,
+    login_ended: &LoginEndedSignal,
 ) -> (Ended, bool) {
     let connected_at = tokio::time::Instant::now();
     let mut stable = false;
@@ -1467,6 +1661,17 @@ async fn supervise(
             .and_then(|fallback| fallback.selector.next_reprobe())
             .map(tokio::time::Instant::from_std);
         tokio::select! {
+            // A request through this connection's client learned that the
+            // user login ended (HUL-AREQ4): stop handing the client out.
+            () = login_ended.notify.notified() => {
+                return (
+                    Ended::Failed(Ending::new(
+                        FailureKind::LoginRequired,
+                        ah_rest_client::user_login_ended_message(name),
+                    )),
+                    stable,
+                );
+            }
             item = next_item(&mut stream) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + config.stream_idle_timeout);
                 let now = chrono::Utc::now().to_rfc3339();
@@ -1587,7 +1792,17 @@ fn classify(err: &RestClientError, config: &ServerPoolConfig) -> Ending {
             FailureKind::Unreachable
         }
         RestClientError::Http(_) => FailureKind::Protocol,
+        RestClientError::Auth(message) if ah_rest_client::is_user_login_ended(message) => {
+            FailureKind::LoginRequired
+        }
         RestClientError::Auth(_) => FailureKind::Rejected,
+        // HUL-AREQ1: a hub that accepts only user logins refuses the device
+        // credential this host connected with; retrying cannot change that.
+        RestClientError::ServerError { status, details }
+            if status.as_u16() == 403 && details.detail.contains(USER_LOGIN_REQUIRED_CODE) =>
+        {
+            FailureKind::LoginRequired
+        }
         RestClientError::ServerError { status, .. } if matches!(status.as_u16(), 401 | 403) => {
             FailureKind::Rejected
         }

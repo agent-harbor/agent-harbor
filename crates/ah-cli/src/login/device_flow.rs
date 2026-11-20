@@ -77,6 +77,13 @@ pub struct DeviceTokenResponse {
     pub token_type: Option<String>,
     #[serde(default)]
     pub expires_in: Option<i64>,
+    /// The user the login runs as (an OSS hub's user login,
+    /// `specs/Hub-User-Login.md` HUL-AREQ3).
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// The login's id on an OSS hub (HUL-AREQ3).
+    #[serde(default)]
+    pub login_id: Option<String>,
 }
 
 /// The RFC 8628 §3.5 error body returned with HTTP 400 while polling.
@@ -140,7 +147,7 @@ pub async fn run_device_flow<R, S, F>(
     base_url: &str,
     device_name: Option<String>,
     reporter: &R,
-    mut sleep: S,
+    sleep: S,
 ) -> Result<DeviceTokenResponse>
 where
     R: DeviceFlowReporter,
@@ -148,7 +155,34 @@ where
     F: std::future::Future<Output = ()>,
 {
     // Unauthenticated client for the public device endpoints.
-    let client = RestClient::from_url(base_url, AuthConfig::default())?;
+    run_device_flow_as(
+        base_url,
+        AuthConfig::default(),
+        device_name,
+        reporter,
+        sleep,
+    )
+    .await
+}
+
+/// [`run_device_flow`] with the code requested under `auth`: an OSS hub
+/// accepts `POST /api/v1/auth/device/code` only from a device credential, so
+/// it can show the approver which enrolled machine asks
+/// (`specs/Hub-User-Login.md` HUL-AREQ3). The token poll carries no
+/// credential: the device code is it (RFC 8628 §3.4).
+pub async fn run_device_flow_as<R, S, F>(
+    base_url: &str,
+    auth: AuthConfig,
+    device_name: Option<String>,
+    reporter: &R,
+    mut sleep: S,
+) -> Result<DeviceTokenResponse>
+where
+    R: DeviceFlowReporter,
+    S: FnMut(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let client = RestClient::from_url(base_url, auth)?;
 
     let code: DeviceCodeResponse =
         client.post_json(DEVICE_CODE_PATH, &DeviceCodeRequest { device_name }).await?;

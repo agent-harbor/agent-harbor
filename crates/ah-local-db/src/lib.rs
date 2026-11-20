@@ -48,6 +48,7 @@ pub mod fork_sessions;
 pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
+pub mod hub_user_logins;
 pub mod image_gc_reconciliation;
 pub mod imported_sessions;
 pub mod inbound_email_nonces;
@@ -278,6 +279,13 @@ pub use ah_domain_types::delegated_agent::AuditLogEntry;
 pub use pending_drafts::{
     DRAFTS_DEFAULT_LIMIT, DRAFTS_MAX_LIMIT, DraftAttachment, DraftDecision, DraftStatus,
     ListDraftsFilter, NewPendingDraft, PendingDraft,
+};
+
+/// User logins of an OSS single-user hub (Hub-User-Login.md HUL-AREQ3,
+/// HUL-AREQ4).
+pub use hub_user_logins::{
+    DeviceGrant, DeviceGrantState, HubDeviceGrants, HubExecutorDevices, HubUserLogins,
+    NewDeviceGrant, NewUserLogin, UserLogin,
 };
 
 /// The passkeys people register to confirm themselves on a hosted deployment

@@ -113,7 +113,8 @@ pub(crate) async fn request_caller_authority(
         return caller_authority(tenant_ctx);
     };
 
-    let workspace_root = std::path::Path::new(session.session.workspace.mount_path.as_str());
+    let workspace_root =
+        std::path::Path::new(crate::local_workspace::local_mount_path(&session.session));
     // Prefer the session's own project; fall back to the principal's project
     // claim (mirrors `handlers::sharing::resolve_grantee`).
     let project = session.session.project_id.as_deref().or(claims.project_id.as_deref());

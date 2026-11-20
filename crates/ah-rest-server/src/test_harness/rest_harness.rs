@@ -54,6 +54,12 @@ pub struct RestHarness {
     /// The server's token issuer, so a test can mint a session capability
     /// token for a session it created, as the executor does for a launch.
     pub sdk_tokens: Arc<crate::sdk_auth::SdkTokenIssuer>,
+    /// The state the server was started with (shared handles: the same
+    /// database, registries and revocation registry the server uses), so a
+    /// test can mount another listener of the same server, as the ACP
+    /// gateway does (`crate::acp::transport::router`). Boxed in an `Arc` so
+    /// the harness stays small on a test's stack.
+    pub app_state: Arc<AppState>,
     server_handle: JoinHandle<()>,
 }
 
@@ -275,7 +281,12 @@ impl RestHarness {
             branch_maintenance_tracked_refs: Arc::new(Vec::new()),
             branch_maintenance_shutdown_tx: Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
-            enrollment_service: None,
+            // Executor enrolment is served only when the configuration
+            // enables it, with a test identity (as `MockServerDependencies`).
+            enrollment_service: config
+                .platform
+                .byo_executor_enabled
+                .then(|| crate::enrollment::EnrollmentService::new_for_tests(Arc::clone(&db))),
             sandbox_host_capacity: Arc::new(
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),
@@ -448,9 +459,11 @@ impl RestHarness {
             grantee_sso_gate: None,
             switch_os,
             daemon_channels: Default::default(),
+            login_revocations: Default::default(),
             session_presence: Default::default(),
         };
         crate::recording_summaries::start(&app_state);
+        let shared_state = Arc::new(app_state.clone());
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");
@@ -471,6 +484,7 @@ impl RestHarness {
             inbox,
             reconnect_window,
             sdk_tokens,
+            app_state: shared_state,
             server_handle,
         }
     }

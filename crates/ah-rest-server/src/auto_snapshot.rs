@@ -118,7 +118,9 @@ pub async fn create_snapshot(
         return Ok(None);
     }
 
-    if session.workspace.mount_path.is_empty() {
+    // A session another machine registered has no working directory here.
+    let mount_path = crate::local_workspace::local_mount_path(session);
+    if mount_path.is_empty() {
         warn!(
             session_id = %session.id,
             "Skipping auto snapshot because workspace path is missing"
@@ -126,7 +128,7 @@ pub async fn create_snapshot(
         return Ok(None);
     }
 
-    let workspace = PathBuf::from(&session.workspace.mount_path);
+    let workspace = PathBuf::from(mount_path);
     let previous_snapshot = {
         let guard = snapshot_state().lock().expect("snapshot state poisoned");
         guard.get(&session.id).and_then(|state| state.last_snapshot.clone())
@@ -140,7 +142,7 @@ pub async fn create_snapshot(
     };
 
     let label = build_label(session, event);
-    let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
+    let mut request = SnapshotRequest::from_workspace(mount_path);
     request.label = Some(label.clone());
     let Some(provider) = session_snapshot_provider(session) else {
         debug!(

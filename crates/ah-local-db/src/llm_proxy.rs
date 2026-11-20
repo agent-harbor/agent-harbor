@@ -89,6 +89,11 @@ pub struct NewProxyToken<'a> {
     /// space-separated ([`SERVICE_TOKEN_SCOPES`]); `""` for none and for
     /// every device token.
     pub scopes: &'a str,
+    /// The hub user login whose access token issued a device token
+    /// (`specs/Hub-User-Login.md` decision Q2): revoking that login revokes
+    /// the token (`crate::HubUserLogins::revoke_proxy_tokens`). `None` for a
+    /// token issued with any other credential, and for every service token.
+    pub login_id: Option<&'a str>,
 }
 
 /// The scope that lets a proxy service token post limit observations to
@@ -317,8 +322,8 @@ impl<'a> LlmProxyStore<'a> {
             self.pool,
             "INSERT INTO llm_proxy_tokens \
                (token_id, org_id, kind, token_sha256, device_id, label, user_id, created_at, \
-                expires_at) \
-             SELECT ?, ?, 'device', ?, ?, ?, ?, ?, ? \
+                expires_at, login_id) \
+             SELECT ?, ?, 'device', ?, ?, ?, ?, ?, ?, ? \
              WHERE NOT EXISTS (SELECT 1 FROM llm_proxy_revoked_devices \
                                WHERE org_id = ? AND device_id = ?)",
         )
@@ -332,6 +337,7 @@ impl<'a> LlmProxyStore<'a> {
             .bind(token.user_id)
             .bind(token.created_at)
             .bind(expires_at)
+            .bind(token.login_id)
             .bind(token.org_id)
             .bind(device_id)
             .execute(self.pool)

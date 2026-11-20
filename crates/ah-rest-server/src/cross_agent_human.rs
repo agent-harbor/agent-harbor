@@ -283,7 +283,8 @@ pub async fn handle_cross_agent_request(
     // for the reply-return delivery + its workspace root for org resolution).
     let requester = require_tenant_session(state, tenant_ctx, session_id).await?;
     let project = requester.session.project_id.clone();
-    let workspace_root_buf = PathBuf::from(requester.session.workspace.mount_path.clone());
+    let workspace_root_buf =
+        PathBuf::from(crate::local_workspace::local_mount_path(&requester.session));
 
     // The requester's task id, so task-DAG-peer resolution is scoped to its task
     // (its co-sessions) rather than every session the tenant can see.

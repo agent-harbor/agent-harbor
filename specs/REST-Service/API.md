@@ -1,7 +1,7 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
 <!-- cspell:words unenroll underutilization -->
-<!-- cspell:ignore Awork -->
+<!-- cspell:ignore Awork BCDF ahul -->
 
 ### Purpose
 
@@ -3269,7 +3269,7 @@ them identically:
   }
   ```
 
-  This is everything the server may learn of the session besides its events: the agent with its version and model, the authentication mode of its credentials, the name of the machine it runs on, the operator's description, its prompt, working directory and repository, the daemon that sends it, the status and the times. `prompt` is optional: the launch's task prompt, at most 64 KiB of UTF-8 (a longer one is cut at a character boundary and the cut is marked by `promptTruncated: true`). `workingDirectory` is optional: the session's working directory on its machine, an absolute path of at most 4096 bytes. `repo` is optional: `url` (the `origin` remote, with any user-info credentials stripped before it is sent), `branch` and `commit` (40 or 64 lowercase hex), each optional. A field the machine does not know is omitted; the server never infers one. Each is sent to every server the session registers with, whatever its trust level ([Hub-Trust.md](../Hub-Trust.md)), and is served only to callers whose user credentials may see the session ([Hub-User-Login.md](../Hub-User-Login.md) HUL-AREQ2). Like the agent's model, a re-registration that omits one keeps the stored value. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them. The model is the launch's (a model chosen after `--`, else `ah`'s `--model`) until the session's `model_selected` event reports the agent's own, which replaces it ([Auto-Daemonization.md](../Auto-Daemonization.md) § AHR streaming upstream, step 0). A launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+  This is everything the server may learn of the session besides its events: the agent with its version and model, the authentication mode of its credentials, the name of the machine it runs on, the operator's description, its prompt, working directory and repository, the daemon that sends it, the status and the times. `prompt` is optional: the launch's task prompt, at most 64 KiB of UTF-8 (a longer one is cut at a character boundary and the cut is marked by `promptTruncated: true`), with no C0 or C1 control character other than newline and tab (`400` names `prompt` otherwise; a daemon removes them before sending, so a CRLF line end arrives as LF). `workingDirectory` is optional: the session's working directory on its machine, an absolute path of at most 4096 bytes. `repo` is optional: `url` (the `origin` remote, with any user-info credentials stripped before it is sent), `branch` and `commit` (40 or 64 lowercase hex), each optional. A field the machine does not know is omitted; the server never infers one. Each is sent to every server the session registers with, whatever its trust level ([Hub-Trust.md](../Hub-Trust.md)), and is served only to callers whose user credentials may see the session ([Hub-User-Login.md](../Hub-User-Login.md) HUL-AREQ2). Like the agent's model, a re-registration that omits one keeps the stored value. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them. The model is the launch's (a model chosen after `--`, else `ah`'s `--model`) until the session's `model_selected` event reports the agent's own, which replaces it ([Auto-Daemonization.md](../Auto-Daemonization.md) § AHR streaming upstream, step 0). A launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
 
   `name` is optional: the session's name on its machine ([Session-Handles.md](../Session-Handles.md) SH-AREQ1), the launch's `--name` or the name its daemon generated, a slug of SH-AREQ2 (1–64 characters, `[a-z0-9]` then `[a-z0-9._-]`, at most one inner `@`). A refused name is named by its rule, never echoed; a daemon whose name would be refused omits it. `replace` is optional (default `false`, omitted when false): the launch passed `--replace`. The server claims the name in the host scope the registration names (`host`; this server's own device name when it names none or names one it drops as invalid), and never refuses a registration over a name (SH-AREQ5): with `replace` the handle moves to the registered session (the one that held it keeps it, superseded); without it, a name a live session of that host holds is not taken over and the session is given a generated name (`<adjective>-<noun>-<nn>`). A session without a `name` is given a generated one too. Only the first registration claims a handle: a re-registration never changes it. A child session (`<parent>.<suffix>` whose parent is a session of this server) gets no handle of its own; a dotted id whose head names no session is a session of its own and claims one. A registration claimed in this server's own host scope (one with no `host`) never takes a name over: its `replace` is ignored, so another machine's session cannot move the handle of one of this server's own sessions, and a held name gets it a generated one.
 
@@ -7598,6 +7598,9 @@ SHA-256 of a token; its value appears once, in the issue response.
 - `POST /api/v1/llm-proxy/devices/{device_id}/allow` (owner/operator) → `200`
   `{ "device_id", "revoked": false, ... }`. The device may be issued tokens
   again; its revoked tokens stay revoked.
+- A device token issued with a hub user login's access token
+  ([Hub-User-Login.md](../Hub-User-Login.md) decision Q2) is revoked when that
+  login ends (§ "Hub user login", "What ends a login").
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
   `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
 "scopes"?: ["account-limits:write", "llm-usage:write"] }` (no expiry and no scope by default;
@@ -7941,6 +7944,132 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
 
 - API Key: `Authorization: ApiKey <token>`
 - OIDC/JWT: `Authorization: Bearer <jwt>`
+
+#### Hub user login (OSS single-user hub)
+
+[Hub-User-Login.md](../Hub-User-Login.md) HUL-AREQ1..5. Mounted on a
+single-user, non-hosted server beside `POST /api/v1/auth/api-key/session`.
+Errors of these routes are JSON `{"code", "error", "message"}` (`code` and
+`error` equal) unless an RFC 8628 error is named.
+
+**Credential kinds.** A named key of `AH_API_KEYS_DIR` is a device key; the
+owner key (`AH_API_KEY` / `AH_API_KEY_FILE`, or the bootstrap-redeemed key) and
+`[auth.api_keys]` per-user keys are the user's. Every session token this hub
+mints carries `ah_scope`: `"device"` when exchanged for a device key (it also
+carries `ah_api_key`, the key's name), `"user"` otherwise. A token without
+`ah_scope` is a device session when it carries `ah_api_key`. A user login's
+access token also carries `ah_login` (the login id) and `ah_device` (the device
+key's name it was granted to).
+
+**The gate (`auth.device-credentials`).** A device credential may call only:
+`POST /api/v1/auth/api-key/session`, `POST /api/v1/auth/token`,
+`POST /api/v1/executors/self-enroll`, `POST /api/v1/executors/enroll`,
+`POST /api/v1/auth/device/code`, `POST /api/v1/auth/device/token`, and the
+public `GET` `healthz`, `readyz`, `version`, `openapi.json` (with or without
+the `/api/v1` prefix). Elsewhere: `legacy` accepts it; `warn` (the default)
+accepts it and adds `AH-Deprecation: user-login-required` to the response;
+`enrolment-only` answers `403 {"code": "user_login_required"}` with the same
+body for every endpoint. Set with `ah server start --device-credentials
+<policy>`, `AH_DEVICE_CREDENTIALS`, or `auth.device-credentials` in the
+configuration (`[auth] device-credentials` in the server TOML). A user
+login's access token is refused everywhere once the login is revoked
+(`401 login_revoked`) or past `auth.user-refresh-lifetime`
+(`401 login_expired`).
+
+**`POST /api/v1/auth/device/code`** — device credential (device key or device
+session); any other caller `403 device_credential_required`. Body (camelCase,
+optional): `{"deviceName": "<shown to the approver; default the key name>"}`.
+`200`:
+
+```json
+{
+  "device_code": "<43 chars, single use>",
+  "user_code": "BCDF-GHJK",
+  "verification_uri": "<base>/auth/device",
+  "verification_uri_complete": "<base>/auth/device?user_code=BCDF-GHJK",
+  "expires_in": 600,
+  "interval": 5
+}
+```
+
+`<base>` is the configured public URL, else `http://<Host>`; `/auth/device`
+is the WebUI's approval page. The user code is
+eight letters of RFC 8628 §6.1's consonant alphabet; it is matched ignoring
+case and separators.
+
+**`POST /api/v1/auth/device/token`** — no credential (the device code is it).
+Body `{"device_code": "...", "grant_type"?: "urn:ietf:params:oauth:grant-type:device_code"}`.
+`200` once, after approval:
+
+```json
+{
+  "access_token": "<JWT, 1 h>",
+  "refresh_token": "ahul_<login id>.<generation>.<mac>",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "user_id": "single-user",
+  "login_id": "<uuid>"
+}
+```
+
+Otherwise `400 {"error", "error_description"}` with RFC 8628 §3.5 codes:
+`authorization_pending`, `slow_down` (polled faster than `interval`),
+`access_denied`, `expired_token`; `invalid_grant` for an unknown or already
+redeemed device code.
+
+**`GET /api/v1/auth/device/grants/{user_code}`** — user credential. `200
+{"user_code", "state": "pending"|"approved"|"denied"|"redeemed",
+"device_name", "key_name", "remote_addr", "requested_at", "expires_at",
+"expired"}` (RFC 3339 times), so the approver can confirm the host; `404
+unknown_user_code`.
+
+**`POST /api/v1/auth/device/approve`** and **`POST /api/v1/auth/device/deny`**
+— user credential (the owner key, a per-user key, a user session, the WebUI
+session); a device credential is refused `403 user_login_required` under every
+setting. Body `{"user_code": "BCDF-GHJK"}` (`userCode` is accepted too: the
+WebUI's approval page sends the camelCase body). `200` with the grant as
+above; `404 unknown_user_code`; `409 grant_not_pending` (already decided or
+expired). Errors carry `{"error", "message"}`.
+
+**`POST /api/v1/auth/token`** with `grant_type=refresh_token` and an `ahul_`
+refresh token renews a user login: `200` with the body of `device/token`. The
+refresh token rotates on every use; the previous one is accepted for 60
+seconds and then returns the current refresh token (no second rotation), so
+two renewers racing keep one valid token. After that `401 invalid_grant`. A
+revoked login `401 login_revoked`; one past `auth.user-refresh-lifetime`
+(default: none) `401 login_expired`. Device and owner sessions renew as before
+and keep their `ah_scope`.
+
+**What ends a login.** A login ends when its holder revokes it
+(`POST /api/v1/auth/revoke`), when its user revokes it
+(`DELETE /api/v1/auth/sessions/{id}`), when the executor its device key
+self-enrolled is revoked (`POST /api/v1/executors/{id}/revoke`; the hub
+records which device key enrolled which executor), and when the device key it
+was granted through is no longer in `AH_API_KEYS_DIR` (checked as the hub
+starts and on each use of the login). However it ends, the hub refuses its
+refresh and access tokens from then on, revokes the remote LLM proxy device
+tokens (`ahpx_`) issued with its access token, and closes the connections its
+access tokens opened: an SSE stream or the daemon channel ends, and a
+WebSocket (a terminal attachment, the remote views, the ACP listener's
+`/acp/v1/connect`) is closed. The ACP listener applies the same
+`auth.device-credentials` gate as the REST routes.
+
+**`POST /api/v1/auth/revoke`** — body `{"refresh_token": "ahul_…"}` (alias
+`token`), or no body with the login's access token as `Authorization: Bearer`.
+`200 {"revoked": true|false}` (`false`: already revoked or unknown); `400
+invalid_token` / `invalid_request`.
+
+**`GET /api/v1/auth/sessions`** — user credential. `200 {"sessions": [{"id",
+"device_name", "key_name", "remote_addr", "created_at", "last_refreshed_at",
+"expires_at", "revoked_at", "active", "current"}]}`, the calling user's logins
+including revoked ones, oldest first. Never a token.
+
+**`DELETE /api/v1/auth/sessions/{id}`** — user credential. `204`; `404
+unknown_session` when the login is not the caller's or is already revoked.
+
+Grants and logins are stored in the hub's database
+(`hub_device_grants`, `hub_user_logins`) and survive restarts; no token is
+stored.
 
 ### Rate Limiting and Quotas
 

@@ -261,6 +261,7 @@ fn describe_connection(connection: Option<&ServerConnectionStatus>) -> String {
         ConnectionState::Connecting => "connecting",
         ConnectionState::Online => "online",
         ConnectionState::Offline => "offline",
+        ConnectionState::LoginRequired => "login_required",
     };
     let mut parts = vec![format!("state {state}")];
     if let Some(error) = &row.last_error {

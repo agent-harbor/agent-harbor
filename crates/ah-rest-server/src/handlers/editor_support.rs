@@ -449,8 +449,8 @@ fn first_session_workspace(sessions: &[Session]) -> Option<PathBuf> {
 }
 
 fn session_workspace(session: &Session) -> Option<PathBuf> {
-    (!session.workspace.mount_path.trim().is_empty())
-        .then(|| PathBuf::from(&session.workspace.mount_path))
+    let mount_path = crate::local_workspace::local_mount_path(session);
+    (!mount_path.trim().is_empty()).then(|| PathBuf::from(mount_path))
 }
 
 fn branch_change_manifest(

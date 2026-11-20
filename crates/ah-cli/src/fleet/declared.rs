@@ -396,9 +396,14 @@ fn parse_declaration(
     if !entry.enabled {
         return Ok(None);
     }
-    if entry.auth_mode != ServerAuthMode::ApiKey {
+    // Hub-User-Login.md HUL-AREQ5: `enroll = true` keeps its meaning with
+    // either spelling; the key is the host's device key, which enrolls it.
+    if !matches!(
+        entry.auth_mode,
+        ServerAuthMode::ApiKey | ServerAuthMode::Login
+    ) {
         return Err(fail(
-            "`enroll = true` requires `auth_mode = \"api_key\"`".to_string(),
+            "`enroll = true` requires `auth_mode = \"login\"` (or \"api_key\")".to_string(),
         ));
     }
     if entry.api_key.is_some() {
@@ -410,7 +415,9 @@ fn parse_declaration(
     }
     let Some(api_key_file) = entry.api_key_file.clone().filter(|p| !p.as_os_str().is_empty())
     else {
-        return Err(fail("`enroll = true` requires `api_key_file`".to_string()));
+        return Err(fail(
+            "`enroll = true` requires `device_key_file` (or `api_key_file`)".to_string(),
+        ));
     };
     entry.validate().map_err(fail)?;
     Ok(Some(DeclaredEnrollment {
@@ -572,6 +579,21 @@ mod tests {
         assert_eq!(declared.entries.len(), 1, "{declared:?}");
     }
 
+    /// Hub-User-Login.md HUL-AREQ5: `enroll = true` stays valid on a login
+    /// entry, whose `device_key_file` is the key the daemon enrolls with.
+    #[test]
+    fn a_login_entry_declares_with_its_device_key_file() {
+        let declared = parse(json!({
+            "hub": { "url": "https://hub.example", "auth_mode": "login",
+                     "device_key_file": "~/hub.key", "enroll": true },
+        }));
+        assert_eq!(declared.entries.len(), 1, "{declared:?}");
+        assert_eq!(
+            declared.entries[0].api_key_file,
+            std::path::PathBuf::from("~/hub.key")
+        );
+    }
+
     #[test]
     fn enroll_false_absent_or_disabled_is_not_a_declaration() {
         for entry in [
@@ -592,7 +614,7 @@ mod tests {
         }));
         let error = only_error(&declared);
         assert!(
-            error.message.contains("requires `api_key_file`"),
+            error.message.contains("requires `device_key_file` (or `api_key_file`)"),
             "{error:?}"
         );
         assert_eq!(error.url.as_deref(), Some("https://hub.example"));
@@ -614,7 +636,11 @@ mod tests {
         let declared = parse(json!({
             "hub": { "url": "https://hub.example", "auth_mode": "header", "enroll": true },
         }));
-        assert!(only_error(&declared).message.contains("auth_mode = \"api_key\""));
+        let message = only_error(&declared).message.clone();
+        assert!(
+            message.contains("auth_mode = \"login\"") && message.contains("\"api_key\""),
+            "{message}"
+        );
     }
 
     #[test]

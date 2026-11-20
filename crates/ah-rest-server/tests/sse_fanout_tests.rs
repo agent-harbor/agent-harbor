@@ -276,6 +276,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
         daemon_channels: Default::default(),
+        login_revocations: Default::default(),
         session_presence: Default::default(),
     };
 

@@ -322,8 +322,8 @@ async fn escalate(
     let tenant = crate::spend_dispatch::session_tenant(session)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let org_id = tenant.org_id().as_str().to_string();
-    let workspace = std::path::Path::new(&session.workspace.mount_path);
-    let workspace = (!session.workspace.mount_path.is_empty()).then_some(workspace);
+    let mount_path = crate::local_workspace::local_mount_path(session);
+    let workspace = (!mount_path.is_empty()).then(|| std::path::Path::new(mount_path));
     let campaign = session_campaign(state, session).await;
     let key = pause_key(pause, &session.id, campaign.as_deref());
     // Each of the cases that page nobody is logged with the pause it is

@@ -1625,6 +1625,7 @@ async fn admit_sub_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        registered_by_origin: false,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3750,6 +3751,7 @@ async fn record_ask_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        registered_by_origin: false,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),

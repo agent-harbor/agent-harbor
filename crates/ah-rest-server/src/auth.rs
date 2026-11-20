@@ -57,6 +57,30 @@ pub const API_KEY_NAME_CLAIM: &str = "ah_api_key";
 /// binding, which revokes the sessions the previous value was exchanged for.
 pub const API_KEY_BINDING_CLAIM: &str = "ah_api_key_binding";
 
+/// JWT claim naming what kind of credential a session minted by this server is
+/// (`specs/Hub-User-Login.md` § 4): [`DEVICE_SCOPE`] for a session exchanged
+/// for a device key, [`USER_SCOPE`] for a user session. A token without it is
+/// classified by [`API_KEY_NAME_CLAIM`]: sessions exchanged for a named key
+/// before the claim existed are device sessions too.
+pub const CREDENTIAL_SCOPE_CLAIM: &str = "ah_scope";
+
+/// [`CREDENTIAL_SCOPE_CLAIM`] of a device session.
+pub const DEVICE_SCOPE: &str = "device";
+
+/// [`CREDENTIAL_SCOPE_CLAIM`] of a user session.
+pub const USER_SCOPE: &str = "user";
+
+/// JWT claim carrying the id of the user login (HUL-AREQ3) an access token was
+/// minted for. The login can be revoked, which ends its access tokens too
+/// (`crate::hub_login`).
+pub const USER_LOGIN_CLAIM: &str = "ah_login";
+
+/// JWT claim carrying the name of the device a user login was granted to: the
+/// name of the device key that asked for it. [`AuthConfig::client_name_of`]
+/// reports it, so per-device bookkeeping (account limits, AL16) keeps working
+/// when a host calls as its user.
+pub const GRANTED_DEVICE_CLAIM: &str = "ah_device";
+
 /// Authentication configuration
 ///
 /// Supports both API key and JWT authentication. JWT validation can be
@@ -440,6 +464,14 @@ impl AuthConfig {
         }
     }
 
+    /// Whether the hub holds a device key named `name` (a named key of
+    /// `AH_API_KEYS_DIR`, [`Self::named_api_keys`]). A user login granted
+    /// through a key the hub no longer holds has ended
+    /// (`specs/Hub-User-Login.md` HUL-AREQ4, `crate::hub_login`).
+    pub fn holds_device_key(&self, name: &str) -> bool {
+        self.named_api_keys.as_ref().is_some_and(|keys| keys.contains_name(name))
+    }
+
     /// Whether a session exchanged for the named API key `name`, carrying
     /// `binding` ([`API_KEY_BINDING_CLAIM`]), is still bound to the key
     /// configured under that name. `session_secret` is the secret the session
@@ -470,10 +502,55 @@ impl AuthConfig {
         let credential = credential.trim();
         match scheme {
             "ApiKey" => Ok(self.authenticate_api_key(credential)?.key_name),
-            "Bearer" => Ok(self.validate_key_bound_jwt(credential)?.api_key_name),
+            "Bearer" => {
+                let claims = self.validate_key_bound_jwt(credential)?;
+                // A user login names the device it was granted to.
+                Ok(claims.api_key_name.or(claims.granted_device))
+            }
             _ => Err(ServerError::Auth(
                 "unsupported Authorization scheme".to_string(),
             )),
+        }
+    }
+
+    /// Whether the `Authorization` header value `authorization` carries a
+    /// device credential or a user's (`specs/Hub-User-Login.md` § 4, Q6).
+    ///
+    /// * A named key of `AH_API_KEYS_DIR` ([`Self::named_api_keys`]) is a
+    ///   device key; every other accepted key (the owner key, a per-user key)
+    ///   is the user's.
+    /// * A session token is a device session when its
+    ///   [`CREDENTIAL_SCOPE_CLAIM`] says so, or, lacking the claim, when it was
+    ///   exchanged for a named key ([`API_KEY_NAME_CLAIM`]); otherwise a user
+    ///   session, with the [`USER_LOGIN_CLAIM`] of a user login.
+    ///
+    /// A missing, unknown or invalid credential is
+    /// [`CredentialClass::Unclassified`]: validating it is the tenant
+    /// middleware's job, and nothing here widens what it admits. The
+    /// credential is never logged.
+    pub fn classify_credential(&self, authorization: Option<&str>) -> CredentialClass {
+        let Some((scheme, credential)) = authorization.and_then(|value| value.split_once(' '))
+        else {
+            return CredentialClass::Unclassified;
+        };
+        let credential = credential.trim();
+        match scheme {
+            "ApiKey" => match self.authenticate_api_key(credential) {
+                Ok(ApiKeyIdentity {
+                    key_name: Some(name),
+                    ..
+                }) => CredentialClass::Device { name },
+                Ok(identity) => CredentialClass::User {
+                    user_id: identity.user_id,
+                    login_id: None,
+                },
+                Err(_) => CredentialClass::Unclassified,
+            },
+            "Bearer" => match self.validate_key_bound_jwt(credential) {
+                Ok(claims) => claims.credential_class(),
+                Err(_) => CredentialClass::Unclassified,
+            },
+            _ => CredentialClass::Unclassified,
         }
     }
 
@@ -561,6 +638,56 @@ pub struct KeyBoundClaims {
         skip_serializing_if = "Option::is_none"
     )]
     pub api_key_binding: Option<String>,
+    /// [`CREDENTIAL_SCOPE_CLAIM`]: `device` or `user`.
+    #[serde(rename = "ah_scope", default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// [`USER_LOGIN_CLAIM`]: the user login the token was minted for.
+    #[serde(rename = "ah_login", default, skip_serializing_if = "Option::is_none")]
+    pub login_id: Option<String>,
+    /// [`GRANTED_DEVICE_CLAIM`]: the device a user login was granted to.
+    #[serde(rename = "ah_device", default, skip_serializing_if = "Option::is_none")]
+    pub granted_device: Option<String>,
+}
+
+impl KeyBoundClaims {
+    /// The kind of credential these validated claims are (see
+    /// [`AuthConfig::classify_credential`]).
+    pub fn credential_class(&self) -> CredentialClass {
+        let device = match self.scope.as_deref() {
+            Some(DEVICE_SCOPE) => true,
+            Some(_) => false,
+            None => self.api_key_name.is_some(),
+        };
+        if device {
+            CredentialClass::Device {
+                name: self.api_key_name.clone().unwrap_or_else(|| "unnamed device".to_string()),
+            }
+        } else {
+            CredentialClass::User {
+                user_id: Some(self.claims.sub.clone()),
+                login_id: self.login_id.clone(),
+            }
+        }
+    }
+}
+
+/// What kind of credential a request carries (`specs/Hub-User-Login.md` § 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialClass {
+    /// A credential issued to one machine: a named key of `AH_API_KEYS_DIR`
+    /// or a session exchanged for one. It authorizes enrolment only
+    /// (HUL-AREQ1). `name` is the key's name, never the key.
+    Device { name: String },
+    /// The user's own credential: the owner key, a per-user key, or a user
+    /// session. `user_id` is the user it names (`None`: the deployment
+    /// owner); `login_id` is the user login (HUL-AREQ3) a session belongs to.
+    User {
+        user_id: Option<String>,
+        login_id: Option<String>,
+    },
+    /// No credential this server classifies: none, an invalid one, or another
+    /// scheme (SDK tokens, recording-upload tokens).
+    Unclassified,
 }
 
 /// Who an accepted API key authenticates (see
@@ -1100,6 +1227,9 @@ mod tests {
             api_key_name: name.map(str::to_string),
             api_key_binding: name
                 .and_then(|name| keys.session_binding(name, TEST_SECRET.as_bytes())),
+            scope: None,
+            login_id: None,
+            granted_device: None,
         };
         let key = EncodingKey::from_secret(TEST_SECRET.as_bytes());
         encode(&Header::new(Algorithm::HS256), &claims, &key).expect("encode")
@@ -1190,6 +1320,9 @@ mod tests {
             claims: valid_claims(),
             api_key_name: Some("laptop".to_string()),
             api_key_binding: None,
+            scope: None,
+            login_id: None,
+            granted_device: None,
         };
         let token = encode(
             &Header::new(Algorithm::HS256),
@@ -1207,6 +1340,9 @@ mod tests {
             claims: valid_claims(),
             api_key_name: Some("laptop".to_string()),
             api_key_binding: Some("0123abcd".to_string()),
+            scope: None,
+            login_id: None,
+            granted_device: None,
         };
         let json = serde_json::to_value(&claims).unwrap();
         assert_eq!(json[API_KEY_NAME_CLAIM], "laptop");
@@ -1219,6 +1355,9 @@ mod tests {
             claims: valid_claims(),
             api_key_name: None,
             api_key_binding: None,
+            scope: None,
+            login_id: None,
+            granted_device: None,
         })
         .unwrap();
         assert!(unbound.get(API_KEY_NAME_CLAIM).is_none());

@@ -117,7 +117,8 @@ async fn resolve_grantee(
     tenant: &TenantContext,
     session: &InternalSession,
 ) -> (WorkspaceRole, ah_org_context::OrgContextAuthority2) {
-    let workspace_root = std::path::Path::new(session.session.workspace.mount_path.as_str());
+    let workspace_root =
+        std::path::Path::new(crate::local_workspace::local_mount_path(&session.session));
     let project = principal.0.as_ref().and_then(|claims| claims.project_id.as_deref());
     let (role, authority) = state
         .grantee_resolver

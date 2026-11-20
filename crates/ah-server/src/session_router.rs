@@ -507,6 +507,7 @@ fn describe_unreachable(state: ConnectionState, last_error: Option<&str>) -> Str
         ConnectionState::Connecting => "connecting",
         ConnectionState::Online => "online",
         ConnectionState::Offline => "offline",
+        ConnectionState::LoginRequired => "login_required",
     };
     match last_error {
         Some(error) => format!("{state} ({error})"),

@@ -2348,7 +2348,10 @@ pub(crate) async fn record_session<S>(store: &S, session: &ah_rest_api_contract:
 where
     S: ah_local_db::session_git_state::Store + crate::models::SessionStore + ?Sized,
 {
-    if session.base_snapshot.is_some()
+    // A session another machine registered runs there: its working
+    // directory is a path on that machine, never one to inspect here.
+    if session.registered_by_origin
+        || session.base_snapshot.is_some()
         || session.workspace.host.is_some()
         || matches!(
             session.workspace.snapshot_provider.as_str(),

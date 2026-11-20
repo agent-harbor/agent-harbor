@@ -189,7 +189,7 @@ impl ServersArgs {
 /// The running daemon's upstream connections (Federated-Remote-Daemon M1),
 /// read over its control socket; `None` when no daemon is running. Never
 /// spawns one: a status query must not bring up the thing it reports on.
-async fn running_daemon_server_connections()
+pub(crate) async fn running_daemon_server_connections()
 -> Result<Option<Vec<ah_server::server_pool::ServerConnectionStatus>>> {
     let Some(mut stream) = crate::session_broker::running_daemon_control_stream().await else {
         return Ok(None);
@@ -239,6 +239,7 @@ pub fn format_server_connections_table(
                     ConnectionState::Connecting => "connecting",
                     ConnectionState::Online => "online",
                     ConnectionState::Offline => "offline",
+                    ConnectionState::LoginRequired => "login_required",
                 }
                 .to_string(),
                 row.protocol.clone().unwrap_or_else(|| "-".to_string()),
@@ -321,7 +322,10 @@ fn resolve_auth_mode(explicit: Option<&str>, has_api_key: bool) -> Result<Server
         Some("api_key") => Ok(ServerAuthMode::ApiKey),
         Some("header") => Ok(ServerAuthMode::Header),
         Some("oauth2") => Ok(ServerAuthMode::Oauth2),
-        Some(other) => bail!("unknown auth mode '{other}'; expected api_key, header, or oauth2"),
+        Some("login") => Ok(ServerAuthMode::Login),
+        Some(other) => {
+            bail!("unknown auth mode '{other}'; expected login, api_key, header, or oauth2")
+        }
         None if has_api_key => Ok(ServerAuthMode::ApiKey),
         None => Ok(ServerAuthMode::Header),
     }

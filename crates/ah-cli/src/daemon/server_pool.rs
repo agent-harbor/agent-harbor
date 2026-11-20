@@ -76,8 +76,18 @@ impl UpstreamResolver for ServerAccessResolver {
 /// Nothing connects yet: the daemon first attaches its observers (the tray
 /// aggregator), then calls [`start`].
 pub fn build(ctx: ServerAccessContext, catalog_path: &Path) -> ServerConnectionPool {
+    build_with_config(ctx, catalog_path, ServerPoolConfig::default())
+}
+
+/// [`build`] with `config` instead of the production tuning, for tests that
+/// shorten the pool's intervals.
+pub fn build_with_config(
+    ctx: ServerAccessContext,
+    catalog_path: &Path,
+    config: ServerPoolConfig,
+) -> ServerConnectionPool {
     ServerConnectionPool::new(
-        ServerPoolConfig::default(),
+        config,
         Arc::new(ServerAccessResolver::new(ctx, catalog_path)),
     )
 }

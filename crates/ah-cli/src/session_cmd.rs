@@ -6214,14 +6214,17 @@ fn format_session_workspace(session: &Session) -> String {
         }
         return line;
     }
+    // Inert: the working directory of a session another machine registered
+    // is text that machine supplied (AD-AREQ6, operator decision of
+    // 2026-11-18).
+    let mount_path = crate::session_report::inert_text(&session.workspace.mount_path);
     match provider {
         // An unrecorded provider is not a confirmed in-place run.
-        Some(ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER) => format!(
-            "{} (provider: unrecorded; not a confirmed in-place run)",
-            session.workspace.mount_path
-        ),
-        Some(provider) => format!("{} (provider: {provider})", session.workspace.mount_path),
-        None => session.workspace.mount_path.clone(),
+        Some(ah_rest_api_contract::WorkspaceInfo::UNRECORDED_PROVIDER) => {
+            format!("{mount_path} (provider: unrecorded; not a confirmed in-place run)")
+        }
+        Some(provider) => format!("{mount_path} (provider: {provider})"),
+        None => mount_path,
     }
 }
 
@@ -6402,21 +6405,25 @@ fn format_session_detail(session: &Session) -> String {
             crate::session_report::inert_text(host)
         ));
     }
+    // The repository and prompt of a session another machine registered are
+    // text that machine supplied (AD-AREQ6, operator decision of 2026-11-18),
+    // so they are printed inert, like its host.
+    let inert = crate::session_report::inert_text;
     if let Some(repo) = &session.vcs.repo_url {
-        out.push_str(&format!("Repo:      {}\n", repo));
+        out.push_str(&format!("Repo:      {}\n", inert(repo)));
     }
     if let Some(branch) = &session.vcs.branch {
-        out.push_str(&format!("Branch:    {}\n", branch));
+        out.push_str(&format!("Branch:    {}\n", inert(branch)));
     }
     if let Some(commit) = &session.vcs.commit {
-        out.push_str(&format!("Commit:    {}\n", commit));
+        out.push_str(&format!("Commit:    {}\n", inert(commit)));
     }
     if session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT)
         && session.task.prompt.is_empty()
     {
         out.push_str("Prompt:    not disclosed by its host\n");
     } else if !session.task.prompt.is_empty() {
-        out.push_str(&format!("Prompt:    {}\n", session.task.prompt));
+        out.push_str(&format!("Prompt:    {}\n", inert(&session.task.prompt)));
     }
     // `createdAt`/`updatedAt` are part of the standard session object per the
     // "Session Object Structure" section of `specs/REST-Service/API.md`,
@@ -7229,6 +7236,7 @@ pub(crate) mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),

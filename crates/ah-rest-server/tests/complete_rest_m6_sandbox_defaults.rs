@@ -311,6 +311,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
         daemon_channels: Default::default(),
+        login_revocations: Default::default(),
         session_presence: Default::default(),
     };
 

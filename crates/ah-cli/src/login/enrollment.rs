@@ -73,7 +73,17 @@ pub enum LoginCommands {
     /// Each enrollment's connection: the address it dials, how long it has
     /// been connecting and on which attempt, and when its identity expires.
     /// Automatic enrollments are answered by the daemon that runs them.
-    Status(StatusArgs),
+    /// With `--server <name>`: this host's user login on that hub instead
+    /// (`active`, `none` or `ended`) and the daemon's connection to it.
+    Status(LoginStatusArgs),
+    /// Approve (or `--deny`) a host's login request by its user code, as the
+    /// user this machine is logged in as (Hub-User-Login.md HUL-AREQ3). The
+    /// requesting device's name, enrolment identity and address are shown
+    /// first.
+    Approve(ApproveArgs),
+    /// List your logins on a hub (one per host you logged in), or revoke one
+    /// with `ah login sessions revoke <id>` (Hub-User-Login.md HUL-AREQ4).
+    Sessions(SessionsArgs),
     /// Pause an enrollment: keep its configuration, disconnect.
     Pause(PauseArgs),
     /// Resume a paused enrollment.
@@ -90,6 +100,75 @@ pub enum LoginCommands {
     Service(DaemonArgs),
 }
 
+/// `ah login status [NAME] [--server <name>] [--json]`.
+#[derive(Debug, Clone, Args)]
+pub struct LoginStatusArgs {
+    #[command(flatten)]
+    pub enrollments: StatusArgs,
+
+    /// Report this host's user login on the hub NAME (a catalog name or an
+    /// http(s) URL) instead of the enrollments.
+    #[arg(long = "server", value_name = "NAME")]
+    pub server: Option<String>,
+}
+
+/// `ah login approve <USER_CODE> --server <name> [--deny] [--yes] [--json]`.
+#[derive(Debug, Clone, Args)]
+pub struct ApproveArgs {
+    /// The code the logging-in host shows (eight letters, such as BCDF-GHJK).
+    pub user_code: String,
+
+    /// The hub the request was made to (a catalog name or an http(s) URL).
+    #[arg(long = "server", value_name = "NAME")]
+    pub server: Option<String>,
+
+    /// Deny the request instead of approving it.
+    #[arg(long = "deny")]
+    pub deny: bool,
+
+    /// Decide without asking for confirmation. Required when stdin is not a
+    /// terminal: the approval is a person's decision.
+    #[arg(long = "yes", short = 'y')]
+    pub yes: bool,
+
+    /// Emit the decided request as JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// `ah login sessions [--server <name>] [--json] [revoke <ID>]`.
+#[derive(Debug, Clone, Args)]
+pub struct SessionsArgs {
+    #[command(subcommand)]
+    pub command: Option<SessionsCommand>,
+
+    /// The hub (a catalog name or an http(s) URL). Its own id: clap copies
+    /// a global argument's value to a parent argument of the same id, which
+    /// would hand it to `ah login`'s sign-in `--server` as well.
+    #[arg(
+        long = "server",
+        value_name = "NAME",
+        global = true,
+        id = "sessions_server"
+    )]
+    pub server: Option<String>,
+
+    /// Emit JSON.
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+}
+
+/// `ah login sessions <SUBCOMMAND>`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum SessionsCommand {
+    /// Revoke the login ID (from `ah login sessions`): the host it was
+    /// granted to is logged out at its next request.
+    Revoke {
+        /// The login's id.
+        id: String,
+    },
+}
+
 /// Run an `ah login` enrollment subcommand.
 pub async fn run_command(
     command: LoginCommands,
@@ -100,9 +179,25 @@ pub async fn run_command(
     let paths = location.resolve(config)?;
     match command {
         LoginCommands::List => crate::enroll::run_list(&paths).await,
-        LoginCommands::Status(mut args) => {
+        LoginCommands::Status(LoginStatusArgs {
+            mut enrollments,
+            server,
+        }) => {
+            enrollments.json |= json;
+            match server {
+                Some(server) => {
+                    super::user_login_cmd::run_status(&server, enrollments.json, config).await
+                }
+                None => crate::enroll::run_status(&paths, enrollments).await,
+            }
+        }
+        LoginCommands::Approve(mut args) => {
             args.json |= json;
-            crate::enroll::run_status(&paths, args).await
+            super::user_login_cmd::run_approve(args, config).await
+        }
+        LoginCommands::Sessions(mut args) => {
+            args.json |= json;
+            super::user_login_cmd::run_sessions(args, config).await
         }
         LoginCommands::Pause(args) => crate::enroll::run_pause(&paths, args).await,
         LoginCommands::Resume(args) => crate::enroll::run_resume(&paths, args).await,
@@ -174,6 +269,8 @@ pub(crate) fn validate_subcommand(args: &super::LoginArgs) -> Result<()> {
         .into_iter()
         .filter(|flag| *flag != "--json")
         .collect();
+    // `status`, `approve` and `sessions` take their own `--server`
+    // (after the subcommand); one before it would be silently ignored.
     if args.server.is_some() {
         given.push("--server");
     }
@@ -385,11 +482,27 @@ mod tests {
             (&["list"], |c| matches!(c, LoginCommands::List)),
             (
                 &["status"],
-                |c| matches!(c, LoginCommands::Status(a) if a.name.is_none() && !a.json),
+                |c| matches!(c, LoginCommands::Status(a) if a.enrollments.name.is_none() && !a.enrollments.json && a.server.is_none()),
             ),
             (
                 &["status", "hub", "--json"],
-                |c| matches!(c, LoginCommands::Status(a) if a.name.as_deref() == Some("hub") && a.json),
+                |c| matches!(c, LoginCommands::Status(a) if a.enrollments.name.as_deref() == Some("hub") && a.enrollments.json),
+            ),
+            (
+                &["status", "--server", "hub", "--json"],
+                |c| matches!(c, LoginCommands::Status(a) if a.server.as_deref() == Some("hub") && a.enrollments.json),
+            ),
+            (
+                &["approve", "BCDF-GHJK", "--server", "hub", "--deny", "--yes"],
+                |c| matches!(c, LoginCommands::Approve(a) if a.user_code == "BCDF-GHJK" && a.server.as_deref() == Some("hub") && a.deny && a.yes),
+            ),
+            (
+                &["sessions", "--server", "hub", "--json"],
+                |c| matches!(c, LoginCommands::Sessions(a) if a.command.is_none() && a.server.as_deref() == Some("hub") && a.json),
+            ),
+            (
+                &["sessions", "revoke", "abc-1", "--server", "hub"],
+                |c| matches!(c, LoginCommands::Sessions(a) if matches!(&a.command, Some(super::SessionsCommand::Revoke { id }) if id == "abc-1") && a.server.as_deref() == Some("hub")),
             ),
             (
                 &["pause", "hub"],

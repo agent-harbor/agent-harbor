@@ -298,7 +298,10 @@ async fn resolve_snapshot_workspace(
         } else if let Some(session_id) = request.session_id.as_deref() {
             let session =
                 authorize_snapshot_session(state, team_ctx, include_org_level, session_id).await?;
-            (session.session.workspace.mount_path, false)
+            (
+                crate::local_workspace::local_mount_path(&session.session).to_string(),
+                false,
+            )
         } else {
             return Err(ServerError::BadRequest(
                 "either workspacePath or sessionId is required".to_string(),
@@ -405,10 +408,12 @@ async fn tenant_owns_snapshot_workspace(
         )
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tenant sessions: {e}")))?;
-    for session in sessions
-        .iter()
-        .filter(|session| paths_match(&session.workspace.mount_path, workspace_path))
-    {
+    for session in sessions.iter().filter(|session| {
+        paths_match(
+            crate::local_workspace::local_mount_path(session),
+            workspace_path,
+        )
+    }) {
         let scope = state
             .session_store
             .session_team_scope_for_tenant(&session.id, &org_id, false)

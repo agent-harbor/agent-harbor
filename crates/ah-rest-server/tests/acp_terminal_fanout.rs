@@ -254,6 +254,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
         daemon_channels: Default::default(),
+        login_revocations: Default::default(),
         session_presence: Default::default(),
     };
 

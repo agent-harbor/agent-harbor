@@ -83,6 +83,7 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
+pub mod hub_login_settings;
 pub mod implement;
 pub mod inbox_cmd;
 pub mod layered_setting;

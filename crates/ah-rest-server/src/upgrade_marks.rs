@@ -18,8 +18,8 @@
 //! Without a source, as on a server that is not a host's daemon, no session
 //! is marked.
 //!
-//! A session another machine's daemon registered (one that withholds fields,
-//! [`Session::withheld`]) is not this host's to judge: it keeps the marks
+//! A session another machine's daemon registered
+//! ([`Session::registered_by_origin`]) is not this host's to judge: it keeps the marks
 //! its daemon reported with its registration, while it is `running`.
 
 use std::collections::{HashMap, HashSet};
@@ -171,10 +171,11 @@ fn remember(last: &mut UpgradeMarkSets, asked: &[String], marks: &UpgradeMarkSet
 }
 
 /// Whether this host judges `session`'s marks: every session but one another
-/// machine's daemon registered, which withholds fields and carries the marks
-/// that daemon reported.
+/// machine's daemon registered, which carries the marks that daemon reported.
+/// Such a session is marked [`Session::registered_by_origin`]; one read from a
+/// server that predates the mark is still recognised by what it withholds.
 fn judged_here(session: &Session) -> bool {
-    session.withheld.is_empty()
+    !session.registered_by_origin && session.withheld.is_empty()
 }
 
 #[cfg(test)]

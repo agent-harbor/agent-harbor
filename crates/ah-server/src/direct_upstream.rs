@@ -830,6 +830,11 @@ struct Sent {
     upload_failing: bool,
     /// What the recording said of the session when it was last read.
     recorded: Option<RecordedLifecycle>,
+    /// The launch's task prompt, as the session's recorder recorded it in its
+    /// latest `session_metadata` event when the recording was last read
+    /// ([`recorded_task_prompt`]): what a registration reports as `prompt`
+    /// (AD-AREQ6, operator decision of 2026-11-18).
+    task_prompt: Option<String>,
     /// The server answered this session `5xx` ([`Pass::RetrySession`]): it
     /// is not sent again before this, so a server that refuses many sessions
     /// is not asked about each of them on every pass, while the other
@@ -1259,6 +1264,32 @@ fn recorded_lifecycle(records: &[Record]) -> RecordedLifecycle {
     RecordedLifecycle::from_events(&events)
 }
 
+/// The launch's task prompt, as the latest `session_metadata` event of the
+/// recording `records` names it (`task_prompt`, which the launcher records
+/// from the prompt it was given); `None` when no event names one, as for an
+/// interactive launch without a prompt.
+fn recorded_task_prompt(records: &[Record]) -> Option<String> {
+    records.iter().rev().find_map(|record| {
+        let Record::AgentEvent(event) = record else {
+            return None;
+        };
+        let event: ah_rest_api_contract::SessionEvent =
+            serde_json::from_slice(&event.payload).ok()?;
+        let ah_rest_api_contract::SessionEvent::Orchestration(event) = event else {
+            return None;
+        };
+        if event.kind.as_slice() != b"session_metadata" {
+            return None;
+        }
+        let payload: serde_json::Value = serde_json::from_slice(event.payload.as_deref()?).ok()?;
+        payload
+            .get("task_prompt")
+            .and_then(serde_json::Value::as_str)
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// The daemon's start stopped the session less than `window` ago and its
 /// recorder may still return: its recording is not finalized yet.
 fn awaits_adoption(recorded: &RecordedLifecycle, window: Duration) -> bool {
@@ -1518,6 +1549,7 @@ async fn pay_session(
             Ok(records) => {
                 sent.seen = Some((len, records.len() as u64));
                 sent.recorded = Some(recorded_lifecycle(&records));
+                sent.task_prompt = recorded_task_prompt(&records);
                 records
             }
             Err(err) => {
@@ -1533,6 +1565,9 @@ async fn pay_session(
     // Either way it names this daemon (Fleet-Observability.md D6).
     let mut registration = DirectSessionRegistration {
         daemon: inner.config.daemon.clone(),
+        // The launch's task prompt as its recorder recorded it; the session's
+        // record here holds only a title made from it.
+        prompt: sent.task_prompt.clone(),
         ..described.unwrap_or_else(|| DirectSessionRegistration::bare(SessionStatus::Running))
     }
     .sanitized();
@@ -2597,6 +2632,15 @@ async fn file_content_answer(
     }
 }
 
+/// A session's repository as last read from its checkout
+/// ([`AppStateLocalSessions::repository`]): when, from which working
+/// directory, and what was read.
+type RepositoryRead = (
+    std::time::Instant,
+    String,
+    Option<ah_rest_api_contract::DirectSessionRepo>,
+);
+
 /// [`LocalSessions`] over the daemon's own REST state: the same answers its
 /// `GET /api/v1/sessions/{id}`, `GET /api/v1/sessions/{id}/diff`,
 /// `GET /api/v1/sessions/{id}/logs`, file and per-file diff endpoints and
@@ -2605,6 +2649,10 @@ pub struct AppStateLocalSessions {
     state: ah_rest_server::state::AppState,
     /// This machine's name, as every registration names it.
     host: Option<String>,
+    /// The repository last read for each session's working directory
+    /// ([`repository_at`]), with when and where it was read, reused for
+    /// [`REPOSITORY_REUSE`].
+    repositories: std::sync::Mutex<std::collections::HashMap<String, RepositoryRead>>,
 }
 
 impl AppStateLocalSessions {
@@ -2621,7 +2669,45 @@ impl AppStateLocalSessions {
                  connected servers without a host; set AH_DEVICE_NAME"
             );
         }
-        Self { state, host }
+        Self {
+            state,
+            host,
+            repositories: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The repository of `session_id`'s checkout at `dir` ([`repository_at`]),
+    /// reused for [`REPOSITORY_REUSE`] while the session's working directory
+    /// stays `dir`. Entries older than that are dropped as one is added, so
+    /// what is kept stays bounded by the sessions described recently.
+    async fn repository(
+        &self,
+        session_id: &str,
+        dir: &str,
+    ) -> Option<ah_rest_api_contract::DirectSessionRepo> {
+        let now = std::time::Instant::now();
+        if let Some((_, _, repo)) = self
+            .repositories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .filter(|(at, read_dir, _)| {
+                read_dir == dir && now.duration_since(*at) < REPOSITORY_REUSE
+            })
+        {
+            return repo.clone();
+        }
+        let path = std::path::PathBuf::from(dir);
+        let repo = tokio::task::spawn_blocking(move || repository_at(&path))
+            .await
+            .unwrap_or_else(|error| {
+                debug!(session_id = %session_id, error = %error, "the session's repository was not read");
+                None
+            });
+        let mut kept = self.repositories.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        kept.retain(|_, (at, _, _)| now.duration_since(*at) < REPOSITORY_REUSE);
+        kept.insert(session_id.to_string(), (now, dir.to_string(), repo.clone()));
+        repo
     }
 }
 
@@ -2653,6 +2739,17 @@ fn device_name_problem(name: Option<&str>) -> Option<&'static str> {
 /// is whether its launch passed `--replace`: the server claims the name
 /// again in its own scope (SH-AREQ5), and is sent only with a name.
 ///
+/// The session's working directory and repository are sent too
+/// (`specs/Auto-Daemonization.md` AD-AREQ6, operator decision of 2026-11-18),
+/// each only when this machine knows it: a placeholder its record holds for
+/// one it does not (`/tmp/workspace`) is not a value. Its prompt is not
+/// taken from the record, which holds only a title made from it; the upload
+/// pass sends the one the recording names. The repository here is the one
+/// the session's record names;
+/// [`AppStateLocalSessions`] replaces it with what the checkout at the working
+/// directory says now ([`repository_at`]). Nothing of the session's
+/// environment is sent.
+///
 /// [`reported_agent_detail`]: ah_rest_api_contract::reported_agent_detail
 pub fn registration_of(
     session: &ah_rest_api_contract::Session,
@@ -2663,6 +2760,18 @@ pub fn registration_of(
     let detail =
         |value: &str| ah_rest_api_contract::reported_agent_detail(value).map(str::to_string);
     let name = handle.map(str::to_string);
+    let withholds = |field: &str| session.withholds(field);
+    let working_directory = Some(session.workspace.mount_path.as_str())
+        .filter(|_| !withholds(ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE))
+        .filter(|path| !path.trim().is_empty() && *path != WORKSPACE_PLACEHOLDER)
+        .map(str::to_string);
+    let repo = (!withholds(ah_rest_api_contract::SESSION_WITHHELD_VCS))
+        .then(|| ah_rest_api_contract::DirectSessionRepo {
+            url: session.vcs.repo_url.clone(),
+            branch: session.vcs.branch.clone(),
+            commit: session.vcs.commit.clone(),
+        })
+        .filter(|repo| !repo.is_empty());
     DirectSessionRegistration {
         agent: Some(session.agent.agent.software.to_string())
             .filter(|agent| ah_rest_api_contract::valid_direct_agent_name(agent)),
@@ -2670,6 +2779,14 @@ pub fn registration_of(
         model: detail(&session.agent.model),
         host: host.map(str::to_string),
         description: session.description.clone(),
+        // The record holds a title made from the prompt (`ah claude: <its
+        // first line>`, or `<agent> session` for none), not the prompt: the
+        // upload pass sets the prompt the recording names
+        // ([`recorded_task_prompt`]).
+        prompt: None,
+        prompt_truncated: false,
+        working_directory,
+        repo,
         replace: replace && name.is_some(),
         name,
         status: session.status.clone(),
@@ -2681,6 +2798,59 @@ pub fn registration_of(
         // (`specs/Live-Upgrades.md` § Display); the hub cannot.
         runner_behind: session.activity.runner_behind,
         agent_upgrade_pending: session.activity.agent_upgrade_pending,
+    }
+    .sanitized()
+}
+
+/// The working directory a session record holds when it knows none: not the
+/// session's.
+const WORKSPACE_PLACEHOLDER: &str = "/tmp/workspace";
+
+/// How long the repository read from a session's checkout is reused before
+/// it is read again: a session is described on every upload pass, and its
+/// branch and commit change at the pace of commits, not of events.
+const REPOSITORY_REUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The repository of the Git checkout at `dir`, as a registration reports it
+/// (`specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`, `repo`):
+/// the `origin` remote's URL with any user information removed
+/// ([`ah_rest_api_contract::DirectSessionRepo::sanitized`]), the checked-out
+/// branch (none on a detached `HEAD`) and `HEAD`'s commit. `None` when `dir`
+/// is not in a Git checkout or nothing could be read.
+///
+/// Runs `git` (blocking). The variables that point Git at another repository
+/// than `dir`'s are cleared, so the daemon's own environment cannot redirect
+/// it, and no optional lock is taken in the session's checkout.
+pub fn repository_at(dir: &std::path::Path) -> Option<ah_rest_api_contract::DirectSessionRepo> {
+    use ah_process_output::ReliableOutput as _;
+    let git = |args: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .stdin(std::process::Stdio::null())
+            .reliable_output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !text.is_empty()).then_some(text)
+    };
+    // `HEAD`'s commit, or, in a repository with no commit yet, at least
+    // that it is one.
+    let commit = git(&["rev-parse", "--verify", "--quiet", "HEAD"]);
+    if commit.is_none() && git(&["rev-parse", "--git-dir"]).is_none() {
+        return None;
+    }
+    ah_rest_api_contract::DirectSessionRepo {
+        url: git(&["remote", "get-url", "origin"]),
+        branch: git(&["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        commit,
     }
     .sanitized()
 }
@@ -2751,12 +2921,20 @@ impl LocalSessions for AppStateLocalSessions {
         .ok()?
         .0;
         let (handle, replace) = own_handle(&self.state, session_id).await;
-        Some(registration_of(
+        let mut registration = registration_of(
             &view.session,
             self.host.as_deref(),
             handle.as_deref(),
             replace,
-        ))
+        );
+        // What the checkout says now, over what the session's record named
+        // at its launch: its branch and commit move as the agent works.
+        if let Some(dir) = registration.working_directory.clone() {
+            if let Some(repo) = self.repository(session_id, &dir).await {
+                registration.repo = Some(repo);
+            }
+        }
+        Some(registration.sanitized())
     }
 
     /// SH-AREQ3: renames the session in this machine's store
@@ -3109,6 +3287,214 @@ mod tests {
         assert_eq!(upstream_record(&other), other);
     }
 
+    /// The test's own log file under `target/test-logs/ah-server/`, named in
+    /// each assertion's message with its size.
+    fn reported_fields_log(name: &str, text: &str) -> String {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-server");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{name}-{}.log", std::process::id()));
+        let _ = std::fs::write(&path, text);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
+
+    /// The daemon reports a session's repository as its checkout names it:
+    /// the `origin` URL without the credentials a remote may embed, the
+    /// branch, and `HEAD`'s commit; no branch on a detached `HEAD`, and nothing
+    /// outside a checkout (`specs/REST-Service/API.md`
+    /// `PUT /api/v1/sessions/{id}/direct`, `repo`).
+    #[test]
+    fn repository_at_strips_origin_credentials_and_names_branch_and_commit() {
+        use ah_process_output::ReliableOutput as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut transcript = String::new();
+        let git = |args: &[&str], transcript: &mut String| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .reliable_output()
+                .expect("run git");
+            transcript.push_str(&format!(
+                "git {args:?}: {}\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            assert!(output.status.success(), "git {args:?}: {transcript}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "fix/flaky"], &mut transcript);
+        git(
+            &["config", "user.email", "fixture@test.invalid"],
+            &mut transcript,
+        );
+        git(&["config", "user.name", "Fixture"], &mut transcript);
+        git(&["config", "commit.gpgsign", "false"], &mut transcript);
+        git(
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://dev:ghp_fixturenotatoken@git.example.invalid/acme/storefront.git",
+            ],
+            &mut transcript,
+        );
+        // A repository with no commit yet: its remote and branch only.
+        let empty = repository_at(&work).expect("a repository without commits");
+        let hint = reported_fields_log("repository-at", &format!("{transcript}{empty:?}\n"));
+        assert_eq!(empty.commit, None, "{hint}");
+        assert_eq!(empty.branch.as_deref(), Some("fix/flaky"), "{hint}");
+
+        std::fs::write(work.join("f.txt"), "x\n").unwrap();
+        git(&["add", "-A"], &mut transcript);
+        git(&["commit", "-qm", "base"], &mut transcript);
+        let head = git(&["rev-parse", "HEAD"], &mut transcript);
+        let repo = repository_at(&work).expect("a checkout");
+        let hint = reported_fields_log("repository-at", &format!("{transcript}{repo:?}\n"));
+        assert_eq!(
+            repo.url.as_deref(),
+            Some("https://git.example.invalid/acme/storefront.git"),
+            "{hint}"
+        );
+        assert!(!format!("{repo:?}").contains("ghp_"), "{hint}");
+        assert_eq!(repo.branch.as_deref(), Some("fix/flaky"), "{hint}");
+        assert_eq!(repo.commit.as_deref(), Some(head.as_str()), "{hint}");
+        assert_eq!(repo.validate(), Ok(()), "{hint}");
+
+        // From a subdirectory, the checkout's repository.
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        assert_eq!(
+            repository_at(&work.join("sub")),
+            Some(repo.clone()),
+            "{hint}"
+        );
+
+        git(&["checkout", "-q", "--detach"], &mut transcript);
+        let detached = repository_at(&work).expect("a detached checkout");
+        let hint = reported_fields_log("repository-at", &format!("{transcript}{detached:?}\n"));
+        assert_eq!(detached.branch, None, "{hint}");
+        assert_eq!(detached.commit.as_deref(), Some(head.as_str()), "{hint}");
+
+        let outside = dir.path().join("not-a-checkout");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(repository_at(&outside), None, "{hint}");
+    }
+
+    /// A registration carries the session's working directory and the
+    /// repository this daemon's record of it holds, never a placeholder that
+    /// record holds for one it does not know, and never the record's title in
+    /// place of the prompt (AD-AREQ6, operator decision of 2026-11-18). The
+    /// prompt is the one the recording names: the latest `session_metadata`
+    /// event's `task_prompt`.
+    #[test]
+    fn a_registration_carries_the_sessions_prompt_workdir_and_recorded_repo() {
+        let session = |prompt: &str, path: &str, vcs: serde_json::Value| {
+            serde_json::from_value::<ah_rest_api_contract::Session>(serde_json::json!({
+                "id": "s",
+                "task": {"prompt": prompt, "attachments": {}, "labels": {}},
+                "agent": {"agent": {"software": "claude", "version": "2.1.312"}},
+                "runtime": {"type": "local"},
+                "workspace": {"snapshotProvider": "in_place", "mountPath": path},
+                "vcs": vcs,
+                "status": "running",
+                "createdAt": "2026-11-18T00:00:00Z",
+                "updatedAt": "2026-11-18T00:00:00Z",
+                "links": {"self": "", "events": "", "logs": ""},
+            }))
+            .expect("a minimal session")
+        };
+        let metadata = |seq: u64, payload: serde_json::Value| {
+            let event = ah_rest_api_contract::SessionEvent::Orchestration(
+                ah_rest_api_contract::types::SessionOrchestrationEvent {
+                    kind: b"session_metadata".to_vec(),
+                    target_session_id: None,
+                    description: None,
+                    payload: serde_json::to_vec(&payload).ok(),
+                    timestamp: seq,
+                },
+            );
+            Record::AgentEvent(ah_recorder::format::RecAgentEvent::new(
+                seq,
+                seq as u32,
+                ah_recorder::format::EVENT_TAG_AGENT_MESSAGE,
+                serde_json::to_vec(&event).unwrap(),
+            ))
+        };
+        let records = [
+            metadata(1, serde_json::json!({"task_prompt": "an earlier prompt"})),
+            metadata(
+                2,
+                serde_json::json!({"task_prompt": "Fix the flaky checkout test\nfully"}),
+            ),
+            metadata(3, serde_json::json!({"workspace_provider": "in_place"})),
+        ];
+        let hint = reported_fields_log("recorded-task-prompt", "three session_metadata records\n");
+        assert_eq!(
+            recorded_task_prompt(&records).as_deref(),
+            Some("Fix the flaky checkout test\nfully"),
+            "{hint}"
+        );
+        assert_eq!(recorded_task_prompt(&records[2..]), None, "{hint}");
+
+        let known = registration_of(
+            &session(
+                "ah claude: Fix the flaky checkout test",
+                "/home/dev/src/storefront",
+                serde_json::json!({
+                    "repo_url": "https://u:tok@git.example.invalid/acme/storefront.git",
+                    "branch": "main",
+                    "commit": null,
+                }),
+            ),
+            Some("build-07"),
+            None,
+            false,
+        );
+        let hint = reported_fields_log("registration-of-reported-fields", &format!("{known:?}\n"));
+        assert_eq!(
+            known.prompt, None,
+            "the record's title is not the prompt; {hint}"
+        );
+        assert_eq!(
+            known.working_directory.as_deref(),
+            Some("/home/dev/src/storefront"),
+            "{hint}"
+        );
+        assert_eq!(
+            known.repo,
+            Some(ah_rest_api_contract::DirectSessionRepo {
+                url: Some("https://git.example.invalid/acme/storefront.git".to_string()),
+                branch: Some("main".to_string()),
+                commit: None,
+            }),
+            "{hint}"
+        );
+
+        let unknown = registration_of(
+            &session(
+                "Unknown task",
+                "/tmp/workspace",
+                serde_json::json!({"repo_url": null, "branch": null, "commit": null}),
+            ),
+            Some("build-07"),
+            None,
+            false,
+        );
+        let hint =
+            reported_fields_log("registration-of-reported-fields", &format!("{unknown:?}\n"));
+        assert_eq!(
+            (unknown.prompt, unknown.working_directory, unknown.repo),
+            (None, None, None),
+            "{hint}"
+        );
+    }
+
     /// A running session's registration carries the upgrade marks this
     /// daemon's detail read attached to it; a session that ended carries none,
     /// whatever its activity still says (`specs/Live-Upgrades.md` § Display).
@@ -3397,6 +3783,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local.clone(),
             host: None,
+            repositories: Default::default(),
         };
 
         sessions
@@ -3496,6 +3883,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local,
             host: Some("build-07".to_string()),
+            repositories: Default::default(),
         };
 
         let named = sessions.describe("s-named").await.expect("the session is described");
@@ -3682,6 +4070,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local.clone(),
             host: Some("Build-07".to_string()),
+            repositories: Default::default(),
         };
 
         // Another host's scope, or a name a session here holds: kept.
@@ -3762,6 +4151,7 @@ mod tests {
         let sessions = AppStateLocalSessions {
             state: local,
             host: Some("build-07".to_string()),
+            repositories: Default::default(),
         };
         for (id, name, replace) in [
             ("s-parent", Some("review-2"), false),

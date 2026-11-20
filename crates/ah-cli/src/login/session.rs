@@ -55,8 +55,17 @@ pub enum SessionKind {
     Platform,
     /// An OSS single-user server's API-key exchange
     /// (Self-Hosted-Fleet.md §3.1); renewed through the `refresh_token` grant
-    /// at `POST /api/v1/auth/token`.
+    /// at `POST /api/v1/auth/token`. Since `specs/Hub-User-Login.md` this is
+    /// the host's **device session** (its `ah_scope` claim is `device`): it
+    /// authorizes enrolment, and every other call only while the hub still
+    /// accepts device credentials (HUL-AREQ5).
     OssApiKey,
+    /// A user login an OSS hub granted to this host through the
+    /// device-authorization grant (`specs/Hub-User-Login.md` HUL-AREQ3),
+    /// stored as a [`UserLogin`]; renewed through the `refresh_token` grant
+    /// at `POST /api/v1/auth/token`, whose `ahul_` refresh token rotates on
+    /// every use.
+    User,
 }
 
 /// A single persisted platform session for one `--server` target.
@@ -154,6 +163,59 @@ fn jwt_claim(token: &str, name: &str) -> Option<serde_json::Value> {
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()?.get(name).cloned()
 }
 
+/// A user login an OSS hub granted to this host (`specs/Hub-User-Login.md`
+/// HUL-AREQ3, HUL-AREQ4): the session (kind [`SessionKind::User`]), the
+/// login's id on the hub, the user it runs as, and whether it has ended.
+/// Never the device key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserLogin {
+    /// The access and refresh tokens, under the server URL they belong to.
+    #[serde(flatten)]
+    pub session: SessionEntry,
+    /// The login's id on the hub: what `ah login sessions` lists and
+    /// `ah login sessions revoke` takes.
+    pub login_id: String,
+    /// The user the login runs as (`user_id` of the grant).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub user_id: Option<String>,
+    /// Unix time (seconds) the login was granted.
+    #[serde(default)]
+    pub granted_at: i64,
+    /// Set when the hub refused to renew it (revoked, expired): the login is
+    /// kept, so `ah login status` can say it ended, but nothing presents its
+    /// tokens again.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ended: Option<EndedLogin>,
+}
+
+impl std::fmt::Debug for UserLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserLogin")
+            .field("session", &self.session)
+            .field("login_id", &self.login_id)
+            .field("user_id", &self.user_id)
+            .field("granted_at", &self.granted_at)
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+/// How and when a [`UserLogin`] ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedLogin {
+    /// Unix time (seconds) the CLI or the daemon learned it.
+    pub at: i64,
+    /// The hub's code: `login_revoked`, `login_expired` or `invalid_grant`.
+    pub reason: String,
+}
+
+impl UserLogin {
+    /// Whether the login still authorizes calls, as far as this host knows.
+    pub fn is_active(&self) -> bool {
+        self.ended.is_none()
+    }
+}
+
 /// The session store's exclusive lock ([`SessionStore::lock`]); released when
 /// dropped (closing the file releases the `flock`).
 pub struct SessionStoreLock {
@@ -165,6 +227,12 @@ pub struct SessionStoreLock {
 pub struct SessionStore {
     #[serde(default)]
     sessions: BTreeMap<String, SessionEntry>,
+    /// The user logins OSS hubs granted to this host, by server URL
+    /// (`specs/Hub-User-Login.md` HUL-AREQ4). Kept apart from `sessions`,
+    /// which holds the device session the same hub's enrolment uses, so
+    /// neither replaces the other.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    user_logins: BTreeMap<String, UserLogin>,
 }
 
 impl SessionStore {
@@ -201,6 +269,49 @@ impl SessionStore {
                 .values()
                 .find(|entry| entry.server.trim_end_matches('/') == wanted)
         })
+    }
+
+    /// The user login stored for a server URL, ignoring a trailing `/` on
+    /// either side ([`Self::find_for_url`]); ended ones included.
+    pub fn user_login_for_url(&self, url: &str) -> Option<&UserLogin> {
+        let wanted = url.trim_end_matches('/');
+        self.user_logins.get(url).or_else(|| {
+            self.user_logins
+                .values()
+                .find(|login| login.session.server.trim_end_matches('/') == wanted)
+        })
+    }
+
+    /// Insert or replace the user login for its server.
+    pub fn upsert_user_login(&mut self, login: UserLogin) {
+        let key = self
+            .user_login_key(&login.session.server)
+            .unwrap_or_else(|| login.session.server.clone());
+        self.user_logins.insert(key, login);
+    }
+
+    /// Remove the user login of a server URL (trailing `/` ignored),
+    /// returning it if present.
+    pub fn remove_user_login(&mut self, url: &str) -> Option<UserLogin> {
+        let key = self.user_login_key(url)?;
+        self.user_logins.remove(&key)
+    }
+
+    /// Every stored user login, in server-URL order.
+    pub fn user_logins(&self) -> impl Iterator<Item = &UserLogin> {
+        self.user_logins.values()
+    }
+
+    /// The map key the user login of `url` is stored under.
+    fn user_login_key(&self, url: &str) -> Option<String> {
+        let wanted = url.trim_end_matches('/');
+        self.user_logins
+            .iter()
+            .find(|(key, login)| {
+                key.trim_end_matches('/') == wanted
+                    || login.session.server.trim_end_matches('/') == wanted
+            })
+            .map(|(key, _)| key.clone())
     }
 
     /// Take the store's exclusive lock (`session.json.lock` beside `path`),
@@ -486,6 +597,45 @@ mod tests {
         );
         drop(guard);
         probe.try_lock_exclusive().expect("released when the guard drops");
+    }
+
+    /// Hub-User-Login.md HUL-AREQ4: a user login is stored beside the
+    /// device session of the same server, neither replacing the other, and
+    /// survives a reload; its tokens never reach `Debug`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_user_login_is_kept_beside_the_device_session() {
+        let dir = tempdir().unwrap();
+        let path = SessionStore::path_in(dir.path());
+        let mut store = SessionStore::default();
+        store.upsert(sample("http://hub:1"));
+        let mut session = sample("http://hub:1/");
+        session.access_token = "user-access".to_string();
+        session.refresh_token = "ahul_secret".to_string();
+        session.kind = Some(SessionKind::User);
+        store.upsert_user_login(UserLogin {
+            session,
+            login_id: "login-1".to_string(),
+            user_id: Some("single-user".to_string()),
+            granted_at: 5,
+            ended: None,
+        });
+        store.save(&path).unwrap();
+
+        let mut store = SessionStore::load(&path).unwrap();
+        assert_eq!(store.get("http://hub:1").unwrap().access_token, "access");
+        let login = store.user_login_for_url("http://hub:1").expect("found by URL");
+        assert!(login.is_active());
+        assert_eq!(login.session.kind, Some(SessionKind::User));
+        assert_eq!(login.login_id, "login-1");
+        assert!(!format!("{login:?}").contains("ahul_secret"));
+
+        assert!(store.remove_user_login("http://hub:1").is_some());
+        assert!(store.user_login_for_url("http://hub:1/").is_none());
+        assert!(
+            store.get("http://hub:1").is_some(),
+            "the device session stays"
+        );
     }
 
     #[test]

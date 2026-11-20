@@ -269,6 +269,10 @@ let
           "--server-token-key"
           cfg.identity.tokenKeyPath
         ]
+        ++ lib.optionals (cfg.deviceCredentials != null) [
+          "--device-credentials"
+          cfg.deviceCredentials
+        ]
         ++ cfg.extraArgs
       )
     }
@@ -547,6 +551,28 @@ in
         key. Removing an entry revokes that client (and its sessions) only.
         Names use `[A-Za-z0-9._-]`, start with a letter or digit, and are at
         most 64 characters.
+      '';
+    };
+
+    deviceCredentials = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "legacy"
+          "warn"
+          "enrolment-only"
+        ]
+      );
+      default = null;
+      example = "enrolment-only";
+      description = ''
+        What a device credential (a key of `apiKeyFiles`, or the session
+        exchanged for one) may do outside enrolment
+        (specs/Hub-User-Login.md HUL-AREQ5): `legacy` accepts it everywhere,
+        `warn` accepts it and flags the response with
+        `AH-Deprecation: user-login-required`, `enrolment-only` refuses it
+        with `403 user_login_required`, so each host must `ah login`. `null`
+        leaves the server's default (`warn`, or `auth.device-credentials` of
+        the service user's configuration). Passed as `--device-credentials`.
       '';
     };
 

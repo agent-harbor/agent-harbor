@@ -138,6 +138,14 @@ OPTIONS (unattended enrollment and subcommands)
 SUBCOMMANDS
   list                         One row per enrollment: state, source, server
   status [<NAME>] [--json]     Each enrollment's connection (see below)
+  status --server <NAME> [--json]
+                               This host's user login on an OSS hub, and the daemon's connection to it
+  approve <USER_CODE> --server <NAME> [--deny] [--yes]
+                               Approve (or deny) a host's login request as the user
+  sessions --server <NAME> [--json]
+                               The user's logins on the hub, one per host
+  sessions revoke <ID> --server <NAME>
+                               Revoke one of them
   pause <NAME>                 Keep the enrollment's configuration, disconnect
   resume <NAME>                Resume a paused enrollment
   set-default <NAME>           Mark which enrollment local sessions use by default
@@ -151,14 +159,118 @@ SUBCOMMANDS
                                (`<N>ms`, `<N>s`, `<N>m` or `never`)
 ```
 
-#### OSS single-user servers (API-key login)
+#### OSS hubs: logging the host in as the user
 
-> [!NOTE]
-> **Pending ([Hub-User-Login.md](../Hub-User-Login.md), operator decision of
-> 2026-11-18, approved).** Against an OSS hub, `ah login` will run the device-authorization
-> grant and use the API key only as the device credential that asks for it
-> (HUL-AREQ1, HUL-AREQ3); `ah login approve` and `ah login sessions` are
-> added (HUL-AREQ4).
+[Hub-User-Login.md](../Hub-User-Login.md) HUL-AREQ3 to HUL-AREQ5. On an OSS
+hub a host's own key is a **device** key: it enrolls the host and asks for a
+login, and every other call runs as the user with a login the user granted
+to the host. The catalog entry names the device key:
+
+```toml
+[servers.macbook-2012]
+url = "http://macbook-2012.local:39030"
+auth_mode = "login"
+device_key_file = "~/.config/agent-harbor/keys/macbook-2012.apikey"
+```
+
+(`device_key_file` and `api_key_file` are one key; an entry names it once.)
+
+```text
+ah login --server <NAME> [--device-name <NAME>] [--json]
+ah login approve <USER_CODE> --server <NAME> [--deny] [--yes] [--json]
+ah login sessions --server <NAME> [--json]
+ah login sessions revoke <ID> --server <NAME> [--json]
+ah login status --server <NAME> [--json]
+ah logout --server <NAME>
+```
+
+**`ah login --server <name>`** against an `auth_mode = "login"` entry:
+
+1. When the session store holds a login for the hub, it is checked with the
+   hub (`GET /api/v1/auth/sessions`, renewed if needed). If the hub accepts
+   it, nothing else happens: `Already logged in to <name> as <user> (login
+<id>); nothing to do.`, exit 0 (`--json`: `"status": "already_logged_in"`).
+2. Otherwise the device key is exchanged for a device session
+   (`POST /api/v1/auth/api-key/session`), stored as the host's `oss_api_key`
+   session (what enrolment uses), and the device-authorization grant runs with
+   it: `POST /api/v1/auth/device/code` with `{"deviceName": <--device-name,
+default the hostname>}`. The command prints the verification address and the
+   user code, never a token, and polls `POST /api/v1/auth/device/token` at the
+   hub's `interval` (5 s more on each `slow_down`) until it is approved, denied
+   (`access_denied`) or `expires_in` runs out (`expired_token`).
+3. The granted login is stored as kind `user` (with its login id and user id)
+   beside the device session, and the daemon is poked to use it.
+
+`--device-code` asks for the user login through an `auth_mode = "api_key"`
+entry too. Such an entry is read as a login entry whose `api_key_file` is the
+device key, and every command that reads it warns once per entry:
+
+```text
+warning: server '<name>': auth_mode = "api_key" is deprecated and read as auth_mode = "login" with its api_key_file as the device_key_file (Hub-User-Login.md HUL-AREQ5); …
+```
+
+Without `--device-code`, `ah login` on an `api_key` entry still exchanges the
+key for the device session (below), so an unattended script keeps working
+while the hub accepts device credentials.
+
+**`ah login approve <user-code> --server <name>`** runs where the user
+already is the user (the owner's key, a per-user key, or a user login). It
+fetches the request (`GET /api/v1/auth/device/grants/{user_code}`) and shows
+the requesting device's name, its enrolment identity (the device key's name),
+the address it asked from and when the code expires, then asks
+`Approve this login request if the device above is the one in front of you
+[y/N]`. `--yes` skips the question and is required when stdin is not a
+terminal. `--deny` denies instead. A request that is no longer pending is
+refused before the hub is asked.
+
+**`ah login sessions --server <name>`** lists the user's logins on the hub
+(`id`, `device_name`, `key_name`, `remote_addr`, `created_at`,
+`last_refreshed_at`, `expires_at`, `revoked_at`, `active`, `current`; `--json`
+prints `{"sessions": [...]}`). `ah login sessions revoke <id>` revokes one
+(`DELETE /api/v1/auth/sessions/{id}`); revoking this host's own login also
+marks it ended locally.
+
+**`ah login status --server <name>`** reports this host's login on the hub and
+the daemon's connection to it. Exit 0 whatever the state. `--json`:
+
+```json
+{
+  "server": "hub",
+  "url": "http://hub.local:39030",
+  "user_login": {
+    "state": "active",
+    "verified": true,
+    "login_id": "4f6c…",
+    "user_id": "single-user",
+    "device_name": "macbook-2012",
+    "granted_at": "2026-11-19T10:00:00+00:00",
+    "access_token_expires_at": "2026-11-19T11:00:00+00:00"
+  },
+  "connection": { "daemon": "running", "state": "online", "last_error": null }
+}
+```
+
+`user_login.state` is `active` (checked with the hub; `verified: false` and
+`error` when the hub could not be asked), `ended` (with `reason`:
+`login_revoked`, `login_expired` or `invalid_grant`, and `ended_at`), or
+`none` (`{"state": "none"}`). `connection` is `{"daemon": "not_running"}`
+when no daemon runs; its `state` is the row of `ah servers status`
+(`connecting`, `online`, `offline`, `login_required`). Without `--json`:
+`<name> (<url>): user login active as <user> (login <id>)`, then
+`daemon connection: <state>`.
+
+**Using the login.** Every REST-backed command and the daemon present the
+user login when one is stored, renew it before it expires and on `401`, and
+write the rotated pair to the store atomically. When the hub ends it
+(revoked, expired), the command fails with
+`user login for <name> ended: run ah login --server <name>` and **exit code
+3**, and the daemon marks the server `login_required` in `ah servers status`,
+logs it once and sends it nothing until the session store changes or `ah
+login` pokes it. **`ah logout --server <name>`** revokes the login on the hub
+(`POST /api/v1/auth/revoke` with its refresh token; `--json` reports
+`"user_login_revoked"`) and then deletes it and the device session locally.
+
+#### OSS single-user servers (API-key login)
 
 The OSS edition of `ah server` (SQLite, API-key authentication) does not serve
 the hosted platform's browser/device OAuth endpoints. When `--server` resolves to
@@ -184,7 +296,7 @@ session uses `POST /api/v1/auth/token` with `grant_type=refresh_token`.
 attach`, `ah executors mint-token`, `ah servers proxy`) resolves the server exactly as `ah login`
 does and presents the session stored for it, else the catalog entry's API key
 (Self-Hosted-Fleet.md §3.5). The session store records how each session was
-obtained (`kind`: `oss_api_key` or `platform`), and that decides how it is
+obtained (`kind`: `oss_api_key`, `platform` or `user`), and that decides how it is
 renewed: an access token past its expiry is renewed before the command's first
 request, and one the server refuses with `401` is renewed and the request
 retried once — an OSS session through the `refresh_token` grant, a platform

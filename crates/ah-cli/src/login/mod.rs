@@ -30,9 +30,11 @@ pub mod bootstrap_token;
 pub mod browser_flow;
 pub mod device_flow;
 pub mod enrollment;
+pub mod hub_user_login;
 pub mod pkce;
 pub mod renewal;
 pub mod session;
+pub mod user_login_cmd;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -40,6 +42,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
+
+use ah_config_types::server::ServerAuthMode;
 
 use crate::config::ConfigResult;
 use crate::login::session::{SessionEntry, SessionStore};
@@ -249,6 +253,8 @@ async fn acquire_tokens<R: device_flow::DeviceFlowReporter>(
                     refresh_token: tokens.refresh_token,
                     token_type: tokens.token_type,
                     expires_in: tokens.expires_in,
+                    user_id: None,
+                    login_id: None,
                 });
             }
             Err(err) => notes.push(format!(
@@ -303,10 +309,22 @@ impl LoginArgs {
         // consume it, but store nothing secret in M2.
         let _passphrase = read_passphrase_opt(self.passphrase_file.as_deref())?;
 
+        // Hub-User-Login.md HUL-AREQ3: an `auth_mode = "login"` entry logs
+        // this host in as the user through the hub's device-authorization
+        // grant, asked for with the entry's device key. `--device-code` asks
+        // for the same login through an `api_key` entry, whose key is read
+        // as the device key (HUL-AREQ5).
+        if target.user_login_mode || (self.device_code && target.api_key.is_some()) {
+            return self.run_user_login(&target, device_name, &credentials_dir).await;
+        }
+
         // Self-Hosted-Fleet §3.1: an OSS single-user server authenticates with an
         // API key, not a browser/device OAuth flow. When the resolved server
         // carries one (from a catalog entry or `--api-key-file`), exchange it for
-        // a session instead of running an OAuth grant.
+        // a session instead of running an OAuth grant. Since Hub-User-Login.md
+        // that key is the host's device key: the session it gives enrolls the
+        // host, and authorizes the hub's other calls only while the hub accepts
+        // device credentials (HUL-AREQ5, warned about when the entry resolved).
         if let Some(api_key) = target.api_key.clone() {
             let outcome =
                 api_key::sign_in_with_api_key(&server, &api_key, device_name, &credentials_dir)
@@ -418,6 +436,56 @@ impl LoginArgs {
         Ok(())
     }
 
+    /// `ah login --server <name>` against an OSS hub by user login
+    /// ([`hub_user_login::sign_in`], HUL-AREQ3). Prints the user code and the
+    /// verification address (never a token), waits for the approval, and
+    /// reports who is logged in; a host already logged in is told so.
+    async fn run_user_login(
+        &self,
+        target: &LoginTarget,
+        device_name: String,
+        credentials_dir: &std::path::Path,
+    ) -> Result<()> {
+        let hint = target.catalog_name.clone().unwrap_or_else(|| target.url.clone());
+        let reporter = device_flow::StdoutReporter { quiet: self.json };
+        let outcome =
+            hub_user_login::sign_in(target, &hint, device_name, credentials_dir, &reporter).await?;
+        if self.json {
+            crate::rest_cli::print_json(&serde_json::json!({
+                "status": if outcome.already_logged_in { "already_logged_in" } else { "logged_in" },
+                "server": target.url,
+                "server_name": target.catalog_name,
+                "auth": "user_login",
+                "user_id": outcome.user_id,
+                "login_id": outcome.login_id,
+                "session_path": outcome.session_path,
+                "fleet": outcome
+                    .fleet_summary
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+            }))?;
+            return Ok(());
+        }
+        let user = outcome.user_id.as_deref().unwrap_or("the hub's user");
+        if outcome.already_logged_in {
+            print_line(&format!(
+                "Already logged in to {hint} as {user} (login {}); nothing to do.",
+                outcome.login_id
+            ));
+        } else {
+            print_line(&format!(
+                "Logged in to {hint} as {user} (login {}).",
+                outcome.login_id
+            ));
+            if outcome.fleet_summary.is_some() {
+                print_line(
+                    "The daemon now reaches the hub as you; run `ah servers status` to check.",
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// `ah login --server <url> --bootstrap-token bootstrap_v1_...`: redeem the
     /// hub's first-boot token, save the hub in the catalog, store the session
     /// and let the daemon self-enroll this workstation
@@ -492,6 +560,14 @@ pub struct LoginTarget {
     /// (`fallback_urls`, Self-Hosted-Fleet.md §3.10); empty for a raw URL and
     /// a single-address entry. Validated against `url` when resolved.
     pub fallback_urls: Vec<String>,
+    /// The catalog entry says `auth_mode = "login"` (`specs/Hub-User-Login.md`
+    /// HUL-AREQ5): `ah login` runs the device-authorization grant, and the
+    /// entry's key is a device key, never presented as an API key.
+    pub user_login_mode: bool,
+    /// The entry's device key file, for a login entry or an `api_key` entry
+    /// (whose key file is read as its `device_key_file`). Read only when a
+    /// device credential is needed (enrolment, starting a login).
+    pub device_key_file: Option<PathBuf>,
 }
 
 // Hand-written so the API key can never reach a log line through `{:?}`.
@@ -502,6 +578,7 @@ impl std::fmt::Debug for LoginTarget {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("catalog_name", &self.catalog_name)
             .field("fallback_urls", &self.fallback_urls.len())
+            .field("user_login_mode", &self.user_login_mode)
             .finish()
     }
 }
@@ -727,8 +804,14 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
             api_key: override_key,
             catalog_name: None,
             fallback_urls: Vec::new(),
+            user_login_mode: false,
+            device_key_file: None,
         }),
         ResolvedServer::Catalog { name, entry } => {
+            let user_login_mode = entry.auth_mode == ServerAuthMode::Login;
+            if entry.auth_mode == ServerAuthMode::ApiKey {
+                warn_api_key_entry_once(&name);
+            }
             let api_key = match override_key {
                 Some(key) => Some(key),
                 None => entry
@@ -745,14 +828,54 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
                      and path of its url (Self-Hosted-Fleet.md §3.10)"
                 );
             }
+            let device_key_file = match entry.auth_mode {
+                ServerAuthMode::ApiKey | ServerAuthMode::Login => entry.api_key_file.clone(),
+                ServerAuthMode::Header | ServerAuthMode::Oauth2 => None,
+            };
             Ok(LoginTarget {
                 url: entry.url,
                 api_key,
                 catalog_name: Some(name),
                 fallback_urls: entry.fallback_urls,
+                user_login_mode,
+                device_key_file,
             })
         }
     }
+}
+
+/// Tell the user, once per command and entry, that an `auth_mode =
+/// "api_key"` entry is read as a login entry (`specs/Hub-User-Login.md`
+/// HUL-AREQ5): its key is the host's device key, which enrolls the host; the
+/// hub's other calls run as the user logged in with `ah login`. Names the
+/// entry and the keys, never a value.
+fn warn_api_key_entry_once(name: &str) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    let first = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_string());
+    if !first {
+        return;
+    }
+    let message = api_key_entry_warning(name);
+    tracing::warn!(server = %name, "{message}");
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!("warning: {message}");
+    }
+}
+
+/// The sentence of [`warn_api_key_entry_once`].
+pub(crate) fn api_key_entry_warning(name: &str) -> String {
+    format!(
+        "server '{name}': auth_mode = \"api_key\" is deprecated and read as auth_mode = \"login\" \
+         with its api_key_file as the device_key_file (Hub-User-Login.md HUL-AREQ5); the key \
+         now only enrolls this host. Set auth_mode = \"login\" and device_key_file, and run \
+         `ah login --server {name}` to log this host in as you"
+    )
 }
 
 /// Resolve the platform server URL using the same precedence the REST CLI

@@ -177,6 +177,7 @@ impl StoreRecorder {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                registered_by_origin: false,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{id}"),
                     events: format!("/api/v1/sessions/{id}/events"),

@@ -375,6 +375,18 @@ pub async fn issue_device_token(
         )));
     }
     let org_id = tenant.org_id().as_str();
+    // Hub-User-Login.md decision Q2: a token issued with a hub user login's
+    // access token is recorded against that login, whose revocation revokes
+    // it (`crate::hub_login::end_logins`).
+    let login_id = match crate::auth::AuthConfig::from_server_config(&state.config)
+        .classify_credential(
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+        ) {
+        crate::auth::CredentialClass::User { login_id, .. } => login_id,
+        _ => None,
+    };
     let token = mint_token(LLM_PROXY_DEVICE_TOKEN_PREFIX);
     let digest = token_sha256(&token);
     let token_id = uuid::Uuid::now_v7().to_string();
@@ -392,6 +404,7 @@ pub async fn issue_device_token(
             created_at: now,
             expires_at: Some(expires_at),
             scopes: "",
+            login_id: login_id.as_deref(),
         })
         .await?;
     if let Err(DeviceTokenRefusal::DeviceRevoked) = inserted {
@@ -474,6 +487,7 @@ pub async fn issue_service_token(
             created_at: now,
             expires_at,
             scopes: &scopes,
+            login_id: None,
         })
         .await?;
     tracing::info!(target: "ah_audit", event = "llm_proxy_service_token_issued", org_id, %token_id, "minted a proxy service token");

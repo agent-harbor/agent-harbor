@@ -23,6 +23,16 @@
 //! store first, so concurrent commands neither lose each other's sessions nor
 //! spend one refresh token twice. A refused refresh fails with a message that
 //! tells the user to run `ah login`.
+//!
+//! A **user login** (`specs/Hub-User-Login.md` HUL-AREQ4,
+//! [`StoredSessionRenewal::for_user_login`]) renews through the same grant;
+//! its `ahul_` refresh token rotates on every use. When the hub refuses the
+//! refresh because the login ended (`login_revoked`, `login_expired`, or
+//! `invalid_grant` for a token it no longer knows), the login is marked
+//! ended in the store and the renewal fails with
+//! [`ah_rest_client::user_login_ended_message`], which the CLI turns into exit
+//! code 3 and the daemon's pool into `login_required`. A marked login is
+//! never presented again: renewing it fails at once, without a request.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,10 +40,15 @@ use std::time::Duration;
 use ah_rest_client::{AuthMethod, CredentialRenewal};
 use serde::Deserialize;
 
-use crate::login::session::{SessionEntry, SessionKind, SessionStore};
+use crate::login::session::{EndedLogin, SessionEntry, SessionKind, SessionStore};
 
 /// `POST` path of the OSS `refresh_token` grant.
 pub const OSS_TOKEN_PATH: &str = "/api/v1/auth/token";
+
+/// The hub's answers to a user login's refresh that mean the login is over
+/// (`specs/REST-Service/API.md` § "Hub user login"): revoked, past its
+/// lifetime, or a refresh token the hub no longer accepts.
+const LOGIN_ENDED_CODES: &[&str] = &["login_revoked", "login_expired", "invalid_grant"];
 
 /// Bound on one refresh request.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,12 +63,16 @@ pub struct StoredSessionRenewal {
     /// How the user names the server (`--server` value), for the `ah login`
     /// hint of a refusal.
     login_hint: String,
+    /// Which stored session this renews: the server's session (`false`) or
+    /// its user login (`true`, [`SessionStore::user_login_for_url`]).
+    user_login: bool,
 }
 
 impl std::fmt::Debug for StoredSessionRenewal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredSessionRenewal")
             .field("server", &self.server)
+            .field("user_login", &self.user_login)
             .finish_non_exhaustive()
     }
 }
@@ -67,8 +86,9 @@ struct RenewedPair {
 
 /// Why a refresh produced no pair.
 enum RefreshFailure {
-    /// The server refused the refresh token (expired, revoked, unknown).
-    Refused(String),
+    /// The server refused the refresh token (expired, revoked, unknown):
+    /// why, and the server's error code when it named a known one.
+    Refused(String, Option<String>),
     /// The server does not serve this refresh endpoint.
     NotServed,
     /// Anything else: transport, a server error, an undecodable answer.
@@ -81,6 +101,16 @@ impl StoredSessionRenewal {
             server,
             credentials_dir,
             login_hint,
+            user_login: false,
+        }
+    }
+
+    /// Renews the **user login** stored for `server` (HUL-AREQ4) rather than
+    /// its session.
+    pub fn for_user_login(server: String, credentials_dir: PathBuf, login_hint: String) -> Self {
+        Self {
+            user_login: true,
+            ..Self::new(server, credentials_dir, login_hint)
         }
     }
 
@@ -122,6 +152,9 @@ impl StoredSessionRenewal {
             .map_err(|err| self.sign_in_again(&format!("{err:#}")))?;
         let mut store =
             SessionStore::load(&path).map_err(|err| self.sign_in_again(&format!("{err:#}")))?;
+        if self.user_login {
+            return self.renew_user_login(&path, &mut store, rejected).await;
+        }
         let Some(mut entry) = store.find_for_url(&self.server).cloned() else {
             return Err(self.sign_in_again("no session is stored for it"));
         };
@@ -133,7 +166,7 @@ impl StoredSessionRenewal {
         }
 
         let pair = self.refresh(&entry).await.map_err(|failure| match failure {
-            RefreshFailure::Refused(reason) | RefreshFailure::Failed(reason) => {
+            RefreshFailure::Refused(reason, _) | RefreshFailure::Failed(reason) => {
                 self.sign_in_again(&reason)
             }
             RefreshFailure::NotServed => {
@@ -152,10 +185,70 @@ impl StoredSessionRenewal {
         Ok(access_token)
     }
 
+    /// [`Self::renew_detached`] for the user login, with the store's lock
+    /// held by the caller.
+    async fn renew_user_login(
+        &self,
+        path: &std::path::Path,
+        store: &mut SessionStore,
+        rejected: Option<&str>,
+    ) -> Result<String, String> {
+        let ended = || ah_rest_client::user_login_ended_message(&self.login_hint);
+        let Some(mut login) = store.user_login_for_url(&self.server).cloned() else {
+            // `ah logout` removed it while a command ran with it.
+            return Err(ended());
+        };
+        if login.ended.is_some() {
+            return Err(ended());
+        }
+        let now = chrono::Utc::now().timestamp();
+        if rejected.is_some_and(|token| token != login.session.access_token)
+            && !login.session.is_effectively_expired(now)
+        {
+            return Ok(login.session.access_token);
+        }
+        match oss_refresh(&self.server, &login.session.refresh_token).await {
+            Ok(pair) => {
+                login.session.access_token = pair.access_token;
+                login.session.refresh_token = pair.refresh_token;
+                login.session.access_token_expires_at = pair.expires_in.map(|ttl| now + ttl);
+                let access_token = login.session.access_token.clone();
+                store.upsert_user_login(login);
+                store.save(path).map_err(|err| {
+                    self.sign_in_again(&format!("storing the renewed login failed: {err:#}"))
+                })?;
+                tracing::info!(server = %self.server, "renewed the stored user login");
+                Ok(access_token)
+            }
+            Err(RefreshFailure::Refused(_, Some(code)))
+                if LOGIN_ENDED_CODES.contains(&code.as_str()) =>
+            {
+                login.ended = Some(EndedLogin {
+                    at: now,
+                    reason: code.clone(),
+                });
+                store.upsert_user_login(login);
+                if let Err(err) = store.save(path) {
+                    tracing::warn!(server = %self.server, error = %format!("{err:#}"), "could not record that the user login ended");
+                }
+                tracing::warn!(server = %self.server, reason = %code, "the hub ended this host's user login");
+                Err(ended())
+            }
+            Err(RefreshFailure::Refused(reason, _) | RefreshFailure::Failed(reason)) => {
+                Err(self.sign_in_again(&reason))
+            }
+            Err(RefreshFailure::NotServed) => {
+                Err(self.sign_in_again("the server serves no refresh endpoint for this login"))
+            }
+        }
+    }
+
     /// Spend the stored refresh token at the endpoint its kind names.
     async fn refresh(&self, entry: &SessionEntry) -> Result<RenewedPair, RefreshFailure> {
         match entry.effective_kind() {
-            Some(SessionKind::OssApiKey) => oss_refresh(&self.server, &entry.refresh_token).await,
+            Some(SessionKind::OssApiKey | SessionKind::User) => {
+                oss_refresh(&self.server, &entry.refresh_token).await
+            }
             Some(SessionKind::Platform) => {
                 platform_refresh(&self.server, &entry.refresh_token).await
             }
@@ -230,15 +323,27 @@ async fn oss_refresh(server: &str, refresh_token: &str) -> Result<RenewedPair, R
     let summary = crate::login::oauth_error_summary(&body);
     Err(match status {
         reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED => {
-            RefreshFailure::Refused(format!(
-                "the server refused the refresh: HTTP {status}, {summary}"
-            ))
+            RefreshFailure::Refused(
+                format!("the server refused the refresh: HTTP {status}, {summary}"),
+                refusal_code(&body),
+            )
         }
         reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
             RefreshFailure::NotServed
         }
         _ => RefreshFailure::Failed(format!("the refresh failed: HTTP {status}, {summary}")),
     })
+}
+
+/// The error code of a refused refresh (`code`, else `error`), when it is
+/// one of the codes a renewal acts on ([`LOGIN_ENDED_CODES`]).
+fn refusal_code(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    ["code", "error"]
+        .iter()
+        .filter_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+        .find(|code| LOGIN_ENDED_CODES.contains(code))
+        .map(str::to_string)
 }
 
 /// The hosted platform's refresh (`POST /api/v1/auth/refresh`, camelCase).
@@ -279,9 +384,10 @@ async fn platform_refresh(
     Err(match status {
         reqwest::StatusCode::BAD_REQUEST
         | reqwest::StatusCode::UNAUTHORIZED
-        | reqwest::StatusCode::FORBIDDEN => RefreshFailure::Refused(format!(
-            "the server refused the refresh: HTTP {status}, {summary}"
-        )),
+        | reqwest::StatusCode::FORBIDDEN => RefreshFailure::Refused(
+            format!("the server refused the refresh: HTTP {status}, {summary}"),
+            None,
+        ),
         reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
             RefreshFailure::NotServed
         }
@@ -462,6 +568,67 @@ mod tests {
             0,
             "an OSS refresh token is never presented to the hosted endpoint"
         );
+    }
+
+    fn store_user_login(dir: &std::path::Path, server: &str, refresh: &str) {
+        let mut store = SessionStore::default();
+        store.upsert_user_login(crate::login::session::UserLogin {
+            session: SessionEntry {
+                server: server.to_string(),
+                access_token: "at-old".to_string(),
+                refresh_token: refresh.to_string(),
+                access_token_expires_at: Some(1),
+                device_name: None,
+                kind: Some(SessionKind::User),
+            },
+            login_id: "login-1".to_string(),
+            user_id: Some("single-user".to_string()),
+            granted_at: 1,
+            ended: None,
+        });
+        store.save(&SessionStore::path_in(dir)).unwrap();
+    }
+
+    /// Hub-User-Login.md HUL-AREQ4: a user login renews through the grant
+    /// and the rotated pair replaces the old one in its own slot; a refused
+    /// refresh marks it ended and fails with the ended-login sentence, and a
+    /// marked login is refused at once from then on.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_user_login_rotates_and_a_refused_one_is_marked_ended() {
+        let server = oss_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_user_login(dir.path(), &server, "rt-good");
+        let renewal = StoredSessionRenewal::for_user_login(
+            server.clone(),
+            dir.path().to_path_buf(),
+            "hub".into(),
+        );
+        assert_eq!(
+            renewal.renew_access_token(Some("at-old")).await.unwrap(),
+            "at-new"
+        );
+        let store = SessionStore::load(&SessionStore::path_in(dir.path())).unwrap();
+        let login = store.user_login_for_url(&server).unwrap();
+        assert_eq!(login.session.refresh_token, "rt-new");
+        assert!(login.is_active());
+        assert!(
+            store.find_for_url(&server).is_none(),
+            "no session slot is written"
+        );
+
+        store_user_login(dir.path(), &server, "rt-revoked");
+        let err = renewal.renew_access_token(Some("at-old")).await.expect_err("refused");
+        assert!(ah_rest_client::is_user_login_ended(&err), "{err}");
+        assert_eq!(err, "user login for hub ended: run ah login --server hub");
+        let store = SessionStore::load(&SessionStore::path_in(dir.path())).unwrap();
+        let login = store.user_login_for_url(&server).unwrap();
+        assert_eq!(
+            login.ended.as_ref().map(|e| e.reason.as_str()),
+            Some("invalid_grant")
+        );
+        let again = renewal.renew_access_token(None).await.expect_err("still ended");
+        assert!(ah_rest_client::is_user_login_ended(&again), "{again}");
     }
 
     #[tokio::test]

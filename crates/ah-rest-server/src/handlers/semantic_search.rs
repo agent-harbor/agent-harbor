@@ -129,10 +129,12 @@ async fn tenant_owns_workspace_path(
         )
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list tenant sessions: {e}")))?;
-    for session in sessions
-        .iter()
-        .filter(|session| paths_match(&session.workspace.mount_path, workspace_path))
-    {
+    for session in sessions.iter().filter(|session| {
+        paths_match(
+            crate::local_workspace::local_mount_path(session),
+            workspace_path,
+        )
+    }) {
         let scope = state
             .session_store
             .session_team_scope_for_tenant(&session.id, org_id, false)

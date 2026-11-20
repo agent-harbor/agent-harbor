@@ -488,6 +488,8 @@ pub async fn page(
 }
 
 /// `GET /api/v1/notifications/{id}/remote-view/ws` (a WebSocket upgrade).
+// One argument per axum extractor.
+#[allow(clippy::too_many_arguments)]
 pub async fn socket(
     State(state): State<AppState>,
     tenant: Option<Extension<TenantContext>>,
@@ -495,6 +497,7 @@ pub async fn socket(
     Path(id): Path<String>,
     Query(query): Query<SocketQuery>,
     upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
+    login: Option<Extension<crate::hub_login::LoginRevoked>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let org = org_of(tenant.as_ref());
@@ -525,11 +528,18 @@ pub async fn socket(
     };
     let upstream = format!("ws://127.0.0.1:{}/handoff/{}/ws", view.port, view.token);
     let held = crate::request_activity::hold_upgraded(upgrade_activity);
-    upgrade.on_upgrade(move |client| async move {
-        let _held = held;
-        if let Err(error) = crate::handlers::novnc_proxy::relay_websocket(client, &upstream).await {
-            tracing::debug!(%error, "handoff view relay ended");
-        }
+    // Closed when the hub user login it was opened with is revoked
+    // (Hub-User-Login.md HUL-AREQ4).
+    let revoked = login.map(|Extension(revoked)| revoked);
+    upgrade.on_upgrade(move |client| {
+        crate::hub_login::until_login_revoked(revoked, async move {
+            let _held = held;
+            if let Err(error) =
+                crate::handlers::novnc_proxy::relay_websocket(client, &upstream).await
+            {
+                tracing::debug!(%error, "handoff view relay ended");
+            }
+        })
     })
 }
 

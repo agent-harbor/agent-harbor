@@ -630,6 +630,11 @@ pub struct ServerConfig {
     /// WSIGN-AREQ4, WSIGN-AREQ5; `crate::webui_session`).
     pub webui_session: crate::webui_session::WebuiSessionConfig,
 
+    /// Hub access by user login (`specs/Hub-User-Login.md`):
+    /// `auth.device-credentials`, `auth.user-refresh-lifetime` and the
+    /// device-authorization grant's lifetimes ([`crate::hub_login`]).
+    pub hub_login: crate::hub_login::HubLoginSettings,
+
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
@@ -1521,6 +1526,7 @@ impl Default for ServerConfig {
             connector_proposals_dir: None,
             webui_sign_in: Default::default(),
             webui_session: Default::default(),
+            hub_login: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             local_recordings_dir: None,
@@ -2517,6 +2523,17 @@ pub struct TomlAuthConfig {
     /// SECURITY: the KEYS are secret credential material. They are threaded into
     /// [`crate::auth::AuthConfig::api_keys`] and never logged.
     pub api_keys: Option<HashMap<String, String>>,
+
+    /// `device-credentials`: `legacy`, `warn` or `enrolment-only`
+    /// ([`crate::hub_login::DeviceCredentialsPolicy`], Hub-User-Login.md
+    /// HUL-AREQ5).
+    #[serde(rename = "device-credentials")]
+    pub device_credentials: Option<String>,
+
+    /// `user-refresh-lifetime`: how long a user login renews (`"90d"`;
+    /// [`crate::hub_login::parse_lifetime`]). Unset: until revoked.
+    #[serde(rename = "user-refresh-lifetime")]
+    pub user_refresh_lifetime: Option<String>,
 }
 
 /// Execution section of TOML config
@@ -2754,6 +2771,28 @@ impl ServerConfig {
             })?;
 
         let mut config = self.merge_toml(&toml_config);
+        // Hub-User-Login.md HUL-AREQ5. An invalid value refuses the
+        // configuration: a typo must not leave the hub accepting device
+        // credentials everywhere.
+        if let Some(policy) = &toml_config.auth.device_credentials {
+            config.hub_login.device_credentials =
+                policy.parse().map_err(|message| ConfigError::InvalidValue {
+                    path: path.to_string(),
+                    key: "auth.device-credentials".to_string(),
+                    message,
+                })?;
+        }
+        if let Some(lifetime) = &toml_config.auth.user_refresh_lifetime {
+            config.hub_login.user_refresh_lifetime = Some(
+                crate::hub_login::parse_lifetime(lifetime).map_err(|message| {
+                    ConfigError::InvalidValue {
+                        path: path.to_string(),
+                        key: "auth.user-refresh-lifetime".to_string(),
+                        message,
+                    }
+                })?,
+            );
+        }
         // The operations registry is validated as a whole, and an invalid one
         // refuses the configuration: registering part of it would grant
         // authority nobody wrote down.

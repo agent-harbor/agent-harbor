@@ -26,7 +26,15 @@
 //!   revokes only that client.
 //! * `POST /api/v1/auth/token` implements the `grant_type=refresh_token` grant
 //!   for the sessions minted above, so a stored session can be renewed without
-//!   presenting the API key again.
+//!   presenting the API key again, and for the user logins of the
+//!   device-authorization grant (`crate::handlers::hub_login`), whose refresh
+//!   tokens rotate.
+//!
+//! Every token minted here names its kind in the `ah_scope` claim
+//! (`specs/Hub-User-Login.md` § 4): a session exchanged for a named key (a
+//! device key, Q6) is a **device** session, renewed as one, and authorizes
+//! enrolment only (`crate::hub_login`); a session exchanged for the owner key
+//! or a per-user key is a **user** session.
 //!
 //! Both routes are mounted only on a single-user, non-hosted server (the hosted
 //! platform router owns `/api/v1/auth/token` there), are tenant-exempt (see
@@ -57,7 +65,7 @@ use axum::{
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthConfig, Claims, KeyBoundClaims};
+use crate::auth::{AuthConfig, Claims, DEVICE_SCOPE, KeyBoundClaims, USER_SCOPE};
 use crate::state::AppState;
 
 /// Access-token lifetime handed back as `expires_in` (seconds). Matches the
@@ -90,6 +98,10 @@ pub struct ApiKeySessionRequest {
     #[serde(default)]
     pub scopes: Vec<String>,
 }
+
+/// Lifetime of every access token minted here, in seconds (HUL-AREQ4: one
+/// hour).
+pub(crate) const ACCESS_TOKEN_LIFETIME_SECS: i64 = ACCESS_TOKEN_TTL_SECS;
 
 /// The access token's claims: the [`KeyBoundClaims`] the auth layer decodes,
 /// plus the issue time and a per-grant unique id (RFC 7519 §4.1.6, §4.1.7)
@@ -155,6 +167,12 @@ struct RefreshClaims {
         skip_serializing_if = "Option::is_none"
     )]
     api_key_binding: Option<String>,
+    /// `ah_scope` ([`crate::auth::CREDENTIAL_SCOPE_CLAIM`]): a device session's
+    /// refresh grant stays a device session's. Informational: the scope of
+    /// the renewed pair follows from the named key the chain is bound to, so
+    /// a token minted before this claim renews as the same kind.
+    #[serde(rename = "ah_scope", default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
 }
 
 /// The named API key a session is bound to (Self-Hosted-Fleet M3): its client
@@ -200,30 +218,41 @@ fn refresh_signing_secret(jwt_secret: &str) -> String {
     format!("{jwt_secret}\0{REFRESH_KEY_TAG}")
 }
 
-/// Mint an access + refresh pair for `subject`.
+fn mint_failed(_: jsonwebtoken::errors::Error) -> Box<Response> {
+    Box::new(error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "session_mint_failed",
+        "failed to sign the session tokens",
+    ))
+}
+
+/// What an access token says beyond its subject: the named key a device
+/// session is bound to, or the user login (and the device it was granted to)
+/// a user session belongs to.
+#[derive(Default)]
+pub(crate) struct AccessTokenBinding<'a> {
+    pub(crate) named_key: Option<&'a NamedKeySession>,
+    pub(crate) login_id: Option<&'a str>,
+    pub(crate) granted_device: Option<&'a str>,
+}
+
+/// Mint one access token for `subject`, valid for [`ACCESS_TOKEN_TTL_SECS`],
+/// with grant id `grant_id`.
 ///
-/// The access token is a [`Claims`] so the auth layer's `validate_jwt` accepts
-/// it unchanged on `/executors/self-enroll` and every other Bearer-gated route.
-/// When the server pins an issuer / audience, the token carries the first
-/// configured value so it still validates.
-pub(crate) fn mint_session(
+/// The token is a [`KeyBoundClaims`] so the auth layer's `validate_jwt`
+/// accepts it unchanged on `/executors/self-enroll` and every other
+/// Bearer-gated route. When the server pins an issuer / audience, the token
+/// carries the first configured value so it still validates. Its `ah_scope`
+/// is `device` exactly when it is bound to a named key.
+pub(crate) fn mint_access_token(
     state: &AppState,
     jwt_secret: &str,
     subject: &str,
-    named_key: Option<&NamedKeySession>,
-) -> Result<SessionTokenResponse, Box<Response>> {
-    let now = chrono::Utc::now().timestamp();
-    let mint_failed = |_: jsonwebtoken::errors::Error| {
-        Box::new(error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session_mint_failed",
-            "failed to sign the session tokens",
-        ))
-    };
-
-    // One id per grant, shared by its two tokens: they are minted together
-    // and identify the same grant.
-    let grant_id = uuid::Uuid::new_v4().to_string();
+    binding: &AccessTokenBinding<'_>,
+    grant_id: &str,
+    now: i64,
+) -> Result<String, Box<Response>> {
+    let named_key = binding.named_key;
     let access_claims = MintedAccessClaims {
         claims: KeyBoundClaims {
             claims: Claims {
@@ -238,16 +267,52 @@ pub(crate) fn mint_session(
             },
             api_key_name: named_key.map(|key| key.name.clone()),
             api_key_binding: named_key.map(|key| key.binding.clone()),
+            scope: Some(
+                if named_key.is_some() {
+                    DEVICE_SCOPE
+                } else {
+                    USER_SCOPE
+                }
+                .to_string(),
+            ),
+            login_id: binding.login_id.map(str::to_string),
+            granted_device: binding.granted_device.map(str::to_string),
         },
         iat: now as usize,
-        jti: grant_id.clone(),
+        jti: grant_id.to_string(),
     };
-    let access_token = encode(
+    encode(
         &Header::new(Algorithm::HS256),
         &access_claims,
         &EncodingKey::from_secret(jwt_secret.as_bytes()),
     )
-    .map_err(mint_failed)?;
+    .map_err(mint_failed)
+}
+
+/// Mint an access + refresh pair for `subject`: a device session when
+/// `named_key` binds it to a named (device) key, else a user session.
+pub(crate) fn mint_session(
+    state: &AppState,
+    jwt_secret: &str,
+    subject: &str,
+    named_key: Option<&NamedKeySession>,
+) -> Result<SessionTokenResponse, Box<Response>> {
+    let now = chrono::Utc::now().timestamp();
+
+    // One id per grant, shared by its two tokens: they are minted together
+    // and identify the same grant.
+    let grant_id = uuid::Uuid::new_v4().to_string();
+    let access_token = mint_access_token(
+        state,
+        jwt_secret,
+        subject,
+        &AccessTokenBinding {
+            named_key,
+            ..AccessTokenBinding::default()
+        },
+        &grant_id,
+        now,
+    )?;
 
     let refresh_claims = RefreshClaims {
         sub: subject.to_string(),
@@ -257,6 +322,14 @@ pub(crate) fn mint_session(
         jti: grant_id,
         api_key_name: named_key.map(|key| key.name.clone()),
         api_key_binding: named_key.map(|key| key.binding.clone()),
+        scope: Some(
+            if named_key.is_some() {
+                DEVICE_SCOPE
+            } else {
+                USER_SCOPE
+            }
+            .to_string(),
+        ),
     };
     let refresh_token = encode(
         &Header::new(Algorithm::HS256),
@@ -406,6 +479,13 @@ pub async fn token_grant(
         Ok(secret) => secret,
         Err(response) => return *response,
     };
+
+    // A user login's refresh token (HUL-AREQ4) is not a JWT: it rotates, and
+    // its login can be revoked, so it is renewed against the login store.
+    if refresh_token.starts_with(crate::hub_login::USER_LOGIN_REFRESH_PREFIX) {
+        return crate::handlers::hub_login::refresh_user_login(&state, &jwt_secret, refresh_token)
+            .await;
+    }
 
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;

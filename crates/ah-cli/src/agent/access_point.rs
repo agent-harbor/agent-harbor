@@ -2439,6 +2439,19 @@ pub struct AccessPointArgs {
     #[arg(long = "no-access-point-loop", hide = true)]
     pub no_access_point_loop: bool,
 
+    /// What a device credential (a named key of `AH_API_KEYS_DIR`, or the
+    /// session exchanged for one) may do outside enrolment:
+    /// `legacy` (everything, as before), `warn` (everything, flagged with an
+    /// `AH-Deprecation` response header; the default) or `enrolment-only`
+    /// (refused with `403 user_login_required`). Overrides
+    /// `auth.device-credentials` (specs/Hub-User-Login.md HUL-AREQ5).
+    #[arg(
+        long = "device-credentials",
+        env = "AH_DEVICE_CREDENTIALS",
+        value_name = "POLICY"
+    )]
+    pub device_credentials: Option<ah_rest_server::hub_login::DeviceCredentialsPolicy>,
+
     /// Idle-shutdown timer in seconds of the per-user daemon
     /// (`--no-access-point-loop`), overriding `daemon.idle-timeout-secs`
     /// (matches `ah daemon serve --idle-timeout`; `0` disables idle
@@ -3089,6 +3102,7 @@ impl AccessPointArgs {
         let token_signing_key = self.load_token_signing_key().await?;
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
+            device_credentials: self.device_credentials,
             pid_file_path,
             control_sock_path,
             // The access-point ACP UDS (`--acp-uds`) is bound separately
@@ -3214,6 +3228,7 @@ impl AccessPointArgs {
         let token_signing_key = self.load_token_signing_key().await?;
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
+            device_credentials: self.device_credentials,
             pid_file_path,
             control_sock_path,
             acp_sock_path,
@@ -8921,6 +8936,7 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
+            device_credentials: None,
             idle_timeout: None,
             remote_server: None,
             daemon_child: false,
@@ -8980,6 +8996,7 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
+            device_credentials: None,
             idle_timeout: None,
             remote_server: None,
             daemon_child: false,

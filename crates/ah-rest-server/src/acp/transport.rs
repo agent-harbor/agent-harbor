@@ -276,9 +276,29 @@ struct AcpCredentials {
     bearer_token: Option<String>,
 }
 
+/// The ACP WebSocket listener's router.
+///
+/// It authenticates its own caller ([`authenticate`]), and it applies the
+/// REST router's device-credential gate too (`specs/Hub-User-Login.md`
+/// HUL-AREQ1, HUL-AREQ4; [`crate::hub_login::device_credential_gate`]): a
+/// device credential is refused or flagged as on every non-enrolment REST
+/// endpoint, a revoked user login's access token is refused, and a socket
+/// opened with an active login's access token closes when the login is
+/// revoked. The gate shares the server's revocation registry, so a login
+/// revoked over REST closes its ACP sockets too.
 pub fn router(state: AcpTransportState) -> Router {
+    let gate = crate::hub_login::DeviceCredentialGate::new(
+        state.auth.clone(),
+        state.app_state.config.hub_login.device_credentials,
+        Some(Arc::clone(&state.app_state.db)),
+        Arc::clone(&state.app_state.login_revocations),
+    );
     Router::new()
         .route("/acp/v1/connect", get(acp_connect))
+        .layer(axum::middleware::from_fn_with_state(
+            gate,
+            crate::hub_login::device_credential_gate,
+        ))
         .with_state(Arc::new(state))
 }
 
@@ -537,6 +557,7 @@ async fn acp_connect(
     Query(_query): Query<AcpQuery>,
     ws: WebSocketUpgrade,
     upgrade_activity: Option<axum::Extension<crate::request_activity::UpgradeActivity>>,
+    login: Option<axum::Extension<crate::hub_login::LoginRevoked>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     // Connection limit
@@ -570,9 +591,14 @@ async fn acp_connect(
     // The upgraded connection is activity of the daemon hosting this server
     // for as long as it is open (`crate::request_activity`).
     let held = crate::request_activity::hold_upgraded(upgrade_activity);
-    ws.on_upgrade(move |socket| async move {
-        let _held = held;
-        handle_socket(socket, state, permit, claims, header_clone).await
+    // Opened with a hub user login's access token: the socket closes when the
+    // login is revoked (Hub-User-Login.md HUL-AREQ4).
+    let revoked = login.map(|axum::Extension(revoked)| revoked);
+    ws.on_upgrade(move |socket| {
+        crate::hub_login::until_login_revoked(revoked, async move {
+            let _held = held;
+            handle_socket(socket, state, permit, claims, header_clone).await
+        })
     })
 }
 

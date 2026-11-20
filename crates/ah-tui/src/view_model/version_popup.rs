@@ -194,6 +194,7 @@ impl HubRow {
                 ConnectionState::Online => None,
                 ConnectionState::Connecting => Some("connecting"),
                 ConnectionState::Offline => Some("offline"),
+                ConnectionState::LoginRequired => Some("login required"),
             },
             version: HubVersion::Checking,
         }

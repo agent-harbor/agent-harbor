@@ -326,6 +326,7 @@ impl SessionStore for MockControlSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    registered_by_origin: false,
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -829,6 +830,7 @@ mod tests {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                registered_by_origin: false,
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
@@ -1131,14 +1133,25 @@ mod tests {
             vec!["config", "user.name", "Test"],
         ] {
             anyhow::ensure!(
-                std::process::Command::new("git").args(&args).current_dir(dir.path()).status()?.success(),
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()?
+                    .success(),
                 "git {args:?}"
             );
         }
-        std::fs::write(dir.path().join("feature.nim"), "proc featureValue*(): int = 1\n")?;
+        std::fs::write(
+            dir.path().join("feature.nim"),
+            "proc featureValue*(): int = 1\n",
+        )?;
         for args in [vec!["add", "."], vec!["commit", "-q", "-m", "base"]] {
             anyhow::ensure!(
-                std::process::Command::new("git").args(&args).current_dir(dir.path()).status()?.success(),
+                std::process::Command::new("git")
+                    .args(&args)
+                    .current_dir(dir.path())
+                    .status()?
+                    .success(),
                 "git {args:?}"
             );
         }

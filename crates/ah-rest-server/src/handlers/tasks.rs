@@ -242,6 +242,7 @@ pub(crate) fn hosted_task_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -628,6 +629,7 @@ async fn create_executor_startup_anchor_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -1292,13 +1294,45 @@ async fn existing_task_response(
     })
 }
 
+/// The future of [`create_task_from_body`].
+pub(crate) type CreateTaskFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = ServerResult<(StatusCode, CreateTaskResponse)>>
+            + Send
+            + 'a,
+    >,
+>;
+
 /// Create a task from a `CreateTaskRequest` body: the whole of
 /// `POST /api/v1/tasks`, shared with the callers that create tasks in
 /// process (a schedule occurrence). The launch is admitted first
 /// ([`crate::admission::admit_task_request`]); everything after works on the
 /// request rebuilt from the admitted contract, and the contract is persisted
 /// before the task row exists.
-pub(crate) async fn create_task_from_body(
+///
+/// The future is built and boxed here, in a frame that has returned before it
+/// is polled. Its state machine is well over 100 KiB in an unoptimized
+/// build, and every `async fn` that awaited it inline (the handler, axum's
+/// handler adapter) reserved stack for a copy of it in its own poll frame,
+/// under every middleware layer of the request: the `POST /api/v1/tasks`
+/// path outgrew a 2 MiB test thread once the device-credential gate
+/// (Hub-User-Login.md) added a layer
+/// (`tenant_isolation test_single_user_mock_namespaces_partition_created_sessions`).
+pub(crate) fn create_task_from_body<'a>(
+    state: AppState,
+    tenant_ctx: TenantContext,
+    team_ctx: TeamContext,
+    principal: crate::middleware::tenant::AuthenticatedTenantPrincipal,
+    body_bytes: &'a [u8],
+    origin: crate::admission::TaskLaunchOrigin,
+) -> CreateTaskFuture<'a> {
+    Box::pin(create_task_from_body_inline(
+        state, tenant_ctx, team_ctx, principal, body_bytes, origin,
+    ))
+}
+
+/// [`create_task_from_body`], unboxed.
+async fn create_task_from_body_inline(
     state: AppState,
     tenant_ctx: TenantContext,
     team_ctx: TeamContext,

@@ -3288,6 +3288,17 @@ pub struct Session {
     /// rather than an enum so a client reads a server that withholds more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<String>,
+    /// Server-internal, never on the wire: the server holds this session only
+    /// as another machine's daemon registered it
+    /// (`PUT /api/v1/sessions/{id}/direct`). Such a session runs elsewhere, so
+    /// this server does not judge its upgrade marks, does not inspect its
+    /// working directory (a path on that machine), and shows the daemon that
+    /// registered it. Until the operator decision of 2026-11-18 such a session
+    /// was recognised by a non-empty [`Self::withheld`]; a current daemon may
+    /// withhold nothing.
+    #[serde(skip)]
+    #[cfg_attr(feature = "utoipa", schema(ignore))]
+    pub registered_by_origin: bool,
     pub links: SessionLinks,
 }
 

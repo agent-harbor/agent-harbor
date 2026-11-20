@@ -13,11 +13,13 @@
 //!   it here and no executor claims it) and the `direct_sessions` row that
 //!   records the origin, in one tenant transaction. Later registrations by
 //!   the same origin update the status, the times and the identity (agent
-//!   version and model, host, description); any other — another device, or a
-//!   session this server placed or imported itself — is `409`. The row names
-//!   its origin's host and description and lists what that machine withholds
-//!   (working directory, prompt, repository), which reads back empty rather
-//!   than as a placeholder (`runtime_config` below). Each registration is
+//!   version and model, host, description, prompt, working directory,
+//!   repository); any other — another device, or a session this server placed
+//!   or imported itself — is `409`. The row names its origin's host and
+//!   description, the prompt, working directory and repository that machine
+//!   reported (AD-AREQ6, operator decision of 2026-11-18), and lists what it
+//!   did not report, which reads back empty rather than as a placeholder
+//!   (`runtime_config` below). Each registration is
 //!   recorded in the session lifecycle feed (`publish_lifecycle`), which
 //!   the rows written here would otherwise bypass.
 //! * **Uploads.** The recording routes of a direct session admit only its
@@ -118,7 +120,7 @@ fn stored_host(runtime_config: Option<&str>) -> Option<String> {
 
 /// The key a direct session's `runtime_config` keeps the daemon that last
 /// registered it under (`specs/Fleet-Observability.md` D6).
-const STORED_ORIGIN_KEY: &str = "origin";
+const STORED_ORIGIN_KEY: &str = crate::models::PERSISTED_ORIGIN_KEY;
 
 /// The origin a stored `runtime_config` names (see [`runtime_config`]):
 /// `None` for a session no daemon registered, or one registered before the
@@ -313,18 +315,65 @@ fn agent_config(
 }
 
 /// The `runtime_config` of a direct session: what `record_to_internal_session`
-/// reads back as the API session's workspace, description and withheld
-/// fields (`specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`).
+/// reads back as the API session's workspace, prompt, repository, description
+/// and withheld fields (`specs/REST-Service/API.md`
+/// `PUT /api/v1/sessions/{id}/direct`).
 ///
-/// The workspace names only the origin's host: its path is withheld, so it is
-/// stored empty rather than as a placeholder, and its provider is empty until
-/// the session's own `session_metadata` event names it. The prompt and the
-/// repository are withheld too, which the read-back reports instead of filling
-/// them with `Unknown task`.
-fn runtime_config(registration: &DirectSessionRegistration) -> String {
+/// The workspace names the origin's host and the working directory its daemon
+/// reported; its provider is empty until the session's own `session_metadata`
+/// event names it. The prompt and the repository are stored as reported
+/// (AD-AREQ6, operator decision of 2026-11-18). Like the model, a
+/// re-registration that omits one of the three keeps what `previous`, the
+/// stored configuration it replaces, holds; a repository it carries replaces
+/// the stored one whole. What neither holds is listed as withheld, and reads
+/// back empty rather than as a placeholder (`Unknown task`, `/tmp/workspace`).
+fn runtime_config(registration: &DirectSessionRegistration, previous: Option<&str>) -> String {
+    use crate::models::{
+        PERSISTED_PROMPT_KEY, PERSISTED_PROMPT_TRUNCATED_KEY, PERSISTED_REGISTERED_BY_ORIGIN_KEY,
+        PERSISTED_VCS_KEY, PERSISTED_WITHHELD_KEY,
+    };
+    let previous: Option<serde_json::Value> =
+        previous.and_then(|raw| serde_json::from_str(raw).ok());
+    let previous = previous.as_ref();
+    let (prompt, prompt_truncated) = match registration.prompt.as_deref() {
+        Some(prompt) => (Some(prompt.to_string()), registration.prompt_truncated),
+        None => (
+            previous
+                .and_then(|config| config.get(PERSISTED_PROMPT_KEY))
+                .and_then(serde_json::Value::as_str)
+                .filter(|prompt| !prompt.is_empty())
+                .map(str::to_string),
+            previous
+                .and_then(|config| config.get(PERSISTED_PROMPT_TRUNCATED_KEY))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        ),
+    };
+    let working_directory = registration.working_directory.clone().or_else(|| {
+        previous
+            .and_then(|config| config.get("workspace"))
+            .and_then(|workspace| workspace.get("mountPath"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+    });
+    let vcs = match registration.repo.as_ref().filter(|repo| !repo.is_empty()) {
+        Some(repo) => crate::models::reported_vcs_json(&ah_rest_api_contract::VcsInfo {
+            repo_url: repo.url.clone(),
+            branch: repo.branch.clone(),
+            commit: repo.commit.clone(),
+        }),
+        None => previous
+            .and_then(|config| crate::models::parse_reported_vcs(config.get(PERSISTED_VCS_KEY)))
+            .and_then(|vcs| crate::models::reported_vcs_json(&vcs)),
+    };
+
     let mut workspace = serde_json::Map::new();
     workspace.insert("snapshotProvider".to_string(), json!(""));
-    workspace.insert("mountPath".to_string(), json!(""));
+    workspace.insert(
+        "mountPath".to_string(),
+        json!(working_directory.as_deref().unwrap_or_default()),
+    );
     if let Some(host) = registration.host.as_deref() {
         workspace.insert("host".to_string(), json!(host));
     }
@@ -333,8 +382,20 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
         "workspace".to_string(),
         serde_json::Value::Object(workspace),
     );
+    // What marks the record as another machine's session
+    // (`Session::registered_by_origin`), whatever it withholds.
+    config.insert(PERSISTED_REGISTERED_BY_ORIGIN_KEY.to_string(), json!(true));
     if let Some(description) = registration.description.as_deref() {
         config.insert("description".to_string(), json!(description));
+    }
+    if let Some(prompt) = prompt.as_deref() {
+        config.insert(PERSISTED_PROMPT_KEY.to_string(), json!(prompt));
+        if prompt_truncated {
+            config.insert(PERSISTED_PROMPT_TRUNCATED_KEY.to_string(), json!(true));
+        }
+    }
+    if let Some(vcs) = vcs.clone() {
+        config.insert(PERSISTED_VCS_KEY.to_string(), vcs);
     }
     // The daemon that registered it, `{}` for one that named none: shown as
     // the session's `origin` (Fleet-Observability.md D6). Replaced by every
@@ -343,14 +404,25 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
         STORED_ORIGIN_KEY.to_string(),
         serde_json::to_value(&registration.daemon).unwrap_or_else(|_| json!({})),
     );
-    config.insert(
-        "withheld".to_string(),
-        json!([
+    // Only what is not known: a daemon from before the operator decision of
+    // 2026-11-18 sends none of the three.
+    let withheld: Vec<&str> = [
+        (
             ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE,
+            working_directory.is_none(),
+        ),
+        (
             ah_rest_api_contract::SESSION_WITHHELD_PROMPT,
-            ah_rest_api_contract::SESSION_WITHHELD_VCS,
-        ]),
-    );
+            prompt.is_none(),
+        ),
+        (ah_rest_api_contract::SESSION_WITHHELD_VCS, vcs.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(field, missing)| missing.then_some(field))
+    .collect();
+    if !withheld.is_empty() {
+        config.insert(PERSISTED_WITHHELD_KEY.to_string(), json!(withheld));
+    }
     // The upgrade marks its daemon reported, shown while the session runs
     // (`specs/Live-Upgrades.md` § Display); replaced by every registration,
     // so one that omits them clears them.
@@ -377,7 +449,7 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
 /// honoured). Re-registrations rewrite the identity
 /// only: the store claims a handle once, when the row is first written.
 fn first_runtime_config(registration: &DirectSessionRegistration) -> String {
-    let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration))
+    let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration, None))
         .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
     if let serde_json::Value::Object(map) = &mut config {
         if let Some(name) = registration.name.as_deref() {
@@ -425,7 +497,9 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
             &registration.status,
         )),
         log_path: None,
-        // Never disclosed: the server learns no working directory.
+        // The column is a workspace on this server's machine. The working
+        // directory the origin reported is a path on that machine, kept in
+        // `runtime_config` (`workspace.mountPath`) for display only.
         workspace_path: None,
         started_at: started_at.to_rfc3339(),
         ended_at: registration.ended_at.map(|at| at.to_rfc3339()),
@@ -740,7 +814,13 @@ async fn update_registered(
         store.update_agent_config(session_id, &config).await.map_err(internal)?;
     }
     store
-        .update_runtime_config(session_id, &runtime_config(registration))
+        .update_runtime_config(
+            session_id,
+            &runtime_config(
+                registration,
+                stored.as_ref().and_then(|record| record.runtime_config.as_deref()),
+            ),
+        )
         .await
         .map_err(internal)?;
     store

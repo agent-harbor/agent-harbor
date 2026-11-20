@@ -600,6 +600,12 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // a refresh token in the body), so they bypass the tenant resolver the
         // same way the hosted auth-start routes do.
         || path == "/api/v1/auth/api-key/session"
+        // Hub-User-Login.md HUL-AREQ3, HUL-AREQ4: the host collects its login
+        // with the device code, and a login is ended with its own refresh
+        // token (or access token, which the handler validates); neither
+        // carries a credential the tenant resolver knows.
+        || path == "/api/v1/auth/device/token"
+        || path == "/api/v1/auth/revoke"
         // One-Click-Cloud-Launchers.md: the bootstrap-token redemption
         // authenticates its own caller by the single-use token in the body.
         || path == crate::handlers::bootstrap_token::REDEEM_PATH

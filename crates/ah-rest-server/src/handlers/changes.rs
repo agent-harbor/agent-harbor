@@ -184,8 +184,9 @@ impl SessionDirectory for StoreDirectory {
                     is_manager: is_manager_session(&s.task.labels, handle.as_deref()),
                     handle,
                     parent_session_ids: s.parent_session_ids.clone(),
-                    workspace: (!s.workspace.mount_path.is_empty())
-                        .then(|| std::path::PathBuf::from(&s.workspace.mount_path)),
+                    workspace: Some(crate::local_workspace::local_mount_path(&s))
+                        .filter(|path| !path.is_empty())
+                        .map(std::path::PathBuf::from),
                     branch: s.vcs.branch.clone(),
                     stage,
                     active,

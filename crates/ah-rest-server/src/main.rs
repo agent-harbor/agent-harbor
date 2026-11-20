@@ -109,6 +109,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("AH_API_KEY").ok(),
     );
 
+    // Hub-User-Login.md HUL-AREQ5: `AH_DEVICE_CREDENTIALS` overrides the
+    // configuration file's `auth.device-credentials`.
+    if let Some(policy) = std::env::var(ah_rest_server::hub_login::DEVICE_CREDENTIALS_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        config.hub_login.device_credentials = policy.parse().map_err(|message: String| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+        })?;
+    }
+
     // Inbound Email M2: adapter keys of the inbound message API arrive as
     // runtime secrets (the serving environment file), never in the TOML.
     config = config

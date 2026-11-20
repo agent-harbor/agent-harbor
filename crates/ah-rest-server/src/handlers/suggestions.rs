@@ -314,7 +314,8 @@ async fn resolve_suggester(
         // Resolve the grantee's org-context authority against the session's
         // workspace root (the same seam S2 used in `sharing.rs`).
         let internal = require_tenant_session(state, &grant_tenant, session_id).await?;
-        let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+        let workspace_root =
+            std::path::Path::new(crate::local_workspace::local_mount_path(&internal.session));
         let (_, authority) = state
             .grantee_resolver
             .resolve(
@@ -361,7 +362,8 @@ async fn resolve_suggester(
     } else {
         // Tenant caller (owner / advisor via internal credential).
         let internal = require_tenant_session(state, tenant_ctx, session_id).await?;
-        let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+        let workspace_root =
+            std::path::Path::new(crate::local_workspace::local_mount_path(&internal.session));
         let (_, authority) = state
             .grantee_resolver
             .resolve(
@@ -437,7 +439,7 @@ async fn resolve_approver_route(
     let Ok(internal) = require_tenant_session(state, tenant_ctx, session_id).await else {
         return fallback;
     };
-    let root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+    let root = std::path::Path::new(crate::local_workspace::local_mount_path(&internal.session));
     // CFG4: the escalation chain comes from the merged **org configuration**
     // (org/team fragment + in-tree `[org]` sections), not a standalone org file.
     let Ok(Some(ctx)) = crate::config::resolve_session_org_context(
@@ -1641,7 +1643,8 @@ pub async fn post_agent_message(
     // header. An under-granted category ⇒ the policy engine returns
     // `HoldForApproval`, routing the message into the queue.
     let project = principal.0.as_ref().and_then(|c| c.project_id.as_deref());
-    let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+    let workspace_root =
+        std::path::Path::new(crate::local_workspace::local_mount_path(&internal.session));
     let (_, authority) = state
         .grantee_resolver
         .resolve(

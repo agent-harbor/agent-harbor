@@ -192,6 +192,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         description: None,
         handle: None,
         withheld: Vec::new(),
+        registered_by_origin: false,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),
@@ -444,6 +445,7 @@ pub(crate) async fn fleet_terminal_response(
     auto: bool,
     ws: WebSocketUpgrade,
     held: Option<crate::request_activity::ActivityToken>,
+    revoked: Option<crate::hub_login::LoginRevoked>,
 ) -> ServerResult<Response> {
     let mut options = terminal_options(query);
     let mut reason = None;
@@ -472,23 +474,27 @@ pub(crate) async fn fleet_terminal_response(
     let relay_session = entry.session_id.clone();
     let keepalive = RelayKeepalive::default();
     Ok(ws
-        .on_upgrade(move |mut socket| async move {
-            // Activity for as long as the relay runs (`crate::request_activity`).
-            let _held = held;
-            if let Some(hello) = hello {
-                if socket.send(hello).await.is_err() {
-                    return;
+        .on_upgrade(move |mut socket| {
+            // Closed when the hub user login it was opened with is revoked
+            // (Hub-User-Login.md HUL-AREQ4).
+            crate::hub_login::until_login_revoked(revoked, async move {
+                // Activity for as long as the relay runs (`crate::request_activity`).
+                let _held = held;
+                if let Some(hello) = hello {
+                    if socket.send(hello).await.is_err() {
+                        return;
+                    }
                 }
-            }
-            relay_fleet_terminal(
-                socket,
-                terminal,
-                &relay_session,
-                can_inject,
-                binary,
-                keepalive,
-            )
-            .await;
+                relay_fleet_terminal(
+                    socket,
+                    terminal,
+                    &relay_session,
+                    can_inject,
+                    binary,
+                    keepalive,
+                )
+                .await;
+            })
         })
         .into_response())
 }

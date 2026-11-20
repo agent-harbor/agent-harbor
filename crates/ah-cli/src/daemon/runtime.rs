@@ -75,6 +75,9 @@ use super::{
 /// field is already past env-var / clap default resolution.
 #[derive(Clone)]
 pub struct UnifiedServerConfig {
+    /// `--device-credentials` (or `AH_DEVICE_CREDENTIALS`), overriding
+    /// `auth.device-credentials` (`crate::hub_login_settings`).
+    pub device_credentials: Option<ah_rest_server::hub_login::DeviceCredentialsPolicy>,
     /// Where to publish the PID file. Already absolutized.
     pub pid_file_path: PathBuf,
     /// Control socket path. Already absolutized.
@@ -1187,6 +1190,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         pin_daemon_runtime_root_if_configured().context("pinning daemon runtime root")?;
 
     let UnifiedServerConfig {
+        device_credentials,
         pid_file_path,
         control_sock_path,
         acp_sock_path,
@@ -1569,10 +1573,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // and the control socket can report it; it starts connecting below, once
     // its observers are attached.
     let servers_catalog_path = ah_rest_server::connected_servers::servers_config_path();
-    let server_pool = crate::daemon::server_pool::build(
-        crate::server_access::ServerAccessContext::discover(),
-        &servers_catalog_path,
-    );
+    let server_access_ctx = crate::server_access::ServerAccessContext::discover();
+    // Hub-User-Login.md HUL-AREQ4: a server parked as `login_required`
+    // resumes when the session store gains a new login; the pool watches it.
+    let session_store_path = server_access_ctx
+        .credentials_dir
+        .as_deref()
+        .map(crate::login::session::SessionStore::path_in);
+    let server_pool = crate::daemon::server_pool::build(server_access_ctx, &servers_catalog_path);
 
     // Bind the REST listener once and retain it through server construction.
     // In particular, port 0 must remain an atomic OS allocation: reading the
@@ -1887,6 +1895,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
             // WSIGN-AREQ4, WSIGN-AREQ5: web session lifetimes and trusted proxies.
             webui_session: crate::webui_sign_in::configured_webui_session(),
+            // Hub-User-Login.md HUL-AREQ5: what device credentials may do,
+            // and how long a user login renews. An invalid value refuses the
+            // start rather than leaving the hub more open than configured.
+            hub_login: crate::hub_login_settings::configured_hub_login(device_credentials)
+                .context("reading the hub's user-login settings (auth.*)")?,
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
@@ -3163,6 +3176,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     // Federated-Remote-Daemon M1: every observer is attached; connect.
     crate::daemon::server_pool::start(&server_pool, servers_catalog_path.clone());
+    if let Some(path) = session_store_path {
+        server_pool.watch_credentials_file(path);
+    }
     // Federated-Remote-Daemon M2: follow every server's coarse lifecycle feed
     // into the index of remote sessions, and elevate a remote session to its
     // full event and PTY streams while a local surface subscribes to it. Both
@@ -3191,9 +3207,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let fleet_reconciler: Option<ah_server::rpc::server::FleetReconciler> =
         fleet_context.clone().map(|ctx| {
             let pool = fleet_pool.clone();
+            let upstream_pool = server_pool.clone();
             let reconciler: ah_server::rpc::server::FleetReconciler = Arc::new(move || {
                 let mut ctx = ctx.clone();
                 let pool = pool.clone();
+                // HUL-AREQ4: `ah login` pokes this after storing a login; a
+                // server waiting for one resolves its credential again.
+                upstream_pool.credentials_changed();
                 Box::pin(async move {
                     // Fleet Connect M4: re-read `daemon.accept-remote-tasks`
                     // on every pass. `ah server remote-tasks disable` writes
@@ -4859,6 +4879,7 @@ mod tests {
         let log = create_test_log("unified-server-future-remains-send");
         let dir = tempfile::tempdir().expect("tmpdir");
         let config = UnifiedServerConfig {
+            device_credentials: None,
             pid_file_path: dir.path().join("server.pid"),
             control_sock_path: dir.path().join("daemon.sock"),
             acp_sock_path: None,

@@ -10,10 +10,12 @@
 //! A machine's local daemon registers each session that runs on it with every
 //! server it is connected to, uploads the session's events there, and keeps a
 //! reverse stream open on which the server asks it to attach to such a
-//! session, diff it or read its files. The registration carries only what a
-//! server needs to list and identify the session: the agent with its version
-//! and model, the machine's name, the operator's description, the status and
-//! the times — never a working directory, a prompt or a repository.
+//! session, diff it or read its files. The registration carries what a
+//! server needs to list, identify and show the session: the agent with its
+//! version and model, the machine's name, the operator's description, the
+//! session's prompt, working directory and repository (operator decision of
+//! 2026-11-18, AD-AREQ6: "The fields should be uploaded to all hubs"), the
+//! status and the times — never its environment.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,15 @@ pub const MAX_DAEMON_DETAIL_LEN: usize = 128;
 /// The shortest and longest daemon commit a registration may carry, in
 /// hexadecimal characters: an abbreviated git object name to a full SHA-256.
 pub const DAEMON_COMMIT_LEN: std::ops::RangeInclusive<usize> = 7..=64;
+/// The longest prompt a registration may carry, in bytes of UTF-8. A daemon
+/// cuts a longer one at a character boundary and marks the cut
+/// ([`DirectSessionRegistration::prompt_truncated`]).
+pub const MAX_DIRECT_PROMPT_BYTES: usize = 64 * 1024;
+/// The longest working directory a registration may carry, in bytes.
+pub const MAX_DIRECT_WORKING_DIRECTORY_BYTES: usize = 4096;
+/// The lengths a repository commit may have: a full SHA-1 or SHA-256 object
+/// name, in lowercase hexadecimal.
+pub const DIRECT_REPO_COMMIT_LENS: [usize; 2] = [40, 64];
 /// The instance of the user's primary daemon.
 pub const DAEMON_INSTANCE_PRIMARY: &str = "primary";
 /// The instance of a daemon whose state `AH_HOME` or `AH_SOCKET_DIR` sets
@@ -270,10 +281,28 @@ pub struct DirectSessionRegistration {
     /// The name of the machine the session runs on (its device name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The operator's one-line label for the session (`--description`): what
-    /// identifies it on the server in place of the withheld working directory.
+    /// The operator's one-line label for the session (`--description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The launch's task prompt, at most [`MAX_DIRECT_PROMPT_BYTES`] of UTF-8
+    /// (AD-AREQ6, operator decision of 2026-11-18). Like the model, a
+    /// re-registration that omits it keeps the one the server stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// The daemon cut [`Self::prompt`] to [`MAX_DIRECT_PROMPT_BYTES`]. Sent
+    /// only when true, and only with a prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_truncated: bool,
+    /// The session's working directory on its machine: an absolute path of
+    /// at most [`MAX_DIRECT_WORKING_DIRECTORY_BYTES`]. Kept by a
+    /// re-registration that omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    /// The session's repository. Kept by a re-registration that omits it; a
+    /// re-registration that carries one replaces the stored one whole, so a
+    /// branch the checkout left is not kept beside its new commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<DirectSessionRepo>,
     /// The session's name on its machine (`--name`, or the name its daemon
     /// generated), a slug of `specs/Session-Handles.md` SH-AREQ2. The server
     /// claims it in the registration's host scope; when a live session there
@@ -323,6 +352,10 @@ impl DirectSessionRegistration {
             model: None,
             host: None,
             description: None,
+            prompt: None,
+            prompt_truncated: false,
+            working_directory: None,
+            repo: None,
             name: None,
             replace: false,
             status,
@@ -372,6 +405,28 @@ impl DirectSessionRegistration {
                 return Err(format!("name is not a session name: {error}"));
             }
         }
+        if self.prompt.as_deref().is_some_and(|prompt| !valid_direct_prompt(prompt)) {
+            return Err(format!(
+                "prompt must be 1-{MAX_DIRECT_PROMPT_BYTES} bytes of UTF-8 without control \
+                 characters other than newline and tab"
+            ));
+        }
+        if self.prompt_truncated && self.prompt.is_none() {
+            return Err("promptTruncated is set without a prompt".to_string());
+        }
+        if self
+            .working_directory
+            .as_deref()
+            .is_some_and(|directory| !valid_working_directory(directory))
+        {
+            return Err(format!(
+                "workingDirectory must be an absolute path of at most \
+                 {MAX_DIRECT_WORKING_DIRECTORY_BYTES} bytes without control characters"
+            ));
+        }
+        if let Some(repo) = self.repo.as_ref() {
+            repo.validate()?;
+        }
         self.daemon.validate()
     }
 
@@ -404,6 +459,20 @@ impl DirectSessionRegistration {
             .name
             .filter(|name| ah_domain_types::session_handle::SessionName::parse(name).is_ok());
         self.daemon = self.daemon.sanitized();
+        // The prompt is cut, never dropped, so a long task still names
+        // itself; the cut is marked. A prompt that was cut before keeps its
+        // mark.
+        let (prompt, cut) = match self.prompt.as_deref().map(sanitized_direct_prompt) {
+            Some(Some((prompt, cut))) => (Some(prompt), cut),
+            _ => (None, false),
+        };
+        self.prompt_truncated = prompt.is_some() && (cut || self.prompt_truncated);
+        self.prompt = prompt;
+        // A working directory the server would refuse (relative, too long) is
+        // omitted rather than having the registration refused.
+        self.working_directory =
+            self.working_directory.filter(|directory| valid_working_directory(directory));
+        self.repo = self.repo.and_then(DirectSessionRepo::sanitized);
         self.without_marks_unless_running()
     }
 
@@ -429,6 +498,10 @@ impl DirectSessionRegistration {
             model: self.model.clone(),
             host: self.host.clone(),
             description: self.description.clone(),
+            prompt: self.prompt.clone(),
+            prompt_truncated: self.prompt_truncated,
+            working_directory: self.working_directory.clone(),
+            repo: self.repo.clone(),
             daemon: self.daemon.clone(),
         }
     }
@@ -442,7 +515,192 @@ pub struct DirectSessionIdentity {
     pub model: Option<String>,
     pub host: Option<String>,
     pub description: Option<String>,
+    pub prompt: Option<String>,
+    pub prompt_truncated: bool,
+    pub working_directory: Option<String>,
+    pub repo: Option<DirectSessionRepo>,
     pub daemon: DirectSessionDaemon,
+}
+
+/// The repository of a direct session (`repo` of
+/// `PUT /api/v1/sessions/{id}/direct`): its `origin` remote, its branch and
+/// its commit, each sent only when the machine knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectSessionRepo {
+    /// The `origin` remote's URL, with any user information (a login, a
+    /// token used as one, a password), query and fragment removed before it
+    /// is sent ([`crate::redact_remote_url`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The checked-out branch; none on a detached `HEAD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// `HEAD`'s commit: [`DIRECT_REPO_COMMIT_LENS`] lowercase hexadecimal
+    /// characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl DirectSessionRepo {
+    /// Whether the repository names nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.url.is_none() && self.branch.is_none() && self.commit.is_none()
+    }
+
+    /// Why a server refuses this repository, if it does: the first field that
+    /// breaks its rule, named by its wire path (`repo.url`, …), never echoing
+    /// the value.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.url.as_deref().is_some_and(|url| !valid_direct_repo_url(url)) {
+            return Err(
+                "repo.url must be a repository URL without user information, query or fragment"
+                    .to_string(),
+            );
+        }
+        if self.branch.as_deref().is_some_and(|branch| !valid_direct_repo_branch(branch)) {
+            return Err(
+                "repo.branch must be a non-empty branch name without whitespace or control \
+                 characters"
+                    .to_string(),
+            );
+        }
+        if self.commit.as_deref().is_some_and(|commit| !valid_direct_repo_commit(commit)) {
+            return Err(
+                "repo.commit must be 40 or 64 lowercase hexadecimal characters".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// This repository as a daemon sends it: the URL without credentials, the
+    /// commit lower-cased, and every field the server would refuse omitted;
+    /// `None` when nothing is left.
+    #[must_use]
+    pub fn sanitized(self) -> Option<Self> {
+        let repo = Self {
+            url: self
+                .url
+                .and_then(|url| crate::redact_remote_url(url.trim()))
+                .filter(|url| valid_direct_repo_url(url)),
+            branch: self
+                .branch
+                .map(|branch| branch.trim().to_string())
+                .filter(|branch| valid_direct_repo_branch(branch)),
+            commit: self
+                .commit
+                .map(|commit| commit.trim().to_ascii_lowercase())
+                .filter(|commit| valid_direct_repo_commit(commit)),
+        };
+        (!repo.is_empty()).then_some(repo)
+    }
+}
+
+/// Whether `c` may appear in a reported prompt: any character but a C0 or C1
+/// control character ([`char::is_control`]: U+0000–U+001F, U+007F–U+009F),
+/// except the line feed and the tab that give a prompt its shape. A prompt
+/// is shown in terminals (`ah session show`) and stored as text: an escape
+/// sequence in it could drive the reader's terminal, a carriage return
+/// overwrite what precedes it, and a NUL is kept by no stored text.
+#[must_use]
+pub fn is_direct_prompt_char(c: char) -> bool {
+    matches!(c, '\n' | '\t') || !c.is_control()
+}
+
+/// Whether `prompt` is a prompt a registration may carry: 1 to
+/// [`MAX_DIRECT_PROMPT_BYTES`] bytes, with no control character but `\n`
+/// and `\t` ([`is_direct_prompt_char`]).
+#[must_use]
+pub fn valid_direct_prompt(prompt: &str) -> bool {
+    !prompt.trim().is_empty()
+        && prompt.len() <= MAX_DIRECT_PROMPT_BYTES
+        && prompt.chars().all(is_direct_prompt_char)
+}
+
+/// `prompt` as a daemon sends it, and whether it was cut: every control
+/// character but `\n` and `\t` removed ([`is_direct_prompt_char`]; a CRLF
+/// line end becomes LF), then cut to [`MAX_DIRECT_PROMPT_BYTES`] at a
+/// character boundary. `None` for a blank prompt, which is no prompt.
+#[must_use]
+pub fn sanitized_direct_prompt(prompt: &str) -> Option<(String, bool)> {
+    let prompt: String = prompt.chars().filter(|c| is_direct_prompt_char(*c)).collect();
+    if prompt.trim().is_empty() {
+        return None;
+    }
+    if prompt.len() <= MAX_DIRECT_PROMPT_BYTES {
+        return Some((prompt, false));
+    }
+    let mut end = MAX_DIRECT_PROMPT_BYTES;
+    while !prompt.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some((prompt[..end].to_string(), true))
+}
+
+/// Whether `directory` is a working directory a registration may carry: an
+/// absolute path (`/…` on Unix; `C:\…`, `C:/…` or a `\\server\share` UNC
+/// path on Windows, whose daemons register their sessions too) of at most
+/// [`MAX_DIRECT_WORKING_DIRECTORY_BYTES`], without control characters.
+#[must_use]
+pub fn valid_working_directory(directory: &str) -> bool {
+    let bytes = directory.as_bytes();
+    let absolute = directory.starts_with('/')
+        || directory.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'));
+    absolute
+        && directory.len() <= MAX_DIRECT_WORKING_DIRECTORY_BYTES
+        && !directory.chars().any(char::is_control)
+}
+
+/// Whether `url` is a repository URL a registration may carry: 1 to
+/// [`MAX_DIRECT_WORKING_DIRECTORY_BYTES`] bytes without whitespace or control
+/// characters, and free of what [`crate::redact_remote_url`] removes: user
+/// information (but the shared `git@` login of an scp-style remote), a query
+/// and a fragment. A URL with a scheme must parse.
+#[must_use]
+pub fn valid_direct_repo_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > MAX_DIRECT_WORKING_DIRECTORY_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if url.contains("://") {
+        return url::Url::parse(url).is_ok_and(|parsed| {
+            parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+        });
+    }
+    // scp-like (`git@host:path`), bare `host/path` or a local path.
+    !url.contains(['?', '#'])
+        && match url.split_once('@') {
+            Some((userinfo, _)) => userinfo == "git" || userinfo.contains('/'),
+            None => true,
+        }
+}
+
+/// Whether `branch` is a branch name a registration may carry: 1 to 255
+/// bytes without whitespace or control characters (Git refuses both in a
+/// ref name, <https://git-scm.com/docs/git-check-ref-format>).
+#[must_use]
+pub fn valid_direct_repo_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 255
+        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Whether `commit` is a repository commit a registration may carry: a full
+/// object name ([`DIRECT_REPO_COMMIT_LENS`]) in lowercase hexadecimal.
+#[must_use]
+pub fn valid_direct_repo_commit(commit: &str) -> bool {
+    DIRECT_REPO_COMMIT_LENS.contains(&commit.len())
+        && commit.chars().all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'))
 }
 
 /// Whether `agent` is an agent name a registration may carry.
@@ -1059,5 +1317,289 @@ mod tests {
             "{}",
             hint(&log)
         );
+    }
+
+    /// The prompt, working directory and repository travel under the spec's
+    /// wire names (AD-AREQ6, operator decision of 2026-11-18), and a daemon
+    /// sends them without credentials and within their bounds: an origin URL's
+    /// user information is stripped, an over-long prompt is cut at a character
+    /// boundary and marked, and a relative directory is omitted.
+    #[test]
+    fn direct_registration_carries_prompt_workdir_and_repo_without_credentials() {
+        let log = write_test_log(
+            "direct-registration-prompt-workdir-repo",
+            "verifies prompt/workingDirectory/repo wire names, credential stripping, prompt \
+             truncation and the sender's omission of a relative directory\n",
+        );
+        let commit = "3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d";
+        let sent = DirectSessionRegistration {
+            prompt: Some("Find why checkout_test flakes".to_string()),
+            working_directory: Some("/home/dev/src/storefront".to_string()),
+            repo: Some(DirectSessionRepo {
+                url: Some("https://dev:ghp_notarealtoken@github.com/acme/storefront.git".into()),
+                branch: Some("fix/flaky-checkout".to_string()),
+                commit: Some(commit.to_uppercase()),
+            }),
+            ..identified()
+        }
+        .sanitized();
+        let wire = serde_json::to_value(&sent).expect("serialize");
+        assert_eq!(
+            wire["prompt"],
+            "Find why checkout_test flakes",
+            "{}",
+            hint(&log)
+        );
+        assert!(
+            wire.get("promptTruncated").is_none(),
+            "{wire}; {}",
+            hint(&log)
+        );
+        assert_eq!(
+            wire["workingDirectory"],
+            "/home/dev/src/storefront",
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(
+            wire["repo"],
+            serde_json::json!({
+                "url": "https://github.com/acme/storefront.git",
+                "branch": "fix/flaky-checkout",
+                "commit": commit,
+            }),
+            "{}",
+            hint(&log)
+        );
+        assert!(!wire.to_string().contains("ghp_"), "{wire}; {}", hint(&log));
+        assert_eq!(sent.validate(), Ok(()), "{}", hint(&log));
+
+        for (remote, kept) in [
+            (
+                "https://user:tok@host.example/a/b.git",
+                "https://host.example/a/b.git",
+            ),
+            (
+                "https://x-access-token@host.example/a/b",
+                "https://host.example/a/b",
+            ),
+            (
+                "ssh://git:pw@host.example/a/b.git",
+                "ssh://host.example/a/b.git",
+            ),
+            (
+                "git@github.com:acme/storefront.git",
+                "git@github.com:acme/storefront.git",
+            ),
+            (
+                "ghp_tok@github.com:acme/storefront.git",
+                "github.com:acme/storefront.git",
+            ),
+        ] {
+            let repo = DirectSessionRepo {
+                url: Some(remote.to_string()),
+                ..Default::default()
+            }
+            .sanitized()
+            .expect("a URL is kept");
+            assert_eq!(repo.url.as_deref(), Some(kept), "{remote}; {}", hint(&log));
+            assert_eq!(repo.validate(), Ok(()), "{remote}; {}", hint(&log));
+        }
+
+        // An over-long prompt is cut at a character boundary, and marked.
+        let long = "é".repeat(MAX_DIRECT_PROMPT_BYTES);
+        let sent = DirectSessionRegistration {
+            prompt: Some(long),
+            ..identified()
+        }
+        .sanitized();
+        let prompt = sent.prompt.as_deref().expect("the prompt is cut, not dropped");
+        assert!(prompt.len() <= MAX_DIRECT_PROMPT_BYTES, "{}", hint(&log));
+        assert!(prompt.len() > MAX_DIRECT_PROMPT_BYTES - 2, "{}", hint(&log));
+        assert!(sent.prompt_truncated, "{}", hint(&log));
+        assert_eq!(
+            serde_json::to_value(&sent).unwrap()["promptTruncated"],
+            true,
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(sent.validate(), Ok(()), "{}", hint(&log));
+
+        // What a daemon does not know, or the server would refuse, is omitted.
+        let sent = DirectSessionRegistration {
+            prompt: Some("   ".to_string()),
+            working_directory: Some("relative/dir".to_string()),
+            repo: Some(DirectSessionRepo {
+                commit: Some("not-a-commit".to_string()),
+                ..Default::default()
+            }),
+            ..identified()
+        }
+        .sanitized();
+        assert_eq!(
+            (sent.prompt, sent.working_directory, sent.repo),
+            (None, None, None),
+            "{}",
+            hint(&log)
+        );
+        // A Windows daemon's directory is absolute too.
+        assert!(
+            valid_working_directory(r"C:\Users\dev\src"),
+            "{}",
+            hint(&log)
+        );
+        assert!(
+            valid_working_directory(r"\\server\share\src"),
+            "{}",
+            hint(&log)
+        );
+    }
+
+    /// The server refuses a malformed prompt, working directory or repository,
+    /// naming the field by its wire name and never echoing the value.
+    #[test]
+    fn direct_registration_validate_names_the_refused_prompt_workdir_or_repo_field() {
+        let log = write_test_log(
+            "direct-registration-validate-prompt-workdir-repo",
+            "verifies the server-side validation of prompt, workingDirectory and repo\n",
+        );
+        let cases = [
+            (
+                DirectSessionRegistration {
+                    prompt: Some("x".repeat(MAX_DIRECT_PROMPT_BYTES + 1)),
+                    ..identified()
+                },
+                "prompt ",
+            ),
+            (
+                DirectSessionRegistration {
+                    prompt_truncated: true,
+                    ..identified()
+                },
+                "promptTruncated ",
+            ),
+            (
+                DirectSessionRegistration {
+                    working_directory: Some("secret/relative".to_string()),
+                    ..identified()
+                },
+                "workingDirectory ",
+            ),
+            (
+                DirectSessionRegistration {
+                    working_directory: Some(format!(
+                        "/{}",
+                        "d".repeat(MAX_DIRECT_WORKING_DIRECTORY_BYTES)
+                    )),
+                    ..identified()
+                },
+                "workingDirectory ",
+            ),
+            (
+                DirectSessionRegistration {
+                    repo: Some(DirectSessionRepo {
+                        commit: Some("SECRET".to_string()),
+                        ..Default::default()
+                    }),
+                    ..identified()
+                },
+                "repo.commit ",
+            ),
+            (
+                DirectSessionRegistration {
+                    repo: Some(DirectSessionRepo {
+                        commit: Some("3C6591578F8A0E2B9D1C4F7A6E5B3D2C1A0F9E8D".to_string()),
+                        ..Default::default()
+                    }),
+                    ..identified()
+                },
+                "repo.commit ",
+            ),
+            (
+                DirectSessionRegistration {
+                    repo: Some(DirectSessionRepo {
+                        url: Some("https://u:SECRET@host.example/a.git".to_string()),
+                        ..Default::default()
+                    }),
+                    ..identified()
+                },
+                "repo.url ",
+            ),
+            (
+                DirectSessionRegistration {
+                    repo: Some(DirectSessionRepo {
+                        branch: Some("SECRET branch".to_string()),
+                        ..Default::default()
+                    }),
+                    ..identified()
+                },
+                "repo.branch ",
+            ),
+        ];
+        for (registration, field) in cases {
+            let refusal = registration.validate().expect_err(field);
+            assert!(refusal.starts_with(field), "{refusal}; {}", hint(&log));
+            assert!(!refusal.contains("SECRET"), "{refusal}; {}", hint(&log));
+        }
+        let sha256 = "a".repeat(64);
+        let ok = DirectSessionRegistration {
+            working_directory: Some("/w".to_string()),
+            repo: Some(DirectSessionRepo {
+                commit: Some(sha256),
+                ..Default::default()
+            }),
+            ..identified()
+        };
+        assert_eq!(ok.validate(), Ok(()), "{}", hint(&log));
+    }
+
+    /// A reported prompt is shown in terminals and stored as text: the
+    /// server refuses one carrying a C0 or C1 control character other than
+    /// newline and tab (an escape sequence, a carriage return, DEL, a CSI),
+    /// and a daemon strips them before sending, keeping the prompt's lines
+    /// and tabs.
+    #[test]
+    fn a_reported_prompt_carries_no_control_character_but_newline_and_tab() {
+        let log = write_test_log(
+            "direct-registration-prompt-control-characters",
+            "verifies the control-character rule of a reported prompt\n",
+        );
+        for prompt in [
+            "fix it\u{1b}]52;c;cGF5bG9hZA==\u{7}",
+            "fix it\u{1b}[2J",
+            "visible\rhidden",
+            "csi\u{9b}31m",
+            "del\u{7f}",
+            "nul\0",
+        ] {
+            let registration = DirectSessionRegistration {
+                prompt: Some(prompt.to_string()),
+                ..identified()
+            };
+            let refusal = registration.validate().expect_err(prompt);
+            assert!(refusal.starts_with("prompt "), "{refusal}; {}", hint(&log));
+            let sent = registration.sanitized();
+            assert!(
+                sent.prompt.as_deref().is_some_and(valid_direct_prompt),
+                "{prompt:?} sanitized to {:?}; {}",
+                sent.prompt,
+                hint(&log)
+            );
+        }
+        let shaped = DirectSessionRegistration {
+            prompt: Some("line one\n\tindented\r\nline three".to_string()),
+            ..identified()
+        };
+        assert_eq!(
+            shaped.clone().sanitized().prompt.as_deref(),
+            Some("line one\n\tindented\nline three"),
+            "{}",
+            hint(&log)
+        );
+        let kept = DirectSessionRegistration {
+            prompt: Some("line one\n\tindented — ünïcode".to_string()),
+            ..identified()
+        };
+        assert_eq!(kept.validate(), Ok(()), "{}", hint(&log));
     }
 }

@@ -33,6 +33,7 @@ pub mod connector_credentials;
 pub mod context_breakdown;
 pub mod context_files;
 pub mod history;
+pub mod hub_login;
 pub mod screen_activity;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).

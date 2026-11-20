@@ -9043,7 +9043,9 @@ impl TaskExecutor {
         Ok(sessions
             .into_iter()
             .filter(|session| session.id != releasing && !session.status.is_terminal())
-            .find(|session| Path::new(&session.workspace.mount_path).starts_with(dir))
+            .find(|session| {
+                Path::new(crate::local_workspace::local_mount_path(session)).starts_with(dir)
+            })
             .map(|session| session.id))
     }
 
@@ -9191,7 +9193,7 @@ impl TaskExecutor {
     }
 
     async fn cleanup_session_snapshots(&self, session: &Session) -> Result<()> {
-        let workspace = Path::new(&session.workspace.mount_path);
+        let workspace = Path::new(crate::local_workspace::local_mount_path(session));
         let deleted = crate::auto_snapshot::cleanup_session_snapshots(&session.id, workspace)
             .await
             .with_context(|| {
@@ -10528,7 +10530,7 @@ async fn build_session_link_resolver(
     session_id: &str,
 ) -> Option<ah_recorder::link_resolver::LinkResolver> {
     let session = session_store.get_session(session_id).await.ok().flatten()?;
-    let workspace_root = PathBuf::from(&session.session.workspace.mount_path);
+    let workspace_root = PathBuf::from(crate::local_workspace::local_mount_path(&session.session));
     if !workspace_root.is_dir() {
         return None;
     }

@@ -20,6 +20,12 @@ pub enum ServerAuthMode {
     /// Commercial platform OAuth2/OIDC bearer credentials (registered by
     /// `ah login`; the token itself lives in the credentials vault, not here).
     Oauth2,
+    /// Hub access by user login (`specs/Hub-User-Login.md` HUL-AREQ5): every
+    /// call runs as the user logged in on this host (`ah login --server
+    /// <name>`, a device-authorization grant), and the entry's
+    /// `device_key_file` holds the host's **device** key, used only to enroll
+    /// and to start a login.
+    Login,
 }
 
 impl ServerAuthMode {
@@ -29,6 +35,7 @@ impl ServerAuthMode {
             ServerAuthMode::ApiKey => "api_key",
             ServerAuthMode::Header => "header",
             ServerAuthMode::Oauth2 => "oauth2",
+            ServerAuthMode::Login => "login",
         }
     }
 }
@@ -64,9 +71,16 @@ pub struct ServerEntry {
     /// Path to a file holding the API key (supports `~` expansion; trailing
     /// whitespace is trimmed). Takes precedence over [`Self::api_key`], with the
     /// same semantics as `[[llm-provider]] api-key-file`.
+    ///
+    /// Also read from `device_key_file` (`device-key-file`), the spelling an
+    /// `auth_mode = "login"` entry uses for the host's device key
+    /// (`specs/Hub-User-Login.md` HUL-AREQ5): it is one key file either way,
+    /// and an entry may name it only once.
     #[serde(
         default,
         alias = "api-key-file",
+        alias = "device_key_file",
+        alias = "device-key-file",
         skip_serializing_if = "Option::is_none"
     )]
     pub api_key_file: Option<PathBuf>,
@@ -100,14 +114,19 @@ impl ServerEntry {
                 "server url '{url}' must start with http:// or https://"
             ));
         }
-        if matches!(self.auth_mode, ServerAuthMode::ApiKey)
-            && self.api_key.as_deref().map(str::trim).unwrap_or("").is_empty()
-            && self.api_key_file.as_deref().is_none_or(|path| path.as_os_str().is_empty())
-        {
+        let no_key = self.api_key.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.api_key_file.as_deref().is_none_or(|path| path.as_os_str().is_empty());
+        if matches!(self.auth_mode, ServerAuthMode::ApiKey) && no_key {
             return Err(
                 "auth_mode = \"api_key\" requires a non-empty api_key or an api_key_file"
                     .to_string(),
             );
+        }
+        // HUL-AREQ5: a login entry names the device key that enrolls the
+        // host and asks the user for a login; without it the host can do
+        // neither.
+        if matches!(self.auth_mode, ServerAuthMode::Login) && no_key {
+            return Err("auth_mode = \"login\" requires a device_key_file".to_string());
         }
         let primary = address_shape(url)?;
         for address in &self.fallback_urls {
@@ -136,6 +155,26 @@ impl ServerEntry {
         if !matches!(self.auth_mode, ServerAuthMode::ApiKey) {
             return Ok(None);
         }
+        self.read_key()
+    }
+
+    /// The host's **device** key (`specs/Hub-User-Login.md` HUL-AREQ5): the
+    /// key file of an `auth_mode = "login"` entry (`device_key_file`), or of
+    /// an `auth_mode = "api_key"` entry, which is read as a login entry with
+    /// that file as its device key. Read like [`Self::resolve_api_key`];
+    /// `Ok(None)` for the other modes. The error never contains key material.
+    pub fn resolve_device_key(&self) -> Result<Option<String>, String> {
+        if !matches!(
+            self.auth_mode,
+            ServerAuthMode::ApiKey | ServerAuthMode::Login
+        ) {
+            return Ok(None);
+        }
+        self.read_key()
+    }
+
+    /// `api_key_file` (with `~` expanded), else the inline `api_key`.
+    fn read_key(&self) -> Result<Option<String>, String> {
         if let Some(path) = &self.api_key_file {
             let path_str = path.to_string_lossy();
             let expanded = shellexpand::tilde(&path_str);
@@ -770,5 +809,66 @@ mod address_fallback_tests {
             sel.begin(at61 + Duration::from_secs(3), at61).next(at61).unwrap().0,
             1
         );
+    }
+}
+
+/// `specs/Hub-User-Login.md` HUL-AREQ5: the `auth_mode = "login"` entry and
+/// its `device_key_file`.
+#[cfg(test)]
+mod user_login_entry_tests {
+    use super::*;
+
+    #[test]
+    fn a_login_entry_names_its_device_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("macbook-2012.apikey");
+        std::fs::write(&key, "device-key-material\n").unwrap();
+        let body = format!(
+            "[servers.macbook-2012]\nurl = \"http://macbook-2012.local:39030\"\n\
+             auth_mode = \"login\"\ndevice_key_file = \"{}\"\n",
+            key.display()
+        );
+        let catalog = parse_servers_catalog(&body).unwrap();
+        let entry = &catalog["macbook-2012"];
+        assert_eq!(entry.auth_mode, ServerAuthMode::Login);
+        assert_eq!(entry.auth_mode.as_str(), "login");
+        assert_eq!(entry.api_key_file.as_deref(), Some(key.as_path()));
+        assert!(entry.validate().is_ok());
+        // The device key is not an API key: nothing presents it as one.
+        assert_eq!(entry.resolve_api_key().unwrap(), None);
+        assert_eq!(
+            entry.resolve_device_key().unwrap().as_deref(),
+            Some("device-key-material")
+        );
+    }
+
+    #[test]
+    fn an_api_key_entry_s_key_is_its_device_key() {
+        let entry = ServerEntry {
+            url: "http://hub:1".to_string(),
+            fallback_urls: Vec::new(),
+            auth_mode: ServerAuthMode::ApiKey,
+            api_key: Some("inline".to_string()),
+            api_key_file: None,
+            user_id: None,
+            enabled: true,
+        };
+        assert_eq!(
+            entry.resolve_device_key().unwrap().as_deref(),
+            Some("inline")
+        );
+        let header = ServerEntry {
+            auth_mode: ServerAuthMode::Header,
+            ..entry
+        };
+        assert_eq!(header.resolve_device_key().unwrap(), None);
+    }
+
+    #[test]
+    fn a_login_entry_without_a_device_key_is_invalid() {
+        let catalog =
+            parse_servers_catalog("[servers.hub]\nurl = \"http://hub:1\"\nauth_mode = \"login\"\n")
+                .unwrap();
+        assert!(catalog["hub"].validate().unwrap_err().contains("device_key_file"));
     }
 }

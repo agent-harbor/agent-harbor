@@ -354,6 +354,7 @@ impl MockServerDependencies {
             handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
+            login_revocations: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
@@ -896,6 +897,7 @@ impl SessionStore for ScenarioSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    registered_by_origin: false,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2284,6 +2286,7 @@ impl RealAgentDependencies {
             handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
+            login_revocations: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),

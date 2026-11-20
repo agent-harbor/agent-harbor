@@ -3371,6 +3371,11 @@ pub struct AppState {
     /// `GET /api/v1/daemon-channel`).
     pub daemon_channels: Arc<crate::daemon_channel::DaemonChannels>,
 
+    /// The connections opened with a hub user login's access token, told when
+    /// that login is revoked so they close (`specs/Hub-User-Login.md`
+    /// HUL-AREQ4; [`crate::hub_login::LoginRevocations`]).
+    pub login_revocations: Arc<crate::hub_login::LoginRevocations>,
+
     /// The terminals attached to the sessions this server serves, listed by
     /// `GET /api/v1/sessions/{id}/participants` (`specs/Session-Sharing.md`
     /// § Roster, presence, and authority).

@@ -90,11 +90,33 @@ impl LogoutArgs {
             }
         }
 
+        // 1b) Hub-User-Login.md HUL-AREQ4: a user login is revoked on the hub
+        //     before it is deleted here, so the hub stops accepting it too. A
+        //     hub that cannot be told does not keep the user logged in here.
+        let mut user_login_revoked = None;
+        if let Some(server) = server.as_deref() {
+            match crate::login::hub_user_login::revoke_own_login(server, &credentials_dir).await {
+                Ok(revoked) => user_login_revoked = revoked,
+                Err(error) => {
+                    user_login_revoked = Some(false);
+                    if !self.json {
+                        print_line(&format!(
+                            "warning: the hub was not told to end this host's user login ({error:#}); \
+                             it is deleted here, and `ah login sessions revoke` ends it on the hub"
+                        ));
+                    }
+                }
+            }
+        }
+
         // 2) Revoke the local session token(s).
         //    Re-read under the store lock, so a renewal or login that wrote the
         //    store since it was loaded above is neither undone nor resurrected.
         let removed = SessionStore::update(&session_path, |store| match server.as_deref() {
-            Some(server) => store.remove(server).is_some(),
+            Some(server) => {
+                let user_login = store.remove_user_login(server).is_some();
+                store.remove(server).is_some() || user_login
+            }
             // No specific server resolved: clear every stored session.
             None => {
                 let was_empty = store.is_empty();
@@ -141,6 +163,7 @@ impl LogoutArgs {
                 "status": "logged_out",
                 "server": server,
                 "session_removed": removed,
+                "user_login_revoked": user_login_revoked,
                 "vault_present": vault_present,
                 "vault_locked": locked,
                 "remote_signed_out": remote_signed_out,
@@ -151,6 +174,9 @@ impl LogoutArgs {
             }))?;
         } else {
             print_line("Logged out: local session revoked.");
+            if user_login_revoked == Some(true) {
+                print_line("The hub ended this host's user login.");
+            }
             for name in &fleet.removed {
                 print_line(&format!(
                     "Removed this computer from the fleet of '{name}' and wiped its enrollment identity."

@@ -480,6 +480,7 @@ async fn llm_proxy_introspection_requires_service_token_and_reports_revocation()
             created_at: now - 120_000,
             expires_at: Some(now - 60_000),
             scopes: "",
+            login_id: None,
         })
         .await
         .expect("insert")

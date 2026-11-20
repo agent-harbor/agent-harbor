@@ -927,6 +927,17 @@ pub async fn self_enroll(
         .await;
     }
 
+    // ---- Hub-User-Login.md HUL-AREQ4: on a single-user hub, remember which
+    // device key enrolls this executor, so that revoking the executor
+    // revokes the user logins granted to that device. Recorded before the
+    // mint and failing closed: an executor whose revocation could not end
+    // its device's logins must not be enrolled.
+    if let Err(response) =
+        record_enrolling_device_key(&state, &headers, &org_id, &executor_id).await
+    {
+        return *response;
+    }
+
     // ---- Idempotency. A valid SVID already outstanding for this
     // `(tenant, device_id)` means the machine is already enrolled. The lookup
     // runs in the org's signed transaction: on the hosted backend
@@ -1398,6 +1409,17 @@ pub async fn revoke_executor(
         user_id = principal.user_id.as_deref().unwrap_or("unknown"),
         "revoked BYO executor identity"
     );
+    // Hub-User-Login.md HUL-AREQ4: the user logins granted to the device
+    // keys that enrolled this executor end with it.
+    if let Err(error) = end_logins_of_executor(&state, org_id, &executor_id).await {
+        warn!(error = %error, "failed to revoke the user logins of a revoked executor");
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "revoke_failed",
+            "the executor identity was revoked, but the user logins granted to its device \
+             could not be; revoke them with `ah login sessions revoke`",
+        );
+    }
     (
         StatusCode::OK,
         Json(RevokeExecutorResponse {
@@ -1406,6 +1428,97 @@ pub async fn revoke_executor(
         }),
     )
         .into_response()
+}
+
+/// Whether this server is a single-user hub, the only kind that grants user
+/// logins (`specs/Hub-User-Login.md`; the device-authorization routes are
+/// mounted on no other).
+fn grants_user_logins(state: &AppState) -> bool {
+    matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::SingleUser
+    )
+}
+
+/// Record the device key a self-enrollment is authenticated with
+/// (`hub_executor_devices`), when the hub grants user logins and the caller
+/// presents a device credential.
+async fn record_enrolling_device_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    org_id: &str,
+    executor_id: &str,
+) -> Result<(), Box<axum::response::Response>> {
+    if !grants_user_logins(state) {
+        return Ok(());
+    }
+    let authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    let crate::auth::CredentialClass::Device { name } =
+        crate::auth::AuthConfig::from_server_config(&state.config)
+            .classify_credential(authorization)
+    else {
+        return Ok(());
+    };
+    let recorded = async {
+        let mut tx = state.db.begin_tenant_tx(org_id).await?;
+        ah_local_db::HubExecutorDevices::record(
+            tx.as_mut(),
+            org_id,
+            executor_id,
+            &name,
+            chrono::Utc::now().timestamp(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<(), ah_local_db::Error>(())
+    }
+    .await;
+    recorded.map_err(|error| {
+        warn!(error = %error, "failed to record the device key enrolling an executor");
+        Box::new(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            "failed to record which device enrols this executor",
+        ))
+    })
+}
+
+/// End the user logins granted to the device keys that enrolled
+/// `executor_id` (HUL-AREQ4), on a hub that grants them.
+async fn end_logins_of_executor(
+    state: &AppState,
+    org_id: &str,
+    executor_id: &str,
+) -> Result<(), String> {
+    if !grants_user_logins(state) {
+        return Ok(());
+    }
+    let key_names = {
+        let mut tx = state.db.begin_tenant_tx(org_id).await.map_err(|e| e.to_string())?;
+        ah_local_db::HubExecutorDevices::key_names(tx.as_mut(), org_id, executor_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let ended = crate::hub_login::end_logins_of_device_keys(
+        &state.db,
+        &state.login_revocations,
+        &key_names,
+        crate::hub_login::LoginEnd::ExecutorRevoked,
+    )
+    .await?;
+    if !ended.is_empty() {
+        info!(
+            target: "ah_audit",
+            event = "byo_executor_user_logins_revoked",
+            org_id,
+            executor_id,
+            logins = ended.len(),
+            "revoked the user logins granted to a revoked executor's device"
+        );
+    }
+    Ok(())
 }
 
 // =============================================================================

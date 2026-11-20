@@ -1164,7 +1164,9 @@ fn server_auth_headers(entry: &ServerEntry) -> Vec<(String, String)> {
                 );
             }
         },
-        ServerAuthMode::Header | ServerAuthMode::Oauth2 => {}
+        // A login entry's key is the host's device key, which authorizes
+        // enrolment only (Hub-User-Login.md HUL-AREQ1): never presented here.
+        ServerAuthMode::Header | ServerAuthMode::Oauth2 | ServerAuthMode::Login => {}
     }
     if let Some(user_id) = entry.user_id.as_deref() {
         headers.push(("X-User-Id".to_string(), user_id.to_string()));

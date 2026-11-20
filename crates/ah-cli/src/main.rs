@@ -289,6 +289,13 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(ah_cli::agent_manager_cmd::ManagerOnlyRefused::EXIT_STATUS);
         }
+        // The user login the command ran with ended: say so in the fixed
+        // sentence and exit 3 (`specs/Hub-User-Login.md` HUL-AREQ4).
+        if let Some(message) = ah_cli::login::hub_user_login::ended_login_message(error) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {message}");
+            std::process::exit(ah_cli::login::hub_user_login::LOGIN_ENDED_EXIT_STATUS);
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");

@@ -213,7 +213,7 @@ happens.
 | Fleet QUIC channel (`Hello`, heartbeats, placement, attach relay)         | Executor SVID (unchanged)                          | The enrolled executor's own channel; work on it is placed by a user (Q3)         |
 | `POST /api/v1/auth/device/code` (new on OSS hubs)                         | Device key or device session                       | Asks the user to grant this device a login                                       |
 | `POST /api/v1/auth/device/token` (new on OSS hubs)                        | The device code (single use)                       | Collects the granted login                                                       |
-| `GET /api/v1/healthz`, `/readyz`, `/openapi.json`                         | None                                               | Public                                                                           |
+| `GET /api/v1/healthz`, `/readyz`, `/version`, `/openapi.json`             | None                                               | Public                                                                           |
 
 ### 4.2 User login session (everything else)
 
@@ -242,7 +242,87 @@ belong on the operator's own workstation, never on a fleet host. A key in
 
 ## 5. Implementation outline
 
-Not started; the plan once § 7 is answered:
+The server side (item 1) is implemented on `hub-user-login`; its exact wire is
+in [REST-Service/API.md](REST-Service/API.md) § "Hub user login". The client
+side (item 2) is implemented on the same branch; its command surface is in
+[CLI/login.md](CLI/login.md) § "OSS hubs: logging the host in as the user".
+What it does, item by item:
+
+- The session store keeps a host's user login (kind `user`, the login id, the
+  user id, the device name) in its own map beside the device session of the
+  same hub (kind `oss_api_key`, which the fleet reconciler and the declared
+  enrollment keep using for enrolment, § 4.1), so neither replaces the other.
+  A login the hub refuses to renew (`login_revoked`, `login_expired`,
+  `invalid_grant`) is kept and marked ended, so `ah login status` can say so
+  and nothing presents it again.
+- Every REST-backed command and the daemon's connection pool resolve a server
+  to its user login first (renewed before expiry and on `401`, the rotated
+  pair written atomically under the store's lock), then to the device session,
+  then to the catalog key. An ended login stops resolution with
+  `user login for <server> ended: run ah login --server <name>` (exit 3);
+  it never falls back to the device.
+- The daemon's pool parks a server as `login_required` when its login ended,
+  or when the hub answers `403 user_login_required`: it logs one
+  `upstream_server_login_required` line, stops handing out the server's client
+  (so the upstream workers, the reverse stream and the account-limit batches
+  send nothing), and waits without a timer until the session store file
+  changes (polled by size and modification time) or `ReconcileFleet` is poked.
+  The executor's enrolment and SVID channel do not go through this pool and
+  continue.
+- **Transition of `auth_mode = "api_key"` (HUL-AREQ5).** Such an entry is read
+  as a login entry (its key file is the device key; `enroll = true` keeps its
+  meaning, and the user login is preferred whenever one is stored), with one
+  warning per command naming the entry. One difference from the text above
+  is kept for the transition: a plain `ah login --server <name>` on an
+  `api_key` entry still exchanges the key for the device session as before,
+  so an unattended activation script does not block on an approval;
+  `ah login --server <name> --device-code` asks for the user login through
+  such an entry, and `auth_mode = "login"` always does.
+- **What ends a login (HUL-AREQ4, Q2).** Every way a login ends goes through
+  one function on the hub (`hub_login::end_logins`): its holder revoking it,
+  its user revoking it from the list, the revocation of the executor its
+  device key self-enrolled (the hub records which device key enrolled which
+  executor, `hub_executor_devices`), and the removal of its device key from
+  `AH_API_KEYS_DIR` (checked as the hub starts and on each use of the
+  login). The login is marked revoked; the remote LLM proxy device tokens
+  (`ahpx_`) issued with its access token, which record the login
+  (`llm_proxy_tokens.login_id`), are revoked in the same transaction; and
+  the connections its access tokens opened are closed: the gate tags each
+  request an active login authorizes, ends its response body (SSE streams,
+  the daemon channel) when the login is revoked, and every WebSocket handler
+  (terminal attachments, the noVNC and handoff views, the ACP listener) runs
+  its socket until then. The ACP WebSocket listener, which authenticates its
+  own callers, applies the same gate as the REST router. Migration
+  `20261120000100_hub_user_login_links`.
+- The hub answers the WebUI's approval page: `device/approve` and
+  `device/deny` accept its `{"userCode"}` body, and the verification
+  address is the page's path, `/auth/device`.
+- A reported prompt carries no control character but newline and tab: the
+  hub refuses one that does (`400`, AD-AREQ6's other free-text fields already
+  refused them), and the daemon strips them before sending.
+- `ah server start` refuses to start when the configuration that sets
+  `auth.device-credentials` exists but cannot be read, rather than starting
+  at the default `warn`. `ah login approve` and `ah login sessions` make the
+  hub's text inert before printing it.
+- Not done:
+  - the once-a-day notice that a host needs `ah login` when the hub
+    answers with `AH-Deprecation: user-login-required` (HUL-AREQ5, `warn`),
+    and the `login_required` row in `ah login status` without `--server` (the
+    row is in `ah servers status` and in `ah login status --server <name>`);
+  - approving from the OSS hub's WebUI. The page
+    (`webui/app/src/routes/auth/device.tsx`) is wrapped in
+    `PlatformOnly feature="auth"`, so an OSS hub's WebUI shows the upgrade
+    notice there instead of the approval form; it does not ask the hub which
+    device asks (`GET /api/v1/auth/device/grants/{user_code}`, which the hub
+    serves) but shows only a `device_name` from its URL, which the hub's
+    verification address does not carry; and it shows a request that is
+    already decided or expired (`409 grant_not_pending`) as a retryable
+    error rather than its "expired" state, which it gives only for `404` or
+    `error: expired_token`. These are WebUI changes; the hub's side of the
+    exchange is in place and tested over HTTP;
+  - closing a connection that a revoked device _session_ (not a user login)
+    opened; device sessions end by key removal at the next request only, as
+    before this spec.
 
 1. Server (`ah-rest-server`): classify each credential as `device` or `user`
    in `auth.rs` (`key_name` set → device; the device-session JWT carries a

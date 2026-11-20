@@ -479,6 +479,13 @@ struct PersistedSessionRuntimeParts {
     description: Option<String>,
     /// The fields the session's machine withholds ([`Session::withheld`]).
     withheld: Vec<String>,
+    /// Another machine's daemon registered the session
+    /// ([`Session::registered_by_origin`]).
+    registered_by_origin: bool,
+    /// The prompt that daemon reported ([`PERSISTED_PROMPT_KEY`]).
+    reported_prompt: Option<String>,
+    /// The repository that daemon reported ([`PERSISTED_VCS_KEY`]).
+    reported_vcs: Option<VcsInfo>,
     /// The upgrade marks the session's own daemon reported, for a session
     /// another machine registered ([`PERSISTED_REPORTED_UPGRADE_KEY`]).
     reported_runner_behind: bool,
@@ -493,6 +500,30 @@ pub(crate) const PERSISTED_DESCRIPTION_KEY: &str = "description";
 /// The key the persisted record lists the fields a session's machine withholds
 /// under ([`Session::withheld`]).
 pub(crate) const PERSISTED_WITHHELD_KEY: &str = "withheld";
+
+/// The key the persisted record of a session another machine's daemon
+/// registered is marked with (`true`; [`Session::registered_by_origin`]). A
+/// record from before the operator decision of 2026-11-18 has none: it is
+/// recognised by its `origin` (the daemon that registered it) or by a
+/// non-empty [`PERSISTED_WITHHELD_KEY`], which every registration then wrote.
+pub(crate) const PERSISTED_REGISTERED_BY_ORIGIN_KEY: &str = "registeredByOrigin";
+
+/// The key a direct session's record keeps the daemon that registered it
+/// under (`specs/Fleet-Observability.md` D6).
+pub(crate) const PERSISTED_ORIGIN_KEY: &str = "origin";
+
+/// The key the persisted record of a session another machine registered keeps
+/// the prompt its daemon reported under (AD-AREQ6, operator decision of
+/// 2026-11-18): such a session has no task row to hold it.
+pub(crate) const PERSISTED_PROMPT_KEY: &str = "prompt";
+
+/// The key next to [`PERSISTED_PROMPT_KEY`]: `true` when the daemon cut the
+/// prompt to the registration's bound.
+pub(crate) const PERSISTED_PROMPT_TRUNCATED_KEY: &str = "promptTruncated";
+
+/// The key the persisted record of a session another machine registered keeps
+/// the repository its daemon reported under (`repoUrl`, `branch`, `commit`).
+pub(crate) const PERSISTED_VCS_KEY: &str = "vcs";
 
 /// The key the persisted record keeps the upgrade marks under that the daemon
 /// of a session another machine registered reported with it
@@ -638,11 +669,29 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::json!(description),
             );
         }
-        if !session.withheld.is_empty() {
+        if session.registered_by_origin || !session.withheld.is_empty() {
             map.insert(
-                PERSISTED_WITHHELD_KEY.to_string(),
-                serde_json::json!(session.withheld),
+                PERSISTED_REGISTERED_BY_ORIGIN_KEY.to_string(),
+                serde_json::json!(true),
             );
+            if !session.withheld.is_empty() {
+                map.insert(
+                    PERSISTED_WITHHELD_KEY.to_string(),
+                    serde_json::json!(session.withheld),
+                );
+            }
+            // What its daemon reported, which no task row holds for it.
+            if !session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT)
+                && !session.task.prompt.is_empty()
+            {
+                map.insert(
+                    PERSISTED_PROMPT_KEY.to_string(),
+                    serde_json::json!(session.task.prompt),
+                );
+            }
+            if let Some(vcs) = reported_vcs_json(&session.vcs) {
+                map.insert(PERSISTED_VCS_KEY.to_string(), vcs);
+            }
             // Only such a session's marks are stored: every other session's
             // are judged on each read by its own daemon.
             if let Some(marks) = reported_upgrade_marks_json(
@@ -682,6 +731,36 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
+}
+
+/// The stored form of a repository another machine's daemon reported
+/// ([`PERSISTED_VCS_KEY`]), `None` when it names nothing.
+pub(crate) fn reported_vcs_json(vcs: &VcsInfo) -> Option<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for (key, value) in [
+        ("repoUrl", &vcs.repo_url),
+        ("branch", &vcs.branch),
+        ("commit", &vcs.commit),
+    ] {
+        if let Some(value) = value {
+            map.insert(key.to_string(), serde_json::json!(value));
+        }
+    }
+    (!map.is_empty()).then_some(serde_json::Value::Object(map))
+}
+
+/// A repository stored by [`reported_vcs_json`], `None` when it names
+/// nothing. The URL is redacted again on the way out: what was stored is not
+/// trusted to have been cleaned.
+pub(crate) fn parse_reported_vcs(value: Option<&serde_json::Value>) -> Option<VcsInfo> {
+    let value = value?;
+    let field = |key: &str| value.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+    let vcs = VcsInfo {
+        repo_url: field("repoUrl").and_then(|url| redact_remote_url(&url)),
+        branch: field("branch"),
+        commit: field("commit"),
+    };
+    (vcs.repo_url.is_some() || vcs.branch.is_some() || vcs.commit.is_some()).then_some(vcs)
 }
 
 fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeParts {
@@ -753,7 +832,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .get(PERSISTED_DESCRIPTION_KEY)
         .and_then(serde_json::Value::as_str)
         .and_then(|text| ah_rest_api_contract::normalize_session_description(text).ok());
-    let withheld = value
+    let withheld: Vec<String> = value
         .get(PERSISTED_WITHHELD_KEY)
         .and_then(serde_json::Value::as_array)
         .map(|fields| {
@@ -764,6 +843,20 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
                 .collect()
         })
         .unwrap_or_default();
+    let registered_by_origin = value
+        .get(PERSISTED_REGISTERED_BY_ORIGIN_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || value.get(PERSISTED_ORIGIN_KEY).is_some_and(serde_json::Value::is_object)
+        || !withheld.is_empty();
+    let reported_prompt = registered_by_origin
+        .then(|| value.get(PERSISTED_PROMPT_KEY).and_then(serde_json::Value::as_str))
+        .flatten()
+        .filter(|prompt| !prompt.is_empty())
+        .map(str::to_string);
+    let reported_vcs = registered_by_origin
+        .then(|| parse_reported_vcs(value.get(PERSISTED_VCS_KEY)))
+        .flatten();
     let reported = value.get(PERSISTED_REPORTED_UPGRADE_KEY);
     let reported_mark = |name: &str| {
         reported
@@ -788,6 +881,9 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         reported_runner_behind: reported_mark("runner_behind"),
         reported_agent_upgrade_pending: reported_mark("agent_upgrade_pending"),
         withheld,
+        registered_by_origin,
+        reported_prompt,
+        reported_vcs,
     }
 }
 
@@ -1731,6 +1827,7 @@ impl SessionStore for InMemorySessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    registered_by_origin: false,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -3073,7 +3170,13 @@ impl DatabaseSessionStore {
             }
         } else {
             TaskInfo {
-                prompt: if withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT) {
+                // A session another machine registered has the prompt its
+                // daemon reported, or none: never a placeholder.
+                prompt: if let Some(prompt) = persisted.reported_prompt.clone() {
+                    prompt
+                } else if persisted.registered_by_origin
+                    || withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT)
+                {
                     String::new()
                 } else {
                     "Unknown task".to_string()
@@ -3197,7 +3300,8 @@ impl DatabaseSessionStore {
                         branch: task_record.branch.clone(),
                         commit: task_record.commit.clone(),
                     })
-                    .unwrap_or_else(|| VcsInfo {
+                    .or(persisted.reported_vcs.clone())
+                    .unwrap_or(VcsInfo {
                         repo_url: None,
                         branch: None,
                         commit: None,
@@ -3229,6 +3333,7 @@ impl DatabaseSessionStore {
                 description: persisted.description.clone(),
                 handle: None,
                 withheld: persisted.withheld.clone(),
+                registered_by_origin: persisted.registered_by_origin,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -3295,9 +3400,16 @@ impl DatabaseSessionStore {
         if persisted.session.handle.is_some() {
             cached.session.handle = persisted.session.handle;
         }
-        if !persisted.session.withheld.is_empty() {
+        if persisted.session.registered_by_origin {
+            // What its daemon reported is re-registered on the row, never
+            // written through the cache: the row's copy is the current one,
+            // a field withheld no longer included.
+            cached.session.registered_by_origin = true;
             cached.session.withheld = persisted.session.withheld;
             cached.session.workspace.host = persisted.session.workspace.host;
+            cached.session.workspace.mount_path = persisted.session.workspace.mount_path;
+            cached.session.task.prompt = persisted.session.task.prompt;
+            cached.session.vcs = persisted.session.vcs;
             // Reported with each registration, so the row's are current,
             // cleared ones included.
             cached.session.activity.runner_behind = persisted.session.activity.runner_behind;
@@ -4365,6 +4477,7 @@ impl DatabaseSessionStore {
                         description: None,
                         handle: None,
                         withheld: Vec::new(),
+                        registered_by_origin: false,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
@@ -7921,6 +8034,7 @@ mod tests {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                registered_by_origin: false,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),

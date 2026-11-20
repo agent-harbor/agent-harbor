@@ -861,6 +861,7 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            registered_by_origin: false,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),

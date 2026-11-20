@@ -2367,6 +2367,7 @@ async fn service_token(db: &Database, scopes: &str) -> (String, String) {
             created_at: now_ms(),
             expires_at: None,
             scopes,
+            login_id: None,
         })
         .await
         .expect("store a service token");
