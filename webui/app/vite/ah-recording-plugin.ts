@@ -15,11 +15,13 @@
  * recording (the wire and feed events, the PTY frames, the LLM traffic list and
  * exchanges, and the meta). On a cache miss it runs the recorder pipeline once
  * (`just record-webui-fixtures <name>`, i.e. scripts/record-webui-fixtures.sh,
- * 10–30 s) under a lock, so parallel workers do not race, and keeps the result
+ * about a minute; the first run also compiles the interactive driver) under a lock, so parallel workers do not race, and keeps the result
  * in `target/webui-recordings/<key>/` (gitignored). The key hashes the
  * scenario file, the exporter (scripts/ahr-to-webui-fixtures.py), the recorder
- * script and the versions of `ah` and of the agent CLI, so editing any of them
- * records again. A missing tool fails the import with a message naming the
+ * script, the interactive driver (the native-TUI runner's `webui_recording`
+ * test) and the versions of `ah` and of the agent CLI, so editing any of them
+ * records again; a recording made before the interactive driver is never
+ * reused. A missing tool fails the import with a message naming the
  * recipe and the tool; nothing ever falls back to stale or hand-written data.
  *
  * `ah-recording:index` lists every recordable scenario (the recorder's own
@@ -52,6 +54,8 @@ const INDEX = 'index';
 const RECIPE = 'just record-webui-fixtures';
 const RECORDER = 'scripts/record-webui-fixtures.sh';
 const EXPORTER = 'scripts/ahr-to-webui-fixtures.py';
+/** The interactive session's driver, on the repository's native-TUI runner. */
+const DRIVER = 'tests/e2e-tests/acp-client-runs-scenario/tests/webui_recording.rs';
 
 /** The files of a recording, by the bundle field each fills. */
 export const RECORDING_FILES = {
@@ -72,7 +76,7 @@ const AGENT_TOOL: Record<string, { tool: string; env: string }> = {
   claude: { tool: 'claude', env: 'CLAUDE' },
 };
 /** What the recorder needs besides `ah` and the agent CLI. */
-const RECORDER_TOOLS = ['curl', 'git', 'python3'];
+const RECORDER_TOOLS = ['cargo', 'curl', 'git', 'python3'];
 
 export interface RecordableScenario {
   name: string;
@@ -228,6 +232,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     join(repoRoot, scenario(name).scenario),
     join(repoRoot, EXPORTER),
     join(repoRoot, RECORDER),
+    join(repoRoot, DRIVER),
   ];
 
   const key = (name: string): string => {

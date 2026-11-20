@@ -214,9 +214,20 @@ def keep_wire(ev: dict) -> bool:
     return True
 
 
+# The conversation events the recorder fuses from the agent's native session
+# file when it records an interactive session (`--agent-software`).
+CONVERSATION_TYPES = {"user_input", "thought", "tool_use", "tool_result"}
+
+
 def wire_events(live_records, native_records, session_id: str, scrub: Scrubber):
     out = []
-    for ns, ev in list(agent_events(live_records)) + list(agent_events(native_records)):
+    live = list(agent_events(live_records))
+    native = list(agent_events(native_records))
+    # A recording that fused the native session itself already has the
+    # conversation: the imported copy would repeat every event.
+    if any(ev.get("type") in CONVERSATION_TYPES for _, ev in live):
+        native = [(ns, ev) for ns, ev in native if ev.get("type") not in CONVERSATION_TYPES]
+    for ns, ev in live + native:
         if not keep_wire(ev):
             continue
         ev = dict(ev)
@@ -225,7 +236,17 @@ def wire_events(live_records, native_records, session_id: str, scrub: Scrubber):
             ev["targetSessionId"] = session_id
         ev["timestamp"] = ms_of(ev, ns)
         out.append(trim_strings(scrub.value(ev), WIRE_STRING_LIMIT))
-    out.sort(key=lambda e: e["timestamp"])
+    # A tool's result never comes before the call: the recorder can stamp the
+    # result (from the command trace) before it reads the call from the
+    # agent's session file. Such a result takes its call's time.
+    started = {}
+    for e in out:
+        if e.get("type") == "tool_use" and e.get("tool_execution_id"):
+            started.setdefault(e["tool_execution_id"], e["timestamp"])
+    for e in out:
+        if e.get("type") == "tool_result" and e.get("tool_execution_id") in started:
+            e["timestamp"] = max(e["timestamp"], started[e["tool_execution_id"]])
+    out.sort(key=lambda e: (e["timestamp"], 1 if e.get("type") == "tool_result" else 0))
     return out
 
 

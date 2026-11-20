@@ -23,6 +23,7 @@ import {
   type RecordingCacheOptions,
 } from '../../../../../vite/ah-recording-plugin';
 
+const DRIVER_DIR = 'tests/e2e-tests/acp-client-runs-scenario/tests';
 const SCENARIO = 'tests/scenarios/webui-state/demo.yaml';
 
 let root: string;
@@ -42,8 +43,10 @@ beforeEach(() => {
   mkdirSync(join(root, 'tests/scenarios/webui-state'), { recursive: true });
   writeFileSync(join(root, 'scripts/record-webui-fixtures.sh'), '# recorder v1\n');
   writeFileSync(join(root, 'scripts/ahr-to-webui-fixtures.py'), '# exporter v1\n');
+  mkdirSync(join(root, DRIVER_DIR), { recursive: true });
+  writeFileSync(join(root, DRIVER_DIR, 'webui_recording.rs'), '// driver v1\n');
   writeFileSync(join(root, SCENARIO), 'name: demo\n');
-  for (const name of ['ah', 'codex', 'curl', 'git', 'python3']) tool(name);
+  for (const name of ['ah', 'codex', 'cargo', 'curl', 'git', 'python3']) tool(name);
 });
 
 afterEach(() => {
@@ -119,7 +122,7 @@ describe('wta_areq13 the ah-recording cache', () => {
     expect(spawn).toHaveBeenCalledTimes(1);
   });
 
-  it('editing the scenario, the exporter or the recorder changes the key', async () => {
+  it('editing the scenario, the exporter, the recorder or its driver changes the key', async () => {
     const spawn = fakeSpawn();
     const { cache: recordings } = cache(spawn);
     const keys = [recordings.key('demo')];
@@ -130,7 +133,10 @@ describe('wta_areq13 the ah-recording cache', () => {
     keys.push(recordings.key('demo'));
     writeFileSync(join(root, 'scripts/record-webui-fixtures.sh'), '# recorder v2\n');
     keys.push(recordings.key('demo'));
-    expect(new Set(keys).size).toBe(4);
+    // The interactive driver (the native-TUI runner's webui_recording test).
+    writeFileSync(join(root, DRIVER_DIR, 'webui_recording.rs'), '// driver v2\n');
+    keys.push(recordings.key('demo'));
+    expect(new Set(keys).size).toBe(5);
     // The edited scenario is recorded again.
     await recordings.ensure('demo');
     expect(spawn).toHaveBeenCalledTimes(1);

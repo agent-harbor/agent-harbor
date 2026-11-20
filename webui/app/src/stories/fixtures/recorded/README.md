@@ -56,9 +56,9 @@ of the WebUI mock server) are not recordable and are not listed.
 
 | Scenario                 | File                                                                                            | Agent                     |
 | ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------- |
-| `codex_all_events`       | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml`       | Codex CLI (`codex exec`)  |
-| `claude_code_all_events` | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/claude_code_all_events.yaml` | Claude Code (`claude -p`) |
-| `webui_feed_coverage`    | `tests/scenarios/webui-state/webui_feed_coverage.yaml`                                          | Claude Code (`claude -p`) |
+| `codex_all_events`       | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/codex_all_events.yaml`       | Codex CLI (interactive)   |
+| `claude_code_all_events` | `tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/claude_code_all_events.yaml` | Claude Code (interactive) |
+| `webui_feed_coverage`    | `tests/scenarios/webui-state/webui_feed_coverage.yaml`                                          | Claude Code (interactive) |
 
 The two `*_all_events` scenarios are the session-export parity scenarios. Their
 coverage contract is `session_format/EVENT-COVERAGE.md`.
@@ -77,16 +77,24 @@ This writes to `target/webui-recordings/manual/<name>/` (set
 `WEBUI_RECORDING_OUT=<dir>` for one scenario to write elsewhere; the plugin does
 this). It runs `scripts/record-webui-fixtures.sh`, which uses the prebuilt `ah`
 and its bundled `llm-api-proxy`. It needs no cargo build and no provider
-credentials. Each run takes 10 to 30 seconds and works as follows:
+credentials. Each run takes about a minute and works as follows:
 
 1. `llm-api-proxy test-server --scenario-file <scenario>` serves the scenario
    as a mock LLM.
 2. `llm-api-proxy proxy --record-llm-traffic-in-ahr --capture-all-llm-requests`
    is the forwarding proxy. It sends every request and response, redacted, to
    the recorder.
-3. `ah agent record --headless -- codex exec … | claude -p …` runs the real
-   agent CLI in a scratch git workspace, with a scratch `HOME`, `AH_HOME` and
-   `CODEX_HOME`. The agent's key is the placeholder `test-key-main_agent`.
+3. The repository's native-TUI runner (`NativeTuiHarness`, driven by the
+   `webui_recording` test of `tests/e2e-tests/acp-client-runs-scenario`) runs
+   the real agent's interactive TUI (`codex`, `claude`) in a PTY under
+   `ah agent record`, in a scratch git workspace that is also its `HOME`, with
+   the first-run prompts (trust, onboarding) pre-accepted. It types each of the
+   scenario's `userInputs` into the composer at its `relativeTime`, waits for
+   each turn, and quits the agent with its own command (`/quit`, `/exit`) after
+   the last one. The recorder keeps the proxy's traffic too, so the GUI, TUI
+   and RAW LLM come from one run. The agent's key is the runner's placeholder,
+   which the forwarding proxy maps to `test-key-main_agent`. The first run
+   compiles that test crate.
 4. `ah session import` converts the agent's native session file to AHR, which
    gives the conversation events that a bare `ah agent record` does not fuse
    (user input, thoughts, tool use and result).
@@ -142,9 +150,10 @@ that directory without recording again.
 
 ### Known thin spots
 
-- **Claude's terminal:** `claude -p` prints only its final answer, so the
-  Claude fixtures' `pty-sse.json` is a few hundred bytes. `codex_all_events`
-  has the rich transcript (exec blocks, output, warnings and errors).
+- **The terminal is the interactive TUI:** each recording shows the agent's
+  welcome screen, the prompt typed into its composer, the streaming turn, the
+  tool calls and the scrollback, and ends with `/quit` (Codex) or `/exit`
+  (Claude Code) and the agent's goodbye.
 - **Claude Code 2.1.310's tools:** in print mode it declares no `TodoWrite`,
   `Grep`, `Glob` or `AskUserQuestion`. In `claude_code_all_events`, the
   scripted Grep and Glob calls are therefore real "No such tool" failures,
