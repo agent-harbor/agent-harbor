@@ -448,3 +448,302 @@ describe('what a choice means for the launch (ACCP-AREQ2)', () => {
     expect(accountChoiceLabel(account)).toBe('work');
   });
 });
+
+// =============================================================================
+// M12c: the ranking of the TUI's shared fixture, and the confirm step (TPK-AREQ5)
+// =============================================================================
+
+/**
+ * The fixture of `crates/ah-tui/tests/picker_dialog.rs` (`fixture()`), as picker
+ * items: an item that matches only as a subsequence (`feature/new-ui`,
+ * `fix/tracker`, `frozen-tree`), an item whose match field differs from its title
+ * (`prod`, found by its plan `live-ftr-env`, as the TUI finds `Production` by
+ * `live-ftr-env`), a disabled item that matches the filter (`frozen-tree`) and
+ * items that match not at all (`main`, `zzz`). The expected orders below are that
+ * test's literals.
+ */
+function sharedFixture(): AccountPickerItems {
+  const item = (
+    account: string,
+    plan: string | null = null,
+    disabled: AccountPickerItems['accounts'][number]['disabled'] = null,
+  ): AccountPickerItems['accounts'][number] => ({
+    account,
+    plan,
+    authMode: null,
+    current: false,
+    headroom: null,
+    resetsAtMs: null,
+    disabled,
+  });
+  return {
+    agent: 'claude',
+    pinned: false,
+    strategies: [],
+    accounts: [
+      item('main'),
+      item('feature/new-ui'),
+      item('fix/tracker'),
+      item('ftr-config'),
+      item('frozen-tree', null, { reason: 'policy', message: 'locked by policy' }),
+      item('prod', 'live-ftr-env'),
+      item('zzz'),
+    ],
+  };
+}
+
+function sharedPicker(over: Partial<ConstructorParameters<typeof AccountPickerVM>[0]> = {}) {
+  const onChoose = vi.fn();
+  const onClose = vi.fn();
+  const vm = new AccountPickerVM({ agent: 'claude', now: () => NOW, onChoose, onClose, ...over });
+  vm.setItems(sharedFixture());
+  return { vm, onChoose, onClose };
+}
+
+const names = (vm: AccountPickerVM) => vm.rows.map(row => row.id.replace('account:', ''));
+
+describe('the ranking of the TUI shared fixture (TPK-AREQ2)', () => {
+  it('lists every item in the default order for an empty filter', () => {
+    const { vm } = sharedPicker();
+    expect(names(vm)).toEqual([
+      'main',
+      'feature/new-ui',
+      'fix/tracker',
+      'ftr-config',
+      'frozen-tree',
+      'prod',
+      'zzz',
+    ]);
+    expect(vm.rows.every(row => row.matchedIndices.length === 0)).toBe(true);
+  });
+
+  it('ranks the substring matches above the subsequence matches for `ftr`, as the TUI does', () => {
+    const { vm } = sharedPicker();
+    vm.setFilter('ftr');
+    // Substring matches first, in the default order (`ftr-config`, then `prod`, found through
+    // its plan `live-ftr-env`); then the subsequence matches by score (35, 35, 30), equal
+    // scores in the default order.
+    expect(names(vm)).toEqual([
+      'ftr-config',
+      'prod',
+      'fix/tracker',
+      'frozen-tree',
+      'feature/new-ui',
+    ]);
+    // The matched characters of the title (the TUI's byte ranges (0,3), none, (0,1)(4,6), (0,1)(7,9),
+    // (0,1)(3,4)(5,6)): f, t and r.
+    expect(vm.rows.map(row => row.matchedIndices)).toEqual([
+      [0, 1, 2],
+      [],
+      [0, 4, 5],
+      [0, 7, 8],
+      [0, 3, 5],
+    ]);
+    // A disabled item still matches; items that match nothing are hidden.
+    expect(names(vm)).toContain('frozen-tree');
+    expect(names(vm)).not.toContain('main');
+    expect(names(vm)).not.toContain('zzz');
+  });
+
+  it('never ranks a subsequence match above a substring match (negative control)', () => {
+    const { vm } = sharedPicker();
+    vm.setFilter('ftr');
+    const scores = vm.rows.map(row => {
+      const best = Math.max(...row.matchFields.map(field => matchField(field, 'ftr')?.score ?? -1));
+      return best;
+    });
+    expect(scores).toEqual([100, 100, 35, 35, 30]);
+    // Sorted best first: a substring (100) is never below a subsequence (< 100).
+    expect([...scores].sort((a, b) => b - a)).toEqual(scores);
+    expect(matchField('fix/tracker', 'ftr')?.score).toBeLessThan(100);
+    expect(matchField('ftr-config', 'ftr')?.score).toBe(100);
+  });
+
+  it('is case-insensitive and a longer filter narrows', () => {
+    const { vm } = sharedPicker();
+    vm.setFilter('FTR');
+    expect(names(vm)).toEqual([
+      'ftr-config',
+      'prod',
+      'fix/tracker',
+      'frozen-tree',
+      'feature/new-ui',
+    ]);
+    // `ftr-` is a substring of `ftr-config` and of the plan `live-ftr-env`, and `feature/new-ui`
+    // still holds its characters in order (f, t, r, then the `-` of `new-ui`).
+    vm.setFilter('ftr-');
+    expect(names(vm)).toEqual(['ftr-config', 'prod', 'feature/new-ui']);
+  });
+
+  it('lets the highlight rest on the disabled item, but Enter and a click choose nothing', () => {
+    const { vm, onChoose } = sharedPicker();
+    vm.setFilter('ftr');
+    for (let i = 0; i < 3; i += 1) vm.handleKey({ key: 'ArrowDown' });
+    expect(vm.highlightedRow?.id).toBe('account:frozen-tree');
+    expect(vm.hint).toBe('locked by policy');
+
+    // Enter chooses nothing, the dialog stays open, the filter stays.
+    expect(vm.handleKey({ key: 'Enter' })).toBe(true);
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(vm.filter).toBe('ftr');
+    expect(vm.highlightedRow?.id).toBe('account:frozen-tree');
+    // Nor does a click on it.
+    expect(vm.click(3)).toBe(false);
+    expect(onChoose).not.toHaveBeenCalled();
+
+    // An enabled neighbour is still chosen as before.
+    vm.handleKey({ key: 'ArrowDown' });
+    vm.handleKey({ key: 'Enter' });
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenCalledWith({ kind: 'account', account: 'feature/new-ui' });
+  });
+});
+
+describe('the confirm step (TPK-AREQ5)', () => {
+  /** The TUI's `confirming_picker`: two accounts with texts and a disabled one. */
+  function confirmingPicker() {
+    const texts: Record<string, string[]> = {
+      'account:work': ['Switch to work', 'Switching costs about 120k cached tokens.'],
+      'account:home': ['Switch to home', 'Switching is free.'],
+    };
+    const items: AccountPickerItems = {
+      agent: 'claude',
+      pinned: false,
+      strategies: [],
+      accounts: [
+        { ...ITEMS.accounts[0]!, account: 'work', plan: null },
+        { ...ITEMS.accounts[0]!, account: 'home', plan: null },
+        {
+          ...ITEMS.accounts[1]!,
+          account: 'limited',
+          plan: null,
+          disabled: { reason: 'limited', message: '5-hour limit, resets in 1h12m' },
+        },
+      ],
+    };
+    const onChoose = vi.fn();
+    const onClose = vi.fn();
+    const vm = new AccountPickerVM({
+      agent: 'claude',
+      now: () => NOW,
+      onChoose,
+      onClose,
+      confirmLines: row => texts[row.id] ?? [],
+    });
+    vm.setItems(items);
+    return { vm, onChoose, onClose, texts };
+  }
+
+  it('emits nothing before Confirm, goes Back to the list as it was, and closes on a second Esc', () => {
+    const { vm, onChoose, onClose } = confirmingPicker();
+    vm.setFilter('o');
+    vm.handleKey({ key: 'ArrowDown' });
+    const filterBefore = vm.filter;
+    const highlightBefore = vm.highlightedIndex;
+    expect(vm.highlightedRow?.id).toBe('account:home');
+
+    // Choosing does not emit: the dialog shows the item and waits.
+    expect(vm.handleKey({ key: 'Enter' })).toBe(true);
+    expect(vm.confirming?.row.id).toBe('account:home');
+    expect(vm.confirming?.lines).toEqual(['Switch to home', 'Switching is free.']);
+    expect(onChoose).not.toHaveBeenCalled();
+
+    // Keys other than Enter and Esc do nothing while confirming.
+    for (const key of ['ArrowDown', 'x', 'Tab', 'Backspace', 'j']) {
+      expect(vm.handleKey({ key }), key).toBe(false);
+    }
+    expect(vm.confirming?.row.id).toBe('account:home');
+    expect(vm.click(0)).toBe(false);
+    expect(vm.highlightedIndex).toBe(highlightBefore);
+    expect(onChoose).not.toHaveBeenCalled();
+
+    // Esc is Back: the list again, with the filter and the highlight as they were.
+    expect(vm.handleKey({ key: 'Escape' })).toBe(true);
+    expect(vm.confirming).toBeNull();
+    expect(vm.filter).toBe(filterBefore);
+    expect(vm.highlightedIndex).toBe(highlightBefore);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // A second Esc closes the dialog; nothing was ever chosen.
+    vm.handleKey({ key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onChoose).not.toHaveBeenCalled();
+
+    // Enter on the confirm step completes the choice: the only emission.
+    vm.handleKey({ key: 'Enter' });
+    expect(vm.confirming).not.toBeNull();
+    expect(onChoose).not.toHaveBeenCalled();
+    vm.handleKey({ key: 'Enter' });
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenCalledWith({ kind: 'account', account: 'home' });
+    expect(vm.confirming).toBeNull();
+  });
+
+  it('confirms with the Confirm action and goes back with the Back action', () => {
+    const { vm, onChoose } = confirmingPicker();
+    expect(vm.confirm()).toBe(false); // nothing to confirm yet
+    expect(vm.back()).toBe(false);
+    vm.click(0);
+    expect(vm.confirming?.row.id).toBe('account:work');
+    expect(vm.back()).toBe(true);
+    expect(onChoose).not.toHaveBeenCalled();
+    vm.click(0);
+    expect(vm.confirm()).toBe(true);
+    expect(onChoose).toHaveBeenCalledWith({ kind: 'account', account: 'work' });
+    expect(vm.confirm()).toBe(false); // once
+  });
+
+  it('cannot reach the confirm step with a disabled item (negative control)', () => {
+    const { vm, onChoose } = confirmingPicker();
+    vm.handleKey({ key: 'Tab' }); // the list takes the focus
+    vm.handleKey({ key: 'End' });
+    expect(vm.highlightedRow?.id).toBe('account:limited');
+    expect(vm.handleKey({ key: 'Enter' })).toBe(true);
+    expect(vm.confirming).toBeNull();
+    expect(vm.click(2)).toBe(false);
+    expect(vm.confirming).toBeNull();
+    expect(onChoose).not.toHaveBeenCalled();
+  });
+
+  it('draws the text it is given when the confirmation is drawn, so a line that changes is redrawn', () => {
+    const { vm, texts } = confirmingPicker();
+    vm.click(0);
+    expect(vm.confirming?.lines[1]).toBe('Switching costs about 120k cached tokens.');
+    texts['account:work']![1] = 'counting…';
+    expect(vm.confirming?.lines[1]).toBe('counting…');
+  });
+
+  it('drops a confirmation whose row the items no longer list, and keeps the highlighted row by id', () => {
+    const { vm } = confirmingPicker();
+    vm.handleKey({ key: 'ArrowDown' });
+    vm.handleKey({ key: 'Enter' });
+    expect(vm.confirming?.row.id).toBe('account:home');
+    // The same items arriving again keep the confirmation.
+    vm.setItems({
+      agent: 'claude',
+      pinned: false,
+      strategies: [],
+      accounts: [
+        { ...ITEMS.accounts[0]!, account: 'work', plan: null },
+        { ...ITEMS.accounts[0]!, account: 'home', plan: null },
+      ],
+    });
+    expect(vm.confirming?.row.id).toBe('account:home');
+    // Items without that row end it.
+    vm.setItems({
+      agent: 'claude',
+      pinned: false,
+      strategies: [],
+      accounts: [{ ...ITEMS.accounts[0]!, account: 'work', plan: null }],
+    });
+    expect(vm.confirming).toBeNull();
+  });
+
+  it('completes at once on an instance with no confirm step (ACCP-AREQ2)', () => {
+    const { vm, onChoose } = makePicker();
+    expect(vm.hasConfirmStep).toBe(false);
+    vm.handleKey({ key: 'Enter' });
+    expect(vm.confirming).toBeNull();
+    expect(onChoose).toHaveBeenCalledTimes(1);
+  });
+});

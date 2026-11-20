@@ -1219,30 +1219,41 @@
 
 ** M12c: WebUI parity, runway, account popup, Switch Account and the account picker (WPAR-AREQ3, WPAR-AREQ4)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M7 M12a M13
    :END:
 
-   Part of M12 (WebUI parity). Needs M7's runway and switch API with =strategy=, and M13's =GET /api/v1/account-picker= (the web picker reads the same items as the TUI's).
+   Part of M12 (WebUI parity). Needs M7's runway and switch API with =strategy=, and M13's =GET /api/v1/account-picker= (the web picker reads the same items as the TUI's). What M12c uses from M12a, the info-row chips and their popups landed in M12a part 2, is complete although M12a's card chip and context-share parts are pending.
 
 *** Deliverables
-    - [ ] The runway chip (SVSB-AREQ7, AL-AREQ13) and the account popup (windows, burn rate, runway, alternates) in the info row.
-    - [ ] The web account picker (WPAR-AREQ4): a dialog with the items, order and reasons of =GET /api/v1/account-picker=, the filter focused on opening and matching as TPK-AREQ2, arrows, Enter, Esc and click as TPK-AREQ3, disabled items with =aria-disabled= and a readable reason (TPK-AREQ4), and the confirm step (TPK-AREQ5).
-    - [ ] The popup's Switch Account button opens it with the confirm step; the confirmation names the target and the cost as Session-Viewer-Status-Bar.md § Account popup describes; confirming sends the switch; refusals shown in words; a pinned session shows the button disabled with its reason.
+    - [x] The runway chip (SVSB-AREQ7, AL-AREQ13) and the account popup (windows, burn rate, runway, alternates) in the info row: =webui/shared/src/viewmodel/account-popup-vm.ts= over =GET /api/v1/account-limits= (the rest-client's =AccountRunways= types) and =GET /api/v1/account-picker?agent=..&sessionId=..=, drawn by =StatusRowChips=.
+    - [x] The web account picker (WPAR-AREQ4): a dialog with the items, order and reasons of =GET /api/v1/account-picker=, the filter focused on opening and matching as TPK-AREQ2, arrows, Enter, Esc and click as TPK-AREQ3, disabled items with =aria-disabled= and a readable reason (TPK-AREQ4), and the confirm step (TPK-AREQ5): M12d's =AccountPickerDialog= over =AccountPickerVM=, extended with =confirmLines=.
+    - [x] The popup's Switch Account button opens it with the confirm step; the confirmation names the target and the cost as Session-Viewer-Status-Bar.md § Account popup describes; confirming sends the switch (=rest-client= =postAccountSwitch=); refusals shown in words; a pinned session shows the button disabled with its reason.
 
 *** Verification
+    - test_name: Playwright test against the mock server, which serves the contract's fixtures (justified in the test header: the WebUI e2e harness starts no remote proxy and no replay provider)
+      file: webui/e2e-tests/tests/status-row-parity-account-switch.spec.ts
+      description: A click on the runway chip opens the account popup, Switch Account opens the picker with the Auto entries (=balanced= first) and then the accounts with plan, headroom and reset, the session's own account, an account at its limit and a policy-denied one are listed disabled with their reasons and do nothing on click or Enter, choosing the other account shows the confirmation with its name and the cost (the four forms), Back keeps the filter, Confirm sends =target_account= alone (the =balanced= entry sends =strategy= alone) and the page reads the limits and the alternates again.
+      status: passing 2026-11-20 (17 passed, 0 failed, one worker) against the mock server: =GET /api/v1/account-limits= with =runway=, the account picker, the switch and the context breakdown are the mock-control fixtures of =crates/ah-tui/tests/account_switch_picker.rs=, and the bodies sent are read from the mock's request log
+      vacuity_guard: The confirmation text, the picker rows and the popup's rows are read from the page, and the switch bodies and the asks from the mock server's request log.
+      negative_control: A pinned session's Switch Account is =aria-disabled= with the reason and sends nothing; Escape on the confirmation sends nothing; a switch the server refuses (=pinned=, =no_alternate=, =target_not_permitted=, =400=, =503=, =504=) is shown in words and the session stays on its account. Verified by breaking the code: a button that ignores =pinned=, an Escape that confirms and an empty refusal text each fail their test.
     - test_name: Playwright test against the real hub, a real remote proxy with two enrolled test accounts and a replay provider (justified in the test header: only the provider is a replay)
       file: webui/e2e-tests/tests/status-row-parity-account-switch.spec.ts
-      description: A click on the runway chip opens the account popup, Switch Account opens the picker with the Auto entries (=balanced= first) and then the accounts with plan, headroom and reset, an account at its limit is listed disabled with its reason and does nothing on click or Enter, choosing the other account shows the confirmation with its name and the cost, Back keeps the filter, Confirm switches, and the replay provider sees the other account's credential on the session's next request and the runway follows; the =balanced= entry switches to the scored selection's account.
-      status: pending
-      vacuity_guard: The assertion is on the credential the replay server saw; the confirmation text and the picker rows are read from the page.
-      negative_control: A pinned session's Switch Account is disabled with the reason and sends nothing; Escape on the confirmation sends nothing; a switch the proxy refuses (=no_alternate=) is shown in words and the session stays on its account.
+      description: The replay provider sees the other account's credential on the session's next request after Confirm and the runway follows; the =balanced= entry switches to the scored selection's account; a switch the proxy refuses (=no_alternate=) leaves the session on its account in the proxy.
+      status: pending; the page half above passes, the real hub, the remote proxy and the replayed credential are not covered (issues/2026-11-14-webui-e2e-cannot-prove-an-account-pinned-launch-reaches-the-replayed-provider.org)
+      vacuity_guard: The assertion is on the credential the replay server saw.
+      negative_control: A pinned session's Switch Account sends nothing to the proxy; a switch the proxy refuses leaves the session on its account.
     - test_name: just webui-test-unit
-      file: webui/shared/src/view-models/account-picker.test.ts
-      description: The picker's view model: the filter and its ranking give the same order as the TUI's for the shared fixture, disabled items cannot be chosen, the confirm step emits nothing before Confirm.
-      status: pending
+      file: webui/app/src/viewmodel/__tests__/account-picker-vm.test.ts
+      description: The picker's view model, in the repo's convention (view models in =webui/shared/src/viewmodel/=, tests in =webui/app/src/viewmodel/__tests__/=): the filter and its ranking give the same order as the TUI's for the shared fixture, disabled items cannot be chosen, the confirm step emits nothing before Confirm. The popup's view model (=account-popup-vm.test.ts=, the TUI's literals for the chip, the rows, the four cost forms and the refusal words), the cost of the switch from the breakdown (=context-breakdown-vm.test.ts=) and the component (=StatusRowAccountChip.test.tsx=) are tested alongside; the client's types by =js-libs/rest-client/tests/account-switch.test.ts= against =public-repo/api/openapi.json=.
+      status: passing 2026-11-20; the WebUI unit suite has 8148 tests, 8139 passed and 9 failed, of which 8 fail by name on the base commit (page-architecture wta_areq6_allowlist_only_shrinks, local-mode-shell e2e_local_mode_nav_core_only, six ssr-rendering tests) and 1 (llm-traffic, =focuses the first card at or after the moment=) is load-dependent and passes alone (12 passed); the new tests pass: account-picker-vm 46, account-popup-vm 29, context-breakdown-vm 28, StatusRowAccountChip 8, and the client's account-switch 11 (rest-client suite 277 passed); type check and eslint pass
       vacuity_guard: The shared fixture is the one =crates/ah-tui/tests/picker_dialog.rs= uses, with its expected order as literals.
-      negative_control: A disabled item chosen by Enter emits nothing; a filter of =ftr= never ranks a subsequence match above a substring match.
+      negative_control: A disabled item chosen by Enter emits nothing; a filter of =ftr= never ranks a subsequence match above a substring match. Verified by breaking the code: a picker that chooses a disabled item fails 3 tests, a ranking that ignores the score fails 5, a confirm step that emits on choosing fails 6, a drifted client type fails the contract test.
+
+*** Notes
+    The session's account is the =account= of the latest =llm_usage= record (by =completedAtMs=) of the session's event stream, which the page already subscribes to (=replayRecentEvents=); the usage summary carries no such field (issues/2026-11-20-the-webui-learns-the-session-account-of-the-runway-chip-from-replayed-usage-records-because-no-route-serves-it.org). The chip follows the TUI's rules (=runway_segment=): the served =binding= runway, else the nearest reset, the error color while a window is limited, hidden before the hub lists the account. The limits are read when the account becomes known, when the popup opens, after a switch and every 30 seconds (the interval SVSB § Runway states for the viewer, =[status:proposed]= there and in WebUI-PRD.md § WPAR-AREQ3); no figure, rate or runway is computed in the WebUI. The confirmation's cost is =ContextBreakdownVM.coldCost=, the TUI's =SwitchCost=.
+
+    The Playwright spec runs against the mock server without the platform workspace's =ah-admin-api=, which =start-servers.sh= starts unconditionally and which this checkout has not built; it was run through a local launcher that starts the mock server and the SSR WebUI only. It opens the page at 1920 px and on the GUI view, because the chips are the instructions card's centre group, shown from 540 px of card width and only on the GUI view. The M12a and M12b specs (=status-row-parity-cost-context=, =status-row-parity-context-breakdown=) do neither and fail the same way on the base commit and on this change (=element is not visible=: the card is narrower than 540 px at 1280 px with both sidebars open); M12d's spec passes (6 passed).
 
 ** M12d: WebUI parity, the account picker at task launch (WPAR-AREQ4, ACCP-AREQ2)
    :PROPERTIES:

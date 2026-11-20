@@ -226,6 +226,16 @@ export interface ContextBreakdownView {
   ticking: boolean;
 }
 
+/**
+ * The cost of the next request after an account switch, as the breakdown endpoint
+ * serves it ({@link ContextBreakdownVM.coldCost}).
+ */
+export type ColdCost =
+  | { kind: 'counting' }
+  | { kind: 'unknown' }
+  | { kind: 'expired' }
+  | { kind: 'warm'; microUsd: number };
+
 const EMPTY_VIEW: ContextBreakdownView = {
   status: 'idle',
   loadingNote: null,
@@ -468,6 +478,36 @@ export class ContextBreakdownVM {
     // Nothing asked for the latest request: the last answer, if any, is stale.
     if (shownAnswer) return this.readyView(shownAnswer, false);
     return EMPTY_VIEW;
+  }
+
+  /**
+   * What the endpoint serves of the cost of rewriting the cached prefix, for the
+   * account switch's confirmation (SVSB § Account popup, "The confirmation"). It is
+   * the TUI's `SwitchCost::from_endpoint`: `counting` while the latest request's
+   * breakdown is being counted; `unknown` when it is unavailable, refused, serves no
+   * cost, or nothing was asked; `expired` when the cache's lifetime has passed (its
+   * `expired` flag, or its `expiresInMs` counted down against the viewer's clock
+   * from the answer's receipt, even when the answer has a cost); else the cost if
+   * cold. An answer that describes an earlier request than the latest (stale)
+   * still prices the cached prefix the holder keeps, so it is used. No price or
+   * cache rule is held here: it words what the endpoint served.
+   */
+  coldCost(): ColdCost {
+    const key = this.keyOf(this.latestRequestId);
+    const latest = key ? this.entries.get(key) : undefined;
+    if (latest?.kind === 'loading') return { kind: 'counting' };
+    if (latest?.kind === 'failed') return { kind: 'unknown' };
+    const shown = this.shownKey ? this.entries.get(this.shownKey) : undefined;
+    const entry = latest?.kind === 'ready' ? latest : shown?.kind === 'ready' ? shown : undefined;
+    if (!entry) return { kind: 'unknown' };
+    const { cache, costIfColdMicroUsd } = entry.answer;
+    const elapsed = Math.max(0, this.services.now() - entry.receivedAtMs);
+    const countedOut =
+      cache.expiresInMs !== undefined && Math.max(0, cache.expiresInMs - elapsed) === 0;
+    if (cache.expired || countedOut) return { kind: 'expired' };
+    return costIfColdMicroUsd === undefined
+      ? { kind: 'unknown' }
+      : { kind: 'warm', microUsd: costIfColdMicroUsd };
   }
 
   /** The rows of a kept answer; `counting` when a newer one is being counted meanwhile. */
