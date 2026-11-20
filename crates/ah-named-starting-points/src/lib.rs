@@ -40,7 +40,7 @@ pub use definition::{
 };
 pub use prepare::{
     PreparationOutcome, PreparationRequest, PreparationState, PrepareError, Preparer, Publication,
-    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy,
+    SessionCacheBackends, ShippedSessionBackends, UpdaterKey, WhenBusy, select_backend,
 };
 pub use resolve::{NamedStartingPointResolution, PathFocus, ResolveError, resolve_definition};
 pub use stale::{

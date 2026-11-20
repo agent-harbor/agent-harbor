@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-reprobuild-cache"
+description = "The Reprobuild cache backend: the cache algebra contract (ah-cache-algebra) over repro's cache keys, with the declaration of which projects may be composable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-reprobuild-cache-backend"
+path = "src/bin/ah-reprobuild-cache-backend.rs"
+
+[dependencies]
+ah-cache-algebra = { workspace = true }
+ah-process-output = { workspace = true }
+ah-reprobuild-materializer = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+ah-domain-types = { workspace = true }
+ah-named-starting-points = { workspace = true }
+tempfile = { workspace = true }

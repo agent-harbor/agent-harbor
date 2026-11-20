@@ -1523,19 +1523,16 @@
         #                 `allowUnfree`); not in the binary cache, so the first
         #                 realisation compiles the Go sources.
         #   * cloud-init - its `schema` checker validates the rendered user-data.
+        #                 Linux only: nixpkgs builds it against dmidecode, which
+        #                 is unavailable on Darwin, so evaluating the dev shell
+        #                 there fails outright. The user-data check reports that
+        #                 the tool is absent (`validator("cloud-init")`).
         cloudLauncherValidators = [
           pkgs.opentofu
           (pkgs.python3Packages.toPythonApplication pkgs.python3Packages.cfn-lint)
           pkgs.bicep
           pkgs.packer
         ]
-        # cloud-init is Linux-only (its `meta.platforms` lists no Darwin system
-        # and it needs `dmidecode`). Listing it unconditionally made the default
-        # dev shell fail to evaluate on aarch64-darwin, so the macOS release job
-        # died in `Setup Nix` (release dry run 44821531150, "Refusing to
-        # evaluate package 'dmidecode-3.7' ... not available on the requested
-        # hostPlatform aarch64-darwin"). The cloud-init schema checks run only
-        # where the tool exists; see tests/darwin-devshell-eval-test.
         ++ lib.optionals isLinux [ pkgs.cloud-init ];
 
         # Data processing and query tools
