@@ -80,7 +80,7 @@
 
 * Resolution
 
-  Fixed in Spend-Circuit-Breakers M5 round E (commit: set by the reviewer).
+  Fixed in Spend-Circuit-Breakers M5 round E (commit 7582aaea851).
 
   - Both events carry millisecond =timestamp=s, like the other lifecycle
     events. =SessionBudgetCircuitBreakerTrippedEvent::new= sets it to
