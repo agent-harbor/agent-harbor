@@ -1,0 +1,57 @@
+#+TITLE: The installer's Nix route installs none of the system services Agent Harbor needs
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-19) by 172e79376fc (IS-M2), the route retired; live with the next release
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ 3fa6597d860 (the parent of 172e79376fc)
+  :area: the deleted =install/install-nix.sh=; =install/lib/common.sh= (the deleted =setup_snapshot_daemon_systemd_unit_for_nix_profile=, and =print_nixos_module_configuration=)
+  :END:
+
+* Observed
+
+  After a profile install, the Nix route hand-wrote the snapshot daemon's
+  two systemd units into =/etc/systemd/system/=
+  (=setup_snapshot_daemon_systemd_unit_for_nix_profile=, whose comment said
+  the units "restate packaging/systemd/ah-fs-snapshots-daemon.{socket,service}").
+  It installed:
+  - no approval polkit action
+    (=/usr/share/polkit-1/actions/org.agentharbor.approval.policy=, which
+    =packaging/nfpm/agent-harbor.yaml= and =agent-harbor-cli.yaml= install);
+  - no package-managed units: nothing would upgrade or remove the
+    hand-written copies;
+  - none of what the packages' =postinstall.sh= does, such as installed-version
+    activation.
+
+* Expected
+
+  The operator's decision of 2026-11-19 (Zahary Karadjov): "I consider the
+  --nix route a deadend because it never installed the system services that
+  agent harbor needs. Nix users should install agent harbor through our
+  nixos modules in our nixpkgs fork". The plan's IS-M2: "NixOS hosts are
+  pointed at the fork's NixOS module, and every other Linux host gets the
+  native packages, which bring the system services."
+
+* Resolution
+
+  172e79376fc retires the route. On NixOS the installer installs nothing.
+  =print_nixos_module_configuration= prints the
+  =github:agent-harbor/nixpkgs/<branch>= input and the
+  =services.agent-harbor= configuration, and the installer exits 0. A
+  non-NixOS host with Nix on PATH takes the native packages.
+
+  Test: =tests/install-script-nix-route-test= (=just
+  test-install-script-nix-route=). On a faked NixOS it prints the module
+  configuration and records no sudo, nix or package-manager call. A faked
+  Ubuntu with a fake =nix= on PATH takes the APT path. 469 of 469 checks pass
+  at HEAD d9b57eca664 (run 2026-11-19).
+
+  Not live yet: the served script still has the route until the next
+  release.
+
+  Still open: the NixOS route itself has no approval polkit action. That is
+  =2026-11-19-the-nixos-route-installs-no-approval-polkit-action-and-the-portable-tarball-carries-none.org=.
+
+* Related
+
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=, IS-M2.

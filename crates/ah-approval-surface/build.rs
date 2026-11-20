@@ -30,9 +30,36 @@ fn main() {
     // triple's compiler, cross toolchains).
     let compiler = cc::Build::new().cargo_metadata(false).opt_level(2).debug(false).get_compiler();
     let mut command: Command = compiler.to_command();
+    // The object uses no C library (its system calls are raw, see the
+    // source), so it links with every toolchain the crate is built with and
+    // loads into a browser whatever C library that browser uses. The flags
+    // keep it that way:
+    // - `-nostdlib`: no libc, libgcc or start files. Besides keeping the object
+    //   free of `DT_NEEDED` entries, it keeps out `crtbeginT.o`, which the
+    //   fully static musl toolchain links when the `cc` crate passes `-static`
+    //   (for `+crt-static` targets) and which cannot go into a shared object.
+    // - `-ffreestanding`: no assumption that a hosted C library exists, so the
+    //   compiler does not turn code into calls to `memcpy`, `memset` and the
+    //   like.
+    // - `-fno-stack-protector`: the stack protector calls libc's
+    //   `__stack_chk_fail` and reads a canary libc sets up; hardened toolchains
+    //   (Nix's among them) turn it on by default.
+    // - `-Wl,-z,defs`: any undefined symbol is a link error here, rather than a
+    //   load failure inside the browser.
+    // - `-shared -fPIC`: an `LD_PRELOAD`-able shared object.
     command
         .args([
-            "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-shared",
+            "-fPIC",
+            "-Wl,-z,defs",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-o",
         ])
         .arg(&object)
         .arg(SOURCE);

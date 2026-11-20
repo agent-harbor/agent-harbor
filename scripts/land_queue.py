@@ -782,6 +782,10 @@ class Config:
     notify: list[str] | None = None
     #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
     notify_timeout: float = 60
+    #: The handle of the session told when the queue cannot land for a reason
+    #: of its own (a queue error, §3.5): its push refused by its workspace's
+    #: reproducibility check, or a sibling it cannot pin. None only logs it.
+    alert: str | None = None
     #: Records a lock for the checkout's HEAD (§3.4); None skips the per-merge
     #: records below a batch tip (the tip's record comes from the push).
     lock_command: list[str] | None = field(default_factory=lambda: ["repro", "workspace", "lock"])
@@ -829,7 +833,7 @@ class Candidate:
 
 @dataclass
 class GateResult:
-    status: str  # "landed" | "red" | "lost" | "timeout"
+    status: str  # "landed" | "red" | "lost" | "timeout" | "error" (the queue's own, §3.5)
     output: str
     log: Path | None
 
@@ -856,6 +860,7 @@ class Queue:
             "landing_lost_races_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
+            "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
             "landing_interval_relaxes_total": 0,
             "landing_hold_active": 0,
@@ -875,6 +880,8 @@ class Queue:
         self.hold_capped_at: float | None = None
         self.leftover_holds_checked = False
         self.deferred = 0
+        #: Whether this step hit a queue error (§3.5); the step pauses if nothing landed.
+        self.errored_this_step = False
         self.last_landed_at: float | None = None
         self.last_gate_seconds: float | None = None
         self.queue_depth = 0
@@ -1023,6 +1030,10 @@ class Queue:
             message += f"depth_at={self.depth_measured_at:.0f}\n"
         if self.c.service_unit:
             message += f"unit={self.c.service_unit[0]}\nlevel={self.c.service_unit[1]}\n"
+        error = self.state.get("queue_error")
+        if error:
+            # One line each: the codes, and since when (§3.5).
+            message += f"error={','.join(error.get('codes') or ['unknown'])}\nerror_since={float(error.get('since', 0)):.0f}\n"
         new = git(store, "commit-tree", tree, "-m", message, env={**os.environ, **_bot_identity()}).stdout.strip()
         lease = f"--force-with-lease={self._lease_ref}:{current or ''}"
         pushed = git(store, "push", "-q", "--no-verify", lease, "origin", f"{new}:{self._lease_ref}", check=False, timeout=self.c.git_timeout)
@@ -1247,6 +1258,8 @@ class Queue:
         if now != base:
             self.metrics["landing_lost_races_total"] += 1
             return GateResult("lost", output, log)
+        if not timed_out and own_refusal(output) is not None:
+            return GateResult("error", output, log)
         return GateResult("timeout" if timed_out else "red", output, log)
 
     def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
@@ -1563,7 +1576,7 @@ class Queue:
                 self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
         self._save_state()
 
-    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str) -> None:
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str) -> bool:
         """Sends ``message`` to the session a registration names, by its handle (§5.1).
 
         The registration's ``session`` starts with the session's handle,
@@ -1577,7 +1590,7 @@ class Queue:
         """
 
         if not session or (self.c.ah is None and self.c.notify is None):
-            return
+            return False
         address = session.split()[0]
         failures: list[str] = []
         try:
@@ -1588,6 +1601,7 @@ class Queue:
         if not ok:
             self.metrics["landing_notify_failures_total"] += 1
             self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
+        return ok
 
     def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> bool:
         host, _, window = address.partition(":")
@@ -1687,6 +1701,10 @@ class Queue:
 
         gated, lost = 0.0, 0  # over this batch's retries, for the landing notice (§5)
         for _ in range(retries):
+            if self.c.clock() < self.suspect_until:
+                # The gate host is suspected or the queue hit its own error:
+                # a split batch's remaining candidates wait too.
+                return
             base = self._fetch_target()
             merged, bounces = self.merge_batch(base, candidates)
             self.publish_bounces(bounces)
@@ -1699,6 +1717,11 @@ class Queue:
                 "merged": [{"branch": m.candidate.branch, "sha": m.candidate.sha, "session": m.candidate.session, "merge": m.merge} for m in merged],
             }
             self._save_state()
+            unpinned = self.pin_lock_siblings(tip)
+            if unpinned:
+                self.state["in_flight"] = None
+                self._own_error(merged, base, ["sibling_not_pinned"], unpinned, None)
+                return
             self.log(f"gating {len(merged)} candidate(s) on {base[:12]}: " + ", ".join(m.candidate.short() for m in merged))
             result = self.gate_push(base, tip)
             gated += self.last_gate_seconds or 0.0
@@ -1707,6 +1730,11 @@ class Queue:
             if result.status == "landed":
                 self.log(f"landed {tip[:12]} on {self.c.target}")
                 self.suspect = 0
+                for m in merged:
+                    self.state.setdefault("own_errors", {}).pop(m.candidate.sha, None)
+                if self.state.pop("queue_error", None) is not None:
+                    self.log("the queue's own error is over: it landed again")
+                    self.lease_renewed_at = float("-inf")  # land-status stops showing it
                 self.record_landed(merged, tip, GateTime(self.last_gate_seconds or 0.0, gated, lost))
                 return
             if result.status == "lost":
@@ -1714,9 +1742,174 @@ class Queue:
                 self.log(f"{self.c.target} moved during the gate; merging again onto the new tip")
                 candidates = self._retry_candidates([m.candidate for m in merged])
                 continue
+            if result.status == "error":
+                codes, detail = own_refusal(result.output) or (["repro_check_refused"], "")
+                self._own_error(merged, base, codes, detail, result.log)
+                return
             self._on_red(base, merged, result)
             return
         self.log(f"lost the race {retries} times in a row; the candidates wait for the next round")
+
+    def on_queue_error(self, codes: list[str], detail: str, log: Path | None) -> None:
+        """The queue cannot land for a reason of its own (§3.5): alert, pause, bounce no one.
+
+        A candidate is bounced only for what a gate hook found in it. When
+        every hook passed and the push was refused by the queue workspace's
+        own reproducibility check, or the queue could not put that workspace
+        in the state the merged lock describes, nothing is the candidates'
+        fault: they wait, the queue pauses as for a suspected gate host, and
+        the alert session is told once per distinct error.
+        """
+
+        self.metrics["landing_queue_errors_total"] += 1
+        self.errored_this_step = True
+        previous = self.state.get("queue_error") or {}
+        same = previous.get("codes") == codes
+        self.state["queue_error"] = {
+            "codes": codes,
+            "detail": detail,
+            "since": previous.get("since", self.c.clock()) if same else self.c.clock(),
+            "log": str(log) if log else "",
+            "alerted": bool(previous.get("alerted")) if same else False,
+        }
+        self.lease_renewed_at = float("-inf")  # publish it for land-status at the next renewal
+        where = f" (gate log {log})" if log else ""
+        self.log(f"QUEUE ERROR, not a red: {', '.join(codes) or 'unknown'}{where}; no candidate is bounced for it:\n{detail}")
+        self._save_state()
+        if self.state["queue_error"]["alerted"] or not self.c.alert:
+            return
+        message = (
+            f"Landing queue on {self.c.host}: a queue error stops landing on {self.c.target} "
+            f"({', '.join(codes) or 'unknown'}). No candidate was bounced for it; they wait, and the "
+            f"queue retries every {self.c.suspect_pause_seconds / 60:.0f} min.{where}\n\n{detail}\n"
+        )
+        # Marked only once delivered: an undelivered alert is sent again next time.
+        self.state["queue_error"]["alerted"] = self._send(self.c.alert, message, "queue error", "queue-error", ",".join(codes))
+        self._save_state()
+
+    def _own_error(self, merged: Sequence[Merged], base: str, codes: list[str], detail: str, log: Path | None) -> None:
+        """A queue error on ``merged`` (§3.5): never a red, but never a stall on one candidate.
+
+        A batch is landed one candidate at a time, so a candidate whose own
+        tree the check refuses (a lock that leaves a sibling out, a pin never
+        pushed) cannot hold the others. A single candidate is bounced only when
+        it is refused again after another candidate landed since its first
+        refusal: then the gate host is demonstrably fine and the tree is not.
+        """
+
+        self.on_queue_error(codes, detail, log)
+        if len(merged) > 1:
+            self.log("a queue error on a batch: landing it one candidate at a time")
+            for m in merged:
+                self.land([m.candidate])
+            return
+        cand = merged[0].candidate
+        landed = self.metrics["landing_landed_total"]
+        record = self.state.setdefault("own_errors", {}).setdefault(cand.sha, {"count": 0, "landed_before": landed})
+        record["count"] += 1
+        if record["count"] >= 2 and landed > record["landed_before"]:
+            self.state["own_errors"].pop(cand.sha, None)
+            why = (
+                "The reproducibility check refused the queue's push of this candidate merged onto "
+                f"{self.c.target} twice, while other candidates landed in between, so the refusal is "
+                "this tree's, not the gate host's:\n" + detail
+            )
+            self.publish_bounces([self._bounce(cand, RED, why, base, log)])
+
+    def pin_lock_siblings(self, tip: str) -> str | None:
+        """Checks the workspace siblings out at the revisions ``tip``'s ``repro.lock`` pins (§3.3).
+
+        The pre-push reproducibility check refuses a push whose committed lock
+        pins a sibling at another revision than the one checked out
+        (``committed_lock_sibling_pin_stale``). Each candidate's lock is
+        written on its own host, so the queue gates the merged tree with the
+        siblings it pins rather than rewriting the lock to the gate host's.
+        Returns what could not be pinned, or None. A sibling with uncommitted
+        changes is never touched.
+        """
+
+        try:
+            return self._pin_lock_siblings(tip)
+        except LandQueueError as error:  # a git timeout: the queue's, never the candidates'
+            return str(error)
+
+    def _pin_lock_siblings(self, tip: str) -> str | None:
+        shown = self._git("show", f"{tip}:repro.lock", check=False)
+        if shown.returncode != 0:
+            return None  # no committed lock: nothing to pin
+        try:
+            lock = tomllib.loads(shown.stdout)
+        except tomllib.TOMLDecodeError:
+            return None  # the reproducibility check judges a malformed lock
+        deps = lock.get("lock", {}).get("deps", []) if isinstance(lock.get("lock"), dict) else []
+        problems: list[str] = []
+        for dep in deps if isinstance(deps, list) else []:
+            if not isinstance(dep, dict) or dep.get("self") in (True, "true") or dep.get("coord_kind") != "vcs":
+                continue
+            name, rev = dep.get("name"), dep.get("revision")
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
+                continue
+            if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{40}", rev):
+                continue
+            path = self._sibling_path(name)
+            if path is not None:
+                problem = self._pin_sibling(path, name, rev)
+                if problem:
+                    problems.append(problem)
+        return "\n".join(problems) or None
+
+    def _sibling_path(self, name: str) -> Path | None:
+        """Where the workspace checks sibling ``name`` out, from its ``repos/<name>.toml``.
+
+        The lock is the candidate's to write, so a name counts only when the
+        workspace declares it, and never names the queue's own checkout (or a
+        directory holding it): moving that would gate another tree than the
+        one pushed.
+        """
+
+        root = self.workspace_root().resolve()
+        fragment = root / "repos" / f"{name}.toml"
+        try:
+            declared = tomllib.loads(fragment.read_text(encoding="utf-8")).get("repo", {}).get("path")
+        except (OSError, tomllib.TOMLDecodeError):
+            return None  # not a declared sibling: the check reports what it makes of it
+        if not isinstance(declared, str) or not declared:
+            return None
+        path = (root / declared).resolve()
+        own = self.c.checkout.resolve()
+        if path == root or root not in path.parents or path == own or path in own.parents or not (path / ".git").exists():
+            return None
+        return path
+
+    def _pin_sibling(self, path: Path, name: str, rev: str) -> str | None:
+        head = git(path, "rev-parse", "HEAD", check=False, timeout=self.c.git_timeout).stdout.strip()
+        if head == rev:
+            return None
+        # Untracked files count too: the reproducibility check calls them dirty.
+        dirty = git(path, "status", "--porcelain", check=False, timeout=self.c.git_timeout)
+        if dirty.returncode != 0 or dirty.stdout.strip():
+            return f"{name} ({path}) has uncommitted changes, so it cannot be checked out at {rev[:12]}, which repro.lock pins"
+        if not self._published(path, rev):
+            # The branches, not the bare commit: the check calls HEAD published
+            # only when a remote-tracking branch contains it.
+            fetched = git(path, "fetch", "-q", "origin", check=False, timeout=max(self.c.git_timeout, 300))
+            if not self._published(path, rev):
+                return (
+                    f"{name} ({path}): {rev[:12]}, which repro.lock pins, is on no branch of its origin"
+                    + (f": {fetched.stderr.strip()[-300:]}" if fetched.returncode != 0 else "")
+                )
+        # Detached: a branch on the sibling, and any commit only it holds, stay as they are.
+        moved = git(path, "checkout", "-q", "--detach", rev, check=False, timeout=self.c.git_timeout)
+        if moved.returncode != 0:
+            return f"{name} ({path}): cannot check out {rev[:12]}, which repro.lock pins: {moved.stderr.strip()[-300:]}"
+        self.log(f"checked {name} out at {rev[:12]}, the revision repro.lock pins (it was at {head[:12] or 'nothing'})")
+        return None
+
+    def _published(self, path: Path, rev: str) -> bool:
+        if not has_commit(path, rev):
+            return False
+        contains = git(path, "branch", "-r", "--contains", rev, check=False, timeout=self.c.git_timeout)
+        return contains.returncode == 0 and bool(contains.stdout.strip())
 
     def _retry_candidates(self, batch: Sequence[Candidate]) -> list[Candidate]:
         """The batch to merge again after a lost race: this one, plus what arrived meanwhile.
@@ -1804,7 +1997,14 @@ class Queue:
             self.write_metrics()
             return False  # the gate host is suspected; wait before gating again
         if candidates:
+            self.errored_this_step = False
+            landed = self.metrics["landing_landed_total"]
             self.land(candidates)
+            if self.errored_this_step and self.metrics["landing_landed_total"] == landed:
+                # A queue error and nothing landed: pause as for a suspected host (§3.5).
+                self.suspect_until = self.c.clock() + self.c.suspect_pause_seconds
+        elif self.state.pop("queue_error", None) is not None:
+            self.lease_renewed_at = float("-inf")  # nothing waits on it any more; land-status forgets it
         self.write_metrics()
         return bool(candidates or bounces)
 
@@ -1871,6 +2071,40 @@ class Queue:
 # ==============================================================================
 # Diagnostics (§3.5)
 # ==============================================================================
+
+#: prek's line for a hook that failed: ``<name>.....Failed``.
+_HOOK_FAILED = re.compile(r"^\S.*\.{3,}\s*Failed\s*$", re.MULTILINE)
+#: ``repro check --mode=pre-push`` ran: it starts its report with this line.
+_REPRO_RAN = re.compile(r"^repro check: mode=pre-push\b", re.MULTILINE)
+#: ...and ends a passing report with this one.
+_REPRO_OK = re.compile(r"^repro check: OK\s*$", re.MULTILINE)
+#: One failure of its report: ``repro check: [<repo>: ]<property>[ — <remedy>][ [<evidence>]]``
+#: (reprobuild ``renderCheckTextLines``). Properties are words, ``snake_case``
+#: or ``kebab-case``. Notices (``lock coherence: …``, ``info: /path …``) and
+#: indented advisory lines never match: a word there is followed by more words.
+_REPRO_FAILURE = re.compile(r"^repro check: (?:[^\s:]+: )?([A-Za-z][\w-]*)(?: \u2014 .*| \[.*)?$", re.MULTILINE)
+
+
+def own_refusal(output: str) -> tuple[list[str], str] | None:
+    """The queue's own refusal in a gate log: ``(codes, lines)``, or None (§3.5).
+
+    The pre-push hook runs the gate hooks (prek), then the reproducibility
+    check of the workspace the push comes from. When no gate hook failed and
+    that check refused, the refusal is about the queue's workspace, not the
+    candidates: their own pushes passed the same check on their hosts.
+    """
+
+    if _HOOK_FAILED.search(output) or not _REPRO_RAN.search(output) or _REPRO_OK.search(output):
+        return None
+    found = [m for m in _REPRO_FAILURE.finditer(output) if m.group(1) not in ("OK", "error")]
+    if not found:
+        # It refused without a report line we can name (``repro check: error: …``,
+        # ``lock update FAILED``): still the check's, so still the queue's.
+        lines = [line for line in output.splitlines() if line.startswith("repro check: ") and not line.startswith("repro check:  ")]
+        return ["repro_check_refused"], "\n".join(lines[-20:])
+    codes = list(dict.fromkeys(m.group(1) for m in found))
+    return codes, "\n".join(m.group(0) for m in found)
+
 
 #: rustc and clippy print a location as ``--> path:line:col``; most other tools
 #: start a line with ``path:line:``. prek indents a hook's output by two spaces.
@@ -2020,6 +2254,11 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
             measured = _epoch(fields.get("depth_at"))
             when = f" measured at {_utc(measured)}" if measured is not None else ""
             lines.append(f"  depth {depth} ready candidate(s){when}")
+        error = fields.get("error", "").strip()
+        if error:
+            since = _epoch(fields.get("error_since"))
+            when = f" since {_utc(since)}" if since is not None else ""
+            lines.append(f"  QUEUE ERROR{when}: {error}; landing is paused and no candidate is bounced (see the gate host's journal)")
     landed = [reg for reg in store.registrations() if reg.last_landed_snapshot and reg.last_landed_at]
     if landed:
         last = max(landed, key=lambda reg: reg.last_landed_at)
@@ -2061,6 +2300,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="this host's name as session handles qualify it (default: the hostname)")
     run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
                      help="argv template of the tmux fallback for a session on this host ('' disables)")
+    run.add_argument("--alert-session", default=os.environ.get("AH_LANDING_ALERT") or None,
+                     help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
     run.add_argument("--no-lease", action="store_true")
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
@@ -2114,6 +2355,7 @@ def main(argv: list[str] | None = None) -> int:
                 hub=args.hub,
                 host=args.host,
                 notify=args.notify.split() if args.notify else None,
+                alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,
                 app_key=args.app_key,

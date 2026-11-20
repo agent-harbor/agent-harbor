@@ -12,7 +12,11 @@ import type { Session, SessionEvent, TaskSessionsResponse } from '@agent-harbor/
 
 import { createRecordedBranchFixture } from '../../components/changes-sidebar/changes-mock';
 import type { CenterView } from '../../viewmodel/center-view-vm';
-import { recordedFileDiffs, type RecordedFixture } from '../fixtures/recorded';
+import {
+  recordedFileDiffs,
+  recordedTerminalLines,
+  type RecordedFixture,
+} from '../fixtures/recorded';
 import { LOCAL_CAPABILITIES, type TaskDetailsFixture } from './task-details-mock-services';
 
 /** Epoch milliseconds of an event (the wire's `timestamp`). */
@@ -63,7 +67,8 @@ function endedRecordedFixture(
     session: {
       ...live.session,
       status: 'completed',
-      recent_events: recorded.wireEvents,
+      // The session record names its session on each recent event.
+      recent_events: recorded.wireEvents.map(event => ({ ...event, sessionId })),
     } as unknown as Session,
     sessions: {
       ...live.sessions,
@@ -71,28 +76,9 @@ function endedRecordedFixture(
         session.id === sessionId ? { ...session, status: 'completed' } : session,
       ),
     } as TaskSessionsResponse,
-    events: [],
-    ptyFrames: recorded.ptyFrames,
-    terminalLines: recordedTerminalLines(recorded),
+    // The server's stream of an ended session replays its history.
+    events: recorded.wireEvents,
   };
-}
-
-/** The recording's text, without its escape sequences (the TUI view's .txt download). */
-function recordedTerminalLines(recorded: RecordedFixture): string[] {
-  const text = recorded.ptyFrames
-    .map(frame => (frame.type === 'terminal' ? new TextDecoder().decode(base64(frame.data)) : ''))
-    .join('');
-  return (
-    text
-      // eslint-disable-next-line no-control-regex -- the recording's escape sequences
-      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]/g, '')
-      .split(/\r?\n/)
-      .map(line => line.replace(/\r/g, ''))
-  );
-}
-
-function base64(data: string): Uint8Array {
-  return Uint8Array.from(atob(data), c => c.charCodeAt(0));
 }
 
 /** The run as it happens: the event bus replays its wire events, then its end. */
@@ -156,5 +142,9 @@ function liveRecordedFixture(
     capabilities: LOCAL_CAPABILITIES,
     changes: createRecordedBranchFixture({ sessionId, branch, fileDiffs }),
     llmTraffic: { list: recorded.trafficList, exchanges: recorded.trafficExchanges },
+    // TUI: the recorded terminal, over the live socket while the run goes on
+    // and from `/pty` once it has ended.
+    ptyFrames: recorded.ptyFrames,
+    terminalLines: recordedTerminalLines(recorded),
   };
 }

@@ -489,6 +489,70 @@ pub struct BadgeOwnedSession {
     pub org_id: String,
 }
 
+/// The durable kinds (`session_events.kind`, the `type` tag of a stored
+/// session event) of the events a badge owner's open requests are folded
+/// from (`specs/Public-Telemetry-Badges.md` §1 item 5, "Merges observed in
+/// Git"): a request opened, updated or merged
+/// (`session_pull_request_attributed`), a merge observed in Git
+/// (`session_pull_request_merge_observed`), and the base (target) branch a
+/// command named for a request (`session_pull_request_base_branch`), which
+/// decides which branch the merge check reads.
+///
+/// [`BadgeLedgerStore::owned_request_event_payloads`] reads these alone,
+/// through the partial index `idx_session_events_badge_requests_v2`
+/// (migration `20261119000200_session_events_badge_request_index_base_kind`),
+/// whose predicate spells the same list in the same order: the two must
+/// change together. A change to the list is a new migration that creates a
+/// new, separately named index (an index already in the freeze set is never
+/// dropped or altered outside a flatten, docs/Database-Migrations.md rule 8).
+/// The two-kind `idx_session_events_badge_requests` of
+/// `20261119000100_session_events_badge_request_index` is kept for builds that
+/// predate the base-branch kind; this build's read does not use it, and a
+/// future flatten can remove it.
+pub const BADGE_REQUEST_EVENT_KINDS: [&str; 3] = [
+    "session_pull_request_attributed",
+    "session_pull_request_merge_observed",
+    "session_pull_request_base_branch",
+];
+
+/// The statement [`BadgeLedgerStore::owned_request_event_payloads`] runs,
+/// with `?` placeholders (the owner's user id, then `1` when the owner also
+/// owns the sessions of tasks with no recorded creator, else `0`). Public so
+/// a plan test can show it is answered by
+/// `idx_session_events_badge_requests_v2`.
+///
+/// The kinds are spelled as literals, exactly as the partial index predicate
+/// spells them, so both backends can prove the index applies (a bound
+/// parameter would hide the kinds from SQLite's planner).
+pub fn badge_owned_request_events_sql() -> String {
+    let kinds = BADGE_REQUEST_EVENT_KINDS
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT e.session_id AS session_id, e.payload AS payload \
+         FROM session_events e \
+         WHERE e.kind IN ({kinds}) AND e.payload IS NOT NULL \
+           AND e.session_id IN ( \
+             SELECT s.id FROM sessions s JOIN tasks t ON t.id = s.task_id \
+             WHERE t.created_by_user_id = ? \
+                OR (? = 1 AND (t.created_by_user_id IS NULL \
+                               OR TRIM(t.created_by_user_id) = ''))) \
+         ORDER BY e.session_id, e.seq"
+    )
+}
+
+/// One stored request event of a badge owner's session, as
+/// [`BadgeLedgerStore::owned_request_event_payloads`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeRequestEventPayload {
+    /// The session the event was stored under.
+    pub session_id: String,
+    /// The event's JSON payload; decoding is the caller's.
+    pub payload: String,
+}
+
 /// One session of a badge owner as [`BadgeLedgerStore::owned_session_rows_on`]
 /// reads it: what the badge materialization needs of the session row itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1226,6 +1290,43 @@ impl<'a> BadgeLedgerStore<'a> {
                 Ok(BadgeOwnedSession {
                     session_id: row.try_get("id")?,
                     org_id: row.try_get("org_id")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The stored request events ([`BADGE_REQUEST_EVENT_KINDS`]) of every
+    /// session `user_id` owns (the ownership rule of [`Self::owned_sessions`]),
+    /// in session id order and, within a session, in sequence order: what a
+    /// session's finalization folds into the owner's still-open requests
+    /// (`specs/Public-Telemetry-Badges.md` §1 item 5, "Merges observed in
+    /// Git"). Rows without a payload are skipped.
+    ///
+    /// Only these events are read, never the rest of a session's log, so the
+    /// cost follows the owner's request events rather than everything their
+    /// sessions recorded: the kind filter is answered by the partial index
+    /// `idx_session_events_badge_requests_v2`, which holds the request events
+    /// alone ([`badge_owned_request_events_sql`]).
+    ///
+    /// Like [`Self::owned_sessions`] it reads `sessions`, `tasks` and
+    /// `session_events` through the pool it was given: a local deployment's
+    /// one database, never the hosted badge service pool.
+    pub async fn owned_request_event_payloads(
+        &self,
+        user_id: &str,
+        owns_unattributed: bool,
+    ) -> Result<Vec<BadgeRequestEventPayload>> {
+        let sql = portable(self.pool, &badge_owned_request_events_sql()).await?;
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .bind(i64::from(owns_unattributed))
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(BadgeRequestEventPayload {
+                    session_id: row.try_get("session_id")?,
+                    payload: row.try_get("payload")?,
                 })
             })
             .collect()

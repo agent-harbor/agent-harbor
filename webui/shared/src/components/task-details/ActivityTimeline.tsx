@@ -802,7 +802,11 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   // Follow-the-bottom (the operator, 2026-11-19): only the user's scroll up
   // turns it off, the very bottom turns it on, and the feed's own scrolls and
   // its growth never touch it (the shared createStickToBottom).
-  const stick = createStickToBottom({ onChange: value => props.onFollowChange?.(value) });
+  const stick = createStickToBottom({
+    onChange: value => props.onFollowChange?.(value),
+    // The feed's card navigation (k and j, as ArrowUp and ArrowDown) scrolls.
+    keys: { up: ['k'], down: ['j'] },
+  });
   createEffect(() => {
     const container = scrollContainerRef();
     if (!container) return;
@@ -1179,44 +1183,23 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         </Show>
       </div>
 
-      {/* Auto-follow paused indicator -- subtle top-right badge shown when
-          the user has scrolled away from the bottom of the timeline. */}
-      <Show when={props.isAutoFollowPaused && !isTimelineEmpty()}>
-        <div
-          class={`
-            absolute top-2 left-1/2 -translate-x-1/2 z-10
-            flex items-center gap-1.5
-            px-2.5 py-1 rounded-full
-            bg-surface-hover/90 border border-bdr
-            text-secondary text-xs font-medium
-            ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
-            backdrop-blur-sm
-          `}
-          role="status"
-          aria-label="Auto-follow paused"
-          data-testid="auto-follow-paused-indicator"
-        >
-          <span class="h-1.5 w-1.5 rounded-full bg-yellow-500" aria-hidden="true" />
-          Auto-follow paused
-        </div>
-      </Show>
-
-      {/* Jump to latest button (shown when auto-follow is paused).
-          Positioned at bottom-center of the timeline container.
-          Shows unseen event count when new events arrived while paused. */}
+      {/* Jump to latest (shown while auto-follow is off): the only sign that
+          the feed is not following (the operator, 2026-11-19: "The button is
+          enough to signify that auto-follow is not enabled"); a click
+          resumes following. Opaque, on the popup surface, so text behind it
+          never shows through. Shows the unseen event count. */}
       <Show when={props.isAutoFollowPaused && !isTimelineEmpty()}>
         <button
           onClick={props.onJumpToLatest}
           class={`
             absolute bottom-4 left-1/2 -translate-x-1/2 z-10
             flex items-center gap-2
-            px-4 py-2 rounded-lg
-            bg-cyan-500/20 border border-cyan-400/50
+            px-4 py-2 rounded-lg popup-surface
+            border border-cyan-400/60
             text-brand-primary text-sm font-medium
-            hover:bg-cyan-500/30 hover:border-cyan-400
+            hover:border-cyan-400
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
-            shadow-lg shadow-cyan-500/20
           `}
           aria-label={
             props.unseenEventCount > 0

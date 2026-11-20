@@ -1,0 +1,89 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# 1-Click Cloud Launcher release artifacts
+# (specs/One-Click-Cloud-Launchers.md, "Release Pipeline & Documentation").
+#
+# On a release tag (or a manual run) this assembles the artifacts the launcher
+# buttons point at (stack.zip for OCI Resource Manager, the CloudFormation and
+# ARM templates, the Deployment Manager configuration, image-manifest.json and
+# SHA256SUMS) and uploads them as a workflow artifact, then prints the
+# publication plan of each provider's appliance image.
+#
+# What this workflow does NOT do, on purpose, until a human wires it up:
+#   - build the appliance images: no Nix derivation for the OSS Hub image
+#     exists yet (the NixOS module does; the image output does not);
+#   - publish an image or marketplace listing: that needs each cloud's
+#     credentials, which are not configured for this repository;
+#   - attach the artifacts to the GitHub release: publish-release.yml owns
+#     release uploads.
+# Each of those is an external step listed in the milestone
+# milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org (M6).
+#
+# CI capacity is scarce: both jobs are a few seconds of Python and shell on the
+# default Linux runner class, and nothing runs for a pull request.
+
+name: Cloud Launcher Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag the artifacts are assembled for (e.g. v0.6.1)'
+        required: true
+
+# Default-deny; the jobs only read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-launcher-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  artifacts:
+    name: Assemble launcher artifacts
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Assemble stack.zip, templates and image-manifest.json
+        run: |
+          python3 -I packaging/cloud-launchers/release/build_release_artifacts.py \
+            --tag "$RELEASE_TAG" --out cloud-launcher-artifacts
+          cat cloud-launcher-artifacts/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud-launcher-artifacts
+          path: cloud-launcher-artifacts/
+          if-no-files-found: error
+
+  # One job for all eleven images: each plan is a few echo lines, and a job per
+  # image would take eleven runner slots from a scarce pool to print them.
+  image-plan:
+    name: Image publication plans
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # --dry-run is the only mode the script has: publishing is an external step.
+      # The legs are the launcher image table (provider:arch); the validation
+      # test compares this list with LAUNCHER_IMAGES.
+      - name: Print the publication plans
+        run: |
+          for leg in aws:x86_64 aws:arm64 gcp:x86_64 gcp:arm64 azure:x86_64 azure:arm64 \
+                     oci:x86_64 oci:arm64 hetzner:x86_64 hetzner:arm64 digitalocean:x86_64; do
+            bash packaging/cloud-launchers/release/publish-images.sh \
+              --provider "${leg%%:*}" --arch "${leg##*:}" \
+              --tag "$RELEASE_TAG" --dry-run
+          done

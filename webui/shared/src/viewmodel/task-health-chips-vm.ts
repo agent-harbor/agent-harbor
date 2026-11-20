@@ -7,11 +7,11 @@
  * Derives the two session-health chips shown on the Task Details header
  * (`specs/WebUI-PRD.md` §Task Details Header) from session data:
  *
- * - **⛨ N halts prevented** — the running count of prevented halts for the
+ * - **N halts prevented** — the running count of prevented halts for the
  *   session (`specs/Prevented-Halts-Metric.md`). Clicking it deep-links
  *   into the Session Analytics session view (the destination screen lands in
  *   SA M5 — this module only produces the navigation intent / route seam).
- * - **◳ N changes recorded · S MB** — the session's recorded-change count
+ * - **N changes recorded · S MB** — the session's recorded-change count
  *   (filesystem snapshots, one per top-level tool execution) and the disk they
  *   consume (`specs/Session-Analytics.md`). Clicking it opens the
  *   recorded-changes management surface (the AgentHarborFS Snapshot Browser).
@@ -178,7 +178,7 @@ export type HealthChipIcon = 'halts-prevented' | 'changes-recorded';
 
 /** A derived, render-ready health chip. */
 export interface HealthChipVM {
-  /** Semantic icon id; the View maps this to a glyph (⛨ / ◳). */
+  /** Semantic icon id (the View draws no glyph for either, the operator 2026-11-19). */
   icon: HealthChipIcon;
   /** The primary numeric value the chip reports. */
   count: number;
@@ -192,6 +192,13 @@ export interface HealthChipVM {
 
 /** The changes-recorded chip additionally carries the disk footprint. */
 export interface ChangesRecordedChipVM extends HealthChipVM {
+  /**
+   * Whether the chip is shown, by the TUI session viewer's rule
+   * (`SessionIndicatorsViewModel::shows_changes`, SVSB-AREQ1): whenever the
+   * session takes filesystem snapshots, even before its first one, and never
+   * when it runs with `--fs-snapshots disable`, whatever its count.
+   */
+  shown: boolean;
   /** On-disk bytes the recorded changes consume (nominal footprint). */
   diskBytes: number;
   /** Human-readable disk label, e.g. `412 MB`. */
@@ -214,6 +221,12 @@ export interface TaskHealthChipsInput {
   changesRecorded: number;
   /** On-disk bytes the recorded changes consume (nominal footprint). */
   diskBytes: number;
+  /**
+   * Whether the session takes filesystem snapshots at all (`snapshotsDisabled`
+   * of `GET /api/v1/sessions/{id}/fs-snapshots` negated). Unknown (absent)
+   * counts as taking them, as in the TUI.
+   */
+  recordsChanges?: boolean;
 }
 
 /** Formats the halts-prevented chip label (no icon glyph). */
@@ -255,6 +268,7 @@ export function deriveTaskHealthChips(input: TaskHealthChipsInput): TaskHealthCh
       label: formatChangesRecordedLabel(changes, diskBytes),
       diskBytes,
       diskLabel: formatSnapshotSize(diskBytes),
+      shown: input.recordsChanges ?? true,
       nav: changesRecordedNavIntent(input.sessionId),
       testId: 'task-health-chip-changes-recorded',
     },

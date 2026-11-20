@@ -81,7 +81,7 @@ impl Drop for TestLog {
 /// The frame's height: the recording's 24 rows and the status row.
 const HEIGHT: u16 = 25;
 
-const CAPTION: &str = "Ctrl+6 to execute AH commands";
+const CAPTION: &str = "Ctrl+6 then key";
 const ROW_FOLLOWERS: &str = "c Context   $ Cost   Esc Cancel";
 
 /// A replay viewer over a recording of 200 lines of output (more than the
@@ -180,7 +180,7 @@ impl Fixture {
         assert!(!self.viewer.leader_pending(), "leader mode is off");
         let row = self.status_row(width);
         assert!(
-            [CAPTION, "Ctrl+6 AH commands"]
+            [CAPTION, "Ctrl+6 \u{2026}"]
                 .iter()
                 .any(|caption| row.trim_end().ends_with(caption)),
             "the ordinary row ends in the caption: {row:?}"
@@ -419,13 +419,9 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
     let mut forms = Vec::new();
     for width in (10..=120).rev() {
         let row = fx.status_row(width);
-        let form = [
-            "Ctrl+6 to execute AH commands",
-            "Ctrl+6 AH commands",
-            "Ctrl+6",
-        ]
-        .into_iter()
-        .find(|form| row.trim_end().ends_with(form));
+        let form = ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]
+            .into_iter()
+            .find(|form| row.trim_end().ends_with(form));
         if let Some(form) = form {
             if forms.last() != Some(&form) {
                 log.line(format!("{width}: {row:?}"));
@@ -433,20 +429,10 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
             }
         }
     }
-    assert_eq!(
-        forms,
-        [
-            "Ctrl+6 to execute AH commands",
-            "Ctrl+6 AH commands",
-            "Ctrl+6"
-        ]
-    );
+    assert_eq!(forms, ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]);
     fx.viewer.set_leader_form(LeaderForm::Shifted);
     let shifted = fx.status_row(120);
-    assert!(
-        shifted.ends_with("Ctrl+Shift+6 to execute AH commands  "),
-        "{shifted:?}"
-    );
+    assert!(shifted.ends_with("Ctrl+Shift+6 then key  "), "{shifted:?}");
     fx.viewer.set_leader_form(LeaderForm::Plain);
 
     // A click on the caption enters leader mode.

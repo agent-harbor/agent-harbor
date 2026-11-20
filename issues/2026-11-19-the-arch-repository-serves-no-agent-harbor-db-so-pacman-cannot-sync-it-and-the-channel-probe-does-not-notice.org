@@ -87,5 +87,24 @@
     only).
   - =2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=
     (an install from the built repository would have caught this).
-  - Install-script draft (IS-M3), not yet a milestone file: it plans this
-    same fix.
+  - =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org=,
+    IS-M3, plans this same fix (see below).
+
+* Status after IS-M1 (2026-11-19, agent-harbor @ d9b57eca664)
+
+  Still open, re-probed with =curl -sI= on 2026-11-19:
+  =https://arch.agent-harbor.com/x86_64/agent-harbor.db= answers 404.
+  c04e819ff2f (IS-M1) corrected the installer's =Server= line to
+  =${ARCH_REPO_URL}/$arch= (=plan_pacman()=; see
+  =2026-11-19-the-installers-pacman-server-line-does-not-match-the-arch-repository-layout.org=),
+  so the installer now asks pacman for exactly this missing file. The
+  installer's Arch route therefore fails at =pacman -Syu= (inferred, as
+  above; not run) until the
+  database is published.
+
+  Planned in IS-M3's deliverable "The Arch repository publishes
+  agent-harbor.db and agent-harbor.files as regular files
+  (scripts/build-arch-repo.sh replaces repo-add's symlinks before upload).
+  The channel probe reads x86_64/agent-harbor.db, the file pacman fetches.",
+  with the planned test =tests/arch_repo_files_test.py= (=just
+  test-arch-repo-files=) and the row-6 text of the draft's S10.

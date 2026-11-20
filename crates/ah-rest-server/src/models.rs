@@ -1443,16 +1443,19 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(events)
     }
 
-    /// The stored events of every session of `session_id`'s badge owner
-    /// (`specs/Public-Telemetry-Badges.md` §2, "Who the user is"), this one
-    /// included, by session id: what a session's finalization folds into the
-    /// owner's still-open requests to check them for merges in its checkout
-    /// (§1 item 5, "Merges observed in Git"). Empty for a session that
-    /// belongs to no badge.
+    /// The stored request events of every session of `session_id`'s badge
+    /// owner (`specs/Public-Telemetry-Badges.md` §2, "Who the user is"),
+    /// this one included, by session id: what a session's finalization folds
+    /// into the owner's still-open requests to check them for merges in its
+    /// checkout (§1 item 5, "Merges observed in Git"). Empty for a session
+    /// that belongs to no badge.
     ///
-    /// The default knows no owner and returns this session's own events
-    /// alone; the database store reads the owner's sessions.
-    async fn badge_owner_session_events(
+    /// Each session's list holds at least its request events, in order
+    /// (`ah_local_db::BADGE_REQUEST_EVENT_KINDS`); it may hold other events
+    /// too, which the fold ignores. The default knows no owner and returns
+    /// this session's own events alone; the database store reads the
+    /// owner's sessions' request events, never the rest of their logs.
+    async fn badge_owner_request_events(
         &self,
         session_id: &str,
     ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
@@ -2398,7 +2401,7 @@ pub struct DatabaseSessionStore {
     /// without a recorded creator is
     /// ([`crate::telemetry_badges::BadgeOwner::for_principal`]); read when a
     /// session's finalization looks up its owner's open requests
-    /// ([`SessionStore::badge_owner_session_events`],
+    /// ([`SessionStore::badge_owner_request_events`],
     /// [`Self::with_badge_deployment_mode`]). Single-user by default, the
     /// configuration's default.
     badge_deployment_mode: crate::DeploymentMode,
@@ -5718,7 +5721,7 @@ impl SessionStore for DatabaseSessionStore {
         self.load_session_events_batch(session_ids).await
     }
 
-    async fn badge_owner_session_events(
+    async fn badge_owner_request_events(
         &self,
         session_id: &str,
     ) -> anyhow::Result<Vec<(String, Vec<SessionEvent>)>> {
@@ -5746,20 +5749,55 @@ impl SessionStore for DatabaseSessionStore {
         ) else {
             return Ok(Vec::new());
         };
-        let session_ids: Vec<String> = BadgeLedgerStore::new(self.db.pool())
-            .owned_sessions(&owner.user_id, owner.owns_unattributed_sessions)
-            .await?
-            .into_iter()
-            .map(|owned| owned.session_id)
-            .collect();
-        let mut events = self.get_session_events_batch(&session_ids).await?;
-        Ok(session_ids
-            .into_iter()
-            .map(|id| {
-                let session_events = events.remove(&id).unwrap_or_default();
-                (id, session_events)
-            })
-            .collect())
+        let ledger = BadgeLedgerStore::new(self.db.pool());
+        if !self.event_storage_policy.writes_to_sqlite() {
+            // Events kept in memory alone: the owner's sessions' logs are
+            // already in this process, and no database row holds them.
+            let session_ids: Vec<String> = ledger
+                .owned_sessions(&owner.user_id, owner.owns_unattributed_sessions)
+                .await?
+                .into_iter()
+                .map(|owned| owned.session_id)
+                .collect();
+            let mut events = self.get_session_events_batch(&session_ids).await?;
+            return Ok(session_ids
+                .into_iter()
+                .map(|id| {
+                    let session_events = events.remove(&id).unwrap_or_default();
+                    (id, session_events)
+                })
+                .collect());
+        }
+        // The other sessions' request events, read from the durable log
+        // through the partial index that holds those alone, so the read
+        // follows the owner's requests rather than everything their sessions
+        // ever recorded. Those sessions' events were stored long before this
+        // finalization; the finalizing session's own log is read in full
+        // below, cache included, as its last events may not be durable yet.
+        let rows = ledger
+            .owned_request_event_payloads(&owner.user_id, owner.owns_unattributed_sessions)
+            .await?;
+        let mut sessions: Vec<(String, Vec<SessionEvent>)> = Vec::new();
+        for row in rows {
+            if row.session_id == session_id {
+                continue;
+            }
+            let event: SessionEvent = serde_json::from_str(&row.payload).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to decode a stored request event of session {}: {error}",
+                    row.session_id
+                )
+            })?;
+            match sessions.last_mut() {
+                Some((id, events)) if *id == row.session_id => events.push(event),
+                _ => sessions.push((row.session_id, vec![event])),
+            }
+        }
+        sessions.push((
+            session_id.to_string(),
+            self.get_session_events(session_id).await?,
+        ));
+        Ok(sessions)
     }
 
     async fn publish_session_event(
@@ -5986,6 +6024,54 @@ mod tests {
     struct TestLog {
         path: PathBuf,
         file: File,
+    }
+
+    /// The durable kinds the owner's request events are read by
+    /// ([`ah_local_db::BADGE_REQUEST_EVENT_KINDS`], and the partial index
+    /// whose predicate spells them) are the kinds the store writes for the
+    /// three request events: a renamed variant would otherwise make the
+    /// finalization's merge check silently see no request (or no request's
+    /// base branch).
+    #[test]
+    fn badge_request_event_kinds_are_the_stored_kinds() {
+        let attributed = SessionEvent::SessionPullRequestAttributed(
+            ah_rest_api_contract::SessionPullRequestAttributedEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                head_sha: vec![b'b'; 40],
+                state: ah_rest_api_contract::BadgePullRequestState::Opened,
+                observed_at: b"2026-11-19T00:00:00Z".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let observed = SessionEvent::SessionPullRequestMergeObserved(
+            ah_rest_api_contract::SessionPullRequestMergeObservedEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                head_sha: vec![b'b'; 40],
+                evidence: ah_rest_api_contract::BadgeMergeEvidence::Ancestor,
+                timestamp: 1,
+            },
+        );
+        let base = SessionEvent::SessionPullRequestBaseBranch(
+            ah_rest_api_contract::SessionPullRequestBaseBranchEvent {
+                session_id: b"s".to_vec(),
+                repo_fingerprint: vec![b'a'; 64],
+                forge_kind: ah_rest_api_contract::BadgeForgeKind::Github,
+                pr_number: 1,
+                base_branch: b"release".to_vec(),
+                timestamp: 1,
+            },
+        );
+        let kinds: Vec<String> = [attributed, observed, base]
+            .iter()
+            .map(|event| durable_session_event_kind(event).unwrap().0)
+            .collect();
+        assert_eq!(kinds, ah_local_db::BADGE_REQUEST_EVENT_KINDS);
     }
 
     /// The list a session is created with is written to its row and read back

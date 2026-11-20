@@ -65,7 +65,7 @@ use ah_domain_types::workspace_starting_point::WorkspaceStartingPointDescriptor;
 use ah_process_output::ReliableOutput;
 use ah_project_materializer::ProjectMaterializerPreparer;
 use ah_project_materializer::invocation::InvocationKey;
-use ah_project_materializer::protocol::{ResolutionSnapshot, SourceSpec};
+use ah_project_materializer::protocol::{Plan, ResolutionSnapshot, SourceSpec};
 use ah_session_view::abort_points::{
     STAGE_BEFORE_PUBLICATION, STAGE_BEFORE_RECORD, STAGE_PRODUCED, STAGE_RECORDED, abort_point,
 };
@@ -73,10 +73,8 @@ use ah_session_view::{SessionViewError, SessionViewStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::definition::{StartingPointDefinition, valid_id};
-use crate::resolve::{
-    NamedStartingPointResolution, ResolveError, plan_request, resolve_definition,
-};
+use crate::definition::{Selection, StartingPointDefinition, valid_id};
+use crate::resolve::{PlanRequest, ResolveError, plan_request, resolve_definition};
 use crate::stale::{PreparationStamp, StampStore, TrackedRefHeads, tracked_heads};
 
 /// The reference a maintenance loop keeps current: every tracked ref of the
@@ -138,7 +136,7 @@ impl UpdaterKey {
 
     /// The key's file name: a digest, so no part can reach outside the
     /// state directory and two keys never share a file.
-    fn digest(&self) -> String {
+    pub(crate) fn digest(&self) -> String {
         let hex = canonical_hex(self).unwrap_or_default();
         format!("k{}", &hex[..32.min(hex.len())])
     }
@@ -165,6 +163,17 @@ pub struct Publication {
     pub backend: RecordedBackend,
     /// What it was prepared from.
     pub stamp: PreparationStamp,
+    /// The resolution snapshot the baseline was materialized from: a
+    /// contracted session's rebuild materializes its remaining selection
+    /// from it ([`crate::contraction`]). Absent in a publication written
+    /// before NSP4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// The descriptor the baseline was prepared from, whose restriction to a
+    /// remaining selection a contracted rebuild prepares. Absent in a
+    /// publication written before NSP4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<Box<WorkspaceStartingPointDescriptor>>,
 }
 
 /// What a preparation did.
@@ -248,6 +257,10 @@ pub enum PrepareError {
     /// Reading tracked-ref heads failed.
     #[error("tracked refs: {0}")]
     Heads(String),
+    /// A contracted session cannot be prepared as its contraction record
+    /// says (`specs/Named-Starting-Points.md` § "A contracted session").
+    #[error("contraction: {0}")]
+    Contraction(String),
     /// A state file could not be read or written.
     #[error("{context}: {error}")]
     Io {
@@ -258,7 +271,28 @@ pub enum PrepareError {
     },
 }
 
-fn io_error(context: impl Into<String>, error: impl std::fmt::Display) -> PrepareError {
+/// A selection's plan request and the materializer's plan of its
+/// dependency closure ([`Preparer::plan_selection`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PlannedSelection {
+    /// The plan request the selection maps to.
+    pub(crate) request: PlanRequest,
+    /// The materializer's plan: the closure, with each repository's
+    /// `depends_on` edges.
+    pub(crate) plan: Plan,
+}
+
+impl PlannedSelection {
+    /// The closure's repository ids, sorted.
+    pub(crate) fn closure(&self) -> Vec<String> {
+        let mut closure: Vec<String> =
+            self.plan.repositories.iter().map(|repo| repo.id.clone()).collect();
+        closure.sort();
+        closure
+    }
+}
+
+pub(crate) fn io_error(context: impl Into<String>, error: impl std::fmt::Display) -> PrepareError {
     PrepareError::Io {
         context: context.into(),
         error: error.to_string(),
@@ -351,7 +385,7 @@ impl PreparationState {
 
     /// Replace `key`'s publication: written beside, synced, then renamed
     /// over the record, so a reader sees the previous or the new one whole.
-    fn publish(&self, publication: &Publication) -> Result<(), PrepareError> {
+    pub(crate) fn publish(&self, publication: &Publication) -> Result<(), PrepareError> {
         write_json_atomically(&self.publication_path(&publication.key), publication)
     }
 
@@ -422,7 +456,12 @@ pub fn shipped_backend(
     state: &PreparationState,
     mode: CacheMode,
 ) -> Result<StoreBackend, PrepareError> {
-    let store = state.backend_store(mode);
+    shipped_backend_at(&state.backend_store(mode), mode)
+}
+
+/// The shipped backend of `mode` over the store directory `store`.
+pub fn shipped_backend_at(store: &Path, mode: CacheMode) -> Result<StoreBackend, PrepareError> {
+    let store = store.to_path_buf();
     Ok(match mode {
         CacheMode::WholeWorkspace => StoreBackend::default_backend(store)?,
         CacheMode::Composable => {
@@ -526,17 +565,45 @@ pub struct PreparationRequest<'a> {
 
 /// Prepares the named starting points of one tenant on one executor.
 pub struct Preparer {
-    state: PreparationState,
-    materializer: ProjectMaterializerPreparer,
-    backend: Box<dyn CacheBackend>,
-    views: SessionViewStore,
-    tenant: String,
+    pub(crate) state: PreparationState,
+    pub(crate) materializer: ProjectMaterializerPreparer,
+    pub(crate) backend: Box<dyn CacheBackend>,
+    pub(crate) views: SessionViewStore,
+    pub(crate) tenant: String,
+    pub(crate) session_backends: Option<Box<dyn SessionCacheBackends>>,
+}
+
+/// Opens a backend over a session's own cache store
+/// (`<session-root>/.ah-cache/`), into which a session's cache artifact is
+/// imported (`specs/Named-Starting-Points.md` § "A contracted session").
+/// It must be the same backend (name, version, mode) as the preparer's.
+pub trait SessionCacheBackends: Send + Sync {
+    /// A backend over the store directory `store` (created, empty).
+    fn open(&self, store: &Path) -> Result<Box<dyn CacheBackend>, PrepareError>;
+}
+
+/// The shipped backends ([`shipped_backend_at`]) of one mode.
+#[derive(Clone, Copy, Debug)]
+pub struct ShippedSessionBackends(pub CacheMode);
+
+impl SessionCacheBackends for ShippedSessionBackends {
+    fn open(&self, store: &Path) -> Result<Box<dyn CacheBackend>, PrepareError> {
+        Ok(Box::new(shipped_backend_at(store, self.0)?))
+    }
 }
 
 impl Preparer {
     /// A preparer for `tenant` over `state`, materializing with
     /// `materializer`, producing with `backend` and publishing baselines in
     /// `views` (whose state directory is normally [`PreparationState::views_dir`]).
+    ///
+    /// The preparation state directory and the materializer's cache and
+    /// state are registered with `views` as private paths, hidden from every
+    /// hosted (`enforced`) session: they hold every repository of the
+    /// workspace and everything built from them. A session's cache store is
+    /// opened with the shipped backend of the backend's mode
+    /// ([`Self::with_session_backends`] replaces it for a backend from
+    /// another project).
     pub fn new(
         state: PreparationState,
         materializer: ProjectMaterializerPreparer,
@@ -544,13 +611,29 @@ impl Preparer {
         views: SessionViewStore,
         tenant: impl Into<String>,
     ) -> Self {
+        let dirs = materializer.dirs().clone();
+        let views =
+            views.with_private_paths([state.root().to_path_buf(), dirs.cache_dir, dirs.state_dir]);
         Self {
             state,
             materializer,
             backend,
             views,
             tenant: tenant.into(),
+            session_backends: None,
         }
+    }
+
+    /// Open sessions' cache stores with `backends` instead of the shipped
+    /// backend of the preparer's mode.
+    pub fn with_session_backends(mut self, backends: Box<dyn SessionCacheBackends>) -> Self {
+        self.session_backends = Some(backends);
+        self
+    }
+
+    /// The tenant it prepares for.
+    pub fn tenant(&self) -> &str {
+        &self.tenant
     }
 
     /// The state.
@@ -694,12 +777,12 @@ impl Preparer {
         let built_before = self.views.has_baseline(&baseline_id)?;
         if !built_before {
             self.discard_unrecorded_roots(key)?;
-            self.materialize(definition, snapshot, &root).await?;
+            self.materialize(&definition.selection, snapshot, &root).await?;
         }
 
         // Produce from the materialized sources, before the recipe writes
         // into the root: `produce` is deterministic only over its inputs.
-        let (artifact, member_artifacts) = self.produce(&resolution, &described, &root).await?;
+        let (artifact, member_artifacts) = self.produce(descriptor, &described, &root).await?;
         abort_point(STAGE_PRODUCED);
         let artifact = self.complete(artifact, &described, descriptor)?;
         abort_point(STAGE_BEFORE_RECORD);
@@ -722,6 +805,8 @@ impl Preparer {
             member_artifacts,
             backend: backend_record,
             stamp,
+            snapshot_id: Some(snapshot.id.clone()),
+            descriptor: Some(Box::new(descriptor.clone())),
         };
         self.state.publish(&publication)?;
         self.state
@@ -747,7 +832,7 @@ impl Preparer {
     /// Whether the backend knows `identity` (`compatible` of an artifact
     /// with itself answers for any artifact it holds, and refuses one it does
     /// not with `unknown-artifact`).
-    fn backend_holds(&self, identity: &str) -> bool {
+    pub(crate) fn backend_holds(&self, identity: &str) -> bool {
         self.backend
             .compatible(CompatibleParams {
                 left: identity.to_string(),
@@ -756,14 +841,18 @@ impl Preparer {
             .is_ok_and(|answer| answer.compatible)
     }
 
-    async fn materialize(
+    /// Plan `selection`'s dependency closure from `snapshot` without
+    /// materializing anything: the plan request the selection maps to, and
+    /// the materializer's answer. A caller that must refuse a closure wider
+    /// than it asked for checks it here, before
+    /// [`materialize_planned`](Self::materialize_planned) writes anything.
+    pub(crate) async fn plan_selection(
         &self,
-        definition: &StartingPointDefinition,
+        selection: &Selection,
         snapshot: &ResolutionSnapshot,
-        root: &Path,
-    ) -> Result<(), PrepareError> {
+    ) -> Result<PlannedSelection, PrepareError> {
         let catalog = self.materializer.plan(snapshot, &[], None).await?.plan;
-        let request = plan_request(&definition.selection, &catalog)?;
+        let request = plan_request(selection, &catalog)?;
         let planned = self
             .materializer
             .plan_with_paths(
@@ -773,6 +862,22 @@ impl Preparer {
                 request.paths.as_ref(),
             )
             .await?;
+        Ok(PlannedSelection {
+            request,
+            plan: planned.plan,
+        })
+    }
+
+    /// Materialize a planned selection from `snapshot` (the snapshot it was
+    /// planned from) into `root`; returns the closure's repository ids,
+    /// sorted.
+    pub(crate) async fn materialize_planned(
+        &self,
+        planned: &PlannedSelection,
+        snapshot: &ResolutionSnapshot,
+        root: &Path,
+    ) -> Result<Vec<String>, PrepareError> {
+        let request = &planned.request;
         let authorized = self.materializer.authorize(
             &planned.plan,
             snapshot,
@@ -783,17 +888,28 @@ impl Preparer {
         )?;
         let key = InvocationKey::derived(authorized.digest(), root);
         self.materializer.materialize(&authorized, &key, None).await?;
-        Ok(())
+        Ok(planned.closure())
+    }
+
+    /// Materialize `selection`'s closure from `snapshot` into `root`;
+    /// returns the closure's repository ids, sorted.
+    pub(crate) async fn materialize(
+        &self,
+        selection: &Selection,
+        snapshot: &ResolutionSnapshot,
+        root: &Path,
+    ) -> Result<Vec<String>, PrepareError> {
+        let planned = self.plan_selection(selection, snapshot).await?;
+        self.materialize_planned(&planned, snapshot, root).await
     }
 
     /// The selection's artifact, and for a composable backend each member's.
-    async fn produce(
+    pub(crate) async fn produce(
         &self,
-        resolution: &NamedStartingPointResolution,
+        descriptor: &WorkspaceStartingPointDescriptor,
         described: &BackendDescription,
         root: &Path,
     ) -> Result<(Artifact, BTreeMap<String, String>), PrepareError> {
-        let descriptor = &resolution.descriptor;
         let members: BTreeMap<String, Member> = descriptor
             .inputs
             .closure
@@ -887,7 +1003,7 @@ impl Preparer {
 
     /// Check `artifact` against the descriptor: it covers exactly the
     /// closure at the descriptor's revisions and paths.
-    fn complete(
+    pub(crate) fn complete(
         &self,
         artifact: Artifact,
         described: &BackendDescription,
@@ -915,7 +1031,7 @@ impl Preparer {
     }
 
     /// Register `artifact` and, for a combined one, each of its parts.
-    fn register(
+    pub(crate) fn register(
         &self,
         starting_point: &str,
         described: &BackendDescription,
@@ -932,7 +1048,7 @@ impl Preparer {
     /// Remove `key`'s materialized roots that no baseline record owns: a
     /// crashed attempt's. Only directories this preparer names for the key
     /// (`<key>-…` below `roots/`) are touched, under the key's lock.
-    fn discard_unrecorded_roots(&self, key: &UpdaterKey) -> Result<(), PrepareError> {
+    pub(crate) fn discard_unrecorded_roots(&self, key: &UpdaterKey) -> Result<(), PrepareError> {
         let prefix = format!("nsp-{}-", key.digest());
         let dir = self.state.roots_dir();
         let entries = std::fs::read_dir(&dir)
@@ -957,7 +1073,11 @@ impl Preparer {
 
     /// Release the key's earlier baselines that no session instance uses,
     /// and their roots. One still in use is kept and retried on a later pass.
-    fn retire_replaced(&self, key: &UpdaterKey, current: &str) -> Result<(), PrepareError> {
+    pub(crate) fn retire_replaced(
+        &self,
+        key: &UpdaterKey,
+        current: &str,
+    ) -> Result<(), PrepareError> {
         let prefix = format!("nsp-{}-", key.digest());
         let retire: Vec<String> = self
             .views
@@ -978,7 +1098,7 @@ impl Preparer {
 }
 
 /// A combined artifact's part as an artifact of its own (a leaf).
-fn leaf(part: &ArtifactPart) -> Artifact {
+pub(crate) fn leaf(part: &ArtifactPart) -> Artifact {
     Artifact {
         identity: part.identity.clone(),
         members: part.members.clone(),
@@ -1015,6 +1135,19 @@ fn member_index_digest(
     .map_err(|error| PrepareError::Invalid(format!("member inputs: {error}")))
 }
 
+/// A backend `produce`'s configuration and toolchain.
+pub type ProduceInputs = (Map<String, Value>, BTreeMap<String, String>);
+
+/// The configuration and toolchain the preparer passes to the backend's
+/// `produce` for `descriptor` (the recipe's commands and environment; the
+/// definition's toolchain plus the host platform), so a caller can produce
+/// the same artifact in another backend.
+pub fn produce_inputs(
+    descriptor: &WorkspaceStartingPointDescriptor,
+) -> Result<ProduceInputs, PrepareError> {
+    Ok((configuration_of(descriptor)?, toolchain_of(descriptor)))
+}
+
 /// The configuration passed to the backend: the recipe's commands and
 /// environment, uninterpreted.
 fn configuration_of(
@@ -1049,7 +1182,7 @@ fn toolchain_of(descriptor: &WorkspaceStartingPointDescriptor) -> BTreeMap<Strin
 
 /// The baseline id of `key` for a descriptor and backend: `nsp-<key>-<inputs>`,
 /// so a key's baselines are recognizable and an input change is a new one.
-fn baseline_id(
+pub(crate) fn baseline_id(
     key: &UpdaterKey,
     cache_key: &str,
     backend: &RecordedBackend,
@@ -1068,7 +1201,7 @@ fn baseline_id(
 
 /// Remove a directory this preparer created (never following a symbolic
 /// link out of it); one already gone is fine.
-fn remove_tree(path: &Path) -> Result<(), PrepareError> {
+pub(crate) fn remove_tree(path: &Path) -> Result<(), PrepareError> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(format!("inspect {}", path.display()), error)),
