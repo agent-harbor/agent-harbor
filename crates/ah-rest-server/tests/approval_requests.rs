@@ -2922,3 +2922,802 @@ async fn site_pack_version_needs_a_person_and_is_bound_to_its_hash() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// Site packs leaving the workspace (SITE-AREQ2, milestone SP2 of
+// `milestones/2026-11-17-Site-Packs.milestones.org`): promotion to the
+// organization's set under `org.change`, publication outward under
+// `publication.approve`. The gates run over the real `LoginRequestStore`; a
+// person's decision goes through the real decision handler. The outward
+// target is a local recording fake: nothing contacts a Marketplace.
+
+mod site_pack_promotion_support {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use ah_extensions::site_pack_promotion::{
+        CapturedSitePacks, SitePackPublication, SitePackPublisher,
+    };
+    use ah_rest_server::handlers::site_pack_approvals::{SitePackChange, SitePackChangeRefusal};
+
+    /// The workspace's own pack, as an agent wrote it under `tools/`: generic
+    /// `*.example` hosts, no real site.
+    pub fn write_workspace_pack(workspace: &Path, version: &str, script: &str) -> PathBuf {
+        let dir = workspace.join("tools/shop-tools");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("fixtures/shop")).unwrap();
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!(
+                r#"name = "shop-tools"
+version = "{version}"
+description = "Site tools for the example shop, written by an agent."
+
+[[site_packs]]
+name = "shop"
+class = "dealer-shop"
+domains = ["shop.example"]
+login = "interactive"
+terms_posture = "allows-reading"
+fixtures = ["fixtures/shop"]
+health_check = {{ script = "search", url = "https://shop.example/" }}
+
+[[site_packs.scripts]]
+name = "search"
+path = "scripts/search.js"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("scripts/search.js"), script).unwrap();
+        std::fs::write(dir.join("fixtures/shop/search.html"), "<p>results</p>").unwrap();
+        dir
+    }
+
+    /// What the fake Marketplace received: the version identity and the
+    /// payload bytes.
+    pub type Received = (String, BTreeMap<String, Vec<u8>>);
+
+    /// A local Marketplace stand-in that records every publication.
+    #[derive(Default)]
+    pub struct FakeMarketplace {
+        pub received: Mutex<Vec<Received>>,
+    }
+
+    impl FakeMarketplace {
+        pub fn received(&self) -> Vec<Received> {
+            self.received.lock().unwrap().clone()
+        }
+    }
+
+    impl SitePackPublisher for FakeMarketplace {
+        fn target(&self) -> String {
+            "fake-marketplace:market.example".to_string()
+        }
+
+        fn publish(&self, captured: &CapturedSitePacks) -> anyhow::Result<SitePackPublication> {
+            let identity = captured.identity().to_string();
+            self.received.lock().unwrap().push((identity.clone(), captured.files().clone()));
+            Ok(SitePackPublication {
+                target: self.target(),
+                version_identity: identity,
+                location: None,
+            })
+        }
+    }
+
+    pub fn refusal<T: std::fmt::Debug>(change: SitePackChange<T>) -> SitePackChangeRefusal {
+        match change {
+            SitePackChange::Refused(refusal) => refusal,
+            SitePackChange::Done(done) => panic!("expected a refusal, got {done:?}"),
+        }
+    }
+
+    pub fn done<T>(change: SitePackChange<T>) -> T {
+        match change {
+            SitePackChange::Done(done) => done,
+            SitePackChange::Refused(refusal) => panic!("expected it done, got {refusal}"),
+        }
+    }
+
+    /// A scratch `AH_HOME` (the site-pack audit log and the publisher keys go
+    /// under it); each nextest test is a process of its own.
+    pub fn scratch_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("AH_HOME", home.path());
+        home
+    }
+}
+
+use ah_extensions::PublisherIdentity;
+use ah_extensions::site_pack_promotion::{CapturedSitePacks, OrgSitePackSet};
+use ah_rest_server::handlers::site_pack_approvals::{
+    SITE_PACK_UNAPPROVED, SITE_PACK_UNREVIEWED, SITE_PACK_VERSION_CONFLICT, promote_site_packs,
+    publish_site_packs,
+};
+use site_pack_promotion_support::{
+    FakeMarketplace, done, refusal, scratch_home, write_workspace_pack,
+};
+
+impl Harness {
+    /// A person holding exactly `grants` approves request `id`.
+    async fn person_with_grants_approves(&self, grants: &[RequestCategory], id: &str) {
+        self.person_holds(grants);
+        let decided = self
+            .decide(&Caller::Person("person-1"), id, approve(None))
+            .await
+            .unwrap_or_else(|error| panic!("a person holding {grants:?} approves {id}: {error:?}"));
+        assert_eq!(decided.status, LoginStatus::Completed);
+    }
+
+    /// Promote `captured` to `set`, approving the promotion as a person
+    /// holding `org.change` when the gate asks for it.
+    async fn promote_approved(
+        &self,
+        captured: &CapturedSitePacks,
+        set: &OrgSitePackSet,
+    ) -> ah_extensions::site_pack_promotion::SitePackPromotion {
+        let db = self.state.db.as_ref();
+        let publisher = org_publisher();
+        let change = promote_site_packs(db, &self.tenant, captured, set, &publisher, "session:s1")
+            .await
+            .expect("promote");
+        if let ah_rest_server::handlers::site_pack_approvals::SitePackChange::Refused(refused) =
+            change
+        {
+            for id in &refused.requests {
+                self.person_with_grants_approves(&[RequestCategory::OrgChange], id).await;
+            }
+        }
+        done(
+            promote_site_packs(db, &self.tenant, captured, set, &publisher, "session:s1")
+                .await
+                .expect("promote after the approval"),
+        )
+    }
+}
+
+/// The organization's signing identity: one key for the account, as a real
+/// organization has (the registry refuses to re-key an account).
+fn org_publisher() -> PublisherIdentity {
+    PublisherIdentity::from_seed("org", [7; 32])
+}
+
+fn detail_of(request: &ApprovalRequest, label: &str) -> Option<String> {
+    request.step.details.iter().find(|d| d.label == label).map(|d| d.value.clone())
+}
+
+/// Promotion of an unreviewed workspace pack is refused, and raises one
+/// `org.change` request for its exact version; a person's approval of the
+/// pack's *run* does not count as the review; after a person holding
+/// `org.change` approves the promotion, the pack is in the organization's
+/// set with its version history (its hash, the request and the approver).
+#[tokio::test]
+async fn workspace_pack_promotion_needs_review() {
+    use ah_rest_server::handlers::site_pack_approvals::{
+        SitePackApproval, site_pack_approval, site_pack_subject,
+    };
+    let mut log = FailureLog::new("approval-requests", "workspace-pack-promotion");
+    let _home = scratch_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let harness = Harness::new().await;
+    let db = harness.state.db.as_ref();
+    let src = write_workspace_pack(workspace.path(), "1.0.0", "return 'listings';\n");
+    let captured = CapturedSitePacks::capture(&src).expect("capture");
+    let pack = &captured.packs()[0];
+    let set = OrgSitePackSet::for_workspace(workspace.path());
+    let publisher = org_publisher();
+
+    // Unreviewed: refused, one request raised, nothing written.
+    let first = refusal(
+        promote_site_packs(
+            db,
+            &harness.tenant,
+            &captured,
+            &set,
+            &publisher,
+            "session:s1",
+        )
+        .await
+        .expect("promote"),
+    );
+    log.record(format_args!("first={first:?}"));
+    assert_eq!(first.code, SITE_PACK_UNAPPROVED);
+    assert_eq!(first.requests.len(), 1, "one request per pack");
+    let request_id = first.requests[0].clone();
+    assert!(
+        set.registry().versions("shop-tools").is_empty(),
+        "nothing in the set"
+    );
+    assert!(set.history("shop-tools").unwrap().is_empty());
+
+    let request = harness.get(&Caller::Person("person-1"), &request_id).await.expect("get");
+    assert_eq!(request.category, "org.change");
+    assert_eq!(request.step.kind, ApprovalStepKind::SitePackPromotion);
+    assert_eq!(detail_of(&request, "packHash"), Some(pack.hash.clone()));
+    assert_eq!(
+        detail_of(&request, "extension"),
+        Some(captured.identity().to_string())
+    );
+    assert_eq!(detail_of(&request, "orgSet"), Some(set.label()));
+
+    // A person approving the pack's run in this workspace has not reviewed it
+    // for the organization: the promotion still waits, on the same request.
+    let subject = site_pack_subject(&captured, pack);
+    let SitePackApproval::Raised { request_id: run_id } =
+        site_pack_approval(db, &harness.tenant, &subject, "session:s1")
+            .await
+            .expect("run gate")
+    else {
+        panic!("the run gate raises its own request");
+    };
+    harness
+        .person_with_grants_approves(&[RequestCategory::OrgChange], &run_id)
+        .await;
+    let still = refusal(
+        promote_site_packs(
+            db,
+            &harness.tenant,
+            &captured,
+            &set,
+            &publisher,
+            "session:s1",
+        )
+        .await
+        .expect("promote"),
+    );
+    assert_eq!(still.code, SITE_PACK_UNAPPROVED);
+    assert_eq!(
+        still.requests,
+        vec![request_id.clone()],
+        "the pending request is reused"
+    );
+    assert!(set.registry().versions("shop-tools").is_empty());
+
+    // A person holding org.change approves the promotion: the pack is in the
+    // organization's set, with its version history.
+    harness
+        .person_with_grants_approves(&[RequestCategory::OrgChange], &request_id)
+        .await;
+    let promotion = done(
+        promote_site_packs(
+            db,
+            &harness.tenant,
+            &captured,
+            &set,
+            &publisher,
+            "session:s1",
+        )
+        .await
+        .expect("promote"),
+    );
+    log.record(format_args!("promotion={promotion:?}"));
+    assert!(!promotion.already_present);
+    assert_eq!(
+        set.registry().versions("shop-tools"),
+        vec!["1.0.0".to_string()]
+    );
+    let verified = set.registry().verify("shop-tools", "1.0.0").expect("the set's copy verifies");
+    assert_eq!(verified.identity(), &captured.identity());
+    let history = set.history("shop-tools").unwrap();
+    assert_eq!(history, promotion.history);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].pack, "shop");
+    assert_eq!(history[0].pack_hash, pack.hash);
+    assert_eq!(history[0].approval_request, request_id);
+    assert_eq!(history[0].approved_by, "person-1");
+    assert_eq!(history[0].promoted_by, "session:s1");
+
+    // The promotion is audited.
+    let audit = std::fs::read_to_string(ah_extensions::site_pack::site_pack_audit_log_path())
+        .expect("the site-pack audit log");
+    log.record(format_args!("audit={audit}"));
+    assert!(audit.contains("\"promotion_refused\"") && audit.contains("\"promoted\""));
+}
+
+/// Publishing a pack outward is refused until its exact version is reviewed
+/// (promoted with a person's `org.change` approval), then raises a
+/// `publication.approve` request and sends nothing until a person holding that
+/// grant approves it; the target then receives exactly the bytes the approved
+/// hash covers.
+#[tokio::test]
+async fn pack_publish_needs_publication_approve() {
+    use ah_extensions::site_pack::site_pack_hash;
+    let mut log = FailureLog::new("approval-requests", "pack-publish");
+    let _home = scratch_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let harness = Harness::new().await;
+    let db = harness.state.db.as_ref();
+    let src = write_workspace_pack(workspace.path(), "1.0.0", "return 'listings';\n");
+    let captured = CapturedSitePacks::capture(&src).expect("capture");
+    let set = OrgSitePackSet::for_workspace(workspace.path());
+    let market = FakeMarketplace::default();
+
+    // Not reviewed: refused, no publication request, nothing sent.
+    let unreviewed = refusal(
+        publish_site_packs(db, &harness.tenant, &captured, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    log.record(format_args!("unreviewed={unreviewed:?}"));
+    assert_eq!(unreviewed.code, SITE_PACK_UNREVIEWED);
+    assert!(unreviewed.requests.is_empty());
+    assert!(market.received().is_empty());
+
+    harness.promote_approved(&captured, &set).await;
+
+    // Reviewed, not approved for publication: one publication.approve
+    // request, nothing sent; asking again reuses it.
+    let waiting = refusal(
+        publish_site_packs(db, &harness.tenant, &captured, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    log.record(format_args!("waiting={waiting:?}"));
+    assert_eq!(waiting.code, SITE_PACK_UNAPPROVED);
+    assert_eq!(waiting.requests.len(), 1);
+    let request_id = waiting.requests[0].clone();
+    let request = harness.get(&Caller::Person("person-1"), &request_id).await.expect("get");
+    assert_eq!(request.category, "publication.approve");
+    assert_eq!(request.step.kind, ApprovalStepKind::SitePackPublication);
+    assert_eq!(
+        detail_of(&request, "target"),
+        Some("fake-marketplace:market.example".to_string())
+    );
+    let approved_hash = detail_of(&request, "packHash").expect("the request names the hash");
+    assert!(
+        market.received().is_empty(),
+        "nothing is sent before the approval"
+    );
+    let again = refusal(
+        publish_site_packs(db, &harness.tenant, &captured, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    assert_eq!(again.requests, vec![request_id.clone()]);
+    assert!(market.received().is_empty());
+
+    // A person holding publication.approve approves: the target receives the
+    // approved bytes, once.
+    harness
+        .person_with_grants_approves(&[RequestCategory::PublicationApprove], &request_id)
+        .await;
+    let publication = done(
+        publish_site_packs(db, &harness.tenant, &captured, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    log.record(format_args!("publication={publication:?}"));
+    let received = market.received();
+    assert_eq!(received.len(), 1);
+    let (identity, files) = &received[0];
+    assert_eq!(identity, &captured.identity().to_string());
+    assert_eq!(publication.version_identity, *identity);
+    let pack = &captured.packs()[0].pack;
+    assert_eq!(
+        site_pack_hash("shop-tools", "1.0.0", pack, files).expect("hash of the sent bytes"),
+        approved_hash,
+        "the bytes sent are the bytes the person approved"
+    );
+}
+
+/// Only a person decides a promotion or a publication, and only with that
+/// purpose's own grant: an agent's credential, a person whose JWT carries the
+/// agent role, and a person holding only the other grant are refused; no
+/// caller can raise either kind through `POST /api/v1/approval-requests`.
+#[tokio::test]
+async fn site_pack_promotion_and_publication_need_a_person_with_their_own_grant() {
+    let mut log = FailureLog::new("approval-requests", "site-pack-person-only");
+    let _home = scratch_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let harness = Harness::new().await;
+    let db = harness.state.db.as_ref();
+    let src = write_workspace_pack(workspace.path(), "1.0.0", "return 'listings';\n");
+    let captured = CapturedSitePacks::capture(&src).expect("capture");
+    let set = OrgSitePackSet::for_workspace(workspace.path());
+    let publisher = org_publisher();
+    let market = FakeMarketplace::default();
+
+    let promotion = refusal(
+        promote_site_packs(
+            db,
+            &harness.tenant,
+            &captured,
+            &set,
+            &publisher,
+            "session:s1",
+        )
+        .await
+        .expect("promote"),
+    )
+    .requests[0]
+        .clone();
+    let refused_by = |id: &str, grants: &[RequestCategory], caller: Caller| {
+        harness.person_holds(grants);
+        let id = id.to_string();
+        let harness = &harness;
+        async move { harness.decide(&caller, &id, approve(None)).await }
+    };
+
+    for (caller, label) in [
+        (Caller::Agent(AGENT_TASK), "an agent"),
+        (Caller::PersonWithAgentRole("bot-1"), "an agent-role JWT"),
+    ] {
+        let decided = refused_by(&promotion, &[RequestCategory::OrgChange], caller).await;
+        log.record(format_args!("{label} on the promotion: {decided:?}"));
+        assert!(
+            matches!(
+                decided,
+                Err(ServerError::NotFound(_) | ServerError::Forbidden(_))
+            ),
+            "{label} cannot approve a promotion: {decided:?}"
+        );
+    }
+    let wrong = refused_by(
+        &promotion,
+        &[
+            RequestCategory::PublicationApprove,
+            RequestCategory::SpendApprove,
+            RequestCategory::LegalApprove,
+        ],
+        Caller::Person("person-2"),
+    )
+    .await;
+    assert!(
+        matches!(&wrong, Err(ServerError::Forbidden(message)) if message.contains("org.change")),
+        "publication.approve does not promote into the organization's set: {wrong:?}"
+    );
+    assert!(set.registry().versions("shop-tools").is_empty());
+
+    harness
+        .person_with_grants_approves(&[RequestCategory::OrgChange], &promotion)
+        .await;
+    done(
+        promote_site_packs(
+            db,
+            &harness.tenant,
+            &captured,
+            &set,
+            &publisher,
+            "session:s1",
+        )
+        .await
+        .expect("promote"),
+    );
+    let publication = refusal(
+        publish_site_packs(db, &harness.tenant, &captured, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    )
+    .requests[0]
+        .clone();
+    for (caller, label) in [
+        (Caller::Agent(AGENT_TASK), "an agent"),
+        (Caller::PersonWithAgentRole("bot-1"), "an agent-role JWT"),
+    ] {
+        let decided =
+            refused_by(&publication, &[RequestCategory::PublicationApprove], caller).await;
+        log.record(format_args!("{label} on the publication: {decided:?}"));
+        assert!(
+            matches!(
+                decided,
+                Err(ServerError::NotFound(_) | ServerError::Forbidden(_))
+            ),
+            "{label} cannot approve a publication: {decided:?}"
+        );
+    }
+    let wrong = refused_by(
+        &publication,
+        &[RequestCategory::OrgChange],
+        Caller::Person("person-2"),
+    )
+    .await;
+    assert!(
+        matches!(&wrong, Err(ServerError::Forbidden(message)) if message.contains("publication.approve")),
+        "org.change does not publish outward: {wrong:?}"
+    );
+    assert!(
+        market.received().is_empty(),
+        "nothing sent after refused decisions"
+    );
+
+    // Neither kind can be raised through REST, under any category.
+    for kind in [
+        ApprovalStepKind::SitePackPromotion,
+        ApprovalStepKind::SitePackPublication,
+    ] {
+        for category in ["publication.approve", "spend.approve", "org.change"] {
+            let mut forged = request_for(
+                ApprovalStep {
+                    kind,
+                    summary: "publish the shop pack".into(),
+                    counterparty: None,
+                    template: None,
+                    template_fields: None,
+                    rendered_from_template: false,
+                    text: None,
+                    details: vec![ApprovalDetail {
+                        label: "packHash".into(),
+                        value: "hash-forged".into(),
+                    }],
+                    site: None,
+                    amount_minor: None,
+                    currency: None,
+                },
+                None,
+            );
+            forged.category = category.to_string();
+            let raised = harness.agent_raises(forged).await;
+            assert!(
+                matches!(raised, Err(ServerError::BadRequest(_))),
+                "no caller raises a {kind:?} request ({category}): {raised:?}"
+            );
+        }
+    }
+}
+
+/// A changed pack is a new version: neither its promotion nor its publication
+/// is covered by the approvals of the version before it, and the same
+/// Extension version with other bytes cannot replace the one in the set.
+#[tokio::test]
+async fn changed_pack_needs_promotion_and_publication_approval_again() {
+    let mut log = FailureLog::new("approval-requests", "changed-pack");
+    let _home = scratch_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let harness = Harness::new().await;
+    let db = harness.state.db.as_ref();
+    let set = OrgSitePackSet::for_workspace(workspace.path());
+    let publisher = org_publisher();
+    let market = FakeMarketplace::default();
+
+    let src = write_workspace_pack(workspace.path(), "1.0.0", "return 'listings';\n");
+    let first = CapturedSitePacks::capture(&src).expect("capture");
+    harness.promote_approved(&first, &set).await;
+    let id = refusal(
+        publish_site_packs(db, &harness.tenant, &first, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    )
+    .requests[0]
+        .clone();
+    harness
+        .person_with_grants_approves(&[RequestCategory::PublicationApprove], &id)
+        .await;
+    done(
+        publish_site_packs(db, &harness.tenant, &first, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    assert_eq!(market.received().len(), 1);
+
+    // The same version with a changed script: refused before any request,
+    // since the set's 1.0.0 never changes.
+    write_workspace_pack(workspace.path(), "1.0.0", "return 'listings and bids';\n");
+    let same_version = CapturedSitePacks::capture(&src).expect("capture");
+    assert_ne!(same_version.packs()[0].hash, first.packs()[0].hash);
+    let conflict = refusal(
+        promote_site_packs(
+            db,
+            &harness.tenant,
+            &same_version,
+            &set,
+            &publisher,
+            "session:s1",
+        )
+        .await
+        .expect("promote"),
+    );
+    log.record(format_args!("conflict={conflict:?}"));
+    assert_eq!(conflict.code, SITE_PACK_VERSION_CONFLICT);
+    assert!(conflict.requests.is_empty());
+    let unreviewed = refusal(
+        publish_site_packs(
+            db,
+            &harness.tenant,
+            &same_version,
+            &set,
+            &market,
+            "session:s1",
+        )
+        .await
+        .expect("publish"),
+    );
+    assert_eq!(unreviewed.code, SITE_PACK_UNREVIEWED);
+
+    // A new version: its promotion waits on a new request, then its
+    // publication on another.
+    write_workspace_pack(workspace.path(), "1.1.0", "return 'listings and bids';\n");
+    let second = CapturedSitePacks::capture(&src).expect("capture");
+    let promotion = refusal(
+        promote_site_packs(db, &harness.tenant, &second, &set, &publisher, "session:s1")
+            .await
+            .expect("promote"),
+    );
+    log.record(format_args!("second promotion={promotion:?}"));
+    assert_eq!(promotion.code, SITE_PACK_UNAPPROVED);
+    assert_eq!(
+        set.registry().versions("shop-tools"),
+        vec!["1.0.0".to_string()]
+    );
+    harness
+        .person_with_grants_approves(&[RequestCategory::OrgChange], &promotion.requests[0])
+        .await;
+    done(
+        promote_site_packs(db, &harness.tenant, &second, &set, &publisher, "session:s1")
+            .await
+            .expect("promote"),
+    );
+    let publication = refusal(
+        publish_site_packs(db, &harness.tenant, &second, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    log.record(format_args!("second publication={publication:?}"));
+    assert_eq!(publication.code, SITE_PACK_UNAPPROVED);
+    assert_ne!(
+        publication.requests,
+        vec![id],
+        "a new request for the new version"
+    );
+    assert_eq!(
+        market.received().len(),
+        1,
+        "the new version is not sent yet"
+    );
+    harness
+        .person_with_grants_approves(
+            &[RequestCategory::PublicationApprove],
+            &publication.requests[0],
+        )
+        .await;
+    done(
+        publish_site_packs(db, &harness.tenant, &second, &set, &market, "session:s1")
+            .await
+            .expect("publish"),
+    );
+    let received = market.received();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[1].0, second.identity().to_string());
+}
+
+/// The organization's set keeps every promoted version: a later version adds
+/// its own record and artifact and leaves the earlier ones (their hashes,
+/// their approvals, their bytes) as they were; a rejected version is not in
+/// the history.
+#[tokio::test]
+async fn org_set_history_keeps_earlier_versions() {
+    let mut log = FailureLog::new("approval-requests", "org-set-history");
+    let _home = scratch_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let harness = Harness::new().await;
+    let db = harness.state.db.as_ref();
+    let set = OrgSitePackSet::for_workspace(workspace.path());
+    let publisher = org_publisher();
+
+    let src = write_workspace_pack(workspace.path(), "1.0.0", "return 1;\n");
+    let first = CapturedSitePacks::capture(&src).expect("capture");
+    let after_first = harness.promote_approved(&first, &set).await.history;
+    write_workspace_pack(workspace.path(), "1.1.0", "return 2;\n");
+    let second = CapturedSitePacks::capture(&src).expect("capture");
+    harness.promote_approved(&second, &set).await;
+
+    // A third version a person rejects stays out of the set and the history.
+    write_workspace_pack(workspace.path(), "1.2.0", "return 3;\n");
+    let third = CapturedSitePacks::capture(&src).expect("capture");
+    let pending = refusal(
+        promote_site_packs(db, &harness.tenant, &third, &set, &publisher, "session:s1")
+            .await
+            .expect("promote"),
+    );
+    harness.person_holds(&[RequestCategory::OrgChange]);
+    harness
+        .decide(
+            &Caller::Person("person-1"),
+            &pending.requests[0],
+            ApprovalDecisionRequest {
+                decision: ApprovalVerdict::Reject,
+                edited_text: None,
+                reason: Some("the script bids".into()),
+            },
+        )
+        .await
+        .expect("reject");
+    let rejected = refusal(
+        promote_site_packs(db, &harness.tenant, &third, &set, &publisher, "session:s1")
+            .await
+            .expect("promote"),
+    );
+    log.record(format_args!("rejected={rejected:?}"));
+    assert!(
+        rejected.message.contains("rejected by person-1"),
+        "{}",
+        rejected.message
+    );
+    assert_eq!(
+        rejected.requests, pending.requests,
+        "no new request for a rejected version"
+    );
+
+    let history = set.history("shop-tools").unwrap();
+    log.record(format_args!("history={history:#?}"));
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history[0], after_first[0],
+        "the first version's record is unchanged"
+    );
+    assert_eq!(history[0].pack_hash, first.packs()[0].hash);
+    assert_eq!(history[1].pack_hash, second.packs()[0].hash);
+    assert_ne!(history[0].approval_request, history[1].approval_request);
+    assert_eq!(
+        set.registry().versions("shop-tools"),
+        vec!["1.0.0".to_string(), "1.1.0".to_string()]
+    );
+    for (version, captured) in [("1.0.0", &first), ("1.1.0", &second)] {
+        let verified = set.registry().verify("shop-tools", version).expect("verifies");
+        assert_eq!(verified.identity(), &captured.identity());
+    }
+}
+
+/// `POST /api/v1/extras/publish` takes an Extension declaring site packs
+/// through the same gates: outward it is refused until reviewed and approved
+/// and the registry receives nothing; the generic publish never writes it.
+#[tokio::test]
+async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
+    use ah_rest_api_contract::PublishExtraRequest;
+    use ah_rest_server::handlers::extras::publish_extra;
+    let mut log = FailureLog::new("approval-requests", "rest-publish-site-pack");
+    let home = scratch_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let harness = Harness::new().await;
+    let src = write_workspace_pack(workspace.path(), "1.0.0", "return 'listings';\n");
+    let market = home.path().join("market");
+
+    let outward = publish_extra(
+        Extension(harness.tenant.clone()),
+        Extension(Caller::Agent(AGENT_TASK).principal()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        Caller::Agent(AGENT_TASK).sdk(),
+        State(harness.state.clone()),
+        Json(PublishExtraRequest {
+            path: src.display().to_string(),
+            requester: "person-1".into(),
+            org_internal: false,
+            marketplace: Some(market.display().to_string()),
+        }),
+    )
+    .await;
+    log.record(format_args!(
+        "outward={:?}",
+        outward.as_ref().map(|json| &json.0)
+    ));
+    assert!(
+        matches!(&outward, Err(ServerError::Forbidden(message)) if message.contains(SITE_PACK_UNREVIEWED)),
+        "an unreviewed pack is not published: {:?}",
+        outward.as_ref().map(|json| &json.0)
+    );
+    assert!(
+        ah_extensions::Registry::new(&market).versions("shop-tools").is_empty(),
+        "the registry received nothing"
+    );
+
+    // The generic publish primitive refuses a site-pack Extension outright,
+    // whatever grant its requester claims.
+    let org = ah_extensions::OrgContext::solo();
+    let audit = ah_extensions::audit::CollectingAuditSink::new();
+    let refused = ah_extensions::manage::publish_extra(
+        ah_extensions::manage::PublishRequest {
+            path: &src,
+            registry_root: &market,
+            target: ah_extensions::manage::PublishTarget::OrgInternal,
+            requester: "person-1",
+            org: &org,
+            publisher: &org_publisher(),
+        },
+        &audit,
+    );
+    let message = format!("{:#}", refused.expect_err("refused"));
+    assert!(message.contains("site-pack promote"), "{message}");
+    assert_eq!(audit.records().len(), 1, "the refusal is audited");
+    assert!(ah_extensions::Registry::new(&market).versions("shop-tools").is_empty());
+}

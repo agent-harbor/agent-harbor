@@ -688,6 +688,18 @@ impl TuiTestRunner {
         self.vt100_parser.screen()
     }
 
+    /// Resize the terminal the program runs in, as a user resizing their
+    /// window does: the PTY gets the new size (`TIOCSWINSZ`, so the child
+    /// receives `SIGWINCH`) and the parser's screen takes the same size, so
+    /// what the program draws next is parsed at the size it was told.
+    pub fn resize(&mut self, width: u16, height: u16) -> Result<()> {
+        self.session
+            .set_window_size(width, height)
+            .context("Failed to set PTY window size")?;
+        self.vt100_parser.screen_mut().set_size(height, width);
+        Ok(())
+    }
+
     /// Wait for the spawned program to complete
     pub async fn wait(&mut self) -> Result<()> {
         // Try to read any remaining output

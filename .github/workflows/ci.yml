@@ -1917,6 +1917,14 @@ jobs:
       - name: Install a native Windows perl for the vendored OpenSSL build
         uses: ./.github/actions/setup-strawberry-perl
 
+      # A Windows-only compile failure (a Unix-only API used outside a
+      # `#[cfg(unix)]` item) fails here, before the JS install and the WebUI
+      # build, instead of deep inside the installer build. The check shares the
+      # release profile's build-script outputs with that build.
+      - name: Type-check the Windows CLI crates
+        shell: bash
+        run: dev-exec just check-cli-windows-x64
+
       - name: Install JS dependencies
         shell: bash
         run: dev-exec yarn install --immutable

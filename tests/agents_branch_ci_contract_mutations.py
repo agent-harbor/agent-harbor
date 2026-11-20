@@ -51,7 +51,7 @@ FIXTURE_FILES = (
     *sorted(str(path.relative_to(ROOT)) for path in (ROOT / ".github/workflows").glob("*.y*ml")),
     JUSTFILE, WRAPPER, PREREQS, DOC,
     "tests/agents-branch-ci-contract-test",
-    *(f"crates/ah-cli/tests/{suite}.rs" for suite in contract.HOSTED_SUITES + ("sandbox_repository_boundary",)),
+    *(f"crates/ah-cli/tests/{suite}.rs" for suite in dict.fromkeys(contract.HOSTED_SUITES + contract.SANDBOXED_SUITES)),
 )
 
 CI_PR_TRIGGER = "  pull_request:\n    branches:\n      - dev\n\n  # Run the pipeline"

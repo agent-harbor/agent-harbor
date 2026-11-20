@@ -3661,6 +3661,26 @@ export interface ContractLlmPolicy {
   associatedAccount?: string;
 }
 
+/**
+ * The contraction of a session started from a named starting point
+ * (`specs/Named-Starting-Points.md`, "A contracted session"). Empty (nothing
+ * removed, no artifact removed or rebuilt, no reason) for the full selection.
+ */
+export interface ContractContraction {
+  startingPoint: string;
+  /** The artifact the starting point's publication serves */
+  artifact: string;
+  cacheMode: 'composable' | 'whole-workspace';
+  remainingRepositories: string[];
+  removedRepositories?: string[];
+  /** Composable: the removed repositories' own artifacts */
+  removedArtifacts?: string[];
+  /** Whole-workspace: the publication's artifact, rebuilt over the remaining selection */
+  rebuiltArtifacts?: string[];
+  /** Why repositories were removed; present exactly when one is */
+  reason?: string;
+}
+
 /** An admitted execution contract (`sha256:` content-addressed). */
 export interface ExecutionContract {
   schemaVersion: number;
@@ -3686,6 +3706,8 @@ export interface ExecutionContract {
   launchSlot?: { name: string; settings: Record<string, unknown> };
   /** The repository LLM policy it was resolved under (RAR3), when resolved */
   llmPolicy?: ContractLlmPolicy;
+  /** The contraction of a session started from a named starting point */
+  contraction?: ContractContraction;
   policyRevision: string;
 }
 
@@ -9169,6 +9191,8 @@ export interface AccountVaultCredential {
   in_vault: boolean;
   /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
   conflict?: string | null;
+  /** A member of the account's pool (VAR-AREQ3): active, non-reusable, recorded. Absent from an older server. */
+  pool_member?: boolean;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */
@@ -10158,7 +10182,9 @@ export type ApprovalStepKind =
   | 'payment'
   | 'contract'
   | 'captcha'
-  | 'site_pack';
+  | 'site_pack'
+  | 'site_pack_promotion'
+  | 'site_pack_publication';
 
 /** One labelled fact the person needs to judge the step. */
 export interface ApprovalDetail {

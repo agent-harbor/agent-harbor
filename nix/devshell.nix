@@ -441,6 +441,9 @@
             ln -s ${pkgs.pkgsStatic.busybox}/bin/busybox "$out/bin/busybox"
           '')
           pkgs.qemu # qemu-system-*, qemu-img
+          # The guest-session runtime (Batch K2c-2) runs each guest's QEMU in
+          # a network namespace of its own made by `pasta`.
+          pkgs.passt
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring

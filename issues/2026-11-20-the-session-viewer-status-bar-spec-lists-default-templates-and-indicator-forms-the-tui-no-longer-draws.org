@@ -11,17 +11,23 @@
 * Observed
 
   The default templates the TUI draws are, in
-  =StatusView::default_template_text=:
+  =StatusView::default_template_text= (at =c74b46461fb=, after
+  =2e99d64e6e8= and the ux-home merge =5f553e73355=):
 
   #+begin_example
-  NativeLive  {inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {leader}
-  PostRecord  {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {switch} {leader}
-  Activity    {inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {switch} {acp}
+  NativeLive  {inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}
+  PostRecord  {help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}
+  Activity    {inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}
   #+end_example
+
+  (a first reorder, =10f59001134=, had put the indicators in the WebUI
+  card's order; the shortcut widgets, the model and the three groups came
+  with =7f2627d9bd3= to =2e99d64e6e8=, and the tests of the row cite
+  SVSB-AREQ14, which the spec on =agents= does not have)
 
   and the halts and changes read =N halts prevented= and =N changes recorded
   · S MB=, without the shield and the disk-glyph symbols, with the context
-  (=N% ctx=) in the left group. The spec's default-template table at the same
+  (=N% ctx=) in the indicators. The spec's default-template table at the same
   commit says:
 
   #+begin_example
@@ -30,8 +36,8 @@
 
   (and the two others alike), the segment table gives =⛨ N halts prevented=
   and =◳ N changes recorded · S MB=, and the three example rows put the halts
-  first and the context at the right. The spec also lists a =tools= widget
-  that the TUI has no built-in widget for.
+  first and the context at the right. It lists neither the =next=, =new=,
+  =help= and =model= widgets nor the three groups.
 
   The TUI's order is the operator's: commit =10f59001134= (=tui: the session
   viewer's indicators in the WebUI card's order, no halts symbol=) and
@@ -41,8 +47,8 @@
   lives on the unmerged =ux-home-specs= branch, so the spec on =agents= kept
   the old order. The tests of the row that M7 part 2 (=262df82ce67=) added
   asserted the old order and failed from the merge =8d26230d322= on (ten
-  tests of =crates/ah-tui/tests/status_row_account.rs=); they follow the
-  TUI's order now.
+  tests of =crates/ah-tui/tests/status_row_account.rs=); the ux-home work
+  repaired them to the grouped row.
 
 * Expected
 

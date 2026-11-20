@@ -16,6 +16,7 @@ pub mod compositor;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
+pub mod external_focus;
 pub mod follower_updates;
 pub mod frame_pacer;
 pub mod golden;

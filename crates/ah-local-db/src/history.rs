@@ -46,6 +46,8 @@ pub mod fts_store;
 pub mod ingest_spool;
 pub mod migration;
 pub mod open;
+pub mod pg_session_index;
+pub mod pg_store;
 pub mod query;
 pub mod sessions;
 
@@ -56,6 +58,8 @@ pub use fts_store::{
     history_database_path_beside,
 };
 pub use open::{HistoryBackend, open_history_backend};
+pub use pg_session_index::PgSessionIndex;
+pub use pg_store::{CodingSessionGate, NoCodingSessions, PgContentStore};
 pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary, SessionIndexStore};
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so

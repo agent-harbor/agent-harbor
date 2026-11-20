@@ -167,20 +167,28 @@ pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
     if let Some(store) = slot.as_ref() {
         return Ok(Arc::clone(store));
     }
+    // On PostgreSQL the entries live on the history content store's
+    // `conversations` (FSA12, `ah_local_db::history::PgSessionIndex`), which
+    // seals nothing, so no master key is needed there. On a SQLite file they
+    // live in `history.sqlite` (SDS3 cutover step 3).
+    if state.db.backend() == DatabaseBackend::Postgres {
+        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
+        *slot = Some(Arc::clone(&store));
+        return Ok(store);
+    }
     let opened = match EncryptedChatHistoryStore::open_for_session_index(
         state.db.pool().clone(),
         state.chat_history_keys.clone(),
     )
     .await
     {
-        // On a SQLite file the entries live in `history.sqlite` (SDS3
-        // cutover step 3); on PostgreSQL in its `chat_sessions`, as before.
-        Ok(store) => ah_local_db::history::open_history_backend(store).await,
+        Ok(store) => ah_local_db::history::open_history_backend(store)
+            .await
+            .map(ah_local_db::history::HistoryBackend::into_index),
         Err(error) => Err(error),
     };
     match opened {
-        Ok(backend) => {
-            let store: IndexStore = backend.into_index();
+        Ok(store) => {
             *slot = Some(Arc::clone(&store));
             Ok(store)
         }

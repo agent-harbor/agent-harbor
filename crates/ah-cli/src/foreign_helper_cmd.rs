@@ -39,6 +39,8 @@ impl ForeignHelperArgs {
 
 /// Serve `operation`: the table of every operation a helper runs.
 fn dispatch(operation: &str, input: impl std::io::Read, output: impl std::io::Write) -> Result<()> {
+    // The browser-session import is Linux/macOS only (`login_acquisition`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crate::login_acquisition::import as login_import;
     use ah_agents::cursor::{CURSOR_AUTH_READ_OPERATION, CURSOR_AUTH_WRITE_OPERATION, CursorAgent};
     use ah_foreign_helper::serve_typed;
@@ -132,6 +134,7 @@ fn dispatch(operation: &str, input: impl std::io::Read, output: impl std::io::Wr
                 },
             )?
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         login_import::ROOKIE_CHROMIUM_READ_OPERATION => serve_typed(
             input,
             output,
@@ -140,6 +143,7 @@ fn dispatch(operation: &str, input: impl std::io::Read, output: impl std::io::Wr
                     .map_err(|error| format!("{error:#}"))
             },
         )?,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         login_import::VALIDATE_COOKIE_STORE_OPERATION => serve_typed(
             input,
             output,

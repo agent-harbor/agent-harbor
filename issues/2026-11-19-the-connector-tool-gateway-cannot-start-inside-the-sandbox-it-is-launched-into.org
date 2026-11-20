@@ -1,0 +1,68 @@
+#+TITLE: The Connector Tool Gateway cannot start inside the sandbox it is launched into: an installed connector is "not installed" there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-19
+  :observed_in: agent-harbor @ a0390d62f9 + the M7d working tree (`saas-connectors`), Department SaaS Connectors M7d end-to-end test
+  :area: crates/ah-cli/src/extras/gateway.rs (=load_connector=); crates/ah-extensions/src/gateway_launch.rs (=wrap_connector_servers=); the Linux sandbox's hidden state paths
+  :owner: Department SaaS Connectors M3 (the gateway)
+  :END:
+
+* Observed
+
+  =crates/ah-cli/tests/connector_broker_launch.rs= launches =ah claude --with
+  m7d-ledger= in the default (sandboxed) posture with the connector installed
+  in the launch's Extension store (=$AH_HOME/extensions/m7d-ledger=). The
+  launch wraps the connector's stdio server as the spec says:
+
+  #+begin_example
+  "command": ".../ah", "args": ["extensions", "connector-gateway", "--extension", "m7d-ledger", "--session", "<id>", "--", ".../m7d-ledger-server"]
+  #+end_example
+
+  The stand-in agent, playing the MCP client inside the sandbox, starts that
+  command. The gateway exits before answering =initialize=:
+
+  #+begin_example
+  Error: Extension 'm7d-ledger' is not installed
+  #+end_example
+
+  =load_connector= resolves the connector's policy from the installed
+  Extension store (=ah_extensions::store::extensions_store_roots()=), and the
+  sandbox hides that directory from the session. A write-gated call would
+  also need the daemon (=POST /api/v1/proposals=), which the sandbox hides
+  as well unless the launch names its session listener.
+
+  The M7d test therefore falls back to starting the gateway's child command
+  with the same environment (what the gateway would start, since it passes
+  its environment through) and logs which route it took. M7d's claims (what
+  the session holds and what reaches the API) do not depend on the gateway;
+  the gateway's policy is tested outside the sandbox in
+  =crates/ah-cli/tests/connector_gateway_cli.rs=.
+
+* Expected
+
+  specs/Department-SaaS-Connectors.md § "The interceptor": the launch path
+  wraps every connector's declared stdio MCP server in =ah extensions
+  connector-gateway=, "so the agent's MCP route to the connector always
+  passes the policy". The agent starts its MCP servers inside its sandbox,
+  so the gateway must be able to load the connector's policy (and, for a
+  write-gated call, reach the daemon) from there. As observed, an installed
+  connector launched in the default sandbox gets no MCP route at all: the
+  gateway fails closed, which is safe but leaves the connector unusable.
+
+* Options (not taken here)
+
+  - Pass the gateway the policy it enforces at launch (for example a
+    read-only policy file the launch writes beside the MCP configuration, or
+    the manifest path on the command line), so it needs no Extension store.
+  - Or expose the connector's installed directory read-only to the sandbox,
+    and name the daemon's session listener for launches with write-gated
+    connectors, as the SDS endpoint carry does for other host services.
+
+* Related
+
+  - Department SaaS Connectors M7d Implementation Details (the e2e's
+    fallback route).
+  - A built-in connector resolves from the ah-lib tree beside =ah=, which may
+    be visible in the sandbox; this was not checked.

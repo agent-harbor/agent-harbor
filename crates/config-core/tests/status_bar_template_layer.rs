@@ -37,7 +37,8 @@ fn valid_templates_and_drop_order_load() {
          template = \"{halts} {cost} {cost-rate} {spacer} {context} {leader}\"\n\
          template-activity = \"{cost} {spacer} {context} {repo-stats.ci} {cost}\"\n\
          template-native-live = \"\"\n\
-         drop-order = [\"repo-stats.ci\", \"cost-rate\", \"context\"]\n",
+         drop-order = [\"repo-stats.ci\", \"cost-rate\", \"context\"]\n\
+         tiers = { tools = 2, \"repo-stats.ci\" = 3 }\n",
     );
     let resolved = load_all(&user_scope_only(&path), None).expect("resolve");
     assert!(
@@ -51,10 +52,12 @@ fn valid_templates_and_drop_order_load() {
         "{cost} {spacer} {context} {repo-stats.ci} {cost}"
     );
     assert_eq!(section["drop-order"][0], "repo-stats.ci");
+    assert_eq!(section["tiers"]["tools"], 2);
 }
 
-/// A template naming an unknown widget, a second `{spacer}`, text outside
-/// braces, a drop-order entry naming no widget, or a value of the wrong type
+/// A template naming an unknown widget, a third `{spacer}`, text outside
+/// braces, a drop-order entry naming no widget, a tier of a widget that is
+/// not a shortcut or out of 1 to 3, or a value of the wrong type
 /// makes the layer report the key, the file and (for a name) the widget.
 #[test]
 fn a_rejected_template_is_reported_with_its_key_file_and_widget() {
@@ -66,9 +69,9 @@ fn a_rejected_template_is_reported_with_its_key_file_and_widget() {
             "unknown widget `{bogus}`",
         ),
         (
-            "template-post-record = \"{spacer} {halts} {spacer}\"",
+            "template-post-record = \"{spacer} {halts} {spacer} {context} {spacer}\"",
             "tui.status-bar.template-post-record",
-            "`{spacer}` appears twice",
+            "`{spacer}` appears more than twice",
         ),
         (
             "template-native-live = \"{halts}, {context}\"",
@@ -80,6 +83,14 @@ fn a_rejected_template_is_reported_with_its_key_file_and_widget() {
             "tui.status-bar.drop-order.1",
             "unknown widget `{warp}`",
         ),
+        // `tui.status-bar.tiers` (SVSB-AREQ14): a shortcut widget's tier,
+        // 1 to 3.
+        (
+            "tiers = { cost = 1 }",
+            "tui.status-bar.tiers.cost",
+            "`cost` is not a shortcut widget",
+        ),
+        ("tiers = { help = 4 }", "tui", ""),
         // A value of the wrong type is the schema's: the nullable `[tui]`
         // table reports its enclosing path.
         ("template = 3", "tui", ""),

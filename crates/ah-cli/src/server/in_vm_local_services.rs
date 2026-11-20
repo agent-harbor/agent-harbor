@@ -4876,6 +4876,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionGitCommitPatchId(_)
         | RestSessionEvent::SessionGitCommitMessageDigest(_)
         | RestSessionEvent::SessionPullRequestMergeObserved(_)
+        | RestSessionEvent::SessionPullRequestBaseBranch(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)
@@ -10995,6 +10996,7 @@ mod tests {
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
 
         let err = acp_agent_cmd_for_request(&request)
@@ -11559,6 +11561,7 @@ mod tests {
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
 
         let result = svc.execute_agent(req).await.expect("execute_agent should complete");
@@ -11641,6 +11644,7 @@ touch '{}'
                 credential_env: &[],
                 output_files: &[],
                 prompt_snapshot: None,
+                session_deadline_unix: None,
             };
             let refused = svc.execute_agent(req).await.expect_err("an unserved cwd is refused");
             std::fs::write(
@@ -11714,6 +11718,7 @@ touch '{}'
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         let refused = svc
             .execute_agent(req)
@@ -11784,6 +11789,7 @@ touch '{}'
             credential_env: &[],
             output_files: &[],
             prompt_snapshot: None,
+            session_deadline_unix: None,
         };
         let svc = InVmLocalServices::new();
         let refused = {
