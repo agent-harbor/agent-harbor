@@ -3517,19 +3517,39 @@ state-dir = "/zpool/agent-harbor/named-starting-points"
 
 ### `[usage-summary]` Section (server)
 
-Tunes the usage-summary stream
-([REST-Service/API.md § The usage-summary stream](REST-Service/API.md#session-usage-summary-stream)).
+Retained for existing configuration files. It tuned the keep-alive of the usage-summary stream,
+which was removed ([REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams)),
+so the setting has no effect. The server still reads it, so a file that sets it keeps loading.
 The server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlUsageSummaryConfig`, `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) once, at
 start, and refuses to start when the value is not positive. The 2-second coalescing interval of
 the stream is part of its contract and is not a setting.
 
-| Key                               | Type    | Purpose                                                                                                                                                          | Default |
-| --------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `usage-summary.keep-alive-millis` | integer | How often the stream sends a `: keep-alive` comment while it has nothing else to send, so a quiet stream is told from a dead one (positive; the default is 15 s) | `15000` |
+| Key                               | Type    | Purpose                                                                                                           | Default |
+| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- | ------- |
+| `usage-summary.keep-alive-millis` | integer | No effect since the usage-summary stream was removed; kept so existing files load (positive; the default is 15 s) | `15000` |
 
 ```toml
 [usage-summary]
+keep-alive-millis = 15000
+```
+
+### `[watch]` Section (server)
+
+Tunes the session watch streams
+([REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams)).
+The server reads the section from its own TOML file (`ah-rest-server --config`;
+`TomlWatchConfig`, `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`) once, at
+start, and refuses to start when the value is not positive. The 2-second coalescing interval
+and the connection limits (64 per credential, 8 per session) are part of the contract and are
+not settings.
+
+| Key                       | Type    | Purpose                                                                                                                                                              | Default |
+| ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `watch.keep-alive-millis` | integer | How often a watch stream sends a `: keep-alive` comment while it has nothing else to send, so a quiet stream is told from a dead one (positive; the default is 15 s) | `15000` |
+
+```toml
+[watch]
 keep-alive-millis = 15000
 ```
 

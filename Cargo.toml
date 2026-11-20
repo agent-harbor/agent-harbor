@@ -129,6 +129,7 @@ members = [
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
   "crates/ah-delegated-agent-workspace",
+  "crates/ah-desktop-focus",
   # GuiAssert desktop substrate binding: drives the `guiassert` CLI and
   # `guiassert serve` over their frozen JSON contract
   # (specs/Computer-Use/GuiAssert-Substrate.md).
@@ -195,6 +196,7 @@ members = [
   # broker and the Secret Service negative control.
   "crates/ah-key-custody",
   "crates/ah-lib-loader",
+  "crates/ah-link-surface",
   # EP14 cost and cache accounting: one provider usage normaliser, request-side
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.

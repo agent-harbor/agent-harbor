@@ -340,11 +340,26 @@ path-prefix selections of a monorepo:
   focuses but does not isolate (Named Starting Points, NSP-AREQ11): the excluded
   paths stay in the repository and readable, and enforced isolation applies to
   whole repositories only.
+- The plan's `path_selection` also reports the prefixes' **build inputs**
+  (`inputs`, added by NSP6; absent when there are none): the other directories
+  of the repository the selected paths need to build, sorted and unique, none
+  equal to or below a prefix. A sparse session view of the subset holds the
+  prefixes and these, and Git's cone rule adds the files directly in the
+  repository's root and in each directory leading to one (manifests, lock
+  files), which therefore need no declaration. The plain Git adapter reads
+  them from the membership file: a repository's
+  `[repositories.<id>.path-inputs]` table maps a directory to the directories
+  it needs (`"apps/web" = ["libs/ui"]`), and the inputs of a selection are
+  those of every declared directory that holds a prefix or lies below one,
+  transitively over the inputs added. An input the repository lacks at the pinned commit is refused
+  with `unknown-path`, naming it as a declared input.
 - The preparer (`ProjectMaterializerPreparer::plan_with_paths`) refuses to send
   `paths` to a materializer whose `describe` reports a schema version below 2
   (`ProjectMaterializerError::UnsupportedSchemaVersion`, naming the version it
   reported and the version needed), and refuses a plan whose `path_selection`
-  does not answer the request, or that reports one when none was asked for.
+  does not answer the request, or that reports one when none was asked for,
+  and one whose `inputs` are not sorted, unique paths inside the repository
+  outside every prefix.
 - The plain Git adapter reports schema version 2. Its `resolve` records each
   repository's directories at the pinned commit in the snapshot
   (`directories`), so `plan` checks the prefixes as a pure function of the
@@ -768,6 +783,28 @@ or scanning the repositories it does not use.
    paths and, after the renames, in an uncovered parking directory inside its
    writable workspace. Parking renames only children of the session root, so the
    root's device/inode pin does not detect a late rename.
+
+**Path subsets of a repository (NSP6).** A session view may hold only a path
+subset of one selected repository: the request names the repository and its
+**sparse directories** (the prefixes and the build inputs `plan` reports for
+them; [Named Starting Points](Named-Starting-Points.md#monorepo-path-subsets-nsp6)).
+After parking and before verification and publication, the repository's working
+tree is restricted with Git's sparse checkout in cone mode (`git sparse-checkout
+set --cone`, <https://git-scm.com/docs/git-sparse-checkout>): files outside the
+cone are marked `skip-worktree`, not deleted, so Git's index and working tree
+stay coherent and `git status` reports nothing. Git leaves the untracked content
+(build outputs) of directories outside the cone where it is; each such directory
+is renamed into the focus parking directory
+`<session-root>/.ah-unfocused/<repo-id>/<its path>`, one `rename(2)` each, and
+that directory is one of the session sandbox's hidden paths like the parking
+directory. Verification checks that Git's sparse checkout lists exactly the
+sparse directories, that Git reports no change to a tracked file, that each
+sparse directory is present and that no directory outside the cone remains. The
+instance record keeps the focus. A path subset is focus-only (Named Starting
+Points, NSP-AREQ11): the repository's object store holds every path, so a
+request whose placement needs `enforced` isolation is refused before an instance
+is recorded (`SessionViewError::EnforcedPathIsolation`), and the session records
+`selection_isolation = "focus"`.
 
 No move journal is kept. The instance is private and disposable: a crash before
 publication discards the instance and re-clones it from the baseline, which is

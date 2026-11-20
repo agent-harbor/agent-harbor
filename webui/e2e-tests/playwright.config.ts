@@ -183,6 +183,10 @@ export default defineConfig({
         // context chips and popups of the task details page, over the mock's real usage-summary
         // routes with usage records pushed into a seeded session.
         '**/status-row-parity-cost-context.spec.ts',
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1 exception): the compact cost chip on
+        // a dashboard task card, with usage pushed into one of two seeded sessions and the card's
+        // watch-stream requests counted.
+        '**/status-row-parity-card-chip.spec.ts',
         // Status-Row-And-Cost-Meter M12b (WPAR-AREQ2): the context popup's breakdown rows, with the
         // endpoint's answers and refusals served by the mock control API and the asks counted.
         '**/status-row-parity-context-breakdown.spec.ts',

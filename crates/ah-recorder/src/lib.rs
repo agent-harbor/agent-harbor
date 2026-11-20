@@ -37,6 +37,7 @@ pub mod format;
 pub mod handover;
 pub mod input_gate;
 pub mod ipc;
+pub mod keyframes;
 pub mod link_resolver;
 /// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
 pub mod llm_traffic;

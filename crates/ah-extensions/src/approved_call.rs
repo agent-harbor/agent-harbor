@@ -40,6 +40,19 @@ use crate::schema::{
 /// prefix (<https://modelcontextprotocol.io/specification/2025-06-18/basic#meta>).
 pub const IDEMPOTENCY_META_KEY: &str = "agent-harbor.com/idempotency-key";
 
+/// The environment variable `ah extensions connector-call` starts the planned
+/// server with: the plan's [`ApprovedCallPlan::idempotency_key`], the
+/// approved proposal's id. A built-in connector's server (`ah-mcp-connector`)
+/// executes a write tool only in a process started with it, and only for the
+/// one call carrying the same key in `params._meta` ([`IDEMPOTENCY_META_KEY`]);
+/// `ah_mcp_connector::APPROVED_CALL_ENV` is the same name, kept equal by a
+/// test there. A session's launch never sets it: the executor takes it from
+/// its plan, never from a manifest, and manifest validation refuses it as an
+/// MCP server variable or a credential's target
+/// (`specs/Department-SaaS-Connectors.md` § Approval Proposals, "The stdio
+/// executor").
+pub const APPROVED_CALL_ENV: &str = "AH_CONNECTOR_APPROVED_CALL";
+
 /// One executor credential the call's broker binds, and the variable of the
 /// connector's server that receives its placeholder
 /// (`ah_broker_ref:<service>:<credential>`).
@@ -77,6 +90,11 @@ pub struct ApprovedCallSandbox {
 pub struct ApprovedCallPlan {
     /// The connector Extension (`stripe-finance`).
     pub connector: String,
+    /// The approved proposal's id: the call's idempotency key, which the
+    /// executor gives the server in [`APPROVED_CALL_ENV`] (and the server's
+    /// `tools/call` carries in `params._meta`). Set by the server from the
+    /// proposal it approved, never from the manifest.
+    pub idempotency_key: String,
     /// Whether the connector resolved to a built-in Extension, whose bare
     /// `ah-mcp-connector` is found only beside `ah` (operator decision S;
     /// [`crate::gateway_launch::resolve_connector_server`]).
@@ -142,6 +160,13 @@ pub enum ApprovedCallPlanError {
         #[source]
         source: ExtraError,
     },
+    /// The call's key is not a proposal id (`prop_<ULID>`), so it is not the
+    /// idempotency key of an approved proposal.
+    #[error("'{proposal_id}' is not a proposal id, so it cannot key an approved call")]
+    ProposalId {
+        /// What was given.
+        proposal_id: String,
+    },
     /// An executor credential without a service or an `env` target (refused by
     /// manifest validation, checked again here).
     #[error("connector '{connector}': executor credential '{credential}' {why}")]
@@ -157,7 +182,8 @@ pub enum ApprovedCallPlanError {
 
 /// Plan the approved call of `connector`, whose manifest `manifest` the
 /// server's own Extension store resolved (`builtin` when it resolved to a
-/// built-in Extension), for a session whose sandbox profile is `sandbox`.
+/// built-in Extension), for a session whose sandbox profile is `sandbox`;
+/// `proposal_id` is the approved proposal's, the call's idempotency key.
 ///
 /// The server's stdio entry is the one `[[mcp_servers]]` entry of type `stdio`
 /// (or `local`); its command, arguments and environment have their
@@ -168,10 +194,16 @@ pub enum ApprovedCallPlanError {
 /// scopes an approved call needs are the executor's alone.
 pub fn plan_approved_call(
     connector: &str,
+    proposal_id: &str,
     manifest: &ExtraManifest,
     builtin: bool,
     sandbox: ApprovedCallSandbox,
 ) -> Result<ApprovedCallPlan, ApprovedCallPlanError> {
+    if !crate::proposal::is_proposal_id(proposal_id) {
+        return Err(ApprovedCallPlanError::ProposalId {
+            proposal_id: proposal_id.to_string(),
+        });
+    }
     let policy = match (
         manifest.has_category(SAAS_CONNECTOR_CATEGORY),
         &manifest.connector_policy,
@@ -250,6 +282,7 @@ pub fn plan_approved_call(
     }
     Ok(ApprovedCallPlan {
         connector: connector.to_string(),
+        idempotency_key: proposal_id.to_string(),
         builtin,
         server: server.name.clone(),
         command,
@@ -295,6 +328,9 @@ mod tests {
         manifest.validate().expect("validates");
         manifest
     }
+
+    /// A proposal id (`prop_` and a ULID).
+    const PROPOSAL: &str = "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B";
 
     const LEDGER: &str = r#"
 name = "ledger"
@@ -349,6 +385,7 @@ write_gated_tools = [
         let manifest = manifest(LEDGER);
         let plan = plan_approved_call(
             "ledger",
+            PROPOSAL,
             &manifest,
             false,
             ApprovedCallSandbox {
@@ -358,6 +395,10 @@ write_gated_tools = [
         )
         .expect("planned");
         assert_eq!(plan.command, "ledger-server");
+        assert_eq!(
+            plan.idempotency_key, PROPOSAL,
+            "the approved proposal keys the call"
+        );
         assert_eq!(plan.args, ["--mode", "write-gated"]);
         assert_eq!(
             plan.env.get("LEDGER_REGION").map(String::as_str),
@@ -388,9 +429,23 @@ write_gated_tools = [
         );
         assert_ne!(text, LEDGER, "the fixture changed");
         assert!(matches!(
-            plan_approved_call("ledger", &manifest(&text), false, Default::default()),
+            plan_approved_call("ledger", PROPOSAL, &manifest(&text), false, Default::default()),
             Err(ApprovedCallPlanError::NoStdioServer { connector }) if connector == "ledger"
         ));
+    }
+
+    #[test]
+    fn a_call_is_keyed_only_by_a_proposal_id() {
+        let manifest = manifest(LEDGER);
+        for bad in ["", "prop_1", "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B:x", "../x"] {
+            assert!(
+                matches!(
+                    plan_approved_call("ledger", bad, &manifest, false, Default::default()),
+                    Err(ApprovedCallPlanError::ProposalId { .. })
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

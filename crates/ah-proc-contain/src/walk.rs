@@ -122,8 +122,10 @@
 //! the machine, not of the tree. The paths that go on to *signal* need it
 //! (they must also see what a racing fork created). A periodic observer does
 //! not: [`Walker::remember_tree`] proves the same members by descending the
-//! anchor's `/proc/<pid>/task/<tid>/children` files, which costs the size of
-//! the tree. The anti-halt watchdog refreshes every taken-over tree's lease
+//! anchor's `/proc/<pid>/task/<tid>/children` files (Linux) or by listing each
+//! member's children with `proc_listchildpids` (macOS), which costs the size
+//! of the tree. The command supervisor observes its tree that way between
+//! signals on macOS. The anti-halt watchdog refreshes every taken-over tree's lease
 //! members on each sampling tick, and doing that with full listings held idle
 //! agent wrappers at a large share of a core on busy hosts
 //! (`specs/Agent-Anti-Halting.md` § "Membership refresh cost").
@@ -1053,8 +1055,9 @@ pub struct Walker {
     #[cfg(target_os = "linux")]
     sweep_next: i32,
     /// The children [`Walker::remember_tree`] read from one member's
-    /// `children` files, before they are admitted (reused, fallibly grown).
-    #[cfg(target_os = "linux")]
+    /// `children` files (Linux) or `proc_listchildpids` (macOS), before they
+    /// are admitted (reused, fallibly grown).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     listed_children: Vec<i32>,
 }
 
@@ -1075,7 +1078,7 @@ impl Walker {
             limit,
             #[cfg(target_os = "linux")]
             sweep_next: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             listed_children: Vec::new(),
         }
     }
@@ -1201,9 +1204,16 @@ impl Walker {
 
     /// [`Walker::remember`] without listing the process table: prove and
     /// remember every live descendant of the guard's anchor by descending its
-    /// `/proc/<pid>/task/<tid>/children` files (see the module docs, "Observing
-    /// a tree without listing the table"). Costs the size of the tree, not of
-    /// the host.
+    /// `/proc/<pid>/task/<tid>/children` files (Linux) or by asking the kernel
+    /// for each member's children (`proc_listchildpids`, macOS; see the module
+    /// docs, "Observing a tree without listing the table"). Costs the size of
+    /// the tree, not of the host.
+    ///
+    /// On macOS that difference is what keeps the command supervisor
+    /// responsive: a table walk reads every process on the host (one or two
+    /// kernel calls each), and on a loaded host (load average above 100 on
+    /// m3, 2026-11-19) one walk was measured taking up to 13.6 s, during
+    /// which the supervisor read no stop request.
     ///
     /// Each child found is admitted exactly as a listed one is
     /// ([`Guard::admit`]: identity read now, parent links re-read up to the
@@ -1220,13 +1230,14 @@ impl Walker {
     /// Returns how many members were proven, or `None` when this kernel has
     /// no children files (`CONFIG_PROC_CHILDREN` unset; see
     /// [`children_files_available`]): the caller falls back to
-    /// [`Walker::remember`]. Linux only; no listing is made, so
-    /// [`process_table_listings`] does not move.
-    #[cfg(target_os = "linux")]
+    /// [`Walker::remember`]. Linux and macOS (where it is never `None`); no
+    /// listing is made, so [`process_table_listings`] does not move.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn remember_tree(&mut self, guard: &mut Guard) -> Option<usize> {
         if !guard.armed() {
             return Some(0);
         }
+        #[cfg(target_os = "linux")]
         if proc_restricted() {
             // What a listing of a restricted `/proc` reports as partial.
             guard.members_lost = true;
@@ -1237,6 +1248,7 @@ impl Walker {
         // then every member admitted below it. `self.entries` is the walk's
         // scratch buffer; this call leaves it holding the tree it proved.
         self.entries.clear();
+        #[cfg(target_os = "linux")]
         if !children_files_available() {
             return None;
         }
@@ -1892,6 +1904,48 @@ pub(crate) fn children_files_available() -> bool {
     }
     // SAFETY: NUL-terminated path in a local buffer.
     unsafe { libc::access(path.as_ptr().cast(), libc::R_OK) == 0 }
+}
+
+/// macOS: every PID whose parent is `owner` right now, as
+/// `proc_listchildpids` (libproc: `proc_listpids(PROC_PPID_ONLY, owner)`)
+/// reports them — one kernel call, repeated with a larger buffer while a
+/// full buffer may have cut the list off. Like a Linux children file it is a
+/// live list, not a snapshot. `false` when the call fails or the list keeps
+/// outgrowing the buffer; an `owner` with no children (or that has exited)
+/// lists none.
+#[cfg(target_os = "macos")]
+pub(crate) fn for_each_listed_child_of(owner: i32, each: &mut dyn FnMut(i32)) -> bool {
+    if owner <= 0 {
+        return false;
+    }
+    let mut pids: Vec<libc::c_int> = Vec::new();
+    let mut capacity = 64usize;
+    for _ in 0..MAX_LIST_GROWTHS {
+        if pids.try_reserve(capacity.saturating_sub(pids.len())).is_err() {
+            return false;
+        }
+        pids.resize(capacity, 0);
+        let Ok(bytes) = libc::c_int::try_from(capacity.saturating_mul(4)) else {
+            return false;
+        };
+        // SAFETY: the buffer is valid for `bytes`; the call returns how many
+        // PIDs it wrote, or -1.
+        let listed = unsafe { libc::proc_listchildpids(owner, pids.as_mut_ptr().cast(), bytes) };
+        let Ok(count) = usize::try_from(listed) else {
+            return false;
+        };
+        if count < capacity {
+            for pid in pids.iter().take(count).copied() {
+                if pid > 0 {
+                    each(pid);
+                }
+            }
+            return true;
+        }
+        // Possibly cut off: list again into a larger buffer.
+        capacity = capacity.saturating_mul(2);
+    }
+    false
 }
 
 /// [`for_each_listed_child`] for any process: every PID in

@@ -357,13 +357,15 @@ import type {
   AccountSwitchRequest,
   AccountSwitchResponse,
   SessionUsageSummary,
-  UsageSummaryEnd,
-  UsageSummaryStreamHandlers,
+  SessionWatchCardFrame,
+  SessionWatchDetailFrame,
+  SessionWatchHandlers,
+  SessionWatchLevel,
   ContextBreakdown,
   ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
-import { USAGE_SUMMARY_END_SSE_EVENT, USAGE_SUMMARY_SSE_EVENT } from './types.js';
+import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
   LlmTrafficAvailability,
@@ -1964,46 +1966,50 @@ export class ApiClient {
     return this.request(`/sessions/${encodeURIComponent(id)}/context-breakdown${suffix}`);
   }
 
-  /** The URL of a session's usage-summary stream, for an `EventSource`. */
-  getSessionUsageSummaryStreamUrl(id: string): string {
+  /** The URL of a session's watch stream at `level`, for an `EventSource`. */
+  getSessionWatchUrl(id: string, level: SessionWatchLevel): string {
     return this.activeTeamUrl(
-      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/usage-summary/stream`,
+      `${this.baseUrl}/sessions/${encodeURIComponent(id)}/watch?level=${level}`,
     );
   }
 
   /**
-   * Subscribes to a session's usage-summary stream with the browser's
-   * EventSource (`GET /api/v1/sessions/{id}/usage-summary/stream`): a `summary`
-   * frame is the whole state and replaces any earlier one, `end` closes the
-   * stream for good (the source is closed here, so it does not reconnect), and
-   * a dropped connection is reconnected by the browser, which gets a full
-   * `summary` first (a frame carries no id; nothing is replayed). Authenticates
-   * as the session event stream does.
+   * Subscribes to a session's watch stream at `level` with the browser's
+   * EventSource (`GET /api/v1/sessions/{id}/watch?level=card|detail`,
+   * REST-Service/API.md § Session watch streams). `snapshot` is the complete
+   * state at the level and `change` a later one; each replaces what it names.
+   * A dropped connection is reconnected by the browser, which gets a new
+   * snapshot first (no id, nothing is replayed). Authenticates as the session
+   * event stream does.
    *
    * @returns EventSource instance (call .close() to unsubscribe)
    */
-  subscribeToSessionUsageSummary(id: string, handlers: UsageSummaryStreamHandlers): EventSource {
+  subscribeToSessionWatch(
+    id: string,
+    level: SessionWatchLevel,
+    handlers: SessionWatchHandlers,
+  ): EventSource {
     if (typeof EventSource === 'undefined') {
       throw new Error(
         'EventSource is not available. Use @agent-harbor/sse-client outside the browser.',
       );
     }
-    const eventSource = new EventSource(this.getSessionUsageSummaryStreamUrl(id));
-    eventSource.addEventListener(USAGE_SUMMARY_SSE_EVENT, (event: MessageEvent<string>) => {
+    const eventSource = new EventSource(this.getSessionWatchUrl(id, level));
+    const parse = (event: MessageEvent<string>) => {
       try {
-        handlers.onSummary(JSON.parse(event.data) as SessionUsageSummary);
+        return JSON.parse(event.data) as SessionWatchCardFrame | SessionWatchDetailFrame;
       } catch (error) {
-        console.error('Failed to parse a usage summary frame:', error);
+        console.error('Failed to parse a session watch frame:', error);
+        return null;
       }
+    };
+    eventSource.addEventListener(SESSION_WATCH_SNAPSHOT_EVENT, (event: MessageEvent<string>) => {
+      const frame = parse(event);
+      if (frame) handlers.onSnapshot(frame);
     });
-    eventSource.addEventListener(USAGE_SUMMARY_END_SSE_EVENT, (event: MessageEvent<string>) => {
-      eventSource.close();
-      try {
-        handlers.onEnd?.(JSON.parse(event.data) as UsageSummaryEnd);
-      } catch (error) {
-        console.error('Failed to parse the usage summary end frame:', error);
-        handlers.onEnd?.({ reason: 'session_ended' });
-      }
+    eventSource.addEventListener(SESSION_WATCH_CHANGE_EVENT, (event: MessageEvent<string>) => {
+      const frame = parse(event);
+      if (frame) handlers.onChange(frame);
     });
     eventSource.onerror = () => {
       handlers.onError?.(eventSource.readyState === EventSource.CLOSED);

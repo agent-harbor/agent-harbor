@@ -32,10 +32,12 @@
  *
  * Tunnels a web request did not open: a `CONNECT` is admitted only when
  * {@link EgressProxyOptions.admitsTunnel} admits its target, which the host
- * answers from the tickets its request gate issues (`side-channels.ts`). A
- * page's WebRTC peer connection sends its TCP (TURN over TCP, ICE-TCP)
- * through the session's proxy as a tunnel no web request asked for, so it
- * reaches nothing; its UDP is off by the WebRTC IP handling policy.
+ * answers from the tickets its request gate issues and, while a site pack's
+ * script runs on the session, from the pack's declared domains
+ * (`side-channels.ts` `sessionTunnelRefusal`). A page's WebRTC peer
+ * connection sends its TCP (TURN over TCP, ICE-TCP) through the session's
+ * proxy as a tunnel no web request asked for, so it reaches nothing; its UDP
+ * is off by the WebRTC IP handling policy.
  *
  * DNS rebinding: the proxy resolves a name once, checks every address, and
  * dials the address it checked, never the name, so a name that answers the
@@ -323,8 +325,9 @@ export interface EgressProxyOptions {
   /**
    * Why a `CONNECT` tunnel to `host`:`port` is refused although the network
    * admits it, or `null`: the host refuses a tunnel none of the session's
-   * web requests opened (`side-channels.ts` `TunnelTickets`). Absent: every
-   * tunnel the network admits.
+   * web requests opened, and one outside a running site pack's domains
+   * (`side-channels.ts` `sessionTunnelRefusal`). Absent: every tunnel the
+   * network admits.
    */
   admitsTunnel?: (host: string, port: number) => string | null;
   resolve?: EgressResolver;

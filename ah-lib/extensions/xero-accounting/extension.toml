@@ -41,6 +41,19 @@ scopes = [
 ]
 inject_as = { env = "XERO_ACCESS_TOKEN" }
 
+# The write scope of an approved draft bill or draft credit note (both are
+# `accounting.transactions` resources,
+# https://developer.xero.com/documentation/guides/oauth2/scopes): only the
+# server's approved-call executor receives this sign-in, never the session,
+# whose `xero-oauth` stays read-only (specs/Department-SaaS-Connectors.md,
+# "The executor's write credential").
+[[executor_credentials]]
+name = "xero-write-oauth"
+service = "xero"
+kind = "oauth_subscription"
+scopes = ["accounting.transactions"]
+inject_as = { env = "XERO_ACCESS_TOKEN" }
+
 [[options]]
 key = "access_mode"
 type = "enum"

@@ -53,6 +53,11 @@ fn goldens() -> Vec<(String, Definition)> {
         "contract.rebuild.response.json".to_string(),
         Definition::Message(Operation::Contract, Direction::Response),
     ));
+    // Schema revision 2 (NSP6): a contract that cuts a repository to paths.
+    all.push((
+        "contract.paths.request.json".to_string(),
+        Definition::Message(Operation::Contract, Direction::Request),
+    ));
     for error in [
         "combine.not-composable",
         "combine.incompatible",

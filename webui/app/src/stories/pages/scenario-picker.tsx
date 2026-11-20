@@ -8,7 +8,7 @@
  * Storybook control listing every recordable scenario (`ah-recording:index`,
  * built by the plugin). Choosing one re-renders the page from its recording.
  * A recorded scenario loads at once; one not recorded yet is recorded once
- * (10–30 s) while the page says so, and a recorder that cannot run says why.
+ * (about a minute) while the page says so, and a recorder that cannot run says why.
  */
 
 import { Match, Show, Switch, createMemo, createResource, type JSX } from 'solid-js';
@@ -93,7 +93,7 @@ export function RecordedScenario(props: {
           </span>
           <Show when={!recordedAlready()}>
             <span class="text-xs text-muted">
-              It is recorded once (10–30 s) and cached under target/webui-recordings/.
+              It is recorded once (about a minute) and cached under target/webui-recordings/.
             </span>
           </Show>
         </div>

@@ -2505,6 +2505,9 @@ async fn approving_a_proposal_for_a_stdio_connector_runs_the_call_once() {
     );
     let plan = &launch["plan"];
     assert_eq!(plan["connector"], LEDGER_CONNECTOR);
+    // The approved proposal keys the call: the executor hands the connector
+    // this key as its approved call (AH_CONNECTOR_APPROVED_CALL).
+    assert_eq!(plan["idempotency_key"], json!(held.id));
     assert!(
         plan["command"].as_str().unwrap().ends_with("/m7e-bin/ledger-server"),
         "the store's command: {plan}"

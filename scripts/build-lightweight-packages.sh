@@ -271,6 +271,8 @@ build_package() {
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
   # APR-AREQ6: the polkit action that confirms the person on Linux.
   local POLKIT_DIR="${PROJECT_ROOT}/packaging/linux/polkit"
+  # IS-M6: the OpenRC service the .apk installs (packager: apk in the configs).
+  local OPENRC_DIR="${PROJECT_ROOT}/packaging/openrc"
   # M3: ah-lib standard library directory
   local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
   # M2: Electron app and desktop entry directories.
@@ -312,6 +314,7 @@ build_package() {
     -e "s|\${LAUNCHER_DIR}|${LAUNCHER_DIR}|g" \
     -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
     -e "s|\${POLKIT_DIR}|${POLKIT_DIR}|g" \
+    -e "s|\${OPENRC_DIR}|${OPENRC_DIR}|g" \
     -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
     -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \

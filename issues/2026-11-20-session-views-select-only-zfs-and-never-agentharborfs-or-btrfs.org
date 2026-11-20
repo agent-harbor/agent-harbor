@@ -1,0 +1,292 @@
+#+TITLE: Session views select only ZFS and never AgentHarborFS or Btrfs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =094976e9ee1= (read from source; nothing built or run)
+  :area: =crates/ah-session-view/src/provider.rs=, =crates/ah-session-view/src/provider/zfs.rs=, =crates/ah-session-view/src/view.rs=, =crates/ah-rest-server/src/named_starting_point_maintenance.rs=; specs =specs/Workspace-Repositories.md=, =specs/FS-Snapshots/FS-Snapshots-Overview.md=, =specs/CLI-FS-Snapshot-Provider-Selection.md=
+  :END:
+
+* Observed
+
+  A session view's copy-on-write provider is chosen in one place, and that
+  place knows one provider:
+
+  - =ah-session-view= implements =CowProvider= only for ZFS through the
+    snapshots daemon: =ZfsDaemonProvider=
+    (=crates/ah-session-view/src/provider/zfs.rs:29=, =:147=). The module is
+    declared only under =#[cfg(unix)]= (=provider.rs:26-29=,
+    re-exported at =lib.rs:41-42=). Nothing else in the tree implements
+    =CowProvider= outside tests (=view.rs:956= is a test double).
+  - The only production construction of a =SessionViewStore= is the named
+    starting point maintenance worker (=named_starting_point_maintenance.rs:696=).
+    Its =copy_on_write_provider= answers =ZfsDaemonProvider= on every Unix
+    host (=:117-124=) and =None= everywhere else (=:126-133=). It does not
+    probe the host or the path. =contract_preparation.rs= does not use
+    session views.
+  - On Windows the store therefore has no provider, and every session view
+    takes the fallback path (=view.rs:517-529=, reason "the filesystem
+    provider has no same-filesystem copy-on-write clones"). The comments at
+    =provider.rs:21-25= and =named_starting_point_maintenance.rs:126-129=
+    present this as what the spec requires. The 2026-11-20 Windows build
+    issues say the same in their Expected sections (Related).
+  - On a Linux or macOS host without ZFS, the store always holds the ZFS
+    provider anyway. =publish_built_baseline= then calls =capture_baseline=
+    unconditionally (=view.rs:405-408=). That call runs =zfs list= and fails
+    with "… is not on a mounted ZFS dataset" (=provider/zfs.rs:99-135=). The
+    error propagates through =Preparer= (=ah-named-starting-points/src/prepare.rs:793-794=),
+    so preparation fails on a Btrfs or ext4 host. It does not take the
+    fallback, and it does not use Btrfs or AgentHarborFS. This is read from
+    the code and has not been run.
+  - On macOS the ZFS provider is compiled and selected like on Linux
+    (=cfg(unix)=). Nothing marks it as experimental.
+  - The store does not check that the provider which clones or destroys an
+    instance is the one that captured the baseline. =view.rs:496= matches
+    =(&self.provider, &baseline.image)= and never compares
+    =baseline.provider= with =provider.name()=. Today that is harmless, with
+    one provider per build. Any per-host or per-path selection makes it a
+    defect.
+
+  The rest of the tree already selects among all four providers, and session
+  views bypass that selection:
+
+  - =ah_fs_snapshots::provider_for= / =provider_for_kind= /
+    =probe_all_providers= (=crates/ah-fs-snapshots/src/lib.rs:165-196=,
+    =:206-212=, =:251-263=, =:269-327=) probe AgentHarborFS, ZFS, Btrfs and
+    Git and pick the highest score.
+  - The CLI's workspace preparation uses it
+    (=crates/ah-cli/src/agent/workspace.rs:1893-1906=,
+    =detect_best_cow_provider=). So do the REST server's automatic snapshots
+    and resume (=crates/ah-rest-server/src/auto_snapshot.rs:265=,
+    =resume_machinery.rs:216=).
+  - Providers and their gates in that crate:
+    - ZFS: =cfg(all(feature = "zfs", unix))=, with a stub elsewhere
+      (=lib.rs:73-76=). It is available on Linux and macOS
+      (=zfs.rs:1280-1290=) and scores 90 (=zfs.rs:1692=).
+    - Btrfs: =cfg(all(feature = "btrfs", unix))=, with a stub elsewhere
+      (=lib.rs:86-89=). It scores 80 on a Btrfs subvolume (=btrfs.rs:416-440=).
+    - AgentHarborFS: Linux, macOS and Windows (=agentharborfs.rs:69-77=).
+      Per platform:
+      - Linux, FUSE: scores 80 when a mount is found or the daemon is
+        reachable, otherwise 5 (=:1449-1496=).
+      - Windows, WinFsp: scores 80 when the host binary can be located,
+        otherwise 5 (=:1498-1555=; =lib.rs:61-71=).
+      - macOS: scores 70, and the mode is FSKit when available, otherwise
+        interpose (=:1557-1561=, =:1160-1167=).
+    - Interpose: available when named explicitly
+      (=--fs-snapshots agentharborfs-interpose=, =crates/ah-cli/src/tui.rs:158-164=;
+      =workspace.rs:866-870=). The shim builds for Linux and macOS
+      (=crates/agentharborfs-interpose-shim/src/lib.rs:8-11=) and for
+      Windows (=:14-17=).
+
+  No spec or plan records a decision to limit session views to ZFS:
+
+  - The WA3 deliverable says only "Production provider =ZfsDaemonProvider="
+    (=milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org:590=).
+  - Its fallback deliverable (=:591-592=) covers a host that lacks a
+    provider. It says nothing about which hosts lack one.
+  - The governing spec names all three providers for the clone step
+    (=specs/Workspace-Repositories.md:722-723=, "ZFS clone, Btrfs snapshot,
+    or AgentHarborFS branch").
+
+  ZFS-only is the first implementation, not a design.
+
+* Expected
+
+  - [[file:../specs/Workspace-Repositories.md][Workspace Repositories]]
+    § "Full workspace starting points and session views", step 2: "Create
+    the session instance as a copy-on-write clone or snapshot of the
+    baseline (ZFS clone, Btrfs snapshot, or AgentHarborFS branch)". The
+    fallback is for "a provider without same-filesystem copy-on-write
+    clones" (=:778=), not for a platform whose provider is not wired in.
+  - [[file:../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS]]
+    § "Conceptual Model (Cross-Platform)" (=:5=, =:17-21=) gives the overlay
+    on all three platforms: FUSE on Linux, FSKit on macOS, WinFsp on
+    Windows. =:11= says each view is "inspectable from the host filesystem
+    as a directory". Interpose Mode is optional (=:27=).
+  - [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS Snapshots Overview]]
+    § Objectives (=:9=): "unify Linux, macOS, and Windows by selecting the
+    best provider automatically". § "Provider Selection (Auto)" (=:311-325=)
+    is that selection.
+  - Operator decision, Zahary Karadjov, 2026-11-20, verbatim: "AgentHarborFS
+    can act as a snapshot provider on all operating systems (through its
+    WinFSP extension on Windows in particular). ZFS is Linux-specific with
+    hidden/experimental macOS support. BTRFS is Linux-specific.
+    AgentHarborFS also has an experimental interpose mode which is also
+    implemented on all operating systems." The operator rejected presenting
+    "Windows has no copy-on-write provider" as the design.
+
+  So a session view's provider is selected per host and per baseline root,
+  by the same selection the rest of the tree uses:
+
+  | Platform | ZFS                         | Btrfs | AgentHarborFS (kernel transport) | AgentHarborFS interpose        |
+  |----------+-----------------------------+-------+----------------------------------+--------------------------------|
+  | Linux    | yes                         | yes   | yes (FUSE)                       | experimental, only when named  |
+  | macOS    | experimental, hidden        | no    | yes (FSKit; FUSE-T fallback)     | experimental, only when named  |
+  | Windows  | no                          | no    | yes (WinFsp)                     | experimental, only when named  |
+
+  Git, and a root that no copy-on-write provider can serve, take the
+  fallback path and report why.
+
+  Some specs contradict this and need amending: =FS-Snapshots-Overview.md:15=,
+  =:316-318=, =:444-445= and =CLI-FS-Snapshot-Provider-Selection.md:20=,
+  =:48=. The proposed text is in the spec change that goes with this issue.
+
+* Cause
+
+  WA3 (=c14887cd6b2=) wrote a new provider trait, =CowProvider=
+  (=provider.rs:42-88=). It covers baseline capture, instance clone, destroy
+  and release, plus the hosted-isolation hooks =private_copy_paths= /
+  =instance_private_paths=. WA3 implemented it once, for ZFS through the
+  daemon's owned-resource API. It did not implement it over
+  =FsSnapshotProvider=, which already provides the same operations for all
+  four providers:
+  - =snapshot_now=, =branch_from_snapshot=, =cleanup= and
+    =delete_retained_snapshot= (=crates/ah-fs-snapshots-traits/src/lib.rs:454=,
+    =:503-507=, =:599=, =:571=);
+  - selection (=provider_for_kind=).
+
+  NSP3 (=229148d5f5c=) wired the ZFS provider directly into the maintenance
+  worker. The Windows build fix (=81b30c37563=) then gated that wiring to
+  Unix and recorded =None= as the Windows design.
+
+* Suggested direction
+
+  Write the tests first, and watch each fail before writing the code.
+
+** Tests (first)
+
+   1. =ah-session-view= unit: map a probed provider to a session-view
+      provider, on every platform. Feed =ProviderCapabilities= lists to a
+      pure selection function, =cow_provider_for(capabilities)=, built on
+      =ah_fs_snapshots::select_best_provider_index=:
+      - ZFS → the daemon provider, on Linux; on macOS only under the
+        experimental opt-in.
+      - Btrfs → the =FsSnapshotProvider= adapter, on Linux.
+      - AgentHarborFS → the adapter, on all three.
+      - Git, or no usable provider → =None=, with a fallback reason that
+        names the probed providers' notes.
+
+      =cfg=-gated expectations pin the table above. The test fails today
+      because the function does not exist and the worker never probes.
+   2. =ah-session-view= adapter contract: =capture_baseline= →
+      =planned_instance_handle= → =clone_instance= → =destroy_instance= →
+      =release_baseline= over a recording =FsSnapshotProvider=. Assert three
+      things:
+      - the planned handle equals the clone's handle;
+      - destroying or releasing something already gone succeeds;
+      - =private_copy_paths= names the provider's snapshot directories.
+
+      Justify the fake in the file header: the real providers need a
+      privileged daemon or a kernel filesystem, and test 5 covers them.
+   3. =ah-session-view= store: a baseline whose =provider= differs from the
+      store's provider is never cloned, destroyed or released through it.
+      The store either refuses with a diagnostic naming both providers, or
+      falls back and reports that. This test fails today (=view.rs:496=).
+   4. =ah-session-view= store: on a root the selected provider cannot serve,
+      preparation takes the fallback and reports why, instead of failing.
+      This fails today on any non-ZFS Linux host (=view.rs:405-408=).
+   5. Extend the existing real-filesystem e2e
+      (=crates/ah-session-view/tests/wa3_session_views_e2e.rs=,
+      =e2e_wa3_two_subsets_from_one_baseline=) to run per provider:
+      - ZFS (Linux);
+      - Btrfs (Linux, the Btrfs test filesystem);
+      - AgentHarborFS FUSE (Linux);
+      - AgentHarborFS FSKit (macOS);
+      - AgentHarborFS WinFsp (Windows);
+      - interpose: experimental, run when opted in.
+
+      Each case asserts =PreparationPath::Clone { provider }= with the
+      expected name. Like the ZFS cases today, a missing provider fails the
+      case and does not skip it.
+   6. =ah-rest-server=: replace
+      =the_unix_copy_on_write_provider_is_zfs_through_the_daemon= with a
+      per-platform test of the worker's selection over its roots directory.
+      On Windows, with the WinFsp host binary located, the selection is
+      =agentharborfs=. On Linux it is whatever =provider_for= picks for that
+      path, and ZFS when the root is on the ZFS test dataset.
+
+** Code
+
+   1. Gate only the ZFS daemon client. Change =provider/zfs.rs= and its
+      re-exports from =cfg(unix)= to
+      =cfg(any(target_os = "linux", target_os = "macos"))=. On macOS,
+      selection uses it only behind the experimental opt-in. =CowProvider=,
+      the adapter and selection compile on every platform.
+   2. Add an adapter =SnapshotProviderCow= in =provider/fs_snapshots.rs=. It
+      implements =CowProvider= over a =Box<dyn FsSnapshotProvider>=:
+      - =capture_baseline= uses =snapshot_now= on a =PreparedWorkspace= for
+        the baseline root;
+      - =clone_instance= uses =branch_from_snapshot(.., CowOverlay)=, whose
+        =exec_path= is the instance root;
+      - =destroy_instance= uses =cleanup(cleanup_token)=;
+      - =release_baseline= uses =delete_retained_snapshot=.
+
+      Handles carry the =SnapshotRef= fields (id, label, kind, meta) and the
+      cleanup token as JSON, because =SnapshotRef= is not =Serialize=. The
+      adapter serves Btrfs and AgentHarborFS, in every mode the existing
+      =AgentHarborFsMode= selects. =ah-session-view= gains a dependency on
+      =ah-fs-snapshots= (=default-features = false=, features forwarded from
+      =ah-rest-server=).
+   3. Selection reuses =ah_fs_snapshots::probe_all_providers= /
+      =provider_for_kind=. It honours the deployment's =fs-snapshots=
+      setting (=FsSnapshotsConfig=), and is evaluated on the preparation
+      state's =roots/= directory, where every baseline lives
+      (=prepare.rs:776=). It is not a new probe. ZFS maps to
+      =ZfsDaemonProvider=, because that provider carries the daemon's owner
+      and lease identity, which the leak GC and reaper rely on. Other kinds
+      map to the adapter. Git maps to =None=.
+   4. The store selects the provider for clone, destroy and release from the
+      baseline record's =provider= (test 3). A store can then serve
+      baselines that different providers captured, for example after a host
+      gains ZFS.
+   5. =named_starting_point_maintenance.rs=: =copy_on_write_provider= calls
+      the selection. The =cfg(not(unix))= =None= arm and its comment go.
+
+** Open questions for review
+
+   - AgentHarborFS on macOS (=chroot(2)=) and Windows (=subst= /
+     =DefineDosDevice=) applies the branch view per process
+     (=AgentHarborFS.md:13=, =:17-21=). =ClonedInstance.root= must be a path
+     the session's first sandboxed command can open. The branch directory
+     that =AgentHarborFS.md:11= says each view has is the candidate. If the
+     launch must enter the branch's worldview instead,
+     =PublishedSessionView::launch_first_command= needs the provider's
+     binding. That is a spec question for § "Preparing a session view",
+     step 5.
+   - Hosted isolation needs =private_copy_paths= /
+     =instance_private_paths= for each provider:
+     - AgentHarborFS: the =branches/= tree of the mount;
+     - Btrfs: the snapshot subvolume directory.
+
+     § "What a narrowed selection guarantees" must name them, as it names
+     =.zfs/snapshot= today.
+   - Tie-break. =probe_providers= lists AgentHarborFS first, so on a Btrfs
+     host with the snapshots daemon reachable, AgentHarborFS (80) beats
+     Btrfs (80) (=lib.rs:160-196=). FS-Snapshots-Overview § "Provider
+     Selection (Auto)" lists ZFS, then Btrfs, then AgentHarborFS. The
+     comment on =detect_best_cow_provider= (=workspace.rs:1887-1889=) claims
+     that spec order. This doc/behaviour mismatch affects every caller, not
+     only session views. Record it separately if review agrees.
+
+  Close this issue when the per-provider e2e (test 5) passes:
+  - on Linux, for ZFS, Btrfs and AgentHarborFS FUSE;
+  - on macOS, for FSKit;
+  - on Windows, for WinFsp.
+
+* Related
+
+  - issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org (resolved and deleted in a1354039975;
+    in git history). Its Expected section ("on Windows there is no copy-on-write provider")
+    is superseded by the operator decision above.
+  - issues/2026-11-20-the-windows-release-build-stops-on-five-ungated-unix-only-items-in-ah-session-view-ah-rest-server-ah-tui-and-ah-cli.org,
+    rows 1 and 2. They are the same reading, in the build fix.
+  - issues/2026-11-19-ending-a-zfs-session-view-intermittently-fails-dataset-is-busy-and-leaks-the-clone.org.
+    It concerns =ZfsDaemonProvider::destroy_instance=. The ZFS provider in
+    =ah-fs-snapshots= already waits out a busy teardown.
+  - milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org (WA3)
+  - milestones/2026-11-13-Named-Starting-Points.milestones.org (NSP3, NSP4)
+  - milestones/2026-11-06-AgentHarborFS-Branch-Trial.milestones.org. It
+    tracks AgentHarborFS branch creation on all three platforms, which the
+    AgentHarborFS e2e cases depend on.

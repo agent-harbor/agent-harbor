@@ -20,6 +20,7 @@
 import { For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from './ActivityCard.js';
+import { modelDisplayName } from '../../lib/model-display-name.js';
 
 // =============================================================================
 // SubAgentActivityCard
@@ -233,6 +234,27 @@ export interface OrchestrationActivityCardProps {
 }
 
 /**
+ * A log line, with each `model=<id>` said by the model's name (the one
+ * mapping), its full id in the tooltip.
+ */
+function LogText(props: { text: string }): JSX.Element {
+  const parts = () => props.text.split(/(?<=\bmodel=)([^\s,;]+)/);
+  return (
+    <For each={parts()}>
+      {(part, index) =>
+        index() % 2 === 1 && modelDisplayName(part) ? (
+          <span title={part} data-model-id={part}>
+            {modelDisplayName(part)}
+          </span>
+        ) : (
+          part
+        )
+      }
+    </For>
+  );
+}
+
+/**
  * Activity card for orchestration REST API actions.
  *
  * Shows the action in the shared card header and keeps the body focused on
@@ -260,7 +282,7 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
             class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-2 font-mono text-xs leading-relaxed text-gray-300"
             data-testid="session-log-message"
           >
-            {props.description}
+            <LogText text={props.description} />
           </pre>
         </Show>
         <Show when={props.targetSessionId}>

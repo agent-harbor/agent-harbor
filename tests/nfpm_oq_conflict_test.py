@@ -27,7 +27,7 @@ copied list cannot drift from the default one.
 Mock justification: the payload binaries, the ah-lib tree, the Appium tree
 and the Electron app are small stand-in files. The metadata under test does
 not depend on what the payloads contain, and the real payloads are checked by
-the release packaging jobs. The launchers, systemd units, polkit policy,
+the release packaging jobs. The launchers, systemd units, OpenRC service, polkit policy,
 desktop entry and maintainer scripts are the repository's real files.
 """
 
@@ -77,6 +77,7 @@ def stage(work: Path) -> dict[str, str]:
         "LAUNCHER_DIR": str(ROOT / "packaging/nfpm/launchers"),
         "SYSTEMD_DIR": str(ROOT / "packaging/systemd"),
         "POLKIT_DIR": str(ROOT / "packaging/linux/polkit"),
+        "OPENRC_DIR": str(ROOT / "packaging/openrc"),
         "AHLIB_DIR": str(work / "ah-lib"),
         "ELECTRON_DIR": str(work / "electron"),
         "DESKTOP_DIR": str(ROOT / "packaging/nfpm/desktop"),

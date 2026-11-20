@@ -110,8 +110,20 @@ impl NavigationTarget {
 /// dropped whole, never passed as an empty or half-filled argument. Text in
 /// braces that is not a placeholder name stays as written. No shell is
 /// involved: each element stays one argument, whatever it contains.
+///
+/// The first element is the program: if it names a placeholder with no
+/// value, the whole command is dropped (an empty argv, which is not run),
+/// so the next argument is never run as the program.
 pub fn substitute(argv: &[String], values: &BTreeMap<&'static str, String>) -> Vec<String> {
-    argv.iter().filter_map(|element| substitute_element(element, values)).collect()
+    let Some((program, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    let Some(program) = substitute_element(program, values) else {
+        return Vec::new();
+    };
+    std::iter::once(program)
+        .chain(args.iter().filter_map(|element| substitute_element(element, values)))
+        .collect()
 }
 
 /// The names [`NavigationTarget::placeholders`] may fill.
@@ -421,25 +433,11 @@ fn notice(key: &str, outcome: &CommandOutcome, timeout: Duration) -> Option<Stri
     })
 }
 
-/// The name of the machine the viewer runs on (`{local_host}`).
-#[cfg(unix)]
+/// The name of the machine the viewer runs on (`{local_host}`): the
+/// operating system's host name, read as the session handle's `host`
+/// qualifier reads it (`gethostname` on Unix, `COMPUTERNAME` on Windows).
 fn local_host_name() -> Option<String> {
-    let mut buffer = [0u8; 256];
-    // SAFETY: the buffer is valid for its whole length; gethostname writes at
-    // most that many bytes.
-    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
-    if status != 0 {
-        return None;
-    }
-    let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
-    String::from_utf8(buffer[..end].to_vec()).ok().filter(|name| !name.is_empty())
-}
-
-/// The name of the machine the viewer runs on (`{local_host}`): Windows
-/// names it in `COMPUTERNAME`.
-#[cfg(not(unix))]
-fn local_host_name() -> Option<String> {
-    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
+    ah_domain_types::session_handle::host_name()
 }
 
 /// `[multiplexer.navigation]` from the host's own layers (system, user,
@@ -510,6 +508,18 @@ mod tests {
             ])
         );
         assert!(!out.iter().any(String::is_empty));
+    }
+
+    /// A program element whose placeholder has no value drops the whole
+    /// command; the next argument never becomes the program.
+    #[test]
+    fn an_unfilled_program_placeholder_drops_the_command() {
+        let values = BTreeMap::from([("pane", "%3".to_string())]);
+        assert!(substitute(&argv(&["{host}", "rm", "{pane}"]), &values).is_empty());
+        assert!(matches!(
+            run_command(&[], Duration::from_secs(1)),
+            CommandOutcome::NotStarted(_)
+        ));
     }
 
     #[test]

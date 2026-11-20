@@ -333,7 +333,7 @@ impl RestTarget {
 
     fn from_client(client: RestClient) -> Result<Self> {
         let base_url = client.base_url().clone();
-        let http = reqwest::Client::builder()
+        let http = ah_rest_client::trust::client_builder(base_url.as_str())
             .no_proxy()
             .build()
             .context("failed to build REST HTTP client")?;

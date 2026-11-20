@@ -203,6 +203,7 @@ fn test_cache_algebra_laws_composable_backend() {
                     .contract(ContractParams {
                         artifact: reordered.identity.clone(),
                         excluded: excluded.iter().map(|id| id.to_string()).collect(),
+                        paths: None,
                     })
                     .expect("contract")
                 {
@@ -433,6 +434,7 @@ fn test_whole_workspace_backend_has_no_combine() {
             .contract(ContractParams {
                 artifact: both.identity.clone(),
                 excluded: excluded.clone(),
+                paths: None,
             })
             .expect("contract")
         {

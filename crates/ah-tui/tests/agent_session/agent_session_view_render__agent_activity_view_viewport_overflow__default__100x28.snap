@@ -3,7 +3,7 @@ source: crates/ah-tui/tests/agent_session_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  overflow-session                                                                   ║
+║ Agent Activity  overflow-session  · Default                                                        ║
 ║                                                                                                    ║
 ║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
 ║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║

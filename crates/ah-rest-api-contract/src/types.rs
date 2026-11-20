@@ -3168,6 +3168,13 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_tools: Option<Vec<String>>,
+    /// The compact cost figure of a list item (`GET /api/v1/sessions`,
+    /// `specs/REST-Service/API.md` § list sessions). Absent on a single
+    /// session, and absent on a list item when the caller may not read its
+    /// usage records or it has no usage source. Refreshed between reloads by
+    /// the card level of the session's watch stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<crate::usage_summary::SessionListCost>,
     pub status: SessionStatus,
     /// Wall-clock time the session record was created.
     ///

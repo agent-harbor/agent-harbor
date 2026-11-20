@@ -79,6 +79,8 @@ export interface RanCardProps {
   onStop?: () => void;
   /** Sender name for the activity card header */
   senderName?: string;
+  /** The sender's tooltip: the full model id behind a model's name. */
+  senderTitle?: string | undefined;
   /**
    * Click-to-open link spans resolved for the command `output` (activity spans,
    * char ranges into the full `output` text). Detected file paths in the output
@@ -580,6 +582,7 @@ export function RanCard(props: RanCardProps): JSX.Element {
       type="ran"
       title={title()}
       senderName={props.senderName}
+      senderTitle={props.senderTitle}
       actionLabel={
         props.pipelineStages
           ? `ran ${(props.command.split('|')[0] ?? '').trim().split(' ')[0]}...`

@@ -34,6 +34,9 @@ use serde_json::Value;
 
 use crate::SessionViewError;
 use crate::abort_points::{STAGE_CLONED, STAGE_PARKED, STAGE_VERIFIED, abort_point};
+use crate::focus::{
+    ViewPathFocus, apply_focus, check_focus, focus_parking_dir, refuse_enforced, verify_focus,
+};
 use crate::isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
 use crate::layout::{RepositoryLayout, TenantClonesCache, canonical, classify_repository};
 use crate::provider::CowProvider;
@@ -149,6 +152,11 @@ pub struct InstanceRecord {
     pub preparation_path: PreparationPath,
     /// The sandbox's hidden paths for this session.
     pub hidden_paths: Vec<PathBuf>,
+    /// The path subset of one selected repository the view holds (a sparse
+    /// working tree, focus-only); absent when every selected repository is
+    /// whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<ViewPathFocus>,
 }
 
 /// Materializes only a selected closure into a fresh directory (the fallback
@@ -181,6 +189,10 @@ pub struct SessionViewRequest<'a> {
     pub host_os: String,
     /// The closure materializer for the fallback path.
     pub fallback: Option<&'a dyn ClosureMaterializer>,
+    /// A path subset of one selected repository: its working tree becomes a
+    /// sparse checkout of these directories (focus-only; refused for a
+    /// session that needs `enforced` isolation).
+    pub focus: Option<ViewPathFocus>,
 }
 
 /// A published session view: the only way to a session's first sandboxed
@@ -472,6 +484,21 @@ impl SessionViewStore {
             decide_selection_isolation(request.placement, request.backend, &request.host_os)?;
         let baseline = self.baseline(&request.baseline_id)?;
         let (selected, excluded) = split_selection(&baseline, &request.selection)?;
+        let focused = match &request.focus {
+            None => None,
+            Some(focus) => {
+                refuse_enforced(focus, isolation)?;
+                check_focus(focus)?;
+                let repository =
+                    selected.iter().find(|repo| repo.id == focus.repository).ok_or_else(|| {
+                        SessionViewError::InvalidRequest(format!(
+                            "the path focus is on {}, which the selection does not hold",
+                            focus.repository
+                        ))
+                    })?;
+                Some((focus.clone(), repository.path.clone()))
+            }
+        };
 
         let instance_id = format!("{}-{}", sanitize(&request.session_id), unique_suffix());
         let lock = self.lock_instance(&instance_id)?;
@@ -491,6 +518,7 @@ impl SessionViewStore {
                 reason: String::new(),
             },
             hidden_paths: Vec::new(),
+            focus: None,
         };
 
         match (&self.provider, &baseline.image) {
@@ -541,7 +569,16 @@ impl SessionViewStore {
             }
         }
 
+        if let Some((focus, path)) = &focused {
+            // Before verification and publication, like parking: no command
+            // of the session can start in the unfocused tree.
+            apply_focus(&record.root, &record.root.join(path), focus)?;
+            record.focus = Some(focus.clone());
+        }
         verify_instance(&record.root, &selected, &excluded, &record.preparation_path)?;
+        if let Some((focus, path)) = &focused {
+            verify_focus(&record.root.join(path), focus)?;
+        }
         record.hidden_paths = self.hidden_paths(&baseline, &record, &selected, &excluded)?;
         abort_point(STAGE_VERIFIED);
         record.phase = InstancePhase::Published;
@@ -683,6 +720,9 @@ impl SessionViewStore {
         let mut hidden = BTreeSet::new();
         if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
             hidden.insert(parking_dir(&record.root));
+        }
+        if record.focus.is_some() {
+            hidden.insert(focus_parking_dir(&record.root));
         }
         if record.selection_isolation == SelectionIsolation::Enforced {
             hidden.insert(baseline.root.clone());
@@ -1023,6 +1063,7 @@ mod tests {
                 provider: "nested".into(),
             },
             hidden_paths: Vec::new(),
+            focus: None,
         };
         let enforced = store
             .hidden_paths(&baseline, &record(SelectionIsolation::Enforced), &[], &[])

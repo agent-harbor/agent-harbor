@@ -31,13 +31,34 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 /// One request the mock decoded.
 #[derive(Clone, Debug)]
 pub struct Recorded {
+    pub method: String,
     pub target: String,
     pub authorization: Option<String>,
+    /// The request head and its body (the `Content-Length` bytes).
     pub raw: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
+impl Recorded {
+    /// The value of header `name` (case-insensitive), if the head has one.
+    pub fn header(&self, name: &str) -> Option<String> {
+        let head = String::from_utf8_lossy(&self.raw);
+        let head = head.split("\r\n\r\n").next().unwrap_or_default().to_string();
+        head.lines().skip(1).find_map(|line| {
+            line.split_once(':')
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_string())
+        })
+    }
+}
+
+/// What the mock answers a request with, from its method and target: a status
+/// and a JSON body.
+pub type Responder = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+
 /// One loopback TLS server answering for every API host it is started with,
-/// recording every request it decodes and answering `200 {"ok":true}`.
+/// recording every request it decodes and answering `200 {"ok":true}`, or
+/// what its [`Responder`] says ([`MockSaas::start_with`]).
 pub struct MockSaas {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<Recorded>>>,
@@ -45,6 +66,16 @@ pub struct MockSaas {
 
 impl MockSaas {
     pub async fn start(root: &GeneratedCa, hosts: &[&str]) -> Self {
+        Self::start_with(
+            root,
+            hosts,
+            Arc::new(|_: &str, _: &str| (200, r#"{"ok":true}"#.to_string())),
+        )
+        .await
+    }
+
+    /// [`MockSaas::start`], answering each request as `responder` says.
+    pub async fn start_with(root: &GeneratedCa, hosts: &[&str], responder: Responder) -> Self {
         let leaf = issue_server_certificate(
             &root.cert_pem,
             &root.key_pem,
@@ -72,6 +103,7 @@ impl MockSaas {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let recorder = Arc::clone(&recorder);
+                let responder = Arc::clone(&responder);
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
@@ -84,23 +116,42 @@ impl MockSaas {
                             Ok(n) => raw.extend_from_slice(&buffer[..n]),
                         }
                     }
-                    let head = String::from_utf8_lossy(&raw).to_string();
+                    let head_end =
+                        raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len()) + 4;
+                    let head = String::from_utf8_lossy(&raw[..head_end.min(raw.len())]).to_string();
+                    let method = head.split_whitespace().next().unwrap_or_default().to_string();
                     let target = head.split_whitespace().nth(1).unwrap_or_default().to_string();
-                    let authorization = head.lines().find_map(|line| {
-                        line.split_once(':')
-                            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                            .map(|(_, value)| value.trim().to_string())
-                    });
+                    let header = |wanted: &str| {
+                        head.lines().find_map(|line| {
+                            line.split_once(':')
+                                .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                                .map(|(_, value)| value.trim().to_string())
+                        })
+                    };
+                    let authorization = header("authorization");
+                    // The body: what arrived with the head, then the rest of
+                    // its Content-Length.
+                    let length: usize =
+                        header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    while raw.len() < head_end + length {
+                        match tls.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let body = raw.get(head_end..).map(<[u8]>::to_vec).unwrap_or_default();
+                    let (status, answer) = responder(&method, &target);
                     recorder.lock().unwrap().push(Recorded {
+                        method,
                         target,
                         authorization,
                         raw,
+                        body,
                     });
-                    let body = r#"{"ok":true}"#;
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                         connection: close\r\n\r\n{body}",
-                        body.len()
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{answer}",
+                        answer.len()
                     );
                     let _ = tls.write_all(response.as_bytes()).await;
                     let _ = tls.shutdown().await;

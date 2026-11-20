@@ -1362,10 +1362,13 @@ enforces the profile's site modes
 ([Browser-Command.md § Site packs](Browser-Automation/Browser-Command.md#site-packs)).
 The confinement has no side channel a page opens on its own: the pack's pages
 send no WebRTC UDP, their HTTPS goes through the host's proxy for the run,
-which opens no tunnel a web request of the run did not ask for (so a peer
-connection's TURN over TCP reaches no host outside the declared domains), DNS
-prefetch is off, and a
-preconnect hint opens no socket
+which opens no tunnel a web request of the run did not ask for and none to a
+host outside the declared domains (so a peer connection's TURN over TCP
+reaches no host outside them), the run has the profile's browser session to
+itself (the host refuses it with `PROFILE_BUSY` while another instance is
+open on the session, and opens no instance on the session until it ends, so
+no request the pack does not decide issues a tunnel ticket), DNS prefetch is
+off, and a preconnect hint opens no socket
 ([Browser-Command.md § Site modes](Browser-Automation/Browser-Command.md#site-modes),
 "Side channels").
 

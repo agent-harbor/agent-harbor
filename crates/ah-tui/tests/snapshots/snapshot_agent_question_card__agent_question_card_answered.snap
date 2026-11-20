@@ -2,7 +2,7 @@
 source: crates/ah-tui/tests/snapshot_agent_question_card.rs
 expression: text
 ---
- Agent Activity  question-session
+ Agent Activity  question-session  · Default
 
 
 

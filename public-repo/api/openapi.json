@@ -8637,6 +8637,17 @@
             "type": "string",
             "description": "The publication's cache backend mode: `composable` or\n`whole-workspace`."
           },
+          "focus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractPathFocus",
+                "description": "A monorepo path subset the session is focused on: path prefixes of\none remaining repository (`specs/Named-Starting-Points.md`\n§ \"Monorepo path subsets (NSP6)\"). Focus-only in version 1\n(NSP-AREQ11). Absent: every remaining repository is whole."
+              }
+            ]
+          },
           "reason": {
             "type": [
               "string",
@@ -8786,6 +8797,33 @@
               "type": "string"
             },
             "description": "GovernedRepos(S): the remaining repositories plus the\ninherited history-exposed ones, sorted."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ContractPathFocus": {
+        "type": "object",
+        "description": "The path subset of one repository a contracted session is focused on.\nThe whole repository is still present in the session (its object store\nholds every path), so the subset focuses the agents and does not isolate\nthem: `isolation` is always `focus-only` (Named Starting Points,\nNSP-AREQ11), and a record asking for anything else is refused.",
+        "required": [
+          "repository",
+          "prefixes",
+          "isolation"
+        ],
+        "properties": {
+          "isolation": {
+            "type": "string",
+            "description": "`focus-only`."
+          },
+          "prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Path prefixes relative to its root, `/`-separated, sorted and unique."
+          },
+          "repository": {
+            "type": "string",
+            "description": "The repository (one of the remaining repositories)."
           }
         },
         "additionalProperties": false
@@ -21291,6 +21329,17 @@
                 ],
                 "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
               },
+              "cost": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SessionListCost",
+                    "description": "The compact cost figure of a list item (`GET /api/v1/sessions`,\n`specs/REST-Service/API.md` § list sessions). Absent on a single\nsession, and absent on a list item when the caller may not read its\nusage records or it has no usage source. Refreshed between reloads by\nthe card level of the session's watch stream."
+                  }
+                ]
+              },
               "createdAt": {
                 "type": "string",
                 "format": "date-time",
@@ -25767,6 +25816,33 @@
           }
         }
       },
+      "SessionListCost": {
+        "type": "object",
+        "description": "A session's compact cost figure, the `cost` of each item of\n`GET /api/v1/sessions` (`specs/REST-Service/API.md` § list sessions, and\n§ Session watch streams). The three fields are those of\n[`SessionUsageCost`] for the same usage records, with the same names,\nunits and meaning.",
+        "required": [
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "realApproximate"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`SessionUsageCost::api_equivalent_micro_usd`.",
+            "minimum": 0
+          },
+          "realApproximate": {
+            "type": "boolean",
+            "description": "`SessionUsageCost::real_approximate` (the `~` mark of the real figure)."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`SessionUsageCost::real_micro_usd`.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionListResponse": {
         "type": "object",
         "description": "Session list response",
@@ -28873,6 +28949,41 @@
           }
         }
       },
+      "SessionWatchCard": {
+        "type": "object",
+        "description": "The card of a session's watch stream at `level=card`\n(`specs/REST-Service/API.md` § Session watch streams): the figures a task\ncard or list row shows for the session. The stream's `data` is this object\nwith the stream's `sessionId` and `level` added.",
+        "required": [
+          "awaitsInput"
+        ],
+        "properties": {
+          "awaitsInput": {
+            "type": "boolean",
+            "description": "Whether the session is waiting for user input (`activity.awaitingInput`)."
+          },
+          "cost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionListCost",
+                "description": "The compact cost figure. Absent when the caller may not read the\nsession's usage records or the session has no usage source, so a card\nshows no chip."
+              }
+            ]
+          },
+          "status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionStatus",
+                "description": "The session's status, as its list item carries it. Absent for a session\nthis hub holds no row for (its usage records are bound to the caller\nby a remote proxy), which has no status here to report."
+              }
+            ]
+          }
+        }
+      },
       "SessionWorkspaceEvent": {
         "type": "object",
         "description": "Workspace lifecycle event\n\nEmitted during workspace provisioning to track the state of isolated workspaces\n(overlay, snapshot, git_worktree modes). Clients should wait for `WorkspaceStatus::Ready`\nbefore assuming the workspace is available at the specified mount path.",
@@ -31712,19 +31823,6 @@
               "null"
             ],
             "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters)."
-          }
-        }
-      },
-      "UsageSummaryEnd": {
-        "type": "object",
-        "description": "The data of the `end` frame of the usage-summary stream.",
-        "required": [
-          "reason"
-        ],
-        "properties": {
-          "reason": {
-            "type": "string",
-            "description": "Always [`USAGE_SUMMARY_END_REASON_SESSION_ENDED`]."
           }
         }
       },
