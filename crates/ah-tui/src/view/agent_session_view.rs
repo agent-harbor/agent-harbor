@@ -1767,8 +1767,9 @@ pub fn render_agent_session(
     } else {
         // The status row shared with the native views, laid out from the
         // Agent Activity view's template (`specs/Session-Viewer-Status-Bar.md`
-        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The view
-        // has no inbox source yet, and the runway and shared widgets are not
+        // SVSB-AREQ8, § Layout), with the default gutter (§ Gutters). The
+        // shortcut widgets are the view's (SVSB-AREQ14; the live recorder's
+        // are its native view's), and the shared and tools widgets are not
         // built yet. The switch affordance and the ACP label are mutually
         // exclusive:
         //  (a) the interactive runtime UI-switch affordance
@@ -1778,8 +1779,8 @@ pub fn render_agent_session(
         //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
         use crate::view::status_bar::{
-            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusView, StatusWidget,
-            contributed_status_widgets, render_relay_notice, render_status_row,
+            DEFAULT_STATUS_ROW_INSET, ShortcutHits, StatusRow, StatusView, StatusWidget,
+            contributed_status_widgets, render_relay_notice, render_status_row, shortcut_widgets,
         };
 
         // The row spans the whole screen width: its gutter is counted from the
@@ -1800,8 +1801,14 @@ pub fn render_agent_session(
         );
         // The live recorder's relay notice, while its relay is degraded,
         // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
-        let notices: Vec<&str> =
-            [vm.relay_notice(), template_notice.as_deref()].into_iter().flatten().collect();
+        let notices: Vec<&str> = [
+            vm.relay_notice(),
+            template_notice.as_deref(),
+            vm.navigation_notice(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let footer_area = if notices.is_empty() {
             footer_area
         } else {
@@ -1832,7 +1839,11 @@ pub fn render_agent_session(
         // SVSB-AREQ10), and the contributed widgets the template names
         // (SVSB-AREQ9).
         let cost = vm.cost_segment();
+        let model = vm.context_usage().current_model();
         let mut available = vec![
+            model.as_deref().and_then(|model| {
+                StatusWidget::model(model, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
             Some(StatusWidget::halts(&indicators, theme)),
             StatusWidget::changes(&indicators, theme),
             cost.as_ref().map(|segment| {
@@ -1840,6 +1851,9 @@ pub fn render_agent_session(
             }),
             cost.as_ref().map(|segment| {
                 StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+            }),
+            vm.runway_segment().map(|segment| {
+                StatusWidget::runway(&segment, theme, AgentSessionMouseAction::OpenAccountPopup)
             }),
             vm.context_percent_opt().map(|percent| {
                 StatusWidget::context(
@@ -1851,14 +1865,28 @@ pub fn render_agent_session(
             switch,
             acp,
         ];
+        // The shortcut widgets (SVSB-AREQ14).
+        available.extend(shortcut_widgets(
+            vm.status_shortcuts(),
+            theme,
+            ShortcutHits {
+                inbox: AgentSessionMouseAction::InboxNext,
+                next: AgentSessionMouseAction::InboxNext,
+                new: AgentSessionMouseAction::NewConversation,
+                help: AgentSessionMouseAction::ShowAllShortcuts,
+                leader: AgentSessionMouseAction::EnterLeader,
+            },
+        ));
         available.extend(contributed_status_widgets(
             &template,
             vm.contributed_widgets(),
             theme,
             AgentSessionMouseAction::ContributedWidget,
         ));
+        let layout = vm.status_template().layout();
         let row = StatusRow::from_template(DEFAULT_STATUS_ROW_INSET, &template, available)
-            .with_drop_order(vm.status_template().layout().drop_order().as_deref());
+            .with_drop_order(layout.drop_order().as_deref())
+            .with_tiers(layout.tiers.as_ref());
         let hits_drawn = render_status_row(frame, footer_area, theme, &row);
         if let Some(h) = hits.as_deref_mut() {
             for (action, rect) in hits_drawn {

@@ -22,6 +22,8 @@ import { Worker } from 'node:worker_threads';
 import { PROTOCOL_MAJOR, type Message } from './protocol.js';
 import type { FixedClock, HostToWorker, PanelContribution, WorkerToHost } from './plugin-api.js';
 import { type Deployment, deploymentAdmitsPlugin } from './extension-points.js';
+import { type PanelSpan, PanelSpans } from './panel-span.js';
+import { type PluginOptionValues, defaultPluginOptions } from './plugin-options.js';
 
 /** A discovered plugin package: its directory and parsed manifest. */
 export interface DiscoveredPlugin {
@@ -50,6 +52,8 @@ export interface WebFrame {
   contributionId: string;
   html: string;
   morph: 'outer' | 'inner';
+  /** The contribution's placement hint, copied from its panel declaration. */
+  span?: PanelSpan;
 }
 
 /** A TUI frame a plugin pushed. */
@@ -107,6 +111,11 @@ export type WorkerFactory = (args: {
   main: string;
   pluginId: string;
   clock: FixedClock;
+  /**
+   * The plugin's resolved options (protocol 1.2), handed to the worker as
+   * `ctx.options`. A host with no configuration passes the declared defaults.
+   */
+  options?: PluginOptionValues;
   onMessage: (m: WorkerToHost) => void;
   onExit: (code: number) => void;
   onError: (err: Error) => void;
@@ -121,9 +130,9 @@ const DEFAULT_CLOCK: FixedClock = {
 const WORKER_URL = new URL('./worker.mjs', import.meta.url);
 
 function defaultWorkerFactory(): WorkerFactory {
-  return ({ pluginDir, main, pluginId, clock, onMessage, onExit, onError }) => {
+  return ({ pluginDir, main, pluginId, clock, options, onMessage, onExit, onError }) => {
     const worker = new Worker(fileURLToPath(WORKER_URL), {
-      workerData: { pluginDir, main, pluginId, clock },
+      workerData: { pluginDir, main, pluginId, clock, options },
     });
     worker.on('message', (m: WorkerToHost) => onMessage(m));
     worker.on('error', (e: Error) => onError(e));
@@ -267,6 +276,7 @@ export class PluginHost {
           viewer: 'fixed-viewer',
           html: f.html,
           morph: f.morph,
+          ...(f.span ? { span: f.span } : {}),
         },
       })),
     );
@@ -321,6 +331,7 @@ export class PluginHost {
       const panels: RegisteredPanel[] = [];
       const webFrames: WebFrame[] = [];
       const tuiFrames: TuiFrame[] = [];
+      const spans = new PanelSpans(discovered.manifest.id, discovered.manifest);
       let settled = false;
 
       const finish = (fn: () => void) => {
@@ -335,18 +346,28 @@ export class PluginHost {
         main,
         pluginId: discovered.manifest.id,
         clock: this.opts.clock!,
+        // The batch host has no configuration: every plugin gets its defaults.
+        options: defaultPluginOptions(discovered.manifest.id, discovered.manifest),
         onMessage: m => {
           switch (m.type) {
             case 'registerPanel':
+              spans.register(m.panel);
               panels.push({
                 pluginId: m.pluginId,
                 panel: m.panel,
                 contributionId: `${m.pluginId}:${m.panel.id}`,
               });
               break;
-            case 'webFrame':
-              webFrames.push({ contributionId: m.contributionId, html: m.html, morph: m.morph });
+            case 'webFrame': {
+              const span = spans.spanOf(m.contributionId);
+              webFrames.push({
+                contributionId: m.contributionId,
+                html: m.html,
+                morph: m.morph,
+                ...(span ? { span } : {}),
+              });
               break;
+            }
             case 'tuiFrame':
               tuiFrames.push({ contributionId: m.contributionId, ansi: m.ansi });
               break;

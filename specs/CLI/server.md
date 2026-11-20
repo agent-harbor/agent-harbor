@@ -42,6 +42,22 @@ one. The `ah server` group is removed, and no subcommand exists under both
 | `--server <NAME\|URL>` on every command                                                                                                                             | `--hub <NAME\|URL>`                                                  |
 | `[servers.<name>]` in the configuration                                                                                                                             | `[hubs.<name>]`, old entries migrated when loaded                    |
 
+**The on-demand spawn, already in effect** (operator decision, 2026-11-17,
+[Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
+Every internal spawner of the per-user daemon runs the hidden
+`ah daemon serve --daemon-child`, which `ah daemon start` keeps. `ah daemon
+serve` no longer appears in `ah daemon --help`. Run by a person, it prints that
+it is deprecated, to stderr and to the daemon's log. Run with
+`--daemon-child`, the hidden flag that every internal spawner passes and no
+person needs, it prints nothing of the kind. The flag is the only signal. It
+is part of the argv, so a process listing shows a spawned daemon for what it
+is, and the daemon's own children do not inherit it, as they would an
+environment variable. The per-user startup service and a hot upgrade's
+successor are not on-demand spawns: they still run `ah server start
+--no-access-point-loop` until `ah daemon start` exists. Neither does the
+daemon a VM or devcontainer session starts with `--fleet-listen`, a listener
+`ah daemon serve` does not host.
+
 The commands that act on this machine (its daemon, its service units, its
 enrollment daemon, the in-VM helpers) are under `ah daemon` whatever role the
 machine plays, executor host and VM included (operator decision, 2026-11-04).
@@ -135,8 +151,12 @@ OPTIONS
   `managed`; optional for `external-immutable` when the directory basename is
   sufficient for diagnostics.
 - `--runtime-channel <NAME>`: Package channel or installer family such as
-  `nix`, `native-linux`, `portable-linux`, `appimage`, `homebrew`, `macos-app`, or
-  `windows-msi`. Defaults to `package`.
+  `nix`, `native-linux`, `portable-linux`, `homebrew`, `macos-app`, or
+  `windows-msi`. Defaults to `package`. The value is recorded as a label; only
+  `nix` changes the command's behaviour. `appimage` named the Linux AppImage
+  channel, retired on 2026-11-18 ([Packaging.md § Canonical
+  Locations](../Packaging.md#canonical-locations)); it is still accepted as a
+  label and means nothing more.
 - `--daemon-bin <PATH>`: Daemon-capable `ah` binary to probe and start. Defaults
   to `<installed-version-dir>/bin/ah`.
 - `--runtime-pin <PATH>`: Optional package-manager-owned pin that keeps an
@@ -174,13 +194,6 @@ ah server activate-installed-version \
   --installed-version-dir "$HOME/opt/agent-harbor/agent-harbor-portable-1.2.3-x86_64-linux" \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
-  --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
-
-# Linux AppImage: user created an immutable side-by-side AppImage root.
-ah server activate-installed-version \
-  --installed-version-dir "$HOME/.local/share/agent-harbor/versions/agent-harbor-appimage-1.2.3-x86_64-linux" \
-  --storage-mode external-immutable \
-  --runtime-channel appimage \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
 ```
 
@@ -428,8 +441,14 @@ ENVIRONMENT (hub database)
                               to the current schema.
                               With it set, the fleet QUIC service
                               keeps its durable state in the same
-                              database, `--db-path` stops naming a
-                              database, and `--db-url` is refused.
+                              database, `--db-url` is refused, and
+                              `--db-path` stops naming the hub's
+                              database: it names the machine's own
+                              SQLite file, which keeps only per-machine
+                              state (the agent-notification queue, the
+                              recorder's database, the account-limits
+                              import). The notification routing store
+                              and inbox are in the PostgreSQL database.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
@@ -462,14 +481,17 @@ OPTIONS (developer aids)
                               and exit. Useful for publishing the API
                               spec or for client codegen.
 
-OPTIONS (hidden / internal — used by the auto-daemonization spawner)
+OPTIONS (hidden / internal — used by the per-user daemon's starters)
   --no-access-point-loop      Skip the ACP+fleet listener loops; run
                               only the daemon-style services (REST +
                               control socket + recording aggregator +
-                              ACP-bridge socket + PID file). Set by the
-                              auto-daemonization spawn target so the
-                              spawned process behaves identically to
-                              the pre-SC2 `ah daemon serve`.
+                              ACP-bridge socket + PID file), as
+                              `ah daemon serve` does. Set by the
+                              per-user startup service, a hot
+                              upgrade's successor and a VM session's
+                              daemon (`--fleet-listen`). The on-demand spawn
+                              runs `ah daemon serve --daemon-child`
+                              instead (Planned Changes, above).
   --idle-timeout <SECS>       Idle-shutdown timer of the per-user
                               daemon (`--no-access-point-loop`);
                               overrides `daemon.idle-timeout-secs`
@@ -502,9 +524,10 @@ BEHAVIOR:
   pass `--fleet-listen <addr>` explicitly.
 - The auto-daemonization spawner (used by `ah webui`, `ah tui`,
   REST-backed `ah session` commands, and the ACP fallback path) invokes
-  `ah server start --no-access-point-loop` to opt into the legacy daemon
-  shape — REST + control socket + recording aggregator + ACP-bridge socket,
-  no fleet QUIC.
+  the hidden `ah daemon serve --daemon-child`, the daemon shape that
+  `ah server start --no-access-point-loop` also runs — REST + control
+  socket + recording aggregator + ACP-bridge socket, no fleet QUIC
+  ([Auto-Daemonization.md AD-AREQ7](../Auto-Daemonization.md#ad-areq7-the-on-demand-spawn-runs-the-hidden-ah-daemon-serve-which-prints-no-deprecation-banner)).
 - The PID file's canonical name is `server.pid` (SC2 (B)). A
   backward-compatible `daemon.pid` shim is written next to it with
   identical contents and removed atomically on graceful shutdown so
@@ -716,7 +739,8 @@ browser-length (WSIGN-AREQ4). Check:
 ### ah server bootstrap-token
 
 ```text
-ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX>]]
+ah server bootstrap-token [--init [--tls-ca-fingerprint <HEX> |
+                                    --tls-ca-cert-file <PATH>]]
                           [--state-dir <PATH>] [--runtime-dir <PATH>]
 ```
 
@@ -742,7 +766,7 @@ With `--init` it is the first-boot step (`ah-hub-first-boot.service`):
    invalidate every enrolled executor.
 2. It generates a 256-bit single-use secret, formatted
    `bootstrap_v1_<43 base62 characters>`, with `_fp_<sha256>` appended when
-   `--tls-ca-fingerprint` is given.
+   `--tls-ca-fingerprint` or `--tls-ca-cert-file` is given.
 3. It writes the SHA-256 of the secret (the fingerprint suffix is not part of
    the secret) to `<state-dir>/bootstrap/bootstrap-token.hash` (`0600`) and the
    plaintext token to `<runtime-dir>/initial-token`. The plaintext is never
@@ -774,6 +798,66 @@ OPTIONS
 - `--tls-ca-fingerprint <HEX>`: With `--init`, the SHA-256 (64 hex characters)
   of the hub's internal TLS root, appended to the token so the client can pin
   it (`tls_mode = "internal-ca"`, One-Click-Cloud-Launchers.md M2).
+- `--tls-ca-cert-file <PATH>`: With `--init`, the internal TLS root CA
+  certificate (PEM, `ah server tls-internal`'s `root-ca.crt`) whose SHA-256
+  SPKI fingerprint is appended to the token. Mutually exclusive with
+  `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
+  command before anything is written, rather than issuing a token the operator
+  believes is pinned.
+
+### ah server tls-internal
+
+```text
+ah server tls-internal [--state-dir <PATH>] [--dir <PATH>]
+                       [--tls-san <ADDRESS>]... [--discover-sans]
+                       [--print-fingerprint]
+```
+
+DESCRIPTION
+
+Creates or renews the self-hosted hub's internal TLS certificate authority
+(`tls_mode = "internal-ca"`,
+[One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md) § "Mode 2").
+It is the `ExecStart` of `ah-hub-tls-internal.service` and of the weekly
+renewal, and runs as the account that owns the state directory. In
+`<state-dir>/identity/tls-internal/` (`--dir` overrides it, mode `0700`) it
+keeps:
+
+- `root-ca.crt` / `root-ca.key`: a dedicated root CA (ECDSA P-256, ten years,
+  path length 0, key usage `keyCertSign` and `cRLSign`). Created when both are
+  absent; never replaced. One without the other is refused (a new root would
+  invalidate every pinned client), as is a key that does not belong to the
+  certificate.
+- `server-chain.crt` / `server.key` / `server.sans`: the server certificate
+  (ECDSA P-256, two years, `serverAuth`, not a CA) followed by the root in the
+  chain file, its key (`0600`) and the SAN set it was issued for. Every
+  `--tls-san`, the host name and (with `--discover-sans`) the global
+  addresses of the machine's network interfaces (no loopback, no link-local)
+  become Subject Alternative Names: an IP address as an `iPAddress` name, the
+  rest as DNS names. It is re-issued, under the same root, when the SAN set
+  changed or fewer than 60 days of validity remain, and left alone otherwise,
+  so the command is safe to run at every boot and from a timer.
+
+Files are written atomically (temporary file, `fsync`, `rename`), so the TLS
+terminator never reads a torn file.
+
+It prints the root's SHA-256 SPKI fingerprint (public information, the value of
+the bootstrap token's `_fp_` suffix) and whether the server certificate was
+issued, never a key. With no address at all (no `--tls-san`, nothing
+discovered) it fails and writes nothing.
+
+OPTIONS
+
+- `--state-dir <PATH>`: The hub state directory. Default `$AH_HUB_STATE_DIR`,
+  else `/var/lib/ah`.
+- `--dir <PATH>`: The directory of the CA files, instead of
+  `<state-dir>/identity/tls-internal`.
+- `--tls-san <ADDRESS>`: An IP address or host name the certificate must cover.
+  Repeatable; `$AH_TLS_SANS` (comma-separated) is read too.
+- `--discover-sans`: Also cover the machine's host name and interface
+  addresses. A public address that a cloud provider NATs to the instance is on
+  no interface: pass it with `--tls-san`.
+- `--print-fingerprint`: Print only the fingerprint.
 
 ### ah server autostart / ah server remote-tasks
 
@@ -2075,6 +2159,8 @@ OPTIONS
   --llm-api-key <KEY>           API key for custom LLM API
   --llm-api-proxy-url <URL>     LLM API proxy URL
   --acp-agent-cmd <CMD>         When --agent acp: command to launch an ACP agent (env: AH_ACP_AGENT_CMD)
+  --acp-stdio                   When --agent acp: hand the agent's ACP stdio to the caller
+                                 instead of driving it (no --prompt; local launches only)
   --repo <PATH>                 Repository path (auto-detected if omitted)
   --working-copy <auto|cow-overlay|worktree|in-place>
                                  Working copy mode for isolation (default: auto)
@@ -2287,6 +2373,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
+   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt`, runs no viewer and forwards no session events: the caller records the session from the ACP stream. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
@@ -2617,9 +2704,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     `SIGTERM` or `SIGHUP` it settles the row `interrupted` when the agent
     exits or 1 s after the signal, whichever comes first, because whoever
     sent it may follow up with `SIGKILL` (the recorder's supervisor gives its
-    tree 2 s). A `SIGTERM` is a reboot's or a logout's as far as the launch
-    can tell, and a `SIGHUP` a lost terminal: nobody decided the session
-    stops, and it can be resumed
+    tree 5 s, below). A `SIGTERM` is a reboot's or a logout's as far as the
+    launch can tell, and a `SIGHUP` a lost terminal: nobody decided the
+    session stops, and it can be resumed
     ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
     decision 1). It kills an agent that is still running 10 s after the
     signal. After `SIGINT` the run is `stopped` only if the agent then exits
@@ -2653,7 +2740,19 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     is unaffected; the parent sees the signal without the core flag. Under
     `ah agent record` the command supervisor reports a signal death as
     `128 + N`, and the recorder reports a non-zero code as
-    `Process exited with non-zero status: N` and exits 1 itself.
+    `Process exited with non-zero status: N` and exits 1 itself, unless the
+    recorder was asked to stop the run (REC-AREQ1, below).
+  - **The recorder's supervisor gives the tree 5 s.** A stop the recorder
+    makes (a `SIGTERM` or `SIGHUP` it received, or `ah session stop`) is sent
+    to every process of the recorded tree, and whatever still runs 5 s later
+    is killed (`ah_proc_contain::command_supervisor::GRACE`). The 5 s cover
+    the agent's own clean-up and then the launch's settlement and exit:
+    settling records the session's Git end before it writes the row, which
+    runs several `git` processes. With the 2 s it was before (until
+    2026-11-19), a launch on a loaded macOS host (load average 50 on 16
+    cores) was killed while it ran them, behind an agent that took 0.8 s to
+    exit: the Git end was lost and the recorder reported 137, not the
+    agent's code.
   - **The agent dies with the launch.** On Linux the agent is spawned with
     `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
     exited, so killing the launch outright (`SIGKILL`) kills the agent, as
@@ -2705,6 +2804,47 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
     Seatbelt profile, leaves the row to the startup sweep
     (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
+
+##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
+
+Decision of the operator, 2026-11-17. When `ah session stop` reaches a
+session's recorder over its task-manager connection (a
+`TaskManagerMessage::Signal`), `ah agent record` reports the run as
+interrupted and exits with the conventional status of the signal the stop
+carried: `128 + N`, 143 for `SIGTERM` (what `ah session stop` sends), 129 for
+`SIGHUP`, 137 for `SIGKILL`, and 130 for a `SIGINT`. It prints
+`Process interrupted by a requested stop (SIGTERM): exit status 143` (with
+that signal's name and code) on stderr. Before the decision it exited 0
+whatever the launch exited with, and no spec said what it exits with.
+
+- **The code is the stop signal's, not the agent's.** An agent may trap the
+  signal and exit with a code of its own, 0 included, or be killed by the
+  supervisor's `SIGKILL` when its grace runs out (2 s when this was decided,
+  5 s since 2026-11-19: "The recorder's supervisor gives the tree 5 s",
+  above); neither says why the run ended. The first signal of the request
+  decides: a `SIGTERM` that the task manager escalates to `SIGKILL` is
+  still 143. Today a `SIGINT` from the task manager is the dashboard's Stop
+  button, which the recorder types into the agent's terminal as Ctrl-C
+  rather than stopping the run, so it does not reach this rule.
+- **An exit is still required.** A recorder that never saw its agent exit
+  reports `Process did not exit cleanly` (exit 1), as before; a person who
+  closed the recorder (`Esc` after the agent exited) still ends it with 0.
+- **The session's status is not decided by the code.** An operator's `stopped`
+  is kept ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1), and the recorder's own terminal status for a requested stop
+  stays `stopped`. A launch that settles its row after its recorder returns
+  reads the requested stop as no failure of its own: the stop's message is
+  not the run's failure cause.
+- **Scope.** The native recorder (`ah agent record` without
+  `--passthrough --headless`). The passthrough recorder takes no stop over a
+  task-manager connection; a `SIGINT` to its own process (a person's Ctrl-C)
+  reports the agent's exit as before.
+
+Check: `requested_stop_reports_the_stop_signals_conventional_code` and
+`requested_stop_still_requires_an_observed_exit` (`crates/ah-tui/src/record.rs`),
+`a_requested_stop_is_no_failure_of_the_run` (`crates/ah-cli/src/detach.rs`),
+and `e2e_cli_recorder_wrapped_agent_start_sigterm_keeps_an_operators_stop`
+(`tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs`).
 
 **Examples:**
 
@@ -3113,6 +3253,7 @@ BEHAVIOR:
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
 - **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
+- **Exit status**: 0 when the recorded command exits 0; 1, with `Process exited with non-zero status: N` on stderr, when it exits non-zero; and `128 + N` when the recorder was asked to stop the run with signal `N` over its task-manager connection (`ah session stop`: 143), whatever the command then exited with ([REC-AREQ1](#rec-areq1-a-recorder-asked-to-stop-its-run-exits-as-interrupted-with-the-stop-signals-conventional-code-statusapproved), operator decision of 2026-11-17).
 
 ### ah show-sandbox-execution
 

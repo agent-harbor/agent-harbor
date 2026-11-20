@@ -301,12 +301,25 @@ pub fn is_callers_own_home(home: &std::path::Path) -> bool {
     candidates.extend(non_empty_env("USERPROFILE"));
     candidates.extend(resolve_effective_user_home());
     candidates.extend(resolve_real_user_home());
-    #[cfg(unix)]
-    candidates.extend(resolve_real_user_home_unix());
-    #[cfg(not(unix))]
-    candidates.extend(dirs::home_dir());
+    candidates.extend(resolve_os_account_home());
 
     candidates.iter().any(|candidate| same_directory(candidate, home))
+}
+
+/// The OS account's own home: the passwd entry on unix, the profile folder
+/// elsewhere. Unlike [`resolve_real_user_home`] it ignores `_AH_TEST_HOME` as
+/// well as `$HOME`, so it names the developer's real home even inside a test
+/// that redirected both — which is what a guard keeping tests out of that
+/// home must compare against.
+pub fn resolve_os_account_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        resolve_real_user_home_unix()
+    }
+    #[cfg(not(unix))]
+    {
+        dirs::home_dir()
+    }
 }
 
 /// `a` and `b` name the same directory: equal as written, or equal once both

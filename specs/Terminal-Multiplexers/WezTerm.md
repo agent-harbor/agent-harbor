@@ -59,9 +59,16 @@ Unlike some terminals, WezTerm's CLI works immediately without socket setup - co
 - Auto‑starting commands: Provide command after `spawn`/`split-pane` (it execs in the new PTY). Alternative: spawn empty then `send-text` + carriage return.
 - Focus/activate existing pane: `activate-pane-direction`, `activate-pane --pane-id`, `activate-tab --tab-id`, `activate --window-id`; Lua: `pane:activate()`, `tab:activate()`, `window:focus()`.
 - Send keys / scripted answers: `send-text` (literal bytes), `--no-paste` to simulate typing timing; OSC & Paste operations; Lua `pane:send_text()` for programmatic injection.
-- Startup layout recipe: Script constructs window, editor pane (left), task TUI pane (right 60%), log pane (bottom left 30%). See detailed example below.
+- Startup layout recipe: one window running the session TUI; workspace tools open as a new window or a split beside it (TUI PRD). The detailed example below shows the split primitives.
 
 ## Creating a New Tab With Split Layout
+
+> **Layout changed (☐ proposed 2026-10-23).** A task window now holds **one pane** running
+> the Agent Harbor session TUI; a terminal, a changes viewer and an editor are opened from it
+> on demand as a new window or a pane beside it
+> ([TUI-PRD.md → Task Window and Workspace Tools](../TUI-PRD.md#task-window-and-workspace-tools)).
+> The split recipe below remains the backend's primitive for that second step — opening a
+> tool beside the session pane — not a layout opened at launch.
 
 Goal: For task `<TASK_ID>` create/focus a workspace `task-<TASK_ID>` with:
 

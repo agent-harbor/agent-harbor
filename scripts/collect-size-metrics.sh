@@ -198,9 +198,11 @@ collect_packages() {
 
     local name
     case "$basename" in
-    agent-harbor-*x86_64*) name="agent-harbor.AppImage (x86_64)" ;;
     agent-harbor-gui-*x64*) name="agent-harbor-gui.AppImage (x64)" ;;
     agent-harbor-gui-*arm64*) name="agent-harbor-gui.AppImage (arm64)" ;;
+    # electron-builder's own names: only the arm64 image carries its arch.
+    "Agent Harbor-"*-arm64.AppImage) name="agent-harbor-gui.AppImage (arm64)" ;;
+    "Agent Harbor-"*) name="agent-harbor-gui.AppImage (x64)" ;;
     *) name="$basename" ;;
     esac
 

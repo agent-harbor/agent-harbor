@@ -1,0 +1,179 @@
+<!doctype html>
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+
+A stand-in agent's candidate design (Layout B: a top bar) for a variant comparison
+(specs/Agent-Feedback.md § Variant comparison), laid out at 1280 x 800.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' 'unsafe-inline' data: blob: https:; connect-src 'self'; frame-src 'self' https:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Layout B: a top bar</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 1280px;
+        height: 800px;
+        overflow: hidden;
+        font:
+          15px system-ui,
+          sans-serif;
+        color: #0f172a;
+        background: #f8fafc;
+      }
+      .muted {
+        color: #64748b;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 16px;
+      }
+      .kpi b {
+        display: block;
+        font-size: 28px;
+        margin-top: 4px;
+      }
+      .bar {
+        height: 10px;
+        border-radius: 5px;
+        background: #e2e8f0;
+        margin: 10px 0;
+      }
+      .bar i {
+        display: block;
+        height: 100%;
+        border-radius: 5px;
+        background: #0891b2;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      td,
+      th {
+        text-align: left;
+        padding: 8px 6px;
+        border-bottom: 1px solid #e2e8f0;
+        font-size: 14px;
+      }
+      th {
+        color: #64748b;
+        font-weight: 500;
+      }
+      .top {
+        height: 64px;
+        background: #fff;
+        border-bottom: 1px solid #e2e8f0;
+        display: flex;
+        align-items: center;
+        gap: 28px;
+        padding: 0 32px;
+      }
+      .top a {
+        color: #475569;
+      }
+      .top a.on {
+        color: #0891b2;
+        font-weight: 600;
+        border-bottom: 2px solid #0891b2;
+        padding-bottom: 20px;
+        margin-top: 22px;
+      }
+      .main {
+        padding: 28px 32px;
+        display: grid;
+        grid-template-columns: 2fr 1fr;
+        gap: 20px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="top">
+      <b style="font-size: 18px">Indexer</b><a class="on">Overview</a><a>Jobs</a><a>Corpora</a
+      ><a>Budgets</a><a>Settings</a>
+    </header>
+    <main class="main">
+      <div class="card">
+        <h3 style="margin-top: 0">Jobs</h3>
+        <table>
+          <tr>
+            <th>Job</th>
+            <th>State</th>
+            <th>Progress</th>
+            <th>Started</th>
+          </tr>
+          <tr>
+            <td>indexer-1</td>
+            <td>queued</td>
+            <td>37%</td>
+            <td>3 min</td>
+          </tr>
+          <tr>
+            <td>indexer-2</td>
+            <td>failed</td>
+            <td>74%</td>
+            <td>4 min</td>
+          </tr>
+          <tr>
+            <td>indexer-3</td>
+            <td>running</td>
+            <td>11%</td>
+            <td>5 min</td>
+          </tr>
+          <tr>
+            <td>indexer-4</td>
+            <td>done</td>
+            <td>48%</td>
+            <td>6 min</td>
+          </tr>
+          <tr>
+            <td>indexer-5</td>
+            <td>running</td>
+            <td>85%</td>
+            <td>7 min</td>
+          </tr>
+          <tr>
+            <td>indexer-6</td>
+            <td>queued</td>
+            <td>22%</td>
+            <td>8 min</td>
+          </tr>
+          <tr>
+            <td>indexer-7</td>
+            <td>failed</td>
+            <td>59%</td>
+            <td>9 min</td>
+          </tr>
+        </table>
+      </div>
+      <div>
+        <div class="kpis">
+          <div class="card kpi"><span class="muted">Docs indexed</span><b>1.28 M</b></div>
+          <div class="card kpi"><span class="muted">Throughput</span><b>1,742/s</b></div>
+          <div class="card kpi"><span class="muted">Failures</span><b>3</b></div>
+          <div class="card kpi"><span class="muted">Cost today</span><b>$5.50</b></div>
+        </div>
+        <div class="card" style="margin-top: 14px">
+          <h3 style="margin-top: 0">Budget</h3>
+          <div class="bar"><i style="width: 62%"></i></div>
+          <span class="muted">2.5 of 4 GiB</span>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

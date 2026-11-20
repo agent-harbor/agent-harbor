@@ -207,12 +207,13 @@ fn list_includes_fleet(filters: &FilterQuery) -> bool {
     filters.task_id.is_none() && filters.project_id.is_none()
 }
 
-/// Whether `session` passes the list's status and agent filters.
+/// Whether `session` passes the list's status, agent and identity filters.
 fn passes_list_filters(session: &Session, filters: &FilterQuery) -> bool {
-    filters
-        .status
-        .as_deref()
-        .is_none_or(|status| status.eq_ignore_ascii_case(&session.status.to_string()))
+    crate::session_list_filters::passes_identity_filters(session, filters)
+        && filters
+            .status
+            .as_deref()
+            .is_none_or(|status| status.eq_ignore_ascii_case(&session.status.to_string()))
         && filters.agent.as_deref().is_none_or(|agent| {
             agent.eq_ignore_ascii_case(&session.agent.agent.software.to_string())
         })

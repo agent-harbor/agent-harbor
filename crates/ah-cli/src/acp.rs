@@ -1189,9 +1189,12 @@ fn unified_daemon_spawn_args(
         exe.into(),
         "--log-file".into(),
         log_file.into(),
-        "server".into(),
-        "start".into(),
-        "--no-access-point-loop".into(),
+        // The on-demand spawn's argv (`specs/Auto-Daemonization.md` AD-AREQ7):
+        // the hidden `ah daemon serve`, whose `--daemon-child` keeps the
+        // deprecation banner meant for a person out of the daemon's log.
+        "daemon".into(),
+        "serve".into(),
+        "--daemon-child".into(),
     ];
     if let Some(secs) = idle_timeout {
         spawn_args.push("--idle-timeout".into());
@@ -1235,10 +1238,8 @@ async fn ensure_unified_daemon(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // SC2 (B): spawn via `ah server start --no-access-point-loop`
-    // (the unified server payload). `ah daemon serve` is now a
-    // deprecation alias (Commit C) for the same path; preferring the
-    // canonical command keeps process listings + logs honest.
+    // The on-demand spawn's argv, the hidden `ah daemon serve --daemon-child`
+    // (`unified_daemon_spawn_args`, `specs/Auto-Daemonization.md` AD-AREQ7).
     let spawn_args = unified_daemon_spawn_args(&exe, &log_file, idle_timeout, remote_server);
 
     let payload_version = crate::daemon::payload_version_for_executable(&exe);

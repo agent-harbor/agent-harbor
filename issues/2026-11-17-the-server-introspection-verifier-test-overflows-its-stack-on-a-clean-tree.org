@@ -1,0 +1,41 @@
+#+TITLE: The server-introspection verifier test overflows its stack on a clean tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-17
+  :observed_in: agent-harbor =agents= =78c08c5f34= (a clean detached worktree, no local change) on nixos-ci-bare-002; first seen in the full =llm-api-proxy= run of the EWS8 step-3 change (on =b33f9530f9=)
+  :area: =crates/llm-api-proxy/tests/server_introspection_verifier.rs=, test =serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca=
+  :END:
+
+* Expected
+
+  The test passes. It verifies milestone M3 of
+  =milestones/2026-10-16-Remote-LLM-Proxy.milestones.org= (decisions Q1, Q3,
+  Q4: a =serve-remote --token-verifier server:<URL>= refuses a revoked token
+  before any upstream connection and registers its CA fingerprint), and the
+  package gate of =llm-api-proxy= (=just test-rust-package llm-api-proxy=)
+  runs it on every change, so an abort there hides whether M3 still holds.
+
+* Observed
+
+  #+begin_example
+  SIGABRT llm-api-proxy::server_introspection_verifier serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca
+    thread 'serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca' has overflowed its stack
+    fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  It aborts in the full package run, alone on the changed tree, and alone on
+  the clean tree above (=just test-rust-package-focused llm-api-proxy -E
+  'test(serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca)'=,
+  exit 100, =CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4=). The EWS8 change that
+  found it touches no proxy source.
+
+* Cause
+
+  Not investigated: found during other work. The test thread's stack is
+  exhausted (a debug build of a deep async state machine, or a recursion).
+
+* Fix
+
+  To be found by the test's owner; the test must not be weakened.

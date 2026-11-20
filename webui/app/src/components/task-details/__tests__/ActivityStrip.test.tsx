@@ -108,7 +108,7 @@ describe('ActivityStrip', () => {
     );
   });
 
-  it('tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract: Create Branch needs a snapshot', () => {
+  it('tdp_areq7_create_branch_only_on_snapshot_moments_and_keyboard_contract: Fork here needs a snapshot', () => {
     const { onCreateBranch } = mount();
     hoverAt(0.5);
     fireEvent.click(screen.getByTestId('activity-strip-create-branch'));
@@ -162,5 +162,80 @@ describe('ActivityStrip', () => {
     expect(screen.queryByTestId('activity-strip-popup')).toBeNull();
     hoverAt(0.2);
     expect(screen.getByTestId('activity-strip-popup')).toBeTruthy();
+  });
+
+  it('tdp_areq7_a_click_on_an_event_dot_jumps_to_what_it_is_about', () => {
+    const { onLink } = mount();
+    fireEvent.click(screen.getByTestId('activity-strip-marker-moment-1'));
+    expect(onLink).toHaveBeenCalledWith(
+      { kind: 'seek', label: 'See the agent’s screen then', momentId: 'm1' },
+      expect.objectContaining({ id: 'moment-1' }),
+    );
+    // A dot with nothing to open does nothing.
+    onLink.mockClear();
+    fireEvent.click(screen.getByTestId('activity-strip-marker-turn-1'));
+    expect(onLink).not.toHaveBeenCalled();
+  });
+
+  it('tdp_areq7_enter_or_space_on_a_dot_jumps_and_focus_shows_its_tooltip', () => {
+    const { onLink } = mount();
+    const marker = screen.getByTestId('activity-strip-marker-commit-1');
+    fireEvent.focus(marker);
+    expect(screen.getByTestId('activity-strip-event-label').textContent).toBe('Commit abc');
+    expect(screen.getByTestId('activity-strip-tick-commit-1').getAttribute('data-current')).toBe(
+      'true',
+    );
+    fireEvent.keyDown(marker, { key: 'Enter' });
+    expect(onLink).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'diff', commitId: 'abc' }),
+      expect.objectContaining({ id: 'commit-1' }),
+    );
+    fireEvent.keyDown(marker, { key: ' ' });
+    expect(onLink).toHaveBeenCalledTimes(2);
+  });
+
+  it('tdp_areq7_the_tooltip_of_a_branch_point_says_so', () => {
+    mount();
+    fireEvent.focus(screen.getByTestId('activity-strip-marker-moment-1'));
+    expect(screen.getByTestId('activity-strip-branch-point')).toBeTruthy();
+    fireEvent.focus(screen.getByTestId('activity-strip-marker-moment-2'));
+    expect(screen.queryByTestId('activity-strip-branch-point')).toBeNull();
+  });
+
+  it('tdp_areq7_right_click_on_a_branch_point_offers_create_branch', () => {
+    const { onCreateBranch } = mount();
+    fireEvent.contextMenu(screen.getByTestId('activity-strip-marker-moment-1'));
+    const menu = screen.getByTestId('activity-strip-context-menu');
+    expect(menu).toBeTruthy();
+    fireEvent.click(screen.getByTestId('activity-strip-context-create-branch'));
+    expect(onCreateBranch).toHaveBeenCalledWith(expect.objectContaining({ id: 'moment-1' }));
+    expect(screen.queryByTestId('activity-strip-context-menu')).toBeNull();
+  });
+
+  it('tdp_areq7_the_create_branch_menu_closes_on_escape_and_outside_press', () => {
+    mount();
+    fireEvent.contextMenu(screen.getByTestId('activity-strip-marker-moment-1'));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('activity-strip-context-menu')).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId('activity-strip-marker-moment-1'));
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('activity-strip-context-menu')).toBeNull();
+  });
+
+  it('tdp_areq7_right_click_elsewhere_than_a_branch_point_offers_nothing', () => {
+    mount();
+    fireEvent.contextMenu(screen.getByTestId('activity-strip-marker-moment-2'));
+    fireEvent.contextMenu(screen.getByTestId('activity-strip-marker-commit-1'));
+    expect(screen.queryByTestId('activity-strip-context-menu')).toBeNull();
+  });
+
+  it('tdp_areq7_the_viewed_moment_and_a_live_session_are_marked', () => {
+    mount({ viewingMs: START + 50 * MIN, live: true });
+    expect(screen.getByTestId('activity-strip-viewing').style.left).toBe('50%');
+    expect(screen.getByTestId('activity-strip-live')).toBeTruthy();
+    cleanup();
+    mount();
+    expect(screen.queryByTestId('activity-strip-viewing')).toBeNull();
+    expect(screen.queryByTestId('activity-strip-live')).toBeNull();
   });
 });

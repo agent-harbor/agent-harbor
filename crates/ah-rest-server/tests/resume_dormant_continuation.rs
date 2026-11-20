@@ -405,6 +405,40 @@ async fn resumed_runtime_identity_mismatch_is_stopped_and_rejected() {
     );
 }
 
+/// Agent Session Supervision M2 P9b: a resume whose agent name resolves to no
+/// agent adapter is refused before any process starts, with the durable
+/// workspace kept; it is never launched without its regenerated native
+/// session imported. The production factory (`ah_agents::agent_by_name`)
+/// runs; only the name is one no adapter has.
+#[tokio::test]
+async fn test_resume_machinery_refuses_an_agent_name_with_no_adapter() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let machinery = machinery(tmp.path().join("fork"), launcher.clone());
+    let mut ctx = make_context("unknown-adapter-session", tmp.path().join("workspace"));
+    ctx.agent_name = Some("no-such-agent-adapter".to_string());
+
+    let error = match machinery.resume(ctx).await {
+        Ok(_) => panic!("a resume with no agent adapter must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("no agent adapter is named \"no-such-agent-adapter\""),
+        "{error}"
+    );
+    assert!(error.contains("durable workspace retained"), "{error}");
+    assert!(
+        launcher.launched.lock().unwrap().is_empty(),
+        "no process may start without the imported session"
+    );
+
+    // Control: the same context with no agent name (a pure test double) has
+    // no import step and resumes.
+    let ctx = make_context("no-adapter-session", tmp.path().join("workspace"));
+    machinery.resume(ctx).await.expect("a context with no agent name resumes");
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn rest_resume_persists_resuming_before_runtime_launch() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -442,8 +476,8 @@ async fn rest_resume_persists_resuming_before_runtime_launch() {
     let factory: ProviderFactory = Arc::new(move |_workspace: &Path| {
         Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _)
     });
-    let machinery = ProductionResumeMachinery::new(factory, launcher.clone())
-        .with_executor_factory(Arc::new(|_| None));
+    let machinery =
+        ProductionResumeMachinery::new(factory, launcher.clone()).without_import_session();
     let resumer = RestSessionResumer::continuation(
         store_for_launcher,
         Arc::new(NoopController),

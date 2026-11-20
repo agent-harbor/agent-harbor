@@ -74,6 +74,7 @@ async fn spawn_export_server(
     let state = AppState {
         watch_limits: Default::default(),
         context_asks: Default::default(),
+        account_switches: Default::default(),
         onboarding: None,
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,

@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Build the bundled `oq` CLI at the revision Cargo.lock pins for `oq-core`.
+"""Build the bundled `oq` CLI at the revision Cargo.lock pins for `org-query`.
 
 Every packaged `ah` runtime ships `oq` (https://github.com/agent-harbor/oq)
 beside the `ah` executable; `ah` names it in AH_OQ_BIN for the processes it
@@ -12,10 +12,12 @@ starts, so the TypeScript plan readers find it outside the dev shell
 other target electron-builder packages from target/<triple>/release) build it
 here.
 
-The source URL and revision are read from the `oq-core` entry of Cargo.lock,
+The source URL and revision are read from the `org-query` entry of Cargo.lock,
 the same entry nix/packages.nix reads, so the CLI can never drift from the
 crate `ah` links: a pin move is the Cargo.lock change alone. `cargo install
---locked` builds it with oq's own Cargo.lock.
+--locked` builds it with oq's own Cargo.lock. The library `ah` links is the
+`org-query` package and the CLI is the `org-query-cli` package, whose binary
+is `oq` (operator decision 2026-11-17).
 
 The result is `oq` (`oq.exe` on Windows targets) in
 `${CARGO_TARGET_DIR:-<repo>/target}/<triple>/release/`, beside the other cargo
@@ -35,30 +37,33 @@ import sys
 import tomllib
 from urllib.parse import parse_qs, urlsplit
 
-OQ_CORE = "oq-core"
-OQ_PACKAGE = "oq"
+# The Cargo package `ah` links (library crate `oq_core`).
+OQ_LIBRARY_PACKAGE = "org-query"
+# The Cargo package that builds the CLI, and the CLI binary it installs.
+OQ_CLI_PACKAGE = "org-query-cli"
+OQ_BINARY = "oq"
 _REVISION = re.compile(r"[0-9a-f]{40}")
 
 
 class OqPinError(ValueError):
-    """Cargo.lock does not pin `oq-core` to exactly one git revision."""
+    """Cargo.lock does not pin `org-query` to exactly one git revision."""
 
 
 @dataclass(frozen=True)
 class OqPin:
-    """The git source of the pinned `oq-core`, which also builds the `oq` CLI."""
+    """The git source of the pinned `org-query`, which also builds the `oq` CLI."""
 
     url: str
     rev: str
 
 
 def oq_pin_from_lock_text(text: str) -> OqPin:
-    """Return the git URL and revision of Cargo.lock's `oq-core` entry.
+    """Return the git URL and revision of Cargo.lock's `org-query` entry.
 
     Cargo writes a git source as `git+<url>?rev=<rev>#<resolved commit>`
     (https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#specifying-dependencies-from-git-repositories).
     The pin must be a full commit, and the requested and resolved revisions
-    must agree; anything else (no entry, a registry `oq-core`, a branch pin,
+    must agree; anything else (no entry, a registry `org-query`, a branch pin,
     two git entries) is refused rather than guessed.
     """
     try:
@@ -68,11 +73,11 @@ def oq_pin_from_lock_text(text: str) -> OqPin:
     sources = [
         package.get("source", "")
         for package in lock.get("package", [])
-        if package.get("name") == OQ_CORE and package.get("source", "").startswith("git+")
+        if package.get("name") == OQ_LIBRARY_PACKAGE and package.get("source", "").startswith("git+")
     ]
     if len(sources) != 1:
         raise OqPinError(
-            f"Cargo.lock must have exactly one git-sourced {OQ_CORE} entry, found {len(sources)}"
+            f"Cargo.lock must have exactly one git-sourced {OQ_LIBRARY_PACKAGE} entry, found {len(sources)}"
         )
     source = sources[0]
     parts = urlsplit(source.removeprefix("git+"))
@@ -82,13 +87,13 @@ def oq_pin_from_lock_text(text: str) -> OqPin:
     query = parse_qs(parts.query, keep_blank_values=True)
     resolved = parts.fragment
     if query != {"rev": [resolved]} or not _REVISION.fullmatch(resolved):
-        raise OqPinError(f"{OQ_CORE} is not pinned to one full commit revision: {source}")
+        raise OqPinError(f"{OQ_LIBRARY_PACKAGE} is not pinned to one full commit revision: {source}")
     url = parts._replace(query="", fragment="").geturl()
     return OqPin(url=url, rev=resolved)
 
 
 def oq_pin(cargo_lock: Path) -> OqPin:
-    """Read the `oq-core` pin from a Cargo.lock file."""
+    """Read the `org-query` pin from a Cargo.lock file."""
     return oq_pin_from_lock_text(cargo_lock.read_text(encoding="utf-8"))
 
 
@@ -100,7 +105,8 @@ def oq_file_name(target: str) -> str:
 def install_command(pin: OqPin, target: str, root: Path, cargo: str = "cargo") -> list[str]:
     """The `cargo install` invocation that builds the pinned `oq` for `target`.
 
-    `--locked` uses oq's own Cargo.lock; `--force` rebuilds even when an `oq`
+    It installs the `oq` binary of the `org-query-cli` package. `--locked`
+    uses oq's own Cargo.lock; `--force` rebuilds even when an `oq`
     of the same version is already installed under `root`, so the result is
     always this pin's build.
     """
@@ -118,8 +124,8 @@ def install_command(pin: OqPin, target: str, root: Path, cargo: str = "cargo") -
         "--root",
         str(root),
         "--bin",
-        OQ_PACKAGE,
-        OQ_PACKAGE,
+        OQ_BINARY,
+        OQ_CLI_PACKAGE,
     ]
 
 

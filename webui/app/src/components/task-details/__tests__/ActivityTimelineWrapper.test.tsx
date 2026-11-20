@@ -957,7 +957,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     oldTimelineVM.updateScrollPosition(100, 800);
     await waitFor(() => {
       expect(
-        document.querySelector('[data-testid="auto-follow-paused-indicator"]'),
+        document.querySelector('[data-testid="jump-to-latest-button"]'),
         `log: ${logPath}`,
       ).not.toBeNull();
     });
@@ -1007,7 +1007,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     expect(newTimelineVM?.maxScrollPosition, `log: ${logPath}`).toBe(0);
     expect(newTimelineVM?.isAutoFollowing, `log: ${logPath}`).toBe(true);
     expect(
-      document.querySelector('[data-testid="auto-follow-paused-indicator"]'),
+      document.querySelector('[data-testid="jump-to-latest-button"]'),
       `log: ${logPath}`,
     ).toBeNull();
 

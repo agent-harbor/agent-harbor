@@ -153,6 +153,28 @@ describe('writeStatusFile', () => {
     expect(parsed.milestones[0]?.verification).toHaveLength(1);
   });
 
+  it('round-trips a deliverable row addressed without being implemented', () => {
+    // ah-lib/specs/Milestones-Files.md "Deliverable Rows": the `addressed:`
+    // line is written back indented under its row, and reads back unchanged.
+    const original = createFullyPopulatedStatusFile();
+    const addressed =
+      'not-applicable (decided 2026-11-18 by Zahary Karadjov) the key was provided and the bench ran';
+    const withRow = updateMilestone(original, 'M0', {
+      deliverables: [
+        { description: 'Implemented row', completed: true },
+        { description: 'If no key is provided, skip the milestone.', completed: true, addressed },
+      ],
+    });
+    const content = writeStatusFile(withRow);
+    expect(content).toContain(
+      `    - [x] If no key is provided, skip the milestone.\n      addressed: ${addressed}\n`,
+    );
+    const parsed = parseStatusFile(content);
+    expect(parsed.milestones[0]?.deliverables).toEqual(withRow.milestones[0]?.deliverables);
+    // Writing what was read changes nothing.
+    expect(writeStatusFile(parsed)).toBe(content);
+  });
+
   it('includes implementation details when present', () => {
     const statusFile = createFullyPopulatedStatusFile();
     const content = writeStatusFile(statusFile);
@@ -244,6 +266,25 @@ describe('update helpers', () => {
 
       expect(updated.milestones[0]?.deliverables[0]?.completed).toBe(true);
       expect(original.milestones[0]?.deliverables[0]?.completed).toBe(false); // Original unchanged
+    });
+    it('leaves a row addressed without being implemented as it was', () => {
+      // An agent ticks rows; it never adds or changes an `addressed:` line.
+      const original = createMinimalTwoMilestoneStatusFile();
+      const decided = updateMilestone(original, 'M0', {
+        deliverables: [
+          {
+            description: 'Decided row',
+            completed: false,
+            addressed: 'finding (decided 2026-11-17 by Zahary Karadjov) no control',
+          },
+        ],
+      });
+      const updated = markDeliverableCompleted(decided, 'M0', 0);
+      expect(updated.milestones[0]?.deliverables[0]).toEqual({
+        description: 'Decided row',
+        completed: true,
+        addressed: 'finding (decided 2026-11-17 by Zahary Karadjov) no control',
+      });
     });
   });
 

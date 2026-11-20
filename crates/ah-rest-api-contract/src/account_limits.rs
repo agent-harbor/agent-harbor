@@ -411,6 +411,17 @@ pub struct AccountLimits {
     /// rule over `windows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_eta: Option<AccountLimitEtas>,
+    /// How long until the account's windows need rotating at the rate the
+    /// whole fleet is using them now (`specs/Account-Limits-Dashboard.md`
+    /// AL-AREQ13, milestone M7 of the status-row plan): the burn rate of the
+    /// last 30 minutes of every device's observations of each account-wide
+    /// `rolling_5h` and `weekly` window, and the runway it gives, computed by
+    /// `ah_account_limits::runways_with` at the response's `now_ms`. The
+    /// session viewer and the WebUI render what is served here and hold no
+    /// rate rule of their own. Omitted by a server that predates it, and for
+    /// an account with neither window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runway: Option<AccountRunways>,
     /// The account's 5-hour limit (milestone AL48;
     /// `specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour
     /// limit"): `absent` for a verified Ultra account, whose superseded
@@ -712,6 +723,44 @@ pub struct AccountLimitEtas {
     pub weekly: Option<AccountLimitEta>,
 }
 
+/// One window's runway to rotation (`specs/Account-Limits-Dashboard.md`
+/// AL-AREQ13): where the window stands if the fleet keeps using the account
+/// at the rate of the last 30 minutes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountRunway {
+    /// `exhausts_at`, `not_before_reset`, `limited`, `idle` or `unknown`
+    /// ([`limit_eta_state`] spells the same five); a client reads a state it
+    /// does not know as `unknown`.
+    pub state: String,
+    /// For `exhausts_at`, the projected exhaustion; for `limited`, the reset
+    /// the limit holds until; `null` otherwise. Unix milliseconds.
+    #[serde(default)]
+    pub at_ms: Option<i64>,
+    /// The fleet's burn rate of the window, in percentage points of the
+    /// window per hour; `0` for `idle`, `null` while it is not known
+    /// (`unknown`: fewer than two observations in 30 minutes).
+    #[serde(default)]
+    pub rate_pct_per_hour: Option<f64>,
+}
+
+/// The runways of an account's account-wide `rolling_5h` and `weekly`
+/// windows and the window that binds (AL-AREQ13).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountRunways {
+    /// The account-wide `rolling_5h` window's; omitted without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_5h: Option<AccountRunway>,
+    /// The account-wide `weekly` window's; omitted without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<AccountRunway>,
+    /// `rolling_5h` or `weekly`: the window with the earliest `exhausts_at`;
+    /// `null` when no window exhausts before it resets.
+    #[serde(default)]
+    pub binding: Option<String>,
+}
+
 /// One credential minted in an account (decision Q90): never a secret, only
 /// its label, kind, holder, state and whether its secret is on the device
 /// that answers.
@@ -758,6 +807,13 @@ pub struct AccountVaultCredential {
     /// another device before it saw the vault's entry); `None` normally.
     #[serde(default)]
     pub conflict: Option<String>,
+    /// Whether it is a member of the account's pool (VAR-AREQ3; decisions
+    /// Q124 and Q126 of `specs/Vault-Account-Credentials.md`): a
+    /// non-reusable credential, active and recorded in the vault. A reusable
+    /// credential (an API key, a setup token) never is. `false` from a
+    /// server that predates the pool.
+    #[serde(default)]
+    pub pool_member: bool,
 }
 
 /// The holder of a non-reusable credential.

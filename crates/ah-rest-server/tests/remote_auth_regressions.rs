@@ -211,6 +211,7 @@ async fn metrics_subscription_accepts_authenticated_stream() {
             api_key_file: None,
             user_id: Some("test-user".to_string()),
             enabled: true,
+            ca_cert_file: None,
         },
     )]));
     let headers = tokio::time::timeout(Duration::from_secs(5), headers_rx.recv())
@@ -274,6 +275,7 @@ async fn metrics_subscription_does_not_forward_credentials_on_redirect() {
             api_key_file: None,
             user_id: Some("test-user".to_string()),
             enabled: true,
+            ca_cert_file: None,
         },
     )]));
     let original = tokio::time::timeout(Duration::from_secs(5), source_rx.recv())

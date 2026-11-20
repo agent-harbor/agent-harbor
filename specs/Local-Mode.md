@@ -1,7 +1,7 @@
 ---
 title: Local Mode Architecture
 status: Implemented
-last_updated: 2026-09-23
+last_updated: 2026-11-19
 ---
 
 # Local Mode Architecture
@@ -76,7 +76,7 @@ Local Mode persists metadata in an embedded SQLite database (`state.db`) located
   - `tasks`: Task definitions, status, targets, and spend ceilings.
   - `sessions`: Session instances, execution handles, and liveness states (`Live`, `Dormant`, `Resuming`).
   - `recordings_index`: Catalog of session recording files, event counts, byte sizes, and timestamps.
-  - `history.sqlite` (`conversations` with its `conversations_words`/`conversations_subs` FTS5 indexes, `history_sync_cursors`): the unified encrypted session & chat history store, a separate SQLCipher page-encrypted database beside `daemon.sqlite` (SDS3). Every page, including the FTS5 shadow tables and the WAL, is encrypted; payloads stay `zstd`-compressed. SQLite FTS5 (`unicode61` words, `trigram` substrings, `bm25()` with a title weight) replaces the former `chat_blind_index` and in-memory BM25 snapshot. It covers both coding sessions (`session_kind = 'coding'`) and interactive/backfilled chat sessions (`session_kind = 'chat'`; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md)). `daemon.sqlite` itself is SQLCipher-encrypted with a separate daemon key.
+  - `history.sqlite` (`conversations` with its `conversations_words`/`conversations_subs` FTS5 indexes, `history_sync_cursors`): the unified encrypted session & chat history store, a separate SQLCipher page-encrypted database beside `daemon.sqlite` (SDS3). Every page, including the FTS5 shadow tables and the WAL, is encrypted; payloads stay `zstd`-compressed. SQLite FTS5 (`unicode61` words, `trigram` substrings, `bm25()` with a title weight) replaces the former `chat_blind_index` and in-memory BM25 snapshot. It covers both coding sessions (`session_kind = 'coding'`) and interactive/backfilled chat sessions (`session_kind = 'chat'`; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md)). `daemon.sqlite` itself is SQLCipher-encrypted with a separate daemon key. Status (2026-11-17): this is the SDS3 design; the store, its migration and the keyed `daemon.sqlite` open are built and tested on Linux, but the daemon still keeps the history in `daemon.sqlite` (`chat_sessions`, row-encrypted) and opens `daemon.sqlite` unkeyed until the cutover questions in [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md) § "Page-level encryption of the history database (SDS2, SDS3)" and § "Encrypting `daemon.sqlite` (SDS3)" are settled.
   - `credentials`: Local encrypted credentials and API tokens.
   - `suggestions`: Pending and resolved agent suggestions and human answers.
 
@@ -110,6 +110,16 @@ The daemon launches and supervises agent processes locally:
 - **PTY Execution**: Via `PtyRunningAgent` for terminal-based CLIs (e.g. Claude Code, Codex CLI). Output is parsed through an in-memory `vt100` parser to recognize prompts, tool outputs, and blocking questions.
 - **ACP Execution**: Via `AcpAgentSession` for agents natively supporting the Agent Client Protocol (e.g. OpenCode, Goose).
 - **Session Continuation**: When a dormant session receives input via `POST /api/v1/sessions/{id}/prompt` or `POST /api/v1/sessions/{id}/deliver`, the local daemon materializes a new agent process, restores filesystem state, and replays history smoothly.
+
+### 3.6 Repository State Fetcher (☐ Planned)
+
+The daemon keeps a model of the remote state of the workspace's repositories (branches, tips, default branch, when each was last confirmed), refreshed by periodic fetching and published to the features that need it (badge merge detection, the workspace feed, starting-point staleness):
+
+- **On by default**: active remotes every 5 minutes, dormant ones hourly, with the user's own git credentials and never a prompt; an unusable credential or SSH agent is reported as `auth_required`.
+- **Mirrors, not checkouts**: remotes are fetched into daemon-owned bare mirrors (or the user's Reprobuild clone caches, when configured); the user's checkouts are never written.
+- **Local data**: the model and the mirrors stay on the machine; rounds do not count as daemon activity for idle shutdown.
+
+See [`Repository-State-Fetcher.md`](Repository-State-Fetcher.md).
 
 ---
 
@@ -157,3 +167,4 @@ See [`Remote-Mode.md`](Remote-Mode.md) for details on multi-server enrollment an
 - [`Session-Events.md`](Session-Events.md) — Unified event bus and `SessionEvent` variants.
 - [`ah-agent-record.md`](ah-agent-record.md) — PTY and event stream persistence.
 - [`Remote-Mode.md`](Remote-Mode.md) — Connected enrollment and thin-client remote execution.
+- [`Repository-State-Fetcher.md`](Repository-State-Fetcher.md) — Periodic fetching and the model of the workspace's remotes (planned).

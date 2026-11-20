@@ -8,10 +8,11 @@
 # Tool Gateway. Every accounting tool names the organisation (`tenant_id`,
 # from `xero.connections.list`).
 #
-# Not declared yet: `broker_only` (decision G), [[trigger_adapters]] for the
-# `x-xero-signature` webhook (decision L), a `service` key on [[credentials]]
-# (decision H). A launch refuses this connector until credential brokering
-# lands (operator decision C).
+# Not declared yet: [[trigger_adapters]] for the `x-xero-signature` webhook
+# (decision L). There is no
+# `broker_only` field: every connector credential is brokered (decision G). A
+# launch refuses this connector until credential brokering lands (operator
+# decision C).
 name = "xero-accounting"
 version = "1.0.0"
 title = "Xero Accounting Connector"
@@ -30,6 +31,7 @@ args = ["xero", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "xero-oauth"
+service = "xero"
 kind = "oauth_subscription"
 scopes = [
   "accounting.transactions.read",

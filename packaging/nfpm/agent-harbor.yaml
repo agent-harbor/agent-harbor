@@ -20,6 +20,7 @@
 #   /usr/bin/ah                        - Stable launcher for activated payload
 #   /usr/bin/ah-fs-snapshots-daemon    - Stable launcher for activated payload
 #   /usr/bin/llm-api-proxy             - Stable launcher for activated payload
+#   /usr/bin/oq                        - Stable launcher for activated payload
 #   /usr/bin/agentharborfs-fuse              - Stable launcher for activated payload
 #   /usr/bin/agentharborfs-daemon            - Stable launcher for activated payload
 #   /usr/lib/agent-harbor/pkg/${VERSION}/bin/
@@ -96,6 +97,18 @@ depends:
 # Package names are not uniform across distributions. Keep the Debian/Alpine
 # names above as the default and replace the complete dependency set for RPM
 # and Arch packages where FFmpeg and Tesseract use different names.
+#
+# The apk and Arch packages conflict with the distributions' unrelated `oq`
+# package (a jq wrapper for YAML/XML), which also owns /usr/bin/oq, so the
+# package manager names the clash instead of failing on a file both own
+# (operator decision 2026-11-19, specs/Packaging.md § Package Components).
+# Arch takes `conflicts:`. nfpm's apk packager does not write `conflicts:`,
+# so the apk states the conflict the way apk records one, as the negated
+# dependency `!oq` (https://wiki.alpinelinux.org/wiki/Apk_spec), which means
+# repeating the default `depends:` list above in its override;
+# tests/nfpm_oq_conflict_test.py checks that the two lists agree.
+# deb and rpm are unchanged: on 2026-11-17 no Debian or Ubuntu package
+# shipped a file named `oq`, and Fedora had no package named `oq`.
 overrides:
   rpm:
     depends:
@@ -123,6 +136,22 @@ overrides:
       - grim
       - tesseract
       - chromium
+    conflicts:
+      - oq
+  apk:
+    depends:
+      - fuse3
+      - agent-harbor-ai-tools
+      - tmux
+      - nodejs
+      - sway
+      - dbus
+      - at-spi2-core
+      - ffmpeg
+      - grim
+      - tesseract-ocr
+      - chromium
+      - '!oq'
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # M3: GUI testing tools (xvfb, wf-recorder) and alternative tools are soft deps
@@ -160,6 +189,18 @@ contents:
     file_info:
       mode: 0755
 
+  # oq on PATH, as in the Nix packages (operator decision 2026-11-17). A
+  # distribution package that also installs /usr/bin/oq (Alpine's community
+  # `oq` and the AUR's, the unrelated jq wrapper for YAML/XML) cannot be
+  # installed beside this file: the apk and Arch packages declare a
+  # conflict with `oq` (see `overrides:`), and deb/rpm leave it to the package
+  # manager's file-ownership check (operator decision 2026-11-19,
+  # specs/Packaging.md § Package Components).
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/oq
+    file_info:
+      mode: 0755
+
   - src: ${LAUNCHER_DIR}/agent-harbor-launcher
     dst: /usr/bin/agentharborfs-fuse
     file_info:
@@ -188,10 +229,18 @@ contents:
       mode: 0755
 
   # oq (Org query/schema CLI) beside `ah`, which names it in AH_OQ_BIN for
-  # the processes it starts; no /usr/bin launcher, so it never shadows an oq
-  # the system provides.
+  # the processes it starts; /usr/bin/oq above launches this payload.
   - src: ${BINDIR}/oq
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/oq
+    file_info:
+      mode: 0755
+
+  # ah-mcp-connector, the built-in SaaS connector server, beside `ah`: the
+  # Connector Tool Gateway starts it only from there, never from PATH
+  # (decision S, specs/Department-SaaS-Connectors.md § The connector server),
+  # so it has no /usr/bin launcher.
+  - src: ${BINDIR}/ah-mcp-connector
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/bin/ah-mcp-connector
     file_info:
       mode: 0755
 

@@ -1,4 +1,4 @@
-#+TITLE: The attach viewer reads its leader only as the raw byte, always names the plain form, and lists popups it cannot open
+#+TITLE: The attach viewer reads its leader only as the raw byte, always names the plain form, and lists the context and cost popups it cannot open
 
 * Issue
   :PROPERTIES:
@@ -6,16 +6,17 @@
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ f5bbdf2f1 (status-bar, Status-Row-And-Cost-Meter M10 working tree)
   :area: crates/ah-cli/src/session_attach_terminal.rs (DetachScanner, LEADER_COMMANDS), crates/ah-cli/src/attach_chrome.rs (STATUS_CAPTION, palette_rows)
+  :narrowed: 2026-11-17
   :END:
 
 * Observed
 
   =ah session attach= draws its own one-line chrome and scans the raw input
-  bytes itself (=DetachScanner=), not through crossterm and the keymap. After
-  M10 it shares the in-process palette rows (=attach_chrome::palette_rows=,
-  from =ah_tui::live_keys::palette_entries=), names the leader =Ctrl+6=, and
-  takes the followers =h= / =?= (palette), =t= / =F4= (the AH TUI) and =F10=
-  (close). Three differences from the live recorder remain:
+  bytes itself (=DetachScanner=), not through crossterm and the keymap. It
+  shares the in-process palette rows (=attach_chrome::palette_rows=, from
+  =ah_tui::live_keys::palette_entries=), names the leader =Ctrl+6=, and takes
+  the followers =h= / =?= (palette), =t= / =F4= (the AH TUI) and =F10=
+  (close). Three differences from the live recorder:
 
   - the scanner recognises the leader only as the byte 0x1E
     (=CLOSE_LEADER=), not as =CSI 54;5u=, =CSI 94;5u= or =CSI 27;5;54~=,
@@ -24,20 +25,25 @@
     never =Ctrl+Shift+6= in the hosts that take =Ctrl+6= (the recorder uses
     =ah_tui::live_keys::LeaderForm::detect=);
   - the palette lists every recorder command with its keys, among them
-    "Show the context breakdown" (=Ctrl+6 c=), "Show the session cost"
-    (=Ctrl+6 $=) and, since M15, "Show the Agent Harbor versions"
-    (=Ctrl+6 v=), which the attach viewer has no popup for: =c=, =$= and =v=
-    after the leader are written to the session. (Before M10 it listed the context
-    breakdown as =Ctrl+^ F2=, which it did not handle either.)
+    "Show the context breakdown" (=Ctrl+6 c=) and "Show the session cost"
+    (=Ctrl+6 $=), which the attach viewer has no popup for: =c= and =$= after
+    the leader are written to the session.
+
+  The palette's "Show the Agent Harbor versions" (=Ctrl+6 v=) is not part of
+  this issue: the leader followed by =v= is specified to open the version
+  popup (Session-Viewer-Status-Bar.md § The version popup in the attach
+  viewer), and it does (Status-Row-And-Cost-Meter M15b).
 
 * Expected
 
   Not specified. ah-agent-record.md §6.0.5 LRK-AREQ2 governs the live
-  recorder's native view; Session-Viewer-Status-Bar.md SVSB-AREQ3 says the
-  attach viewer draws its own chrome rather than the status row, and no spec
-  says which leader spellings, caption forms or palette rows it must have.
-  Proposed: the attach viewer follows LRK-AREQ2 (every spelling, the host's
-  form), and its palette lists only the commands it can run.
+  recorder's native view and LRK-AREQ9 the =.ahr= replay viewer;
+  Session-Viewer-Status-Bar.md SVSB-AREQ3 says the attach viewer draws its
+  own chrome rather than the status row, and no spec says which leader
+  spellings or caption forms it must have, or whether it opens the context
+  breakdown and the cost popup. Proposed: the attach viewer follows
+  LRK-AREQ2 (every spelling, the host's form), and its palette lists only the
+  commands it can run.
 
 * Evidence
 
@@ -48,6 +54,6 @@
 
 * Related
 
-  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M10)
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M10, M15b)
   - specs/ah-agent-record.md §6.0.5 LRK-AREQ2
   - specs/Live-Upgrades.md § Stop and resume

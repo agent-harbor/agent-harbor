@@ -1086,8 +1086,46 @@ pub(crate) fn observer_local_daemon_ensure_options()
     local_daemon_ensure_options(LocalDaemonEnsureMode::Observer)
 }
 
+/// The per-user startup service's recipe (`ah server autostart`,
+/// `crate::daemon::modes::daemon_autostart_spec`): the strict recipe's
+/// executable, log file, sockets and environment, so the daemon it starts at
+/// login has the same payload identity as one an `ah` command spawns, but
+/// with the startup service's own argv ([`LocalDaemonStarter::StartupService`]).
+pub(crate) fn startup_service_local_daemon_ensure_options()
+-> Result<ah_server::client::EnsureDaemonOptions> {
+    local_daemon_ensure_options_for(
+        LocalDaemonEnsureMode::Strict,
+        LocalDaemonStarter::StartupService,
+    )
+}
+
+/// What starts the per-user daemon. The two argv differ only in the command
+/// they run; the executable, log file, sockets and environment are the same,
+/// so both start a daemon of the same payload identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalDaemonStarter {
+    /// An `ah` command that found no daemon: the hidden
+    /// `ah daemon serve --daemon-child` (`specs/Auto-Daemonization.md`
+    /// AD-AREQ7). `--daemon-child` marks it as Agent Harbor's own spawn, so
+    /// the daemon's log carries no deprecation banner.
+    OnDemand,
+    /// The per-user startup service: `ah server start --no-access-point-loop`
+    /// (`specs/Auto-Daemonization.md` § Toggling afterwards), to which the
+    /// registration appends `--at-startup`, a flag only `ah server start`
+    /// accepts. AD-AREQ7 leaves it on that command until `ah daemon start`
+    /// replaces it.
+    StartupService,
+}
+
 fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
+) -> Result<ah_server::client::EnsureDaemonOptions> {
+    local_daemon_ensure_options_for(mode, LocalDaemonStarter::OnDemand)
+}
+
+fn local_daemon_ensure_options_for(
+    mode: LocalDaemonEnsureMode,
+    starter: LocalDaemonStarter,
 ) -> Result<ah_server::client::EnsureDaemonOptions> {
     let this_build = matches!(mode, LocalDaemonEnsureMode::ThisBuild);
     // The same rule the daemon identifies itself by
@@ -1122,6 +1160,7 @@ fn local_daemon_ensure_options(
         control_sock_path,
         spawn_env,
         mode.payload_version_match(),
+        starter,
     ))
 }
 
@@ -1143,6 +1182,7 @@ fn local_daemon_ensure_options_with(
     control_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
     version_match: ah_server::client::PayloadVersionMatch,
+    starter: LocalDaemonStarter,
 ) -> ah_server::client::EnsureDaemonOptions {
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     let mut spawn_env = spawn_env;
@@ -1151,16 +1191,31 @@ fn local_daemon_ensure_options_with(
         "AH_DAEMON_PAYLOAD_VERSION",
         OsStr::new(&payload_version),
     );
-    let spawn_args: Vec<OsString> = vec![
+    // The ACP socket is spelled out because the default lands under the
+    // profile's cache directory, where a temp-rooted profile overruns
+    // `sun_path`.
+    let acp_sock = local_daemon_acp_socket_path(&control_sock_path).into_os_string();
+    let mut spawn_args: Vec<OsString> = vec![
         executable.into_os_string(),
         "--log-file".into(),
         log_file.into_os_string(),
-        "server".into(),
-        "start".into(),
-        "--acp-uds".into(),
-        local_daemon_acp_socket_path(&control_sock_path).into_os_string(),
-        "--no-access-point-loop".into(),
     ];
+    match starter {
+        LocalDaemonStarter::OnDemand => spawn_args.extend([
+            "daemon".into(),
+            "serve".into(),
+            "--daemon-child".into(),
+            "--acp-sock".into(),
+            acp_sock,
+        ]),
+        LocalDaemonStarter::StartupService => spawn_args.extend([
+            "server".into(),
+            "start".into(),
+            "--acp-uds".into(),
+            acp_sock,
+            "--no-access-point-loop".into(),
+        ]),
+    }
 
     ah_server::client::EnsureDaemonOptions {
         pid_file_path,
@@ -1578,17 +1633,18 @@ mod tests {
             PathBuf::from("/tmp/control.sock"),
             vec![(OsString::from("AH_TEST_ENV"), OsString::from("1"))],
             LocalDaemonEnsureMode::Strict.payload_version_match(),
+            LocalDaemonStarter::OnDemand,
         );
 
         let expected_args: Vec<OsString> = [
             "/opt/agent-harbor/bin/ah",
             "--log-file",
             "/tmp/ah-daemon.log",
-            "server",
-            "start",
-            "--acp-uds",
+            "daemon",
+            "serve",
+            "--daemon-child",
+            "--acp-sock",
             "/tmp/acp.sock",
-            "--no-access-point-loop",
         ]
         .into_iter()
         .map(OsString::from)
@@ -1613,6 +1669,49 @@ mod tests {
         );
     }
 
+    /// The startup service starts the same daemon as the on-demand spawn
+    /// (same executable, log file, sockets and payload identity) with
+    /// `ah server start --no-access-point-loop`, the command whose
+    /// `--at-startup` its registration appends: `ah daemon serve` has no such
+    /// flag (`specs/Auto-Daemonization.md` AD-AREQ7, "Not covered").
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_startup_service_keeps_server_start_with_the_same_daemon_identity() {
+        let options = |starter| {
+            local_daemon_ensure_options_with(
+                PathBuf::from("/opt/agent-harbor/bin/ah"),
+                PathBuf::from("/tmp/ah-daemon.log"),
+                PathBuf::from("/tmp/server.pid"),
+                PathBuf::from("/tmp/control.sock"),
+                vec![],
+                LocalDaemonEnsureMode::Strict.payload_version_match(),
+                starter,
+            )
+        };
+        let service = options(LocalDaemonStarter::StartupService);
+        let on_demand = options(LocalDaemonStarter::OnDemand);
+
+        let expected_args: Vec<OsString> = [
+            "/opt/agent-harbor/bin/ah",
+            "--log-file",
+            "/tmp/ah-daemon.log",
+            "server",
+            "start",
+            "--acp-uds",
+            "/tmp/acp.sock",
+            "--no-access-point-loop",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(service.spawn_args, expected_args);
+        assert_eq!(service.expected_version, on_demand.expected_version);
+        assert_eq!(service.spawn_env, on_demand.spawn_env);
+        assert_eq!(service.pid_file_path, on_demand.pid_file_path);
+        assert_eq!(service.control_sock_path, on_demand.control_sock_path);
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn observer_local_daemon_discovery_reuses_any_reachable_payload() {
@@ -1623,6 +1722,7 @@ mod tests {
             PathBuf::from("/tmp/control.sock"),
             vec![],
             LocalDaemonEnsureMode::Observer.payload_version_match(),
+            LocalDaemonStarter::OnDemand,
         );
 
         assert_eq!(
@@ -1649,14 +1749,7 @@ mod tests {
                 version: "test".to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 control_sock: recorded_control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1683,13 +1776,7 @@ mod tests {
                     host: "127.0.0.1@192.0.2.10".to_string(),
                     port: 8080,
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1719,13 +1806,7 @@ mod tests {
                     host: "169.254.169.254".to_string(),
                     port: 80,
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");
@@ -1755,13 +1836,7 @@ mod tests {
                     host: "::1".to_string(),
                     port: 4317,
                 }),
-                fleet: None,
-                acp_sock: None,
-                task_manager_sock: None,
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )
         .expect("write pid file");

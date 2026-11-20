@@ -164,6 +164,8 @@ export default defineConfig({
       },
       testMatch: [
         '**/layout-navigation.spec.ts',
+        // FM16 (RS-AREQ9..13): the changes sidebar's AREQs tab and scopes on /changes (mock ChangesApi).
+        '**/review-sidebar-areqs.spec.ts',
         '**/accessibility.spec.ts',
         '**/localstorage-persistence.spec.ts',
         '**/draft-debug.spec.ts',
@@ -192,6 +194,9 @@ export default defineConfig({
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/history-sidebar-filters.spec.ts',
+        // WebUI-PRD § Home (WHOME-AREQ1..WHOME-AREQ4, FM18): the conversation page,
+        // its tree, the full-screen dashboard and the Send to dialog.
+        '**/home-conversation.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
         '**/complete-rest-m9-task-details-snapshot-diff.spec.ts',
         // Session-Analytics M4: Task Details health chips (halts prevented +
@@ -212,6 +217,10 @@ export default defineConfig({
         '**/agent-question-m6-inbox-on-stop.spec.ts',
         // Inbox Prioritization M5: the server's order, Prev / Next, chips.
         '**/inbox-prioritization.spec.ts',
+        // Spend Circuit-Breakers M5: the budget approval card of a session
+        // paused by budget, in the bell's list and on its page, over the
+        // mock's real inbox, spend ledger and approve-budget handler.
+        '**/spend-m5-budget-approval.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',
         '**/session-analytics-m5-context-heatmap.spec.ts',
         // Platform-Analytics PM2: commercial (platform-only) Analytics views —

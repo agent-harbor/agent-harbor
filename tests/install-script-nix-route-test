@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words nixos nixpkgs
+#
+# The install script has no Nix route (IS-M2,
+# milestones/2026-11-19-Install-Script-and-Nix-Route; operator decision of
+# 2026-11-19, Zahary Karadjov: the --nix route never installed the system
+# services Agent Harbor needs, and Nix users install Agent Harbor through the
+# NixOS module of the agent-harbor/nixpkgs fork).
+#
+# Before IS-M2 the installer's --nix realised a store path baked in at bundle
+# time (no public cache holds it), --auto picked Nix whenever `nix` was on PATH
+# and installed Nix when the native packages failed, and a NixOS host was sent
+# to the native route, which refused it.
+#
+# Checked here, through both entry points (install/install.sh with bash, and
+# the bundle on stdin under dash, as `curl ... | sh` runs it):
+#   1. NixOS: nothing is installed and the module configuration is printed, for
+#      the fork branch of the host's release when the fork has one (a HEAD
+#      request), else nixos-unstable-agent-harbor; exit 0, also with --dry-run.
+#      No sudo, nix or package-manager call is made.
+#   2. --nix, --with-agents, --without-agents and INSTALL_MODE=nix exit 2
+#      before any change, naming this host's route: the native packages on
+#      Linux, the DMG on macOS, the module (printed) on NixOS.
+#   3. A non-NixOS Linux host with `nix` on PATH takes the native route, with
+#      no option and with --auto; a native failure under --auto does not fall
+#      back to installing Nix. --native and --auto are accepted.
+#   4. The bundle carries nothing of the Nix route, and --help offers none of
+#      the retired options.
+# The host is faked; the mock justification is in
+# tests/lib/install-script-harness.sh. The extra fakes here are `nix` (a host
+# that has Nix; any call to it is recorded and fails the test), `uname` and
+# `sysctl` (an Apple Silicon Mac, for the macOS route named by the refusal),
+# and curl answering 404 for the fork branch (FAKE_NET_404).
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-nix-route.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "${work}/home"
+
+# shellcheck source=lib/install-script-harness.sh
+source "${root}/tests/lib/install-script-harness.sh"
+ish_need_shells
+
+bundle_dir="${work}/bundle"
+if ! ish_bundle "$bundle_dir"; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+bundle="${bundle_dir}/install.sh"
+dev="${root}/install/install.sh"
+fork_branch_url="https://github.com/agent-harbor/nixpkgs/tree/"
+
+# A NixOS host: no package manager of the native route, but nix and
+# nixos-rebuild on PATH (both fakes that record any call).
+nixos_bin="${work}/bin-nixos"
+ish_make_bin "$nixos_bin" apt-get dpkg-query dnf yum rpm pacman apk
+ln -sf .fake-tool "${nixos_bin}/nix"
+ln -sf .fake-tool "${nixos_bin}/nixos-rebuild"
+# An Ubuntu host that also has Nix.
+ubuntu_nix_bin="${work}/bin-ubuntu-nix"
+ish_make_bin "$ubuntu_nix_bin" dnf yum rpm pacman apk
+ln -sf .fake-tool "${ubuntu_nix_bin}/nix"
+ln -sf .fake-tool "${ubuntu_nix_bin}/nix-store"
+
+nixos_osr="${work}/os-release-nixos"
+ish_os_release "$nixos_osr" ID=nixos NAME=NixOS VERSION_ID=26.05 PRETTY_NAME="NixOS 26.05 (Yarara)"
+nixos_noversion_osr="${work}/os-release-nixos-noversion"
+ish_os_release "$nixos_noversion_osr" ID=nixos NAME=NixOS
+ubuntu_osr="${work}/os-release-ubuntu"
+ish_os_release "$ubuntu_osr" ID=ubuntu ID_LIKE=debian VERSION_ID=24.04 PRETTY_NAME="Ubuntu 24.04 LTS"
+
+# both WHAT BIN OSR ARGS...: run through both entry points, calling the checks
+# in the function `check` after each run with WHAT suffixed by the entry point.
+both() {
+  local what="$1" bin="$2" osr="$3"
+  shift 3
+  ish_run "$bin" "$osr" "file:bash" "$dev" "$@"
+  check "${what} (install/install.sh)"
+  ish_run "$bin" "$osr" "stdin:dash" "$bundle" "$@"
+  check "${what} (bundle)"
+}
+
+# expect_only_branch_probe WHAT: the run's only recorded call is the HEAD
+# request for the fork branch (no sudo, nix, package manager or download).
+expect_only_branch_probe() {
+  local other
+  other="$(printf '%s\n' "$calls" | grep -v '^$' | grep -vF "$fork_branch_url" || true)"
+  if [ -n "$other" ]; then
+    fail "[$1] made calls other than the branch probe: $(printf '%s' "$other" | head -n 3 | tr '\n' ';')"
+  else
+    pass
+  fi
+}
+
+expect_module_text() { # expect_module_text WHAT BRANCH USER
+  expect_contains "$1" "$out" "Agent Harbor on NixOS comes from the NixOS module of the agent-harbor/nixpkgs fork."
+  expect_contains "$1" "$out" "This installer changes nothing on NixOS. In your flake:"
+  expect_contains "$1" "$out" "  inputs.nixpkgs.url = \"github:agent-harbor/nixpkgs/$2\";"
+  expect_contains "$1" "$out" "  nixpkgs.config.allowUnfree = true;   # the agent-harbor package is unfree"
+  expect_contains "$1" "$out" "  services.agent-harbor.enable = true;"
+  expect_contains "$1" "$out" "  services.agent-harbor.snapshotDaemon.allowedUsers = [ \"$3\" ];"
+  expect_contains "$1" "$out" "Then run: sudo nixos-rebuild switch"
+  expect_contains "$1" "$out" "Branches and updates: https://github.com/agent-harbor/nixpkgs#installing"
+}
+
+# --- 1. NixOS: the module configuration, nothing installed -------------------
+ISH_ENV=(USER=alice)
+check() {
+  expect_rc "$1" 0
+  expect_module_text "$1" nixos-26.05-agent-harbor alice
+  expect_only_branch_probe "$1"
+  expect_contains "$1" "$calls" "${fork_branch_url}nixos-26.05-agent-harbor"
+  expect_lacks "$1" "$out" "Unsupported distribution"
+}
+both "nixos 26.05" "$nixos_bin" "$nixos_osr"
+both "nixos 26.05 --yes" "$nixos_bin" "$nixos_osr" --yes
+both "nixos 26.05 --dry-run" "$nixos_bin" "$nixos_osr" --dry-run
+both "nixos 26.05 --native" "$nixos_bin" "$nixos_osr" --native --yes
+both "nixos 26.05 --auto" "$nixos_bin" "$nixos_osr" --auto --yes
+
+# The fork has no branch for this release: nixos-unstable-agent-harbor.
+ISH_ENV=(USER=alice FAKE_NET_404=nixos-26.05-agent-harbor)
+check() {
+  expect_rc "$1" 0
+  expect_module_text "$1" nixos-unstable-agent-harbor alice
+  expect_lacks "$1" "$out" "nixos-26.05-agent-harbor\";"
+  expect_only_branch_probe "$1"
+}
+both "nixos no release branch" "$nixos_bin" "$nixos_osr"
+
+# No VERSION_ID: no probe, nixos-unstable-agent-harbor.
+ISH_ENV=(USER=alice)
+check() {
+  expect_rc "$1" 0
+  expect_module_text "$1" nixos-unstable-agent-harbor alice
+  if [ -z "$calls" ]; then pass; else fail "[$1] made calls: $(printf '%s' "$calls" | head -n 3 | tr '\n' ';')"; fi
+}
+both "nixos no VERSION_ID" "$nixos_bin" "$nixos_noversion_osr"
+
+# The invoking user is SUDO_USER when the script runs under sudo.
+ISH_ENV=(USER=root SUDO_USER=bob)
+check() {
+  expect_rc "$1" 0
+  expect_module_text "$1" nixos-26.05-agent-harbor bob
+}
+both "nixos under sudo" "$nixos_bin" "$nixos_osr"
+
+# --- 2. the retired options ----------------------------------------------------
+# On NixOS: refused (exit 2), with the module configuration.
+for retired in --nix --with-agents --without-agents; do
+  ISH_ENV=(USER=alice)
+  check() {
+    expect_rc "$1" 2
+    expect_module_text "$1" nixos-26.05-agent-harbor alice
+    expect_contains "$1" "$out" "${retired} is no longer supported"
+    expect_only_branch_probe "$1"
+  }
+  both "nixos ${retired}" "$nixos_bin" "$nixos_osr" "$retired" --yes
+done
+ISH_ENV=(USER=alice INSTALL_MODE=nix)
+check() {
+  expect_rc "$1" 2
+  expect_module_text "$1" nixos-26.05-agent-harbor alice
+  expect_contains "$1" "$out" "INSTALL_MODE=nix is no longer supported"
+  expect_only_branch_probe "$1"
+}
+both "nixos INSTALL_MODE=nix" "$nixos_bin" "$nixos_osr" --yes
+
+# On Ubuntu with Nix: refused (exit 2) before any call, naming the native route.
+for retired in --nix --with-agents --without-agents; do
+  ISH_ENV=(USER=alice)
+  check() {
+    expect_rc "$1" 2
+    if [ -z "$calls" ]; then pass; else fail "[$1] made calls: $(printf '%s' "$calls" | head -n 3 | tr '\n' ';')"; fi
+    expect_contains "$1" "$out" "${retired} is no longer supported"
+    expect_contains "$1" "$out" "On Ubuntu 24.04 LTS the installer installs the native packages"
+    expect_contains "$1" "$out" "run the installer without ${retired}"
+    expect_contains "$1" "$out" "services.agent-harbor module of https://github.com/agent-harbor/nixpkgs"
+    expect_lacks "$1" "$out" "Mode: nix"
+  }
+  both "ubuntu ${retired}" "$ubuntu_nix_bin" "$ubuntu_osr" "$retired" --yes
+  both "ubuntu ${retired} --dry-run" "$ubuntu_nix_bin" "$ubuntu_osr" "$retired" --dry-run --yes
+done
+ISH_ENV=(USER=alice INSTALL_MODE=nix)
+check() {
+  expect_rc "$1" 2
+  if [ -z "$calls" ]; then pass; else fail "[$1] made calls: $(printf '%s' "$calls" | head -n 3 | tr '\n' ';')"; fi
+  expect_contains "$1" "$out" "INSTALL_MODE=nix is no longer supported"
+  expect_contains "$1" "$out" "run the installer without INSTALL_MODE=nix"
+}
+both "ubuntu INSTALL_MODE=nix" "$ubuntu_nix_bin" "$ubuntu_osr" --yes
+
+# On an Apple Silicon Mac: refused, naming the DMG.
+mac_bin="${work}/bin-mac"
+ish_make_bin "$mac_bin" uname apt-get dpkg-query dnf yum rpm pacman apk
+ln -sf .fake-tool "${mac_bin}/nix"
+ln -sf .fake-tool "${mac_bin}/brew"
+cat >"${mac_bin}/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+-m) echo arm64 ;;
+*) echo Darwin ;;
+esac
+EOF
+chmod +x "${mac_bin}/uname"
+mac_osr="${work}/os-release-macos" # macOS has no os-release; an empty fixture
+: >"$mac_osr"
+ISH_ENV=(USER=alice)
+check() {
+  expect_rc "$1" 2
+  if [ -z "$calls" ]; then pass; else fail "[$1] made calls: $(printf '%s' "$calls" | head -n 3 | tr '\n' ';')"; fi
+  expect_contains "$1" "$out" "--nix is no longer supported"
+  expect_contains "$1" "$out" "On macOS the installer installs the Agent Harbor DMG"
+}
+both "macos --nix" "$mac_bin" "$mac_osr" --nix --yes
+
+# --- 3. a non-NixOS host with Nix takes the native route -----------------------
+# uninstall BIN: remove what a faked package install created, so the next run
+# does not find an existing installation.
+uninstall() { rm -f "${1:?}/ah" "${1:?}/oq" "${1:?}/agentharborfs-fuse"; }
+uninstall "$ubuntu_nix_bin"
+ISH_ENV=(USER=alice)
+for mode in "" --native --auto; do
+  check() {
+    expect_rc "$1" 0
+    expect_no_changes "$1"
+    expect_contains "$1" "$out" "sudo apt-get install -y agent-harbor tmux"
+    expect_lacks "$1" "$calls" "nix"
+    expect_lacks "$1" "$out" "Nix route"
+    expect_lacks "$1" "$out" "Choose Installation Method"
+  }
+  both "ubuntu with nix ${mode:-(no option)} --dry-run" "$ubuntu_nix_bin" "$ubuntu_osr" ${mode:+"$mode"} --dry-run --yes
+done
+ISH_ENV=(USER=alice INSTALL_MODE=native)
+both "ubuntu with nix INSTALL_MODE=native --dry-run" "$ubuntu_nix_bin" "$ubuntu_osr" --dry-run --yes
+ISH_ENV=(USER=alice INSTALL_MODE=auto)
+both "ubuntu with nix INSTALL_MODE=auto --dry-run" "$ubuntu_nix_bin" "$ubuntu_osr" --dry-run --yes
+
+# A real (faked) install: the APT packages, no nix call.
+for mode in "" --auto; do
+  ISH_ENV=(USER=alice)
+  check() {
+    expect_rc "$1" 0
+    expect_contains "$1" "$calls" "MUT apt-get install -y agent-harbor tmux"
+    expect_contains "$1" "$calls" "RUN ah --version"
+    expect_lacks "$1" "$calls" "nix"
+    uninstall "$ubuntu_nix_bin"
+  }
+  both "ubuntu with nix ${mode:-(no option)} install" "$ubuntu_nix_bin" "$ubuntu_osr" ${mode:+"$mode"} --yes
+done
+
+# --auto whose native install fails: exit 1, and no Nix is installed.
+ubuntu_bin="${work}/bin-ubuntu"
+ish_make_bin "$ubuntu_bin" dnf yum rpm pacman apk
+ISH_ENV=(USER=alice FAKE_FAILS=apt-get)
+check() {
+  expect_rc "$1" 1
+  expect_lacks "$1" "$calls" "nix-installer"
+  expect_lacks "$1" "$calls" "nix"
+  expect_lacks "$1" "$out" "will install via Nix"
+}
+both "ubuntu --auto native fails" "$ubuntu_bin" "$ubuntu_osr" --auto --yes
+ISH_ENV=()
+
+# --- 4. nothing of the Nix route is left ---------------------------------------
+for needle in STORE_PATH_ nix-store artifacts.nixos.org/nix-installer install_nix nix_profile_install \
+  CACHIX_ prompt_install_method prompt_agent_install INSTALL_AGENTS "nix profile"; do
+  if grep -qF -- "$needle" "$bundle"; then
+    fail "[bundle] still contains ${needle}: $(grep -nF -- "$needle" "$bundle" | head -n 2 | tr '\n' ';')"
+  else
+    pass
+  fi
+done
+for f in install/install-nix.sh install/lib/github-fallback.sh; do
+  if [ -e "${root}/${f}" ]; then fail "[retired] ${f} still exists"; else pass; fi
+done
+ish_run "$ubuntu_bin" "$ubuntu_osr" "stdin:dash" "$bundle" --help
+expect_rc "help" 0
+for retired in --nix --with-agents --without-agents "INSTALL_MODE"; do
+  expect_lacks "help" "$out" "$retired"
+done
+
+ish_finish install-script-nix-route "NixOS gets the module configuration, the retired Nix options are refused, and a host with Nix takes the native route"

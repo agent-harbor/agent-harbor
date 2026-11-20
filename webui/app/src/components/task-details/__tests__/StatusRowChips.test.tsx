@@ -248,3 +248,68 @@ describe('StatusRowChips', () => {
     expect(screen.queryByTestId('status-chip-cost')).toBeNull();
   });
 });
+
+describe('split chips and the cost popup extra (the instructions card, operator 2026-11-19)', () => {
+  const props = (summary: ReturnType<typeof planSessionSummary> | null) => {
+    const vm = new StatusChipsVM({
+      readShowRealCost: async () => undefined,
+      writeShowRealCost: async () => undefined,
+      openStream: (_id, handlers) => {
+        if (summary) queueMicrotask(() => handlers.onSnapshot(summary));
+        return () => undefined;
+      },
+    });
+    vm.connect('ses-1');
+    return vm;
+  };
+
+  it('draws only the spend chips, or only the context chip', async () => {
+    const vm = props(planSessionSummary());
+    await tick();
+    render(() => (
+      <>
+        <div data-testid="left">
+          <StatusRowChips
+            only="spend"
+            chips={vm.chips}
+            costPopup={vm.costPopup}
+            contextPopup={vm.contextPopup}
+            onShowRealCostChange={() => undefined}
+          />
+        </div>
+        <div data-testid="right">
+          <StatusRowChips
+            only="context"
+            chips={vm.chips}
+            costPopup={vm.costPopup}
+            contextPopup={vm.contextPopup}
+            onShowRealCostChange={() => undefined}
+          />
+        </div>
+      </>
+    ));
+    const ids = (testId: string) =>
+      [...screen.getByTestId(testId).querySelectorAll('[data-testid^="status-chip-"]')].map(chip =>
+        chip.getAttribute('data-testid'),
+      );
+    expect(ids('left')).toEqual(['status-chip-cost', 'status-chip-rate']);
+    expect(ids('right')).toEqual(['status-chip-context']);
+  });
+
+  it('shows a "$ —" spend chip before any usage when the cost popup has an extra, and the extra in it', () => {
+    render(() => (
+      <StatusRowChips
+        only="spend"
+        chips={[]}
+        costPopup={null}
+        contextPopup={null}
+        onShowRealCostChange={() => undefined}
+        costPopupExtra={<p data-testid="the-extra">Agents</p>}
+      />
+    ));
+    const chip = screen.getByTestId('status-chip-cost');
+    expect(chip.textContent).toBe('$ —');
+    fireEvent.click(chip);
+    expect(screen.getByTestId('cost-popup').contains(screen.getByTestId('the-extra'))).toBe(true);
+  });
+});

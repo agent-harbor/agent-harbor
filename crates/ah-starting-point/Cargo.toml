@@ -27,8 +27,13 @@ ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+# NSP4: `hex`, `sha2` and `tar` build OCI image layouts from directories
+# (`OciLayoutImageBuilder`).
+hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

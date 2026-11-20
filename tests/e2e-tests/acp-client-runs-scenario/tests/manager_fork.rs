@@ -1388,6 +1388,9 @@ impl<'a> FeedBaseline<'a> {
             conversation: self.conversation.clone(),
             launch: kind,
             state_dir: self.state_dir.clone(),
+            // This harness forks without naming the fork's conversation, as
+            // a host from before forks named theirs did.
+            fork_conversation: None,
         };
         let mut spec = launch.to_feed_spec()?;
         if let Some(margin) = self.margin {

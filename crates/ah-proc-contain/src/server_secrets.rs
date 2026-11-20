@@ -48,6 +48,12 @@ pub const SECRET_WORDS: &[&str] = &[
 /// The names outside `AH_*` that a server binary reads as its own credential,
 /// and the credentials only the vault may hand to a child (the SaaS connectors').
 pub const SERVER_SECRET_ENV_VARS: &[&str] = &[
+    // The secret shield's values, and where they are read from: what the agent
+    // must never see. A launch that shields secrets gets them through
+    // `launch_secrets` (its descriptor), and no other child inherits them.
+    "AH_SHIELD_SECRET",
+    "AH_SHIELD_FROM",
+    "AH_SHIELD_ENV",
     // `ah server`, and the access point: encrypts stored SSO secrets.
     "SSO_SECRETS_KEK",
     "SSO_SECRETS_KEK_ID",
@@ -292,10 +298,6 @@ pub const CHILD_NEEDS_ENV_VARS: &[(&str, &str)] = &[
     (
         "AH_CHAT_HISTORY_KEY_FILE",
         "a path: ah reads it to decide what the sandbox hides",
-    ),
-    (
-        "AH_SHIELD_SECRET",
-        "values to mask from the agent: ah agent start moves them to the proxy and removes them before the agent runs",
     ),
     ("AH_ACCESS_TOKEN_TTL_SECS", "a duration"),
     ("AH_REFRESH_TOKEN_TTL_SECS", "a duration"),
@@ -690,6 +692,12 @@ mod tests {
             .env("AH_JWT", "planted")
             .env("AH_SESSION_TOKEN", "the server's")
             .env("STRIPE_SECRET_KEY", "planted")
+            // The secret shield's values: a launch gets them through its
+            // descriptor (`launch_secrets`), and no other child inherits them.
+            .env("AH_SHIELD_SECRET", "planted")
+            .env("AH_SHIELD_FROM", "/planted")
+            .env("AH_SHIELD_ENV", "PLANTED_NAME")
+            .env("AH_SECRET_SHIELD_MODE", "on")
             .env("AH_SESSION_ID", "kept")
             .env("DATABASE_URL", "kept")
             .env("PGHOST", "kept")
@@ -698,7 +706,14 @@ mod tests {
             .expect("run the helper");
         let seen = String::from_utf8_lossy(&output.stdout);
         assert!(seen.contains("DATABASE_URL=kept"), "vacuity guard: {seen}");
-        assert!(!seen.contains("planted"), "{seen}");
+        assert!(
+            !seen.contains("planted") && !seen.contains("PLANTED"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("AH_SECRET_SHIELD_MODE=on"),
+            "the mode is the child's: {seen}"
+        );
         assert!(!seen.contains("the server's"), "{seen}");
         for kept in ["AH_SESSION_ID=kept", "PGHOST=kept", "GH_TOKEN=kept"] {
             assert!(seen.contains(kept), "{kept}: {seen}");

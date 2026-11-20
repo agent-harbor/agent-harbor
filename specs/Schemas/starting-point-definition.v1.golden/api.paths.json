@@ -1,0 +1,11 @@
+{
+  "source": {
+    "workspace": "ws_01JC0000000000000000000000",
+    "paths": {
+      "repository": "mono",
+      "prefixes": ["services/api", "libs/core/"],
+      "isolation": "focus-only"
+    }
+  },
+  "cache": { "mode": "whole-workspace" }
+}

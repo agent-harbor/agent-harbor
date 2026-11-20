@@ -38,7 +38,12 @@ impl ServerAccessResolver {
         // (`AH_SERVERS_CONFIG`, else the user config); the resolver must read
         // the same file, or a name could resolve to another entry's key.
         ctx.user_config_path = catalog_path.to_path_buf();
-        Self { ctx }
+        // The daemon never writes the user configuration: an inline key is
+        // migrated by the next `ah` command that loads the catalog
+        // (RMODE-AREQ1), not here.
+        Self {
+            ctx: ctx.read_only(),
+        }
     }
 }
 
@@ -126,6 +131,7 @@ mod tests {
             api_key_file: None,
             user_id: Some("operator".to_string()),
             enabled: true,
+            ca_cert_file: None,
         }
     }
 
@@ -141,6 +147,7 @@ mod tests {
             ServerAccessContext {
                 user_config_path: PathBuf::from("/nonexistent"),
                 credentials_dir: Some(dir.path().join("credentials")),
+                catalog_read: crate::server_catalog::CatalogRead::MigrateInlineKeys,
             },
             &path,
         );
@@ -150,6 +157,11 @@ mod tests {
         assert_eq!(target.auth.user_id.as_deref(), Some("operator"));
         assert!(target.renewal.is_none());
         assert!(!format!("{target:?}").contains("catalog-key"));
+        // RMODE-AREQ1: the daemon reads the catalog as it is, even when its
+        // context would migrate; the next `ah` command moves the key.
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("api_key = \"catalog-key\""), "{content}");
+        assert!(!dir.path().join("keys").exists());
     }
 
     #[test]
@@ -164,6 +176,7 @@ mod tests {
             ServerAccessContext {
                 user_config_path: path.clone(),
                 credentials_dir: None,
+                catalog_read: crate::server_catalog::CatalogRead::MigrateInlineKeys,
             },
             &path,
         );

@@ -155,11 +155,48 @@ pub struct TrackedRepository {
     pub branches: Vec<String>,
 }
 
+/// A workspace the source could not plan, and so could not declare any
+/// repository of: its materializer is not one the server can run, its
+/// membership cannot be planned, or its recorded resolution cannot be read.
+/// Reported by every sweep until it is fixed, never dropped silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsweptWorkspace {
+    /// The owning organization.
+    pub org_id: String,
+    /// The workspace (`ws_<ULID>`).
+    pub workspace_uid: String,
+    /// The materializer the workspace names (`None`: the built-in plain Git
+    /// one).
+    pub materializer: Option<String>,
+    /// Why it is not swept.
+    pub reason: String,
+}
+
+/// What a source declares for one sweep: the repositories to sweep, and the
+/// workspaces it could not plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackedDeclarations {
+    /// Every repository to sweep now.
+    pub repositories: Vec<TrackedRepository>,
+    /// The workspaces that are not swept, and why.
+    pub unswept: Vec<UnsweptWorkspace>,
+}
+
 /// Where the producer learns which repositories and branches to track.
 #[async_trait]
 pub trait TrackedRepositorySource: Send + Sync {
     /// Every repository to sweep now.
     async fn tracked_repositories(&self) -> anyhow::Result<Vec<TrackedRepository>>;
+
+    /// Every repository to sweep now, and the workspaces that are not swept.
+    /// A source that plans workspaces through materializers overrides this;
+    /// the default has nothing to report.
+    async fn declarations(&self) -> anyhow::Result<TrackedDeclarations> {
+        Ok(TrackedDeclarations {
+            repositories: self.tracked_repositories().await?,
+            unswept: Vec::new(),
+        })
+    }
 }
 
 /// A fixed list of tracked repositories.
@@ -195,6 +232,16 @@ pub struct RepositorySweepReport {
     pub repository: String,
     /// What happened, or why the repository could not be swept.
     pub outcome: anyhow::Result<RepositorySweep>,
+}
+
+/// One sweep's report: what happened to each repository, and the workspaces
+/// that were not swept at all.
+#[derive(Debug)]
+pub struct SweepReport {
+    /// The report of each repository swept.
+    pub repositories: Vec<RepositorySweepReport>,
+    /// The workspaces the source could not plan, with the reasons it logged.
+    pub unswept: Vec<UnsweptWorkspace>,
 }
 
 /// Which repository URLs the producer may fetch, and with whose credentials.
@@ -391,6 +438,16 @@ impl CommitProducer {
         reports
     }
 
+    /// Sweep what `declarations` lists, and report the workspaces it could not
+    /// plan next to the repositories it did: a workspace that is not swept is
+    /// part of the sweep's result, not an absence in it.
+    pub async fn sweep_declarations(&self, declarations: &TrackedDeclarations) -> SweepReport {
+        SweepReport {
+            repositories: self.sweep(&declarations.repositories).await,
+            unswept: declarations.unswept.clone(),
+        }
+    }
+
     fn cache_path(&self, repository: &TrackedRepository) -> PathBuf {
         let mut digest = Sha256::new();
         // The organization is part of the key, as it is of every feed table's
@@ -550,14 +607,33 @@ pub fn spawn_commit_sweep(
     source: Arc<dyn TrackedRepositorySource>,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_commit_sweep_notifying(producer, source, interval, None)
+}
+
+/// [`spawn_commit_sweep`], waking `swept` after every sweep that ran (a
+/// permit is stored when nobody waits, so a sweep that ends while its
+/// listener is busy is not lost). The named starting-point maintenance
+/// worker listens: it reads the heads each sweep recorded
+/// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
+/// maintenance").
+pub fn spawn_commit_sweep_notifying(
+    producer: Arc<CommitProducer>,
+    source: Arc<dyn TrackedRepositorySource>,
+    interval: Duration,
+    swept: Option<Arc<tokio::sync::Notify>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            match source.tracked_repositories().await {
-                Ok(repositories) => {
-                    producer.sweep(&repositories).await;
+            match source.declarations().await {
+                Ok(declarations) => {
+                    // The source logged why each workspace is unswept.
+                    producer.sweep_declarations(&declarations).await;
+                    if let Some(swept) = &swept {
+                        swept.notify_one();
+                    }
                 }
                 Err(error) => {
                     warn!("workspace feed: cannot list the tracked repositories: {error:#}");

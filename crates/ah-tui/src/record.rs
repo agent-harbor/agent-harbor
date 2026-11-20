@@ -1119,7 +1119,14 @@ fn recorder_status_event(status: ah_domain_types::TaskState) -> SessionEvent {
     SessionEvent::status(status.into(), recorder_event_timestamp())
 }
 
-fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
+/// The `session_metadata` event the recorder writes at the start of a
+/// recording (an `EVENT_TAG_SESSION_INFO` record) and sends the daemon: the
+/// agent the launch names (`agent.agent.software`, and the launcher's probed
+/// `agent.agent.version`, `latest` without one), its model and its workspace.
+/// `None` when the launch names no agent. Public so a test can write the
+/// record exactly as the recorder does; the `.ahr` replay viewer's version
+/// popup reads it back (`crate::replay::recorded_agent`).
+pub fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     let software = args
         .agent_software
         .as_deref()
@@ -1299,7 +1306,7 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
 /// AH-managed home, where such an agent writes nothing, and the session's
 /// transcript content never reached the event store.
 use crate::record_native_sessions::{
-    listing_recorded_native_sessions, prepare_native_session_lease,
+    launch_fork_of, listing_recorded_native_sessions, prepare_native_session_lease,
 };
 
 fn watcher_env_with_agent_home(
@@ -1943,6 +1950,8 @@ mod session_metadata_tests {
             follow_native_session: None,
             follow_native_session_in_place: false,
             resume_native_session: None,
+            fork_native_session: None,
+            fork_native_origin: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -4313,7 +4322,15 @@ fn deliver_recorded_child_signal(
     }
 }
 
-const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+/// The recorder's own escalation after a graceful stop of the recorded tree:
+/// the command supervisor's grace, which it backs up (the supervisor already
+/// escalates by itself; this covers a supervisor that does not).
+#[cfg(unix)]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration =
+    ah_proc_contain::command_supervisor::GRACE;
+/// The same grace where there is no command supervisor (Windows).
+#[cfg(not(unix))]
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(5);
 type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 
 /// Deliver a graceful lifecycle signal and arm one bounded escalation window.
@@ -4646,6 +4663,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // Next in inbox brings an item's own pane to the front before following
+    // it here: a marked pane of the enclosing multiplexer, else the user's
+    // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
+    // § External focus commands).
+    session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
     session
 }
 
@@ -4952,6 +4974,37 @@ pub struct RecordArgs {
         conflicts_with = "follow_native_session"
     )]
     pub resume_native_session: Option<String>,
+
+    /// The new native session the recorded agent forks into, under this id
+    /// its own arguments name (Claude Code's `--resume S --fork-session
+    /// --session-id F`), which the launcher read. The fork's transcript,
+    /// `F.jsonl`, opens with the copied history of the session it forks; the
+    /// recorder follows it from the fork's own records when it is new, born
+    /// during the launch and declares the launch's workspace
+    /// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant",
+    /// rule 4, the fork exception). Without it, the recorder reads the fork
+    /// from the recorded command's own arguments after its first `--` (the
+    /// `ah claude … --` passthrough). Hidden: plumbing between a launcher and
+    /// the recorder.
+    #[arg(
+        long = "fork-native-session",
+        value_name = "ID",
+        hide = true,
+        requires = "agent_software",
+        conflicts_with_all = ["follow_native_session", "resume_native_session"]
+    )]
+    pub fork_native_session: Option<String>,
+
+    /// The session the `--fork-native-session` fork copies (Claude Code's
+    /// `--resume S`), whose records open the fork's transcript and may
+    /// declare it. Hidden: plumbing between a launcher and the recorder.
+    #[arg(
+        long = "fork-native-origin",
+        value_name = "ID",
+        hide = true,
+        requires = "fork_native_session"
+    )]
+    pub fork_native_origin: Option<String>,
 
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
@@ -9118,7 +9171,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             args.resume_native_session.as_deref(),
         )?
         .map(|plan| listing_recorded_native_sessions(plan, &args))
-        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+        .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -12025,7 +12079,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 args.resume_native_session.as_deref(),
             )?
             .map(|plan| listing_recorded_native_sessions(plan, &args))
-            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
+            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args)))
+            .map(|plan| plan.forking_launch(launch_fork_of(&args, agent_type))),
             None => None,
         };
 
@@ -12965,12 +13020,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             daemon_pid_file: None,
             agent_software: facts.agent_software,
             agent_version: args.agent_version.clone(),
+            agent_pending: false,
+            replay: false,
         });
         if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
             args.session_id.as_deref(),
             args.remote_usage.as_ref(),
         ) {
             switchable.set_context_source(source);
+        }
+        // The runway segment and the account popup (SVSB-AREQ7): the hub of
+        // a remote-proxy launch serves the session's account. A local
+        // capture has no hub, so the row shows no runway and the popup is not
+        // offered.
+        if let Some(source) = args
+            .remote_usage
+            .as_ref()
+            .zip(args.session_id.as_deref())
+            .and_then(|(feed, session_id)| feed.0.account_source(session_id.to_string()))
+        {
+            switchable.set_account_source(source);
         }
 
         Some((switchable, viewer_config, terminal))
@@ -13106,11 +13175,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // exited, or `keys:close-session-to-dashboard`). Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
-    // A task-manager Stop is an explicit cancellation request. The recorded
-    // child commonly exits nonzero after SIGTERM/SIGKILL; preserve that exit
-    // code in the emitted lifecycle event, but do not make the recorder
-    // wrapper itself fail after it successfully honored the request.
-    let mut task_manager_termination_requested = false;
+    // A task-manager Stop is an explicit cancellation request: the signal
+    // that asked for it, the first one when the stop escalated (`SIGTERM`,
+    // then `SIGKILL`). The recorded child's own exit code is still what the
+    // emitted lifecycle event carries; the recorder itself reports the run
+    // interrupted with the stop signal's conventional code (`128 + N`,
+    // [`RequestedStopExit`]).
+    let mut task_manager_stop_signal: Option<u32> = None;
     // Why this recorder ended its agent, if it did: the terminal status it
     // emits reads it (`settle_terminal_status`, NI-OD5).
     let mut recorder_stop: Option<RecorderStop> = None;
@@ -13191,6 +13262,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // also the loop's heartbeat while nothing else happens.
     let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
     relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // The runway segment's countdown and the hub's account limits
+    // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
+    // the row when an answer arrived or the countdown's minute changed.
+    let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -14053,7 +14130,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                                task_manager_termination_requested = true;
+                                task_manager_stop_signal.get_or_insert(sig);
                                 recorder_stop.get_or_insert(RecorderStop::Requested);
                                 arm_recorded_child_termination(
                                     &mut session,
@@ -14078,7 +14155,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                                    task_manager_termination_requested = true;
+                                    task_manager_stop_signal.get_or_insert(sig);
                                     recorder_stop.get_or_insert(RecorderStop::Requested);
                                     termination_deadline = None;
                                 }
@@ -14647,7 +14724,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     || (resume_watch.is_some()
                                         && !stand_down_cancelled
                                         && recorder_stop.is_none()
-                                        && !task_manager_termination_requested) =>
+                                        && task_manager_stop_signal.is_none()) =>
                             {
                                 // The agent was asked to quit for an upgrade: its end
                                 // is the hand-over, not the session's. No follower, no
@@ -15243,6 +15320,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    _ = account_tick.tick(), if viewer_setup.is_some() => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.tick_account();
+                        }
+                    }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.
                     _ = async {
@@ -15506,12 +15588,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
         }
 
-        // A context breakdown answer arrived (LRC-AREQ4), or a hub's version
-        // for the version popup (SVSB-AREQ12): redraw what shows it. Both
-        // flags are taken (`|`, not `||`), so neither is left set.
-        needs_redraw |= viewer_setup
-            .as_ref()
-            .is_some_and(|(s, _, _)| s.context_breakdown_changed() | s.version_popup_changed());
+        // A context breakdown answer arrived (LRC-AREQ4), a hub's version
+        // for the version popup (SVSB-AREQ12) or the hub's account data for
+        // the runway segment and the account popup (SVSB-AREQ7): redraw what
+        // shows it. All the flags are taken (`|`, not `||`), so none is left
+        // set.
+        needs_redraw |= viewer_setup.as_ref().is_some_and(|(s, _, _)| {
+            s.context_breakdown_changed() | s.version_popup_changed() | s.account_changed()
+        });
 
         if needs_redraw {
             frame_pacer.request();
@@ -16106,15 +16190,83 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     validate_recorded_process_exit(
         exited,
         esc_exit_requested,
-        task_manager_termination_requested,
+        task_manager_stop_signal,
         process_exit_code,
     )
 }
 
+/// How a recorder ends when its agent ended because the recorder was asked
+/// to stop it over its task-manager connection (`ah session stop`, a
+/// `TaskManagerMessage::Signal`): the run was interrupted, and `ah agent
+/// record` exits with [`Self::code`], the conventional status of a process
+/// ended by [`Self::signal`] (`128 + N`: 143 for `SIGTERM`, 130 for `SIGINT`,
+/// 129 for `SIGHUP`, 137 for `SIGKILL`), whatever the agent itself exited
+/// with (`specs/CLI/server.md` § "Signals and exit status", REC-AREQ1).
+///
+/// The code is the stop signal's, not the agent's: an agent may trap the
+/// signal and exit with any code of its own (or 0), or be killed by the
+/// supervisor's `SIGKILL` once its grace has run out, and neither says why
+/// the run ended. The session row is not decided here: an operator's
+/// `stopped` is kept (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 1), and a launch's settlement reads this end as no failure
+/// of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestedStopExit {
+    /// The signal number the stop request carried (the first, when it was
+    /// escalated).
+    pub signal: u32,
+    /// `128 + signal`, the status `ah agent record` exits with.
+    pub code: i32,
+}
+
+impl RequestedStopExit {
+    /// The end of a run stopped on request with `signal`.
+    pub fn for_signal(signal: u32) -> Self {
+        // Signal numbers are small; saturate rather than wrap a malformed one.
+        let code = i32::try_from(signal).map_or(i32::MAX, |signal| signal.saturating_add(128));
+        Self { signal, code }
+    }
+}
+
+impl std::fmt::Display for RequestedStopExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Process interrupted by a requested stop ({}): exit status {}",
+            signal_display_name(self.signal),
+            self.code
+        )
+    }
+}
+
+impl std::error::Error for RequestedStopExit {}
+
+/// The conventional name of the POSIX signal `number` a stop request
+/// carries, or `signal N` for one without a name here. The numbers are the
+/// ones the task-manager wire carries, the same on Linux and macOS.
+fn signal_display_name(number: u32) -> String {
+    match number {
+        1 => "SIGHUP".to_string(),
+        2 => "SIGINT".to_string(),
+        9 => "SIGKILL".to_string(),
+        15 => "SIGTERM".to_string(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// What the recorder's run returns for how its agent ended.
+///
+/// - A user who closed the recorder (`esc_exit_requested`) gets success.
+/// - An agent whose exit was never observed is a failure.
+/// - A stop requested over the task-manager connection
+///   (`task_manager_stop_signal`) ends with [`RequestedStopExit`], whatever
+///   the agent exited with.
+/// - Otherwise exit 0 is success and any other code is reported as
+///   `Process exited with non-zero status: N` (the recorder exits 1).
 fn validate_recorded_process_exit(
     exited: bool,
     esc_exit_requested: bool,
-    task_manager_termination_requested: bool,
+    task_manager_stop_signal: Option<u32>,
     process_exit_code: Option<u32>,
 ) -> Result<()> {
     if esc_exit_requested {
@@ -16123,8 +16275,8 @@ fn validate_recorded_process_exit(
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
     }
-    if task_manager_termination_requested {
-        return Ok(());
+    if let Some(signal) = task_manager_stop_signal {
+        return Err(RequestedStopExit::for_signal(signal).into());
     }
     match process_exit_code {
         Some(0) => Ok(()),
@@ -16135,16 +16287,16 @@ fn validate_recorded_process_exit(
 
 #[cfg(test)]
 mod recorded_process_exit_tests {
-    use super::validate_recorded_process_exit;
+    use super::{RequestedStopExit, validate_recorded_process_exit};
 
     #[test]
     fn zero_exit_status_is_success() {
-        validate_recorded_process_exit(true, false, false, Some(0)).expect("zero exit succeeds");
+        validate_recorded_process_exit(true, false, None, Some(0)).expect("zero exit succeeds");
     }
 
     #[test]
     fn nonzero_exit_status_is_failure() {
-        let error = validate_recorded_process_exit(true, false, false, Some(42))
+        let error = validate_recorded_process_exit(true, false, None, Some(42))
             .expect_err("nonzero exit fails");
 
         assert!(
@@ -16155,7 +16307,7 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn missing_exit_event_is_failure() {
-        let error = validate_recorded_process_exit(false, false, false, None)
+        let error = validate_recorded_process_exit(false, false, None, None)
             .expect_err("missing exit fails");
 
         assert!(
@@ -16166,36 +16318,62 @@ mod recorded_process_exit_tests {
 
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
-        validate_recorded_process_exit(true, true, false, None)
+        validate_recorded_process_exit(true, true, None, None)
             .expect("user-requested exit succeeds");
     }
 
+    /// REC-AREQ1: a stop requested over the task-manager connection reports
+    /// the run interrupted with the stop signal's conventional code, whatever
+    /// the agent exited with: its own 143, a trapped 0 or 3, or the
+    /// supervisor's `SIGKILL` (137) after the grace.
     #[test]
-    fn task_manager_termination_accepts_nonzero_but_not_missing_exit() {
-        let log_dir = std::env::temp_dir().join("ah_tui_recorded_process_exit_logs");
-        std::fs::create_dir_all(&log_dir).expect("create test log directory");
-        let log_path = log_dir.join(format!(
-            "task-manager-termination-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let result = validate_recorded_process_exit(true, false, true, Some(143));
-        let missing = validate_recorded_process_exit(false, false, true, None);
-        std::fs::write(
-            &log_path,
-            format!("nonzero={result:?}\nmissing={missing:?}\n"),
-        )
-        .expect("write unique regression log");
+    fn requested_stop_reports_the_stop_signals_conventional_code() {
+        for agent_exit in [Some(143), Some(0), Some(3), Some(137)] {
+            let error = validate_recorded_process_exit(true, false, Some(15), agent_exit)
+                .expect_err("a requested stop is reported as interrupted");
+            assert_eq!(
+                error.downcast_ref::<RequestedStopExit>(),
+                Some(&RequestedStopExit {
+                    signal: 15,
+                    code: 143
+                }),
+                "agent exit {agent_exit:?}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "Process interrupted by a requested stop (SIGTERM): exit status 143"
+            );
+        }
+        for (signal, code) in [(1, 129), (2, 130), (9, 137), (31, 159)] {
+            let error = validate_recorded_process_exit(true, false, Some(signal), Some(0))
+                .expect_err("a requested stop is reported as interrupted");
+            assert_eq!(
+                error.downcast_ref::<RequestedStopExit>().map(|exit| exit.code),
+                Some(code),
+                "signal {signal}: {error:?}"
+            );
+        }
+        assert_eq!(RequestedStopExit::for_signal(u32::MAX).code, i32::MAX);
+    }
 
-        assert!(result.is_ok(), "log={}", log_path.display());
+    #[test]
+    fn requested_stop_still_requires_an_observed_exit() {
+        let missing = validate_recorded_process_exit(false, false, Some(15), None)
+            .expect_err("a requested stop still requires an observed process exit");
         assert!(
-            missing
-                .expect_err("a requested stop still requires an observed process exit")
-                .to_string()
-                .contains("did not exit cleanly"),
-            "log={}",
-            log_path.display()
+            missing.downcast_ref::<RequestedStopExit>().is_none(),
+            "{missing:?}"
         );
+        assert!(
+            missing.to_string().contains("did not exit cleanly"),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn a_user_close_wins_over_a_requested_stop() {
+        validate_recorded_process_exit(true, true, Some(15), Some(143))
+            .expect("closing the recorder is the user's own end");
     }
 }
 
@@ -17526,6 +17704,7 @@ mod esc_action_tests {
         let available = crate::live_keys::LiveCommandAvailability {
             inbox: false,
             recorded_changes: true,
+            account_popup: false,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
@@ -20171,14 +20350,8 @@ mod daemon_session_client_migration_tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: control_sock.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
-            database: None,
-            build: None,
-            commit: None,
-            log_file: None,
+            ..Default::default()
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -20488,14 +20661,8 @@ mod daemon_session_client_migration_tests {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 started_at: Utc::now().to_rfc3339(),
                 control_sock: control_sock.clone(),
-                rest: None,
-                fleet: None,
-                acp_sock: None,
                 task_manager_sock: Some(task_manager_sock.clone()),
-                database: None,
-                build: None,
-                commit: None,
-                log_file: None,
+                ..Default::default()
             },
         )?;
         tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });

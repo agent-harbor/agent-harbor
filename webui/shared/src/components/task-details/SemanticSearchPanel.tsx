@@ -205,7 +205,7 @@ export function SemanticSearchPanel(props: SemanticSearchPanelProps): JSX.Elemen
         data-testid="semantic-search-overlay"
       >
         <div
-          class="w-full max-w-2xl bg-gray-900 border border-gray-800 rounded-lg shadow-2xl overflow-hidden"
+          class="popup-surface w-full max-w-2xl overflow-hidden"
           onClick={e => e.stopPropagation()}
           onKeyDown={handleKeyDown}
           data-testid="semantic-search-panel"

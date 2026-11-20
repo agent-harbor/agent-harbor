@@ -632,6 +632,16 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
 
+- `named-starting-points.state-dir` (absolute path; required to enable the section),
+  `named-starting-points.environment` (identifier, default `local`) and
+  `named-starting-points.refresh-cadence-secs` (positive integer, default 900) - Start the
+  named starting-point maintenance worker, which keeps the named starting points of enrolled
+  workspaces prepared and current; absent, no worker runs. A malformed value stops the server.
+  - **Sources**: Configuration.md §"`[named-starting-points]` Section (server)",
+    Named-Starting-Points.md §"Preparation" ("What triggers maintenance")
+
+**Subsystem Config Type**: `TomlNamedStartingPointsConfig` → `ServerConfig::named_starting_points`
+
 - `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
   tokens to requests that reached the server over plain HTTP from another host (otherwise
   `403 llm_proxy_plain_http_refused`). `ah-rest-server` reads it from its `--config` TOML file;

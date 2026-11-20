@@ -181,10 +181,12 @@ pub struct ContributionEventRecord {
     pub tenant: Option<String>,
 }
 
-/// A `contribution/resize` posted back by the `ah-tui` dashboard when a plugin
-/// panel's host-allocated box changes size (X8b). The server buffers it and the
-/// supervisor forwards it to the host as a `contribution/resize` so the plugin can
-/// re-render to the new box.
+/// A `contribution/resize` posted back by the `ah-tui` dashboard with a plugin
+/// panel's real box, after the panel's first frame and whenever the box changes
+/// (X8b; PF-AREQ3, `specs/Plugin-Framework.md` § Box size). The server buffers
+/// it and the supervisor forwards it to the host as a `contribution/resize` so
+/// the plugin can re-render for the box; the hub also keeps the last box per
+/// tenant and contribution to replay to a new host generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContributionResizeRecord {
@@ -197,6 +199,50 @@ pub struct ContributionResizeRecord {
     pub box_w: u16,
     /// The new box height, in cells.
     pub box_h: u16,
+    /// The tenant the box belongs to, stamped by the route like an event's
+    /// (an authenticated or explicitly requested tenant). The supervisor tags
+    /// the forwarded line with it so the host routes the box to that tenant's
+    /// worker; absent, the host routes to any live consumer for the plugin
+    /// (the single-tenant default).
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+/// The most `(tenant, contribution)` boxes the hub keeps for replay. A report
+/// for a new key beyond it evicts the least recently reported box, so a client
+/// posting endless contribution ids (or, on the unauthenticated path, tenants)
+/// cannot grow the store without bound.
+pub const MAX_KEPT_BOXES: usize = 1024;
+
+/// The most `contribution/resize` reports buffered for forwarding. The buffer
+/// is drained every supervisor tick once the host has said `hello`; before
+/// that (or with no host) the oldest reports are dropped beyond this, which
+/// loses nothing a host needs, as the handshake replays the kept boxes.
+pub const MAX_BUFFERED_RESIZES: usize = 1024;
+
+/// The longest contribution id a `contribution/resize` may name, in bytes.
+pub const MAX_CONTRIBUTION_ID_LEN: usize = 256;
+
+impl ContributionResizeRecord {
+    /// Whether the record names a contribution and a box a plugin can lay
+    /// out for: a non-empty, bounded contribution id and at least one column
+    /// and one row (the `u16` sides already bound it from above).
+    pub fn is_valid(&self) -> bool {
+        !self.contribution_id.is_empty()
+            && self.contribution_id.len() <= MAX_CONTRIBUTION_ID_LEN
+            && self.box_w > 0
+            && self.box_h > 0
+    }
+
+    /// The key the hub keeps the last box under: the tenant (the default
+    /// tenant when none is named, the channel such a viewer reads) and the
+    /// contribution.
+    fn box_key(&self) -> (String, String) {
+        (
+            self.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_string()),
+            self.contribution_id.clone(),
+        )
+    }
 }
 
 /// A verified inbound forge webhook the server forwards to the running plugin host
@@ -272,6 +318,11 @@ pub struct PluginFrameHub {
     tenants: Mutex<HashMap<String, TenantChannels>>,
     events: Mutex<Vec<ContributionEventRecord>>,
     resizes: Mutex<Vec<ContributionResizeRecord>>,
+    /// The last box reported per `(tenant, contribution)`: the box a new host
+    /// generation is told after its handshake. The last report wins, from
+    /// whichever viewer sent it (`specs/Plugin-Framework.md` § Box size,
+    /// "Several viewers").
+    last_boxes: Mutex<KeptBoxes>,
     webhooks: Mutex<Vec<WebhookDeliveryRecord>>,
 }
 
@@ -281,6 +332,7 @@ impl PluginFrameHub {
             tenants: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             resizes: Mutex::new(Vec::new()),
+            last_boxes: Mutex::new(KeptBoxes::default()),
             webhooks: Mutex::new(Vec::new()),
         }
     }
@@ -476,9 +528,31 @@ impl PluginFrameHub {
     }
 
     /// Record an inbound `contribution/resize` (drained by the supervisor and
-    /// forwarded to the host stdin) — the X8b TUI resize round-trip.
+    /// forwarded to the host stdin) — the X8b TUI resize round-trip — and keep
+    /// it as the contribution's last box for its tenant, replacing the one
+    /// before it (the last viewer wins).
+    /// Both stores are bounded ([`MAX_KEPT_BOXES`], [`MAX_BUFFERED_RESIZES`]).
     pub fn record_resize(&self, resize: ContributionResizeRecord) {
-        self.resizes.lock().expect("plugin resize buffer").push(resize);
+        self.last_boxes.lock().expect("plugin last boxes").keep(resize.clone());
+        let mut buffer = self.resizes.lock().expect("plugin resize buffer");
+        if buffer.len() >= MAX_BUFFERED_RESIZES {
+            let excess = buffer.len() + 1 - MAX_BUFFERED_RESIZES;
+            buffer.drain(..excess);
+        }
+        buffer.push(resize);
+    }
+
+    /// The last box reported for each `(tenant, contribution)`, in key order:
+    /// what the supervisor replays to a new host generation after its
+    /// handshake, so every plugin knows its box after a host restart.
+    pub fn last_boxes(&self) -> Vec<ContributionResizeRecord> {
+        self.last_boxes
+            .lock()
+            .expect("plugin last boxes")
+            .boxes
+            .values()
+            .map(|(_, rz)| rz.clone())
+            .collect()
     }
 
     /// Take and clear the buffered `contribution/resize`s.
@@ -495,6 +569,29 @@ impl PluginFrameHub {
     /// Take and clear the buffered webhook deliveries.
     pub fn drain_webhooks(&self) -> Vec<WebhookDeliveryRecord> {
         std::mem::take(&mut *self.webhooks.lock().expect("plugin webhook buffer"))
+    }
+}
+
+/// The last box per `(tenant, contribution)`, each stamped with the sequence
+/// number of its report so the least recently reported one can be evicted
+/// once [`MAX_KEPT_BOXES`] are kept.
+#[derive(Default)]
+struct KeptBoxes {
+    seq: u64,
+    boxes: BTreeMap<(String, String), (u64, ContributionResizeRecord)>,
+}
+
+impl KeptBoxes {
+    fn keep(&mut self, resize: ContributionResizeRecord) {
+        let key = resize.box_key();
+        if !self.boxes.contains_key(&key) && self.boxes.len() >= MAX_KEPT_BOXES {
+            let oldest = self.boxes.iter().min_by_key(|(_, (seq, _))| *seq).map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.boxes.remove(&oldest);
+            }
+        }
+        self.seq += 1;
+        self.boxes.insert(key, (self.seq, resize));
     }
 }
 
@@ -684,21 +781,31 @@ pub async fn post_plugin_event(
 }
 
 /// `POST /api/v1/plugin/resize` — a `contribution/resize` from the `ah-tui`
-/// dashboard (X8b): the plugin panel's host-allocated box changed size. `404`
-/// when the framework is off. Tenant is authorized like the other routes (a
-/// foreign tenant from an authenticated viewer is rejected `403`); the resize
-/// record itself is not tenant-tagged, so a resolved tenant only gates access.
+/// dashboard (X8b; PF-AREQ3): a plugin panel's real box, sent after its first
+/// frame and whenever it changes. `404` when the framework is off. Tenant is
+/// authorized exactly like `POST /api/v1/plugin/events`: a foreign tenant from
+/// an authenticated viewer is rejected `403`, and the authoritative tenant is
+/// stamped onto the record, so the box reaches that tenant's worker and is
+/// kept as that tenant's last box; on the unauthenticated path with no
+/// explicit tenant the record is untouched.
 pub async fn post_plugin_resize(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
     tenant_ctx: Option<Extension<TenantContext>>,
-    Json(resize): Json<ContributionResizeRecord>,
+    Json(mut resize): Json<ContributionResizeRecord>,
 ) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if authorize_tenant_opt(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query).is_err() {
-        return foreign_tenant_forbidden();
+    match authorize_tenant_opt(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
+        Ok(Some(tenant)) => resize.tenant = Some(tenant),
+        Ok(None) => {}
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    }
+    // A box no plugin can lay out for (a zero side) or an unbounded
+    // contribution id is refused, and neither forwarded nor kept.
+    if !resize.is_valid() {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     plugin_frame_hub().record_resize(resize);
     StatusCode::ACCEPTED.into_response()
@@ -729,6 +836,7 @@ mod tests {
             viewer: Some("viewer-1".to_string()),
             html: "<section><h3>Repository Stats</h3><p>Hello, Panel!</p></section>".to_string(),
             morph: Some("outer".to_string()),
+            span: None,
             extra: Default::default(),
         }
     }
@@ -744,6 +852,39 @@ mod tests {
         let payload: WebFramePayload = serde_json::from_str(&event.data).unwrap();
         assert_eq!(payload.contribution_id, "repo-stats:repo-overview");
         assert!(payload.html.contains("Hello, Panel!"));
+    }
+
+    /// The SSE relay carries a frame's placement hint to the browser (PF-AREQ1).
+    /// The frame is parsed from the host's NDJSON params as the supervisor parses
+    /// it, so the field survives the whole server path: a known value, a value a
+    /// newer minor might send (a number must not fail the frame's parse), and a
+    /// frame with none, whose payload then has no `span` key.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn push_web_frame_relays_span_to_subscribers() {
+        let hub = PluginFrameHub::new();
+        let mut rx = hub.subscribe("t1");
+        for span in [
+            Some(serde_json::json!("row")),
+            Some(serde_json::json!(2)),
+            None,
+        ] {
+            let mut params = serde_json::json!({
+                "contributionId": "promotion-monitor:promotions",
+                "viewer": "fixed-viewer",
+                "html": "<div class=\"ahpm\"></div>",
+                "morph": "outer",
+            });
+            if let Some(span) = &span {
+                params["span"] = span.clone();
+            }
+            let frame: PanelWebFrameParams =
+                serde_json::from_value(params).expect("host frame parses");
+            assert!(hub.push_web_frame(&["t1".to_string()], &frame));
+            let event: SseEvent = rx.try_recv().expect("frame delivered");
+            let data: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+            assert_eq!(data.get("span"), span.as_ref(), "payload: {}", event.data);
+        }
     }
 
     #[test]
@@ -997,12 +1138,116 @@ mod tests {
             surface: Some("tui".to_string()),
             box_w: 40,
             box_h: 12,
+            tenant: None,
         });
         let drained = hub.drain_resizes();
         assert_eq!(drained.len(), 1);
         assert_eq!((drained[0].box_w, drained[0].box_h), (40, 12));
         assert_eq!(drained[0].surface.as_deref(), Some("tui"));
         assert!(hub.drain_resizes().is_empty(), "drain clears the buffer");
+    }
+
+    /// PF-AREQ3: the hub keeps the last box per tenant and contribution, the
+    /// last report replacing the one before it whichever viewer sent it, and a
+    /// drain of the forwarding buffer leaves the kept boxes in place.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn keeps_the_last_box_per_tenant_and_contribution() {
+        let hub = PluginFrameHub::new();
+        let rz = |tenant: Option<&str>, id: &str, w: u16, h: u16| ContributionResizeRecord {
+            contribution_id: id.to_string(),
+            surface: Some("tui".to_string()),
+            box_w: w,
+            box_h: h,
+            tenant: tenant.map(str::to_string),
+        };
+        assert!(hub.last_boxes().is_empty());
+        hub.record_resize(rz(Some("org-a"), "p:panel", 118, 6));
+        hub.record_resize(rz(Some("org-b"), "p:panel", 60, 6));
+        hub.record_resize(rz(Some("org-a"), "p:other", 30, 4));
+        // A second viewer of org A reports a smaller box: it wins.
+        hub.record_resize(rz(Some("org-a"), "p:panel", 78, 6));
+        // No tenant named: the default tenant's box.
+        hub.record_resize(rz(None, "p:panel", 50, 6));
+        assert_eq!(hub.drain_resizes().len(), 5, "every report is forwarded");
+
+        let kept: Vec<_> = hub
+            .last_boxes()
+            .into_iter()
+            .map(|r| (r.box_key(), (r.box_w, r.box_h)))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (("org-a".to_string(), "p:other".to_string()), (30, 4)),
+                (("org-a".to_string(), "p:panel".to_string()), (78, 6)),
+                (("org-b".to_string(), "p:panel".to_string()), (60, 6)),
+                ((DEFAULT_TENANT.to_string(), "p:panel".to_string()), (50, 6)),
+            ]
+        );
+    }
+
+    /// The kept boxes and the forwarding buffer are bounded: beyond
+    /// `MAX_KEPT_BOXES` keys the least recently reported box is evicted (a
+    /// re-reported one survives), and the buffer keeps the newest reports.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_kept_boxes_and_the_buffer_are_bounded() {
+        let hub = PluginFrameHub::new();
+        let rz = |tenant: &str, id: String, w: u16| ContributionResizeRecord {
+            contribution_id: id,
+            surface: Some("tui".to_string()),
+            box_w: w,
+            box_h: 6,
+            tenant: Some(tenant.to_string()),
+        };
+        hub.record_resize(rz("org-a", "p:panel".to_string(), 118));
+        hub.record_resize(rz("org-b", "p:panel".to_string(), 60));
+        for i in 0..MAX_KEPT_BOXES {
+            // org-a's box is reported again part-way: it is then recent.
+            if i == MAX_KEPT_BOXES / 2 {
+                hub.record_resize(rz("org-a", "p:panel".to_string(), 78));
+            }
+            hub.record_resize(rz("org-hostile", format!("p:junk-{i}"), 10));
+        }
+        let kept = hub.last_boxes();
+        assert_eq!(kept.len(), MAX_KEPT_BOXES);
+        let find = |t: &str, id: &str| {
+            kept.iter()
+                .find(|r| r.tenant.as_deref() == Some(t) && r.contribution_id == id)
+                .map(|r| r.box_w)
+        };
+        assert_eq!(find("org-a", "p:panel"), Some(78), "re-reported: kept");
+        assert_eq!(find("org-b", "p:panel"), None, "least recent: evicted");
+        assert_eq!(find("org-hostile", "p:junk-0"), None, "evicted");
+
+        let buffered = hub.drain_resizes();
+        assert_eq!(buffered.len(), MAX_BUFFERED_RESIZES);
+        assert_eq!(
+            buffered.last().map(|r| r.contribution_id.clone()),
+            Some(format!("p:junk-{}", MAX_KEPT_BOXES - 1)),
+            "the newest report is kept"
+        );
+    }
+
+    /// A box with a zero side or a missing/oversized contribution id is not a
+    /// box a plugin can be told.
+    #[test]
+    fn a_resize_record_is_valid_only_with_a_box_and_a_bounded_id() {
+        let rz = |id: &str, w: u16, h: u16| ContributionResizeRecord {
+            contribution_id: id.to_string(),
+            surface: None,
+            box_w: w,
+            box_h: h,
+            tenant: None,
+        };
+        assert!(rz("p:panel", 118, 6).is_valid());
+        assert!(rz("p:panel", 1, 1).is_valid());
+        assert!(rz("p:panel", u16::MAX, u16::MAX).is_valid());
+        assert!(!rz("p:panel", 0, 6).is_valid());
+        assert!(!rz("p:panel", 118, 0).is_valid());
+        assert!(!rz("", 118, 6).is_valid());
+        assert!(!rz(&"x".repeat(MAX_CONTRIBUTION_ID_LEN + 1), 118, 6).is_valid());
     }
 
     #[test]

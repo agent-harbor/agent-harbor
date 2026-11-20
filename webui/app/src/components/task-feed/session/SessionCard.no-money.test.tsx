@@ -135,6 +135,7 @@ describe('the status-row chips are drawn by the task details page only', () => {
     expect(importers).toEqual([
       'app/src/pages/task-details/TaskDetailsPageView.tsx',
       'app/src/pages/task-details/services.ts',
+      'app/src/pages/task-details/session-models.ts',
       'app/src/pages/task-details/task-details-page-vm.ts',
       'app/src/stories/pages/task-details-mock-services.ts',
       'app/src/viewmodel/status-chips-vm.ts',

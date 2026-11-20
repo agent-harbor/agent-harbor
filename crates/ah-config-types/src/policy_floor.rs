@@ -228,6 +228,12 @@ pub enum Monotonicity {
     /// `data-sources.*.read-budget.*`, `step-up.lifetime`): a lower-trust
     /// scope may lower it, never raise it.
     AtMost,
+    /// A [`SecurityValue::Count`] where a **larger** value is stricter (the
+    /// Argon2id cost of `[credentials.crypto]`): a lower-trust scope may raise
+    /// it, never lower it. With no trusted value the key's own default
+    /// ([`at_least_default`]) is the floor, so a lone untrusted value below
+    /// the default is clamped up to it.
+    AtLeast,
     /// No lattice order over the value domain — reported by
     /// `ah config --explain-security`, never automatically clamped. `Configuration.md`
     /// says this explicitly for `agent-session-user`: there is no ordering over
@@ -572,6 +578,30 @@ pub const THIRD_PARTY_MONITORING_PROFILE: &str = "third_party_no_store";
 /// The `secret-shielding.mode` spelling the third-party floor forbids.
 pub const SHIELDING_OFF: &str = "off";
 
+/// The default Argon2id memory cost (KiB) of an encrypted credential key:
+/// the floor of [`SecurityCriticalKey::CredentialsCryptoMemoryKib`], and the
+/// value `ah-credentials` writes with when nothing raises it.
+pub const ARGON2ID_DEFAULT_MEMORY_KIB: u32 = 64 * 1024;
+/// The default Argon2id time cost (iterations).
+pub const ARGON2ID_DEFAULT_ITERATIONS: u32 = 3;
+/// The default Argon2id parallelism (lanes).
+pub const ARGON2ID_DEFAULT_PARALLELISM: u32 = 1;
+
+/// The default of a [`Monotonicity::AtLeast`] key: the floor a lower-trust
+/// scope may only raise. `None` for every other key.
+pub const fn at_least_default(key: SecurityCriticalKey) -> Option<u64> {
+    match key {
+        SecurityCriticalKey::CredentialsCryptoMemoryKib => Some(ARGON2ID_DEFAULT_MEMORY_KIB as u64),
+        SecurityCriticalKey::CredentialsCryptoIterations => {
+            Some(ARGON2ID_DEFAULT_ITERATIONS as u64)
+        }
+        SecurityCriticalKey::CredentialsCryptoParallelism => {
+            Some(ARGON2ID_DEFAULT_PARALLELISM as u64)
+        }
+        _ => None,
+    }
+}
+
 security_critical_keys! {
     /// `[sandbox] mode`.
     ///
@@ -837,6 +867,47 @@ security_critical_keys! {
             required: false,
             refusal: FloorRefusalKind::ThirdPartyNativeCredentialProjectionForbidden,
         };
+    /// `[credentials] storage-path` — where the credentials registry
+    /// (`accounts.toml`, `keys/`) is read and written. Honoured only from
+    /// trusted scopes: a cloned repository's `.agents/config.toml` could
+    /// otherwise point it at a directory it controls, so `ah credentials add`
+    /// writes a new credential there or a launch reads a planted registry
+    /// (`issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org`,
+    /// decided 2026-11-16).
+    CredentialsStoragePath => "credentials.storage-path",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the OS default location; an untrusted value is ignored
+        // whether or not a trusted scope named one.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.minting] on-demand-accounts` — the accounts this device's
+    /// daemon may mint a credential in unattended. Trusted scopes only:
+    /// `Vault-Account-Credentials-Operations.md` restricts it to this device's
+    /// user configuration.
+    CredentialsMintingOnDemandAccounts => "credentials.minting.on-demand-accounts",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: empty (no account is minted unattended).
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.crypto] memory-kib` — the Argon2id memory cost of a written
+    /// encrypted key. A lower-trust scope may only raise it.
+    CredentialsCryptoMemoryKib => "credentials.crypto.memory-kib",
+        Monotonicity::AtLeast,
+        // absent floor: the default cost ([`ARGON2ID_DEFAULT_MEMORY_KIB`]).
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.crypto] iterations` — the Argon2id time cost. Raise only.
+    CredentialsCryptoIterations => "credentials.crypto.iterations",
+        Monotonicity::AtLeast,
+        // absent floor: the default ([`ARGON2ID_DEFAULT_ITERATIONS`]).
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.crypto] parallelism` — the Argon2id lanes. Raise only.
+    CredentialsCryptoParallelism => "credentials.crypto.parallelism",
+        Monotonicity::AtLeast,
+        // absent floor: the default ([`ARGON2ID_DEFAULT_PARALLELISM`]).
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
     /// `agent-session-user` (M13) — no ordering over account names, so disclosure
     /// plus a pin rather than a clamp.
     AgentSessionUser => "agent-session-user",
@@ -1606,8 +1677,10 @@ pub fn narrow_layer(
                 rejected: None,
             }
         }
-        Monotonicity::BoolSafe(_) | Monotonicity::Ladder(_) | Monotonicity::AtMost => match current
-        {
+        Monotonicity::BoolSafe(_)
+        | Monotonicity::Ladder(_)
+        | Monotonicity::AtMost
+        | Monotonicity::AtLeast => match current {
             None => honoured(),
             Some(current) if current == requested || is_stricter(key, requested, current) => {
                 honoured()
@@ -2178,6 +2251,7 @@ pub fn apply_scope_floor(request: &KeyRequest) -> (Option<SecurityValue>, Constr
         Monotonicity::BoolSafe(_)
         | Monotonicity::Ladder(_)
         | Monotonicity::AtMost
+        | Monotonicity::AtLeast
         | Monotonicity::GrowIsRelaxing
         | Monotonicity::GrowIsTightening
         | Monotonicity::Unordered => {}
@@ -2443,6 +2517,9 @@ pub fn intrinsic_safe_value(key: SecurityCriticalKey) -> Option<SecurityValue> {
         // there is no strictest finite list.
         // A count has no strictest value: zero would forbid every read.
         Monotonicity::GrowIsTightening | Monotonicity::Unordered | Monotonicity::AtMost => None,
+        // A raise-only count falls back to the key's own default: below it is
+        // a relaxation, whoever asked.
+        Monotonicity::AtLeast => at_least_default(key).map(SecurityValue::Count),
         // An absent permission set is unrestricted, and an absent routing
         // attribute is simply absent: neither has a "safe" value to substitute.
         Monotonicity::Intersection { .. } | Monotonicity::TrustedScopesOnly => None,
@@ -2494,6 +2571,7 @@ pub fn monotonicity_is_stricter(
             is_proper_subset(r, c)
         }
         (Monotonicity::AtMost, SecurityValue::Count(c), SecurityValue::Count(r)) => c < r,
+        (Monotonicity::AtLeast, SecurityValue::Count(c), SecurityValue::Count(r)) => c > r,
         (Monotonicity::Unordered, _, _) => false,
         // A narrower permission set is stricter: every candidate token is covered
         // by the reference and the reference has a token the candidate lacks.
@@ -2776,12 +2854,14 @@ mod tests {
         // Credential-Switching ACS-M2) and 17 telemetry export keys (preset,
         // protocol, endpoint, six credential references, headers_env,
         // tenant_id, dataset, four content switches, hash_account_names —
-        // OpenTelemetry-Observability-Export M6).
+        // OpenTelemetry-Observability-Export M6) and 5 credentials registry
+        // keys (storage-path, minting.on-demand-accounts and the three
+        // crypto costs — decided 2026-11-16 on the 2026-10-27 issue).
         assert_eq!(
-            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2 + 2 + 17,
-            89
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2 + 2 + 17 + 5,
+            94
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 89);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 94);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3495,6 +3575,25 @@ mod tests {
                 K::TelemetryOtelHashAccountNames,
                 AbsentFloor::LowerScopeStands,
             ),
+            // Trusted scopes only, with no default to substitute.
+            (K::CredentialsStoragePath, AbsentFloor::LowerScopeStands),
+            (
+                K::CredentialsMintingOnDemandAccounts,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // Raise-only costs: the default cost is the floor.
+            (
+                K::CredentialsCryptoMemoryKib,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::CredentialsCryptoIterations,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::CredentialsCryptoParallelism,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -3549,6 +3648,10 @@ mod tests {
                 "telemetry.otel.include_tool_arguments",
                 "telemetry.otel.include_command_args",
                 "telemetry.otel.include_command_output",
+                // Raise-only costs whose floor is the default cost.
+                "credentials.crypto.memory-kib",
+                "credentials.crypto.iterations",
+                "credentials.crypto.parallelism",
             ]
         );
         // And the split is observable, not decorative: each half behaves
@@ -3562,6 +3665,8 @@ mod tests {
                 Monotonicity::Intersection { .. } => SecurityValue::list(["x"]),
                 // A lone untrusted count stands: no default is known to the lattice.
                 Monotonicity::AtMost => SecurityValue::Count(u64::MAX),
+                // A lone untrusted count below the default is a relaxation.
+                Monotonicity::AtLeast => SecurityValue::Count(0),
                 // Ignored outright from an untrusted scope, whatever the absent
                 // floor; asserted by `test_repo_llm_policy_security_monotonic_narrowing_and_pins`.
                 Monotonicity::GrowIsTightening
@@ -4044,7 +4149,7 @@ mod tests {
                     Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => {
                         SecurityValue::text("x")
                     }
-                    Monotonicity::AtMost => SecurityValue::Count(1),
+                    Monotonicity::AtMost | Monotonicity::AtLeast => SecurityValue::Count(1),
                     Monotonicity::Intersection { .. } => SecurityValue::list(["x"]),
                 };
                 let _ = evaluate_key(
@@ -4497,6 +4602,7 @@ mod tests {
                     Some(SecurityValue::list(["a", "b"])),
                 ),
                 Monotonicity::AtMost => (SecurityValue::Count(1), Some(SecurityValue::Count(2))),
+                Monotonicity::AtLeast => (SecurityValue::Count(2), Some(SecurityValue::Count(1))),
                 Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => {
                     (SecurityValue::text("x"), None)
                 }

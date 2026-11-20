@@ -32,17 +32,17 @@ path = "src/main.rs"
 async-trait = { workspace = true }
 # Dates in tool arguments and normalised finance records.
 chrono = { workspace = true }
+
+# test-hooks only: the per-test CA and leaf certificates, and the TLS server
+# side of the intercepting proxy fixture.
+rcgen = { workspace = true, optional = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-url = { workspace = true }
-
-# test-hooks only: the per-test CA and leaf certificates, and the TLS server
-# side of the intercepting proxy fixture.
-rcgen = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true }
+url = { workspace = true }
 
 [dev-dependencies]
 # `ah-cli`, `ah-local-db` and the three `ah-rest-*` crates below serve

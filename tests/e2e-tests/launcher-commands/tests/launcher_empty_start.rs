@@ -1129,6 +1129,31 @@ impl Fixture {
             // landed in the run's shared `XDG_CACHE_HOME`, which
             // `scripts/check-real-git-worktrees.sh` fails the run for.
             .env("AH_CACHE_HOME", self.root.path().join("ah-cache"))
+            // No managed layer from the host (`/etc/agent-harbor/users/…`), so
+            // a host whose file declares a server does not have this
+            // fixture's `ah` and daemon dial it
+            // (`private_daemon::no_managed_config` says why the file must not
+            // exist).
+            .env(
+                private_daemon::MANAGED_CONFIG_ENV,
+                private_daemon::absent_managed_config(&self.ah_home),
+            )
+            // A credential for the fake `claude`, which makes no model
+            // request. These are `--non-interactive` launches, and
+            // `ClaudeAgent` refuses one before it spawns the agent when it
+            // finds no Claude authentication (`crates/ah-agents/src/claude.rs`,
+            // "Authentication preflight"), so without it the attachment
+            // cells observe nothing. The placeholder is what the other
+            // launcher fixtures give a fake `claude` (`launcher_basic.rs`,
+            // `launcher_foreground_report.rs`).
+            .env("ANTHROPIC_API_KEY", "placeholder-not-a-key")
+            // And never the developer's own: on macOS that preflight falls
+            // back to the login Keychain's `Claude Code-credentials` item,
+            // which a fresh HOME does not isolate. Until 2026-11-18 the
+            // attachment cells passed on a Mac with a Claude login only
+            // because they read it, and failed on Linux, which has no such
+            // fallback.
+            .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
             // The daemon logs inside AH_HOME, never in a caller's log override.
             .env_remove("AH_LOG_FILE")
             .env_remove("AH_DETACH_AGENTS")

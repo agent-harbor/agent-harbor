@@ -381,7 +381,8 @@ async fn record_badge_attribution(
 }
 
 /// Whether `event` is one the badge ledger reads: a commit, its patch id or
-/// message digest, or a request (`ah_analytics::ledger_observations`).
+/// message digest, a request, or a merge observed in Git
+/// (`ah_analytics::ledger_observations`).
 fn is_badge_attribution(event: &SessionEvent) -> bool {
     matches!(
         event,
@@ -389,6 +390,7 @@ fn is_badge_attribution(event: &SessionEvent) -> bool {
             | SessionEvent::SessionGitCommitPatchId(_)
             | SessionEvent::SessionGitCommitMessageDigest(_)
             | SessionEvent::SessionPullRequestAttributed(_)
+            | SessionEvent::SessionPullRequestMergeObserved(_)
     )
 }
 

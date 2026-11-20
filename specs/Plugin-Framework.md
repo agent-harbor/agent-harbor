@@ -159,13 +159,16 @@ back-compatibility promise.
 
 **What is frozen at v1.**
 
-- The **Plugin Protocol** at `1.1` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+- The **Plugin Protocol** at `1.2` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
   the shared JSON Schema and the golden packet set. Minor 1 is the `slot/upsert`
   method and the manifest's slot `location` ([Extension Points](#extension-points));
-  the conformance kit checks it against the recorded `1.0` schema
-  (`fixtures/v1-baseline/plugin-protocol-1.0.schema.json`, pinned by the SHA-256
-  the `1.0` baseline carried) with its own compatibility checker, which finds it
-  additive. The schema requires no field of a slot contribution: `1.0` left
+  minor 2 is the 2026-11-11 additions, so far the panel placement hint
+  [`span`](#panel-placement-hint-span) ([Plugin Protocol](#plugin-protocol)).
+  Each earlier minor's baseline and schema are recorded beside the current one
+  (`fixtures/v1-baseline/contract-v1.<minor>.json` and
+  `plugin-protocol-1.<minor>.schema.json`, each schema pinned by the SHA-256 its
+  baseline carried), and the conformance kit checks with its own compatibility
+  checker that `1.1` is additive over `1.0` and the current contract over both. The schema requires no field of a slot contribution: `1.0` left
   `contributes` free-form, so a `1.0` manifest's slots, which carried no
   `location`, stay valid; a slot without one targets no location.
 - The four **extension-point contracts** — `panel`, `inbox-item`,
@@ -914,9 +917,9 @@ surfaces each extension's targets and tier so install-time expectations are legi
 
 ### Panel placement hint (`span`)
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ1](#pf-areq1)). A
-`panel` declaration, in `contributes.panels[]` and in `registerPanel(panel)`
-alike, takes an optional `span` beside `minSize`:
+✓ Implemented 2026-11-12 (specified 2026-11-11, operator decision; serves
+[PF-AREQ1](#pf-areq1)). A `panel` declaration, in `contributes.panels[]` and
+in `registerPanel(panel)` alike, takes an optional `span` beside `minSize`:
 
 | `span`          | WebUI Analytics screen                                                | TUI Analytics band |
 | --------------- | --------------------------------------------------------------------- | ------------------ |
@@ -1004,7 +1007,12 @@ from one representation.
 
 ### Box size
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ3](#pf-areq3)).
+✓ Implemented 2026-11-18 (PMON-M2; specified 2026-11-11, operator decision;
+serves [PF-AREQ3](#pf-areq3)). Code: `ah-tui`'s
+`LivePluginPanels::take_box_reports` (`crates/ah-tui/src/view/plugin_panel.rs`),
+called by the dashboard loop after each frame; the server's kept boxes and
+replay (`PluginFrameHub::last_boxes`, `plugin_host_supervisor.rs`); the host's
+`BoxMemory` (`js-libs/plugin-host/src/box-memory.ts`, used by `serve.ts`).
 
 - **What the size is.** A TUI contribution's box is the content `Rect` the
   compositor draws its frame into: on the Analytics screen, the plugin band's
@@ -1088,7 +1096,8 @@ collection, storage, retention, or rollup.
 
 ## Plugin Options
 
-☐ Specified 2026-11-11 (operator decision; serves [PF-AREQ2](#pf-areq2)). A
+✓ Implemented 2026-11-17 (PMON-M2; specified 2026-11-11, operator decision;
+serves [PF-AREQ2](#pf-areq2)), except the two parts marked ☐ below. A
 plugin's settings are **options** in the sense of
 [Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs):
 declared with a schema, set per scope in configuration, validated, and passed
@@ -1108,13 +1117,18 @@ to the plugin by the host. There is no second settings model.
   plugin's enablement. `<name>` is the name the plugin's enablement key uses:
   the plugin's id for a plugin installed on its own
   (`extensions.<plugin>.enabled`, today's install path), or the Extension's
-  `name` when an Extension lists the plugin under `[[ui_plugins]]`.
+  `name` when an Extension lists the plugin under `[[ui_plugins]]` (☐ not
+  built: the projection reads `extensions.<plugin>.options` for the enabled
+  plugin ids only).
 - **Validation.** Install-time validation rejects a manifest whose option has
   an unknown type, a `default` that is not valid for its type, or a key an
   enclosing Extension declares with another type, `enum` or `schema`, naming
   the option. A write is validated against the declared type (the `duration`
   syntax, `int`, `enum` membership, `json` against its `schema`) and writes
-  nothing when malformed. A value the host still finds invalid when it resolves
+  nothing when malformed (☐ not built for plugin options: the write paths,
+  `ah extensions options <name> --set` first, resolve only an Extension's
+  `[[options]]`, so they do not yet know a plugin's declaration; the host's
+  resolution below still refuses any invalid value). A value the host still finds invalid when it resolves
   the options (written before the schema changed, or by a layer the engine does
   not validate) is replaced by the option's default, and the host reports
   `plugin_option_invalid` naming the plugin, key and scope, never the value.
@@ -1145,6 +1159,31 @@ to the plugin by the host. There is no second settings model.
   plugin. A plugin reads a credential only through the
   [`secrets` capability](#host-capabilities) (`ctx.secret(name)`), granted at
   install.
+
+**Implementation.** Declaration and install-time validation:
+[`plugin_options.rs`](../crates/ah-plugin-protocol/src/plugin_options.rs)
+(`declared_options`, run by `plan_install` in
+[`marketplace.rs`](../crates/ah-plugin-protocol/src/marketplace.rs)) and its
+host-side twin [`plugin-options.ts`](../js-libs/plugin-host/src/plugin-options.ts)
+(`parseOptionDecls`, run by `planInstall`; `resolvePluginOptions` is the host's
+one interpreter of the values, normalizing a `bool` or `int` stored as a string
+and a `json` value stored as JSON text). Projection and reload:
+[`plugin_tenancy.rs`](../crates/ah-rest-server/src/plugin_tenancy.rs)
+(`projected_options`, `reload_plugin_options`, called by the general
+`POST /api/v1/config/reload`), the supervisor's `send_plugin_options`
+([`plugin_host_supervisor.rs`](../crates/ah-rest-server/src/plugin_host_supervisor.rs)).
+Host: [`serve.ts`](../js-libs/plugin-host/src/serve.ts) (the file's `options`,
+the `plugin/options` line), `LiveServiceHost.setConfiguredOptions` /
+`updateOptions` ([`live-services.ts`](../js-libs/plugin-host/src/live-services.ts)),
+[`worker.mjs`](../js-libs/plugin-host/src/worker.mjs) (`ctx.options`,
+`ctx.onOptionsChanged`, the `optionsChanged` message). A host with no
+configuration (the batch `PluginHost`, a `LiveSession`) passes the defaults.
+Reports go to the host's stderr, which the supervisor logs, as
+`plugin_option_invalid plugin=<id> key=<key> scope=tenant:<tenant>|shared`.
+Tests: [`plugin-options.test.ts`](../js-libs/plugin-host/tests/plugin-options.test.ts),
+[`plugin_options.rs`](../crates/ah-plugin-protocol/tests/plugin_options.rs),
+[`plugin_options_projection.rs`](../crates/ah-rest-server/tests/plugin_options_projection.rs),
+[`promotion-monitor-options.test.ts`](../js-libs/plugin-host/tests/promotion-monitor-options.test.ts).
 
 Example, the promotion monitor (the motivating case): its refresh interval and
 its campaign map (which session works on which repositories, until sessions
@@ -1323,7 +1362,8 @@ commercial plugin; the host loads it only on the platform:
 ```
 
 A panel that needs the whole row of the Analytics grid and takes its settings
-from configuration declares `span` and `options` (☐, 2026-11-11; see
+from configuration declares `span` and `options` (✓, 2026-11-16 and
+2026-11-17; see
 [Panel placement hint](#panel-placement-hint-span) and
 [Plugin Options](#plugin-options)):
 
@@ -1374,17 +1414,19 @@ Core → Host
   service/result        { requestId, value | error }
 ```
 
-☐ The 2026-11-11 additions ([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are
-one **additive minor** of the frozen v1 contract
-([V1 Contract Freeze](#v1-contract-freeze)): the optional `span` on
-`panels[]` and `panel/web/frame`, the optional `options` in the manifest and in
-the enablement projection, and the new `plugin/options` notification. No
-existing field is removed, retyped or made required, and `contribution/resize`
-and `contribution/open` are unchanged (only now sent with the real TUI box).
-It is protocol `1.2`, the minor after the slot method's `1.1`, with a
-deliberate re-freeze of the baseline. A host or core of an older minor ignores `span` (one
-grid cell), passes no options (the plugin finds no `ctx.options` and shows
-its unconfigured state) and drops `plugin/options` as an unknown method.
+✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
+`plugin/options` (2026-11-17). The 2026-11-11 additions
+([PF-AREQ1](#pf-areq1) to [PF-AREQ3](#pf-areq3)) are one **additive minor** of
+the frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): the
+optional `span` on `panels[]` and `panel/web/frame`, the optional `options` in
+the manifest and in the enablement projection, and the new `plugin/options`
+notification. No existing field is removed, retyped or made required, and
+`contribution/resize` and `contribution/open` are unchanged (only now sent with
+the real TUI box). It is protocol `1.2`, the minor after the slot method's
+`1.1`, with a deliberate re-freeze of the baseline as each part lands. A host
+or core of an older minor ignores `span` (one grid cell), passes no options
+(the plugin finds no `ctx.options` and shows its unconfigured state) and drops
+`plugin/options` as an unknown method.
 
 ## CI Custom Metrics Scheme
 
