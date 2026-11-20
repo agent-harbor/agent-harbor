@@ -277,8 +277,8 @@
 
 * Related
 
-  - issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org.
-    Its Expected section ("on Windows there is no copy-on-write provider")
+  - issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org (resolved and deleted in a1354039975;
+    in git history). Its Expected section ("on Windows there is no copy-on-write provider")
     is superseded by the operator decision above.
   - issues/2026-11-20-the-windows-release-build-stops-on-five-ungated-unix-only-items-in-ah-session-view-ah-rest-server-ah-tui-and-ah-cli.org,
     rows 1 and 2. They are the same reading, in the build fix.

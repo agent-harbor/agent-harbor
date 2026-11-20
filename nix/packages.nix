@@ -521,6 +521,9 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
+        # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
+        ../packaging/cloud-launchers/common
         # ah-credentials embeds the credential-switching strategy table with
         # `include_str!` (crates/ah-credentials/src/switch_strategy.rs). Select
         # only the table: the per-agent measurement logs beside it are not

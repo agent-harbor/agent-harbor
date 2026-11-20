@@ -84,7 +84,8 @@
     without the daemon client") moved the ZFS provider to
     =provider/zfs.rs= behind =cfg(unix)=, with =copy_on_write_provider=
     answering =None= elsewhere; it is recorded in
-    =2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org=.
+    =2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org= (resolved and deleted in a1354039975;
+    in git history).
     An equivalent change in this branch's working tree was dropped in its
     favour. The commit that records this section narrows the gate, and
     ah-session-view's =ah-fs-snapshots-daemon= dependency, to Linux and
@@ -156,7 +157,8 @@
   - issues/2026-11-20-browser-session-import-is-not-implemented-on-windows.org
     (row 4: Windows browser-session import)
   - issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org
-    (rows 1 and 2, found on eli-pc)
+    (rows 1 and 2, found on eli-pc; resolved and deleted in a1354039975,
+    in git history)
   - issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org
     (why CI did not report it; these are five more rows of the same class)
   - issues/2026-11-16-the-release-dry-runs-linux-packages-and-windows-x64-jobs-ran-past-their-18-hour-limit.org
