@@ -1,0 +1,64 @@
+#+TITLE: ah sandbox ranks snapshot providers with its own cascade instead of the shared selection
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix proposed for WA3b, which awaits operator approval; filing and fixing approved by Zahary Karadjov, 2026-11-20, G1)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/ah-cli/src/sandbox.rs= (=prepare_workspace_with_fallback_owned=, its =FsProviderArg::Auto= arm)
+  :END:
+
+* Observed
+
+  =ah sandbox= without =--fs-snapshots= (or with =auto=) does not use the
+  shared provider selection. =prepare_workspace_with_fallback_owned=
+  (=crates/ah-cli/src/sandbox.rs:4452=) has an =Auto= arm of its own
+  (=:5084-5220=, commented "Try providers in order of preference:
+  AgentHarborFS -> ZFS -> Btrfs -> Git"). It tries each provider in that
+  fixed order and keeps the first that prepares a workspace. It never
+  compares capability scores. A failing AgentHarborFS is silently replaced by
+  the next provider.
+
+  Every other workspace preparation resolves =auto= through
+  =ah_fs_snapshots= (=provider_for=, =probe_all_providers=,
+  =select_best_provider_index=, =crates/ah-fs-snapshots/src/lib.rs:206-269=),
+  wrapped for =ah branch create= by =detect_best_cow_provider= and
+  =resolve_workspace_prepare_fs_snapshots=
+  (=crates/ah-cli/src/agent/workspace.rs:1845=, =:1893=). On a Linux host with
+  a ZFS dataset and an AgentHarborFS FUSE mount, =ah branch create= and
+  =ah sandbox= in the same directory can therefore pick different providers.
+  The macOS ZFS opt-in (Q2) and the tie order (Q3) the operator decided
+  2026-11-20 would hold for one and not the other.
+
+* Expected
+
+  =specs/CLI-FS-Snapshot-Provider-Selection.md= applies to "sandbox
+  preparation" (=:9=). It chooses "the provider with the highest capability
+  =score= … (ZFS, then Btrfs, then AgentHarborFS, then Git when applicable)"
+  (=:45=). Its error semantics require a failure to report every probed
+  provider's notes and forbid replacing a provider silently (=:68-73=). The
+  approved FS-Snapshots-Overview text (2026-11-20) says every consumer uses
+  the one selection (=specs/FS-Snapshots/FS-Snapshots-Overview.md:124-125=). The operator approved the resulting behaviour change
+  (A7, Zahary Karadjov, 2026-11-20): =auto= reports the top-ranked
+  provider's failure instead of trying the next.
+
+* Fix plan (test first)
+
+  1. Write =wa3b_sandbox_auto_composes_the_shared_selection= in
+     =crates/ah-cli/src/sandbox.rs=. For the same capability list, the
+     provider =ah sandbox='s =auto= prepares with equals the one
+     =resolve_workspace_prepare_fs_snapshots(Auto, …)= returns. A failure of
+     that provider is reported with the probed providers' notes and is not
+     replaced. Red today on a list where Btrfs outranks AgentHarborFS.
+  2. Replace the =Auto= arm with one call to the shared resolution, then
+     dispatch to the existing explicit arm for the chosen kind. The explicit
+     arms (=--branch= reuse and path policy included) are unchanged.
+  3. Changelog: a host where AgentHarborFS outranks the others but fails now
+     gets an error naming the probed providers, not a silent switch.
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3b proposed)
+  - =issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org=
+    (its open question on the tie-break order of =probe_providers=, which the
+    shared selection this issue moves =ah sandbox= onto carries)

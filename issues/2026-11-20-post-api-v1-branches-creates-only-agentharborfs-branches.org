@@ -1,0 +1,69 @@
+#+TITLE: POST /api/v1/branches creates only AgentHarborFS branches, while ah branch create --remote-server is specified as provider-agnostic
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix proposed for Complete-REST-API M21, which awaits operator approval; filing and fixing approved by Zahary Karadjov, 2026-11-20, G1; API.md amendment approved the same day, A5)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
+  :area: =crates/ah-rest-server/src/handlers/branches.rs= (=create_branch=); =specs/REST-Service/API.md=; =specs/CLI/snapshot.md=
+  :END:
+
+* Observed
+
+  =create_branch= (=crates/ah-rest-server/src/handlers/branches.rs:92=)
+  allocates through =state.agentharborfs_snapshots.create_branch= only
+  (=:165=). There is no provider selection, and a snapshot from any other
+  provider cannot be branched. The REST spec matches the code: "list
+  AgentHarborFS task-management branches", "=POST /api/v1/branches= —
+  create a branch from =fromSnapshot=" (=specs/REST-Service/API.md:4332-4333=),
+  built by Complete-REST-API M8 "AgentHarborFS branches REST surface".
+
+  The CLI spec says the opposite. =ah branch= is "the provider-agnostic entry
+  point", and with =--remote-server= it works "against a server's
+  =/api/v1/branches= endpoints" (=specs/CLI/snapshot.md:21-29=). The
+  parity table maps =POST /api/v1/branches= to
+  =ah branch create --from-snapshot= (=snapshot.md:452=). So the same verb
+  creates a ZFS, Btrfs or AgentHarborFS branch locally, and only an
+  AgentHarborFS one remotely.
+
+* Expected
+
+  =POST /api/v1/branches= is the REST form of the one branch-creation
+  operation (=snapshot.md:21-29=; =Composable-Branch-Agent-Workflow.md:5-9=).
+  Like the executor (=crates/ah-rest-server/src/executor.rs:8543-8640=), it
+  composes =ah branch create --from-snapshot= on the server's host, with the
+  provider that captured the snapshot. Its obligation is committed first.
+  =POST /api/v1/snapshots= likewise composes the local =ah snapshot create=
+  (=issues/2026-11-20-ah-snapshot-create-has-no-local-form.org=). The AgentHarborFS-specific endpoints (=files=,
+  =diff=, mutations, manifests) keep serving AgentHarborFS branches. For a
+  branch of another provider they answer =409 provider_unsupported=.
+
+  Spec amendment, approved 2026-11-20 by Zahary Karadjov (A5), =API.md:4332-4333=:
+  - "list AgentHarborFS task-management branches" becomes "list the server's
+    branches (every provider)";
+  - "create a branch from =fromSnapshot=" gains ", made by the same
+    branch-creation operation as =ah branch create --from-snapshot= on the
+    server's host, with the provider that captured the snapshot; the
+    file, diff and mutation endpoints below serve AgentHarborFS branches and
+    answer =409 provider_unsupported= for others".
+
+* Fix plan (test first)
+
+  1. =m21_post_branches_from_a_zfs_snapshot_makes_a_zfs_branch= (Linux, ZFS
+     test dataset) and =…_btrfs_…= (Btrfs test filesystem): red today with
+     an AgentHarborFS error.
+  2. =m21_post_branches_records_the_obligation_before_allocation=: a crash
+     injected after the intent commit leaves a reapable obligation (parity
+     with M13 R1/R2).
+  3. =m21_agentharborfs_only_endpoints_answer_409_for_other_providers=.
+  4. Implementation: the handler calls the shared builder
+     (=issues/2026-11-20-three-call-sites-each-build-the-ah-branch-create-command-line.org=,
+     =ah_core::branch_ops=), as the executor does. The AgentHarborFS
+     in-process path becomes that operation's AgentHarborFS case.
+     Hosted-tenancy scoping is unchanged.
+
+* Related
+
+  - =milestones/Complete-REST-API.milestones.org= (M8; M21 proposed)
+  - =issues/2026-11-20-three-call-sites-each-build-the-ah-branch-create-command-line.org=
+  - =issues/2026-11-20-ah-snapshot-create-has-no-local-form.org=
