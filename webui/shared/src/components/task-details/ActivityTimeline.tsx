@@ -999,10 +999,30 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   let seekOutline: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => clearTimeout(seekOutline));
   let focusedMoment: number | undefined;
+  // The view before the first seek of a series: what a seek's end (a hover
+  // preview left without a click, Back to live) returns to (TDP-AREQ7).
+  let beforeSeek: { following: boolean; scrollTop: number } | undefined;
   createEffect(() => {
     void props.updateTrigger;
     const moment = props.focusTimestampMs;
-    if (moment === undefined || focusedMoment === moment) return;
+    if (moment === undefined) {
+      // No moment any more: back to where the reader was, or to the bottom
+      // when the feed was following it. The next seek, even to the same
+      // moment, seeks again.
+      focusedMoment = undefined;
+      const before = beforeSeek;
+      beforeSeek = undefined;
+      if (!before) return;
+      setSeekKey(undefined);
+      if (before.following) stick.resume('auto');
+      else {
+        const container = untrack(scrollContainerRef);
+        if (container) container.scrollTop = before.scrollTop;
+        virtual.update();
+      }
+      return;
+    }
+    if (focusedMoment === moment) return;
     const list = items();
     let index: number | undefined;
     if (props.presentation) {
@@ -1015,11 +1035,21 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     }
     if (index === undefined) return;
     focusedMoment = moment;
+    beforeSeek ??= {
+      following: stick.following(),
+      scrollTop: untrack(scrollContainerRef)?.scrollTop ?? 0,
+    };
     stick.pause();
     setSeekKey(list[index]?.key);
     clearTimeout(seekOutline);
     seekOutline = setTimeout(() => setSeekKey(undefined), 1500);
     virtual.scrollToIndex(index);
+    // The rows it brought into view are measured on the next frame and the
+    // ones above it may differ from their estimate: land on it again.
+    const landed = index;
+    requestAnimationFrame(() => {
+      if (focusedMoment === moment) virtual.scrollToIndex(landed);
+    });
     props.onSeeked?.(moment, list[index]?.key);
   });
 

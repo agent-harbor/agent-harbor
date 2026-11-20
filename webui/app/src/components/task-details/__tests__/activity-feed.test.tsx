@@ -10,6 +10,7 @@
  */
 
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
@@ -194,5 +195,37 @@ describe('tdp_areq25 the virtualized feed', () => {
       ).toBe(outlined?.getAttribute('data-row-key'));
     });
     expect(seeked.container.querySelectorAll('[data-row-key]').length).toBeLessThan(80);
+  });
+
+  it("a seek's end returns to following the bottom, and the same moment seeks again", async () => {
+    const events = longSession(300);
+    const [moment, setMoment] = createSignal<number | undefined>();
+    const { container, queryByTestId } = render(() => (
+      <div style={{ height: '600px' }}>
+        <ActivityTimeline
+          sessionId="s-1"
+          sessionStatus="completed"
+          initialEvents={events}
+          initialEventsOwnerSessionId="s-1"
+          subscribeToSessionEvents={() => () => {}}
+          verbosity={2}
+          {...(moment() !== undefined ? { focusTimestampMs: moment()! } : {})}
+        />
+      </div>
+    ));
+    await waitFor(() => expect(container.querySelector('[data-row-key]')).toBeTruthy());
+    expect(queryByTestId('jump-to-latest-button')).toBeNull();
+    const at = START + 1000 * 100;
+    setMoment(at);
+    await waitFor(() => expect(queryByTestId('jump-to-latest-button')).toBeTruthy());
+    // A preview left (or Back to live): following the bottom again.
+    setMoment(undefined);
+    await waitFor(() => expect(queryByTestId('jump-to-latest-button')).toBeNull());
+    // The same moment again is a seek again.
+    setMoment(at);
+    await waitFor(() => {
+      expect(queryByTestId('jump-to-latest-button')).toBeTruthy();
+      expect(container.querySelector('.outline-amber-400\\/80')?.textContent).toContain('echo 99');
+    });
   });
 });
