@@ -27,6 +27,7 @@ pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
+pub mod credential_pool_claims;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -282,6 +283,10 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+pub use credential_pool_claims::{
+    CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
+    ReserveOutcome,
+};
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
