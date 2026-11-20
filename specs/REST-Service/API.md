@@ -2589,6 +2589,27 @@ and `project_id` query filters.
   its own: a boost ends, or a cache starts expiring or goes cold. A client
   fetches again then (and the WebUI when its session list changes) instead of
   polling.
+- The items come from each session's persisted wait state
+  ([Session-Activity-States.md § The wait state is kept per session](../Session-Activity-States.md#the-wait-state-is-kept-per-session));
+  the response never waits for a session's history to be read. On a
+  single-user server two optional fields say how complete that state is
+  (added 2026-11-18, milestone M16; a client that predates them ignores
+  them):
+  - `backfill: {"done": 4380, "total": 4612}`: the sessions whose wait state
+    is complete, of all the server knows (its sessions and its recordings).
+    Present while the server is still building the state of sessions it had
+    before it kept one; absent once `done` reaches `total`, and on a server
+    that keeps none.
+  - `unknown: 232`: the sessions whose wait is not known yet (no state, or a
+    `partial` one the backfill has not rebuilt yet: started by a live event,
+    or left for rebuilding because a delivery or a failed mirror put its
+    events out of order). They
+    may be waiting without being listed. Absent when zero. The WebUI's inbox
+    line shows it ("232 sessions not yet indexed"), as `ah health` shows the
+    backfill.
+- `cacheWarmth` is absent from an item whose session's estimate has not been
+  computed yet; the server computes it in the background and a later read
+  carries it.
 
 <a id="claim-an-inbox-item"></a>
 

@@ -407,14 +407,21 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
     let (status, body) = env.summary(&session, Some(&alice)).await;
     assert_eq!(status, StatusCode::OK, "the launcher reads: {body}");
     assert_eq!(body["requests"], json!(8), "vacuity guard: it has records");
+    assert!(env.open_stream(&session, Some(&alice), &[]).await.is_ok());
 
     let (status, _) = env.summary(&session, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential");
+    assert_eq!(
+        env.open_stream(&session, None, &[]).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    // The stream is the session's watch at its detail level (M12a: the usage-summary
+    // stream was removed and its assertions moved here).
     for query in ["view=shared", "st=anything", "view=shared&st=anything"] {
-        for path in ["usage-summary"] {
+        for (path, level) in [("usage-summary", ""), ("watch", "level=detail&")] {
             let response = env
                 .client
-                .get(env.url(&format!("/api/v1/sessions/{session}/{path}?{query}")))
+                .get(env.url(&format!("/api/v1/sessions/{session}/{path}?{level}{query}")))
                 .header("authorization", &alice)
                 .send()
                 .await
@@ -422,7 +429,7 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
             assert_eq!(
                 response.status(),
                 StatusCode::NOT_FOUND,
-                "{path}?{query}: a shared view gets none"
+                "{path}?{level}{query}: a shared view gets none"
             );
             let text = response.text().await.expect("body");
             assert!(
@@ -454,6 +461,10 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
         Err(refused) => {
             assert_eq!(refused, StatusCode::NOT_FOUND);
             assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(
+                env.open_stream(&session, Some(&bob), &[]).await.err(),
+                Some(StatusCode::NOT_FOUND)
+            );
         }
         Ok(mut events) => {
             let carried = events
@@ -470,8 +481,34 @@ async fn a_session_with_a_row_is_read_by_its_launcher_alone() {
                 Some(carried > 0),
                 "the summary and the event stream agree on bob's records: {carried}, {body}"
             );
+            let mut stream = env.open_stream(&session, Some(&bob), &[]).await.expect("stream");
+            let first = stream.next_summary(Duration::from_secs(2)).await;
+            assert_eq!(first["requests"], body["requests"], "{first}");
         }
     }
+}
+
+/// The usage-summary stream's route is removed (M12a, the approved removal): its
+/// frames are the session watch's detail level. Even the launcher, with a valid
+/// credential, gets `404` on the old path.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_usage_summary_stream_path_is_gone() {
+    let env = Env::start(None).await;
+    let session = env.create_session("alice").await;
+    env.post_usage(&session, &resumed_session(now_ms())).await;
+    let alice = Env::auth(&env.alice_key);
+    let response = env
+        .client
+        .get(env.url(&format!("/api/v1/sessions/{session}/usage-summary/stream")))
+        .header("authorization", &alice)
+        .send()
+        .await
+        .expect("old path");
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "the removed route"
+    );
 }
 
 fn tenant_jwt(secret: &str, user: &str, org: &str, role: &str) -> String {
@@ -495,7 +532,7 @@ fn tenant_jwt(secret: &str, user: &str, org: &str, role: &str) -> String {
 /// its device's proxy posted; another organization's owner, who holds a valid
 /// credential, gets `404` on both routes and never learns the session exists.
 #[tokio::test(flavor = "multi_thread")]
-async fn another_tenant_gets_404_for_the_summary() {
+async fn another_tenant_gets_404_for_the_summary_and_the_stream() {
     use sha2::Digest as _;
     let secret = format!("tenant-secret-{}", uuid::Uuid::new_v4().simple());
     let config = ServerConfig {
@@ -605,7 +642,13 @@ async fn another_tenant_gets_404_for_the_summary() {
     assert_eq!(own["requests"], json!(1), "vacuity guard: it has a record");
     // 1_000 input at 4 and 1_000 output at 20 USD per million.
     assert_eq!(cost_of(&own, "apiEquivalentMicroUsd"), 24_000);
-    for (route, label) in [(summary_url.clone(), "summary")] {
+    // The stream is the session's watch at its detail level (M12a moved the
+    // usage-summary stream's assertions there).
+    let watch_url = format!(
+        "{}/api/v1/sessions/{session}/watch?level=detail",
+        harness.rest_url
+    );
+    for (route, label) in [(summary_url.clone(), "summary"), (watch_url, "stream")] {
         let other_tenant = get(route.clone(), owner_b.clone()).await;
         assert_eq!(
             other_tenant.status(),

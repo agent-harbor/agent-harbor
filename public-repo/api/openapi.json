@@ -14693,6 +14693,26 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "InboxBackfill": {
+        "type": "object",
+        "description": "`GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is\ncomplete (`done`) of all the server knows (`total`).",
+        "required": [
+          "done",
+          "total"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "InboxBoost": {
         "type": "object",
         "description": "An item's boost: every reason that applies and when the boost ends.",
@@ -14956,6 +14976,17 @@
           "generatedAt"
         ],
         "properties": {
+          "backfill": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxBackfill",
+                "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
           "degraded": {
             "type": "array",
             "items": {
@@ -14981,6 +15012,12 @@
             ],
             "format": "date-time",
             "description": "The next instant the order or an explanation changes on its own (a\nboost ends, a cache starts expiring or goes cold), so a client knows\nwhen to fetch again without polling. Absent when nothing is timed."
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many sessions' wait is not known yet (no row, or a row started by\na live event that the backfill has not completed): they may wait\nwithout being listed. Absent when zero.",
+            "minimum": 0
           }
         }
       },

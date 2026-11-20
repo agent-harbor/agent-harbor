@@ -55,6 +55,17 @@ scopes = [
 ]
 inject_as = { env = "STRIPE_API_KEY" }
 
+# The write scopes of an approved refund, credit note or dispute evidence:
+# only the server's approved-call executor receives this key, never the
+# session (specs/Department-SaaS-Connectors.md, "The executor's write
+# credential").
+[[executor_credentials]]
+name = "stripe-write-key"
+service = "stripe"
+kind = "api_key"
+scopes = ["refunds:write", "credit_notes:write", "disputes:write"]
+inject_as = { env = "STRIPE_API_KEY" }
+
 [[options]]
 key = "access_mode"
 type = "enum"

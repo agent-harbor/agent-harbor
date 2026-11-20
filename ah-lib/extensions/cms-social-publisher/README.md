@@ -33,15 +33,22 @@ ah credentials add --service wordpress-com --credential wordpress-com-oauth --ki
 ah credentials add --service webflow --credential webflow-site-token --kind bearer_token --egress-host api.webflow.com
 ah credentials add --service x --credential x-oauth --kind oauth_subscription --client-id <ID> --egress-host api.x.com
 ah credentials add --service linkedin --credential linkedin-oauth --kind oauth_subscription --client-id <ID> --egress-host api.linkedin.com
+ah credentials add --service wordpress-com --credential wordpress-com-write-oauth --kind oauth_subscription --client-id <ID> --egress-host public-api.wordpress.com
+ah credentials add --service webflow --credential webflow-write-token --kind bearer_token --egress-host api.webflow.com
+ah credentials add --service x --credential x-write-oauth --kind oauth_subscription --client-id <ID> --egress-host api.x.com
+ah credentials add --service linkedin --credential linkedin-write-oauth --kind oauth_subscription --client-id <ID> --egress-host api.linkedin.com
 ```
 
 ## Current limits
 
 - Ghost and self-hosted WordPress are not served: their API host differs per
   site, and a per-tenant host is pending approval. Bluesky is not served.
-- A launch needs all four credentials, and is refused while they would reach
-  the sandbox in cleartext (milestone M7d); approved proposals are not
-  executed yet (M7e).
+- A launch needs all four session credentials, and is refused while they
+  would reach the sandbox in cleartext (milestone M7d). The four `-write-`
+  credentials are the write scopes only the server's executor of an approved
+  proposal receives, never the session (M7e); the connector server does not
+  perform an approved write yet (milestone M5). WordPress.com's one `posts`
+  scope covers reading and writing, so its session sign-in is not read-only.
 - Staging drafts on a CMS (`wordpress.posts.create_draft`,
   `webflow.items.create_draft`) are not offered: whether a staging draft
   needs approval is still to be decided, so the tools are in no tier and are

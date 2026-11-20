@@ -29,15 +29,22 @@ The credential is sent only to `api.stripe.com` and `files.stripe.com`.
 
 ```sh
 ah credentials add --service stripe --credential stripe-restricted-key --kind api_key --egress-host api.stripe.com
+ah credentials add --service stripe --credential stripe-write-key --kind api_key --egress-host api.stripe.com
 ah claude --with stripe-finance "Reconcile October payouts"
 ```
 
-Use a Stripe **restricted** key with read permissions only.
+Use a Stripe **restricted** key with read permissions only for
+`stripe-restricted-key`, the session's credential. `stripe-write-key` is a
+second restricted key with the `refunds:write`, `credit_notes:write` and
+`disputes:write` permissions: only the server's executor of an approved
+proposal receives it, never the agent's session.
 
 ## Current limits
 
 - A launch with this connector is refused while its credential would reach
   the sandbox in cleartext: write-gated connectors with credentials wait for
   credential brokering (Department SaaS Connectors milestone M7d).
-- Approved proposals are held but not yet executed against Stripe (M7e).
+- An approved proposal is run by the server against this connector's own
+  server in a fresh sandbox with `stripe-write-key` (M7e), but the connector
+  server does not perform writes yet (Department SaaS Connectors M4).
 - The `Stripe-Signature` webhook trigger is not declared yet.
