@@ -91,7 +91,7 @@ expect_contains "oq fails" "$calls" "RUN oq --version"
 expect_contains "oq fails" "$out" "Verification failed: 'oq --version'"
 clean_installed "$apt_bin"
 ISH_ENV=(FAKE_BROKEN=agentharborfs-fuse)
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes --fs-only
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes --variant agent-harbor-fs
 expect_rc "agentharborfs-fuse fails" 1
 expect_contains "agentharborfs-fuse fails" "$out" "Verification failed: 'agentharborfs-fuse --help'"
 clean_installed "$apt_bin"

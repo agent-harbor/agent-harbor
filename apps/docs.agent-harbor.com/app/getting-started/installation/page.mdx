@@ -19,7 +19,7 @@ irm https://install.agent-harbor.com/windows | iex
 This script will:
 
 1. Detect your OS and CPU architecture
-2. Configure the signed binary repository / binary cache for fast downloads
+2. Configure the signed package repository for your distribution (on NixOS it shows the NixOS module to enable instead)
 3. Install the Agent Harbor CLI (`ah`)
 
 ## First Run: Automatic Onboarding, Credential Sync & Executor Enlistment
@@ -34,31 +34,34 @@ ah
 2. **Automatic Account & Credential Sync**: Immediately after logging in, Agent Harbor pulls down your existing account configuration and zero-knowledge encrypted credentials. The remaining onboarding steps automatically skip importing any agent credentials that are already present in your account.
 3. **Automatic Executor Enlistment**: Once logged in, your machine is automatically enlisted as an executor in your account over mTLS QUIC—so you can launch, monitor, and steer tasks on it from the Web UI, Desktop App, TUI (`ah`), editor plugins (**CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, **JetBrains**), or your phone.
 
-## Install via Nix
+## NixOS
 
-### Prerequisites
+Agent Harbor's NixOS module and package live in the
+[agent-harbor/nixpkgs](https://github.com/agent-harbor/nixpkgs) fork, on a branch per NixOS
+release. Use that branch as your `nixpkgs` input:
 
-- [Nix](https://nixos.org/) with flake support enabled
+```nix
+{
+  inputs.nixpkgs.url = "github:agent-harbor/nixpkgs/nixos-26.05-agent-harbor";
 
-### Install Nix
-
-If you don't have Nix installed:
-
-```bash
-curl -L https://nixos.org/nix/install | sh
+  outputs = { nixpkgs, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        {
+          nixpkgs.config.allowUnfree = true;
+          services.agent-harbor.enable = true;
+          services.agent-harbor.snapshotDaemon.allowedUsers = [ "alice" ];
+        }
+      ];
+    };
+  };
+}
 ```
 
-After installation, enable flake support by adding to `~/.config/nix/nix.conf`:
-
-```text
-experimental-features = nix-command flakes
-```
-
-### Install Agent Harbor
-
-```bash
-nix profile install github:agent-harbor/agent-harbor
-```
+Then run `sudo nixos-rebuild switch`. The module sets up the snapshot daemon and its socket. On any
+other Linux, with or without Nix, use the install script above: the native packages set up the
+same services.
 
 ## Linux, macOS & Windows Packages
 
