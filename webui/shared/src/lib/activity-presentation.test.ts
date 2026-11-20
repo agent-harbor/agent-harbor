@@ -405,3 +405,22 @@ describe('afp_areq2 a call the harness refused is technical', () => {
     expect(allEvents(rows)).toEqual(events.map((_, i) => i));
   });
 });
+
+describe("afp_areq2 a nudge the agent's harness sends as the user is technical", () => {
+  it('"[Your previous response had no visible output…]" is no user row', () => {
+    const nudge = user(
+      '[Your previous response had no visible output. Please continue and produce a user-visible response.]',
+    );
+    const events = [user('Go'), message('Working.'), nudge, message('Done.')];
+    const rows = presentActivity(events, 1);
+    expect(rows.map(row => `${row.kind}:${row.category}`)).toEqual([
+      'event:user',
+      'event:message',
+      'hidden:technical',
+      'event:message',
+    ]);
+    expect(presentActivity(events, 3)[2]!.title).toMatch(/^user_input · \[Your previous response/);
+    // Level 0: it does not start a turn.
+    expect(presentActivity(events, 0).filter(row => row.category === 'user')).toHaveLength(1);
+  });
+});

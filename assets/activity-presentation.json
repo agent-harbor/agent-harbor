@@ -7,7 +7,9 @@
     "src/activity_presentation.rs) read this file and apply it the same way:",
     "1. Classify each event. A `type` in `technical` is technical, and so is a",
     "   tool call whose output matches `technicalOutputs` (a call the agent's",
-    "   own harness refused, `unsupported call: send_message`: noise, not work).",
+    "   own harness refused, `unsupported call: send_message`: noise, not work),",
+    "   and a `user_input` whose text matches `technicalInputs` (a nudge the",
+    "   agent's harness sends as the user, not the user's message).",
     "   `user_input` is `user`; a `thought` that names a `reasoning` (or a `thinking`) is `thought`,",
     "   one that does not is the agent's `message`; `agent_question` is `question`.",
     "   A tool event (`tool_use`, `tool_result`, `tool_execution`) is classified by",
@@ -77,6 +79,7 @@
     "relay"
   ],
   "technicalOutputs": ["^\\s*unsupported call:"],
+  "technicalInputs": ["^\\s*\\[Your previous response had no visible output\\."],
   "types": {
     "file_read": "read",
     "file_edit": "edit",

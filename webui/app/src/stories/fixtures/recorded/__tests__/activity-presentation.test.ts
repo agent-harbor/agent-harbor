@@ -255,3 +255,20 @@ describe("the runner's keystrokes in the recordings are not questions", () => {
     });
   }
 });
+
+describe("the recordings' harness nudges are not the user's messages", () => {
+  for (const recording of RECORDED_FIXTURES) {
+    const events = recordedEventsWithFileEdits(recording) as unknown as Array<
+      Record<string, unknown>
+    >;
+    it(`${recording.meta.name}: no user row is a "no visible output" nudge`, () => {
+      for (const level of LEVELS) {
+        for (const row of allRows(presentActivity(events, level, { live: false }))) {
+          if (row.kind === 'event' && row.category === 'user') {
+            expect(row.text).not.toMatch(/^\[Your previous response had no visible output/);
+          }
+        }
+      }
+    });
+  }
+});

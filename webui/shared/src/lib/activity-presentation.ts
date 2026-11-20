@@ -47,6 +47,7 @@ interface PresentationTable {
   markersFrom: Verbosity;
   technical: string[];
   technicalOutputs?: string[];
+  technicalInputs?: string[];
   types: Record<string, ActivityCategory>;
   tools: Record<'read' | 'search' | 'edit' | 'shell' | 'subagent', string[]>;
   commands: Array<{ category: ActivityCategory; match: string }>;
@@ -90,6 +91,7 @@ interface SubagentRules {
 const table = JSON.parse(tableText) as PresentationTable;
 const technicalTypes = new Set(table.technical);
 const technicalOutputs = (table.technicalOutputs ?? []).map(source => new RegExp(source, 'm'));
+const technicalInputs = (table.technicalInputs ?? []).map(source => new RegExp(source));
 const toolCategory = new Map<string, ActivityCategory | 'shell'>();
 for (const [category, names] of Object.entries(table.tools)) {
   for (const name of names) toolCategory.set(name, category as ActivityCategory | 'shell');
@@ -293,7 +295,11 @@ const isToolEvent = (type: string) =>
 export function classifyEvent(event: AnyEvent): ActivityCategory {
   const type = str(event.type);
   if (technicalTypes.has(type)) return 'technical';
-  if (type === 'user_input') return 'user';
+  if (type === 'user_input') {
+    // A nudge the agent's harness sends as the user is not the user's message.
+    const text = str(event['content']);
+    return technicalInputs.some(re => re.test(text)) ? 'technical' : 'user';
+  }
   if (type === 'agent_question') return 'question';
   if (type === 'thought' || type === 'thinking') {
     return type === 'thinking' || str(event['reasoning']) ? 'thought' : 'message';
@@ -957,6 +963,7 @@ function technicalTitle(event: AnyEvent, fact?: Fact, events?: readonly AnyEvent
     str(event['name']) ||
     str(event['model']) ||
     firstLine(str(event['message'])) ||
+    firstLine(str(event['content'])) ||
     str(event['status']);
   return label ? `${type} · ${label}` : type;
 }

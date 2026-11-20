@@ -30,8 +30,7 @@ summary   Worked · read 2 files · searched 2 times · ran 2 commands · edited
   event     thought  Thinking · The project has main.rs, lib.rs, and config.rs. I'll create
   event     thought  Thinking · The user wants me to create a utils module. I should:
 event     message  The targeted tests pass. I'll run the full verification now.
-event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests
-event     user     [Your previous response had no visible output. Please continue and produce a user-visible "
+event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > claude_code_all_events at level 1 1`] = `
@@ -63,8 +62,7 @@ event     message  Created tests/test_utils.rs. I'll run the targeted unit tests
 event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\n") · running 5 tests
 event     message  The utils module is complete. Here is a summary of what was done:
 event     message  The targeted tests pass. I'll run the full verification now.
-event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests
-event     user     [Your previous response had no visible output. Please continue and produce a user-visible "
+event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > claude_code_all_events at level 2 1`] = `
@@ -96,8 +94,7 @@ event     message  Created tests/test_utils.rs. I'll run the targeted unit tests
 event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\n") · running 5 tests
 event     message  The utils module is complete. Here is a summary of what was done:
 event     message  The targeted tests pass. I'll run the full verification now.
-event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests
-event     user     [Your previous response had no visible output. Please continue and produce a user-visible "
+event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > claude_code_all_events at level 3 1`] = `
@@ -128,8 +125,7 @@ event     message  Created tests/test_utils.rs. I'll run the targeted unit tests
 event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\n") · running 5 tests
 event     message  The utils module is complete. Here is a summary of what was done:
 event     message  The targeted tests pass. I'll run the full verification now.
-event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests
-event     user     [Your previous response had no visible output. Please continue and produce a user-visible "
+event     command  Bash(printf "running 5 tests\\ntest result: ok. 5 passed; 0 failed; 0 ignored\\nDoc-tests ex · running 5 tests"
 `;
 
 exports[`afp_areq6 the presentation of the recorded sessions > codex_all_events at level 0 1`] = `
