@@ -597,8 +597,11 @@ pub fn supervise_command(
         signal = next_request(&signals, timeout, parent, requests.as_ref())?;
         // Darwin has no subreaper: remember members while they are still
         // below us, before their parents exit and orphan them to launchd.
+        // By descending the tree, not by listing the host's process table:
+        // a table walk on a loaded host took seconds (13.6 s measured), and
+        // a stop request waits unread until it ends.
         #[cfg(target_os = "macos")]
-        if retirement.is_none() {
+        if retirement.is_none() && walker.remember_tree(&mut guard).is_none() {
             walker.remember(&mut guard);
         }
     }

@@ -2769,11 +2769,18 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     directory, so a recorder that dies leaves nothing in the temporary
     directory. A supervisor started without a channel accepts a
     `kill(2)` from its parent, read from `si_pid`. That was the only rule
-    until 2026-11-19, and on macOS it dropped the recorder's stop under load:
-    the supervisor keeps its signals blocked while it walks its tree, a stop
+    until 2026-11-19, and on macOS it could drop the recorder's stop: the
+    supervisor keeps its signals blocked while it walks its tree, a stop
     that arrives meanwhile waits, and Darwin then reports it with the sender
-    of whatever signal was posted after it (above), so the agent was never
-    stopped and was killed 5 s later. The 5 s cover
+    of whatever signal was posted after it (above). The stop must also be
+    _read_ within the 5 s: on macOS the supervisor observes its tree between
+    signals by descending it (`proc_listchildpids`), not by listing the
+    host's process table, which on a loaded host was measured taking up to
+    13.6 s (load average above 100, 2026-11-19) — long enough that the
+    recorder's stop was read only after the grace, so the agent was never
+    asked and was killed. For the same reason the first graceful signal goes
+    to the members already known before the retirement lists the table. The
+    5 s cover
     the agent's own clean-up and then the launch's settlement and exit:
     settling records the session's Git end before it writes the row, which
     runs several `git` processes. With the 2 s it was before (until
