@@ -260,6 +260,11 @@ CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 # built as `cargo test -p ah-cli` builds it, so its daemon account limits
 # collectors never call a real provider (Account Limits AL25).
 CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,ah-cli/attach-tui-seam"
+# The built-in SaaS connector server, which ah-cli's approved-call executor
+# test (`connector_builtin_approved_call`) runs beside the test `ah`, as every
+# distribution ships it (operator decision S). Built without its test-only
+# `test-hooks` feature, like a packaged build.
+CARGO_BUILD_AH_MCP_CONNECTOR := "-p ah-mcp-connector"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
@@ -299,6 +304,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_MCP_CONNECTOR + " " + \
   CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
@@ -334,6 +340,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_AH_COMMAND_RELAY + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_AH_MCP_CONNECTOR + " " + \
   CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
