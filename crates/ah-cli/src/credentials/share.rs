@@ -57,8 +57,37 @@ struct DirectoryMember {
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct DirectoryResponse {
+pub(crate) struct DirectoryResponse {
     members: Vec<DirectoryMember>,
+}
+
+/// `GET /api/v1/vault/teams/{team}/members` on `server` with the platform
+/// session's bearer token. `member_id` only words the error. The client trusts
+/// the server's catalog `ca_cert_file` ([`ah_rest_client::trust`]).
+pub(crate) async fn fetch_team_directory(
+    server: &str,
+    access_token: &str,
+    team: &str,
+    member_id: &str,
+) -> Result<DirectoryResponse> {
+    let base = server.trim_end_matches('/');
+    let url = format!("{base}/api/v1/vault/teams/{team}/members");
+    let client = ah_rest_client::trust::client_builder(server)
+        .build()
+        .context("build the team directory HTTP client")?;
+    let resp = client
+        .get(&url)
+        .header("authorization", format!("Bearer {access_token}"))
+        .send()
+        .await
+        .with_context(|| format!("query team membership directory at {url}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "team membership directory query failed ({}): could not resolve --refresher '{member_id}' for team '{team}'",
+            resp.status()
+        );
+    }
+    resp.json().await.context("parse team membership directory response")
 }
 
 /// Resolve a member's **published Ed25519 public key** from the platform team
@@ -92,23 +121,7 @@ async fn resolve_refresher_key_from_directory(
         )
     })?;
 
-    let base = server.trim_end_matches('/');
-    let url = format!("{base}/api/v1/vault/teams/{team}/members");
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header("authorization", format!("Bearer {}", entry.access_token))
-        .send()
-        .await
-        .with_context(|| format!("query team membership directory at {url}"))?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "team membership directory query failed ({}): could not resolve --refresher '{member_id}' for team '{team}'",
-            resp.status()
-        );
-    }
-    let body: DirectoryResponse =
-        resp.json().await.context("parse team membership directory response")?;
+    let body = fetch_team_directory(&server, &entry.access_token, team, member_id).await?;
 
     let member = body.members.iter().find(|m| m.member_id == member_id).ok_or_else(|| {
         anyhow::anyhow!(

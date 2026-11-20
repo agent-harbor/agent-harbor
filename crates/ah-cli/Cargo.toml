@@ -727,7 +727,10 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = "0.1"
-tokio-tungstenite = "0.24"
+# `rustls-tls-webpki-roots` makes `wss://` dialable (and `Connector::Rustls`
+# available) without relying on another crate to enable it by feature
+# unification: the attach tunnel dials hubs over TLS.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # SC21 A1: `rt` feature exposes `tokio_util::task::TaskTracker`, used
 # by `spawn_session_mitm_proxy` so the dispatcher can drain in-flight
 # TLS handlers before tearing the proxy down.
@@ -824,6 +827,8 @@ ah-proc-inspect = { workspace = true }
 # (`ah-remote-session-daemon`, located in target/ at test time).
 ah-remote-exec = { workspace = true, features = ["test-support"] }
 ah-remote-session-daemon = { workspace = true }
+# The real-TLS server behind a throwaway CA the `ca_trust_tests` use.
+ah-rest-client = { workspace = true, features = ["test-tls"] }
 # SDS17: the screen-activity delivery e2e seeds a real archive index to search.
 ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the

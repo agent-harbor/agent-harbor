@@ -4056,8 +4056,9 @@ pub mod production_connector {
     /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
     /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
     /// production should pin the CA.
-    pub(crate) fn enrollment_http_client() -> Result<reqwest::Client, anyhow::Error> {
-        let mut builder = reqwest::Client::builder()
+    pub(crate) fn enrollment_http_client(server: &str) -> Result<reqwest::Client, anyhow::Error> {
+        // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+        let mut builder = ah_rest_client::trust::client_builder(server)
             .timeout(std::time::Duration::from_secs(30))
             .connect_timeout(std::time::Duration::from_secs(10));
         if std::env::var_os("AH_INSECURE_TLS").is_some() {
@@ -4114,7 +4115,7 @@ pub mod production_connector {
         let base = remote_server.trim_end_matches('/');
         let url = format!("{}/api/v1/executors/enroll", base);
 
-        let client = enrollment_http_client()?;
+        let client = enrollment_http_client(base)?;
         let resp = client
             .post(&url)
             .json(&serde_json::json!({

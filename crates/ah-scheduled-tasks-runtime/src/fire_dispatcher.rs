@@ -360,9 +360,13 @@ impl RestFireDispatcher {
     /// the per-target path itself.  An optional `bearer_token` is
     /// attached as `Authorization: Bearer <token>` on every request.
     pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
+        let base_url = base_url.into();
         Self {
-            base_url: Arc::new(base_url.into()),
-            http_client: reqwest::Client::new(),
+            // Trusts the CA the server's catalog entry names (`ca_cert_file`).
+            http_client: ah_rest_client::trust::client_builder(&base_url)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            base_url: Arc::new(base_url),
             bearer_token: bearer_token.map(Arc::new),
             system_task_handler: None,
         }
@@ -925,5 +929,24 @@ mod tests {
         // And the dispatcher must have fallen through to the REST
         // path (which fails because the URL is unreachable).
         assert!(matches!(result, Err(DispatchError::Transport(_))));
+    }
+
+    /// The dispatcher reaches a server behind an internal CA through that
+    /// server's catalog `ca_cert_file` (M2 item 0). Real TLS, no mock: the
+    /// helper asserts the handshake is refused until the CA is registered. The
+    /// canned answer is not a task response, so the dispatch itself errors;
+    /// only the trust decision is under test.
+    #[tokio::test]
+    async fn rest_dispatch_trusts_the_catalog_ca() {
+        ah_rest_client::trust::test_tls::assert_trusts_catalog_ca("{}", |url| async move {
+            let dispatcher = RestFireDispatcher::new(format!("{url}/api/v1"), None);
+            let _ = dispatcher
+                .dispatch(
+                    &make_task(serde_json::json!({"kind": "user.task"})),
+                    &make_run(),
+                )
+                .await;
+        })
+        .await;
     }
 }
