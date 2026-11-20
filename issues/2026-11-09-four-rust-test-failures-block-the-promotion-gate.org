@@ -2499,6 +2499,70 @@
    12 GiB cgroup cap on =nixos-ci-bare-001= -- *the bare pool is
    heterogeneous, and a job can only find out at run time.*
 
+* Draw 19 (=b00a8bb331=): 9 of 10, and the tenth is a latency on a starved host
+
+  The two fixes of draw 18 held: *=Rust tests | aarch64-darwin= is green*, and
+  on x86_64-linux the whole 22,142-test unit suite passed clean. The red moved
+  to the integration suite, one cell of 75:
+
+  #+begin_example
+  FAIL [524.388s] (26/75) ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux
+    the view's first content took 4.836747043s
+  #+end_example
+
+  That cell is new in this promotion (=88223972a8=, "open at once, at the
+  agent's size, from a screen snapshot"), written against the operator's
+  report that the view "opened slowly". Its author measured *232 ms* on an
+  idle debug build against the flat second TMUX-AREQ2 states. 4.836747043 s is
+  a factor of twenty-one, and nothing in the log points at the viewer.
+
+** What I did not do, because the repository had already decided it
+
+   My first move was to replace the flat second with a bound calibrated
+   against the host. =.config/nextest.toml= already answers that, in the
+   override that put this binary into =host-interactive-e2e=:
+
+   #+begin_quote
+   No assertion changes, which matters for one of them in particular:
+   =tmux_areq2_view_first_content_under_1s_private_tmux= measures the AREQ2
+   requirement itself, so its budget is the specification and must not be
+   relaxed -- it can only be measured on a host that is not starved.
+   #+end_quote
+
+   So the budget stays and the starvation goes. That group's two slots keep
+   the cell's siblings off it; they do nothing about the other seventy-odd
+   cells of the same suite. The cell now reserves the scheduler
+   (=threads-required = "num-test-threads"=), which is what five other
+   overrides in that file already do -- including the production WebUI build,
+   for exactly this reason ("a full-workspace run can saturate every core ...
+   until this strict 60s test timeout expires").
+
+   I had also measured the wrong proxy before discarding my own version: the
+   floor for opening a private tmux pane is *46-84 ms on an x86_64 host at
+   load average 21-32*, and 64-65 ms on an idle m3. tmux's startup is
+   syscalls, so it does not track CPU contention at all, while the viewer's
+   work (decode a 4.5 MB snapshot, paint) does. A bound built on that floor
+   would have failed the same way.
+
+** The log was in no artifact, and the reason is the relocated target dir
+
+   =ci.yml= already collects four log roots, and its comment already says
+   this suite's =CARGO_TARGET_TMPDIR= logs "cost this campaign a draw". The
+   upload's =target/tmp/**= is workspace-relative -- but =nix/devshell.nix=
+   relocates =CARGO_TARGET_DIR= to =$XDG_CACHE_HOME/ah/cargo-target/<ws id>=,
+   so on a self-hosted runner that directory is not under the workspace at
+   all. The failure named
+
+   #+begin_example
+   /var/lib/github-runner-work/agent-harbor-001//.cache/ah/cargo-target/e67152787ec683f4/tmp/recorder-daemon-channel/areq2-first-content-1279056.log
+   #+end_example
+
+   and reading it took ssh and =sudo= on =gpu-server-002= (the file was still
+   there: the cargo cache outlives the workspace the next job wipes). The
+   collector now follows =$CARGO_TARGET_DIR/tmp= under its own name. That is
+   the fifth root, and it closes the half of the =temp_dir()= finding that
+   belongs to CI rather than to the ~70 call sites.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -2508,7 +2572,7 @@
 
   | # | the question | who | status |
   |---+--------------+-----+--------|
-  | (1) | the TMUX-AREQ2 spec question (what "within a second" measures) | spec | open |
+  | (1) | the TMUX-AREQ2 spec question (what "within a second" measures) | spec | open, and now load-bearing: the second is asserted end to end, so the cell reserves the scheduler to measure it |
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |

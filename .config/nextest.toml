@@ -1580,6 +1580,28 @@ filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
 test-group = 'host-interactive-e2e'
 
 [[profile.default.overrides]]
+# The one cell of that binary whose assertion is a latency: `ah session view`
+# must show a running session's terminal within a second (TMUX-AREQ2), and the
+# note below is right that the budget is the specification and must not be
+# relaxed -- so the host it runs on has to be able to meet it. Two slots in
+# `host-interactive-e2e` keep its siblings off it; they do not keep the other
+# 70-odd cells of this suite off the CPU. On the x86_64-linux shard of
+# b00a8bb331 the view took 4.836747043 s against the 1 s bound, where this
+# test's author measured 232 ms on an idle debug build: a factor of twenty-one,
+# which is contention, not the viewer.
+#
+# So reserve the scheduler for it, the way the production WebUI build above
+# does. This exact selector stays first so the binary-wide override below
+# cannot preempt the reservation; the group and the timeout still come from it,
+# because nextest resolves each setting from the first override that names it.
+filter = '''
+package(ah-cli)
+& binary(recorder_daemon_channel)
+& test(tmux_areq2_view_first_content_under_1s_private_tmux)
+'''
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 # Each of these launches a whole `ah` session of its own -- daemon, recorder,
 # agent, and for the tmux cells a private tmux server -- and then waits up to
 # 120s for the agent to report a session id. They were in no group at all, so

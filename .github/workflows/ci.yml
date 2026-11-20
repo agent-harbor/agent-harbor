@@ -891,6 +891,24 @@ jobs:
             done
             ((capped)) || collect "$root" 1
           done
+          # CAREFUL (3): a fifth root, and the reason the `areq2` log was
+          # STILL missing from the artifact of run 44726569967 after all of
+          # the above. `target/tmp/**` in the upload below is
+          # workspace-relative, but `nix/devshell.nix` relocates
+          # `CARGO_TARGET_DIR` to `$XDG_CACHE_HOME/ah/cargo-target/<ws id>`,
+          # so `CARGO_TARGET_TMPDIR` -- where 40 `crates/ah-cli/tests/`
+          # suites write their per-test log -- is not under the workspace at
+          # all on a self-hosted runner. The failure named
+          # `/var/lib/github-runner-work/agent-harbor-001//.cache/ah/cargo-target/e67152787ec683f4/tmp/recorder-daemon-channel/areq2-first-content-1279056.log`
+          # and reading it took ssh and sudo on the runner. Copy from the
+          # directory cargo actually used, under its own name so it cannot
+          # collide with the workspace's own `tmp/`.
+          if [[ -n "${CARGO_TARGET_DIR:-}" && -d "${CARGO_TARGET_DIR}/tmp" ]] \
+            && [[ "$CARGO_TARGET_DIR" != "$PWD/target" ]]; then
+            root="$CARGO_TARGET_DIR"
+            name="cargo-target-tmp"
+            ((capped)) || collect "$CARGO_TARGET_DIR/tmp" 20
+          fi
           ((capped)) && echo "::warning::stopped collecting at 4000 files"
           echo "collected $copied per-test log file(s) from the suite temp root"
 
