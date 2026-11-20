@@ -38,6 +38,9 @@
 
   window.addEventListener('message', function (event) {
     var data = event.data;
+    // Only the hosting page speaks for the parent: a frame this page embeds
+    // (a preview, any https: page) cannot hand it a context or a theme.
+    if (event.source !== window.parent) return;
     if (
       !data ||
       data.protocol !== protocol ||

@@ -59,15 +59,19 @@ function open(html: string) {
     el.value = value;
     el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
-  const init = async (theme: 'dark' | 'light') => {
-    dom.window.postMessage(
-      {
-        protocol: 'ah.feedback.v1',
-        type: 'ah.feedback.init',
-        feedbackId: FEEDBACK_ID,
-        payload: { theme },
-      },
-      '*',
+  // The parent's init. jsdom's postMessage leaves `source` empty, so the
+  // message is dispatched as a browser delivers it: from the parent window.
+  const init = async (theme: 'dark' | 'light', source: Window | null = dom.window.parent) => {
+    dom.window.dispatchEvent(
+      new dom.window.MessageEvent('message', {
+        data: {
+          protocol: 'ah.feedback.v1',
+          type: 'ah.feedback.init',
+          feedbackId: FEEDBACK_ID,
+          payload: { theme },
+        },
+        source,
+      }),
     );
     await flush();
   };
@@ -190,6 +194,19 @@ describe('feedback-client.js: declarative fields', () => {
     await page.flush();
     const resize = page.sent.find(m => m.type === 'ah.feedback.resize');
     expect(typeof resize?.payload?.height).toBe('number');
+  });
+});
+
+describe('feedback-client.js: the parent', () => {
+  it('takes the init only from its parent window, not from a frame it embeds', async () => {
+    const page = open(form('<iframe src="about:blank"></iframe>'));
+    const nested = (page.document.querySelector('iframe') as HTMLIFrameElement).contentWindow;
+    await page.init('light', nested);
+    expect(page.dom.window.eval('AhFeedback.context()')).toBeNull();
+    expect(page.document.documentElement.getAttribute('data-theme')).toBeNull();
+    await page.init('light');
+    expect(page.dom.window.eval('AhFeedback.context()')).toEqual({ theme: 'light' });
+    expect(page.document.documentElement.getAttribute('data-theme')).toBe('light');
   });
 });
 
