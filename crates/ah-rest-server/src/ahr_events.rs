@@ -322,6 +322,15 @@ impl AhrEventWriterRegistry {
     /// replaced (another process truncated the recording for a re-import), the
     /// cached writer is dropped and a fresh one opens the current file, so no
     /// record is appended to an unlinked inode.
+    ///
+    /// Opening a writer recovers the recording's block tail, which reads the
+    /// whole recording (`AhrWriter::open_append`): minutes for one of hundreds
+    /// of MB. It runs without the registry mutex, under the session's events
+    /// lock alone, so a reopen holds up only its own session's writes
+    /// (Auto-Daemonization.md § "Event writer lifetime", "Reopened on
+    /// demand"). The mutex is taken to look the writer up and again to cache
+    /// the one opened; the events lock keeps any other writer of the session
+    /// from opening it meanwhile.
     fn get_or_create_writer(&self, session_id: &str) -> Result<Arc<Mutex<AhrWriter>>> {
         // Defense-in-depth: refuse session_ids that would let an attacker
         // escape `recordings_dir` and create/append files outside the
@@ -335,36 +344,30 @@ impl AhrEventWriterRegistry {
             );
         }
 
-        let mut writers = self
-            .writers
-            .lock()
-            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?;
-
         let events_path = self.recordings_dir.join(session_id).join("events.ahr");
-
-        let now = writers.tick();
-        if let Some(cached) = writers.map.get_mut(session_id) {
-            // Any failure to identify the current file (it is gone, or cannot
-            // be opened) counts as a replacement: the reopen below then either
-            // succeeds on the current file or reports why it cannot.
-            let current = FileIdentity::of(&events_path).ok();
-            if current.as_ref() == Some(&cached.file) {
-                cached.last_used = now;
-                return Ok(Arc::clone(&cached.writer));
+        {
+            let mut writers = self.lock_writers()?;
+            let now = writers.tick();
+            if let Some(cached) = writers.map.get_mut(session_id) {
+                // Any failure to identify the current file (it is gone, or
+                // cannot be opened) counts as a replacement: the reopen below
+                // then either succeeds on the current file or reports why it
+                // cannot.
+                let current = FileIdentity::of(&events_path).ok();
+                if current.as_ref() == Some(&cached.file) {
+                    cached.last_used = now;
+                    return Ok(Arc::clone(&cached.writer));
+                }
+                debug!(
+                    session_id = %session_id,
+                    path = %events_path.display(),
+                    "AHR events file was removed or replaced; reopening its writer"
+                );
+                // Dropping the stale writer flushes its buffered records into
+                // the file it opened, never into the current one.
+                writers.map.remove(session_id);
             }
-            debug!(
-                session_id = %session_id,
-                path = %events_path.display(),
-                "AHR events file was removed or replaced; reopening its writer"
-            );
-            // Dropping the stale writer flushes its buffered records into the
-            // file it opened, never into the current one.
-            writers.map.remove(session_id);
         }
-
-        // Make room before opening, so the cache never holds more than the
-        // cap (Auto-Daemonization.md § "Event writer lifetime").
-        self.evict_least_recently_used(&mut writers);
 
         debug!(
             session_id = %session_id,
@@ -376,6 +379,8 @@ impl AhrEventWriterRegistry {
         // an existing `events.ahr` (left behind by a prior daemon
         // process) without truncating the partial recording. Blocks are
         // independent in the AHR format, so appending is safe.
+        #[cfg(feature = "test-support")]
+        self.pause_before_open(session_id);
         let config = WriterConfig::default();
         let writer = AhrWriter::open_append(&events_path, config).with_context(|| {
             format!(
@@ -391,9 +396,14 @@ impl AhrEventWriterRegistry {
                 events_path.display()
             )
         })?;
-
         let writer = Arc::new(Mutex::new(writer));
-        writers.map.insert(
+
+        let mut writers = self.lock_writers()?;
+        let now = writers.tick();
+        // Make room before caching, so the cache never holds more than the
+        // cap (Auto-Daemonization.md § "Event writer lifetime").
+        self.evict_least_recently_used(&mut writers);
+        let previous = writers.map.insert(
             session_id.to_string(),
             CachedWriter {
                 writer: Arc::clone(&writer),
@@ -401,7 +411,19 @@ impl AhrEventWriterRegistry {
                 last_used: now,
             },
         );
+        if let Some(previous) = previous {
+            // Only a caller that did not hold the events lock could have
+            // cached one meanwhile; flush it rather than lose its records.
+            close_cached_writer(session_id, previous);
+        }
         Ok(writer)
+    }
+
+    /// The writer cache, or an error if a panic poisoned its mutex.
+    fn lock_writers(&self) -> Result<std::sync::MutexGuard<'_, WriterCache>> {
+        self.writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))
     }
 
     /// Serialize AHR block writes and idempotence scans across registry and
@@ -896,6 +918,29 @@ impl AhrEventWriterRegistry {
         self.write_raw_record_locked(session_id, record)
     }
 
+    /// Write `records` in order under one acquisition of the session's events
+    /// lock, for an upload's batch: the batch lands contiguously even when a
+    /// retransmission of it runs at the same time. Blocking. Returns how many
+    /// were written and, if one failed, why (the rest are not written).
+    pub fn write_raw_records(
+        &self,
+        session_id: &str,
+        records: Vec<Record>,
+    ) -> (usize, Option<anyhow::Error>) {
+        let _file_lock = match self.lock_session_events(session_id) {
+            Ok(lock) => lock,
+            Err(error) => return (0, Some(error)),
+        };
+        let mut written = 0;
+        for record in records {
+            if let Err(error) = self.write_raw_record_locked(session_id, record) {
+                return (written, Some(error));
+            }
+            written += 1;
+        }
+        (written, None)
+    }
+
     /// [`Self::write_raw_record`] for a caller that holds the events lock.
     fn write_raw_record_locked(&self, session_id: &str, record: Record) -> Result<()> {
         let writer = self.get_or_create_writer(session_id)?;
@@ -1078,7 +1123,7 @@ impl AhrEventWriterRegistry {
     /// more under [`MAX_CACHED_WRITERS`].
     ///
     /// The caller holds the registry mutex and the events lock of the session
-    /// it is about to open, never of the ones evicted here. A writer is
+    /// whose writer it is about to cache, never of the ones evicted here. A writer is
     /// evicted only while its own session's events lock can be taken without
     /// waiting: it is flushed and closed under that lock, so no record is
     /// lost and no block lands in the middle of another writer's append (in
@@ -1207,6 +1252,48 @@ pub mod test_hooks {
     pub(super) struct Hooks {
         pub(super) lock_waits: Option<mpsc::UnboundedSender<String>>,
         pub(super) pauses: Vec<(String, Arc<LockPause>)>,
+        pub(super) open_pauses: Vec<(String, Arc<OpenPause>)>,
+    }
+
+    /// Holds the next opening of a session's writer just before it opens
+    /// `events.ahr` (see
+    /// [`super::AhrEventWriterRegistry::pause_next_writer_open`]): the
+    /// stand-in for a reopen that reads a large recording. Blocking, as the
+    /// open is.
+    #[derive(Default)]
+    pub struct OpenPause {
+        state: std::sync::Mutex<(bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl OpenPause {
+        /// Block until the paused opener has reached the open, or `limit`
+        /// passed; whether it did.
+        pub fn wait_held(&self, limit: std::time::Duration) -> bool {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let (guard, _) = self
+                .changed
+                .wait_timeout_while(guard, limit, |(held, _)| !*held)
+                .unwrap_or_else(|p| p.into_inner());
+            guard.0
+        }
+
+        /// Let the paused opener continue.
+        pub fn release(&self) {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.1 = true;
+            self.changed.notify_all();
+        }
+
+        pub(super) fn pause(&self) {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.0 = true;
+            self.changed.notify_all();
+            let _released = self
+                .changed
+                .wait_while(guard, |(_, released)| !*released)
+                .unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     /// Holds the next holder of a session's events lock right after it
@@ -1256,6 +1343,26 @@ impl AhrEventWriterRegistry {
             hooks.pauses.push((session_id.to_string(), Arc::clone(&pause)));
         }
         pause
+    }
+
+    /// Hold the next opening of `session_id`'s writer just before it opens
+    /// `events.ahr`, until the returned pause is released.
+    pub fn pause_next_writer_open(&self, session_id: &str) -> Arc<test_hooks::OpenPause> {
+        let pause = Arc::new(test_hooks::OpenPause::default());
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.open_pauses.push((session_id.to_string(), Arc::clone(&pause)));
+        }
+        pause
+    }
+
+    fn pause_before_open(&self, session_id: &str) {
+        let pause = self.hooks.lock().ok().and_then(|mut hooks| {
+            let index = hooks.open_pauses.iter().position(|(id, _)| id == session_id)?;
+            Some(hooks.open_pauses.remove(index).1)
+        });
+        if let Some(pause) = pause {
+            pause.pause();
+        }
     }
 
     fn observe_lock_wait(&self, session_id: &str) {
@@ -3064,6 +3171,62 @@ mod tests {
                 "{session_id} lost or duplicated a record"
             );
         }
+    }
+
+    /// Opening one session's writer does not hold up another session's
+    /// write (Auto-Daemonization.md § "Event writer lifetime", "Reopened on
+    /// demand"). A reopen reads the recording to recover its block tail,
+    /// which takes minutes for a recording of hundreds of MB; on the fleet
+    /// hub it ran under the registry's one mutex, so every other session's
+    /// upload waited for it (2026-11-20). The open of `slow` is held just
+    /// before it opens its file, standing in for that read, and a write to
+    /// `other` must complete meanwhile. The deadline only detects a write
+    /// that waits for the held open; it is not a latency bound.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opening_one_sessions_writer_does_not_hold_up_another_sessions_write() {
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry = Arc::new(AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::AhrOnly,
+        ));
+        let pause = registry.pause_next_writer_open("slow");
+        let slow = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || registry.write_event("slow", &log_event("slow first", 1), 0)
+        });
+        assert!(
+            pause.wait_held(std::time::Duration::from_secs(60)),
+            "the slow open never started"
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        let other = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || {
+                let written = registry.write_event("other", &log_event("other first", 1), 0);
+                let _ = done.send(());
+                written
+            }
+        });
+        let other_finished = finished.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+        pause.release();
+        slow.join().expect("slow writer").expect("slow write");
+        other.join().expect("other writer").expect("other write");
+        assert!(
+            other_finished,
+            "a write to another session waited for a writer being opened"
+        );
+        registry.finalize_session("slow");
+        registry.finalize_session("other");
+        assert_eq!(
+            log_messages(&events_ahr_path(tmp.path(), "slow")),
+            vec!["slow first".to_string()]
+        );
+        assert_eq!(
+            log_messages(&events_ahr_path(tmp.path(), "other")),
+            vec!["other first".to_string()]
+        );
     }
 
     /// Auto-Daemonization.md § "Event writer lifetime": finalizing a

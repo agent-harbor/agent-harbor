@@ -427,6 +427,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
+    accountPopup,
     sudoApprovals,
     suggestions,
     switchCenterView,
@@ -852,6 +853,20 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             : statusChips.costPopup()
         }
         contextPopup={statusChips.contextPopup()}
+        // The runway chip and the account popup (WPAR-AREQ3): none without the account service.
+        account={
+          accountPopup.available
+            ? {
+                segment: accountPopup.segment() ?? null,
+                rows: accountPopup.rows() ?? [],
+                button: accountPopup.button() ?? null,
+                notes: accountPopup.notes() ?? [],
+                picker: accountPopup.picker() ?? null,
+                onOpen: accountPopup.open,
+                onSwitch: accountPopup.beginSwitch,
+              }
+            : undefined
+        }
         contextBreakdown={contextBreakdown.view()}
         onContextOpen={contextBreakdown.open}
         onContextRefresh={contextBreakdown.refresh}

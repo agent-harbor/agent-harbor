@@ -21,8 +21,9 @@
 
     // Install Agent Harbor via the standard installation script.
     // The script auto-detects the OS and configures the appropriate package
-    // repository. Pass --cli-only to install only CLI tools, or --full (default)
-    // for the complete suite including FUSE filesystem and AI tools.
+    // repository. Pass --variant agent-harbor-cli to install only the CLI, or
+    // keep the default (agent-harbor) for the complete suite including the
+    // FUSE filesystem and AI tools.
     //
     // See: https://agent-harbor.com/docs/install
     "postCreateCommand": "curl -fsSL https://install.agent-harbor.com | sh",

@@ -8,6 +8,7 @@
  */
 
 import type {
+  AccountSwitchFailure,
   ContextBodyUnavailableReason,
   ContextBreakdownErrorCode,
   ContextBreakdownRefusal,
@@ -62,6 +63,29 @@ export function readContextBreakdownRefusal(error: unknown): ContextBreakdownRef
   const retry = body['retryAfterSeconds'];
   if (typeof retry === 'number' && Number.isFinite(retry)) refusal.retryAfterSeconds = retry;
   return refusal;
+}
+
+/**
+ * The refusal or failure of `POST /api/v1/sessions/{id}/account-switch` an
+ * error carries (REST-Service/API.md § Switch Session Account): the HTTP
+ * status, the `409` body's `reason` (`pinned`, `no_alternate`,
+ * `target_not_permitted`) and the body's `error` code (`unknown_strategy`,
+ * `holder_unreachable`, ...). The refusal bodies are not Problem+JSON, so
+ * the members are read from the parsed body, each checked before it is
+ * trusted. An error that is not an `ApiClientError` (the request never got an
+ * answer) is status `0`.
+ */
+export function readAccountSwitchFailure(error: unknown): AccountSwitchFailure {
+  if (!(error instanceof ApiClientError)) return { status: 0 };
+  const body = (error.apiError ?? {}) as unknown as Record<string, unknown>;
+  const failure: AccountSwitchFailure = { status: error.status };
+  const reason = body['reason'];
+  if (reason === 'pinned' || reason === 'no_alternate' || reason === 'target_not_permitted') {
+    failure.reason = reason;
+  }
+  const code = body['error'];
+  if (typeof code === 'string' && code !== '') failure.code = code;
+  return failure;
 }
 
 /**

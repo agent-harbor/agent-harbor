@@ -143,8 +143,10 @@ expect_contains "fs installed, fs requested" "$out" "is installed"
 ISH_ENV=()
 
 # agent-harbor-cli installed, its `ah` on PATH: --variant agent-harbor proceeds.
+# The setup run puts only `ah` on PATH; its verification then fails at
+# `oq --version` (exit 1), which is not what is checked here.
 ISH_ENV=(FAKE_INSTALLED=agent-harbor-cli FAKE_INSTALLS=ah)
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes --skip-verify
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
 ISH_ENV=(FAKE_INSTALLED=agent-harbor-cli)
 ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --variant agent-harbor
 expect_rc "cli installed with ah, agent-harbor requested" 0
