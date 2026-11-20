@@ -13,6 +13,7 @@ import type { Session, SessionEvent, TaskSessionsResponse } from '@agent-harbor/
 import { createRecordedBranchFixture } from '../../components/changes-sidebar/changes-mock';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import {
+  recordedAgent,
   recordedFileDiffs,
   recordedTerminalLines,
   type RecordedFixture,
@@ -23,16 +24,6 @@ import { LOCAL_CAPABILITIES, type TaskDetailsFixture } from './task-details-mock
 function eventMs(event: SessionEvent | undefined): number {
   const value = (event as { timestamp?: unknown } | undefined)?.timestamp;
   return typeof value === 'number' ? value : 0;
-}
-
-/** The first model the run's LLM requests name (the feed's sender), if any. */
-function recordedModel(recorded: RecordedFixture): string | undefined {
-  for (const event of recorded.wireEvents) {
-    if (event.type === 'llm_request' && event.model && event.model !== 'unknown') {
-      return event.model;
-    }
-  }
-  return undefined;
 }
 
 /**
@@ -97,7 +88,6 @@ function liveRecordedFixture(
     )?.content ?? meta.name;
   const startedAt = new Date(eventMs(first)).toISOString();
   const endedAt = new Date(eventMs(last)).toISOString();
-  const model = recordedModel(recorded);
   const branch = `fixture/${meta.name}`;
   const session = {
     id: sessionId,
@@ -107,11 +97,7 @@ function liveRecordedFixture(
     updatedAt: endedAt,
     vcs: { repo_url: `file:///workspace/${meta.name}`, branch },
     runtime: { type: 'local' },
-    agent: {
-      type: meta.agent,
-      version: meta.agentVersion,
-      ...(model ? { settings: { model } } : {}),
-    },
+    agent: recordedAgent(recorded),
     workspace: { snapshotProvider: 'agentharborfs', mountPath: `/workspace/${meta.name}` },
     links: {
       self: `/api/v1/sessions/${sessionId}`,
@@ -145,6 +131,7 @@ function liveRecordedFixture(
     // TUI: the recorded terminal, over the live socket while the run goes on
     // and from `/pty` once it has ended.
     ptyFrames: recorded.ptyFrames,
+    keyframes: recorded.keyframes,
     terminalLines: recordedTerminalLines(recorded),
   };
 }

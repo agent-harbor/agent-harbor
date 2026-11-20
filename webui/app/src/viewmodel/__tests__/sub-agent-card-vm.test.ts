@@ -161,7 +161,7 @@ describe('formatActivityLines', () => {
     // Should be the last 3 meaningful events
     expect(lines[0]).toContain('bash');
     expect(lines[1]).toContain('b.ts');
-    expect(lines[2]).toContain('claude-4');
+    expect(lines[2]).toContain('Claude 4');
   });
 
   it('filters out non-meaningful events', () => {

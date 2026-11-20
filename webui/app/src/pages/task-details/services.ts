@@ -12,6 +12,7 @@
  * Types only, so the ViewModel, the View and any fake may import it.
  */
 
+import type { FetchKeyframes } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import type { Accessor } from 'solid-js';
 
 import type { VoiceRecorder } from './composer-attachments';
@@ -148,6 +149,11 @@ export interface TaskDetailsServices {
      * replaying a recorded run.
      */
     createSocket?(url: string): TerminalSocket;
+    /**
+     * The terminal at a moment (TDP-AREQ7's scrub): `GET …/recording/keyframes`.
+     * Production: absent, the REST route; Storybook: the recording's keyframes.
+     */
+    keyframes?(sessionId: string): FetchKeyframes;
   };
   platform: {
     capabilities: Accessor<PlatformCapabilities>;
