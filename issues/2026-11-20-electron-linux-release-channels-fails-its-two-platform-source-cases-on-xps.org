@@ -1,0 +1,58 @@
+#+TITLE: electron_linux_release_channels fails its two platform-source cases on xps-nixos
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =fm-campaign= @ =365751ddb4c= plus the uncommitted ah-lib runtime staging change (xps-nixos, =python3 tests/electron_linux_release_channels.py=, 2026-11-20)
+  :area: =tests/electron_linux_release_channels.py= (=rejects_wrong_platform_nar=, =release_platform_source_is_local=); =Justfile= =stage-electron-linux-portable-cli-x64=
+  :END:
+
+* Observed
+
+  13 of the 15 cases passed. The two that check the release build's
+  =platform= source identity failed.
+
+  - =rejects_wrong_platform_nar= expects the release staging recipe to
+    refuse a lock whose =platform= NAR hash is wrong, with "Nix platform
+    source identity failed: local platform Git NAR or modification time
+    differs from lock". Nix refused first, while fetching the input, and
+    exited 102 with its own message, so the recipe's check never ran:
+
+    #+begin_example
+    error: NAR hash mismatch in input 'github:agent-harbor/platform/9f717241089453be65ad469a0fe6d0076e185c62?narHash=sha256-AAAA...', expected 'sha256-wzoY2POPhPbBFosgHxk/wdOCFpJ/2AUUV/bcZ9sE5+4=' but got 'sha256-AAAA...'
+    #+end_example
+
+  - =release_platform_source_is_local= injects a fault by collecting the
+    fixture's =platform= source from the store, then expects the recipe to
+    refetch it locally. The deletion failed, so the case failed with "the
+    fault injector never collected the fixture source":
+
+    #+begin_example
+    error: Cannot delete path '/nix/store/s5fccv5amr0jgvpbw7m7fv8jjhqxsms6-source' since it is still alive.
+    error: Recipe `stage-electron-linux-portable-cli-x64` failed on line 8513 with exit code 1
+    #+end_example
+
+  The change under test touched no Nix input handling; it touched
+  =electron-builder.yml=, the =beforePack= hook and the =build-electron-*=
+  recipe dependencies. Logs:
+  =.result/test-logs/electron-linux-release-channels-1g3u4gr_/= on xps-nixos.
+
+* Expected
+
+  The two cases test the release source-identity guard in
+  =stage-electron-linux-portable-cli-x64=
+  (=specs/Local-State-Channels.md= § Build channels). They should either
+  reach that guard or assert the failure Nix itself gives.
+  =release_platform_source_is_local= should not depend on the shared
+  store's live roots on the host.
+
+* Not yet known
+
+  Whether either case fails at =agents= without the change, and on other
+  hosts. On xps-nixos the store is shared with other sessions, which can
+  keep the fixture source alive.
+
+* Related
+
+  - =issues/2026-11-04-the-webui-embed-dirties-the-tree-so-the-release-portable-cli-staging-refuses-it.org=

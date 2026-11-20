@@ -12,7 +12,11 @@ This document specifies the filesystem snapshot abstraction used by Agent Harbor
 Adaptations vs the legacy plan:
 
 - We drop OverlayFS and direct file‑copy strategies in favor of Git‑based snapshots on platforms/filesystems without CoW support. This simplifies the matrix and keeps behavior consistent.
-- AgentHarborFS provides per‑process branch isolation and path‑preserving mounts on macOS/Windows; on Linux we use ZFS/Btrfs for CoW and namespaces/binds for path preservation.
+- AgentHarborFS provides copy-on-write branches and path-preserving views
+  on Linux (FUSE), macOS (FSKit) and Windows (WinFsp). On Linux, ZFS and
+  Btrfs are also native CoW providers, and path preservation uses mount
+  namespaces and binds. ZFS on macOS is experimental (§ "Providers by
+  platform").
 
 ## Abstractions
 
@@ -104,6 +108,27 @@ Why `cleanup_token`?
 - Git‑based snapshots (see Git‑based Snapshots doc)
 
 Providers expose the same operations via the trait; the Workspace Manager and Agent Time‑Travel are provider‑agnostic.
+
+### Providers by platform
+
+Decided by Zahary Karadjov on 2026-11-20.
+
+| Provider                             | Linux              | macOS                                  | Windows            |
+| ------------------------------------ | ------------------ | -------------------------------------- | ------------------ |
+| ZFS (through the snapshots daemon)   | supported          | experimental, hidden (explicit opt-in) | not available      |
+| Btrfs (through the snapshots daemon) | supported          | not available                          | not available      |
+| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit; FUSE-T fallback)     | supported (WinFsp) |
+| AgentHarborFS, interpose mode        | experimental       | experimental                           | experimental       |
+| Git                                  | supported (no CoW) | supported (no CoW)                     | supported (no CoW) |
+
+Every consumer that prepares an isolated copy-on-write workspace uses this
+matrix through the one selection in § "Provider Selection (Auto)". That
+covers agent workspaces, starting points, and session views
+([Workspace Repositories](../Workspace-Repositories.md#full-workspace-starting-points-and-session-views)).
+An experimental cell is never picked by `auto` unless this section says so.
+Interpose is used only when named
+(`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
+when FSKit is unavailable.
 
 ## Build-Cache Warmth in Isolated Branches
 
@@ -313,9 +338,15 @@ new dataset the session owns.
 Auto detection evaluates all available providers and picks the highest‑scoring capability for the host repo and requested working‑copy mode:
 
 0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled. No snapshot hook is installed and `ah agent fs snapshot` takes nothing under such a launch (§"Continuous snapshots are opt-in")
-1. ZFS (dataset or ancestor dataset writable): cow‑overlay supported on Linux via clone + bind
-2. Btrfs subvolume: cow‑overlay supported on Linux via subvolume snapshot + bind
-3. AgentHarborFS (macOS/Windows best‑effort; Linux optional): cow‑overlay supported via FSKit/WinFsp/FUSE
+1. ZFS (dataset or ancestor dataset writable): cow-overlay through clone +
+   bind. Linux; on macOS experimental, considered only when explicitly
+   enabled.
+2. Btrfs subvolume: cow-overlay through subvolume snapshot + bind. Linux
+   only.
+3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
+   fallback) and Windows (WinFsp). It scores as preferred when its host can
+   be brought up for the path, and below Git otherwise. Interpose mode is
+   experimental on all three, and is considered only when named.
 4. Git‑based snapshots: supports Worktree and In‑Place; does not support Cow‑Overlay. When Cow‑Overlay is requested and only Git is available, the orchestrator SHALL either select AgentHarborFS (if available) or fall back to Worktree with a diagnostic.
 
 Working‑copy compatibility:
@@ -441,8 +472,13 @@ Time‑Travel associates `SessionMoment`s with `SnapshotRef { id, provider }`. S
 
 ## Platform Strategies (Updated)
 
-- Linux: prefer ZFS/Btrfs; AgentHarborFS optional for unified behavior when CoW is unavailable; Git is the portable fallback.
-- macOS/Windows: prefer AgentHarborFS for cow‑overlay; Git provider is always available as a fallback (worktree).
+- Linux: ZFS, Btrfs and AgentHarborFS (FUSE) are all CoW providers, and
+  selection picks the best one for the path. Git is the portable fallback.
+- macOS: AgentHarborFS (FSKit) is the CoW provider. ZFS is experimental
+  and hidden. Git is the fallback (worktree).
+- Windows: AgentHarborFS (WinFsp) is the CoW provider. Git is the fallback
+  (worktree).
+- Interpose mode is experimental on all three platforms.
 - Remote/VM: the same provider selection runs remotely; persistent sync (Mutagen) recommended for host↔VM file transfer.
 
 ## Provider Directory Layout

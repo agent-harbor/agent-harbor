@@ -1361,6 +1361,27 @@ section describes; confirming sends
 shows the button disabled with its reason. _Observed_: choosing another account
 and confirming moves the session's next request to it.
 
+How the task details page delivers it (M12c), approved by the operator on
+2026-11-20: the session's account is the `account` of the latest
+`llm_usage` record (by `completedAtMs`) of the session's event stream, as the
+TUI's is of its usage records, and the chip is shown once
+`GET /api/v1/account-limits` lists that account and a window of it has a reset
+ahead. The page reads the limits when the account becomes known, when the popup
+opens, after a switch and every 30 seconds (the interval SVSB § Runway states
+for the viewer; the operator approved this as the one exception to the
+WebUI's no-polling rule, for the limits only, and the page's other chips do
+not poll), keeps the last answer when
+a read fails and says so in the popup, and counts the chip down against the
+browser's clock between reads. Opening the popup also reads
+`GET /api/v1/account-picker?agent=<the account's agent>&sessionId=<id>` for the
+alternates, the picker's items and the `pinned` flag, and opening the picker
+asks for the context breakdown whose cost the confirmation states. The
+confirmation shows the picker's item, the two lines of the TUI's confirmation
+and the actions Confirm and Back, with the focus on Confirm; a refusal is worded
+as the TUI words it and shown under the button. Where the session's account
+comes from is an open question
+([the issue](../issues/2026-11-20-the-webui-learns-the-session-account-of-the-runway-chip-from-replayed-usage-records-because-no-route-serves-it.org)).
+
 <a id="webui-account-picker"></a>
 
 ###### WPAR-AREQ4: The account picker, in Switch Account and at task launch

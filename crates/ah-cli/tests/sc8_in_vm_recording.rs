@@ -154,6 +154,7 @@ async fn sc8_in_vm_local_services_uploads_recording_to_host() {
         credential_env: &[],
         output_files: &[],
         prompt_snapshot: None,
+        session_deadline_unix: None,
     };
 
     // The host-assigned session id must be used for the upload so the

@@ -1305,7 +1305,8 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # The ah-cli suites that launch the real sandbox: the sandboxed
 # `sub_session_reporting` tests (`ah <agent>` in the default posture),
 # `connector_broker_launch` (a brokered SaaS connector session, Department SaaS
-# Connectors M7d) and `sandbox_repository_boundary` without its ZFS-only tests
+# Connectors M7d), `connector_approved_call` (an approved call's connector in a
+# fresh sandbox, M7e) and `sandbox_repository_boundary` without its ZFS-only tests
 # (see SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS). They need unprivileged user
 # namespaces, the systemd user bus and a writable delegated cgroup -- the
 # boundary suite subdivides the cgroup it runs in rather than asking systemd for
@@ -1318,7 +1319,7 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # the job uploads them.
 [positional-arguments]
 test-sandboxed-session-suites-linux *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test connector_approved_call --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
@@ -4851,6 +4852,11 @@ test-stage-homebrew-cask:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
+# Validate the Windows onnxruntime.dll provisioning from the pinned NuGet
+# package (crafted packages over file:// URLs; no network).
+test-provision-onnxruntime-windows:
+    @python3 -I "{{root-dir}}/tests/provision_onnxruntime_windows_test.py"
+
 # Validate that the bundled oq is built from Cargo.lock's org-query pin.
 test-build-oq-from-cargo-lock:
     @python3 "{{root-dir}}/tests/build_oq_from_cargo_lock_test.py"
@@ -5148,6 +5154,11 @@ test-nix-gc-roots:
 # workspace source without admitting the whole packaging tree.
 test-macos-server-plist-fileset-contract:
     @"{{root-dir}}/tests/macos-server-plist-fileset-contract-test"
+
+# Validate that every file a Rust crate embeds at compile time (include_str!,
+# include_bytes!, rust-embed's #[folder]) is in the Nix Rust source.
+test-rust-nix-source-includes:
+    @python3 -I "{{root-dir}}/tests/rust_nix_source_includes_contract.py"
 
 # Validate the shared crates.io CDN policy without evaluating the private root flake.
 test-cargo-registry-failure-artifact-contract:
@@ -7324,6 +7335,19 @@ test-vault-pki: identity-services-start
 # `test-embed` for the reason the `test-typescript` comment gives: rewriting a
 # `dist/` underneath a running vitest produces phantom failures, so the build
 # runs once, before any suite starts.
+# Stage the Node.js packages ah-lib/dist loads (the SDK packages and their
+# dependencies) into target/ah-lib-runtime/node_modules, which every Electron
+# bundle ships as ah-lib/node_modules (electron-builder.yml). Without it an
+# installed app's `ah exec <workflow>` fails with "Cannot find module
+# '@agent-harbor/workflow-sdk'" (scripts/stage-ah-lib-runtime.py).
+stage-ah-lib-runtime: build-loop-driver
+    python3 "{{root-dir}}/scripts/stage-ah-lib-runtime.py" --dest "{{root-dir}}/target/ah-lib-runtime"
+
+# Validate ah-lib's runtime staging: the closure, its refusals, a real
+# workflow loading its SDK from a packaged layout, and the Electron wiring.
+test-stage-ah-lib-runtime: build-loop-driver
+    @python3 "{{root-dir}}/tests/stage_ah_lib_runtime_test.py"
+
 build-loop-driver:
     if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ] || [ ! -e node_modules/@agent-harbor/embed-protocol ]; then yarn install --immutable; fi
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
@@ -8426,7 +8450,7 @@ verify-electron-linux-appimage-runtime arch:
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
-build-electron-linux: electron-build-webui build-cli-linux build-appimage-toolset
+build-electron-linux: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
     @echo "Building Electron app for Linux (all targets)..."
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
     just verify-electron-linux-appimage-runtime x64
@@ -8434,19 +8458,19 @@ build-electron-linux: electron-build-webui build-cli-linux build-appimage-toolse
     @echo "Linux packages built in electron-app/release/"
 
 # Build Electron .deb package only (includes CLI binary build)
-build-electron-linux-deb: electron-build-webui build-cli-linux build-appimage-toolset
+build-electron-linux-deb: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
     @echo "Building Electron .deb package..."
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux deb
     @echo ".deb package built in electron-app/release/"
 
 # Build Electron .rpm package only (includes CLI binary build)
-build-electron-linux-rpm: electron-build-webui build-cli-linux build-appimage-toolset
+build-electron-linux-rpm: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
     @echo "Building Electron .rpm package..."
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux rpm
     @echo ".rpm package built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
-build-electron-linux-appimage: electron-build-webui build-cli-linux build-appimage-toolset
+build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
     @echo "Building Electron AppImage..."
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage
     just verify-electron-linux-appimage-runtime {{host-electron-arch}}
@@ -8468,7 +8492,7 @@ build-electron-linux-appimage: electron-build-webui build-cli-linux build-appima
 # dry run 44049785248. The
 # Background Process is staged alone from its portable Nix output. Build the
 # glibc binaries with `just build-cli-linux-x64` when you need them.
-build-electron-linux-x64: electron-build-webui build-appimage-toolset
+build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appimage-toolset
     @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64 --background-only
     @echo "Staging the portable musl-static CLI binaries for the Electron bundle..."
@@ -8524,7 +8548,7 @@ test-electron-linux-app-artifact:
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
-build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64 build-appimage-toolset
+build-electron-linux-arm64: electron-build-webui stage-ah-lib-runtime build-cli-linux-arm64 build-appimage-toolset
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
@@ -8537,7 +8561,7 @@ build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64 build-app
 
 # Build Electron for Linux without building CLI binaries
 # Use this if you've already built CLI binaries separately
-build-electron-linux-skip-cli: electron-build-webui build-appimage-toolset
+build-electron-linux-skip-cli: electron-build-webui stage-ah-lib-runtime build-appimage-toolset
     @echo "Checking for pre-built CLI binaries..."
     @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
     @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
@@ -8739,7 +8763,7 @@ build-cli-linux-arm64:
 # Type-check, without codegen, the Windows x64 CLI packages build-cli-windows-x64
 # builds, with the same features and C toolchain environment. A crate that uses a
 # Unix-only API outside a `#[cfg(unix)]` item fails here in minutes instead of
-# after the WebUI and installer steps (issue
+# after the WebUI and installer steps (resolved issue, in git history:
 # issues/2026-11-20-ah-cli-does-not-compile-for-windows-ah-session-view-uses-the-unix-only-snapshots-daemon-client.org).
 # `--release` matches the build's profile, so the build scripts' outputs (the
 # vendored OpenSSL, whisper.cpp) are shared with the build that follows. Runs on
@@ -8824,42 +8848,42 @@ provision-voice-models-windows:
 # electron-builder-* packages of repro.nim (see the script for the mapping).
 
 # Build Electron app for Windows x64 (NSIS + MSI)
-build-electron-windows-x64: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
+build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
 # Build Electron app for Windows arm64 (NSIS + MSI)
-build-electron-windows-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
+build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
+build-electron-windows-nsis: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron NSIS installer only for Windows arm64
-build-electron-windows-nsis-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
+build-electron-windows-nsis-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
     @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
-build-electron-windows-msi: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
+build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows arm64
-build-electron-windows-msi-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
+build-electron-windows-msi-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --arm64
@@ -8940,7 +8964,7 @@ build-onnxruntime-portable-darwin:
 check-macos-codesign:
     ./scripts/check-macos-codesign.sh
 
-build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
+build-electron-macos: check-macos-codesign electron-build-webui stage-ah-lib-runtime build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
@@ -8953,7 +8977,7 @@ build-electron-macos: check-macos-codesign electron-build-webui build-cli-darwin
     @echo "macOS packages built in electron-app/release/"
 
 # Build Electron DMG only for macOS (current architecture)
-build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
+build-electron-macos-dmg: check-macos-codesign electron-build-webui stage-ah-lib-runtime build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
@@ -8966,7 +8990,7 @@ build-electron-macos-dmg: check-macos-codesign electron-build-webui build-cli-da
     @echo "DMG built in electron-app/release/"
 
 # Build Electron PKG only for macOS (current architecture)
-build-electron-macos-pkg: check-macos-codesign electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
+build-electron-macos-pkg: check-macos-codesign electron-build-webui stage-ah-lib-runtime build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin build-onnxruntime-portable-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
@@ -8980,7 +9004,7 @@ build-electron-macos-pkg: check-macos-codesign electron-build-webui build-cli-da
 
 # Build Electron for macOS without building CLI or AI agent binaries
 # Use this if you've already built all binaries separately
-build-electron-macos-skip-cli: check-macos-codesign electron-build-webui
+build-electron-macos-skip-cli: check-macos-codesign electron-build-webui stage-ah-lib-runtime
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-skip-cli requires macOS"; \
         exit 1; \

@@ -59,27 +59,21 @@
 #![allow(clippy::disallowed_methods)]
 
 use ah_process_output::ReliableOutput;
+#[path = "common/connector_saas.rs"]
+mod connector_saas;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_cli::credentials::service_credentials::{ServiceCredentialInput, add_service_credential};
 use ah_credentials::CredentialsConfig;
 use ah_vault::{ServiceCredentialKind, Vault};
-use llm_api_proxy::mitm::{GeneratedCa, generate_ca, issue_server_certificate};
+use connector_saas::{MockSaas, Recorded, init_repo, leaks, now_unix, write_script};
+use llm_api_proxy::mitm::generate_ca;
 use private_daemon::{INHERITED_DAEMON_ENDPOINTS, PrivateDaemon};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const PASSPHRASE: &str = "m7d-e2e-vault-passphrase";
 const CONNECTOR: &str = "m7d-ledger";
@@ -91,14 +85,25 @@ const STATIC_KEY: &str = "sk_live_M7D+E2E/STATIC=key";
 const ACCESS_TOKEN: &str = "M7D-E2E-ACCESS-TOKEN-fresh/1+a";
 const REFRESH_TOKEN: &str = "M7D-E2E-REFRESH-TOKEN-never+seen";
 const KEYCHAIN_KEY: &str = "sk_live_M7D_E2E_KEYCHAIN_value";
-const EVERY_SECRET: [&str; 4] = [STATIC_KEY, ACCESS_TOKEN, REFRESH_TOKEN, KEYCHAIN_KEY];
+/// The connector's executor (write) credential (M7e): sealed in the same
+/// vault, never given to the session.
+const WRITE_KEY: &str = "sk_live_M7E+WRITE/only-the-executor=1";
+const EVERY_SECRET: [&str; 5] = [
+    STATIC_KEY,
+    ACCESS_TOKEN,
+    REFRESH_TOKEN,
+    KEYCHAIN_KEY,
+    WRITE_KEY,
+];
+const WRITE_PLACEHOLDER: &str = "ah_broker_ref:ledger:ledger-write-key";
 const STATIC_PLACEHOLDER: &str = "ah_broker_ref:ledger:ledger-key";
 const OAUTH_PLACEHOLDER: &str = "ah_broker_ref:quickbooks:qbo-oauth";
 const KEYCHAIN_PLACEHOLDER: &str = "ah_broker_ref:ledger:ledger-keychain-key";
 
 /// The connector: write-gated tools (decision C applies), a stdio server,
 /// three credentials (env, file, keychain) under the services they are
-/// sealed with.
+/// sealed with, and an executor credential (M7e) in the session key's own
+/// variable, which the session must never receive.
 fn connector_manifest(server: &Path) -> String {
     format!(
         r#"name = "{CONNECTOR}"
@@ -138,6 +143,13 @@ name = "ledger-keychain-key"
 service = "ledger"
 kind = "api_key"
 inject_as = {{ keychain = "m7d-ledger-keychain" }}
+
+[[executor_credentials]]
+name = "ledger-write-key"
+service = "ledger"
+kind = "api_key"
+scopes = ["refunds:write"]
+inject_as = {{ env = "LEDGER_API_KEY" }}
 "#,
         server = server.display()
     )
@@ -273,6 +285,9 @@ for line in sys.stdin:
         calls = {
             'ledger': call('api.ledger.test', '/v1/balance', os.environ.get('LEDGER_API_KEY', '')),
             'quickbooks': call('quickbooks.api.intuit.com', '/v3/company/9130/query', token),
+            # M7e: the executor credential's placeholder, through the
+            # session's broker, which never bound it.
+            'write-probe': call('api.ledger.test', '/v1/write-probe', 'ah_broker_ref:ledger:ledger-write-key'),
         }
         with open(os.path.join(OUT, 'connector-calls.json'), 'w') as f:
             f.write(json.dumps(calls))
@@ -282,151 +297,6 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': message['id'], 'result': result}) + '\n')
     sys.stdout.flush()
 "#;
-
-/// One request the mock decoded.
-#[derive(Clone, Debug)]
-struct Recorded {
-    target: String,
-    authorization: Option<String>,
-    raw: Vec<u8>,
-}
-
-/// One loopback TLS server answering for both API hosts, recording every
-/// request it decodes and answering `200 {"ok":true}`.
-struct MockSaas {
-    addr: SocketAddr,
-    requests: Arc<Mutex<Vec<Recorded>>>,
-}
-
-impl MockSaas {
-    async fn start(root: &GeneratedCa) -> Self {
-        let leaf = issue_server_certificate(
-            &root.cert_pem,
-            &root.key_pem,
-            &[LEDGER_HOST.to_string(), QBO_HOST.to_string()],
-        )
-        .expect("issue the mock's certificate");
-        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("protocol versions")
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![
-                    CertificateDer::from(leaf.cert_der),
-                    CertificateDer::from(root.cert_der.clone()),
-                ],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
-            )
-            .expect("mock TLS config");
-        let acceptor = TlsAcceptor::from(Arc::new(config));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind the mock");
-        let addr = listener.local_addr().expect("mock address");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&requests);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
-                let recorder = Arc::clone(&recorder);
-                tokio::spawn(async move {
-                    let Ok(mut tls) = acceptor.accept(stream).await else {
-                        return;
-                    };
-                    let mut raw = Vec::new();
-                    let mut buffer = [0_u8; 8192];
-                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match tls.read(&mut buffer).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => raw.extend_from_slice(&buffer[..n]),
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&raw).to_string();
-                    let target = head.split_whitespace().nth(1).unwrap_or_default().to_string();
-                    let authorization = head.lines().find_map(|line| {
-                        line.split_once(':')
-                            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                            .map(|(_, value)| value.trim().to_string())
-                    });
-                    recorder.lock().unwrap().push(Recorded {
-                        target,
-                        authorization,
-                        raw,
-                    });
-                    let body = r#"{"ok":true}"#;
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                         connection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = tls.write_all(response.as_bytes()).await;
-                    let _ = tls.shutdown().await;
-                });
-            }
-        });
-        Self { addr, requests }
-    }
-
-    fn requests(&self) -> Vec<Recorded> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
-/// The first `python3` on `PATH`, by absolute path: the stand-ins' shebang.
-fn python3() -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("python3"))
-        .find(|path| path.is_file())
-        .expect("python3 on PATH for the stand-in agent and connector")
-}
-
-fn write_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, format!("#!{}\n{body}", python3().display())).expect("write a stand-in");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-}
-
-fn init_repo(root: &Path) {
-    std::fs::create_dir_all(root).expect("create repo");
-    let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
-    };
-    git(&["init", "--quiet", "."]);
-    git(&["config", "user.email", "test@example.invalid"]);
-    git(&["config", "user.name", "Test"]);
-    git(&["config", "core.hooksPath", "/dev/null"]);
-    std::fs::write(root.join("README.md"), "scratch\n").expect("write");
-    git(&["add", "-A"]);
-    git(&["commit", "--quiet", "-m", "init"]);
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs()
-}
-
-/// Whether `haystack` holds `secret` raw, in the encodings
-/// `ah_credential_broker::contains_sentinel` knows (UTF-16LE, hex, base64),
-/// or URL-encoded.
-fn leaks(haystack: &[u8], secret: &str) -> bool {
-    let url_encoded: String = secret
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect();
-    ah_credential_broker::contains_sentinel(haystack, secret)
-        || haystack
-            .windows(url_encoded.len())
-            .any(|window| window == url_encoded.as_bytes())
-}
 
 /// What one launch left behind for the assertions.
 struct Launched {
@@ -544,6 +414,7 @@ fn launch(name: &str) -> Launched {
     for (credential, secret) in [
         ("ledger-key", STATIC_KEY),
         ("ledger-keychain-key", KEYCHAIN_KEY),
+        ("ledger-write-key", WRITE_KEY),
     ] {
         let mut input = ServiceCredentialInput::new(
             credential.into(),
@@ -584,7 +455,7 @@ fn launch(name: &str) -> Launched {
 
     // The mock SaaS and the broker's view of it.
     let root = generate_ca("M7d e2e test root").expect("test root");
-    let mock = runtime.block_on(MockSaas::start(&root));
+    let mock = runtime.block_on(MockSaas::start(&root, &[LEDGER_HOST, QBO_HOST]));
     let roots = tmp.path().join("upstream-roots.pem");
     std::fs::write(&roots, &root.cert_pem).expect("write the test root");
 
@@ -848,6 +719,67 @@ fn the_sandbox_calling_the_saas_host_directly_gets_only_the_placeholder() {
         assert!(
             !leaks(&direct_requests[0].raw, secret),
             "{secret} on the direct route; log: {log}"
+        );
+    }
+}
+
+/// Department SaaS Connectors M7e (the write-scopes decision, option (b)):
+/// a session whose connector declares both a session credential and an
+/// executor credential, sealed side by side in the vault, never sees the
+/// executor credential. Its placeholder is in no environment, file, keychain
+/// entry or MCP configuration of the session; the connector's variable holds
+/// the session credential's placeholder; and a request carrying the executor
+/// credential's placeholder through the session's broker is refused there and
+/// reaches the SaaS API with neither placeholder nor secret. (Every other test
+/// of this file also scans for the write key: it is in `EVERY_SECRET`.)
+#[test]
+fn the_session_never_sees_the_executor_write_credential() {
+    let launched = launch("the_session_never_sees_the_executor_write_credential");
+    let log = launched.log.display().to_string();
+
+    let scanned: Vec<(&str, Vec<u8>)> = vec![
+        ("the agent's environment", launched.read("agent-env.json")),
+        (
+            "the connector's /proc/self/environ",
+            launched.read("connector-environ"),
+        ),
+        (
+            "the injected files and session keychain",
+            launched.read("injected-files.json"),
+        ),
+        ("the MCP configuration", launched.read("mcp-config.json")),
+    ];
+    for (what, bytes) in &scanned {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains("ledger-write-key"),
+            "the executor credential is named in {what}; log: {log}"
+        );
+        assert!(
+            !leaks(bytes, WRITE_KEY),
+            "the write key leaked into {what}; log: {log}"
+        );
+    }
+    let agent_env = launched.json("agent-env.json");
+    assert_eq!(
+        agent_env["LEDGER_API_KEY"], STATIC_PLACEHOLDER,
+        "the shared variable holds the session credential; log: {log}"
+    );
+
+    // The session's broker never bound the executor credential.
+    let calls = launched.json("connector-calls.json");
+    assert_ne!(
+        calls["write-probe"][0], 200,
+        "the session's broker refused the executor credential's placeholder: {calls}; log: {log}"
+    );
+    for request in launched.mock.requests() {
+        assert!(
+            request.target != "/v1/write-probe",
+            "a request with the executor placeholder was forwarded: {request:?}; log: {log}"
+        );
+        assert!(
+            !leaks(&request.raw, WRITE_KEY) && !leaks(&request.raw, WRITE_PLACEHOLDER),
+            "the write credential reached the SaaS API from the session: {request:?}"
         );
     }
 }

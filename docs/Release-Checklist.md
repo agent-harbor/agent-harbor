@@ -62,9 +62,9 @@ Verify all required GitHub Secrets are configured (Settings > Secrets and variab
 
 **Nix/Build:**
 
-| Secret              | Description           | Verification           |
-| ------------------- | --------------------- | ---------------------- |
-| `CACHIX_AUTH_TOKEN` | Nix binary cache auth | Check Cachix dashboard |
+| Secret             | Description                         | Verification                   |
+| ------------------ | ----------------------------------- | ------------------------------ |
+| `ATTIC_PULL_TOKEN` | Nix binary cache (Attic) pull token | `setup-nix` steps authenticate |
 
 **macOS Code Signing:**
 
@@ -175,7 +175,7 @@ package and the amd64 Docker image.
 **build-linux failures:**
 
 - Check Nix build logs for dependency issues
-- Verify Cachix token is valid
+- Verify the Attic pull token is valid
 - Check disk space on runner
 
 **build-macos failures:**

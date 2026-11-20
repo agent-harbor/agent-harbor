@@ -393,6 +393,9 @@ pub struct SessionDeliveryStore<'a> {
     pool: &'a AnyPool,
     database: Option<&'a crate::Database>,
     org_id: Option<String>,
+    /// Run inside the transaction of every `session_events` insert the
+    /// journal makes ([`crate::SessionEventHook`]).
+    hook: Option<crate::SharedSessionEventHook>,
 }
 
 const SELECT_COLUMNS: &str = "operation_id, session_id, org_id, delivery_sequence, \
@@ -406,7 +409,16 @@ impl<'a> SessionDeliveryStore<'a> {
             pool,
             database: None,
             org_id: None,
+            hook: None,
         }
+    }
+
+    /// This store, running `hook` inside the transaction of every session
+    /// event it appends, as [`crate::SessionEventStore::with_hook`] does.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Option<crate::SharedSessionEventHook>) -> Self {
+        self.hook = hook;
+        self
     }
 
     /// Construct a request-scoped journal store. PostgreSQL operations use one
@@ -417,6 +429,7 @@ impl<'a> SessionDeliveryStore<'a> {
             pool: database.pool(),
             database: Some(database),
             org_id: Some(org_id.to_string()),
+            hook: None,
         }
     }
 
@@ -1959,6 +1972,18 @@ impl<'a> SessionDeliveryStore<'a> {
                         &now,
                     )
                     .await?;
+                    // A hook error drops `tx`, which rolls the insert back.
+                    crate::session_events::run_hook(
+                        self.hook.as_ref(),
+                        &mut tx,
+                        crate::AppendedSessionEvent {
+                            session_id,
+                            seq: next,
+                            kind: &event.kind,
+                            payload: Some(&event.payload),
+                        },
+                    )
+                    .await?;
                     tx.commit().await?;
                     return Ok(next);
                 }
@@ -2119,6 +2144,19 @@ impl<'a> SessionDeliveryStore<'a> {
                 &event.kind,
                 Some(&event.payload),
                 &now,
+            )
+            .await?;
+            // Inside the finalization's transaction: a hook error fails the
+            // finalization, and nothing of it is kept.
+            crate::session_events::run_hook(
+                self.hook.as_ref(),
+                &mut tx,
+                crate::AppendedSessionEvent {
+                    session_id: &operation.session_id,
+                    seq: next,
+                    kind: &event.kind,
+                    payload: Some(&event.payload),
+                },
             )
             .await?;
         }
