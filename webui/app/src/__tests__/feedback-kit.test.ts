@@ -195,6 +195,28 @@ describe('feedback-client.js: declarative fields', () => {
     const resize = page.sent.find(m => m.type === 'ah.feedback.resize');
     expect(typeof resize?.payload?.height).toBe('number');
   });
+
+  it('reports the content’s height, so the frame shrinks when the content does', async () => {
+    const page = open(form('<p id="tall">Hi</p>'));
+    await new Promise(done => setTimeout(done, 50));
+    const { body } = page.document;
+    const tall = page.document.getElementById('tall')!;
+    // jsdom lays nothing out: the boxes are stubbed. The document stays as tall
+    // as the frame (scrollHeight 900); the content shrinks from 900 to 300.
+    Object.defineProperty(page.document.documentElement, 'scrollHeight', { value: 900 });
+    let contentBottom = 900;
+    const rect = (bottom: number) => ({ bottom, top: 0, height: bottom }) as DOMRect;
+    body.getBoundingClientRect = () => rect(contentBottom);
+    tall.getBoundingClientRect = () => rect(contentBottom - 16);
+    const heights = () =>
+      page.sent.filter(m => m.type === 'ah.feedback.resize').map(m => m.payload?.height);
+    page.dom.window.eval('AhFeedback.resize()');
+    await page.flush();
+    contentBottom = 300;
+    page.dom.window.eval('AhFeedback.resize()');
+    await page.flush();
+    expect(heights().slice(-2)).toEqual([900, 300]);
+  });
 });
 
 describe('feedback-client.js: the parent', () => {

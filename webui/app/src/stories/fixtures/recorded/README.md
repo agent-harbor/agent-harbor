@@ -29,9 +29,12 @@ recording: `meta`, `wireEvents`, `feedEvents`, `ptyFrames`, `trafficList` and
 `just record-webui-fixtures <name>` once, under a lock so parallel workers do
 not race, and keeps the result in `target/webui-recordings/<name>-<key>/`
 (gitignored, with the run's log beside it). The key hashes the scenario file,
-`scripts/ahr-to-webui-fixtures.py`, `scripts/record-webui-fixtures.sh`, and the
-`--version` of `ah` and of the agent CLI, so a change to any of them records
-again. Later renders, story switches and test runs only read the cache.
+`scripts/ahr-to-webui-fixtures.py`, `scripts/record-webui-fixtures.sh`, the
+interactive driver (`tests/webui_recording.rs`) and the native-TUI runner it is
+built on (`src/native_tui_harness.rs`, both in
+`tests/e2e-tests/acp-client-runs-scenario/`), and the `--version` of `ah` and of
+the agent CLI, so a change to any of them records again. In Vitest's global
+setup a recording that fails fails only the tests that import it. Later renders, story switches and test runs only read the cache.
 
 A machine without the recorder's tools (`ah`, `codex` or `claude`, `curl`,
 `git`, `python3` with PyYAML) fails the import with a message naming the recipe and

@@ -255,16 +255,25 @@
 
   var lastHeight = 0;
   var resizeQueued = false;
+  // The content's own height, not the document's: the document is at least as
+  // tall as the frame, so measuring it would let the frame grow but never
+  // shrink. The body (height auto) and its in-flow children give the bottom of
+  // the content, whatever the frame's current height.
+  function marginBottom(el) {
+    return parseFloat(window.getComputedStyle(el).marginBottom) || 0;
+  }
   function measuredHeight() {
-    var doc = document.documentElement;
     var body = document.body;
-    return Math.ceil(
-      Math.max(
-        doc ? doc.scrollHeight : 0,
-        body ? body.scrollHeight : 0,
-        body ? body.getBoundingClientRect().bottom : 0,
-      ),
-    );
+    var doc = document.documentElement;
+    if (!body) return Math.ceil(doc ? doc.scrollHeight : 0);
+    var bottom = body.getBoundingClientRect().bottom + marginBottom(body);
+    for (var child = body.firstElementChild; child; child = child.nextElementSibling) {
+      var position = window.getComputedStyle(child).position;
+      if (position === 'fixed' || position === 'absolute') continue;
+      bottom = Math.max(bottom, child.getBoundingClientRect().bottom + marginBottom(child));
+    }
+    var scrolled = window.pageYOffset || (doc ? doc.scrollTop : 0) || 0;
+    return Math.ceil(bottom + scrolled);
   }
   function autoResize() {
     if (resizeQueued) return;

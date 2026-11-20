@@ -18,22 +18,31 @@ import { fileURLToPath } from 'node:url';
 const IMPORTED_SCENARIOS = ['codex_all_events', 'claude_code_all_events', 'webui_feed_coverage'];
 
 /**
- * Records each scenario not recorded yet. A scenario whose tool is missing
- * (one agent's CLI) is skipped, not the ones after it: its import reports
- * the tool, and the others are still recorded here.
+ * Records each scenario not recorded yet. A scenario that cannot be recorded
+ * fails alone, not the run: a missing tool is left to its import, which names
+ * the recipe and the tool; a failed recording is reported here, and its
+ * imports fail with the same error (the cache does not run it again in this
+ * process), while the other scenarios are still recorded and their tests run.
+ * Returns the scenarios that failed.
  */
 export async function recordScenarios(
   cache: Pick<RecordingCache, 'isRecorded' | 'ensure'>,
   names: readonly string[],
-): Promise<void> {
+  report: (message: string) => void = message => console.error(message),
+): Promise<string[]> {
+  const failed: string[] = [];
   for (const name of names) {
     try {
       if (!cache.isRecorded(name)) await cache.ensure(name);
     } catch (error) {
       if (error instanceof MissingToolError) continue;
-      throw error;
+      failed.push(name);
+      report(
+        `ah-recording: ${name} was not recorded; only the tests that import it fail. ${(error as Error).message}`,
+      );
     }
   }
+  return failed;
 }
 
 export default async function setup(): Promise<void> {

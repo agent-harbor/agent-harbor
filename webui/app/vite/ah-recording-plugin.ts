@@ -19,7 +19,7 @@
  * in `target/webui-recordings/<key>/` (gitignored). The key hashes the
  * scenario file, the exporter (scripts/ahr-to-webui-fixtures.py), the recorder
  * script, the interactive driver (the native-TUI runner's `webui_recording`
- * test) and the versions of `ah` and of the agent CLI, so editing any of them
+ * test, and the runner's `native_tui_harness.rs` it drives the PTY with) and the versions of `ah` and of the agent CLI, so editing any of them
  * records again; a recording made before the interactive driver is never
  * reused. A missing tool fails the import with a message naming the
  * recipe and the tool; nothing ever falls back to stale or hand-written data.
@@ -56,6 +56,8 @@ const RECORDER = 'scripts/record-webui-fixtures.sh';
 const EXPORTER = 'scripts/ahr-to-webui-fixtures.py';
 /** The interactive session's driver, on the repository's native-TUI runner. */
 const DRIVER = 'tests/e2e-tests/acp-client-runs-scenario/tests/webui_recording.rs';
+/** The native-TUI runner the driver is built on (its PTY, input and quit handling). */
+const HARNESS = 'tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs';
 
 /** The files of a recording, by the bundle field each fills. */
 export const RECORDING_FILES = {
@@ -127,6 +129,19 @@ export interface RecordingCache {
 
 /** A tool the recorder needs is not installed. */
 export class MissingToolError extends Error {}
+
+/**
+ * The recordings that failed in this process, by key, with their error: kept in
+ * the environment, which Vitest's global setup and the plugin share.
+ */
+const FAILED_ENV = 'AH_RECORDING_FAILED';
+function failures(env: NodeJS.ProcessEnv): Record<string, string> {
+  try {
+    return JSON.parse(env[FAILED_ENV] ?? '{}') as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
 
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
 
@@ -233,6 +248,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     join(repoRoot, EXPORTER),
     join(repoRoot, RECORDER),
     join(repoRoot, DRIVER),
+    join(repoRoot, HARNESS),
   ];
 
   const key = (name: string): string => {
@@ -322,6 +338,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
         const id = key(name);
         const dir = join(cacheRoot, id);
         if (complete(dir)) return dir;
+        // A recording that already failed in this process (Vitest's global
+        // setup) is not run again by each import: they fail with its error.
+        const failed = failures(env)[id];
+        if (failed) throw new Error(failed);
         mkdirSync(cacheRoot, { recursive: true });
         const release = await lock(join(cacheRoot, `${id}.lock`), () => complete(dir));
         if (!release) return dir;
@@ -331,7 +351,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
           rmSync(tmp, { recursive: true, force: true });
           mkdirSync(tmp, { recursive: true });
           try {
-            await record(name, tmp, join(cacheRoot, `${id}.log`));
+            await record(name, tmp, join(cacheRoot, `${id}.log`)).catch((error: Error) => {
+              env[FAILED_ENV] = JSON.stringify({ ...failures(env), [id]: error.message });
+              throw error;
+            });
             for (const file of Object.values(RECORDING_FILES)) {
               if (!existsSync(join(tmp, file))) {
                 throw new Error(

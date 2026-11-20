@@ -26,6 +26,7 @@ import {
 import { recordScenarios } from '../../../../../vite/ah-recording-global-setup';
 
 const DRIVER_DIR = 'tests/e2e-tests/acp-client-runs-scenario/tests';
+const HARNESS = 'tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs';
 const SCENARIO = 'tests/scenarios/webui-state/demo.yaml';
 
 let root: string;
@@ -47,6 +48,8 @@ beforeEach(() => {
   writeFileSync(join(root, 'scripts/ahr-to-webui-fixtures.py'), '# exporter v1\n');
   mkdirSync(join(root, DRIVER_DIR), { recursive: true });
   writeFileSync(join(root, DRIVER_DIR, 'webui_recording.rs'), '// driver v1\n');
+  mkdirSync(join(root, 'tests/e2e-tests/acp-client-runs-scenario/src'), { recursive: true });
+  writeFileSync(join(root, HARNESS), '// harness v1\n');
   writeFileSync(join(root, SCENARIO), 'name: demo\n');
   for (const name of ['ah', 'codex', 'cargo', 'curl', 'git', 'python3']) tool(name);
 });
@@ -124,7 +127,7 @@ describe('wta_areq13 the ah-recording cache', () => {
     expect(spawn).toHaveBeenCalledTimes(1);
   });
 
-  it('editing the scenario, the exporter, the recorder or its driver changes the key', async () => {
+  it('editing the scenario, the exporter, the recorder, its driver or the runner changes the key', async () => {
     const spawn = fakeSpawn();
     const { cache: recordings } = cache(spawn);
     const keys = [recordings.key('demo')];
@@ -138,7 +141,10 @@ describe('wta_areq13 the ah-recording cache', () => {
     // The interactive driver (the native-TUI runner's webui_recording test).
     writeFileSync(join(root, DRIVER_DIR, 'webui_recording.rs'), '// driver v2\n');
     keys.push(recordings.key('demo'));
-    expect(new Set(keys).size).toBe(5);
+    // The native-TUI runner the driver is built on.
+    writeFileSync(join(root, HARNESS), '// harness v2\n');
+    keys.push(recordings.key('demo'));
+    expect(new Set(keys).size).toBe(6);
     // The edited scenario is recorded again.
     await recordings.ensure('demo');
     expect(spawn).toHaveBeenCalledTimes(1);
@@ -249,11 +255,38 @@ describe("Vitest's global setup", () => {
     expect(ensured).toEqual(['claude']);
   });
 
-  it('any other failure fails the run', async () => {
+  it('a failed recording fails only its own scenario, and the run goes on', async () => {
+    const ensured: string[] = [];
+    const reports: string[] = [];
     const recordings = {
       isRecorded: () => false,
-      ensure: () => Promise.reject(new Error('the recorder exited 1')),
+      ensure: (name: string) => {
+        if (name === 'broken') return Promise.reject(new Error('the recorder exited 1'));
+        ensured.push(name);
+        return Promise.resolve(name);
+      },
     };
-    await expect(recordScenarios(recordings, ['claude'])).rejects.toThrow(/exited 1/);
+    const failed = await recordScenarios(recordings, ['broken', 'claude'], m => reports.push(m));
+    expect(failed).toEqual(['broken']);
+    expect(ensured).toEqual(['claude']);
+    expect(reports.join('\n')).toMatch(/broken was not recorded.*exited 1/);
+  });
+
+  it("a recording that failed is not run again by the scenario's import in the same process", async () => {
+    const spawn = vi.fn(() => {
+      const child = new EventEmitter();
+      setTimeout(() => child.emit('close', 1), 1);
+      return child as unknown as ReturnType<NonNullable<RecordingCacheOptions['spawn']>>;
+    });
+    const exec = (command: string, args: readonly string[]) =>
+      args[0] === '--list' ? `demo\tcodex\t${SCENARIO}\n` : `${command.split('/').pop()} 1.0\n`;
+    // The global setup's cache and the plugin's, in one process (one environment).
+    const env: NodeJS.ProcessEnv = { PATH: bin };
+    const [setupCache, pluginCache] = [0, 1].map(() =>
+      createRecordingCache({ repoRoot: root, env, exec, spawn }),
+    );
+    await expect(setupCache!.ensure('demo')).rejects.toThrow(/exited 1/);
+    await expect(pluginCache!.ensure('demo')).rejects.toThrow(/exited 1/);
+    expect(spawn).toHaveBeenCalledTimes(1);
   });
 });
