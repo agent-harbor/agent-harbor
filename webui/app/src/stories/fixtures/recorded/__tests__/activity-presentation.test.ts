@@ -194,3 +194,31 @@ describe('afp_areq3b a sub-agent of the recordings is one row', () => {
     });
   }
 });
+
+describe('afp_areq2 the refused calls of the recordings are hidden', () => {
+  for (const recording of RECORDED_FIXTURES) {
+    const events = recordedEventsWithFileEdits(recording) as unknown as Array<
+      Record<string, unknown>
+    >;
+    const refused = events
+      .map((event, index) => ({ event, index }))
+      .filter(({ event }) => /^\s*unsupported call:/.test(String(event['tool_output'] ?? '')));
+    if (refused.length === 0) continue;
+    it(`${recording.meta.name}: "unsupported call: …" takes no row below level 3`, () => {
+      for (const level of [0, 1, 2] as Verbosity[]) {
+        const rows = presentActivity(events, level, { live: false });
+        const visible = allRows(rows).filter(
+          row => row.kind !== 'hidden' && row.kind !== 'technical',
+        );
+        for (const row of visible) {
+          expect(`${row.title} ${row.detail} ${row.text ?? ''}`).not.toContain('unsupported call');
+        }
+        // Each is reachable: in a hidden run's members (AFP-AREQ1).
+        const hidden = allRows(rows)
+          .filter(row => row.kind === 'technical')
+          .flatMap(row => row.events);
+        for (const { index } of refused) expect(hidden).toContain(index);
+      }
+    });
+  }
+});

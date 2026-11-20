@@ -5,8 +5,10 @@
     "for every UI. The WebUI's presentActivity (webui/shared/src/lib/",
     "activity-presentation.ts) and the TUI's Agent Activity view (crates/ah-tui/",
     "src/activity_presentation.rs) read this file and apply it the same way:",
-    "1. Classify each event. A `type` in `technical` is technical. `user_input` is",
-    "   `user`; a `thought` that names a `reasoning` (or a `thinking`) is `thought`,",
+    "1. Classify each event. A `type` in `technical` is technical, and so is a",
+    "   tool call whose output matches `technicalOutputs` (a call the agent's",
+    "   own harness refused, `unsupported call: send_message`: noise, not work).",
+    "   `user_input` is `user`; a `thought` that names a `reasoning` (or a `thinking`) is `thought`,",
     "   one that does not is the agent's `message`; `agent_question` is `question`.",
     "   A tool event (`tool_use`, `tool_result`, `tool_execution`) is classified by",
     "   its tool name in `tools` (case-insensitive); a `shell` tool is classified",
@@ -73,6 +75,7 @@
     "snapshot",
     "relay"
   ],
+  "technicalOutputs": ["^\\s*unsupported call:"],
   "types": {
     "file_read": "read",
     "file_edit": "edit",

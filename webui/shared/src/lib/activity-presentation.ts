@@ -46,6 +46,7 @@ interface PresentationTable {
   levels: LevelRule[];
   markersFrom: Verbosity;
   technical: string[];
+  technicalOutputs?: string[];
   types: Record<string, ActivityCategory>;
   tools: Record<'read' | 'search' | 'edit' | 'shell' | 'subagent', string[]>;
   commands: Array<{ category: ActivityCategory; match: string }>;
@@ -87,6 +88,7 @@ interface SubagentRules {
 
 const table = JSON.parse(tableText) as PresentationTable;
 const technicalTypes = new Set(table.technical);
+const technicalOutputs = (table.technicalOutputs ?? []).map(source => new RegExp(source, 'm'));
 const toolCategory = new Map<string, ActivityCategory | 'shell'>();
 for (const [category, names] of Object.entries(table.tools)) {
   for (const name of names) toolCategory.set(name, category as ActivityCategory | 'shell');
@@ -456,6 +458,16 @@ function buildFacts(events: readonly AnyEvent[]): Fact[] {
     facts.push(fact);
   });
 
+  // A call whose output says the agent's harness refused it is noise, not
+  // work (AFP-AREQ2): technical, hidden with the other technical events.
+  if (technicalOutputs.length) {
+    for (const fact of facts) {
+      if (!fact.callId || fact.category === 'technical') continue;
+      const output = outputOf(fact, events);
+      if (output && technicalOutputs.some(re => re.test(output))) fact.category = 'technical';
+    }
+  }
+
   // A file_edit or diff no earlier call took: the edit call of its path just
   // after it (the feed's record can precede the call's), else the nearest edit
   // call that names no path (a script that writes the file).
@@ -634,7 +646,11 @@ function mergeSubagents(facts: Fact[], events: readonly AnyEvent[], rules: Subag
           );
         if (target) target.subagent!.promptTaken = true;
       }
-    } else if (fact.callId && compiled.control.has((fact.tool ?? '').toLowerCase())) {
+    } else if (
+      fact.callId &&
+      fact.category !== 'technical' &&
+      compiled.control.has((fact.tool ?? '').toLowerCase())
+    ) {
       // A call that waits for, messages or stops a sub-agent: the one it names, else the latest.
       const use = fact.events.map(e => events[e]!).find(e => str(e.type) === 'tool_use') ?? first;
       const args = toolArgs(use);
@@ -815,7 +831,10 @@ function factRow(
     describeSubagent(row, fact, events, level, failed, live);
     return row;
   }
-  if (isToolEvent(type) || (TOOL_CATEGORIES.has(fact.category) && fact.callId)) {
+  if (
+    fact.category !== 'technical' &&
+    (isToolEvent(type) || (TOOL_CATEGORIES.has(fact.category) && fact.callId))
+  ) {
     const call = describeCall(fact, events, failed, runningCall);
     row.title = call.title;
     row.detail = call.detail;
@@ -858,7 +877,7 @@ function factRow(
       row.title = `Agent(${str(first['subAgentId']) || str(first['description']) || type})`;
       break;
     case 'technical':
-      row.title = technicalTitle(first);
+      row.title = technicalTitle(first, fact, events);
       row.clampLines = level.outputLines;
       break;
     default:
@@ -912,8 +931,14 @@ function describeSubagent(
   row.detail = rules.done.replace('{parts}', parts.join(' · '));
 }
 
-function technicalTitle(event: AnyEvent): string {
+function technicalTitle(event: AnyEvent, fact?: Fact, events?: readonly AnyEvent[]): string {
   const type = str(event.type);
+  // A refused call: `send_message · unsupported call: send_message`.
+  if (fact?.callId && events && isToolEvent(type)) {
+    const output = firstLine(outputOf(fact, events));
+    const tool = fact.tool || toolName(event) || type;
+    return output ? `${tool} · ${output}` : tool;
+  }
   const label =
     str(event['kind']) ||
     str(event['name']) ||

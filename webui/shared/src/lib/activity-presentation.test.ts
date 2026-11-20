@@ -376,3 +376,32 @@ describe('afp_areq3b a sub-agent is one row', () => {
     expect(presentActivity(events, 1, { live: false })[0]!.detail).toBe('Launched');
   });
 });
+
+describe('afp_areq2 a call the harness refused is technical', () => {
+  it('`unsupported call: …` is hidden, reachable from the row before it', () => {
+    const events = [
+      user('Notify the parent.'),
+      ...call(
+        'n',
+        'send_message',
+        { target: '/root', message: 'done' },
+        'unsupported call: send_message',
+        {
+          exit_code: 4294967295,
+        },
+      ),
+      message('Done.'),
+    ];
+    const rows = presentActivity(events, 1);
+    expect(rows.map(row => row.kind)).toEqual(['event', 'hidden', 'event']);
+    expect(rows[1]!.marker).toBe(false);
+    expect(hiddenAfter(rows, 0)?.members[0]!.title).toBe(
+      'send_message · unsupported call: send_message',
+    );
+    expect(rows.some(row => row.state === 'failed')).toBe(false);
+    // Level 3 shows it as a quiet row.
+    const everything = presentActivity(events, 3);
+    expect(everything[1]!.kind).toBe('technical');
+    expect(allEvents(rows)).toEqual(events.map((_, i) => i));
+  });
+});
