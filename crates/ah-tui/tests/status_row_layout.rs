@@ -82,7 +82,6 @@ const MIB: u64 = 1024 * 1024;
 const HALTS: &str = "3 halts prevented";
 const HALTS_COMPACT: &str = "3 halts";
 const CHANGES: &str = "5 changes recorded \u{00B7} 412 MB";
-const CHANGES_COMPACT: &str = "5 changes \u{00B7} 412 MB";
 const CHANGES_NO_DISK: &str = "5 changes";
 const CONTEXT: &str = "30% ctx";
 /// The cost of the fixture's one request (60,000 uncached input tokens of
@@ -92,8 +91,9 @@ const COST: &str = "$0.18";
 const RATE: &str = "$0.00/h";
 const CAPTION: &str = "Ctrl+6 then key";
 const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
-/// The model of the fixture's request (the `model` widget, SVSB-AREQ14).
-const MODEL: &str = "claude-sonnet-4-5";
+/// The model of the fixture's request (`claude-sonnet-4-5`) as the `model`
+/// widget names it (SVSB-AREQ14, assets/model-names.json).
+const MODEL: &str = "Sonnet 4.5";
 
 /// The terminal-mode double of the switch: the live recorder never changes
 /// modes, and these tests never toggle.
@@ -377,7 +377,15 @@ fn native_live_row_at_80_120_and_202_columns() {
                         &indicators(HALTS_COMPACT),
                         &live_right("AH TUI", CAPTION_SHORT),
                     ),
-                    (false, _) => expected_row(width, inset, "", &indicators(HALTS_COMPACT), ""),
+                    // The model's name ("Sonnet 4.5") leaves room at 80 for
+                    // All shortcuts and the caption without the changes.
+                    (false, _) => expected_row(
+                        width,
+                        inset,
+                        HELP,
+                        &indicators(HALTS_COMPACT),
+                        CAPTION_SHORT,
+                    ),
                 };
                 assert_eq!(row, expected, "{agent:?}, {snapshots:?}, {width} columns");
 
@@ -495,10 +503,10 @@ fn native_live_row_narrows_in_the_specified_order() {
 /// The post-record viewer's row, `{help} {spacer} {model} … {spacer} {tools}
 /// {switch} {leader}`: All shortcuts by its own key (the viewer has no
 /// leader), the indicators centred and the switch affordance right, in the
-/// gutter of the session's agent (§ Gutters). At 120 columns the switch and
-/// the halts and changes take their short forms; at 80, without snapshots,
-/// the switch (tier 2, contextual) drops before All shortcuts (tier 2,
-/// global).
+/// gutter of the session's agent (§ Gutters). The model reads by its name
+/// ("Sonnet 4.5"), so at 120 columns only the switch takes its short form,
+/// and at 80, without snapshots, the short switch still fits beside All
+/// shortcuts with the halts compact.
 #[test]
 fn post_record_viewer_row_keeps_the_switch_affordance() {
     let mut log = TestLog::new("post_record_viewer_row_keeps_the_switch_affordance");
@@ -517,11 +525,13 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
                     "F4 Switch to AH TUI",
                 )
             } else {
+                // The model's name ("Sonnet 4.5") leaves room at 120 for the
+                // halts and the changes in full; the switch is short.
                 expected_row(
                     width,
                     inset,
                     HELP,
-                    &indicators(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
+                    &indicators(&sep(HALTS, CHANGES)),
                     "AH TUI",
                 )
             };
@@ -533,7 +543,7 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
         log.line(format!("{agent:?} 80, no snapshots: {row:?}"));
         assert_eq!(
             row,
-            expected_row(80, inset, HELP, &indicators(HALTS_COMPACT), ""),
+            expected_row(80, inset, HELP, &indicators(HALTS_COMPACT), "AH TUI"),
             "{agent:?}, without snapshots"
         );
     }
@@ -551,11 +561,7 @@ fn activity_view_row_keeps_the_switch_affordance_and_the_default_gutter() {
             indicators(&sep(HALTS, CHANGES)),
             "F4 Switch to Claude TUI",
         ),
-        (
-            120,
-            indicators(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
-            "Claude TUI",
-        ),
+        (120, indicators(&sep(HALTS, CHANGES)), "Claude TUI"),
     ] {
         let mut session = post_record_session(
             width,
