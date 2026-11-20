@@ -1974,6 +1974,11 @@ pub fn build_session_viewer_shortcuts(
         "Navigation",
     );
     push(
+        key_of(Op::CycleVerbosity),
+        "Activity verbosity (cycle)",
+        "Navigation",
+    );
+    push(
         "Alt+\u{2191}\u{2193}".to_string(),
         "Select activity card",
         "Navigation",

@@ -814,6 +814,46 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
 /// plausible clock reading).
 const UNKNOWN_TIME: &str = "--:--";
 
+/// A collapsed group's card: `READ 4 FILES` and its subjects, or a turn's
+/// summary (`WORKED`, `read 6 files · ran 4 commands`), in the patterns of
+/// AFP-AREQ5 (the state in the colour, the expand hint on the card).
+fn format_group_card(
+    group: &crate::view_model::activity_presentation::GroupRow,
+    theme: &Theme,
+) -> Card {
+    let state = if group.failed > 0 {
+        theme.error
+    } else if group.running {
+        theme.primary
+    } else {
+        theme.success
+    };
+    let mut first = ContentLine::plain(String::new());
+    first.spans = vec![
+        ("\u{25cf} ".to_string(), Some(Style::default().fg(state))),
+        (group.detail.clone(), Some(Style::default().fg(theme.text))),
+    ];
+    let hint = if group.failed > 0 && !group.summary {
+        format!("{} failed \u{b7} Enter expands", group.failed)
+    } else {
+        format!("{} rows \u{b7} Enter expands", group.members.len())
+    };
+    let lines = vec![
+        first,
+        ContentLine::styled(hint, Style::default().fg(theme.muted)),
+    ];
+    Card {
+        title_box: Some(TitleBox {
+            label: group.title.to_uppercase().into(),
+        }),
+        control_box: ControlBox {
+            segments: vec!["\u{25b8}".into()],
+            focused_segment: None,
+        },
+        content_area: ContentArea { lines },
+    }
+}
+
 fn format_activity_row(
     row: &AgentActivityRow,
     theme: &Theme,
@@ -1555,6 +1595,15 @@ pub fn render_agent_session(
         ),
         Span::raw("  "),
         Span::styled(vm.title(), Style::default().fg(theme.muted)),
+        Span::raw("  "),
+        // The verbosity (AFP-AREQ4), which `keys:cycle-verbosity` cycles.
+        Span::styled(
+            format!(
+                "\u{b7} {}",
+                crate::view_model::activity_presentation::level_name(vm.verbosity())
+            ),
+            Style::default().fg(theme.muted),
+        ),
     ]))
     .style(Style::default().bg(theme.bg));
     frame.render_widget(header, layout[0]);
@@ -1587,7 +1636,11 @@ pub fn render_agent_session(
             row,
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
-        let data = format_activity_row(row, theme, dimmed, render_now);
+        // A collapsed run (AFP-AREQ3) or turn (level 0) is one card.
+        let data = match vm.collapsed_group_at(*idx) {
+            Some(group) => format_group_card(&group, theme),
+            None => format_activity_row(row, theme, dimmed, render_now),
+        };
         let height = card_height(&data);
         // Check if this card fits (including 1px gap)
         let needed = if card_data.is_empty() {

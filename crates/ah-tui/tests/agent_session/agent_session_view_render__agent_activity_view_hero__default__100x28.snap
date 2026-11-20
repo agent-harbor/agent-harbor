@@ -3,7 +3,7 @@ source: crates/ah-tui/tests/agent_session_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  hero-session                                                                       ║
+║ Agent Activity  hero-session  · Default                                                            ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║

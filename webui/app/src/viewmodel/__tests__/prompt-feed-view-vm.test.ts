@@ -146,7 +146,9 @@ describe('test_prompt_feed_store_single_user_prominence', () => {
     // Facets are derived from the in-scope items only.
     expect(view.facets.projects.map(p => p.value)).toEqual(['proj-cli', 'proj-web']);
     expect(view.facets.agents.map(a => a.value)).toEqual(['claude-code', 'codex']);
-    expect(view.facets.models.map(m => m.value)).toEqual(['claude-opus', 'gpt-4o']);
+    // By the name shown ("GPT-4o", "Opus"), the id the value.
+    expect(view.facets.models.map(m => m.value)).toEqual(['gpt-4o', 'claude-opus']);
+    expect(view.facets.models.map(m => m.label)).toEqual(['GPT-4o', 'Opus']);
 
     // Filter by project.
     expect(filterPromptFeed(view, { projectId: 'proj-cli' }).map(i => i.id)).toEqual(['m-3']);

@@ -545,6 +545,7 @@ export function generateCardAriaLabel(
 ): string {
   const typeLabels: Record<string, string> = {
     thought: 'Agent thinking',
+    message: 'Agent message',
     ran: 'Command execution',
     edited: 'File edited',
     read: 'File read',
