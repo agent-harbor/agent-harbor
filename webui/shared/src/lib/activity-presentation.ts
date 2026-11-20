@@ -50,6 +50,7 @@ interface PresentationTable {
   tools: Record<'read' | 'search' | 'edit' | 'shell' | 'subagent', string[]>;
   commands: Array<{ category: ActivityCategory; match: string }>;
   merge: Array<{ rule: string; by: string; windowMs?: number }>;
+  subagents?: SubagentRules;
   commandPaths: Array<{ match: string; decode?: 'base64' }>;
   outputPreamble: string[];
   failure: { statuses: string[]; noExitCode: number; outputPatterns: string[] };
@@ -59,6 +60,29 @@ interface PresentationTable {
     titles: Record<string, string>;
     summary: { title: string; parts: Record<string, string> };
   };
+}
+
+/** How a sub-agent's events are told and merged into its call (AREQ3b). */
+interface SubagentRules {
+  idFromOutput: string[];
+  nameArgs: string[];
+  promptArgs: string[];
+  windowMs: number;
+  completions: Array<{
+    type: string;
+    match: string;
+    by: 'agentId' | 'callId';
+    id?: string;
+    result?: string;
+    status?: string;
+    toolUses?: string;
+    tokens?: string;
+    durationMs?: string;
+  }>;
+  control: string[];
+  controlTargetArgs: string[];
+  done: string;
+  parts: { toolUses: string; tokens: string; duration: string };
 }
 
 const table = JSON.parse(tableText) as PresentationTable;
@@ -324,6 +348,23 @@ interface Fact {
   command?: string;
   path?: string;
   tool?: string;
+  /** A sub-agent's call: what its own and its reports' events tell (AREQ3b). */
+  subagent?: SubagentFacts;
+}
+
+interface SubagentFacts {
+  name: string;
+  agentId: string;
+  prompt: string;
+  promptTaken?: boolean;
+  /** The sub-agent's final report, once a completion named it. */
+  result?: string;
+  status?: string;
+  toolUses?: number;
+  tokens?: number;
+  durationMs?: number;
+  /** When the completion arrived. */
+  doneAt?: number;
 }
 
 const sameFile = (a: string, b: string) =>
@@ -472,7 +513,162 @@ function buildFacts(events: readonly AnyEvent[]): Fact[] {
       }
     }
   }
+  if (table.subagents) mergeSubagents(facts, events, table.subagents);
   return facts;
+}
+
+const compiledSubagents = table.subagents
+  ? {
+      ids: table.subagents.idFromOutput.map(source => new RegExp(source)),
+      completions: table.subagents.completions.map(rule => ({
+        ...rule,
+        re: new RegExp(rule.match),
+        idRe: rule.id ? new RegExp(rule.id) : undefined,
+        resultRe: rule.result ? new RegExp(rule.result) : undefined,
+        statusRe: rule.status ? new RegExp(rule.status) : undefined,
+        toolUsesRe: rule.toolUses ? new RegExp(rule.toolUses) : undefined,
+        tokensRe: rule.tokens ? new RegExp(rule.tokens) : undefined,
+        durationRe: rule.durationMs ? new RegExp(rule.durationMs) : undefined,
+      })),
+      control: new Set(table.subagents.control.map(name => name.toLowerCase())),
+    }
+  : undefined;
+
+const normText = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/** The text of a message or a user's input. */
+function textOf(event: AnyEvent): string {
+  return str(event['thought']) || str(event['text']) || str(event['content']);
+}
+
+/**
+ * A sub-agent is one row (AREQ3b): its call, the prompt the sub-agent was
+ * started with (the agent's session records it as the sub-agent's user
+ * input), the completion the parent was told (`Sub-agent <id> completed: …`,
+ * a `<task-notification>`), the sub-agent's own final message when it says
+ * the same, and the calls that wait for, message or stop it.
+ */
+function mergeSubagents(facts: Fact[], events: readonly AnyEvent[], rules: SubagentRules): void {
+  const compiled = compiledSubagents!;
+  const spawns: Fact[] = [];
+  for (const fact of facts) {
+    if (fact.category !== 'subagent' || !fact.callId) continue;
+    const use = fact.events.map(i => events[i]!).find(e => str(e.type) === 'tool_use');
+    const args = use ? toolArgs(use) : {};
+    const pick = (names: string[]) =>
+      names.map(name => args[name]).find((v): v is string => typeof v === 'string' && !!v.trim());
+    let agentId = '';
+    for (const index of fact.events) {
+      const output = str(events[index]!['tool_output']) || str(events[index]!['output']);
+      for (const re of compiled.ids) {
+        agentId = re.exec(output)?.[1] ?? '';
+        if (agentId) break;
+      }
+      if (agentId) break;
+    }
+    fact.subagent = {
+      name: (pick(rules.nameArgs) ?? '').trim(),
+      agentId,
+      prompt: normText(pick(rules.promptArgs) ?? ''),
+    };
+    spawns.push(fact);
+  }
+  if (spawns.length === 0) return;
+
+  const absorb = (into: Fact, fact: Fact) => {
+    into.events = [...into.events, ...fact.events].sort((a, b) => a - b);
+    into.end = Math.max(into.end, fact.end);
+  };
+  const byId = (by: 'agentId' | 'callId', id: string) =>
+    spawns.find(spawn => (by === 'callId' ? spawn.callId : spawn.subagent!.agentId) === id);
+  const number = (re: RegExp | undefined, text: string) => {
+    const found = re?.exec(text)?.[1];
+    return found === undefined ? undefined : Number(found);
+  };
+
+  for (let i = 0; i < facts.length; i++) {
+    const fact = facts[i]!;
+    if (fact.subagent) continue;
+    const first = events[fact.events[0]!]!;
+    const type = str(first.type);
+    let target: Fact | undefined;
+
+    if ((fact.category === 'user' || fact.category === 'message') && fact.events.length === 1) {
+      const text = textOf(first);
+      // A completion the parent was told.
+      for (const rule of compiled.completions) {
+        if (rule.type !== type) continue;
+        const match = rule.re.exec(text);
+        if (!match) continue;
+        const id = (rule.idRe ? rule.idRe.exec(text)?.[1] : match[1]) ?? '';
+        target = id ? byId(rule.by, id.trim()) : undefined;
+        if (!target) continue;
+        const sub = target.subagent!;
+        const result = rule.resultRe
+          ? (rule.resultRe.exec(text)?.[1] ?? '')
+          : text.slice(match[0].length);
+        sub.result = result.trim();
+        const status = rule.statusRe?.exec(text)?.[1];
+        if (status) sub.status = status.trim();
+        const toolUses = number(rule.toolUsesRe, text);
+        if (toolUses !== undefined) sub.toolUses = toolUses;
+        const tokens = number(rule.tokensRe, text);
+        if (tokens !== undefined) sub.tokens = tokens;
+        const durationMs = number(rule.durationRe, text);
+        if (durationMs !== undefined) sub.durationMs = durationMs;
+        sub.doneAt = fact.start;
+        break;
+      }
+      // The prompt the sub-agent was started with, as its first input.
+      if (!target && fact.category === 'user') {
+        const said = normText(text);
+        target = [...spawns]
+          .reverse()
+          .find(
+            spawn =>
+              !spawn.subagent!.promptTaken &&
+              spawn.subagent!.prompt !== '' &&
+              spawn.subagent!.prompt === said &&
+              fact.start >= spawn.start &&
+              fact.start - spawn.start <= rules.windowMs,
+          );
+        if (target) target.subagent!.promptTaken = true;
+      }
+    } else if (fact.callId && compiled.control.has((fact.tool ?? '').toLowerCase())) {
+      // A call that waits for, messages or stops a sub-agent: the one it names, else the latest.
+      const use = fact.events.map(e => events[e]!).find(e => str(e.type) === 'tool_use') ?? first;
+      const args = toolArgs(use);
+      const named = rules.controlTargetArgs
+        .map(name => args[name])
+        .find((v): v is string => typeof v === 'string' && v !== '');
+      target =
+        (named ? byId('agentId', named) : undefined) ??
+        [...spawns].reverse().find(spawn => spawn.start <= fact.start);
+    }
+    if (target) {
+      absorb(target, fact);
+      facts.splice(i, 1);
+      i--;
+    }
+  }
+
+  // The sub-agent's own final message (or the parent's repeat of it): the report, once.
+  for (let i = 0; i < facts.length; i++) {
+    const fact = facts[i]!;
+    if (fact.category !== 'message' || fact.events.length !== 1) continue;
+    const said = normText(textOf(events[fact.events[0]!]!));
+    if (!said) continue;
+    const target = spawns.find(
+      spawn =>
+        spawn.subagent!.result !== undefined &&
+        normText(spawn.subagent!.result) === said &&
+        fact.start >= spawn.start,
+    );
+    if (!target) continue;
+    absorb(target, fact);
+    facts.splice(i, 1);
+    i--;
+  }
 }
 
 // =============================================================================
@@ -584,11 +780,19 @@ function factRow(
   runningCall: boolean,
   kind: ActivityRowKind,
   models: readonly string[] = [],
+  live = false,
 ): ActivityRow {
   const first = events[fact.events[0]!]!;
+  // A sub-agent fails by its own call or its reported status, not by the
+  // calls merged into it that wait for or message it.
+  const ownEvents = fact.subagent
+    ? fact.events.filter(i => toolCallId(events[i]!) === fact.callId)
+    : fact.events;
   const failed =
     TOOL_CATEGORIES.has(fact.category) || fact.category === 'subagent'
-      ? fact.events.some(i => eventFailed(events[i]!))
+      ? ownEvents.some(i => eventFailed(events[i]!)) ||
+        (fact.subagent?.status !== undefined &&
+          table.failure.statuses.concat(['killed', 'cancelled']).includes(fact.subagent.status))
       : false;
   const row: ActivityRow = {
     id: `${kind}:${fact.events[0]}`,
@@ -607,6 +811,10 @@ function factRow(
   };
   if (level.level === 3) row.sources = fact.events.map(i => str(events[i]!.type));
   const type = str(first.type);
+  if (fact.subagent) {
+    describeSubagent(row, fact, events, level, failed, live);
+    return row;
+  }
   if (isToolEvent(type) || (TOOL_CATEGORIES.has(fact.category) && fact.callId)) {
     const call = describeCall(fact, events, failed, runningCall);
     row.title = call.title;
@@ -657,6 +865,51 @@ function factRow(
       row.title = type;
   }
   return row;
+}
+
+/** `12k`, `666`. */
+function formatTokens(n: number): string {
+  if (n >= 1000) return `${Math.round(n / 100) / 10}k`.replace('.0k', 'k');
+  return String(n);
+}
+
+/**
+ * A sub-agent's row: `Agent(<what it was asked>)`, then `Done (4 tool uses ·
+ * 2k tokens · 2s)` (AFP-AREQ5, the adopted pattern) and its report.
+ */
+function describeSubagent(
+  row: ActivityRow,
+  fact: Fact,
+  events: readonly AnyEvent[],
+  level: LevelRule,
+  failed: boolean,
+  live: boolean,
+): void {
+  const sub = fact.subagent!;
+  const rules = table.subagents!;
+  row.tool = fact.tool ?? '';
+  row.title = `Agent(${sub.name || row.tool || 'sub-agent'})`;
+  if (sub.result !== undefined) row.text = sub.result;
+  row.clampLines = level.outputLines;
+  if (failed) {
+    const error = firstLine(outputOf(fact, events));
+    row.detail = sub.status && !error ? `Failed (${sub.status})` : `Error: ${error || 'failed'}`;
+    return;
+  }
+  if (sub.doneAt === undefined) {
+    // No report yet: still at work in a live session; else it never reported.
+    row.detail = live ? 'Running…' : 'Launched';
+    if (live) row.state = 'running';
+    return;
+  }
+  const parts: string[] = [];
+  if (sub.toolUses !== undefined) parts.push(plural(rules.parts.toolUses, sub.toolUses));
+  if (sub.tokens !== undefined) {
+    parts.push(rules.parts.tokens.replace('{k}', formatTokens(sub.tokens)));
+  }
+  const duration = sub.durationMs ?? sub.doneAt - fact.start;
+  parts.push(rules.parts.duration.replace('{duration}', formatWorkDuration(duration)));
+  row.detail = rules.done.replace('{parts}', parts.join(' · '));
 }
 
 function technicalTitle(event: AnyEvent): string {
@@ -847,7 +1100,7 @@ function factRows(
       continue;
     }
     flush();
-    rows.push(factRow(fact, events, level, running(fact), 'event', models));
+    rows.push(factRow(fact, events, level, running(fact), 'event', models, live));
   }
   flush();
   return rows;

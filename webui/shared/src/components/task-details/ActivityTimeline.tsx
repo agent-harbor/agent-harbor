@@ -86,6 +86,7 @@ import {
   ActivityGroupHeader,
   ActivityHiddenMarker,
   ActivityPlainRow,
+  ActivitySubAgentRow,
   ActivityRowMenu,
   ActivityTechnicalRow,
   isClamped,
@@ -1195,6 +1196,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       if (row && (row.kind === 'group' || row.kind === 'summary')) return 'group';
       if (row?.kind === 'hidden') return 'hidden';
       if (row?.kind === 'technical') return 'technical';
+      // A sub-agent's call, its prompt and its report are one row (AREQ3b).
+      if (row?.kind === 'event' && row.category === 'subagent' && row.tool !== undefined)
+        return 'subagent';
       // A thought is a one-line stub wherever its level clamps thoughts
       // (AFP-AREQ5, adopted: "thinking as a one-line stub").
       if (
@@ -1258,6 +1262,15 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
           );
         case 'plain':
           return <ActivityPlainRow row={row!} reducedMotion={prefersReducedMotion()} />;
+        case 'subagent':
+          return (
+            <ActivitySubAgentRow
+              row={row!}
+              reducedMotion={prefersReducedMotion()}
+              showAll={showAll().has(item.key)}
+              onShowAll={() => toggleIn(setShowAll, item.key, true)}
+            />
+          );
         default:
           return null;
       }

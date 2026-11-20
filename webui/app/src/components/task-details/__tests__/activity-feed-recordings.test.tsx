@@ -104,3 +104,45 @@ describe('afp_areq5 the agent messages of the recordings are agent rows', () => 
     expect(container.querySelector('[data-card-type="thought"]')).toBeNull();
   });
 });
+
+describe('afp_areq3b a recorded sub-agent is one row', () => {
+  afterEach(() => cleanup());
+
+  for (const recording of [CODEX_ALL_EVENTS, CLAUDE_CODE_ALL_EVENTS]) {
+    it(`${recording.meta.name}: Agent(<task>), Done (…) and its report, once`, async () => {
+      const all = recordedEventsWithFileEdits(recording);
+      const spawn = all.findIndex(event => {
+        const e = event as { type?: string; tool_name?: string };
+        return e.type === 'tool_use' && /^(task|spawn_agent)$/i.test(e.tool_name ?? '');
+      });
+      expect(spawn).toBeGreaterThanOrEqual(0);
+      // Up to the last completion the parent is told (a later spawn may finish first).
+      const completion = all.findLastIndex(event =>
+        /^(Sub-agent \S+ completed:|\s*<task-notification>)/.test(
+          String(
+            (event as { thought?: string; content?: string }).thought ??
+              (event as { content?: string }).content ??
+              '',
+          ),
+        ),
+      );
+      expect(completion).toBeGreaterThan(spawn);
+      const { container } = feed(recording, all.slice(spawn, completion + 1), 2);
+      await waitFor(() =>
+        expect(container.querySelector('[data-testid="activity-subagent-row"]')).toBeTruthy(),
+      );
+      for (const row of container.querySelectorAll<HTMLElement>(
+        '[data-testid="activity-subagent-row"]',
+      )) {
+        expect(row.textContent).toMatch(/Agent\(.+\)/);
+        expect(row.querySelector('[data-testid="activity-subagent-status"]')?.textContent).toMatch(
+          /^Done \(/,
+        );
+        expect(row.querySelector('[data-testid="activity-subagent-report"]')).toBeTruthy();
+      }
+      const text = container.textContent ?? '';
+      expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
+      expect(text).not.toMatch(/Sub-agent \S+ completed|task-notification|agentId/);
+    });
+  }
+});

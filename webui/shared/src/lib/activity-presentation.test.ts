@@ -156,7 +156,7 @@ describe('afp_areq3 runs coalesce', () => {
       'Halfway.',
       'Ran 2 commands',
       'Bash(five)',
-      'Task(tests)',
+      'Agent(tests)',
       'Bash(six)',
     ]);
     expect(rows[0]!.members.map(row => row.category)).toEqual(['command', 'thought', 'command']);
@@ -300,5 +300,79 @@ describe('the classification and the time→row index', () => {
     const flat = flattenRows(rows, new Set());
     expect(rowIndexAtTime(flat, rows[1]!.startMs + 1)).toBe(1);
     expect(rowIndexAtTime(flat, 0)).toBe(0);
+  });
+});
+
+describe('afp_areq3b a sub-agent is one row', () => {
+  it("Codex: the spawn, the sub-agent's prompt, its final message and the parent's completion", () => {
+    const id = '01a1fa74-e541-7c01-b40f-0f7a83b61bba';
+    const events = [
+      user('Write the tests with a sub-agent.'),
+      ...call(
+        's',
+        'spawn_agent',
+        { task_name: 'validation_tests', message: 'You are a sub-agent.\nWrite tests.' },
+        `{"agent_id":"${id}","nickname":"Heisenberg"}`,
+      ),
+      user('You are a sub-agent.\nWrite tests.'),
+      ...bash('b', 'cargo test'),
+      ...call('w', 'wait_agent', { timeout_ms: 30000 }, 'agent ids must be non-empty'),
+      message('Created the tests.\nAll pass.'),
+      message('Both are done.'),
+      message(`Sub-agent ${id} completed:\nCreated the tests.\nAll pass.\n`),
+    ];
+    const rows = presentActivity(events, 2, { live: false });
+    expect(rows.map(row => row.title)).toEqual([
+      'Write the tests with a sub-agent.',
+      'Agent(validation_tests)',
+      'Bash(cargo test)',
+      'Both are done.',
+    ]);
+    const agent = rows[1]!;
+    expect(agent.category).toBe('subagent');
+    expect(agent.text).toBe('Created the tests.\nAll pass.');
+    expect(agent.detail).toMatch(/^Done \(\d+s\)$/);
+    // The prompt, the wait, the sub-agent's own message and the completion are its events.
+    expect(agent.events.map(i => (events[i] as { type: string }).type)).toEqual([
+      'tool_use',
+      'tool_result',
+      'user_input',
+      'tool_use',
+      'tool_result',
+      'thought',
+      'thought',
+    ]);
+    expect(allEvents(rows)).toEqual(events.map((_, i) => i));
+  });
+
+  it('Claude Code: the Task call, the prompt and the <task-notification> with its usage', () => {
+    const prompt = 'Create unit tests for src/utils.rs.\n';
+    const events = [
+      ...call(
+        'claude-task-tests',
+        'Task',
+        { description: 'Create unit tests', prompt },
+        'Async agent launched successfully.\nagentId: aadf89a49dc922f83 (internal ID)',
+      ),
+      user(prompt),
+      user(
+        '<task-notification>\n<tool-use-id>claude-task-tests</tool-use-id>\n<status>completed</status>\n' +
+          '<result>Created 5 tests.</result>\n<usage><subagent_tokens>12345</subagent_tokens>' +
+          '<tool_uses>4</tool_uses><duration_ms>62000</duration_ms></usage>\n</task-notification>',
+      ),
+      message('Created 5 tests.'),
+    ];
+    const rows = presentActivity(events, 1, { live: false });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.title).toBe('Agent(Create unit tests)');
+    expect(rows[0]!.detail).toBe('Done (4 tool uses · 12.3k tokens · 1m 2s)');
+    expect(rows[0]!.text).toBe('Created 5 tests.');
+  });
+
+  it('a sub-agent with no report yet is running in a live session', () => {
+    const events = call('t', 'Task', { description: 'tests', prompt: 'p' }, 'agentId: abc');
+    expect(presentActivity(events, 1)[0]!.detail).toBe('Running…');
+    expect(presentActivity(events, 1)[0]!.state).toBe('running');
+    expect(presentActivity(events, 1, { live: false })[0]!.detail).toBe('Launched');
   });
 });

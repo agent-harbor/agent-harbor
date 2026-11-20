@@ -136,6 +136,74 @@ export function ActivityCompactRow(props: {
   );
 }
 
+/**
+ * A sub-agent (AFP-AREQ3b, AFP-AREQ5): `● Agent(<its task>)`, `⎿ Done (4 tool
+ * uses · 2s)` (or Running…, or its error), and its report, shortened at the
+ * level's clamp with "… +N lines (show all)". Its call, its prompt and the
+ * completion the parent was told are this one row.
+ */
+export function ActivitySubAgentRow(props: {
+  row: ActivityRow;
+  reducedMotion: boolean;
+  showAll: boolean;
+  onShowAll: () => void;
+}): JSX.Element {
+  const clamp = () =>
+    props.showAll || props.row.clampLines === null
+      ? { shown: (props.row.text ?? '').replace(/\n+$/, ''), more: 0 }
+      : clampText(props.row.text ?? '', props.row.clampLines);
+  return (
+    <div class="min-w-0 px-3 py-1.5 text-sm" data-testid="activity-subagent-row">
+      <div class="flex min-w-0 items-baseline gap-2">
+        <span
+          class={`flex-none text-xs ${bulletClass(props.row, props.reducedMotion)}`}
+          aria-hidden="true"
+        >
+          ●
+        </span>
+        <span class="min-w-0 truncate font-medium text-primary" title={props.row.title}>
+          {props.row.title}
+        </span>
+      </div>
+      <Show when={props.row.detail}>
+        <div class="ml-5 flex min-w-0 gap-2 text-xs text-secondary">
+          <span class="flex-none text-muted" aria-hidden="true">
+            ⎿
+          </span>
+          <span
+            class="min-w-0 truncate"
+            classList={{ 'text-status-error': props.row.state === 'failed' }}
+            data-testid="activity-subagent-status"
+          >
+            {props.row.detail}
+          </span>
+        </div>
+      </Show>
+      <Show when={clamp().shown}>
+        <pre
+          class="ml-9 min-w-0 whitespace-pre-wrap break-words font-sans text-sm text-primary"
+          data-testid="activity-subagent-report"
+        >
+          {clamp().shown}
+        </pre>
+      </Show>
+      <Show when={clamp().more > 0}>
+        <button
+          type="button"
+          class="ml-9 font-mono text-xs text-muted hover:text-brand-primary focus:outline-none focus-visible:underline"
+          data-testid="activity-show-all"
+          onClick={event => {
+            event.stopPropagation();
+            props.onShowAll();
+          }}
+        >
+          … +{clamp().more} lines (show all)
+        </button>
+      </Show>
+    </div>
+  );
+}
+
 /** `· N hidden ·`: a run of technical events left out (AFP-AREQ2); a click reveals them. */
 export function ActivityHiddenMarker(props: {
   row: ActivityRow;

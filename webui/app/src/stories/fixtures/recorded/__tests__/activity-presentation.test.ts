@@ -146,3 +146,51 @@ describe('afp_areq5 the agent messages and thoughts of the recordings', () => {
     });
   }
 });
+
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+
+describe('afp_areq3b a sub-agent of the recordings is one row', () => {
+  for (const recording of RECORDED_FIXTURES) {
+    const events = recordedEventsWithFileEdits(recording) as unknown as Array<
+      Record<string, unknown>
+    >;
+    const spawned = events.filter(
+      event =>
+        event['type'] === 'tool_use' &&
+        /^(task|agent|spawn_agent)$/i.test(String(event['tool_name'])),
+    ).length;
+    if (spawned === 0) continue;
+    it(`${recording.meta.name}: its call, prompt and report are one row, with no raw ids`, () => {
+      for (const level of LEVELS) {
+        const rows = allRows(presentActivity(events, level, { live: false }));
+        const subagents = rows.filter(row => row.kind === 'event' && row.category === 'subagent');
+        expect(subagents).toHaveLength(spawned);
+        for (const row of subagents) {
+          expect(row.title).toMatch(/^Agent\(.+\)$/);
+          expect(row.detail).toMatch(/^Done \(.+\)$/);
+          expect(row.text?.trim()).toBeTruthy();
+          // The report is shown once: no message row repeats it.
+          const report = row.text!.replace(/\s+/g, ' ').trim();
+          const repeats = rows.filter(
+            other =>
+              other !== row &&
+              other.kind === 'event' &&
+              (other.text ?? '').replace(/\s+/g, ' ').trim().includes(report),
+          );
+          expect(repeats.map(r => r.title)).toEqual([]);
+        }
+        for (const row of rows.filter(r => r.kind !== 'technical' && r.kind !== 'hidden')) {
+          const shown = `${row.title}\n${row.detail}\n${row.text ?? ''}`;
+          expect(shown).not.toMatch(UUID);
+          expect(shown).not.toMatch(/^Sub-agent \S+ completed:|<task-notification>/m);
+          // The sub-agent's prompt is not the user's message.
+          if (row.kind === 'event' && row.category === 'user') {
+            expect(row.text).not.toMatch(
+              /^You are a (disposable )?sub-agent|^Create comprehensive unit tests/,
+            );
+          }
+        }
+      }
+    });
+  }
+});

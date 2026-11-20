@@ -21,6 +21,14 @@
     "   call that names no path, such as a shell script that writes a file); an",
     "   agent message whose text is the command",
     "   the next or previous call ran. The row keeps every merged event.",
+    "   A sub-agent is one row (`subagents`): its call (a `subagent` tool), its",
+    "   id (`idFromOutput`, from the call's result) and name (`nameArgs`); the",
+    "   user input that is its prompt (`promptArgs`, the same text within",
+    "   `windowMs`); a completion the parent was told (`completions`: by the",
+    "   agent id or the call id, with its report, status and usage); a message",
+    "   that repeats the report; and the `control` calls that wait for, message",
+    "   or stop it (the one `controlTargetArgs` names, else the latest). Its row",
+    "   reads `Agent(<name>)` and `done` with the `parts` it knows.",
     "3. A tool call failed when its status is in `failure.statuses`, its exit code",
     "   is non-zero and not `failure.noExitCode`, or its output matches one of",
     "   `failure.outputPatterns`. A call's output is shown without the wrapper",
@@ -115,6 +123,30 @@
     { "rule": "file-edit-diff", "by": "path", "windowMs": 10000 },
     { "rule": "echoed-command", "by": "command", "windowMs": 5000 }
   ],
+  "subagents": {
+    "idFromOutput": ["\"agent_id\"\\s*:\\s*\"([^\"]+)\"", "\\bagentId:\\s*([A-Za-z0-9_-]+)"],
+    "nameArgs": ["description", "task_name", "subagent_type"],
+    "promptArgs": ["prompt", "message"],
+    "windowMs": 60000,
+    "completions": [
+      { "type": "thought", "match": "^Sub-agent (\\S+) completed:\\s*", "by": "agentId" },
+      {
+        "type": "user_input",
+        "match": "^\\s*<task-notification>",
+        "by": "callId",
+        "id": "<tool-use-id>([^<]+)</tool-use-id>",
+        "result": "<result>([\\s\\S]*?)</result>",
+        "status": "<status>([^<]+)</status>",
+        "toolUses": "<tool_uses>(\\d+)</tool_uses>",
+        "tokens": "<subagent_tokens>(\\d+)</subagent_tokens>",
+        "durationMs": "<duration_ms>(\\d+)</duration_ms>"
+      }
+    ],
+    "control": ["wait_agent", "close_agent", "resume_agent", "interrupt_agent", "send_message", "taskoutput"],
+    "controlTargetArgs": ["target", "id", "agent_id", "task_id", "to"],
+    "done": "Done ({parts})",
+    "parts": { "toolUses": "{n} tool use{s}", "tokens": "{k} tokens", "duration": "{duration}" }
+  },
   "commandPaths": [
     {
       "match": "base64\\.b64decode\\(sys\\.argv\\[1\\]\\)[\\s\\S]*?'\\s+'([A-Za-z0-9+/=]+)'",
