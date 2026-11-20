@@ -235,6 +235,9 @@ jobs:
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
 
+      - name: Verify the public pages name only install routes that exist
+        run: just test-public-pages-stale-routes
+
       - name: Verify the Homebrew cask is staged for Apple Silicon
         run: just test-stage-homebrew-cask
 

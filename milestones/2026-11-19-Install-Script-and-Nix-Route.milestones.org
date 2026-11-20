@@ -452,23 +452,42 @@
 
 ** IS-M8: Public pages and specs name only routes that exist
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :complexity: small
    :requires: linux
-   :next_steps: Correct the stale facts in the public pages; draft replacement text for specs/Cloud-VM-Base-Images.md:177 for approval.
+   :note: Q5's page fixes written test-first on home-pc 2026-11-20, reviewed and landed on agents 2026-11-20; Q9's spec text is a draft awaiting approval
+   :next_steps: The operator's approval of the Q9 draft; a decision on the Windows install line (issue below).
    :END:
 
    Operator answer of 2026-11-20, item 7 (Q5, Q9). D8 and D11 landed
    2026-11-20; these are the other stale pages.
 
+   What is published, read from release.yml, install/ and specs/Packaging.md
+   and probed anonymously on 2026-11-20: the install script at
+   https://install.agent-harbor.com; the APT, YUM, Arch and Alpine
+   repositories ({apt,yum,arch,apk}.agent-harbor.com); the Homebrew tap
+   agent-harbor/tap (formula and cask, Apple Silicon only); the
+   services.agent-harbor module of github:agent-harbor/nixpkgs; and the
+   ghcr.io/agent-harbor/agent-harbor image. Scoop and Winget are not
+   published: release.yml publishes to neither, the metacraft-labs Scoop
+   bucket (metacraft-desktop-packages) and Homebrew tap (homebrew-metacraft)
+   carry no Agent Harbor manifest or formula, and winget-pkgs has no
+   AgentHarbor entry. get.agent-harbor.com/sh answers 404.
+
 *** Deliverables
-    - [ ] Q5: the Homebrew tap name, get.agent-harbor.com/sh, Scoop and Winget, the rest of README.md around line 114, the docs site's remaining `nix profile install github:agent-harbor/agent-harbor`, and Release-Checklist's remaining Cachix mentions. Fixes that only correct facts may land; spec text comes back for approval.
+    - [X] Q5: the Homebrew tap name, get.agent-harbor.com/sh, Scoop and Winget, the rest of README.md around line 114, the docs site's remaining `nix profile install github:agent-harbor/agent-harbor`, and Release-Checklist's remaining Cachix mentions. Fixes that only correct facts may land; spec text comes back for approval.
+      - Reviewed and landed on agents 2026-11-20. README.md: the tap is agent-harbor/tap (formula and cask), the APT/DNF lines (get.agent-harbor.com/sh, a bare `dnf install`) and the Scoop bucket give way to the install script, which adds the APT, YUM, Arch or Alpine repository; the upgrade pointer no longer names Home Manager or a docs page without that content. The docs site's installation page: Arch and Alpine added, the tap corrected, the Scoop and Winget section removed; the index and quickstart lists match. docs/Release-Checklist.md: the tap and the GHCR image under agent-harbor, not blocksense-network, and the Homebrew step as release.yml performs it. docs/Installing-And-Upgrading.md and docs/vm-setup-guide.md, internal pages, say that their product-flake commands need access to the internal repository.
+      - Already done before IS-M8: the docs site's `nix profile install github:agent-harbor/agent-harbor` (D9 to D11) and Release-Checklist's Cachix lines (D7), both in 14a3d1c2fd8.
+      - Found on the way and recorded, not changed: =issues/2026-11-20-install-agent-harbor-com-windows-serves-the-posix-install-script-so-the-documented-powershell-install-fails.org= (the `irm https://install.agent-harbor.com/windows | iex` line on four pages; needs a decision). specs/Docs-Site-PRD.md still lists `scoop`, `winget` and `nix` as install routes (spec text, for approval).
     - [ ] Q9: replace the specs/Cloud-VM-Base-Images.md:177 line that names install-nix.sh as the route seeding the VM image's tool closure (spec text for approval).
+      - Drafted 2026-11-20, awaiting approval. Nothing seeds the closure today: `install-nix.sh` and `seed-tools-closure.sh` were steps proposed in ah-vm-image-templates docs/layered-image-architecture.md and never written (not the installer's install/install-nix.sh, which answers Q4), and the image templates install only `ah`. The draft gives exact old and new text for two options.
 
 *** Verification
-    - test_name: a search of README.md, apps/docs.agent-harbor.com and docs/ for the stale names
-      description: No page names github:agent-harbor/agent-harbor as an install source, get.agent-harbor.com/sh, Cachix or install-nix.sh.
-      status: pending (not written)
+    - test_name: just test-public-pages-stale-routes
+      file: tests/public_pages_stale_routes_test.py
+      description: A search of README.md, llms.txt, llms-full.txt, apps/docs.agent-harbor.com and docs/ for the stale names. No page names github:agent-harbor/agent-harbor, get.agent-harbor.com/sh, Cachix, install-nix.sh, a Homebrew tap other than agent-harbor/tap, a Scoop bucket, a Winget package or ghcr.io/blocksense-network/agent-harbor. Five lines are allowed, each by file and exact line text with its reason: devenv's own `cachix.enable` option in a research note, and four product-flake commands on the internal pages docs/Installing-And-Upgrading.md (the Nix-built macOS app) and docs/vm-setup-guide.md. An allowance that matches no line fails. A fixture case shows every stale name is caught and an allowance excuses only its line. ci.yml's lint job runs it.
+      status: passing (written first: on 8aed4a97a69 it found 17 lines on README.md, the installation page and docs/Release-Checklist.md; on the pages before 14a3d1c2fd8 it found 24, including the product flake (5) and Cachix (2); all five cases pass on the staged tree, 2026-11-20)
+      falsifying_mutation: Restoring `curl -fsSL https://get.agent-harbor.com/sh | sh` or `brew install metacraft-labs/metacraft/agent-harbor` to README.md, or removing the lint step, fails the test.
 
 ** IS-M9: Upgrades activate, the package formats agree, and the packages do not overlap
    :PROPERTIES:

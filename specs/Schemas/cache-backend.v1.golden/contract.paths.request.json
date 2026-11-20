@@ -1,0 +1,15 @@
+{
+  "protocol_version": 1,
+  "operation": "contract",
+  "params": {
+    "artifact": "cae1-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "excluded": [],
+    "paths": {
+      "repository": "mono",
+      "keep": [
+        "libs/core",
+        "packages/alpha"
+      ]
+    }
+  }
+}

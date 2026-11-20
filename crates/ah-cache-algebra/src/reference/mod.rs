@@ -29,9 +29,9 @@ use crate::backend::CacheBackend;
 use crate::digest::{canonical_hex, safe_relative_path};
 use crate::protocol::{
     Artifact, ArtifactPart, BackendDescription, CacheMode, CombineParams, Compatibility,
-    CompatibleParams, ContractOutcome, ContractParams, Difference, ErrorCode, ExportParams,
-    ExportResult, ImportParams, ImportResult, Member, PROTOCOL_VERSION, ProduceParams,
-    ProtocolError, SCHEMA_VERSION,
+    CompatibleParams, ContractOutcome, ContractParams, ContractPaths, Difference, ErrorCode,
+    ExportParams, ExportResult, ImportParams, ImportResult, Member, PROTOCOL_VERSION,
+    ProduceParams, ProtocolError, SCHEMA_VERSION,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -92,6 +92,12 @@ struct EntryKey<'a> {
     toolchain: &'a BTreeMap<String, String>,
     members: &'a BTreeMap<String, Member>,
     configuration: &'a Map<String, Value>,
+    /// Only for a path-contracted entry, so a built entry's identity is
+    /// what it was before path contraction existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    derived_from: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<&'a Vec<String>>,
 }
 
 /// A backend over a [`Store`] and a [`Builder`].
@@ -191,6 +197,8 @@ impl StoreBackend {
             toolchain: &manifest.toolchain,
             members: &manifest.members,
             configuration,
+            derived_from: manifest.derived_from.as_ref(),
+            paths: manifest.paths.as_ref(),
         };
         let prefix = match self.mode {
             CacheMode::WholeWorkspace => "caw1-",
@@ -354,6 +362,8 @@ impl StoreBackend {
             configuration: params.configuration.clone(),
             toolchain: params.toolchain.clone(),
             content_digest: String::new(),
+            derived_from: None,
+            paths: None,
         };
         manifest.identity = self.entry_identity(&manifest)?;
         // The identity is known before building: an exact selection built
@@ -402,6 +412,8 @@ impl StoreBackend {
                 configuration,
                 toolchain: params.toolchain.clone(),
                 content_digest: String::new(),
+                derived_from: None,
+                paths: None,
             };
             manifest.identity = self.entry_identity(&manifest)?;
             let published = self.store.put_entry(manifest, &outputs.join(id))?;
@@ -412,6 +424,44 @@ impl StoreBackend {
         // produces what a correct one does.
         entries.sort();
         self.publish_artifact(entries)
+    }
+
+    /// The entry of `entry` cut to the directories `keep` of its one
+    /// repository (and, by Git's cone rule, the files directly in the
+    /// repository's root and in each directory leading to a kept one): a new
+    /// entry keyed by the entry it was cut from and `keep`. Only a composable
+    /// entry (one repository) is cut.
+    fn contract_entry_to_paths(
+        &self,
+        entry: &EntryManifest,
+        keep: &[String],
+    ) -> Result<String, ProtocolError> {
+        if entry.members.len() != 1 {
+            return Err(invalid(format!(
+                "entry {} covers {} repositories; only a one-repository entry is cut to paths",
+                entry.identity,
+                entry.members.len()
+            )));
+        }
+        // Cutting an already cut entry keys the result by the original.
+        let source = entry.derived_from.clone().unwrap_or_else(|| entry.identity.clone());
+        let original = self.store.entry(&source)?;
+        let mut manifest = EntryManifest {
+            identity: String::new(),
+            content_digest: String::new(),
+            derived_from: Some(source.clone()),
+            paths: Some(keep.to_vec()),
+            ..original
+        };
+        manifest.identity = self.entry_identity(&manifest)?;
+        if !self.store.has_entry(&manifest.identity) {
+            let scratch = self.store.scratch()?;
+            let outputs = scratch.path().join("outputs");
+            copy_cone(&self.store.entry_outputs(&source), &outputs, keep)
+                .map_err(|error| internal(format!("cut {source} to {keep:?}: {error}")))?;
+            self.store.put_entry(manifest.clone(), &outputs)?;
+        }
+        Ok(manifest.identity)
     }
 
     /// Every input on which `left` and `right` differ.
@@ -478,6 +528,14 @@ impl StoreBackend {
                 );
             }
         }
+        // A path-contracted entry keeps part of its repository: it is not
+        // interchangeable with the whole, or with another part.
+        push(
+            "paths".into(),
+            repository.as_ref(),
+            serde_json::json!(left.paths),
+            serde_json::json!(right.paths),
+        );
         let keys: BTreeSet<&String> =
             left.configuration.keys().chain(right.configuration.keys()).collect();
         for key in keys {
@@ -623,6 +681,9 @@ impl CacheBackend for StoreBackend {
                 format!("{} does not cover {unknown}", params.artifact),
             ));
         }
+        if let Some(paths) = &params.paths {
+            check_contract_paths(&params, paths, &wire)?;
+        }
         if self.mode == CacheMode::WholeWorkspace {
             return Ok(ContractOutcome::Rebuild {
                 reason: "a whole-workspace backend cannot remove repositories from an artifact; \
@@ -630,15 +691,23 @@ impl CacheBackend for StoreBackend {
                     .to_string(),
             });
         }
-        if params.excluded.is_empty() || self.has(Fault::ContractKeepsExcluded) {
+        if (params.excluded.is_empty() && params.paths.is_none())
+            || self.has(Fault::ContractKeepsExcluded)
+        {
             return Ok(ContractOutcome::Contracted { artifact: wire });
         }
         let excluded: BTreeSet<&String> = params.excluded.iter().collect();
         let mut remaining = Vec::new();
         for identity in &artifact.entries {
             let entry = self.store.entry(identity)?;
-            if !entry.members.keys().any(|id| excluded.contains(id)) {
-                remaining.push(identity.clone());
+            if entry.members.keys().any(|id| excluded.contains(id)) {
+                continue;
+            }
+            match &params.paths {
+                Some(paths) if entry.members.contains_key(&paths.repository) => {
+                    remaining.push(self.contract_entry_to_paths(&entry, &paths.keep)?);
+                }
+                _ => remaining.push(identity.clone()),
             }
         }
         if remaining.is_empty() {
@@ -748,4 +817,93 @@ impl CacheBackend for StoreBackend {
         artifacts.sort_by(|a, b| a.identity.cmp(&b.identity));
         Ok(ImportResult { artifacts })
     }
+}
+
+/// Check `contract`'s `paths` (schema revision 2): a member of the artifact
+/// that is not excluded, and sorted, unique, safe directories.
+fn check_contract_paths(
+    params: &ContractParams,
+    paths: &ContractPaths,
+    artifact: &Artifact,
+) -> Result<(), ProtocolError> {
+    if !artifact.members.contains_key(&paths.repository) {
+        return Err(ProtocolError::new(
+            ErrorCode::UnknownRepository,
+            format!(
+                "{} does not cover {}, whose paths were asked for",
+                params.artifact, paths.repository
+            ),
+        ));
+    }
+    if params.excluded.contains(&paths.repository) {
+        return Err(invalid(format!(
+            "{} is both excluded and cut to paths",
+            paths.repository
+        )));
+    }
+    let sorted_unique = paths.keep.windows(2).all(|pair| pair[0] < pair[1]);
+    if paths.keep.is_empty()
+        || !sorted_unique
+        || paths.keep.iter().any(|dir| !safe_relative_path(dir) || dir.ends_with('/'))
+    {
+        return Err(invalid(format!(
+            "the paths {:?} of {} are not sorted, unique, safe relative directories",
+            paths.keep, paths.repository
+        )));
+    }
+    Ok(())
+}
+
+/// Copy of `from` restricted to Git's cone over `keep`
+/// (<https://git-scm.com/docs/git-sparse-checkout#_internalscone_pattern_set>):
+/// every directory of `keep` in full, and the files (not the directories)
+/// directly in the root and in each directory leading to a kept one.
+fn copy_cone(from: &Path, to: &Path, keep: &[String]) -> std::io::Result<()> {
+    let kept: BTreeSet<PathBuf> = keep.iter().map(PathBuf::from).collect();
+    let mut leading: BTreeSet<PathBuf> = BTreeSet::from([PathBuf::new()]);
+    for dir in &kept {
+        let mut ancestor = dir.clone();
+        while ancestor.pop() {
+            leading.insert(ancestor.clone());
+        }
+    }
+    std::fs::create_dir_all(to)?;
+    for level in &leading {
+        let source = from.join(level);
+        let entries = match std::fs::read_dir(&source) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let relative = level.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if kept.contains(&relative) {
+                    crate::digest::copy_tree(&entry.path(), &to.join(&relative), &[])?;
+                } else if leading.contains(&relative) {
+                    std::fs::create_dir_all(to.join(&relative))?;
+                }
+            } else if file_type.is_symlink() {
+                copy_symlink(&entry.path(), &to.join(&relative))?;
+            } else {
+                std::fs::copy(entry.path(), to.join(&relative))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_symlink(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other(format!(
+        "{} is a symbolic link, which this platform's store does not copy",
+        from.display()
+    )))
 }

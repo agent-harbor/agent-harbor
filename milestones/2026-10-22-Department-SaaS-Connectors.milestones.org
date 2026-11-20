@@ -1779,16 +1779,14 @@
       `manifest.credentials` cannot reach an executor credential; only
       `plan_approved_call` reads the table. The workspace template's setup
       hints name the executor credentials too, so the operator seals them.
-    - *Not done here.* The built-in `ah-mcp-connector` still refuses every
-      write received over stdio (M4/M5's "Execute an approved write-gated call
-      through the write functions"), so an approved write to a built-in
-      connector is answered `execution_failed` until that lands. It needs the
-      server to run the write function for an approved call, which it can
-      recognise by the `params._meta` idempotency key, while the agent's
-      session still cannot: the executor credential is the boundary (a session
-      holds only read scopes, so a session sending a key itself gains
-      nothing). The server's `--mode` must then also admit the call in the
-      executor, whose arguments are the manifest's. Two gaps found in
+    - *Closed by M4/M5 (2026-11-20).* The built-in `ah-mcp-connector`
+      refused every write received over stdio, so an approved write to a
+      built-in connector was answered `execution_failed`. M4/M5's "Execute an
+      approved write-gated call through the write functions" now has the
+      executor start the server with the proposal id in
+      `AH_CONNECTOR_APPROVED_CALL` (from the plan's new `idempotency_key`),
+      and the server runs the write function only for the call carrying that
+      key in `params._meta` (M4's Implementation Details). Two gaps found in
       review are recorded as issues: the credential status endpoint does not
       report executor credentials
       (`issues/2026-11-20-the-connector-credential-status-omits-the-executor-write-credentials.org`),
@@ -2142,7 +2140,7 @@
 
 ** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2, M3, M7d, M7e
    :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
@@ -2162,7 +2160,7 @@
     - [x] (Decision S.) Have the Connector Tool Gateway resolve a built-in connector's bare `ah-mcp-connector` command only beside `ah`'s own executable, never on `PATH` (as the recorder finds `ah-command-relay`); a third-party Extension's command keeps the ordinary resolution. Amend § The connector server (`ah-mcp-connector`) and § The interceptor; pending Spec Changes entry.
     - [x] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`): read tools normalizing balance sheets, general ledger entries, invoices, bank transactions, and SaaS subscription metrics into finance records returned as MCP content, and the write tools as transport-independent functions (refunds, credit notes, dispute evidence, journal entries, bill categorization, invoices, draft bills, draft credit notes). The skills direct the agent to file the records under `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Unspecified; Outstanding Tasks.) The connector server itself writing normalized records into `departments/finance/inbox/` and `departments/finance/ledgers/`.
-    - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on M7d; decision H was decided 2026-11-19, and the write scopes come from an executor-only write credential, decided 2026-11-19.) Execute an approved write-gated call through the write functions.
+    - [x] (M7e's executor with the executor-only write credential, declared for Stripe, QuickBooks and Xero; built 2026-11-20. QuickBooks' session credential cannot be read-only, since Intuit has no read-only scope: an operator question in Outstanding Tasks.) Execute an approved write-gated call through the write functions: a built-in connector runs a write tool's function only in the process the approved-call executor started for that proposal (`AH_CONNECTOR_APPROVED_CALL`, from the plan) and only for the one call carrying the same `params._meta` idempotency key, passing the proposal id to the provider's idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`); every other write call stays refused, and the gateway removes `AH_CONNECTOR_APPROVED_CALL` from a session's connector server. Pending Spec Changes entry.
     - [ ] (Decisions L and N: webhooks through GW8's intake with a server-only `credential` on `[[trigger_adapters]]`, and `source = "polling"` adapters; waits on GW8.) Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
 
 *** Spec Changes
@@ -2197,7 +2195,52 @@
       commits: d019841cbf
       approval: pending
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Extension Manifest Schema ("The executor's write credential": the built-ins that declare one, the QuickBooks exception); Finance connector handlers (status; Modes; "Approved execution" (new); Write functions); Marketing and CRM connector handlers (status; Modes); The connector server (Command line); Approval Proposals ("The stdio executor", Its credentials); Manifest Validation Rules (`AH_CONNECTOR_APPROVED_CALL` is the executor's, new); Implementation; Key Integration Tests
+      summary: M4/M5 approved execution; agent-proposed. A built-in connector runs a write tool's function only when its process was started with `AH_CONNECTOR_APPROVED_CALL` holding a key (an idempotency-key-shaped value; malformed refuses startup, exit 1), the call's `params._meta["agent-harbor.com/idempotency-key"]` equals it, and no earlier call of the process claimed it (one approved execution per process); the function gets that key as its idempotency key (Stripe and Xero `Idempotency-Key`, QuickBooks `requestid`; the marketing providers take none, so it is only carried in the result). Every other write call is the not-executed tool error. Only the executor sets the variable: the server writes the approved proposal's id into the plan (`idempotency_key`; a plan not keyed by a proposal id is refused) and `ah extensions connector-call` sets it after everything a manifest could name; manifest validation refuses the variable as an `[[mcp_servers]] env` key and as any credential's `inject_as` target. Defense in depth, not the consent boundary (the gateway holds session writes; a session's connector holds read scopes only). The mode still applies (a `read-only` connector's approved call is `-32602`, `execution_failed`). The Salesforce handler with no client sends nothing even for an approved call. The Connector Tool Gateway removes the variable from the environment it starts a session's connector server with, so a value in the session's own environment never reaches it. Every built-in write-gated connector declares an executor credential: added here for QuickBooks (`qbo-write-oauth`, `com.intuit.quickbooks.accounting`) and Xero (`xero-write-oauth`, `accounting.transactions`), implementing the write-scopes decision (b); QuickBooks' session credential carries the same scope because Intuit has none narrower, recorded as the exception and an open operator question (Outstanding Tasks).
+      commits: 268832785c
+      approval: pending
 *** Verification
+    - test_name: approving_a_held_stripe_refund_runs_the_write_function_once
+      file: crates/ah-cli/tests/connector_builtin_approved_call.rs
+      description: Approving a stripe.refunds.create held for the built-in stripe-finance (nothing installed) runs it through the real executor (ah extensions connector-call, a new sandbox, the call's broker binding stripe-write-key from a real vault) into the production ah-mcp-connector beside ah (built by the build-workspace-bin-ah-mcp-connector setup script); the loopback mock Stripe receives the charge read and one form-encoded refund, both with the executor's write key, the refund with the proposal id as Idempotency-Key, and nothing else; the proposal is executed
+      status: passing 2026-11-20
+      allowed_mocks: The loopback TLS mock stands in for the Stripe API (minimal provider-shaped answers); the broker trusts its root only through the test-only upstream variables, as in connector_approved_call.rs
+      falsifying_mutation: Passing a fixed key instead of the approved execution's to create_refund (stripe::write) sends a refund whose Idempotency-Key is not the proposal id and fails (run 2026-11-20); the same mutation fails only_the_executors_keyed_call_runs_the_write_once and each_finance_handler_runs_a_write_only_as_an_approved_execution
+    - test_name: a_session_side_write_with_a_forged_key_is_not_executed, only_the_executors_keyed_call_runs_the_write_once, a_malformed_approved_call_refuses_startup, the_executor_and_the_connector_name_the_approved_call_alike
+      file: crates/ah-mcp-connector/tests/approved_execution.rs
+      description: The built binary (stripe --mode write-gated) started as a session's launch starts it refuses a refund carrying the executor's _meta key and one carrying none, and Stripe receives nothing; started with AH_CONNECTOR_APPROVED_CALL it refuses a call carrying another key or none, runs the call carrying its key once (charge read, refund with that key as Idempotency-Key through the proxy to api.stripe.com) and refuses a second; a malformed value refuses startup (exit 1, nothing on stdout); the variable and the _meta key are ah-extensions' names
+      status: passing 2026-11-20
+      allowed_mocks: The intercepting proxy replays the Stripe API (hand-authored answers), as in finance_connectors.rs
+      falsifying_mutation: Marking every call carrying a _meta key as the approved execution, whatever the process was started with (the server ignoring AH_CONNECTOR_APPROVED_CALL), runs the session-side refund and the executor process's other-key call, and fails both process tests (run 2026-11-20)
+    - test_name: approving_a_held_quickbooks_journal_entry_runs_the_write_function_once, approving_a_held_xero_draft_bill_runs_the_write_function_once
+      file: crates/ah-cli/tests/connector_builtin_approved_call.rs
+      description: As the Stripe entry, for the built-in quickbooks-accounting (quickbooks.journal_entries.create: one POST to the company's journalentry with the executor's qbo-write-oauth access token and the proposal id as requestid) and xero-accounting (xero.bills.create_draft: one PUT of Invoices with the executor's xero-write-oauth access token, the proposal id as Idempotency-Key and the tenant's xero-tenant-id); the proposals are executed and nothing else is sent
+      status: passing 2026-11-20
+      allowed_mocks: As the Stripe entry, for the QuickBooks Online and Xero APIs
+    - test_name: the_gateway_never_passes_the_approved_call_variable_to_the_server
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: ah extensions connector-gateway, started with AH_CONNECTOR_APPROVED_CALL in its own environment (as a session's environment would hand it down), starts the built-in connector's server without it
+      status: passing 2026-11-20
+      allowed_mocks: The connector's server is a shell script beside the ah under test that records the variable as it sees it, as in the decision-S tests of the same file
+      falsifying_mutation: Dropping the env_remove from gateway::server_command starts the server with the variable and fails the test (run 2026-11-20)
+    - test_name: each_finance_handler_runs_a_write_only_as_an_approved_execution
+      file: crates/ah-mcp-connector/tests/finance_write_functions.rs
+      description: The stripe, quickbooks and xero handlers in process refuse an unmarked write (executed false, nothing sent) and run the same call marked as an approved execution through create_refund, create_journal_entry and create_draft_bill with its key as Idempotency-Key or requestid (the fixtures match the exact path and header)
+      status: passing 2026-11-20
+      allowed_mocks: The fixture-replay server stands in for the three APIs, as for the write functions above
+    - test_name: no_manifest_sets_the_approved_call_variable
+      file: crates/ah-extensions/src/schema.rs
+      description: AH_CONNECTOR_APPROVED_CALL as an mcp server env key, a credential's inject_as variable or an executor credential's is refused
+      status: passing 2026-11-20
+    - test_name: a_call_is_keyed_only_by_a_proposal_id, a_plan_runs_the_declared_command_with_only_the_executor_credential
+      file: crates/ah-extensions/src/approved_call.rs
+      description: The plan carries the approved proposal's id as its idempotency_key, and anything not a proposal id is refused before planning
+      status: passing 2026-11-20
+    - test_name: the_server_environment_is_the_plans_and_placeholders_only, a_plan_not_keyed_by_a_proposal_id_is_refused
+      file: crates/ah-cli/src/extras/connector_call.rs
+      description: ah extensions connector-call gives the server AH_CONNECTOR_APPROVED_CALL from the plan's key and refuses a plan not keyed by a proposal id
+      status: passing 2026-11-20
     - test_name: stdio_initialize_list_and_call_round_trip_through_the_binary
       file: crates/ah-mcp-connector/tests/stdio_server.rs
       description: The built ah-mcp-connector binary over real pipes. initialize negotiates the protocol revision, a notification gets no answer, and tools/list lists every tool with its inputSchema on one page. tools/call returns structuredContent plus a JSON text block, a tool failure is an isError result, invalid arguments and an unknown tool are -32602, and a closed stdin is a clean exit with nothing unsolicited on stdout
@@ -2460,6 +2503,58 @@
     - Not built or run here: no Nix package was built (`nix-instantiate
       --parse` only), no Windows or macOS build, and no package was assembled.
 
+    Built (2026-11-20, executing approved writes, with M5's half):
+    - *The condition.* `crates/ah-mcp-connector/src/approved.rs`
+      (`ApprovedCall`): the binary reads `AH_CONNECTOR_APPROVED_CALL` at
+      startup (`cli::approved_call_from_env`; a malformed value is exit 1);
+      `McpServer::with_approved_call` marks a `tools/call` as the approved
+      execution (`ToolCall::approved_execution`) when its `params._meta`
+      idempotency key equals it, once per process, and only after the call's
+      name and arguments passed the server's checks. Each handler's write arm
+      calls its module's `write` (the tool's write function with that key)
+      only for a marked call; otherwise it is `write_tool_not_executed_here`
+      as before. A malformed write is `-32602` and a provider's refusal
+      `isError`, which the executor records as `execution_failed`.
+    - *Who sets it.* The server's `stdio_target` passes the proposal id to
+      `plan_approved_call`, which refuses one that is not a proposal id and
+      writes it into the plan (`idempotency_key`); `connector-call`'s
+      `server_environment` sets the variable from the plan after the plan's
+      own environment, the placeholders and nothing else; `ExtraManifest`
+      validation refuses the variable as an MCP server's `env` key or a
+      credential's target. Not a `--mode` value or argument: the arguments
+      are the manifest's, which a session's launch uses too. The gateway
+      (`gateway::server_command`) starts a session's connector server
+      without the variable, so one the session's environment carries (an
+      operator shell, `ah agent start`'s or a REST task's environment, an
+      agent's MCP configuration) never reaches it; a gateway holds every
+      write anyway, and an agent that ran the binary itself would hold only
+      the read-scoped credential (QuickBooks excepted, below).
+    - *Executor credentials.* The review added `[[executor_credentials]]`
+      to `quickbooks-accounting` (`qbo-write-oauth`) and `xero-accounting`
+      (`xero-write-oauth`), which the write-scopes decision (b) already
+      required; the workspace template's setup hints name them without a
+      code change, and the READMEs give the second `ah credentials add`.
+    - *Mode.* Unchanged: the executor runs the manifest's `--mode` at the
+      option's default (`write-gated` in every write-gated built-in), and a
+      `read-only` connector lists no write tool, so its approved call is
+      `-32602`.
+    - *Tests.* The e2e (`connector_builtin_approved_call.rs`) uses the
+      packaged manifests unchanged, resolved as built-ins, and the production
+      `ah-mcp-connector`, which `.config/nextest.toml`'s new
+      `build-workspace-bin-ah-mcp-connector` setup script builds into the
+      target directory beside the `ah` under test (the test checks the two
+      are the same file). `common/connector_saas.rs`'s mock gained a
+      per-request responder and records the method and body.
+    - *The session side.* M7e's
+      `the_session_never_sees_the_executor_write_credential`
+      (`connector_broker_launch.rs`, a real brokered session) now also
+      asserts that neither the agent's environment, the connector's
+      `/proc/self/environ`, the injected files nor the MCP configuration
+      carries `AH_CONNECTOR_APPROVED_CALL`; setting it in the session's
+      connector servers' environment (`give_connector_servers_broker_access`)
+      fails it (run 2026-11-20). Its Verification entry stays M7e's.
+
+
 *** Key Source Files
     - ah-lib/extensions/stripe-finance/extension.toml - Stripe Finance connector manifest and skill
     - ah-lib/extensions/quickbooks-accounting/extension.toml - QuickBooks Online connector manifest and skill
@@ -2518,10 +2613,11 @@
     - [ ] Catalog capabilities with no public API endpoint, left out: QuickBooks "uncategorized bank feed items" (the QuickBooks Online API exposes no bank-feed review queue), Xero "bank rule match proposals" (no bank-rules endpoint in the Accounting API) and "tax summary reports" (no such report; only regional BAS/GST reports). The catalog row needs amending or a source named.
     - [ ] Statement documents (Mercury and Brex statement endpoints) were left out pending confirmation of their response shapes; a day's transactions stand in for the daily settlement statement.
     - [ ] Spend envelopes are USD (`amount_field = "$.amount_usd"`/`"$.total_usd"`), so the write functions move only USD and refuse other currencies; a non-USD ledger has no approval path. Needs a decision on currency conversion for spend envelopes.
+    - [ ] (Operator question, found 2026-11-20.) QuickBooks' session credential cannot be read-only. The write-scopes decision (b) says "the session's credential stays read-only", and QuickBooks and Xero now declare their executor-only write credentials (`qbo-write-oauth`, `xero-write-oauth`), but Intuit offers no scope narrower than `com.intuit.quickbooks.accounting` (https://developer.intuit.com/app/developer/qbo/docs/learn/scopes), so the session's `qbo-oauth` carries the same grant and can write if a request carrying its placeholder reaches `quickbooks.api.intuit.com` through the session's broker outside the gateway (a sandbox escape past the gateway, or the agent calling the broker directly). Options: (1) accept it: the session's QuickBooks grant is write-capable and the gateway, which holds every write tool call, is its only barrier; document it in § The executor's write credential and the README (the README says so now, as the current state); (2) drop QuickBooks' write tools (journal entries, bill categorization, invoices), so the connector is read-only and only the session credential remains; (3) narrow what the session's broker forwards for `qbo-oauth`: release it only on `GET` requests to `quickbooks.api.intuit.com` (the connector's reads, the query endpoint included, are all `GET`), a method/path rule the broker has no notion of today (a broker and spec change); (4) give the session no QuickBooks credential and run its reads through the executor too, as approved calls (heavy: every read becomes a proposal). Not chosen; the manifests and spec record the exception.
 
 ** M5: Built-In Marketing & CRM Connectors (HubSpot, Salesforce, GA4/GSC, CMS/Social)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2, M3
    :external_prereqs: Graph-Workflows-and-Triggers/GW8
    :complexity: medium
@@ -2540,7 +2636,7 @@
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) The `salesforce-crm` tenant egress host (`${options.<key>}` with a `.my.salesforce.com` suffix) and a Salesforce API base the `salesforce` handler can reach; until then it declares only `login.salesforce.com` and sends nothing. The same template would serve Ghost and self-hosted WordPress in `cms-social-publisher`.
     - [x] Implement the Marketing & CRM MCP connector handlers (`hubspot`, `salesforce`, `google-analytics`, `cms-social`): HubSpot contacts, companies, deals, pipelines, deal search and a pipeline summary (stage funnel, amounts, win cycle); bounded structured SOQL with a 2000-row hard cap and a pipeline hygiene audit (Salesforce, in process only, above); GA4 reports and landing pages, Search Console sites, search analytics, URL inspection and CTR regression detection as a pure function; WordPress.com, Webflow, X and LinkedIn reads and a local preview renderer; and the write tools as transport-independent functions with the proposal id as idempotency key (deal stage, notes, tasks, sequence enrolment, opportunity stage, call-prep notes, live publication; staging drafts are decision P, above). The skills direct the agent to file records under `departments/marketing/inbox/` and findings into `specs/Marketing/`.
     - [ ] (Unspecified; Outstanding Tasks.) Ghost and Bluesky publishing, sitemap inventory and broken-link verification, renewal risk summaries.
-    - [ ] (Waits on M7e, the fresh-sandbox executor of decision I, whose credential path waits on M7d; decision H was decided 2026-11-19, and the write scopes come from an executor-only write credential, decided 2026-11-19.) Execute an approved write-gated call through the write functions.
+    - [x] (M7e's executor with the executor-only write credential; built 2026-11-20 with M4's half.) Execute an approved write-gated call through the write functions: HubSpot, the CMS/social providers and (once it has a client) Salesforce run a write tool's function only for the approved-call executor's one call (M4's condition), with the proposal id carried in the result (no provider takes an idempotency key). Pending Spec Changes entry (M4's).
     - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) Wire `X-HubSpot-Signature-v3` webhook verification, Salesforce CDC polling, and Search Console CTR regression triggers.
 
 *** Spec Changes
@@ -2590,7 +2686,22 @@
       commits: 57323a2887
       approval: pending
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Marketing and CRM connector handlers (status; Modes), with the rest of M4's entry of 2026-11-20
+      summary: The marketing half of M4's approved-execution entry (one text for both): the marketing handlers run a write only as an approved execution (§ Finance connector handlers, "Approved execution"); the Salesforce handler with no client sends nothing even then.
+      commits: 268832785c
+      approval: pending
 *** Verification
+    - test_name: approving_a_held_hubspot_stage_change_runs_the_write_function_once, approving_a_held_webflow_publication_runs_the_write_function_once
+      file: crates/ah-cli/tests/connector_builtin_approved_call.rs
+      description: As M4's Stripe entry, for the built-in hubspot-crm (hubspot.deals.update_stage: one PATCH of dealstage with the executor's hubspot-write-oauth access token) and cms-social-publisher (webflow.items.publish: one POST of the item ids with the executor's webflow-write-token; the other three executor credentials are bound, as every declared one must be, and reach no provider); the proposals are executed and nothing else is sent
+      status: passing 2026-11-20
+      allowed_mocks: As M4's entry, for the HubSpot and Webflow APIs
+    - test_name: each_marketing_handler_runs_a_write_only_as_an_approved_execution
+      file: crates/ah-mcp-connector/tests/marketing_write_functions.rs
+      description: The hubspot, cms-social and salesforce handlers in process refuse an unmarked write (executed false, nothing sent) and run it marked as an approved execution (update_deal_stage, webflow_publish, update_opportunity_stage given a client), the result carrying the key with provider_deduplicates false; the salesforce handler with no client answers TENANT_HOST_PENDING with nothing sent even then
+      status: passing 2026-11-20
+      allowed_mocks: The fixture-replay server stands in for the APIs, as for the write functions above
     - test_name: each_marketing_connector_lists_exactly_its_manifest_tiers_in_each_mode
       file: crates/ah-mcp-connector/tests/marketing_connectors.rs
       description: The built binary for hubspot, salesforce, google-analytics and cms-social lists exactly the packaged Extension's read tier in read-only mode and its read and write tiers in write-gated mode, in manifest order and never a forbidden tool; a write tool is -32602 in read-only mode and an unexecuted tool error in write-gated mode; nothing reaches the network
@@ -2779,6 +2890,14 @@
       in the preset (Outstanding Tasks). Decision C refuses a launch of the
       preset (`hubspot-crm` and `cms-social-publisher` are credentialed and
       write-gated) until M7d.
+
+    Built (2026-11-20, executing approved writes): M4's Implementation
+    Details. Each marketing module's `write` dispatches to its write
+    functions; Salesforce's handler checks the marking first and then needs
+    its client like a read, so an approved call is `TENANT_HOST_PENDING`
+    until the tenant host template lands. `IDEMPOTENT_WRITE_TOOLS` is still
+    information only: what the executor re-sends is the rule's `idempotent`
+    (M7e), which no packaged marketing rule declares (Outstanding Tasks).
 
 *** Key Source Files
     - ah-lib/extensions/hubspot-crm/extension.toml - HubSpot CRM connector manifest and skill
