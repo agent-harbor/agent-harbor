@@ -5001,6 +5001,11 @@ test-portable-linux-aarch64-eval:
 test-arm64-release-parallelism-contract:
     @python3 "{{root-dir}}/tests/arm64_release_parallelism_contract.py"
 
+# Pin the macOS release to the prebuilt codex and an explicit job time limit
+# (evaluates the aarch64-darwin bundle; builds nothing).
+test-macos-release-codex-contract:
+    @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]
