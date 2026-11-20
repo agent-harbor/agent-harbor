@@ -35,6 +35,21 @@ kind = "oauth_subscription"
 scopes = ["com.intuit.quickbooks.accounting"]
 inject_as = { env = "QUICKBOOKS_ACCESS_TOKEN" }
 
+# The sign-in an approved journal entry, bill categorization or invoice runs
+# with: only the server's approved-call executor receives it, never the
+# session (specs/Department-SaaS-Connectors.md, "The executor's write
+# credential"). Intuit offers no narrower scope than
+# `com.intuit.quickbooks.accounting`
+# (https://developer.intuit.com/app/developer/qbo/docs/learn/scopes), so the
+# session's `qbo-oauth` above carries the same grant and is not read-only:
+# an open operator question in milestone M4.
+[[executor_credentials]]
+name = "qbo-write-oauth"
+service = "quickbooks"
+kind = "oauth_subscription"
+scopes = ["com.intuit.quickbooks.accounting"]
+inject_as = { env = "QUICKBOOKS_ACCESS_TOKEN" }
+
 [[options]]
 key = "access_mode"
 type = "enum"

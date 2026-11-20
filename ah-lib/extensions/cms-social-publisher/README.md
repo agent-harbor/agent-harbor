@@ -46,8 +46,8 @@ ah credentials add --service linkedin --credential linkedin-write-oauth --kind o
 - A launch needs all four session credentials, and is refused while they
   would reach the sandbox in cleartext (milestone M7d). The four `-write-`
   credentials are the write scopes only the server's executor of an approved
-  proposal receives, never the session (M7e); the connector server does not
-  perform an approved write yet (milestone M5). WordPress.com's one `posts`
+  proposal receives, never the session (M7e); an approved publication runs
+  with them, once, in a fresh sandbox (milestone M5). WordPress.com's one `posts`
   scope covers reading and writing, so its session sign-in is not read-only.
 - Staging drafts on a CMS (`wordpress.posts.create_draft`,
   `webflow.items.create_draft`) are not offered: whether a staging draft
