@@ -4866,6 +4866,14 @@ test-build-oq-from-cargo-lock:
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
 
+# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
+# package, installs the snapshot daemon's OpenRC service, and that the
+# maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
+# AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
+# alpine container (needs docker).
+test-nfpm-openrc-service:
+    @python3 "{{root-dir}}/tests/nfpm_openrc_service_test.py"
+
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
 # package is refused.
