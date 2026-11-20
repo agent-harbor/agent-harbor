@@ -1,0 +1,68 @@
+#+TITLE: The macOS app bundles a codex wrapper that execs a /nix/store path
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: working tree on =agents= @ =23d5532768c= with the C1 (a) change (prebuilt codex 0.154.0 in =ai-coding-agents=); inspected on =x86_64-linux=, the =aarch64-darwin= output was not built
+  :area: =Justfile= =build-ai-agents-darwin=; =electron-app/electron-builder.yml= (=cli/codex=); =scripts/fix-macos-nix-refs.sh=, =scripts/verify-macos-bundle-deps.sh=
+  :END:
+
+* Observed
+
+  =build-ai-agents-darwin= copies =$NIX_OUT/bin/codex= from
+  =.#ai-coding-agents= to =target/<triple>/release/codex=, and
+  =electron-app/electron-builder.yml= ships that file as =Resources/cli/codex=. In both the
+  old =pkgs.codex= and the prebuilt =mkCodexVersionEntry= entry, =bin/codex=
+  is a =makeBinaryWrapper= executable, not codex itself. On =x86_64-linux=:
+
+  #+begin_example
+  $ strings /nix/store/1jr7xbmjlr0lf2pw33fvgqf3c4sz47l5-codex-0.154.0/bin/codex | grep codex-wrapped
+  /nix/store/1jr7xbmjlr0lf2pw33fvgqf3c4sz47l5-codex-0.154.0/bin/.codex-wrapped
+  makeCWrapper '/nix/store/1jr7xbmjlr0lf2pw33fvgqf3c4sz47l5-codex-0.154.0/bin/.codex-wrapped' \
+  #+end_example
+
+  The wrapper =execv=s that absolute store path, with =PATH= prefixed by the
+  store's =ripgrep=. The nixpkgs derivation does the same on Darwin
+  (=postFixup= runs =wrapProgram= with =makeBinaryWrapper=), so this predates
+  the switch to the prebuilt codex.
+
+  Since 0.143.0, codex also needs =codex-code-mode-host= beside its real
+  executable (see =mkCodexVersionEntry=). =build-ai-agents-darwin= copies only
+  =codex=, =codex-acp= and =claude-code-acp=, so the bundle has no
+  =codex-code-mode-host=. 0.128.0 did not need it; 0.154.0 does.
+
+  =fix-macos-nix-refs.sh= and =verify-macos-bundle-deps.sh= inspect only the
+  Mach-O load commands (=otool -L=). An exec target is a string in the data
+  segment, so both pass the wrapper.
+
+* Expected
+
+  [[file:../specs/Packaging.md::510][specs/Packaging.md:510]] bundles codex in
+  the app bundle's Resources, and the macOS bundle is for machines without
+  Nix ([[file:../specs/Packaging.md::1636][specs/Packaging.md:1636]] says the
+  Nix builds of these agents "reference the store, so copying them into a
+  relocatable bundle would not make them portable"). The bundled =codex=
+  should run on a Mac without =/nix/store=, with Code Mode available.
+
+* Cause
+
+  Known: the copy takes the wrapper rather than the executable it wraps, and
+  omits =codex-code-mode-host=. Unknown: not run on a Mac without Nix, so
+  whether the DMG's =codex= fails at launch (as the wrapper's =execv= target
+  suggests) is inferred, not observed.
+
+* Suggested direction
+
+  The prebuilt entry's =.codex-wrapped= and =codex-code-mode-host= are
+  upstream's release binaries, which need no store paths. Copy those (as
+  =codex= and =codex-code-mode-host=) and ship both in =electron-app/electron-builder.yml=,
+  with =ripgrep= then resolved from the user's =PATH= or bundled. Extend the
+  bundle verification to reject a =/nix/store= string in an executable, not
+  only a load command.
+
+* Related
+
+  - =2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org=:
+    the change that moved the bundle to the prebuilt codex, where this was
+    found.
