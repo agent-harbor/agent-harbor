@@ -658,7 +658,11 @@ async fn persist_frames(
     Ok((persisted, sink))
 }
 
-/// Hand uploaded events to the session's live subscribers.
+/// Hand uploaded events to the session's live subscribers. The session's
+/// persisted wait state is not advanced here: the recording-summary
+/// maintainer advances it from the server's `events.ahr`, which these frames
+/// were just written to, in the file's one order ([`crate::recording_summaries`];
+/// review finding H1 of milestone M16).
 async fn publish_events(state: &AppState, session_id: &str, events: Vec<SessionEvent>) {
     for event in events {
         if let Err(err) = state.session_store.publish_session_event(session_id, event).await {

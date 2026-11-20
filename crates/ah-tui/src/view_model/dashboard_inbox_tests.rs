@@ -232,6 +232,8 @@ fn test_item_for_reads_this_servers_items_only() {
             generated_at: now(),
             next_change_at: Some(now() + chrono::Duration::seconds(90)),
             degraded: Vec::new(),
+            backfill: None,
+            unknown: 0,
         },
         start,
     );

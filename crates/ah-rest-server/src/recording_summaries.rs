@@ -61,7 +61,11 @@ use crate::state::AppState;
 /// The version of the fold's rules. Raise it when the fold
 /// ([`LegacySessionEventSummary::observe`]) or what a row holds changes: the
 /// backfill then folds every recording again from its start.
-pub const FOLD_VERSION: i64 = 2;
+///
+/// Version 3 (milestone M16) stopped keeping the wait ([`crate::inbox::WaitFold`]):
+/// each session's wait is its persisted wait-state row ([`crate::wait_state`]),
+/// which the readers copy.
+pub const FOLD_VERSION: i64 = 3;
 
 /// How many recordings are folded at once, on the blocking pool, where the
 /// session event streams and the history loads decode too.
@@ -96,6 +100,15 @@ pub struct RecordingSummaryMaintainer {
     /// truncation: lets a test make one happen there.
     #[cfg(test)]
     after_row_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Makes the wait-state write of every fold fail ([`Self::fail_wait_state_writes`]).
+    #[cfg(test)]
+    fail_wait_state: std::sync::atomic::AtomicBool,
+    /// Woken after a fold changed what a session waits on (its wait-state
+    /// row's wait: [`crate::wait_state::wait_changed`]): the inbox's change
+    /// signal ([`crate::inbox::InboxTracker::change_signal`]), so the
+    /// cache-expiry notifier and the evaluation scheduler re-read the inbox
+    /// when a recording parks or releases a session.
+    wait_changed: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Told when [`Self::folding`] empties, for [`Self::settle`].
     settled: tokio::sync::Notify,
     /// Told when the maintainer is dropped, which ends the backfill task.
@@ -136,6 +149,7 @@ pub fn start(state: &AppState) -> bool {
         registry.recordings_dir().to_path_buf(),
         tokio::runtime::Handle::current(),
     ));
+    maintainer.wake_on_wait_change(state.inbox.change_signal());
     if !registry.set_recording_summaries(Arc::clone(&maintainer)) {
         return false;
     }
@@ -177,9 +191,42 @@ impl RecordingSummaryMaintainer {
             truncations: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_row_write: Mutex::new(None),
+            #[cfg(test)]
+            fail_wait_state: std::sync::atomic::AtomicBool::new(false),
+            wait_changed: Mutex::new(None),
             settled: tokio::sync::Notify::new(),
             dropped: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// [`crate::wait_state::advance_recording_reporting_in_tx`] in the
+    /// fold's transaction (a test can make it fail,
+    /// [`Self::fail_wait_state_writes`]).
+    async fn advance_wait_state(
+        &self,
+        tx: &mut sqlx::AnyConnection,
+        session_id: &str,
+        wait: &crate::wait_state::RecordingBlocks,
+        status: Option<SessionStatus>,
+    ) -> anyhow::Result<Option<bool>> {
+        #[cfg(test)]
+        if self.fail_wait_state.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("an injected wait-state failure");
+        }
+        crate::wait_state::advance_recording_reporting_in_tx(tx, session_id, wait, status.as_ref())
+            .await
+    }
+
+    /// Make every later wait-state write of a fold fail (tests of the
+    /// summary's independence from it).
+    #[cfg(test)]
+    pub(crate) fn fail_wait_state_writes(&self, fail: bool) {
+        self.fail_wait_state.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Wake `signal` after each fold that changes what a session waits on.
+    pub fn wake_on_wait_change(&self, signal: Arc<tokio::sync::Notify>) {
+        *self.wait_changed.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signal);
     }
 
     /// `session_id`'s recording may have changed: fold it, after the fold
@@ -261,12 +308,23 @@ impl RecordingSummaryMaintainer {
     /// recording without its events lock.
     async fn read_fold(&self, session_id: &str) -> anyhow::Result<Folded> {
         let stored = RecordingSummaries::get(&self.pool, session_id).await?;
+        // The session's wait-state row as it is before the recording is
+        // read: only the events after its recording mark are kept for it, and
+        // the row is written only if it is still this one (its version), so
+        // a re-import's reset, a deletion or a status change that lands while
+        // the recording is read makes the fold run again instead of writing
+        // over it (review findings H6 and M8 of milestone M16).
+        let wait_row = ah_local_db::SessionWaitStateStore::get(&self.pool, session_id).await?;
+        let wait_base = WaitBase {
+            version: wait_row.as_ref().map(|row| row.version),
+            mark: wait_row.as_ref().map_or(0, |row| row.recording_seq),
+        };
         let recordings_dir = self.recordings_dir.clone();
         let owned_id = session_id.to_string();
-        Ok(
-            tokio::task::spawn_blocking(move || fold_recording(&recordings_dir, &owned_id, stored))
-                .await?,
-        )
+        Ok(tokio::task::spawn_blocking(move || {
+            fold_recording(&recordings_dir, &owned_id, stored, wait_base)
+        })
+        .await?)
     }
 
     /// Write what [`Self::read_fold`] made of the recording. `truncations` is
@@ -288,9 +346,19 @@ impl RecordingSummaryMaintainer {
         }
         match folded {
             Folded::Unchanged => {}
-            Folded::Gone => RecordingSummaries::delete(&self.pool, session_id).await?,
+            Folded::Gone => {
+                RecordingSummaries::delete(&self.pool, session_id).await?;
+                // The row's recording mark numbers the records of a file
+                // that is gone: a file created again for the session is
+                // numbered from its start, and the mark would skip its first
+                // records (review of milestone M16, finding 5). The row is
+                // forgotten with the summary; the next fold of a new file
+                // builds it from that file's start, and the backfill builds
+                // a store session's from its other history meanwhile.
+                crate::wait_state::delete(&self.pool, session_id).await?;
+            }
             // Deleted while it was read ([`forget`]).
-            Folded::Row(_)
+            Folded::Row(..)
                 if crate::session_deletion::recording_marked_deleted(
                     &self.recordings_dir,
                     session_id,
@@ -298,9 +366,68 @@ impl RecordingSummaryMaintainer {
             {
                 RecordingSummaries::delete(&self.pool, session_id).await?;
             }
-            Folded::Row(row) => {
-                RecordingSummaries::upsert(&self.pool, ah_local_db::DEFAULT_TENANT_ID, &row)
+            Folded::Row(row, wait) => {
+                // The summary and the session's wait-state row, advanced from
+                // the same blocks, in one transaction: the row's recording
+                // mark never trails or leads the summary's position. The
+                // recording is the session's one ordered event stream on a
+                // server that keeps one (`crate::wait_state`), and this is its
+                // only writer of the row's recording stream. A recording-only
+                // session has no store status, so the recording's own is
+                // projected with.
+                let status = row.status.as_deref().and_then(parse_status);
+                let mut tx = ah_local_db::SessionWaitStateStore::begin_write(&self.pool).await?;
+                RecordingSummaries::upsert_in_tx(&mut tx, ah_local_db::DEFAULT_TENANT_ID, &row)
                     .await?;
+                let advanced = self.advance_wait_state(&mut tx, session_id, &wait, status).await;
+                let wait_changed = match advanced {
+                    Ok(Some(wait_changed)) => {
+                        tx.commit().await?;
+                        wait_changed
+                    }
+                    Ok(None) => {
+                        // The row was written since it was read: fold again
+                        // from the row as it is now.
+                        tx.rollback().await?;
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        // The row could not be advanced: the summary is
+                        // still written, and the row left for the backfill
+                        // to rebuild (`partial`), so one session's wait-state
+                        // failure does not hold its summary, and the list,
+                        // at an old position (review of milestone M16,
+                        // finding 4). The row's mark then trails the
+                        // summary's position, which the rebuild resets.
+                        warn!(
+                            session_id = %session_id,
+                            "advancing a session's wait state failed; it is rebuilt: {error:#}"
+                        );
+                        tx.rollback().await?;
+                        let mut tx =
+                            ah_local_db::SessionWaitStateStore::begin_write(&self.pool).await?;
+                        RecordingSummaries::upsert_in_tx(
+                            &mut tx,
+                            ah_local_db::DEFAULT_TENANT_ID,
+                            &row,
+                        )
+                        .await?;
+                        ah_local_db::SessionWaitStateStore::mark_partial_in_tx(&mut tx, session_id)
+                            .await?;
+                        tx.commit().await?;
+                        true
+                    }
+                };
+                if wait_changed {
+                    let signal = self
+                        .wait_changed
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    if let Some(signal) = signal {
+                        signal.notify_waiters();
+                    }
+                }
                 #[cfg(test)]
                 if let Some(hook) =
                     self.after_row_write.lock().unwrap_or_else(|poison| poison.into_inner()).take()
@@ -315,6 +442,10 @@ impl RecordingSummaryMaintainer {
                 // is.
                 if self.truncations(session_id) != truncations {
                     RecordingSummaries::delete(&self.pool, session_id).await?;
+                    // The wait-state row too: it may hold the old
+                    // recording's events; the fold made again builds it from
+                    // the new recording's start.
+                    crate::wait_state::delete(&self.pool, session_id).await?;
                     return Ok(true);
                 }
             }
@@ -449,9 +580,30 @@ enum Folded {
     Unchanged,
     /// The recording is gone, or its session was deleted: no row.
     Gone,
-    /// The recording's new row.
-    Row(Box<RecordingSummaryRecord>),
+    /// The recording's new row, and what the blocks folded mean for the
+    /// session's wait-state row.
+    Row(
+        Box<RecordingSummaryRecord>,
+        crate::wait_state::RecordingBlocks,
+    ),
 }
+
+/// The session's wait-state row as [`RecordingSummaryMaintainer::read_fold`]
+/// found it before reading the recording.
+#[derive(Debug, Clone, Copy)]
+struct WaitBase {
+    /// Its version; `None`: no row.
+    version: Option<i64>,
+    /// Its recording mark (0 without a row).
+    mark: i64,
+}
+
+/// A session with no wait-state row, for tests that fold a recording alone.
+#[cfg(test)]
+const NO_WAIT_ROW: WaitBase = WaitBase {
+    version: None,
+    mark: 0,
+};
 
 /// A recording's fold: the summary and the agent events of every kind in the
 /// blocks folded.
@@ -471,7 +623,6 @@ struct FoldState {
     workspace_provider: Option<String>,
     selected_model: Option<String>,
     activity: SessionActivity,
-    wait: crate::inbox::WaitFold,
     /// [`LegacySessionEventSummary::agent_exit_recorded`] (fold version 2).
     #[serde(default)]
     agent_exit_recorded: bool,
@@ -487,6 +638,7 @@ fn fold_recording(
     recordings_dir: &Path,
     session_id: &str,
     stored: Option<RecordingSummaryRecord>,
+    wait_base: WaitBase,
 ) -> Folded {
     // A deleted session's recording is not a session (NI-OD6).
     if crate::session_deletion::recording_marked_deleted(recordings_dir, session_id) {
@@ -522,17 +674,59 @@ fn fold_recording(
         }
     }
     let resumed = stored.as_ref().and_then(|row| Some((position_of(row)?, fold_of(row)?)));
+    let from_start = resumed.is_none();
     let (mut tail, mut fold) = match resumed {
         Some((position, fold)) => (SessionEventsTail::resume(path.clone(), &position), fold),
         None => (SessionEventsTail::new(path.clone()), Fold::default()),
     };
+    let mut wait = crate::wait_state::RecordingBlocks {
+        base_version: wait_base.version,
+        from_start,
+        restarted: false,
+        untrusted: false,
+        events: Vec::new(),
+    };
+    let mut wait_mark = wait_base.mark;
+    // Whether the tail had a place in the file when it restarted: a tail
+    // that starts from the beginning reports a restart before its first
+    // block, which says nothing about the file.
+    let mut placed = !from_start;
     let read = tail.read_new_blocks(|block| match block {
-        TailBlock::Restart => fold = Fold::default(),
+        TailBlock::Restart => {
+            fold = Fold::default();
+            wait.events.clear();
+            wait.untrusted = false;
+            if placed {
+                // Another file than the one folded: its events are numbered
+                // from its start again, so none of the row's is a mark for
+                // them, and the row is built again from this file alone.
+                wait.restarted = true;
+                wait_mark = 0;
+            }
+        }
         TailBlock::Block(block_events) => {
-            fold.agent_events +=
-                ahr_events::visit_block_session_info_events(&path, block_events, |event| {
-                    fold.summary.observe(&event)
-                });
+            placed = true;
+            let first_ordinal = u64::try_from(fold.agent_events).unwrap_or(u64::MAX) + 1;
+            fold.agent_events += ahr_events::visit_block_summary_and_wait_events(
+                &path,
+                block_events,
+                first_ordinal,
+                |ordinal, event, summary, delivered| {
+                    if summary {
+                        fold.summary.observe(&event);
+                    }
+                    let pos = i64::try_from(ordinal).unwrap_or(i64::MAX);
+                    if pos > wait_mark && crate::inbox::WaitFold::is_relevant(&event) {
+                        if delivered {
+                            // Out of the session's order: the backfill
+                            // rebuilds the row (`RecordingBlocks::untrusted`).
+                            wait.untrusted = true;
+                        } else {
+                            wait.events.push((pos, event));
+                        }
+                    }
+                },
+            );
         }
     });
     tail.release_file();
@@ -557,10 +751,73 @@ fn fold_recording(
         );
     }
     match tail.position() {
-        Some(position) => Folded::Row(Box::new(row_of(session_id, &fold, &position, modified_ms))),
+        Some(position) => Folded::Row(
+            Box::new(row_of(session_id, &fold, &position, modified_ms)),
+            wait,
+        ),
         // Gone during the read.
         None => Folded::Gone,
     }
+}
+
+/// The wait-relevant events of `session_id`'s whole recording, each at its
+/// position in the session's wait-state recording stream (its ordinal among
+/// the file's agent events, as the maintainer numbers them,
+/// [`ahr_events::visit_block_summary_and_wait_events`]): the history the
+/// wait-state backfill rebuilds a row from (`crate::wait_state::rebuild_row`).
+/// No recording is no event. Also the number of agent events read (the last
+/// ordinal): the row's recording mark once these are applied. `None` when the
+/// recording cannot be read now. Blocking IO.
+pub(crate) fn recording_wait_events(
+    recordings_dir: &Path,
+    session_id: &str,
+) -> Option<(Vec<(i64, ah_rest_api_contract::SessionEvent)>, i64)> {
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return None;
+    }
+    let path = ahr_events::events_ahr_path(recordings_dir, session_id);
+    if regular_file_metadata(&path).is_none() {
+        return Some((Vec::new(), 0));
+    }
+    let mut tail = SessionEventsTail::new(path.clone());
+    let mut agent_events = 0_usize;
+    let mut events = Vec::new();
+    let read = tail.read_new_blocks(|block| match block {
+        // Another file than the one being read: start again from its first
+        // block.
+        TailBlock::Restart => {
+            agent_events = 0;
+            events.clear();
+        }
+        TailBlock::Block(block_events) => {
+            let first_ordinal = u64::try_from(agent_events).unwrap_or(u64::MAX) + 1;
+            agent_events += ahr_events::visit_block_summary_and_wait_events(
+                &path,
+                block_events,
+                first_ordinal,
+                |ordinal, event, _summary, _delivered| {
+                    if crate::inbox::WaitFold::is_relevant(&event) {
+                        events.push((i64::try_from(ordinal).unwrap_or(i64::MAX), event));
+                    }
+                },
+            );
+        }
+    });
+    tail.release_file();
+    if let Err(error) = read {
+        // A block that cannot be decoded ends the readable history, as it
+        // ends the summary's fold; anything else is tried again later.
+        if !tail.is_stalled() {
+            warn!(
+                session_id = %session_id,
+                path = %path.display(),
+                error = %error,
+                "reading a recording to rebuild its wait state failed"
+            );
+            return None;
+        }
+    }
+    Some((events, i64::try_from(agent_events).unwrap_or(i64::MAX)))
 }
 
 /// The recording summary [`Fold`] makes a row of.
@@ -578,7 +835,6 @@ fn row_of(
         workspace_provider: summary.workspace_provider.clone(),
         selected_model: summary.selected_model.clone(),
         activity: summary.activity.clone(),
-        wait: summary.wait.clone(),
         agent_exit_recorded: summary.agent_exit_recorded,
         failed_in_latest_execution: summary.failed_in_latest_execution,
     };
@@ -625,7 +881,9 @@ fn fold_of(row: &RecordingSummaryRecord) -> Option<Fold> {
         activity: state.activity,
         first_prompt_title: row.first_prompt_title.clone(),
         selected_model: state.selected_model,
-        wait: state.wait,
+        // Not kept since fold version 3: the session's wait is its
+        // wait-state row's, which every reader copies.
+        wait: crate::inbox::WaitFold::default(),
         agent_exit_recorded: state.agent_exit_recorded,
         failed_in_latest_execution: state.failed_in_latest_execution,
     };
@@ -780,6 +1038,10 @@ pub(crate) async fn forget(state: &AppState, session_id: &str) {
     };
     let removed = {
         let _row_writes = maintainer.row_writes.lock().await;
+        // The session's persisted wait state goes with it.
+        if let Err(error) = crate::wait_state::delete(&maintainer.pool, session_id).await {
+            warn!(session_id = %session_id, "removing a deleted session's wait state failed: {error:#}");
+        }
         RecordingSummaries::delete(&maintainer.pool, session_id).await
     };
     if let Err(error) = removed {
@@ -872,7 +1134,7 @@ mod tests {
     /// them: change this literal and `FOLD_VERSION` together.
     #[test]
     fn the_stored_fold_state_shape_is_pinned_to_the_fold_version() {
-        assert_eq!(FOLD_VERSION, 2, "bump together with the literal below");
+        assert_eq!(FOLD_VERSION, 3, "bump together with the literal below");
         let row = row_of("sess", &Fold::default(), &position(), 0);
         let state: serde_json::Value = serde_json::from_str(&row.fold_state).unwrap();
         let mut keys: Vec<_> = state.as_object().unwrap().keys().map(String::as_str).collect();
@@ -886,7 +1148,6 @@ mod tests {
                 "event_count",
                 "failed_in_latest_execution",
                 "selected_model",
-                "wait",
                 "workspace_path",
                 "workspace_provider"
             ]
@@ -927,14 +1188,14 @@ mod tests {
         std::fs::write(session.join("events.ahr"), b"x").unwrap();
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o000)).unwrap();
         let blocked = std::fs::symlink_metadata(session.join("events.ahr")).is_err();
-        let blocked_fold = fold_recording(tmp.path(), "sess", None);
+        let blocked_fold = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW);
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700)).unwrap();
         if blocked {
             assert!(matches!(blocked_fold, Folded::Unchanged));
         }
         std::fs::remove_file(session.join("events.ahr")).unwrap();
         assert!(matches!(
-            fold_recording(tmp.path(), "sess", None),
+            fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW),
             Folded::Gone
         ));
     }
@@ -975,6 +1236,203 @@ mod tests {
                 .expect("write event");
         }
         registry.flush_session(session_id);
+    }
+
+    /// The maintainer advances the session's persisted wait state from the
+    /// blocks it folds (`crate::wait_state`, the local-recordings path), each
+    /// event at its ordinal in the file, in the summary's transaction; a
+    /// recording folded from its start with no row yet gives a complete row.
+    /// A refold of the same blocks (the summary row lost, an older summary
+    /// version) writes the row no more: its version does not move. (That is the
+    /// fold's own filter of the records at or below the row's mark; the
+    /// row's guard behind it is tested in `crate::wait_state`.) A legacy
+    /// park released by the user's input is released in the row, even when
+    /// the release is in a later fold than the park (review findings H1, H4).
+    #[tokio::test]
+    async fn folded_blocks_advance_the_wait_state_once() {
+        use ah_rest_api_contract::SessionEvent;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let get = || async {
+            ah_local_db::SessionWaitStateStore::get(db.pool(), "sess")
+                .await
+                .expect("read")
+                .expect("row")
+        };
+        record(&registry, "sess", 2);
+        registry
+            .write_event(
+                "sess",
+                &SessionEvent::status(SessionStatus::Completed, 2_000),
+                2,
+            )
+            .expect("write event");
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        let row = get().await;
+        assert_eq!(row.recording_seq, 3, "the third agent event of the file");
+        assert_eq!(
+            row.origin,
+            ah_local_db::WaitStateOrigin::Backfill,
+            "the whole file"
+        );
+        assert_eq!(row.state.as_deref(), Some("ended"));
+        assert_eq!(row.status.as_deref(), Some("completed"));
+
+        // The summary row lost: the whole recording is folded again, and the
+        // row's guard refuses every event it already applied; nothing is
+        // written.
+        RecordingSummaries::delete(db.pool(), "sess").await.expect("delete");
+        maintainer.notify("sess");
+        maintainer.settle().await;
+        assert_eq!(
+            get().await.version,
+            row.version,
+            "nothing was applied twice"
+        );
+
+        // A legacy park, folded; then the user's input, folded in a later
+        // fold: released.
+        // Resumed first: a turn end does not outlive `completed`.
+        let running = SessionEvent::status(SessionStatus::Running, 2_500);
+        registry.append_event("sess", &running).expect("running");
+        let park = SessionEvent::session_awaiting_input("stop-hook", 3_000);
+        registry.append_event("sess", &park).expect("park");
+        maintainer.settle().await;
+        assert!(get().await.needs_input, "parked");
+        let input = SessionEvent::user_input("go on".to_string(), "text", None, None, 3_001);
+        registry.append_event("sess", &input).expect("input");
+        maintainer.settle().await;
+        let released = get().await;
+        assert!(!released.needs_input, "the input released the park");
+        assert_eq!(released.recording_seq, 6);
+    }
+
+    /// M16 review finding 4: a fold whose wait-state write fails still
+    /// writes the recording's summary (the session list's), and leaves the
+    /// row for the backfill to rebuild.
+    #[tokio::test]
+    async fn a_failed_wait_state_write_keeps_the_summary_and_marks_the_row() {
+        use ah_rest_api_contract::SessionEvent;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let running = SessionEvent::status(SessionStatus::Running, 1_000);
+        registry.append_event("sess", &running).expect("running");
+        maintainer.settle().await;
+        let before = RecordingSummaries::get(db.pool(), "sess").await.unwrap().expect("summary");
+
+        maintainer.fail_wait_state_writes(true);
+        let park = SessionEvent::session_awaiting_input("stop-hook", 2_000);
+        registry.append_event("sess", &park).expect("park");
+        maintainer.settle().await;
+        let after = RecordingSummaries::get(db.pool(), "sess").await.unwrap().expect("summary");
+        assert!(
+            after.folded_offset > before.folded_offset,
+            "the summary moved on although the row could not"
+        );
+        let row = ah_local_db::SessionWaitStateStore::get(db.pool(), "sess")
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(
+            row.origin,
+            ah_local_db::WaitStateOrigin::Partial,
+            "left for the backfill"
+        );
+    }
+
+    /// M16 review finding 5: a recording that goes away and comes back as a
+    /// new file is folded from that file's start into the row: its first
+    /// records are not skipped as if they were the old file's.
+    #[tokio::test]
+    async fn a_recording_gone_and_back_reaches_the_row_from_its_start() {
+        use ah_rest_api_contract::{SessionAgentQuestionKind, SessionEvent};
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let row =
+            || async { ah_local_db::SessionWaitStateStore::get(db.pool(), "sess").await.unwrap() };
+        registry
+            .append_event("sess", &SessionEvent::status(SessionStatus::Running, 1_000))
+            .expect("running");
+        registry
+            .append_event(
+                "sess",
+                &SessionEvent::session_awaiting_input("stop-hook", 2_000),
+            )
+            .expect("park");
+        maintainer.settle().await;
+        assert_eq!(
+            row().await.expect("row").kind.as_deref(),
+            Some("ended_turn")
+        );
+
+        // The file goes away, without a re-import, and the maintainer sees it.
+        registry.finalize_session("sess");
+        std::fs::remove_file(ahr_events::events_ahr_path(tmp.path(), "sess")).expect("remove");
+        maintainer.notify("sess");
+        maintainer.settle().await;
+
+        // A new file: its first two records are a resume and a question.
+        registry
+            .append_event(
+                "sess",
+                &SessionEvent::session_resumed(
+                    ah_rest_api_contract::SessionDeliverer::Human,
+                    3_000,
+                ),
+            )
+            .expect("resume");
+        registry
+            .append_event(
+                "sess",
+                &SessionEvent::agent_question(
+                    "q-2",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    4_000,
+                ),
+            )
+            .expect("question");
+        maintainer.settle().await;
+        let row = row().await.expect("the new file's row");
+        assert_eq!(row.kind.as_deref(), Some("blocked_question"), "{row:?}");
+        assert_eq!(row.recording_seq, 2);
+    }
+
+    /// A fold that changes what a session waits on wakes the inbox's readers
+    /// (the cache-expiry notifier, the evaluation scheduler wait on the
+    /// signal), and one that changes no wait does not.
+    #[tokio::test]
+    async fn a_fold_that_changes_a_wait_wakes_the_inbox() {
+        use ah_rest_api_contract::SessionEvent;
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, maintainer, registry) = maintained(tmp.path()).await;
+        let signal = Arc::new(tokio::sync::Notify::new());
+        maintainer.wake_on_wait_change(Arc::clone(&signal));
+
+        let woken = signal.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let running = SessionEvent::status(SessionStatus::Running, 1_000);
+        registry.append_event("sess", &running).expect("running");
+        let park = SessionEvent::session_awaiting_input("stop-hook", 2_000);
+        registry.append_event("sess", &park).expect("park");
+        maintainer.settle().await;
+        tokio::time::timeout(Duration::from_secs(10), woken)
+            .await
+            .expect("the park woke the inbox");
+
+        let quiet = signal.notified();
+        tokio::pin!(quiet);
+        quiet.as_mut().enable();
+        let again = SessionEvent::status(SessionStatus::Running, 3_000);
+        registry.append_event("sess", &again).expect("running again");
+        maintainer.settle().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), quiet).await.is_err(),
+            "a fold that changes no wait wakes nobody"
+        );
     }
 
     /// A fold that read a recording before its re-import must not write the

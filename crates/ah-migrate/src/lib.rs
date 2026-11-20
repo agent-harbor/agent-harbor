@@ -795,6 +795,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   follow-up, the outcome.
 /// * `email_thread_replies`: each reply, new until its summary is recorded.
 ///
+/// The persisted per-session wait state (Session-Activity-States.md; migration
+/// `20261120000200_session_wait_state`), which the REST server keeps only
+/// in a single-user deployment: serving it hosted needs request and
+/// delivery-worker grants designed first, since both logins append session
+/// events and the row is written in the append's transaction:
+///
+/// * `session_wait_state`: each session's projected wait state and the fold
+///   it was projected from.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -802,7 +811,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 38] = [
+const UNSERVED_TENANT_TABLES: [&str; 39] = [
     "agents",
     "runtimes",
     "operations",
@@ -841,6 +850,7 @@ const UNSERVED_TENANT_TABLES: [&str; 38] = [
     "connector_proposal_effects",
     "email_threads",
     "email_thread_replies",
+    "session_wait_state",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

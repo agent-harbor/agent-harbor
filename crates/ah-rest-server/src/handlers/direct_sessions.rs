@@ -593,6 +593,24 @@ pub async fn register_direct_session(
                     }
                 };
             }
+            // The new session's persisted wait state, empty and complete
+            // (`crate::wait_state`), with its row: its origin's uploads
+            // advance it from its first frame. A multi-tenant server keeps no
+            // rows yet.
+            if crate::wait_state::kept_on(&state.config) {
+                crate::wait_state::create_live_in_tx(
+                    tx.as_mut(),
+                    &session_id,
+                    Some(org_id.clone()),
+                    None,
+                    Some(stored_status(&registration.status)),
+                )
+                .await
+                .map_err(|error| {
+                    ServerError::Internal(format!("creating the wait-state row: {error:#}"))
+                        .into_response()
+                })?;
+            }
             tx.commit().await.map_err(|e| internal(e.into()))?;
             info!(
                 target: "ah_audit",
@@ -747,6 +765,21 @@ async fn update_registered(
         .update_status(session_id, &status, ended_at.as_deref())
         .await
         .map_err(internal)?;
+    // The session's persisted wait state, re-projected for the status the
+    // registration wrote without an event (`crate::wait_state`). Logged, not
+    // refused: the row is then stale until the session's next relevant event
+    // or the backfill. A multi-tenant server keeps no rows yet.
+    if crate::wait_state::kept_on(&state.config) {
+        if let Err(error) = crate::wait_state::set_status_now(
+            state.db.pool(),
+            session_id,
+            stored_status(&registration.status),
+        )
+        .await
+        {
+            warn!(session_id = %loggable_id(session_id), "re-projecting the wait state failed: {error:#}");
+        }
+    }
     // Logged once every write succeeded, so the log never reports an update
     // the answer then refused.
     log_re_registration(session_id, origin, registration, stored.as_ref(), &status);
