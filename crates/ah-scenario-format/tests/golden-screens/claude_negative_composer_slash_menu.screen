@@ -1,0 +1,10 @@
+● Five of the six checks pass. The lint check fails: two warnings
+  are treated as errors.
+
+✻ Cogitated for 1s · done
+
+────────────────────────────────────────────────────────────────────────────────
+❯ /exit
+────────────────────────────────────────────────────────────────────────────────
+  ❯ /exit                       Exit the CLI
+    /context                    Visualize current context usage as a colored

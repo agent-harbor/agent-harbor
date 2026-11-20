@@ -222,3 +222,36 @@ describe('afp_areq2 the refused calls of the recordings are hidden', () => {
     });
   }
 });
+
+describe("the runner's keystrokes in the recordings are not questions", () => {
+  for (const recording of RECORDED_FIXTURES) {
+    const events = recordedEventsWithFileEdits(recording) as unknown as Array<
+      Record<string, unknown>
+    >;
+    const inputs = events
+      .filter(event => event['type'] === 'user_input')
+      .map(event => String(event['content']).replace(/\s+/g, ' ').trim());
+    it(`${recording.meta.name}: neither a typed prompt nor \`/exit\` is an agent question`, () => {
+      for (const event of events.filter(e => e['type'] === 'agent_question')) {
+        const prompt = String(event['prompt'] ?? '');
+        const options = (event['options'] as Array<{ label?: string }> | undefined) ?? [];
+        const typed = options
+          .map(option => option.label ?? '')
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        expect(prompt.trimStart()).not.toMatch(/^❯/);
+        expect(options.map(option => option.label ?? '')).not.toContainEqual(
+          expect.stringMatching(/^\/exit\b/),
+        );
+        expect(inputs.some(input => typed !== '' && input.startsWith(typed))).toBe(false);
+      }
+      for (const level of LEVELS) {
+        for (const row of allRows(presentActivity(events, level, { live: false }))) {
+          if (row.category !== 'question') continue;
+          expect(row.title).not.toMatch(/^\s*❯|\/exit/);
+        }
+      }
+    });
+  }
+});

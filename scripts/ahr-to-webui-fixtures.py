@@ -247,7 +247,38 @@ def wire_events(live_records, native_records, session_id: str, scrub: Scrubber):
         if e.get("type") == "tool_result" and e.get("tool_execution_id") in started:
             e["timestamp"] = max(e["timestamp"], started[e["tool_execution_id"]])
     out.sort(key=lambda e: (e["timestamp"], 1 if e.get("type") == "tool_result" else 0))
-    return out
+    return drop_composer_questions(out)
+
+
+def normalized(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def drop_composer_questions(events):
+    """Leave out the questions the recorder read off Claude Code's composer.
+
+    The runner types each input into the composer and quits with `/exit`. An
+    `ah` whose native-question recognizer predates the fix in
+    crates/ah-scenario-format (`is_claude_composer_or_its_menu`) took both
+    screens for `AskUserQuestion` pickers: the typed prompt (its wrapped
+    lines as the "options", the banner above as the "prompt") and the
+    slash-command menu under `❯ /exit`. They are the runner's keystrokes,
+    not the agent's questions: the question, its awaiting-input pair and
+    nothing else are dropped, keyed by the request id.
+    """
+    inputs = [normalized(e.get("content")) for e in events if e.get("type") == "user_input"]
+    composer = set()
+    for e in events:
+        if e.get("type") != "agent_question" or ":native-question:" not in str(e.get("request")):
+            continue
+        prompt = str(e.get("prompt") or "").lstrip()
+        typed = normalized(" ".join(str(o.get("label") or "") for o in e.get("options") or []))
+        if prompt.startswith("❯") or (typed and any(i.startswith(typed) for i in inputs)):
+            composer.add(e.get("request"))
+    if not composer:
+        return events
+    kinds = {"agent_question", "session_awaiting_input", "session_awaiting_input_kind"}
+    return [e for e in events if not (e.get("type") in kinds and e.get("request") in composer)]
 
 
 def last_line(text: str) -> str | None:
