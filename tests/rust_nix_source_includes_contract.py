@@ -9,7 +9,7 @@ the workspace members plus the explicit `rootFiles` list. A crate that
 points rust-embed's `#[folder]` at one, compiles in a checkout and fails
 only in the Nix build, which is how `ah-cloud-bootstrap` broke the macOS app
 when it began embedding `packaging/cloud-launchers/common/`
-(issues/2026-11-20-nix-rust-source-omits-packaging-cloud-launchers-common-
+(resolved issue, in git history: issues/2026-11-20-nix-rust-source-omits-packaging-cloud-launchers-common-
 so-the-macos-app-does-not-build.org).
 
 This scans the non-test Rust source of every workspace member (and the
