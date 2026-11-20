@@ -32,6 +32,7 @@
 #![deny(missing_docs)]
 
 pub mod active_proxy;
+pub mod approved_call;
 pub mod audit;
 pub mod builtin;
 pub mod capability;
