@@ -48,6 +48,14 @@
 //! `src/live_keys.rs`'s unit tests and the `f10_closes_the_session...` test in
 //! `src/record.rs` build `LiveCommandAvailability`, which gained the
 //! `account_popup` field; they set it and assert no other thing differently.
+//!
+//! M7b gave the popup the Switch Account button as its first row, so this
+//! file's expectations of the popup's rows carry that row and nothing else
+//! changed: `binding_popup_rows` and the four-row expectation of the leader
+//! test start with `[ Switch Account ]`; the popup's height is 15 rows plus
+//! the border (was 14); the scroll test's last window starts at row 6 (was
+//! 5: one row more to scroll past); the failed-refresh test reads the
+//! account's name from the second row.
 
 #![cfg(unix)]
 
@@ -991,6 +999,8 @@ async fn row_until_popup(
 /// not alternates, and the session's own is not its own alternate.
 fn binding_popup_rows() -> Vec<String> {
     vec![
+        // The Switch Account button is the first row (M7b).
+        "[ Switch Account ]".to_string(),
         "work-api".to_string(),
         figure("Plan", "Claude Max 20x"),
         "5-hour window".to_string(),
@@ -1077,7 +1087,7 @@ async fn a_click_on_the_segment_opens_the_popup_above_it_with_the_served_rows() 
             TALL - 1,
             "above the status row"
         );
-        assert_eq!(layout.rect.height, 14 + 2, "its 14 rows and the border");
+        assert_eq!(layout.rect.height, 15 + 2, "its 15 rows and the border");
         assert_eq!(
             body_lines(&session, &buffer),
             binding_popup_rows(),
@@ -1226,6 +1236,7 @@ async fn a_popup_whose_segment_is_not_drawn_opens_at_the_rows_right_end() {
     assert_eq!(
         body_lines(&session, &buffer),
         vec![
+            "[ Switch Account ]".to_string(),
             "work-api".to_string(),
             figure("Plan", "Claude Max 20x"),
             "Alternates".to_string(),
@@ -1241,7 +1252,7 @@ async fn a_popup_whose_segment_is_not_drawn_opens_at_the_rows_right_end() {
 async fn the_popup_scrolls_closes_and_takes_every_key() {
     let (_hub, mut session) = session_with_segment(default_layout()).await;
     let mut agent = Vec::new();
-    // A 12-row screen shows 9 of the 14 content rows (11 rows above the
+    // A 12-row screen shows 9 of the 15 content rows (11 rows above the
     // status row, less the two borders).
     let row = status_row(&mut session, 120, HEIGHT);
     let (column, _) = segment_cells(&row, "\u{27f3} 1h40m").expect("the segment");
@@ -1284,7 +1295,7 @@ async fn the_popup_scrolls_closes_and_takes_every_key() {
     assert_eq!(marks(&buffer), (true, true));
     press(&mut session, key(KeyCode::End), &mut agent);
     let buffer = draw(&mut session, 120, HEIGHT);
-    assert_eq!(body_lines(&session, &buffer), all[5..].to_vec());
+    assert_eq!(body_lines(&session, &buffer), all[6..].to_vec());
     assert_eq!(
         marks(&buffer),
         (true, false),
@@ -1295,7 +1306,7 @@ async fn the_popup_scrolls_closes_and_takes_every_key() {
     assert_eq!(body_lines(&session, &buffer), all[..9].to_vec());
     press(&mut session, key(KeyCode::PageDown), &mut agent);
     let buffer = draw(&mut session, 120, HEIGHT);
-    assert_eq!(body_lines(&session, &buffer), all[5..].to_vec());
+    assert_eq!(body_lines(&session, &buffer), all[6..].to_vec());
     // The popup takes every key: the leader enters no leader mode, a letter
     // reaches no agent.
     press(&mut session, leader(), &mut agent);
@@ -1436,7 +1447,7 @@ async fn a_hub_that_stops_answering_keeps_the_last_answer() {
     })
     .await;
     let lines = body_lines(&session, &buffer);
-    assert_eq!(lines[0], "work-api");
+    assert_eq!(lines[1], "work-api");
     assert!(lines.contains(&"the hub answered HTTP 503; showing the last answer".to_string()));
     assert!(lines.contains(&figure("Used", "62%")), "{lines:?}");
 }
