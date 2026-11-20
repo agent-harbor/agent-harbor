@@ -1306,17 +1306,93 @@ struct KeyframeCacheEntry {
     events: Option<Vec<AhrEvent>>,
 }
 
-static KEYFRAME_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<std::path::PathBuf, std::sync::Arc<KeyframeCacheEntry>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+impl KeyframeCacheEntry {
+    /// The bytes the entry holds, for the cache's budget.
+    fn approx_bytes(&self) -> usize {
+        self.index
+            .keyframes
+            .iter()
+            .map(|keyframe| keyframe.screen.len() + 64)
+            .sum::<usize>()
+            + self.blocks.as_ref().map_or(0, |blocks| blocks.len() * 24)
+            + self.events.as_ref().map_or(0, |events| {
+                events
+                    .iter()
+                    .map(|event| match event {
+                        AhrEvent::Data { data, .. } => data.len() + 32,
+                        _ => 32,
+                    })
+                    .sum()
+            })
+    }
+}
+
+/// The keyframe indexes the server keeps, least recently used first, bounded
+/// by the bytes they hold.
+#[derive(Default)]
+struct KeyframeCache {
+    entries: Vec<(
+        std::path::PathBuf,
+        std::sync::Arc<KeyframeCacheEntry>,
+        usize,
+    )>,
+}
+
+/// The keyframe cache's budget.
+const KEYFRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+impl KeyframeCache {
+    /// The entry of `path`, now the most recently used.
+    fn touch(&mut self, path: &Path) -> Option<std::sync::Arc<KeyframeCacheEntry>> {
+        let at = self.entries.iter().position(|(p, ..)| p == path)?;
+        let item = self.entries.remove(at);
+        let entry = item.1.clone();
+        self.entries.push(item);
+        Some(entry)
+    }
+
+    /// Records `path`'s entry at `bytes` and evicts the least recently used
+    /// entries past the budget (never the one just recorded).
+    fn record(
+        &mut self,
+        path: &Path,
+        entry: std::sync::Arc<KeyframeCacheEntry>,
+        bytes: usize,
+        budget: usize,
+    ) {
+        self.entries.retain(|(p, ..)| p != path);
+        self.entries.push((path.to_path_buf(), entry, bytes));
+        let mut total: usize = self.entries.iter().map(|(.., b)| b).sum();
+        while total > budget && self.entries.len() > 1 {
+            let (.., evicted) = self.entries.remove(0);
+            total -= evicted;
+        }
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(.., b)| b).sum()
+    }
+}
+
+static KEYFRAME_CACHE: std::sync::LazyLock<std::sync::Mutex<KeyframeCache>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The keyframe index of the recording at `path`: from the cache when the
 /// file is unchanged, else built (one pass) and cached.
 fn keyframe_index_for(path: &Path) -> ServerResult<std::sync::Arc<KeyframeCacheEntry>> {
+    keyframe_index_in(&KEYFRAME_CACHE, path, KEYFRAME_CACHE_BYTES)
+}
+
+fn keyframe_index_in(
+    cache: &std::sync::Mutex<KeyframeCache>,
+    path: &Path,
+    budget: usize,
+) -> ServerResult<std::sync::Arc<KeyframeCacheEntry>> {
     let meta = std::fs::metadata(path)
         .map_err(|e| ServerError::Internal(format!("recording {}: {e}", path.display())))?;
     let (len, modified) = (meta.len(), meta.modified().ok());
-    if let Some(entry) = KEYFRAME_CACHE.lock().ok().and_then(|cache| cache.get(path).cloned()) {
+    if let Some(entry) = cache.lock().ok().and_then(|mut cache| cache.touch(path)) {
         if entry.len == len && entry.modified == modified {
             return Ok(entry);
         }
@@ -1352,8 +1428,8 @@ fn keyframe_index_for(path: &Path) -> ServerResult<std::sync::Arc<KeyframeCacheE
         blocks,
         events,
     });
-    if let Ok(mut cache) = KEYFRAME_CACHE.lock() {
-        cache.insert(path.to_path_buf(), entry.clone());
+    if let Ok(mut cache) = cache.lock() {
+        cache.record(path, entry.clone(), entry.approx_bytes(), budget);
     }
     Ok(entry)
 }
@@ -1523,6 +1599,25 @@ mod tests {
             }
         }
         parser.screen().contents()
+    }
+
+    #[test]
+    fn tdp_areq7_the_keyframe_cache_evicts_the_least_recently_used_past_its_budget() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let paths: Vec<_> = dirs.iter().map(|dir| line_recording(dir.path(), 30)).collect();
+        let cache = std::sync::Mutex::new(KeyframeCache::default());
+        keyframe_index_in(&cache, &paths[0], usize::MAX).unwrap();
+        let one = cache.lock().unwrap().total_bytes();
+        assert!(one > 0);
+        // A budget for two: the third evicts the least recently used.
+        let budget = one * 2 + one / 2;
+        keyframe_index_in(&cache, &paths[1], budget).unwrap();
+        keyframe_index_in(&cache, &paths[0], budget).unwrap();
+        keyframe_index_in(&cache, &paths[2], budget).unwrap();
+        let kept: Vec<_> =
+            cache.lock().unwrap().entries.iter().map(|(path, ..)| path.clone()).collect();
+        assert_eq!(kept, vec![paths[0].clone(), paths[2].clone()]);
+        assert!(cache.lock().unwrap().total_bytes() <= budget);
     }
 
     #[test]
