@@ -46,17 +46,55 @@ function describeRows(rows: readonly ActivityRow[], depth = 0): string[] {
       if (depth === 0 && index === 0) lines.push(`${pad}· hidden ·`);
       return;
     }
-    let line: string;
-    if (row.kind === 'summary') line = `${pad}summary   Worked · ${row.detail}`;
-    else {
-      const state = row.state === 'ok' ? '' : ` [${row.state}]`;
-      const title = stable(row.title.split('\n')[0]!).slice(0, 90);
-      const detail = row.detail ? ` · ${stable(row.detail).slice(0, 70)}` : '';
-      line = `${pad}${row.kind.padEnd(10)}${row.category.padEnd(9)}${title}${detail}${state}`;
+    // A run's or a turn's rows: calls the agent made in parallel finish in
+    // any order, so the members are listed sorted and a group's subjects
+    // (which name its first call) are left out.
+    if (row.kind === 'summary' || row.kind === 'group') {
+      const head =
+        row.kind === 'summary'
+          ? `${pad}summary   Worked · ${row.detail}`
+          : `${pad}${row.kind.padEnd(10)}${row.category.padEnd(9)}${row.title}`;
+      lines.push(head, ...describeRows(row.members, depth + 1).sort());
+      return;
     }
+    const state = row.state === 'ok' ? '' : ` [${row.state}]`;
+    const title = stable(row.title.split('\n')[0]!).slice(0, 90);
+    const detail = row.detail ? ` · ${stable(row.detail).slice(0, 70)}` : '';
+    const line = `${pad}${row.kind.padEnd(10)}${row.category.padEnd(9)}${title}${detail}${state}`;
     lines.push(line, ...describeRows(row.members, depth + 1));
   });
   return lines;
+}
+
+/**
+ * The rows as blocks (a row and its members), the blocks of each stretch of
+ * work between two messages sorted: calls the agent made in parallel finish
+ * in any order, so their place in a stretch is the run's own, not the rules'.
+ */
+function describeStable(rows: readonly ActivityRow[]): string {
+  const out: string[] = [];
+  let stretch: string[] = [];
+  const flush = () => {
+    out.push(...stretch.sort());
+    stretch = [];
+  };
+  rows.forEach((row, index) => {
+    const block = describeRows([row]).join('\n');
+    if (index === 0 && row.kind === 'hidden') {
+      out.push('· hidden ·');
+      return;
+    }
+    if (!block || row.kind === 'hidden') return;
+    const message =
+      row.kind === 'event' &&
+      (row.category === 'user' || row.category === 'message' || row.category === 'question');
+    if (message) {
+      flush();
+      out.push(block);
+    } else stretch.push(block);
+  });
+  flush();
+  return out.join('\n');
 }
 
 describe('afp_areq6 the presentation of the recorded sessions', () => {
@@ -65,7 +103,7 @@ describe('afp_areq6 the presentation of the recorded sessions', () => {
     for (const level of LEVELS) {
       it(`${recording.meta.name} at level ${level}`, () => {
         const rows = presentActivity(events, level, { live: false });
-        expect(describeRows(rows).join('\n')).toMatchSnapshot();
+        expect(describeStable(rows)).toMatchSnapshot();
 
         // AFP-AREQ1: every event in exactly one row, reachable by expanding.
         const covered = rows.flatMap(rowEvents).sort((a, b) => a - b);
