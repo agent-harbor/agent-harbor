@@ -4337,9 +4337,10 @@ type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
 /// Repeated signals do not move an existing deadline forward, so signal floods
 /// cannot keep an uncooperative child alive indefinitely.
 ///
-/// On Unix the PTY leader is the command supervisor, which accepts the signal
-/// from its parent and sends it to every member of the tree itself; it alone
-/// is signalled, as for the forced stop, so the agent receives it once.
+/// On Unix the PTY leader is the command supervisor, which accepts the request
+/// from its parent (through its stop channel, then the signal) and sends the
+/// signal to every member of the tree itself; it alone is signalled, as for
+/// the forced stop, so the agent receives it once.
 fn arm_recorded_child_termination(
     session: &mut RecordingSession,
     agent_pid: Option<u32>,
@@ -4350,7 +4351,7 @@ fn arm_recorded_child_termination(
     let delivered = agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
         let signal =
             libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
-        ah_recorder::pty_utils::signal_pty_supervisor(pid, signal).map_err(Into::into)
+        session.signal_supervisor(pid, signal).map_err(Into::into)
     });
     #[cfg(not(unix))]
     let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
@@ -4383,8 +4384,7 @@ fn force_recorded_child_termination(
     #[cfg(unix)]
     let delivered = if supervised {
         agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
-            ah_recorder::pty_utils::signal_pty_supervisor(pid, signal as libc::c_int)
-                .map_err(Into::into)
+            session.signal_supervisor(pid, signal as libc::c_int).map_err(Into::into)
         })
     } else {
         deliver_recorded_child_signal(session, agent_pid, signal)
@@ -12168,6 +12168,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .collect::<Vec<_>>(),
     );
 
+    // The channel through which this recorder asks the supervisor to stop
+    // (`ah_proc_contain::command_supervisor::StopChannel`): Darwin can report
+    // a stop signal that waited as sent by another process, so the signal's
+    // sender alone could drop the stop. Without one (no private FIFO could be
+    // made) the supervisor still reads the sender.
+    #[cfg(unix)]
+    let supervisor_stop = match ah_proc_contain::command_supervisor::StopChannel::new() {
+        Ok(channel) => {
+            let (key, path) = channel.env();
+            match path.to_str() {
+                Some(path) => {
+                    pty_config.env_vars.push((key.to_owned(), path.to_owned()));
+                    Some(channel)
+                }
+                None => {
+                    warn!(path = %path.display(), "Supervisor stop channel path is not UTF-8; not using it");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            warn!(%error, "Could not make the supervisor stop channel; the supervisor reads signal senders");
+            None
+        }
+    };
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context(if cfg!(unix) {
@@ -12598,6 +12624,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         Some(recording_terminal_state.clone()),
     );
     session.attach_backlog(pty_backlog);
+    #[cfg(unix)]
+    if let Some(channel) = supervisor_stop {
+        session.set_supervisor_stop_channel(channel);
+    }
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
