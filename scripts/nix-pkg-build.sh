@@ -442,6 +442,32 @@ EOF
       fi
     else
       available="$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' /proc/meminfo 2>/dev/null || true)"
+      # A capped container sees the HOST's MemAvailable, not its own ceiling.
+      # The ephemeral pool is not uniform about this: one runner reported
+      # `cgroup memory.max: max` on a 24 GiB container, while another
+      # announced "nixos-ci-bare-001: this job reached 12 GiB memory cap and
+      # the kernel OOM-killed 1 process(es) in it" (run 44567353349, job
+      # 135712635078). Reading only /proc/meminfo there would plan for the
+      # host and be killed by the cap, so take whichever is smaller.
+      # No `break` in this loop on purpose: `tests/attic_workflow_contract.py`
+      # pins an eight-space "break" in the Attic retry loop and counts it as a
+      # substring, so a more deeply indented one elsewhere in this file makes
+      # that fixture match twice and refuse. The `-z` guard gives the same
+      # first-wins behaviour.
+      local own cap=""
+      own="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup 2>/dev/null || true)"
+      for base in "/sys/fs/cgroup${own}" /sys/fs/cgroup; do
+        if [[ -z "$cap" && -r "$base/memory.max" ]]; then
+          cap="$(cat "$base/memory.max" 2>/dev/null || true)"
+        fi
+      done
+      if [[ "${cap:-max}" =~ ^[0-9]+$ ]]; then
+        local cap_mib=$((cap / 1048576))
+        if [[ "$available" =~ ^[0-9]+$ ]] && ((cap_mib > 0 && cap_mib < available)); then
+          info "this job's cgroup caps memory at ${cap_mib} MiB, below the host's ${available} MiB available; bounding by the cap"
+          available="$cap_mib"
+        fi
+      fi
     fi
     if [[ ! "$available" =~ ^[1-9][0-9]*$ ]]; then
       error "could not read MemAvailable from /proc/meminfo, so the build cannot be bounded by memory; set AH_NIX_BUILD_MEM_AVAILABLE_MIB, or AH_NIX_BUILD_MAX_JOBS and AH_NIX_BUILD_CORES instead"
