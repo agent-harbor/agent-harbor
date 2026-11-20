@@ -903,8 +903,13 @@ mod tests {
         );
 
         // `/clear`: the same process now runs another session, written with
-        // the same length, and its modification time put back.
+        // the same length, and its modification time put back. The kernel
+        // stamps file times from a coarse clock (a tick of 1-10 ms unless the
+        // file system has multigrain timestamps), so the rewrite is made a
+        // tick later, as a real `/clear` is; within one tick only a reported
+        // change tells them apart (`forget`, below).
         let modified = std::fs::metadata(&entry).expect("stat").modified().expect("mtime");
+        std::thread::sleep(Duration::from_millis(50));
         let successor = "11111111-2222-4333-8444-666666666666";
         write_registry_entry(temp.path(), agent.pid(), successor);
         std::fs::File::options()
@@ -919,6 +924,17 @@ mod tests {
             "a rewritten entry is read again"
         );
         assert_eq!(reader.files_read(), 3);
+
+        // Within one tick: the stamp may not change, but a change reported
+        // for the entry makes the next read parse it again.
+        write_registry_entry(temp.path(), agent.pid(), SESSION);
+        reader.forget(&entry);
+        assert_eq!(
+            reader.current_session_id(&registration).as_deref(),
+            Some(SESSION),
+            "a forgotten entry is read again"
+        );
+        assert_eq!(reader.files_read(), 4);
     }
 
     /// Liveness is not cached with the content: an entry whose process has

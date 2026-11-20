@@ -677,10 +677,11 @@ Design (serves the requirement above):
     start a pass;
   - a change in the session map, except an entry of the agent's own process
     tree (`<pid>.json`, the pid descending from the recorded agent) while the
-    pinned session's registration is looked for, or any entry while a
-    candidate waits to be named; the map is still read on every pass, as
-    rule 3 requires. A change reported for an entry makes its next read
-    parse it again;
+    pinned session's registration is looked for or a candidate waits to be
+    named: only such an entry can name this recording's process, and any
+    other can at most make a candidate another's, which it already does not
+    follow. The map is still read on every pass, as rule 3 requires. A
+    change reported for an entry makes its next read parse it again;
   - a change of an AntiGravity proof input while no transcript is proven for
     now only.
 - **Timers that remain** are deadlines of the discovery's own state, each
@@ -695,16 +696,20 @@ Design (serves the requirement above):
   starts a pass; and passes at 150 ms for 5 s after a change of a file the
   pass then proved for now only (its first record still being written), of
   a directory (one created under a root may gain files before its own watch
-  is added), or after lost changes. A candidate this recording does not
-  follow (another's session, an unmapped one it may not take) keeps none of
-  these going. A **safety rescan** runs every 2 minutes as the backstop for
+  is added), or after lost changes. Another's session keeps none of these
+  going; an unmapped one this recording may not take keeps only the decaying
+  recheck, since its verdict can change with nothing under a root changing
+  (the grace of a lease that names no agent, another recording ending). A **safety rescan** runs every 2 minutes as the backstop for
   a change the platform did not report, and forgets every settled
   rejection. A discovery that waits for changes checks every 150 ms whether
   its recording stops, which reads a flag and scans nothing. No two passes
   start less than 150 ms apart, so a burst of changes is one pass.
 - **Lost changes.** A queue overflow the platform reports (inotify
   `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`), or more distinct changed
-  paths than the recorder keeps (4096), starts a full pass.
+  paths than the recorder keeps (4096), starts a full pass, and on Linux the
+  recursive roots are walked again so a directory whose creation was lost
+  is watched. A watched directory beside the roots that is removed and
+  recreated is watched again on the next pass.
 - **Fallback.** When the roots cannot be watched (no watcher can be made,
   the per-user inotify watch or instance limit is exhausted, or the watcher
   reports a failure later), discovery warns once and runs on its 150 ms

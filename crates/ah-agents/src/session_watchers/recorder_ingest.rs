@@ -5402,7 +5402,12 @@ fn discovery_interest(
                         _ => false,
                     }
                 };
-                if state.unsettled || (state.registration_needed && of_the_agent()) {
+                // Only an entry of the recorded agent's own process tree can
+                // name the pinned session's process, or make a waiting
+                // candidate this recording's; any other entry can at most
+                // make it another's, which it already does not follow. Other
+                // Claude Code processes rewrite their entries constantly.
+                if (state.unsettled || state.registration_needed) && of_the_agent() {
                     Interest::All
                 } else {
                     Interest::None
@@ -15035,6 +15040,61 @@ mod tests {
             anyhow::ensure!(
                 after.0 <= 1,
                 "idle recording kept rescanning: {after:?}; {}",
+                log.failure_hint()
+            );
+            Ok(())
+        }
+
+        /// Review finding: while an unmapped session neither recording may
+        /// take waits to be named, rewrites of another process's registry
+        /// entry (its status, constantly) wake no pass: only an entry of the
+        /// recorded agent's own process tree can make it this recording's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn registry_churn_does_not_wake_recordings_waiting_on_an_unmapped_session()
+        -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-unmapped-churn")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 20, 10, 5)?;
+            let workspace = temp.path().join("ws");
+            let first = start(&config, &workspace, None)?;
+            first_pass(&first.stats).await?;
+            let second = start(&config, &workspace, None)?;
+            first_pass(&second.stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "UNMAPPED"),
+            )
+            .context("write an unmapped transcript")?;
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(2)).await;
+            let before = (first.stats.passes(), first.stats.directories_read());
+            let foreign = config.join("sessions/4000000.json");
+            for index in 0..20 {
+                std::fs::write(
+                    &foreign,
+                    serde_json::json!({
+                        "pid": std::process::id(),
+                        "sessionId": "11111111-2222-4333-8444-555555555555",
+                        "status": format!("busy-{index}"),
+                    })
+                    .to_string(),
+                )
+                .context("rewrite a foreign registry entry")?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let after = (
+                first.stats.passes() - before.0,
+                first.stats.directories_read() - before.1,
+            );
+            log.append(format!(
+                "unmapped+churn 5s (passes, directories_read): {after:?}"
+            ))?;
+            first.stop.store(true, Ordering::Relaxed);
+            second.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                after.0 <= 2,
+                "registry churn woke {after:?}; {}",
                 log.failure_hint()
             );
             Ok(())
