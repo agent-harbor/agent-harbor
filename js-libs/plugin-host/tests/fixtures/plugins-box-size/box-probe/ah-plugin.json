@@ -1,0 +1,11 @@
+{
+  "id": "box-probe",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["tui"],
+  "contributes": {
+    "panels": [{ "id": "box", "title": "Box probe", "minSize": { "w": 40, "h": 3 } }]
+  },
+  "capabilities": {}
+}

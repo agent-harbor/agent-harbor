@@ -16,9 +16,11 @@
 //!     Analytics screen re-composites it through the frozen VT compositor (X7c),
 //!     and places the streamed status-bar slot via the frozen host slot placer,
 //!   - routes the focused panel's **key** back to the host as a
-//!     `contribution/event` (POST `/api/v1/plugin/events`) and a panel **resize**
-//!     as a `contribution/resize` (POST `/api/v1/plugin/resize`) — closing the
-//!     LiveView round-trip so a `refresh`/resize re-renders in the host.
+//!     `contribution/event` (POST `/api/v1/plugin/events`) and each panel's real
+//!     **box** (its drawn content rect, after its first frame and on every
+//!     change) as a `contribution/resize` (POST `/api/v1/plugin/resize`) —
+//!     closing the LiveView round-trip so a `refresh`/resize re-renders in the
+//!     host.
 //!
 //! Everything is gated: the feed is only ever constructed when the flag is on, so
 //! with the flag off no surface is attached and the dashboard is byte-identical.
@@ -158,13 +160,17 @@ impl PluginSurfaceFeed {
         self.post_event(&ev);
     }
 
-    /// Route a panel resize back to the host as `contribution/resize` for every
-    /// open panel whose box changed. No-op when no surface is attached.
-    pub fn route_resize(&self, vm: &mut AnalyticsViewModel, area: Rect) {
+    /// Tell the host each open panel's real box as `contribution/resize`
+    /// (`specs/Plugin-Framework.md` § Box size): the content rect the Analytics
+    /// screen last drew the panel into, once after its first frame and again
+    /// whenever it changed (a terminal resize, a change of the band or of the
+    /// tab strip). An unchanged box is not resent. Called after each frame;
+    /// no-op when no surface is attached.
+    pub fn report_boxes(&self, vm: &mut AnalyticsViewModel) {
         let Some(surface) = vm.plugin_surface_mut() else {
             return;
         };
-        for rz in surface.panels.on_resize(area) {
+        for rz in surface.panels.take_box_reports() {
             self.post_resize(&rz);
         }
     }
