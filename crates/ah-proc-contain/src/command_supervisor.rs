@@ -24,8 +24,10 @@
 //!   The supervisor acts on what the channel says; a `SIGTERM`, `SIGHUP` or
 //!   `SIGUSR1` only wakes it to read the channel, whoever sent it. The
 //!   variable is removed from the command's environment and the descriptor
-//!   is close-on-exec, so nothing in the tree is handed the channel. This is
-//!   what the recorder does.
+//!   is close-on-exec, so nothing in the tree is handed the channel; once
+//!   open, the supervisor removes the FIFO and its directory, so a parent
+//!   that dies leaves nothing in the temporary directory. This is what the
+//!   recorder does.
 //! - **The sender** (`si_pid`), without a channel: a `kill(2)` from the
 //!   parent is a request. Linux reports each pending signal's own sender,
 //!   but drops a second copy of a signal already pending, sender and all.
@@ -77,10 +79,18 @@ pub const STOP_CHANNEL_ENV: &str = "AH_COMMAND_SUPERVISOR_STOP_CHANNEL";
 /// cuts the retirement's grace short.
 const REQUESTS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1];
 
+/// The prefix of a [`StopChannel`]'s private directory, and the FIFO's name
+/// in it: the supervisor removes only a directory so named.
+const CHANNEL_DIRECTORY_PREFIX: &str = "ah-supervisor-stop-";
+const CHANNEL_FIFO_NAME: &str = "stop";
+
 /// The parent's end of the channel through which it asks the command
 /// supervisor it starts to stop (see the [module](self) documentation): a
-/// FIFO in a private (0700) temporary directory, removed when this is
-/// dropped.
+/// FIFO in a private (0700) temporary directory. The supervisor removes the
+/// directory as soon as it has opened its end (the open descriptors keep the
+/// FIFO working), so a parent that dies without dropping this leaves nothing
+/// behind once its supervisor has started; dropping this removes it
+/// otherwise.
 ///
 /// Hand [`Self::env`] to the supervisor, then for each request call
 /// [`Self::request`] and send the supervisor the same signal: on Linux the
@@ -92,7 +102,8 @@ const REQUESTS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1];
 /// nothing it lacks — it could signal the tree's processes directly.
 #[derive(Debug)]
 pub struct StopChannel {
-    /// Owns the directory; removing it removes the FIFO.
+    /// Owns the directory; removing it removes the FIFO (unless the
+    /// supervisor already has).
     _directory: tempfile::TempDir,
     path: PathBuf,
     /// Opened for reading and writing, so a request written before the
@@ -103,8 +114,8 @@ pub struct StopChannel {
 impl StopChannel {
     /// Make the FIFO and open the parent's end (non-blocking, close-on-exec).
     pub fn new() -> io::Result<Self> {
-        let directory = tempfile::Builder::new().prefix("ah-supervisor-stop-").tempdir()?;
-        let path = directory.path().join("stop");
+        let directory = tempfile::Builder::new().prefix(CHANNEL_DIRECTORY_PREFIX).tempdir()?;
+        let path = directory.path().join(CHANNEL_FIFO_NAME);
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp path"))?;
         // SAFETY: a valid NUL-terminated path.
@@ -171,12 +182,7 @@ fn open_fifo(path: &Path) -> io::Result<OwnedFd> {
     }
     // SAFETY: `open` returned a new descriptor that nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: plain data, filled by fstat.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid descriptor and output buffer.
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let stat = fstat(fd.as_raw_fd())?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFIFO {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -184,6 +190,30 @@ fn open_fifo(path: &Path) -> io::Result<OwnedFd> {
         ));
     }
     Ok(fd)
+}
+
+/// `fstat(2)` of `fd`.
+fn fstat(fd: libc::c_int) -> io::Result<libc::stat> {
+    // SAFETY: plain data, filled by fstat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a descriptor the caller owns and a valid output buffer.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+/// `lstat(2)` of `path`.
+fn lstat(path: &Path) -> io::Result<libc::stat> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: plain data, filled by lstat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid NUL-terminated path and output buffer.
+    if unsafe { libc::lstat(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
 }
 
 /// The supervisor's end of a [`StopChannel`].
@@ -198,7 +228,35 @@ impl StopRequests {
     /// to report the failure to (its stderr is the agent's terminal).
     fn from_env() -> Option<Self> {
         let path = std::env::var_os(STOP_CHANNEL_ENV)?;
-        open_fifo(Path::new(&path)).ok().map(Self)
+        Self::open(Path::new(&path)).ok()
+    }
+
+    /// Open the channel at `path`, then remove it from the filesystem: the
+    /// parent's descriptor and ours keep the FIFO working, and nothing is
+    /// left in the temporary directory if the parent dies without cleaning
+    /// up. Only the FIFO just opened (the same inode) and an empty directory
+    /// named as [`StopChannel::new`] names it are removed; a failure to
+    /// remove them only leaves them to the parent.
+    fn open(path: &Path) -> io::Result<Self> {
+        let fd = open_fifo(path)?;
+        let opened = fstat(fd.as_raw_fd())?;
+        let named_as_ours = path.file_name().is_some_and(|name| name == CHANNEL_FIFO_NAME)
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(CHANNEL_DIRECTORY_PREFIX));
+        if named_as_ours {
+            // Still the FIFO we opened, not something put in its place.
+            let same = lstat(path)
+                .is_ok_and(|named| (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino));
+            if same && std::fs::remove_file(path).is_ok() {
+                if let Some(directory) = path.parent() {
+                    let _ = std::fs::remove_dir(directory);
+                }
+            }
+        }
+        Ok(Self(fd))
     }
 
     /// Read every request waiting, and return the one to act on: `SIGUSR1`

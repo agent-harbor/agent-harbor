@@ -2765,7 +2765,9 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
     tree. The supervisor removes the variable from its command's environment
     and keeps the descriptor close-on-exec, so no process of the tree is
-    handed the channel. A supervisor started without a channel accepts a
+    handed the channel, and once it has opened the FIFO it removes it and its
+    directory, so a recorder that dies leaves nothing in the temporary
+    directory. A supervisor started without a channel accepts a
     `kill(2)` from its parent, read from `si_pid`. That was the only rule
     until 2026-11-19, and on macOS it dropped the recorder's stop under load:
     the supervisor keeps its signals blocked while it walks its tree, a stop

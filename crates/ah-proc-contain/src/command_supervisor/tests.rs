@@ -156,6 +156,55 @@ fn the_strongest_request_is_kept() {
     });
 }
 
+/// The supervisor removes the channel's FIFO and private directory once it
+/// has opened its end, and requests still flow through the open descriptors;
+/// a FIFO it was not handed in a [`StopChannel`]'s directory is opened but
+/// left in place.
+#[test]
+fn the_supervisor_removes_the_channel_once_open() {
+    logged("the_supervisor_removes_the_channel_once_open", |log| {
+        let channel = StopChannel::new().map_err(|e| format!("stop channel: {e}"))?;
+        let fifo = channel.env().1.to_path_buf();
+        let directory = fifo.parent().ok_or("the FIFO has a directory")?.to_path_buf();
+        let requests = StopRequests::open(&fifo).map_err(|e| format!("open: {e}"))?;
+        ensure!(
+            log,
+            !fifo.exists(),
+            "the FIFO is removed: {}",
+            fifo.display()
+        );
+        ensure!(
+            log,
+            !directory.exists(),
+            "the private directory is removed: {}",
+            directory.display()
+        );
+        channel.request(libc::SIGTERM).map_err(|e| format!("request: {e}"))?;
+        let got = requests.take().map_err(|e| format!("take: {e}"))?;
+        ensure!(log, got == libc::SIGTERM, "the request still flows: {got}");
+        // Dropping the channel after the supervisor removed its directory is
+        // quiet.
+        drop(channel);
+
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let foreign = scratch.path().join("stop");
+        let c_path = std::ffi::CString::new(foreign.as_os_str().as_encoded_bytes())
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a valid NUL-terminated path.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(format!("mkfifo: {}", io::Error::last_os_error()));
+        }
+        let _requests = StopRequests::open(&foreign).map_err(|e| format!("open: {e}"))?;
+        ensure!(
+            log,
+            foreign.exists(),
+            "a FIFO outside a channel directory stays: {}",
+            foreign.display()
+        );
+        Ok(())
+    });
+}
+
 /// The defect recorded on 2026-11-19 (a recorder's stop dropped on macOS),
 /// reproduced as it was measured: the parent's `SIGTERM` arrives while the supervisor's
 /// signals are blocked, another child of the supervisor exits before they

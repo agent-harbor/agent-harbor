@@ -92,7 +92,8 @@ fn signal_from_another_process(target: u32, signal: libc::c_int) {
 
 /// The recorder's stop reaches the tree through the channel even when the
 /// signal that wakes the supervisor reads as another process's; the command
-/// is not handed the channel.
+/// is not handed the channel, and the supervisor has removed the channel's
+/// directory by the time its command runs.
 #[test]
 fn a_requested_stop_retires_the_tree_whoever_rang() {
     let scratch = tempfile::tempdir().expect("scratch directory");
@@ -105,6 +106,12 @@ fn a_requested_stop_retires_the_tree_whoever_rang() {
         line_of(&seen, &mut supervisor),
         "unset",
         "the command was handed the stop channel"
+    );
+    let directory = channel.env().1.parent().expect("the FIFO has a directory").to_path_buf();
+    assert!(
+        !directory.exists(),
+        "the supervisor left the channel's directory {}",
+        directory.display()
     );
     channel.request(libc::SIGTERM).expect("request a stop");
     signal_from_another_process(supervisor.id(), libc::SIGTERM);
