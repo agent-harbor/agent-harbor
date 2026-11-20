@@ -63,9 +63,9 @@ Then run `sudo nixos-rebuild switch`. The module sets up the snapshot daemon and
 other Linux, with or without Nix, use the install script above: the native packages set up the
 same services.
 
-## Linux, macOS & Windows Packages
+## Linux & macOS Packages
 
-Native packages are available for Debian/Ubuntu (APT), Fedora/RHEL (YUM/DNF), macOS (Homebrew), and Windows (Scoop / Winget).
+Native packages are available for Debian/Ubuntu (APT), Fedora/RHEL (YUM/DNF), Arch Linux (pacman), Alpine (apk) and macOS on Apple Silicon (Homebrew). There is no Scoop or Winget package.
 
 ### Debian / Ubuntu (APT)
 
@@ -94,21 +94,23 @@ sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos
 sudo dnf install agent-harbor
 ```
 
-### macOS (Homebrew)
+### Arch Linux (pacman) and Alpine (apk)
+
+The install script adds the `https://arch.agent-harbor.com` or `https://apk.agent-harbor.com`
+repository and installs the package. To see the exact commands without running them:
 
 ```bash
-brew install metacraft-labs/metacraft/agent-harbor
+curl -fsSL https://install.agent-harbor.com | sh -s -- --dry-run
 ```
 
-### Windows (Scoop & Winget)
+### macOS (Homebrew)
 
-```powershell
-# Scoop
-scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
-scoop install metacraft/agent-harbor
+The [agent-harbor/homebrew-tap](https://github.com/agent-harbor/homebrew-tap) tap carries the CLI
+formula and the desktop app cask, both for Apple Silicon:
 
-# Winget
-winget install AgentHarbor.AgentHarbor
+```bash
+brew install agent-harbor/tap/agent-harbor          # the CLI
+brew install --cask agent-harbor/tap/agent-harbor   # the desktop app
 ```
 
 ### GPG Signing Key
