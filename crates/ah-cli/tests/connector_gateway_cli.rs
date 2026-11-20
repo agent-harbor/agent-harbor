@@ -839,6 +839,17 @@ impl InstalledAh {
     /// `ah extensions connector-gateway --extension <extension> -- <command>`
     /// with an agent that sends nothing, the impostor first on `PATH`.
     fn gateway(&self, env: &Env, extension: &str, command: &[&str]) -> Output {
+        self.gateway_with_env(env, extension, command, &[])
+    }
+
+    /// [`Self::gateway`], with `extra` added to the gateway's own environment.
+    fn gateway_with_env(
+        &self,
+        env: &Env,
+        extension: &str,
+        command: &[&str],
+        extra: &[(&str, &str)],
+    ) -> Output {
         let path = format!(
             "{}:{}",
             self.path_dir.display(),
@@ -858,6 +869,7 @@ impl InstalledAh {
             .env("AH_DAEMON_PID_FILE", pid_file(env))
             .env("XDG_CONFIG_HOME", env.home.join(".config"))
             .env("XDG_RUNTIME_DIR", &env.home)
+            .envs(extra.iter().copied())
             .stdin(std::process::Stdio::null())
             .reliable_output()
             .expect("run ah");
@@ -925,6 +937,42 @@ fn a_builtin_connectors_server_runs_only_from_beside_ah() {
         installed.started(),
         ["beside mercury-brex --mode read-only"],
         "the server beside ah ran with the declared arguments, and nothing from PATH"
+    );
+}
+
+/// Department SaaS Connectors M4/M5 (approved execution): a connector server
+/// behind the gateway never has `AH_CONNECTOR_APPROVED_CALL`, the variable
+/// only the approved-call executor starts a server with, even when the
+/// session's environment, which the gateway inherits, carries it (an operator
+/// shell that exported it, a task's environment, an agent that set it for its
+/// MCP servers). The stand-in server records the variable as it sees it.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[test]
+fn the_gateway_never_passes_the_approved_call_variable_to_the_server() {
+    let env = env("the_gateway_never_passes_the_approved_call_variable_to_the_server");
+    let installed = InstalledAh::new();
+    write_script(
+        &installed.bin.join("ah-mcp-connector"),
+        "#!/bin/sh\nprintf 'marker=%s\\n' \"${AH_CONNECTOR_APPROVED_CALL-unset}\" >> \"$SERVER_LOG\"\n",
+    );
+    let command = ["ah-mcp-connector", "mercury-brex", "--mode", "write-gated"];
+    let ran = installed.gateway_with_env(
+        &env,
+        "mercury-brex-treasury",
+        &command,
+        &[(
+            ah_extensions::approved_call::APPROVED_CALL_ENV,
+            "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+        )],
+    );
+    assert!(ran.status.success(), "{}", text(&ran));
+    assert_eq!(
+        installed.started(),
+        ["marker=unset"],
+        "the server started without the approved-call variable"
     );
 }
 

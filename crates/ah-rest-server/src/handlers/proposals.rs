@@ -1027,8 +1027,14 @@ async fn stdio_target(
         resolved.ok_or_else(|| format!("Extension '{}' is not installed", record.extension))?;
     let builtin = matches!(source, ah_extensions::builtin::ExtensionSource::Builtin(_));
     let sandbox = session_sandbox_profile(state, tenant, record.session_id.as_deref()).await;
-    let plan = approved_call::plan_approved_call(&record.extension, &manifest, builtin, sandbox)
-        .map_err(|err| err.to_string())?;
+    let plan = approved_call::plan_approved_call(
+        &record.extension,
+        &record.id,
+        &manifest,
+        builtin,
+        sandbox,
+    )
+    .map_err(|err| err.to_string())?;
     let calls_dir = proposal_dir(state).map_err(|err| err.to_string())?.join(STDIO_CALLS_DIR_NAME);
     Ok(StdioTarget {
         idempotent: approved_call::tool_is_idempotent(&manifest, &record.tool),
