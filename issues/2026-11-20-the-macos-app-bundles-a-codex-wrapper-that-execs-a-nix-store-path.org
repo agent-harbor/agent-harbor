@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (fix landed on =agents=; close after a macOS release job passes)
   :recorded: 2026-11-20
   :observed_in: working tree on =agents= @ =23d5532768c= with the C1 (a) change (prebuilt codex 0.154.0 in =ai-coding-agents=); inspected on =x86_64-linux=, the =aarch64-darwin= output was not built
   :area: =Justfile= =build-ai-agents-darwin=; =electron-app/electron-builder.yml= (=cli/codex=); =scripts/fix-macos-nix-refs.sh=, =scripts/verify-macos-bundle-deps.sh=
@@ -66,3 +66,44 @@
   - =2026-11-20-the-release-macos-job-hits-the-six-hour-default-limit-while-it-builds-codex-from-source.org=:
     the change that moved the bundle to the prebuilt codex, where this was
     found.
+
+* Resolution
+
+  Fixed on =agents= (the commit after =80b5962029b= that adds
+  =scripts/stage-macos-ai-agents.sh=); not yet confirmed on a macOS release
+  job.
+
+  - =scripts/stage-macos-ai-agents.sh= (new) stages the bundle's agents from
+    the =ai-coding-agents= output. It ships =bin/.codex-wrapped= (upstream's
+    release binary, byte for byte) as =codex=, adds =codex-code-mode-host=
+    beside it, and refuses a =codex= or =codex-code-mode-host= that contains
+    any =/nix/store= string, and a =codex-acp= that is a Nix wrapper.
+    =build-ai-agents-darwin= now calls it instead of its inline =cp=, and
+    runs =fix-macos-nix-refs.sh= over =codex-code-mode-host= too.
+  - =electron-app/electron-builder.yml= ships =cli/codex-code-mode-host= for
+    both triples.
+  - The wrapper's =PATH= prefix (=ripgrep=) is not recreated: the bundled
+    codex finds =rg= on the user's =PATH=, as upstream's standalone binary
+    does. Nothing else in the wrapper is needed.
+  - =codex-acp=: the locked =nixpkgs-agents= =codex-acp= 0.13.0 is a plain
+    =buildRustPackage= with no wrapper on any system (no =postInstall= or
+    =postFixup=; checked by evaluation for =aarch64-darwin=). Its store
+    references are load commands, which =fix-macos-nix-refs.sh= rewrites or
+    refuses, as before.
+  - =claude-code-acp= has the same class of defect and no single executable to
+    take instead; recorded separately as
+    [[file:2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org][the claude-code-acp shell wrapper issue]].
+    The staging script warns about it.
+  - =tests/macos_release_codex_contract.py= checks all of this (statically,
+    on a fixture with mutations, by evaluating the =aarch64-darwin= codex
+    entry, and with =--stage-host= / =just test-macos-release-codex-staging=
+    against the host's real output). On =x86_64-linux= the staged =codex=
+    prints =codex-cli 0.154.0= under =env -i PATH=/usr/bin:/bin= with =/nix=
+    hidden by an empty tmpfs, where the previously copied wrapper fails with
+    "required file not found".
+
+  Recommendation: close this issue after the next macOS release job passes
+  =build-ai-agents-darwin= and the signed bundle's =cli/= holds =codex= and
+  =codex-code-mode-host=; ideally also run the DMG's =codex --version= on a
+  Mac without Nix. Code Mode itself (codex spawning the host) was not
+  exercised.

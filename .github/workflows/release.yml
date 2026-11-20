@@ -1544,7 +1544,7 @@ jobs:
       # Build the Electron app bundle with all components:
       #   - WebUI (static client build)
       #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
-      #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
+      #   - AI coding agents (codex, codex-code-mode-host, codex-acp, claude-code-acp) for current arch
       #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
       #   - FSKit extension (AgentHarborFSKitExtension.appex, universal)
       # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).

@@ -422,7 +422,7 @@ out for 7 days. They are collapsed into one group with a count, and a
 "Dead" filter shows them; the CLI counts them in a one-line footer. The operator scoped AL55 to the device side on 2026-11-05. The shape of the group is Open Question 29, and the dead-after and retired rules are Open Question 30; both are open, and this section drafts them as proposed: accounts that no device holds stay listed
 as today, and the hub-side work (each entry's registry status, holders on
 the hub's reads, a reversible forget of an entry no device holds) is
-AL55-hub, owned by hub-auth since 2026-11-14. The operator's
+AL55-hub, owned by hub-auth since 2026-11-08. The operator's
 words: "The dashboard should
 by default HIDE or clearly separate dead accounts
 (expired/signed-out/no-holder/retired), so test-pollution and dead entries
@@ -5057,10 +5057,11 @@ the display.
 
 #### AL55-hub: hub-side dead-account support
 
-☐ Spec drafted, awaiting approval. The operator assigned ownership to the
-hub-auth workspace on 2026-11-14 (it was escalated 2026-11-05, the same
-question as the pending orphan test-account purge), and decided Open
-Question 31 on the same day (Option B, below). Owner: hub-auth. Serves:
+☐ Proposed: an agent's draft, not approved; it awaits the operator's
+approval. The operator assigned ownership to the hub-auth workspace on
+2026-11-08 (it was escalated 2026-11-05, the same question as the pending
+orphan test-account purge), and decided Open Question 31 on 2026-11-14
+(Option B, below). Open Questions 30 and 32 stay open with it. Owner: hub-auth. Serves:
 AL-AREQ16. No hub code is written until this spec is approved. AL55's
 device side does not wait for it. Once AL55-hub lands, a surface uses the
 served `dead` in place of its own classification. AL55-hub covers:
@@ -5119,7 +5120,8 @@ served `dead` in place of its own classification. AL55-hub covers:
    Only an operator credential that is not bound to a device may call the
    forget and undo routes: an `ah login` session, an unbound named key, or
    the hub host's WebUI cookie. Every other credential is refused `403`
-   with `reason: "forget_requires_operator"`. That covers a device-bound
+   with `reason: "forget_requires_operator"` (an agent proposal, Open
+   Question 32). That covers a device-bound
    named key (AL16), a proxy service token, an executor identity and an
    agent session token. Those credentials still read the fleet view and
    its `dead` classification, as before; the device keys stay read-only
@@ -5127,7 +5129,8 @@ served `dead` in place of its own classification. AL55-hub covers:
    entries (item 5), and audited (item 6).
    A workstation's `ah account-limits forget` therefore needs `ah login`
    first. The audit record holds `forgotten_by` (the operator credential's
-   name, or `ui` for the WebUI cookie), the account id, the time in
+   name, or `ui` for the WebUI cookie, an agent proposal, Open Question
+   32), the account id, the time in
    milliseconds, and the action (`forget` or `undo`). It is one row in the
    tombstone history and one `accounts_forgotten` event, nothing else.
 
@@ -6760,7 +6763,7 @@ behaviour differs from the option this spec proposed, the decision says so.
 Items 11, 14 and 15 are decided for now as the current behaviour, with
 their live confirmation still pending. Item 2 was answered and item 7
 decided earlier. Item 6 (facts to confirm) and the capture question of
-item 25 stay open. Items 26 to 31 came with AL53 to AL55 (2026-11-05). Items 26 to 30 each have a proposed option and no committed decision yet, shown below each item. Item 31 was decided 2026-11-14 (Option B, with AL55-hub, owned by hub-auth).
+item 25 stay open. Items 26 to 31 came with AL53 to AL55 (2026-11-05). Items 26 to 30 each have a proposed option and no committed decision yet, shown below each item. Item 31 was decided 2026-11-14 (Option B, with AL55-hub, owned by hub-auth). Item 32 came with the AL55-hub draft (2026-11-14) and is open.
 
 1. **Decision Needed (SDS owner): the WebUI cookie on the refresh `POST`s.**
    Should the WebUI cookie be accepted for the two refresh `POST`s?
@@ -7335,6 +7338,21 @@ taken; these are the parts it left open.
     - Option C: no forget route; only the hub host's CLI against its
       database. Not chosen.
 
+32. **Open (AL55-hub, agent proposals 2026-11-14): two details of Open
+    Question 31's Option B that the operator did not state.** The operator
+    decided who may forget and that the audit record holds `forgotten_by`,
+    the account id, the time and the action. The AL55-hub draft adds two
+    values of its own, which the operator has not confirmed:
+    - (a) the refusal for a credential that may not forget is `403` with
+      `reason: "forget_requires_operator"`. Proposed so a client can tell
+      this refusal from `409 has_live_holder` and from an unauthenticated
+      `401`.
+    - (b) `forgotten_by` is the operator credential's name, and the
+      literal `ui` when the hub host's WebUI cookie made the request,
+      because that cookie names no credential.
+
+    **Open.** Both are proposed as written; neither is decided.
+
 ## Planned Changes
 
 All of this document is planned work. Milestones AL1-AL38 in
@@ -7439,8 +7457,9 @@ the collectors follow:
 17. **Dead accounts on the hub (AL55-hub, spec drafted).** ☐ Each roster entry's registry status,
     `holders` and `dead` on the hub's reads, a reversible forget and undo with its tombstone
     table, the `409 has_live_holder` refusal, the `accounts_forgotten` event and
-    `holder-gone-after`. Owner hub-auth (assigned 2026-11-14); Open Question 31 decided
-    (Option B), code waiting on spec approval
+    `holder-gone-after`. Owner hub-auth (assigned 2026-11-08); spec Proposed, not approved;
+    Open Question 31 decided (Option B), Open Questions 30 and 32 open; code waiting on
+    spec approval
     ([AL55-hub](#al55-hub-hub-side-dead-account-support)).
 
 The 2026-10-23 re-prioritization set the queue after the Claude

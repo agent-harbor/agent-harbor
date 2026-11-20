@@ -1836,6 +1836,19 @@ impl AcpBridgeSessionStore {
             self.inner.working_dir.clone()
         };
 
+        // The session's workspace is set before the agent starts, so the
+        // store records its Git launch baseline (`session_git::record_session`)
+        // from the workspace as provisioned. Set after the spawn, the baseline
+        // could be taken once the agent had already edited the worktree (or,
+        // by an earlier status update, from the source repository), and the
+        // agent's changes were missing from the session's files and diff.
+        if let Ok(Some(mut session)) = self.inner.store.get_session(session_id).await {
+            session.session.workspace.mount_path = working_dir.to_string_lossy().to_string();
+            if let Err(error) = self.inner.store.update_session(session_id, &session).await {
+                tracing::warn!(session_id = %session_id, "could not record the session's workspace before its agent starts: {error:#}");
+            }
+        }
+
         let config = AcpAgentSpawnConfig {
             launch_command: launch_command.clone(),
             working_dir: working_dir.clone(),

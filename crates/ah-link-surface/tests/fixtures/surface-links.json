@@ -1,0 +1,111 @@
+{
+  "schema": "ah.link-surface.v1",
+  "description": "One fixture table for the surface decision of agent-harbor:// links (AUL-AREQ2, decisions L1-L4). The Rust resolver (crates/ah-link-surface) and the Electron parser (electron-app/src/main/protocol-handler.ts) both read this file; neither may keep its own copy of these cases. Invented values only.",
+  "portalPages": [
+    { "page": "account-limits", "route": "/portal/account-limits", "tui": false }
+  ],
+  "cases": [
+    {
+      "name": "task without a surface opens the app by default",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": [],
+      "defaultSurface": "app", "tuiAvailable": false,
+      "expect": { "ok": true, "surface": "app", "notice": null, "refusal": null }
+    },
+    {
+      "name": "task with the default set to tui opens the dashboard when one is primary",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": [],
+      "defaultSurface": "tui", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "tui", "notice": null, "refusal": null }
+    },
+    {
+      "name": "task with the default set to tui falls back to the app with a notice when no dashboard is primary",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": [],
+      "defaultSurface": "tui", "tuiAvailable": false,
+      "expect": { "ok": true, "surface": "app", "notice": "tui-unavailable", "refusal": null }
+    },
+    {
+      "name": "task with surface=tui opens the dashboard when one is primary",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "tui", "notice": null, "refusal": null }
+    },
+    {
+      "name": "task with surface=tui and no primary dashboard falls back with a notice",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": false,
+      "expect": { "ok": true, "surface": "app", "notice": "tui-unavailable", "refusal": null }
+    },
+    {
+      "name": "task with surface=app stays in the app even when a dashboard is primary",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": ["app"],
+      "defaultSurface": "tui", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "app", "notice": null, "refusal": null }
+    },
+    {
+      "name": "task with an unknown surface value is refused",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": ["file"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": false, "surface": null, "notice": null, "refusal": "invalid-surface" }
+    },
+    {
+      "name": "task with a repeated surface is refused",
+      "target": "task", "page": null, "tuiParam": false, "surfaceParams": ["tui", "tui"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": false, "surface": null, "notice": null, "refusal": "invalid-surface" }
+    },
+    {
+      "name": "tui=1 with surface=tui is a contradiction",
+      "target": "task", "page": null, "tuiParam": true, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": false, "surface": null, "notice": null, "refusal": "surface-contradiction" }
+    },
+    {
+      "name": "tui=1 keeps its meaning and opens the app even when a dashboard is primary",
+      "target": "task", "page": null, "tuiParam": true, "surfaceParams": [],
+      "defaultSurface": "tui", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "app", "notice": null, "refusal": null }
+    },
+    {
+      "name": "shared session with surface=tui opens the dashboard when one is primary",
+      "target": "shared", "page": null, "tuiParam": false, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "tui", "notice": null, "refusal": null }
+    },
+    {
+      "name": "shared session with surface=tui and no primary dashboard falls back with a notice",
+      "target": "shared", "page": null, "tuiParam": false, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": false,
+      "expect": { "ok": true, "surface": "app", "notice": "tui-unavailable", "refusal": null }
+    },
+    {
+      "name": "portal page that the TUI does not show falls back to the app with a notice",
+      "target": "portal", "page": "account-limits", "tuiParam": false, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "app", "notice": "tui-unavailable", "refusal": null }
+    },
+    {
+      "name": "portal page with the default set to tui falls back to the app when the TUI does not show it",
+      "target": "portal", "page": "account-limits", "tuiParam": false, "surfaceParams": [],
+      "defaultSurface": "tui", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "app", "notice": "tui-unavailable", "refusal": null }
+    },
+    {
+      "name": "portal page with surface=app opens the app with no notice",
+      "target": "portal", "page": "account-limits", "tuiParam": false, "surfaceParams": ["app"],
+      "defaultSurface": "tui", "tuiAvailable": true,
+      "expect": { "ok": true, "surface": "app", "notice": null, "refusal": null }
+    },
+    {
+      "name": "a portal page that is not in the table is refused before the surface is read",
+      "target": "portal", "page": "calendar", "tuiParam": false, "surfaceParams": ["tui"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": false, "surface": null, "notice": null, "refusal": "unknown-page" }
+    },
+    {
+      "name": "a portal link with an unknown surface value is refused",
+      "target": "portal", "page": "account-limits", "tuiParam": false, "surfaceParams": ["javascript"],
+      "defaultSurface": "app", "tuiAvailable": true,
+      "expect": { "ok": false, "surface": null, "notice": null, "refusal": "invalid-surface" }
+    }
+  ]
+}
