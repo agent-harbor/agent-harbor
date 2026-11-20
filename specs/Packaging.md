@@ -1341,6 +1341,24 @@ at service start. Package upgrades run `systemctl daemon-reload` only. They do
 not stop or restart the service unless the package is being removed or the user
 explicitly requests a privileged service upgrade.
 
+On Alpine, whose init system is OpenRC, the `.apk` installs the OpenRC service
+`/etc/init.d/ah-fs-snapshots-daemon` instead; the systemd units are not in the
+`.apk`. OpenRC has no socket activation, so `supervise-daemon` runs the daemon,
+through the same stable launcher, and the daemon binds the same
+`/run/agentharborfsd/ah-fs-snapshots-daemon` rendezvous itself: before start the
+service creates the directory with mode `0750`, owned by `root` and the
+`agent-harbor` group, and refuses to start when the group does not exist, and
+the daemon gives the socket mode `0660` and its directory's owner and group.
+Operators allow datasets in `/etc/conf.d/ah-fs-snapshots-daemon`
+(`AH_FS_SNAPSHOTS_DAEMON_OPTS`). Package upgrades do not stop or restart the
+service; package removal stops it and removes it from every runlevel. Because
+nothing restarts the daemon on its next connection, `--idle-exit-after` is not
+passed. Until the OpenRC-side hot upgrade planned under IS-M6 is implemented,
+after an upgrade the running daemon keeps the old version until the operator runs
+`rc-service ah-fs-snapshots-daemon restart`; that upgrade is to match
+[Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#privileged-snapshot-daemon-replacement)
+as closely as OpenRC allows, and is not yet implemented.
+
 ---
 
 ## macOS Packaging
@@ -2457,14 +2475,17 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
    - APK: `apk update`, then `apk add --upgrade <variant> tmux`.
 
    `agent-harbor` installs `ah`, `oq`, `ah-fs-snapshots-daemon`, the AgentHarborFS binaries, the
-   socket-activated systemd units, the approval polkit action and the desktop app, and pulls in
-   `agent-harbor-ai-tools`. `agent-harbor-cli` is the CLI without the desktop app.
-   `agent-harbor-fs` is the filesystem only.
+   daemon's service (the socket-activated systemd units in the `.deb`, `.rpm` and Arch packages;
+   the OpenRC service `/etc/init.d/ah-fs-snapshots-daemon` in the `.apk`), the approval polkit
+   action and the desktop app, and pulls in `agent-harbor-ai-tools`. `agent-harbor-cli` is the CLI
+   without the desktop app. `agent-harbor-fs` is the filesystem only.
 
 6. **Verify.** For `agent-harbor` and `agent-harbor-cli` the script runs `ah --version` and
    `oq --version`; for `agent-harbor-fs` it runs `agentharborfs-fuse --help`. A failure exits 1.
 
-7. **Print the completion message**
+7. **Print the completion message.** Step 1 follows the init system the family's package ships
+   the snapshot daemon's service for: systemd for the `.deb`, `.rpm` and Arch packages, OpenRC
+   for the `.apk`. On every family but Alpine:
 
    ```
    ╭─────────────────────────────────────────╮
@@ -2484,6 +2505,20 @@ Every host that is not NixOS takes this flow ([Installation Method Selection](#i
 
    For help: ah --help
    ```
+
+   On Alpine, step 1 is the OpenRC one. It joins the group with busybox `addgroup`, because
+   Alpine has no `gpasswd` unless `shadow` is installed:
+
+   ```
+     1. Let yourself use the snapshot daemon, and start it now and at boot:
+        sudo addgroup "$USER" agent-harbor
+        sudo rc-update add ah-fs-snapshots-daemon default
+        sudo rc-service ah-fs-snapshots-daemon start
+   ```
+
+   The package's post-install hook prints the same step. Neither adds the service to a
+   runlevel or starts it: as with the systemd socket, the group's members and the daemon's
+   allowed datasets are the operator's decisions.
 
 **Exit status:** `0` installed, upgraded, or left as it was on request; `1` failed or unsupported;
 `2` a retired option or an unsupported `--version`.
