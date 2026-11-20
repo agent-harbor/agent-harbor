@@ -4850,6 +4850,11 @@ test-stage-homebrew-cask:
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
 
+# Validate the Windows onnxruntime.dll provisioning from the pinned NuGet
+# package (crafted packages over file:// URLs; no network).
+test-provision-onnxruntime-windows:
+    @python3 -I "{{root-dir}}/tests/provision_onnxruntime_windows_test.py"
+
 # Validate that the bundled oq is built from Cargo.lock's org-query pin.
 test-build-oq-from-cargo-lock:
     @python3 "{{root-dir}}/tests/build_oq_from_cargo_lock_test.py"
