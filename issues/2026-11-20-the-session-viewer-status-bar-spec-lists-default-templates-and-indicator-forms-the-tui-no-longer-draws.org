@@ -1,0 +1,70 @@
+#+TITLE: specs/Session-Viewer-Status-Bar.md lists default status-row templates and indicator forms the TUI no longer draws
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor =agents= =dda8cce1e4d= (crates/ah-tui/src/view/status_bar.rs, specs/Session-Viewer-Status-Bar.md)
+  :area: specs/Session-Viewer-Status-Bar.md (§ Layout: the segment table, the default templates and the three example rows), crates/ah-tui/src/view/status_bar.rs (StatusView::default_template_text)
+  :END:
+
+* Observed
+
+  The default templates the TUI draws are, in
+  =StatusView::default_template_text=:
+
+  #+begin_example
+  NativeLive  {inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {leader}
+  PostRecord  {cost} {cost-rate} {context} {halts} {changes} {shared} {spacer} {switch} {leader}
+  Activity    {inbox} {cost} {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer} {switch} {acp}
+  #+end_example
+
+  and the halts and changes read =N halts prevented= and =N changes recorded
+  · S MB=, without the shield and the disk-glyph symbols, with the context
+  (=N% ctx=) in the left group. The spec's default-template table at the same
+  commit says:
+
+  #+begin_example
+  Native live recorder       {inbox} {halts} {changes} {cost} {cost-rate} {runway} {shared} {spacer} {tools} {context} {leader}
+  #+end_example
+
+  (and the two others alike), the segment table gives =⛨ N halts prevented=
+  and =◳ N changes recorded · S MB=, and the three example rows put the halts
+  first and the context at the right. The spec also lists a =tools= widget
+  that the TUI has no built-in widget for.
+
+  The TUI's order is the operator's: commit =10f59001134= (=tui: the session
+  viewer's indicators in the WebUI card's order, no halts symbol=) and
+  =462e2046ab8= (=the changes recorded lose their symbol too=). The spec
+  amendment of =10f59001134= was taken out again by =6100f8d3969= (=specs:
+  leave the session viewer status bar spec to the specs branch=) because it
+  lives on the unmerged =ux-home-specs= branch, so the spec on =agents= kept
+  the old order. The tests of the row that M7 part 2 (=262df82ce67=) added
+  asserted the old order and failed from the merge =8d26230d322= on (ten
+  tests of =crates/ah-tui/tests/status_row_account.rs=); they follow the
+  TUI's order now.
+
+* Expected
+
+  specs/Session-Viewer-Status-Bar.md § Layout (the segment table, the default
+  templates and the example rows) describes what the viewer draws. The order
+  is the operator's decision, written into the spec by the amendment of
+  =10f59001134= (the indicators in the WebUI instructions card's order:
+  spend, context, halts prevented, changes recorded), which is to land with
+  the specs branch.
+
+* Evidence
+
+  =git show 10f59001134 -- specs/Session-Viewer-Status-Bar.md= (the amendment),
+  =git show 6100f8d3969= (its removal), and
+  =crates/ah-tui/src/view/status_bar.rs= (=default_template_text=).
+
+* Suggested direction
+
+  Land the specs branch's amendment of § Layout (templates, forms and example
+  rows), and say there whether the =tools= widget is built or planned.
+
+* Related
+
+  M7 part 2 and M9 of
+  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org.

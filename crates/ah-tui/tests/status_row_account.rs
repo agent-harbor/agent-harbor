@@ -685,41 +685,42 @@ fn default_layout() -> StatusBarLayout {
 // The runway segment
 // ---------------------------------------------------------------------------
 
-/// The native live recorder's row, in the spec's default template:
-/// `{halts} {changes} {cost} {cost-rate} {runway}` left of the spacer,
-/// `{context} {leader}` right of it (the inbox and shared widgets have no
-/// source), laid out as § "When the row is too narrow" says: the widest forms
-/// that fit, taking steps 1, 3, 4 and 5 in order (the leader caption
-/// shortens, then the halts and changes labels take their compact forms, then
-/// the changes drop their disk size, then the caption is the leader alone).
-/// Every figure the row names is a literal here; a row that none of these
-/// states fits is not asked for (`the_row_drops_...` gives those).
+/// The native live recorder's row, in the default template (the indicators
+/// in the WebUI instructions card's order): `{cost} {cost-rate} {runway}
+/// {context} {halts} {changes}` left of the spacer, `{leader}` right of it
+/// (the inbox and shared widgets have no source), laid out as § "When the row
+/// is too narrow" says: the widest forms that fit, taking steps 1, 3, 4 and 5
+/// in order (the leader caption shortens, then the halts and changes labels
+/// take their compact forms, then the changes drop their disk size, then the
+/// caption is the leader alone). Every figure the row names is a literal
+/// here; a row that none of these states fits is not asked for
+/// (`the_row_drops_...` gives those).
 fn native_row(width: usize, runway: Option<&str>) -> String {
     const CAPTION: &str = "Ctrl+6 to execute AH commands";
     const CAPTION_SHORT: &str = "Ctrl+6 AH commands";
     let states = [
         (
-            "\u{26e8} 0 halts prevented",
-            "\u{25f3} 0 changes recorded \u{b7} 0 MB",
+            "0 halts prevented",
+            "0 changes recorded \u{b7} 0 MB",
             CAPTION,
         ),
         (
-            "\u{26e8} 0 halts prevented",
-            "\u{25f3} 0 changes recorded \u{b7} 0 MB",
+            "0 halts prevented",
+            "0 changes recorded \u{b7} 0 MB",
             CAPTION_SHORT,
         ),
-        ("\u{26e8} 0", "\u{25f3} 0 \u{b7} 0 MB", CAPTION_SHORT),
-        ("\u{26e8} 0", "\u{25f3} 0", CAPTION_SHORT),
-        ("\u{26e8} 0", "\u{25f3} 0", "Ctrl+6"),
+        ("0 halts", "0 changes \u{b7} 0 MB", CAPTION_SHORT),
+        ("0 halts", "0 changes", CAPTION_SHORT),
+        ("0 halts", "0 changes", "Ctrl+6"),
     ];
     for (halts, changes, leader) in states {
-        let mut left = vec![halts, changes, "$0.00", "$0.00/h"];
+        let mut left = vec!["$0.00", "$0.00/h"];
         left.extend(runway);
+        left.extend(["0% ctx", halts, changes]);
         let left = left.join(" \u{2022} ");
-        let right = format!("0% ctx  {leader}");
         // The gutters, the groups and the spacer's two columns.
-        if 2 + left.chars().count() + right.chars().count() + 2 + 2 <= width {
-            return row_of(width, 2, &left, &right);
+        if 2 + left.chars().count() + leader.chars().count() + 2 + 2 <= width {
+            return row_of(width, 2, &left, leader);
         }
     }
     panic!("no state of the row fits {width} columns with {runway:?}");
@@ -827,30 +828,34 @@ async fn the_row_drops_the_runway_in_its_place_in_the_narrowing_order() {
     .await;
 
     // Everything shortened (§ "When the row is too narrow", steps 1 to 5):
-    // halts `⛨ 0`, changes `◳ 0`, the leader as `Ctrl+6`.
-    let narrow =
-        |left: &[&str], width: usize| row_of(width, 2, &left.join(" \u{2022} "), "0% ctx  Ctrl+6");
-    let cases: [(usize, Vec<&str>); 4] = [
-        // 57 columns: nothing is dropped yet.
+    // halts `0 halts`, changes `0 changes`, the leader as `Ctrl+6`. The
+    // widest row is 2 + 56 + 6 + 2 + 2 = 68 columns; each case is the least
+    // width its row fits, less some columns.
+    let narrow = |left: &[&str], width: usize| row_of(width, 2, &left.join(" \u{2022} "), "Ctrl+6");
+    let cases: [(usize, Vec<&str>); 5] = [
+        // 68 columns: nothing is dropped yet.
         (
-            57,
+            68,
             vec![
-                "\u{26e8} 0",
-                "\u{25f3} 0",
                 "$0.00",
                 "$0.00/h",
                 "\u{27f3} 1h40m",
+                "0% ctx",
+                "0 halts",
+                "0 changes",
             ],
         ),
-        // 50: the spending rate (step 7) goes first, the runway stays.
+        // 60: the spending rate (step 9) goes first, the runway stays.
         (
-            50,
-            vec!["\u{26e8} 0", "\u{25f3} 0", "$0.00", "\u{27f3} 1h40m"],
+            60,
+            vec!["$0.00", "\u{27f3} 1h40m", "0% ctx", "0 halts", "0 changes"],
         ),
-        // 45: the runway (step 8) goes next.
-        (45, vec!["\u{26e8} 0", "\u{25f3} 0", "$0.00"]),
-        // 36: the changes (step 10) go before the cost.
-        (36, vec!["\u{26e8} 0", "$0.00"]),
+        // 50: the runway (step 10) goes next.
+        (50, vec!["$0.00", "0% ctx", "0 halts", "0 changes"]),
+        // 40: the changes (step 12) go before the halts.
+        (40, vec!["$0.00", "0% ctx", "0 halts"]),
+        // 30: the halts go next, the cost and the context stay.
+        (30, vec!["$0.00", "0% ctx"]),
     ];
     for (width, left) in cases {
         let row = status_row(&mut session, width as u16, HEIGHT);
@@ -871,8 +876,10 @@ async fn a_relay_notice_narrows_the_row_at_80_columns_and_drops_the_runway() {
     // The relay notice takes the left edge (`⚠ <notice>`, after the gutter of
     // 2) and the row is laid out in the rest: 2 + 2 + 31 = 35 columns, leaving
     // 45, of which the row's own gutters take 4. In 45 columns the shortest
-    // forms with the runway need 47, so the runway (and the spending rate
-    // before it) is dropped.
+    // forms with the runway need 68, so the runway (and the spending rate
+    // before it) is dropped; the row without them needs 48, so the changes
+    // (step 12) go too, and the cost, the context and the halts, which need
+    // 2 + 24 + 6 + 2 + 2 = 36 columns, are what is left.
     let notice = "relay degraded: 120 chunks held";
     assert_eq!(notice.chars().count(), 31);
     session.native_mut().relay_notice = Some(notice.to_string());
@@ -883,12 +890,7 @@ async fn a_relay_notice_narrows_the_row_at_80_columns_and_drops_the_runway() {
     let rest: String = row.chars().skip(35).collect();
     assert_eq!(
         rest,
-        row_of(
-            45,
-            2,
-            "\u{26e8} 0 \u{2022} \u{25f3} 0 \u{2022} $0.00",
-            "0% ctx  Ctrl+6"
-        ),
+        row_of(45, 2, "$0.00 \u{2022} 0% ctx \u{2022} 0 halts", "Ctrl+6"),
         "{row:?}"
     );
     assert!(!row.contains('\u{27f3}'), "the runway is dropped: {row:?}");
@@ -1058,16 +1060,16 @@ async fn a_click_on_the_segment_opens_the_popup_above_it_with_the_served_rows() 
         let layout = session.status_popup().and_then(|p| p.layout()).expect("layout");
         // Placement (§ The shared status-row popup): its left edge at the
         // segment's, its bottom border on the row above the status row.
-        // The segment is near the row's right end, so the popup's right edge
-        // (64 columns on) would leave the screen: it moves left to stay on it.
+        // The segment is in the row's left group (after the cost and the
+        // spending rate), so the popup's right edge (64 columns on) stays on
+        // the screen: the left edge is the segment's, with nothing to clamp
         assert!(
-            column + 64 > 120,
-            "the segment is near the right end: {column}"
+            column + 64 <= 120,
+            "the segment is far from the right end: {column}"
         );
         assert_eq!(
-            layout.rect.x,
-            120 - 64,
-            "activity={activity}: left edge, clamped"
+            layout.rect.x, column,
+            "activity={activity}: left edge at the segment"
         );
         assert_eq!(layout.rect.width, 64);
         assert_eq!(
@@ -1530,7 +1532,7 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_templates_place_the_runway_between_the_spending_rate_and_the_shared_badge() {
+async fn the_default_templates_place_the_runway_between_the_spending_rate_and_the_context() {
     use ah_tui::view::status_bar::{StatusTemplate, StatusView, TemplateEntry};
     for view in [StatusView::NativeLive, StatusView::Activity] {
         let names: Vec<String> = StatusTemplate::default_for(view)
@@ -1544,7 +1546,7 @@ async fn the_default_templates_place_the_runway_between_the_spending_rate_and_th
             .collect();
         let at = names.iter().position(|n| n == "runway").expect("runway is in the template");
         assert_eq!(names[at - 1], "cost-rate", "{view:?}");
-        assert_eq!(names[at + 1], "shared", "{view:?}");
+        assert_eq!(names[at + 1], "context", "{view:?}");
     }
     // A template that omits the widget omits the segment (SVSB-AREQ8).
     let (hub, addr) = start_hub().await;
@@ -1564,6 +1566,6 @@ async fn the_default_templates_place_the_runway_between_the_spending_rate_and_th
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         status_row(&mut session, 80, HEIGHT),
-        row_of(80, 2, "\u{26e8} 0 halts prevented", "0% ctx")
+        row_of(80, 2, "0 halts prevented", "0% ctx")
     );
 }
