@@ -1,0 +1,33 @@
+#+TITLE: The prefix-mismatch re-import tests hang on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor origin/agents @ 2e4a700ea5 (unmodified), debug build, nixos-ci-bare-003
+  :area: =crates/ah-rest-server/tests/session_import_api.rs= (=prefix_mismatch=), =crates/ah-rest-server/src/handlers/session_import.rs=
+  :END:
+
+* Observed
+
+  =single_user_prefix_mismatch_and_unstable_growth_reimport= and
+  =multi_tenant_prefix_mismatch_and_unstable_growth_reimport= time out after
+  60 s at the unmodified base. The test's step log reaches "unstable growth:
+  200 OK … reimport … recording_generation 3" and nothing after it: the hang
+  is in the append under generation 3 or the "append" re-registration that
+  follows. While hung, every thread of the test process waits on a futex
+  (none in =flock=), and the process holds one =events.ahr.lock= descriptor
+  open: a task holds the session's events lock and awaits something that
+  never completes.
+
+* Expected
+
+  The scenario of Fleet-Session-Archive.md §3 (native-file check: rewrite,
+  unstable growth and prefix-stable growth) completes.
+
+* Plan
+
+  Take async stacks of the hung test (tokio-console, or a debugger where
+  ptrace is allowed) to find the task holding the lock and what it awaits;
+  =git bisect= over the recent changes to =session_import.rs= and the
+  recording summaries (#673), which act on the lock's release.
